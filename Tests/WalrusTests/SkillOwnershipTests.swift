@@ -551,7 +551,7 @@ func skillChoiceTests(_ t: T) throws {
 /// what the records say about it. `known`: it is still proven to be Walrus's.
 private func skillLife(_ t: T, _ label: String, known: Bool, in make: (_ body: (URL) throws -> Void) throws -> Void,
   change: @escaping (SkillFixture) throws -> Void) throws {
-  for step in ["enabled", "update", "off", "remove", "launch", "stage", "commit", "baseline", "worktree", "own"] {
+  for step in ["enabled", "update", "off", "remove", "launch", "stage", "commit", "baseline", "worktree", "saved", "own"] {
     try make { base in
       let f = try SkillFixture(base)
       let note = label + " " + step
@@ -566,6 +566,10 @@ private func skillLife(_ t: T, _ label: String, known: Bool, in make: (_ body: (
       func show() throws {
         try skillWrite(f.repo.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
         try skillWrite(f.repo.appendingPathComponent("notes.txt"), "notes")
+      }
+      if step == "saved" {
+        try skillWrite(URL(fileURLWithPath: tree + "/" + copyPath + "/output/a.txt"), "a")
+        t.expect(Git.removeWorktreeKeepingThreads(path: tree).isOK, note)
       }
       if step == "own" {
         // The user's own folder in the copy's place is theirs, however little is known.
@@ -633,6 +637,13 @@ private func skillLife(_ t: T, _ label: String, known: Bool, in make: (_ body: (
         t.expect(Git.removeWorktreeKeepingThreads(path: tree).isOK, note)
         let saved = try f.refresh().issues.filter(\.output)
         t.eq(saved.compactMap { try? String(contentsOfFile: $0.path + "/output/a.txt", encoding: .utf8) }, ["a"])
+      case "saved":
+        func listed() throws -> [SkillIssue] { try f.refresh().issues.filter { $0.output && f.fm.fileExists(atPath: $0.path + "/output/a.txt") } }
+        t.eq(try listed().map { $0.message.contains("can’t confirm") }, [!known])
+        _ = try Git.recreateWorktree(repo: f.repo.path, path: tree, branch: "topic").get()
+        // Returned, or still listed. Never neither.
+        t.eq(try listed().count, known ? 0 : 1)
+        t.eq(f.fm.fileExists(atPath: tree + "/" + copyPath + "/output/a.txt"), known)
       default:
         for scope in [SkillScope(projects: [f.project.id]), SkillScope(), nil] {
           if let now = try f.store.refresh(projects: [f.project], threads: [])[f.project.id]?.first(where: { $0.source == nil }) { try f.store.choose(now, scope: scope) }
@@ -666,6 +677,32 @@ func skillDiskTests(_ t: T) throws {
       let state = try JSONSerialization.jsonObject(with: Data(contentsOf: f.settings))
       try JSONSerialization.data(withJSONObject: editStamps(state, edit)).write(to: f.settings)
     }
+  }
+  // Only an older copy can't be confirmed. It stays, and the row says where.
+  try withDirectory("disk-retired") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    try skillWrite(f.original, skillMarkdown("demo", "New"))
+    _ = try f.refresh()
+    try f.editState { state in
+      state["copies"] = (state["copies"] as! [JSON]).map { copy in
+        var copy = copy
+        copy["retired"] = editStamps(copy["retired"]!) { $0["volume"] = "00112233445566778899AABBCCDDEEFF" }
+        return copy
+      }
+    }
+    try f.store.choose(f.refresh(), scope: SkillScope())
+    for _ in 0..<2 {
+      let issue = try f.refresh().issues.first { $0.message.contains("older copy") }
+      t.expect(issue.map { f.fm.fileExists(atPath: $0.path + "/SKILL.md") } == true, "the older copy isn't named")
+      t.expect(!f.has(f.repo, copyPath))
+      f.clean(t, f.repo)
+    }
+    if let issue = try f.refresh().issues.first(where: { $0.message.contains("older copy") }) { try f.fm.removeItem(atPath: issue.path) }
+    t.eq(try f.refresh().issues.map(\.message), [])
+    _ = try f.refresh()
+    t.expect(!f.rules(f.repo).contains("Walrus"), f.rules(f.repo))
   }
   // A record with only a number proves nothing about a folder that moved, unless the number fits.
   for number in [true, false] {

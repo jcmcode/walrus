@@ -118,7 +118,11 @@ struct RetiredSkill: Codable, Equatable {
     if access(parent, F_OK) != 0 && errno == ENOENT { return true }
     let base = try SkillFolder(parent)
     guard let info = try base.info(name) else { return true }
-    guard stamp.owns(info) else { return false }
+    switch stamp.match(info) {
+    case .same: break
+    case .unsure: throw SkillUnsure()
+    case .other: return false
+    }
     let folder = try SkillFolder(name, in: base.fd)
     var manifest = stamp.files
     if manifest == nil {
@@ -164,7 +168,7 @@ struct SavedSkill: Codable, Equatable {
   let checkout: String
   let location: String
   let edited: Bool
-  let stamp: SkillStamp
+  var stamp: SkillStamp
   /// Set while the worktree it came from is removed. Only recreating that one clears it, so
   /// another chat at the same path never gets these files.
   var removal: UUID?
@@ -176,6 +180,20 @@ struct SavedSkill: Codable, Equatable {
     var info = stat()
     guard fstat(folder.fd, &info) == 0, stamp.owns(info) else { throw SkillProblem("The saved folder changed.") }
     return folder
+  }
+
+  /// What the Skills row says about it. Nil only when the files are gone: a folder that can't be
+  /// confirmed isn't returned to a copy, so it must not drop out of sight either.
+  func status() -> (message: String, folder: SkillFolder?)? {
+    if let folder = try? folder() { return (edited ? "Saved edited copy" : "Saved files from this skill", folder) }
+    if access(location, F_OK) == 0 {
+      return ("Saved files from this skill that Walrus can’t confirm, so it won’t put them back by itself", nil)
+    }
+    let parts = location.split(separator: "/")
+    if parts.first == "Volumes", parts.count > 1, access("/Volumes/" + parts[1], F_OK) != 0 {
+      return ("Saved files from this skill, on a disk that isn’t connected", nil)
+    }
+    return nil
   }
 
   /// A carried file now has the very same inode in the live copy.

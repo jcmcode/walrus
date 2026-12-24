@@ -1,7 +1,8 @@
 import Foundation
 
 /// Which folder or link a record is about: the disk, file number and creation time. The first
-/// is the volume's own ID, because macOS hands out device numbers as disks are mounted.
+/// is the volume's own ID, because macOS hands out device numbers as disks are mounted. Like
+/// `Git.DirectoryID`, but from the result of a `stat` on a pinned folder, and for links too.
 struct SkillStamp: Codable, Equatable {
   let device: Int32
   let inode: UInt64
@@ -107,9 +108,6 @@ extension SkillState {
       for (name, stamp) in layout.folders { layouts[path]?.folders[name] = stamp.identified(at: path + "/" + name) }
       for (name, stamp) in layout.links { layouts[path]?.links[name] = stamp.identified(at: path + "/.claude/skills/" + name) }
     }
-    saved = saved.map {
-      SavedSkill(name: $0.name, project: $0.project, checkout: $0.checkout, location: $0.location,
-        edited: $0.edited, stamp: $0.stamp.identified(at: $0.location))
-    }
+    for i in saved.indices { saved[i].stamp = saved[i].stamp.identified(at: saved[i].location) }
   }
 }

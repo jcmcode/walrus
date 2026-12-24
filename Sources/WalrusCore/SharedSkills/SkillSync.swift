@@ -430,13 +430,13 @@ extension SkillStore {
           row.issues.append(SkillIssue(project.path, message))
         }
         for output in outputs {
-          guard let folder = try? output.folder() else { continue }
-          if output.edited {
-            let digest = (try? SkillFiles.edited(folder, placed: nil).hash) ?? "unreadable"
-            row.issues.append(SkillIssue(output.location, "Saved edited copy", edit: digest, output: true))
-          } else if (try? SkillFiles.meaningful(folder)) != false {
-            row.issues.append(SkillIssue(output.location, "Saved files from this skill", output: true))
+          guard let (message, folder) = output.status() else { continue }
+          var digest: String?
+          if let folder {
+            if output.edited { digest = (try? SkillFiles.edited(folder, placed: nil).hash) ?? "unreadable" }
+            else if (try? SkillFiles.meaningful(folder)) == false { continue }
           }
+          row.issues.append(SkillIssue(output.location, message, edit: digest, output: true))
         }
         // Old output records didn't contain a project. Keep them accessible
         // without multiplying the row across the sidebar.

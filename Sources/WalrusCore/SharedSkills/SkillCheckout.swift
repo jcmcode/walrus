@@ -384,7 +384,7 @@ struct SkillCheckout {
     } == true
     var retired = item.retired ?? []
     let keep = desired == nil || interruptedRemoval || exposed ? 0 : RetiredSkill.keeping(&retired)
-    var remaining = [RetiredSkill]()
+    var remaining = [RetiredSkill](), unsure: RetiredSkill?
     for (index, old) in retired.enumerated() {
       if index >= retired.count - keep, let date = old.date, date.timeIntervalSinceNow > -86400 {
         remaining.append(old)
@@ -408,10 +408,16 @@ struct SkillCheckout {
               renameatx_np(from.fd, old.name, to.fd, old.name, UInt32(RENAME_EXCL)) == 0 else { throw skillIO(name) }
           } else { item.remember(old.path) }
         }
-      } catch { remaining.append(old) }
+      } catch {
+        if error is SkillUnsure { unsure = old }
+        remaining.append(old)
+      }
     }
     item.retired = remaining.isEmpty ? nil : remaining
     try save(item)
+    if let unsure, !displaced {
+      return SkillIssue(unsure.path, "Walrus can’t confirm that an older copy is its own, so it left that one in place. Delete it if you don’t need it.")
+    }
     return displaced ? SkillIssue(path, "An existing skill takes precedence.") : nil
   }
 }
