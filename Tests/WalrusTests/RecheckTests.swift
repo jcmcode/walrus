@@ -780,3 +780,23 @@ func blockedRecoveryTests(_ t: T) throws {
     t.eq(text(away + "/readme"), "edited")
   }
 }
+
+/// Someone opens the new checkout before Walrus has put the saved work back into it.
+func earlyWriteTests(_ t: T) throws {
+  try removed { repo, path in
+    Git.recreateCheckpoint = { step in
+      guard step == .added else { return }
+      write(path, "dist/index.html", "MINE")
+      write(path, "mine.txt", "MINE")
+    }
+    defer { Git.recreateCheckpoint = nil }
+    let result = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
+    t.eq(text(path + "/dist/index.html"), "MINE")
+    t.eq(text(path + "/mine.txt"), "MINE")
+    t.eq(text(path + "/readme"), "edited")
+    t.eq(text(path + "/new.txt"), "untracked")
+    t.eq(rev(path, ["show", ":readme"]), "staged")
+    // Not exactly what was saved, so that stays too.
+    t.expect(result.restoredChanges && result.recoveryBranch == "walrus-wt-delete-1", "\(result)")
+  }
+}

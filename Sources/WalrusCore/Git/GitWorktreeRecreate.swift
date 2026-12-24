@@ -709,12 +709,19 @@ extension Git {
       if let work, !restored {
         // `git restore` runs `post-checkout` too (as a file checkout): a hook there would
         // edit the saved work after it was put back. It ran once already, for `worktree add`.
-        func restore(_ source: String, _ which: String) -> Bool {
-          tracedGit(path, cwd: path, caseConfig + ["-c", "core.fileMode=true", "-c", "core.hooksPath=/dev/null",
-            "restore", "--source=\(source)", which, "--", "."]).ok
+        func restore(_ source: String, _ which: String, _ paths: [String]) -> Bool {
+          tracedGit(path, cwd: path, caseConfig + ["--literal-pathspecs", "-c", "core.fileMode=true", "-c", "core.hooksPath=/dev/null",
+            "restore", "--source=\(source)", which] + paths).ok
         }
-        let files = restore(work, "--worktree")
-        let staged = files && (index.map { restore($0, "--staged") } ?? true)
+        // Only the files that had changes. Someone can already have opened another one here, and
+        // naming all of them makes Git write all of them again.
+        let list = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-restore-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: list) }
+        let changed = Shell.runBytes(["git", "-C", path, "diff-tree", "-r", "-z", "--name-only", "--no-renames", head, work],
+          timeout: 60, env: Shell.gitEnvironment())
+        let files = changed.result.ok && (changed.stdout.isEmpty || ((try? changed.stdout.write(to: list)) != nil
+          && restore(work, "--worktree", ["--pathspec-from-file=" + list.path, "--pathspec-file-nul"])))
+        let staged = files && (index.map { restore($0, "--staged", ["--", "."]) } ?? true)
         if files && staged && extras.restore(at: path, work: work) {
           result.restoredChanges = true
           // Drop the recovery branch only once the checkout provably holds the same files

@@ -53,6 +53,7 @@ runSuites([
   ("removal-recreate.kinds", unfinishedKindsTests),
   ("removal-recreate.cut-off", restoreCutOffTests),
   ("removal-blocked", blockedRecoveryTests),
+  ("removal-recreate.early", earlyWriteTests),
   ("removal-recreate.branch", deletedRecoveryBranchTests),
   ("removal-rollback.conflicts", rollbackConflictTests),
   ("removal-rollback.missing", rollbackMissingFolderTests),

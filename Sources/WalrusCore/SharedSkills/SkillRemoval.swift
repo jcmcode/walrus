@@ -265,7 +265,10 @@ final class SkillRemoval {
   /// nobody will, and they stay in the Skills row.
   func save(removal: UUID, returning: Bool) throws {
     self.removal = removal
-    if access(store.directory.path, F_OK) == 0 { try hold(returning) }
+    if access(store.directory.path, F_OK) == 0 {
+      // Without anything to save, records that can't be read don't matter.
+      do { try hold(returning) } catch { if !leftovers.isEmpty { throw error } }
+    }
     guard !leftovers.isEmpty else { return }
     try store.prepare()
     let base = try SkillFolder(store.directory.path)

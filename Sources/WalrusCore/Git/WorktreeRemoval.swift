@@ -412,7 +412,8 @@ extension Git {
         // of the new commits.
         if adminID.matches(admin) { try unregister() }
         try separateRecord()
-        throw GitError("The branch \(savedBranch) has changed since. The old checkout stays at \(place).")
+        throw GitError("The branch \(savedBranch) has changed since. The old checkout stays at \(place)."
+          + (place == path ? " Move it somewhere else to use Recreate Worktree." : ""))
       }
     }
 
