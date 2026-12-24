@@ -207,7 +207,7 @@ extension GitGraph {
     case .all:
       // With nothing local yet, hiding the remote branches would leave an empty graph.
       let anyLocal = hasHead || refs.contains { $0.hasPrefix("refs/heads/") }
-      if includeRemotes || !anyLocal { return ["--exclude=refs/stash", "--all"] + head }
+      if includeRemotes || !anyLocal { return ["--exclude=refs/stash", "--exclude=refs/walrus/*", "--all"] + head }
       // Without its local branch, main's only copy is the remote one, and the graph hangs off it.
       return ["--branches", "--tags"] + mainRefs.prefix(1) + head
     case .branch(let name, let isRemote):

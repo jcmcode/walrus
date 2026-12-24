@@ -88,7 +88,7 @@ extension Git {
 
   /// One `git update-ref --stdin` transaction, applied whole or not at all. `--no-deref`:
   /// `recovery` is a symbolic ref, and updating or deleting through it would touch the branch.
-  private static func refTransaction(_ repo: String, _ commands: [String]) -> Bool {
+  static func refTransaction(_ repo: String, _ commands: [String]) -> Bool {
     guard let git = Shell.which("git") else { return false }
     let input = (["start"] + commands + ["prepare", "commit"]).map { $0 + "\n" }.joined()
     return Shell.runWithInput(
@@ -260,6 +260,7 @@ extension Git {
 
       if let stale { _ = try checked(g(main, ["worktree", "remove", "--force", "--", stale.path])) }
       _ = try checked(g(main, ["worktree", "add"] + add, timeout: 120))
+      if let name { markSubagentCheckout(path, branch: name) }
 
       result.recoveryBranch = recovery
       // Only onto the commit it was saved from: over other commits the saved files would

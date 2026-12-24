@@ -584,6 +584,9 @@ final class AppModel {
   var missingWorktrees: Set<UUID> = []
   /// Threads whose worktree is being removed or recreated right now.
   var worktreeWork: Set<UUID> = []
+  /// Archives still removing worktrees, by the archived thread: how much is left to do, and
+  /// the subagent branches kept for their unmerged work, announced once at the end.
+  @ObservationIgnored var archivesUnderWay: [UUID: (steps: Int, kept: [String])] = [:]
   /// Resolved folders for menu wording only (see `resolvedForWording`).
   @ObservationIgnored var wordingPaths: [String: String] = [:]
   /// Counts finished removals and recreations, so a disk scan begun before one is dropped.
@@ -2174,6 +2177,10 @@ final class AppModel {
       if !removeStatusThread(thread, cleanup: cleanup) { ordinary.append(thread) }
     }
     let exclusive = ordinary.filter { !cleanup.sharedIDs.contains($0.id) }
+    // Read now: the parents are about to leave the list.
+    let landedIn = Dictionary(
+      exclusive.filter { $0.isSubagent && $0.isWorktree }.map { ($0.id, $0.ancestorBranches(in: threads)) },
+      uniquingKeysWith: { first, _ in first })
     // The host replies to each delete once its agent has exited; Git waits for those replies.
     var agentsStopped: [Task<Void, Never>] = []
     // One locked read-modify-write of notification-state.json for the whole batch, not one
@@ -2262,46 +2269,53 @@ final class AppModel {
       for root in leaving { await self?.waitForLanguageServers(in: root) }
       if !hasHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: deleted) }
       let directories = await self?.workingDirectories ?? []
+      var keptBranches: [String] = []
+      // Children before parents: a branch a subagent's own subagent merged into still stands
+      // when the child's is checked.
       for thread in deletion.worktrees(protecting: directories).reversed()
       where !thread.isHidden && !cleanup.sharedIDs.contains(thread.id) {
         // The checkout root: a subagent can start in a subdirectory of its worktree.
         let path = thread.effectiveWorktreePath
-        // Removed earlier while the thread stayed: its notes were dropped above.
-        guard FileManager.default.fileExists(atPath: path) else { continue }
+        let exists = FileManager.default.fileExists(atPath: path)
         if thread.isSubagent {
           let repo = projects.first { $0.id == thread.projectID }?.path ?? Git.mainWorktreePath(path) ?? path
-          if case .failure(let error) = Git.removeWorktreeAndBranch(repo: repo, path: path, branch: thread.branch, force: false) {
-            // Refused (uncommitted work, usually) and the thread is gone: save the work to a
-            // recovery branch rather than leave a checkout no thread points at.
-            var problem: String? = error.message
-            // Only while the folder is still this repository's checkout of the subagent's
-            // branch: one switched to another branch, or replaced, is not this thread's to remove.
-            let target = Git.canonicalPath(path)
-            let stillOurs = Git.worktrees(repo).dropFirst().contains {
-              Git.canonicalPath($0.path) == target && $0.branch != nil && $0.branch == thread.branch
+          if exists {
+            // Whatever it holds is saved, never a reason to leave a checkout no thread points
+            // at. But a worktree that took its place isn't this thread's to remove, and a
+            // process still writing there would lose what it writes after the save.
+            let result: Result<String?, GitError>
+            if let running = await CheckoutProcesses.waitUntilEmpty(path) {
+              result = .failure(GitError(running))
+            } else if !Git.isSubagentCheckout(repo: repo, thread: thread) {
+              result = .failure(GitError("This isn’t the worktree Walrus made for the subagent any more."))
+            } else {
+              result = Git.removeWorktreeKeepingBranch(path: path)
             }
-            if stillOurs, FileManager.default.fileExists(atPath: path) {
-              switch Git.removeWorktreeKeepingBranch(path: path) {
-              case .success(let saved):
-                problem = nil
-                await self?.postNotification(
-                  AppNotification(
-                    kind: .finished, title: "Saved work from “\(thread.title)”",
-                    body: saved.map { "Recovery branch \($0) contains the worktree’s last saved state." }
-                      ?? "Its branch\(thread.branch.map { " \($0)" } ?? "") is kept.",
-                    agent: thread.agent))
-              case .failure(let e): problem = e.message
-              }
-            }
-            if let problem {
+            switch result {
+            case .success(nil): break
+            case .success(let saved?):
+              await self?.postNotification(
+                AppNotification(
+                  kind: .finished, title: "Saved work from “\(thread.title)”",
+                  body: "Recovery branch \(saved) contains the worktree’s last saved state.", agent: thread.agent))
+            case .failure(let error):
               await self?.postNotification(
                 AppNotification(
                   kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
-                  body: "\(path)\n\(problem)", agent: thread.agent))
+                  body: "\(path)\n\(error.message)", agent: thread.agent))
+              continue
             }
+          }
+          // Also when the worktree went earlier: this thread was the last to know the branch.
+          if case .kept = Git.cleanUpSubagentBranch(
+            repo: repo, thread: thread, landedIn: landedIn[thread.id] ?? [], requireNote: false), let branch = thread.branch
+          {
+            keptBranches.append(branch)
           }
           continue
         }
+        // Removed earlier while the thread stayed: its notes were dropped above.
+        guard exists else { continue }
         switch Git.removeWorktreeKeepingBranch(path: path) {
         case .success(nil): break
         case .success(let saved?):
@@ -2315,6 +2329,13 @@ final class AppModel {
               kind: .error, title: "Kept worktree for “\(thread.title)”",
               body: "\(path)\n\(e.message)", agent: thread.agent))
         }
+      }
+      // One notice for the lot: nothing in Walrus names these branches any more.
+      if !keptBranches.isEmpty {
+        await self?.postNotification(
+          AppNotification(
+            kind: .finished, title: "Kept \(keptBranches.count == 1 ? "a subagent branch" : "\(keptBranches.count) subagent branches") with unmerged work",
+            body: UnmergedSubagentWork.branchList(keptBranches)))
       }
     }
   }
@@ -2588,6 +2609,9 @@ final class AppModel {
     markNotificationRead(n.id)
     if let t = n.threadID, isAvailable(t) {
       select(t)
+    } else if let t = n.threadID, threadInfo(for: t)?.archived == true {
+      selection = t  // shown on its own, as from the sidebar's archive
+      showMainWindow()
     } else if let u = n.url, let url = URL(string: u) {
       NSWorkspace.shared.open(url)
     } else {

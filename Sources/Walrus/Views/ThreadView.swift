@@ -234,7 +234,7 @@ struct ArchivedBanner: View {
         : "This thread is archived. Its worktree is being removed…"
     }
     guard missing else { return "This thread is archived" }
-    let branch = model.worktreeOwner(of: thread)?.branch.map { "branch “\($0)” is kept" } ?? "the thread stays"
+    let branch = model.worktreeOwner(of: thread)?.keptBranch.map { "branch “\($0)” is kept" } ?? "the thread stays"
     return "This thread is archived and its worktree is not on disk; \(branch). "
       + "Changes Walrus saved when removing it are put back when you recreate it."
   }
@@ -248,7 +248,7 @@ struct WorktreeRemovedBanner: View {
 
   var body: some View {
     let working = model.worktreeWork.contains(thread.id)
-    let branch = model.worktreeOwner(of: thread)?.branch
+    let branch = model.worktreeOwner(of: thread)?.keptBranch
     HStack(spacing: 8) {
       Image(systemName: "folder.badge.minus").foregroundStyle(Theme.textMuted)
       VStack(alignment: .leading, spacing: 1) {

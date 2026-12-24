@@ -107,7 +107,7 @@ func gitGraphScopeTests(_ t: T) throws {
   func revisions(_ scope: GitGraphScope, remotes: Bool = true, main: String? = "main") -> [String]? {
     GitGraph.logRevisions(scope: scope, includeRemotes: remotes, hasHead: true, mainBranch: main, refs: refs)
   }
-  t.eq(revisions(.all), ["--exclude=refs/stash", "--all", "HEAD"])
+  t.eq(revisions(.all), ["--exclude=refs/stash", "--exclude=refs/walrus/*", "--all", "HEAD"])
   t.eq(revisions(.all, remotes: false), ["--branches", "--tags", "refs/heads/main", "HEAD"])
   t.eq(
     revisions(.branch(name: "dev", isRemote: false)),
@@ -121,7 +121,7 @@ func gitGraphScopeTests(_ t: T) throws {
   t.eq(
     GitGraph.logRevisions(
       scope: .all, includeRemotes: false, hasHead: false, mainBranch: nil, refs: ["refs/remotes/origin/x"]),
-    ["--exclude=refs/stash", "--all"])
+    ["--exclude=refs/stash", "--exclude=refs/walrus/*", "--all"])
   t.eq(revisions(.branch(name: "--output=/tmp/x", isRemote: false)), nil)
 
   let raw = [

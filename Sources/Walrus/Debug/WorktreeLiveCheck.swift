@@ -150,6 +150,54 @@ enum WorktreeLiveCheck {
     if fm.fileExists(atPath: wt) { fail("the archived thread's folder is still there") }
     if !fm.fileExists(atPath: external) { fail("archiving removed a worktree Walrus didn't make") }
     if model.threads.count != 3 { fail("archiving lost a thread") }
+
+    // Archiving a chat takes its subagents' worktrees, and the branches that hold nothing of
+    // their own: one merged into the chat's branch goes (also when its worktree went earlier),
+    // one with unmerged work stays.
+    guard case .success(let chatTree) = Git.addWorktree(repo: repo, branch: "feat/chat", root: "sibling") else {
+      fail("couldn't make the chat's worktree")
+    }
+    let chat = ThreadInfo(
+      projectID: project.id, agent: "claude", title: "Chat", cwd: chatTree, branch: "feat/chat", isWorktree: true)
+    func spawn(_ name: String, root: String = "sibling") -> ThreadInfo {
+      guard case .success(let made) = Git.createSubagentWorktree(
+        parentCWD: chatTree, branch: "subagent/\(name)", root: root)
+      else { fail("couldn't make \(name)'s worktree") }
+      try? name.write(toFile: made.worktreePath + "/\(name).txt", atomically: true, encoding: .utf8)
+      git(made.worktreePath, ["add", "."])
+      git(made.worktreePath, ["commit", "-qm", name])
+      return ThreadInfo(
+        projectID: project.id, agent: "codex", title: name, cwd: made.cwd, branch: made.branch, isWorktree: true,
+        worktreePath: made.worktreePath, worktreeBaseSHA: made.baseSHA, worktreeBaselineSHA: made.baselineSHA,
+        parentThreadID: chat.id, subagentDepth: 1)
+    }
+    // `merged` was made under another worktree location, before the setting changed.
+    let merged = spawn("merged", root: base + "/old-location"), earlier = spawn("earlier"), unmerged = spawn("unmerged")
+    git(chatTree, ["merge", "-q", "--no-edit", "subagent/merged", "subagent/earlier"])
+    guard case .success = Git.removeWorktreeKeepingThreads(path: earlier.effectiveWorktreePath) else {
+      fail("couldn't remove a subagent's worktree")
+    }
+    model.threads += [chat, merged, earlier, unmerged]
+    model.missingWorktrees.insert(earlier.id)
+    model.archiveThread(chat)
+    let family = [chat, merged, earlier, unmerged]
+    wait("archiving the chat never finished") {
+      model.worktreeWork.isEmpty && family.allSatisfy { model.missingWorktrees.contains($0.id) }
+    }
+    if let left = family.first(where: { fm.fileExists(atPath: $0.effectiveWorktreePath) }) {
+      fail("\(left.title)'s worktree is still there")
+    }
+    let branches = Git.branches(repo).filter { $0.hasPrefix("subagent/") || $0 == "feat/chat" }.sorted()
+    if branches != ["feat/chat", "subagent/unmerged"] { fail("wrong branches left: \(branches)") }
+    let notices = model.notifications.items.filter { $0.title == "Unmerged subagent work in “Chat”" }
+    if notices.count != 1 || notices.first?.threadID != chat.id
+      || notices.first?.body.contains("subagent/unmerged") != true || notices.first?.body.contains("subagent/merged") != false
+    { fail("archiving didn't say once which subagent work isn't merged") }
+    // Restored, a cleaned-up subagent gets its worktree and branch back.
+    model.unarchiveThread(chat)
+    model.recreateWorktree(for: merged)
+    wait("the subagent's worktree never came back") { model.worktreeWork.isEmpty && !model.missingWorktrees.contains(merged.id) }
+    if read(merged.effectiveWorktreePath + "/merged.txt") != "merged" { fail("the subagent's work didn't come back") }
     try? fm.removeItem(atPath: base)
     print("ok worktree live")
   }

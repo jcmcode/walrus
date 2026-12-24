@@ -221,4 +221,5 @@ runSuites([
   ("codemap.broken", codeMapBrokenTests),
   ("codemap.files", codeMapFilesTests),
   ("codemap.live", codeMapLiveTests),
+  ("subagent-branch-cleanup", subagentBranchCleanupTests),
 ])
