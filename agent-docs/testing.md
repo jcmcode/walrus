@@ -33,7 +33,7 @@ Two more soaks run by name: `IslandSoak` fails if the island (with several sessi
 Logic that lives in the app target can't be reached by `walrus-tests`, so some snapshot areas also run headless checks against a real `AppModel` and print a result line. Read the output, not only the PNGs.
 
 - `ThreadNav`: unread markers, plus keyboard navigation and the read rules (`PASS` / `FAIL` lines).
-- `Composer`: runs `ComposerKeyChecks` with real key events (drafts, ⌘↑ / ⌘↓ history, ⇧Tab, inserts) and prints `composer keys: ok`.
+- `Composer`: runs `ComposerKeyChecks` with real key events (drafts, ⌘↑ / ⌘↓ history, ⇧Tab, inserts) and prints `composer keys: ok`. `FileDropChecks` drops files and a folder on a chat and a new chat, and prints `file drop: ok`.
 - `Chrome`: `FullScreenExitChecks` stages a full-screen exit that never finishes (the main window hidden, AppKit's screen-sized picture of it left behind) and prints `ok full-screen exit` once `FullScreenExitGuard` has cleaned it up. It never enters full screen.
 - `Diff` with `WALRUS_DIFF_LIVE=1`: drives a real `DiffModel` (refresh, branch review, per-hunk actions) in a throwaway repo and prints `ok diff live`.
 - `TerminalMode` with `WALRUS_TERMINAL_FOCUS_CHECK=1`: clicks and types between a chat, its drawer and a terminal beside it, and prints `terminal focus: ok`. Hit-test with `visibleBounds`, never `visibleRect` (unclipped since macOS 14).

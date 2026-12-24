@@ -797,6 +797,20 @@ final class AppModel {
     focusComposer(thread)
   }
 
+  /// Add what a paste or drop carried: files to the tray, folders to the text as paths. One
+  /// that came to nothing (an image that can't be read, a file already gone) beeps, so it
+  /// doesn't look like the drop missed.
+  func attach(_ dropped: DroppedContent, to thread: UUID) {
+    guard !dropped.isEmpty else {
+      if !Snapshots.isIsolatedRun { NSSound.beep() }
+      return
+    }
+    attach(dropped.attachments, to: thread)
+    if !dropped.folders.isEmpty, let cwd = threadInfo(for: thread)?.cwd {
+      insertIntoComposer(AttachmentStaging.folderMentions(dropped.folders, cwd: cwd), thread: thread)
+    }
+  }
+
   /// Take attachments back out of a thread's tray without sending them. Images that
   /// staging copied into the attachments folder are deleted; the user's own files aren't.
   func removeAttachments(_ removed: [Attachment], from thread: UUID) {
