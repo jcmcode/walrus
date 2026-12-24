@@ -65,10 +65,7 @@ public struct ThreadDeletion: Sendable {
   }
 
   public init(deletingThread id: UUID, from all: [ThreadInfo], projects: [Project]) {
-    threads = ThreadInfo.subtree(rootedAt: id, in: all)
-    let deleted = Set(threads.map(\.id))
-    retainedDirectories = all.filter { !deleted.contains($0.id) }.flatMap(\.protectedCheckoutDirectories) + projects.map(\.path)
-    worktreeCandidates = threads.filter(\.isWorktree)
+    self.init(deletingThreads: [id], from: all, projects: projects)
   }
 
   /// Several roots at once (Delete All Archived). A checkout two of them share has no survivor

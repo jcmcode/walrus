@@ -208,16 +208,6 @@ public enum ThreadStatus: String, Codable, Sendable {
   case working  // turn in progress
   case needsInput  // waiting on a permission decision
   case error
-
-  public var symbol: String {
-    switch self {
-    case .idle: "○"
-    case .starting: "◌"
-    case .working: "●"
-    case .needsInput: "◆"
-    case .error: "▲"
-    }
-  }
 }
 
 // MARK: - Transcript

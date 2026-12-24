@@ -45,12 +45,8 @@ package enum ThreadNavigation {
   /// that isn't a listed thread (a terminal pane, nothing at all) enters at the first row
   /// going forward and the last going back. Nil when there is nowhere else to go.
   package static func step(from current: UUID?, in order: [UUID], by offset: Int) -> UUID? {
-    guard !order.isEmpty, offset != 0 else { return nil }
-    guard let current, let index = order.firstIndex(of: current) else {
-      return offset > 0 ? order.first : order.last
-    }
-    let count = order.count
-    let next = order[((index + offset) % count + count) % count]
+    guard offset != 0 else { return nil }
+    let next = ProjectSpaces.cycle(from: current, order: order, by: offset)
     return next == current ? nil : next
   }
 
@@ -144,27 +140,17 @@ package enum NavigationGate {
   /// needs the main window to hold the keyboard with nothing over it: not a sheet, not the
   /// palette, not another window. And ⌃Tab is left to an editable text field that has the
   /// keyboard, except the composer.
-  package static func allows(_ action: Action, possible: Bool, from source: Source, state: State) -> Bool {
-    allows(action, from: source, state: state) { possible }
-  }
-
-  /// The same rule with `possible` worked out only when the window state would allow the
-  /// action at all. Working it out walks every thread, and a menu item asks on each
-  /// validation pass, usually while another window has the keyboard and the answer is no.
+  ///
+  /// `possible` is worked out only when the window state would allow the action at all: it
+  /// walks every thread, and a menu item asks on each validation pass, usually while another
+  /// window has the keyboard and the answer is no.
   package static func allows(
     _ action: Action, from source: Source, state: State, possible: () -> Bool
   ) -> Bool {
-    guard windowAllows(action, from: source, state: state) else { return false }
-    return possible()
-  }
-
-  /// The window half of the rule: who has the keyboard and what is over it.
-  package static func windowAllows(_ action: Action, from source: Source, state: State) -> Bool {
-    switch source {
-    case .palette: return true
-    case .shortcut:
+    if source == .shortcut {
       guard state.mainWindowKey, !state.sheetAttached, !state.paletteOpen else { return false }
-      return !(action == .cycleThreads && state.focus == .otherText)
+      if action == .cycleThreads && state.focus == .otherText { return false }
     }
+    return possible()
   }
 }

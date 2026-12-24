@@ -91,26 +91,26 @@ func threadNavigationTests(_ t: T) throws {
   // One rule for the menu items, the key monitor and the palette.
   typealias Gate = NavigationGate
   let front = Gate.State(mainWindowKey: true)
-  t.expect(Gate.allows(.attention, possible: true, from: .shortcut, state: front))
+  t.expect(Gate.allows(.attention, from: .shortcut, state: front) { true })
   // Nothing to do: the key is left alone (⌃Tab with one thread), from anywhere.
-  t.expect(!Gate.allows(.attention, possible: false, from: .shortcut, state: front))
-  t.expect(!Gate.allows(.attention, possible: false, from: .palette, state: front))
+  t.expect(!Gate.allows(.attention, from: .shortcut, state: front) { false })
+  t.expect(!Gate.allows(.attention, from: .palette, state: front) { false })
   // Another window has the keyboard, a sheet is up, or the palette is open.
-  t.expect(!Gate.allows(.attention, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: false)))
-  t.expect(!Gate.allows(.attention, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, sheetAttached: true)))
-  t.expect(!Gate.allows(.attention, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, paletteOpen: true)))
+  t.expect(!Gate.allows(.attention, from: .shortcut, state: Gate.State(mainWindowKey: false)) { true })
+  t.expect(!Gate.allows(.attention, from: .shortcut, state: Gate.State(mainWindowKey: true, sheetAttached: true)) { true })
+  t.expect(!Gate.allows(.attention, from: .shortcut, state: Gate.State(mainWindowKey: true, paletteOpen: true)) { true })
   // The palette's own entries run with the palette open.
-  t.expect(Gate.allows(.attention, possible: true, from: .palette, state: Gate.State(mainWindowKey: true, paletteOpen: true)))
+  t.expect(Gate.allows(.attention, from: .palette, state: Gate.State(mainWindowKey: true, paletteOpen: true)) { true })
   // ⌃Tab switches threads from the composer, and is left to any other text being edited.
   for focus in [Gate.Focus.composer, .other] {
-    t.expect(Gate.allows(.cycleThreads, possible: true, from: .shortcut, state: Gate.State(mainWindowKey: true, focus: focus)))
+    t.expect(Gate.allows(.cycleThreads, from: .shortcut, state: Gate.State(mainWindowKey: true, focus: focus)) { true })
   }
   let renaming = Gate.State(mainWindowKey: true, focus: .otherText)
-  t.expect(!Gate.allows(.cycleThreads, possible: true, from: .shortcut, state: renaming))
+  t.expect(!Gate.allows(.cycleThreads, from: .shortcut, state: renaming) { true })
   // Only ⌃Tab: the other chords mean nothing to a text field.
-  t.expect(Gate.allows(.attention, possible: true, from: .shortcut, state: renaming))
-  t.expect(Gate.allows(.cycleThreads, possible: true, from: .palette, state: renaming))
-  t.expect(!Gate.allows(.cycleThreads, possible: false, from: .shortcut, state: Gate.State(mainWindowKey: true, focus: .composer)))
+  t.expect(Gate.allows(.attention, from: .shortcut, state: renaming) { true })
+  t.expect(Gate.allows(.cycleThreads, from: .palette, state: renaming) { true })
+  t.expect(!Gate.allows(.cycleThreads, from: .shortcut, state: Gate.State(mainWindowKey: true, focus: .composer)) { false })
 
   // `possible` is worked out only when the window state would allow the action.
   var asked = 0

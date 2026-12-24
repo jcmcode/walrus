@@ -54,8 +54,8 @@ private func projectSpacesMigrationTests(_ t: T) throws {
   }
   // "docs" has no threads: no layout. Archived D and subagent E are never panes.
   t.eq(spaces.layout(for: P3).root, nil)
-  t.expect(!spaces.allThreadIDs.contains(D) && !spaces.allThreadIDs.contains(E))
-  t.eq(spaces.allThreadIDs, [A, B, C])
+  t.expect(!spaces.allPaneIDs.contains(D) && !spaces.allPaneIDs.contains(E))
+  t.eq(spaces.allPaneIDs, [A, B, C])
 
   // Saving writes the per-project map and keeps the legacy key for older builds.
   var saved = state
@@ -100,7 +100,7 @@ private func projectSpacesIsolationTests(_ t: T) {
   t.eq(spaces.active, q)
   t.eq(spaces.current.threadIDs, [x])
   t.eq(spaces.layout(for: p).threadIDs, [a, b])
-  t.eq(spaces.allThreadIDs, [a, b, x])  // background panes stay "visible" for the reaper
+  t.eq(spaces.allPaneIDs, [a, b, x])  // background panes stay "visible" for the reaper
 
   // Switching back restores the arrangement and the active pane.
   spaces.activate(p)
