@@ -1041,7 +1041,7 @@ func sessionHostQueueTests(_ t: T) throws {
       let (client, s, window) = try open()
       defer { try? client.quit() }
       t.eq(client.hostFeatures, Set(SessionHostFeature.all))
-      t.expect(s.hasUniquePromptIDs && s.hostLists(.uniquePromptIDs))
+      t.expect(s.hasUniquePromptIDs)
       s.send("sleep")
       t.expect(rig.wait { s.status == .working && s.turnStarted != nil }, "the mirror sees the turn's start")
       _ = rig.wait(0.3) { false }
@@ -1556,7 +1556,7 @@ func sessionHostQueueTests(_ t: T) throws {
       let (client, s, _) = try open(host: [])
       defer { try? client.quit() }
       t.eq(client.hostFeatures, [])
-      t.expect(!s.hasUniquePromptIDs && !s.hostLists(.uniquePromptIDs), "no deferred answers on an older host")
+      t.expect(!s.hasUniquePromptIDs, "no deferred answers on an older host")
       s.send("sleep")
       t.expect(rig.wait { s.status == .working })
       _ = rig.wait(0.3) { false }

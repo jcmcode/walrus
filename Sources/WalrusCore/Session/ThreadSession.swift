@@ -168,7 +168,9 @@ public class ThreadSession {
   /// The follow-up being steered into the running turn. Out of the queue but not yet known
   /// to be the agent's: a Stop or a lost connection before it is written puts it back
   /// with the queue (`dropQueue`, `resetConnection`).
-  private var steering: QueuedMessage?
+  private var steering: QueuedMessage? {
+    didSet { if steering == nil { steerWritten = false } }
+  }
   /// `steering` is on the writer, so the agent may have it whatever happens next.
   @ObservationIgnored private var steerWritten = false
   /// Bumped by every Stop this process applies (`cancelTurn`), including one the session
@@ -205,9 +207,6 @@ public class ThreadSession {
   /// answer held outside the session, such as a notification banner's, is safe to deliver
   /// late. False only for a session host from before that.
   public var hasUniquePromptIDs: Bool { true }
-  /// Whether whatever runs this session lists `feature`. An in-process session is this
-  /// build, which has them all.
-  package func hostLists(_ feature: SessionHostFeature) -> Bool { true }
   /// Nobody reads a subagent's or a hidden helper's composer, so theirs are dropped as before.
   private var returnsPrompts: Bool { returnsUnsentPrompts && !thread.isSubagent && !thread.isHidden }
   /// The prompt of the turn in flight (written to the agent or not yet).
@@ -216,7 +215,10 @@ public class ThreadSession {
   /// attachments were still being prepared).
   private var unsentActive: QueuedMessage? { turnActive && !promptSent ? activeMessage : nil }
   /// The prompt a failure interrupted, kept for `retry()`. Its bubble stays in the transcript.
-  @ObservationIgnored private var failedPrompt: QueuedMessage?
+  /// Without one there is nothing for `retryItemID` to offer.
+  @ObservationIgnored private var failedPrompt: QueuedMessage? {
+    didSet { if failedPrompt == nil, retryItemID != nil { retryItemID = nil } }
+  }
   /// The error row `retry()` answers: the view offers Retry under it while it is the last
   /// row. Nil when there is nothing to resend, and always nil from an older session host.
   public internal(set) var retryItemID: String?
@@ -446,10 +448,7 @@ public class ThreadSession {
 
   /// Send a user message. Starts the agent process / session lazily; messages
   /// sent while connecting or mid-turn are queued and sent in order.
-  public func send(_ text: String) { send(text, attachments: []) }
-
-  /// Send a user message with attached files / images.
-  public func send(_ text: String, attachments: [Attachment]) { submit(text, attachments: attachments, id: nil) }
+  public func send(_ text: String, attachments: [Attachment] = []) { submit(text, attachments: attachments, id: nil) }
 
   /// Whether `send(_:attachments:submission:)` is worth calling: the window then keeps the
   /// prompt in its outbox (`DraftStore`) until the session host says it queued it. Only a
@@ -524,7 +523,6 @@ public class ThreadSession {
     if needsConnect { connect() }  // before appending, so a load replay keeps this message
     // A new message supersedes the failed one: Retry would run that one after this, out of order.
     failedPrompt = nil
-    if retryItemID != nil { retryItemID = nil }
     var bubble = ChatItem(id: id ?? UUID().uuidString, kind: .user, text: trimmed,
       attachments: attachments.isEmpty ? nil : attachments)
     bubble.awaitingSend = true
@@ -580,7 +578,6 @@ public class ThreadSession {
     }
     if let failed = failedPrompt, failed.id == id, !failed.sent {
       failedPrompt = nil
-      retryItemID = nil
       removeBubbles([failed])
       flushItems()
       return true
@@ -666,7 +663,6 @@ public class ThreadSession {
     else { return }
     let msg = queue.remove(at: i)
     steering = msg
-    steerWritten = false
     // Out of the queue, so no longer hidden: placed where the agent will read it in the same
     // step, never shown back where it was queued.
     moveToEnd(msg.id)
@@ -678,25 +674,11 @@ public class ThreadSession {
       guard let encoder = a.promptEncoder else { return self.unsteer(msg, stops) }
       // As for a turn: a file that is gone (or a mount that doesn't answer) is never sent
       // as a dead link. Checked again just before the write.
-      if await self.steerFilesGone(msg) {
-        guard current() else { return }
-        return self.unsteer(msg, stops, note: "an attachment can't be found")
-      }
+      var missing = await self.missingFiles(msg)
       guard current() else { return }
-      let request: RPCConnection.PreparedRequest
-      let digests: [Data]?
-      if msg.attachments.isEmpty {
-        request = encoder.encodeSteer(sid, blocks: [["type": "text", "text": .string(msg.text)]])
-        digests = nil
-      } else {
-        let caps = a.promptCapabilities
-        let name = a.agentInfo?["name"]?.string
-        (request, digests) = await Task.detached(priority: .userInitiated) {
-          let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
-          return (encoder.encodeSteer(sid, blocks: blocks), PromptReplay.digests(blocks, agentName: name))
-        }.value
-        guard current() else { return }
-      }
+      if !missing.isEmpty { return self.unsteer(msg, stops, note: "an attachment can't be found") }
+      let (request, digests) = await self.prepare(msg, for: a) { encoder.encodeSteer(sid, blocks: $0) }
+      guard current() else { return }
       // Below anything streamed while its files were read, then on disk as being handed
       // over before it is, as a turn's prompt is.
       self.moveToEnd(msg.id)
@@ -705,11 +687,9 @@ public class ThreadSession {
         guard current() else { return }
         guard written else { return self.unsteer(msg, stops, note: "the transcript couldn't be saved") }
       }
-      if await self.steerFilesGone(msg) {
-        guard current() else { return }
-        return self.unsteer(msg, stops, note: "an attachment can't be found")
-      }
+      missing = await self.missingFiles(msg)
       guard current() else { return }
+      if !missing.isEmpty { return self.unsteer(msg, stops, note: "an attachment can't be found") }
       let sent = a.send(request)
       guard sent.accepted else { return self.unsteer(msg, stops) }
       self.steerWritten = true
@@ -720,7 +700,6 @@ public class ThreadSession {
         switch outcome {
         case .injected:
           self.steering = nil
-          self.steerWritten = false
           self.markWritten(msg.id)
           self.reducer.breakMerge()
           self.pump()
@@ -738,18 +717,33 @@ public class ThreadSession {
         // The connection failed after the write: shown as sent, as a turn's prompt is.
         guard current() else { return }
         self.steering = nil
-        self.steerWritten = false
         self.markWritten(msg.id)
       }
     }
   }
 
-  /// Whether `msg` names a file that can't be read now (`DraftStore.probeAvailable`, which
-  /// is bounded, so a stalled mount counts as missing).
-  private func steerFilesGone(_ msg: QueuedMessage) async -> Bool {
-    guard !msg.attachments.isEmpty else { return false }
-    guard let found = await DraftStore.probeAvailable(msg.attachments) else { return true }
-    return found.contains(false)
+  /// `msg`'s files that can't be read now, checked off the main actor
+  /// (`DraftStore.probeAvailable`, bounded, so a stalled mount can't freeze the sessions). A
+  /// check that doesn't answer counts them all as missing.
+  private func missingFiles(_ msg: QueuedMessage) async -> [Attachment] {
+    guard !msg.attachments.isEmpty else { return [] }  // without leaving the main actor
+    guard let found = await DraftStore.probeAvailable(msg.attachments) else { return msg.attachments }
+    return zip(msg.attachments, found).filter { !$0.1 }.map(\.0)
+  }
+
+  /// `msg`'s prompt as the request `encode` makes of its blocks, and its attachments'
+  /// fingerprints. Reading and encoding attachments is slow: off the main thread, so the
+  /// caller checks for a Stop meanwhile, which withdraws the prompt before it is written.
+  private func prepare(
+    _ msg: QueuedMessage, for a: ACPAgent, encode: @escaping @Sendable ([JSON]) -> RPCConnection.PreparedRequest
+  ) async -> (RPCConnection.PreparedRequest, digests: [Data]?) {
+    if msg.attachments.isEmpty { return (encode([["type": "text", "text": .string(msg.text)]]), nil) }
+    let caps = a.promptCapabilities
+    let name = a.agentInfo?["name"]?.string
+    return await Task.detached(priority: .userInitiated) {
+      let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
+      return (encode(blocks), PromptReplay.digests(blocks, agentName: name))
+    }.value
   }
 
   /// A steer the agent didn't take. After a Stop (`stops` is out of date) it goes back to
@@ -759,7 +753,6 @@ public class ThreadSession {
   private func unsteer(_ msg: QueuedMessage, _ stops: Int, note: String? = nil) {
     guard steering?.id == msg.id else { return }
     steering = nil
-    steerWritten = false
     markDispatched(msg.id, false)
     if stops != cancels {
       let after = queue
@@ -921,11 +914,6 @@ public class ThreadSession {
     }
   }
 
-  /// Queued prompts dropped the old way (bubbles kept, as cancelled) no longer wait.
-  private func settleKept(_ ids: [String]) {
-    for id in ids { markWritten(id) }
-  }
-
   /// Snapshots only: a waiting queue and a failed turn, without starting an agent.
   package func stageForSnapshot(queued texts: [String], failed: (prompt: String, error: String)? = nil) {
     if let failed {
@@ -958,7 +946,6 @@ public class ThreadSession {
       !checkoutChanging(thread.cwd)
     else { return }
     failedPrompt = nil
-    retryItemID = nil
     let needsConnect = agent == nil && connectTask == nil
     if needsConnect { connect() }
     msg.isRetry = true
@@ -981,16 +968,16 @@ public class ThreadSession {
     let unsent = ((first.map { [$0] } ?? []) + steered + queue).filter { !$0.isRetry }
     queue.removeAll()
     guard !unsent.isEmpty else { return }
-    guard !thread.isSubagent, !thread.isHidden else { return settleKept(unsent.map(\.id)) }
-    if returnsUnsentPrompts {
+    if returnsPrompts {
       removeBubbles(unsent)
       onPromptsReturned?(thread, unsent.map(\.returned))
-    } else if marksUnsentPrompts {
+    } else if marksUnsentPrompts, !thread.isSubagent, !thread.isHidden {
       // Still in the transcript, but under a line that says the agent never got them.
       removeBubbles(unsent)
       putBack(unsent.map(\.returned))
     } else {
-      settleKept(unsent.map(\.id))
+      // Dropped the old way: bubbles kept, as cancelled, and no longer waiting.
+      for msg in unsent { markWritten(msg.id) }
     }
   }
 
@@ -1013,7 +1000,6 @@ public class ThreadSession {
     var failed = active
     // An earlier failure's prompt is not what this error interrupted.
     failedPrompt = nil
-    if retryItemID != nil { retryItemID = nil }
     if clearingQueue {
       if failed == nil, returnsPrompts, !queue.isEmpty { failed = queue.removeFirst() }
       dropQueue()
@@ -1043,7 +1029,7 @@ public class ThreadSession {
         // The agent never got this one either, so it goes back with the queue.
         dropQueue(first: returnsPrompts ? activeMessage : nil)
         // Kept as a bubble, cancelled, where nothing takes it back.
-        if !returnsPrompts, let kept = activeMessage { settleKept([kept.id]) }
+        if !returnsPrompts, let kept = activeMessage { markWritten(kept.id) }
         activeMessage = nil
       }
       // The turn can run on for a while after Stop: save the transcript without the
@@ -1402,7 +1388,6 @@ public class ThreadSession {
     a?.stop()
     dropQueue(first: unsent)
     failedPrompt = nil
-    if retryItemID != nil { retryItemID = nil }
     if status != .error { setStatus(.idle) }
     flushItems()
   }
@@ -1475,8 +1460,6 @@ public class ThreadSession {
     guard canSwitchAgent, newSpec.id != thread.agent else { return false }
     let from = spec
     shutdown()
-    failedPrompt = nil
-    if retryItemID != nil { retryItemID = nil }
     var note = AgentSwitchNote(from: from.id, fromName: from.name, to: newSpec.id, toName: newSpec.name)
     // Switching again before anything was sent: the newest switch is the one that counts,
     // and the context still runs up to the first one, which never went out.
@@ -1602,9 +1585,9 @@ public class ThreadSession {
     isConnected = false
     steeringSupported = false
     if let s = steering {
+      let written = steerWritten
       steering = nil
-      defer { steerWritten = false }
-      if steerWritten {
+      if written {
         // The agent may have taken it before the connection went: shown as sent, like a
         // turn's prompt.
         markWritten(s.id)
@@ -2035,7 +2018,6 @@ public class ThreadSession {
     turnDropped = false
     activeMessage = msg
     failedPrompt = nil
-    if retryItemID != nil { retryItemID = nil }
     turnStarted = Date()
     lastError = nil
     flushStream()
@@ -2051,8 +2033,6 @@ public class ThreadSession {
       do {
         if await self.filesGone(msg, gen, a) { return }
         guard let encoder = a.promptEncoder else { throw RPCConnection.Failure.notRunning }
-        let request: RPCConnection.PreparedRequest
-        let digests: [Data]?
         var context: AgentHandoff.Context?
         if let handoff {
           // Bounded, but it walks the whole transcript: off the main thread.
@@ -2064,20 +2044,8 @@ public class ThreadSession {
         // The handoff is its own block ahead of the user's. Replays strip it again
         // (`AgentHandoff.strip`), so fingerprints cover only the user's blocks.
         let lead: [JSON] = context.map { [["type": "text", "text": .string($0.text + "\n\n")]] } ?? []
-        if msg.attachments.isEmpty {
-          request = encoder.encode(sid, blocks: lead + [["type": "text", "text": .string(msg.text)]])
-          digests = nil
-        } else {
-          // Reading and encoding attachments is slow: off the main thread, and a Stop
-          // meanwhile withdraws the prompt before it is written.
-          let caps = a.promptCapabilities
-          let name = a.agentInfo?["name"]?.string
-          (request, digests) = await Task.detached(priority: .userInitiated) {
-            let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
-            return (encoder.encode(sid, blocks: lead + blocks), PromptReplay.digests(blocks, agentName: name))
-          }.value
-          if self.turnStopped(gen, a) { return }
-        }
+        let (request, digests) = await self.prepare(msg, for: a) { encoder.encode(sid, blocks: lead + $0) }
+        if self.turnStopped(gen, a) { return }
         // On disk as being handed over before it is: a crash from here on leaves a row a
         // later replay can confirm, not one that says the agent never got it.
         if self.markDispatched(msg.id, true, digests: digests), let saved = self.itemsSaved {
@@ -2128,15 +2096,11 @@ public class ThreadSession {
     return true
   }
 
-  /// Checks `msg`'s files off the main actor (`DraftStore.probeAvailable`, bounded, so a
-  /// stalled mount can't freeze the sessions); a check that doesn't answer counts as
-  /// missing. True when the turn stops here: the files are gone (the prompt is refused,
+  /// True when the turn stops here: some of `msg`'s files are missing (the prompt is refused,
   /// see `refuseBeforeSend`), it was stopped meanwhile, or the connection was replaced.
   private func filesGone(_ msg: QueuedMessage, _ gen: Int, _ a: ACPAgent) async -> Bool {
-    guard !msg.attachments.isEmpty else { return false }
-    let found = await DraftStore.probeAvailable(msg.attachments)
+    let missing = await missingFiles(msg)
     if turnStopped(gen, a) { return true }
-    let missing = found.map { zip(msg.attachments, $0).filter { !$0.1 }.map(\.0) } ?? msg.attachments
     guard !missing.isEmpty else { return false }
     let names = missing.map(\.name).joined(separator: ", ")
     refuseBeforeSend(msg, reason: "\(names) can't be found. Reconnect its volume, or remove it to send without it.")
@@ -2704,8 +2668,7 @@ public class ThreadSession {
     }
     guard !change.edits.isEmpty else { return }
     withMutation(keyPath: \.items) {
-      for i in change.edits.keys.sorted() {
-        guard let item = change.edits[i] else { continue }
+      for (i, item) in change.edits.sorted(by: { $0.key < $1.key }) {
         if i < rows.count {
           reducer.replacePresentationItem(item, at: i)
           updateRow(item, at: i)
