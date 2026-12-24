@@ -351,6 +351,51 @@ func skillRetireTests(_ t: T) throws {
   }
 }
 
+/// Quitting waits for the choice, not for the scan in front of it.
+func skillQuitTests(_ t: T) throws {
+  try withDirectory("quit") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    let row = try f.refresh()
+    let work = SkillWork(), release = DispatchSemaphore(value: 0)
+    let store = f.store
+    work.scan { release.wait() }
+    work.change { try? store.choose(row, scope: nil) }
+    let start = Date()
+    t.expect(work.finishChanges(within: 3))
+    t.expect(Date().timeIntervalSince(start) < 2)
+    // What the next launch reads.
+    t.expect(!f.fm.fileExists(atPath: f.original.path))
+    let next = SkillStore(directory: f.store.directory)
+    t.expect(try next.refresh(projects: [f.project], threads: [])[f.project.id]?.contains { $0.source == nil } != true)
+    t.expect(!f.has(f.repo, copyPath))
+    release.signal()
+    // A change that can't finish doesn't hold up quitting.
+    work.change { release.wait() }
+    t.expect(!work.finishChanges(within: 0.05))
+    release.signal()
+  }
+  // A scan that began before the change must not undo it.
+  try withDirectory("overlap") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    let work = SkillWork(), store = f.store, projects = [f.project, f.second]
+    let done = DispatchSemaphore(value: 0)
+    let extra = base.appendingPathComponent("extra.md")
+    for i in 0..<12 {
+      try skillWrite(extra, skillMarkdown("extra-\(i)"))
+      let item = try SkillImport(url: extra)
+      work.scan { _ = try? store.refresh(projects: projects, threads: []); done.signal() }
+      work.change { try? store.add(item, to: projects[1].id) }
+      t.expect(work.finishChanges(within: 5))
+      done.wait()
+    }
+    let rows = try store.refresh(projects: projects, threads: [])[f.second.id] ?? []
+    t.eq(rows.filter { $0.name.hasPrefix("extra-") && $0.scope?.enabled(f.second.id) == true }.count, 12)
+  }
+}
+
 func skillDowngradeTests(_ t: T) throws {
   try withDirectory("downgrade") { base in
     let fm = FileManager.default
