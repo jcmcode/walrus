@@ -176,15 +176,24 @@ private var bridgeEnvironment = ProcessInfo.processInfo.environment
 // Bundle creation and installation run before an agent session or its bridge exists.
 do {
   let args = Array(CommandLine.arguments.dropFirst())
-  if args.count == 2, args[0] == "--shared-mcp" {
+  if args.first == "--shared-mcp" {
+    var directory = Paths.supportDir
+    if args.count != 2 {
+      #if DEBUG
+      guard args.count == 4, args[2] == "--test-support-dir", args[3].hasPrefix("/") else { exit(1) }
+      directory = URL(fileURLWithPath: args[3], isDirectory: true)
+      #else
+      exit(1)
+      #endif
+    }
     guard let id = UUID(uuidString: args[1]),
-      let servers = try? SharedMCPStore(directory: Paths.supportDir).load(),
+      let servers = try? SharedMCPStore(directory: directory).read().servers,
       let server = servers.first(where: { $0.id == id }) else { exit(1) }
     if !server.isHTTP { try server.execute() }
     runHTTPServer(server)
   }
-  if args.count == 2, args[0] == "--codex-bridge" {
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: args[1])),
+  if args.first == "--codex-bridge" {
+    guard args.count == 2, args[1].hasPrefix("/"), let data = try? PrivateMCPFile.read(URL(fileURLWithPath: args[1])),
       let env = try? JSON.parse(data), let socket = env["WALRUS_BRIDGE_SOCK"]?.string,
       let token = env["WALRUS_BRIDGE_TOKEN"]?.string else { exit(1) }
     bridgeEnvironment = ["WALRUS_BRIDGE_SOCK": socket, "WALRUS_BRIDGE_TOKEN": token]

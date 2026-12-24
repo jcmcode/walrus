@@ -414,14 +414,16 @@ public final class SessionHostClient {
   }
 
   /// Queued like a control, so it sees the index and deletions issued before it.
-  public func tui(_ command: String, thread: ThreadInfo) async throws -> String {
+  public func tui(_ command: String, thread: ThreadInfo, report: (MCPLaunch) -> Void = { _ in }) async throws -> String {
     let params: [String: JSON] = ["command": .string(command), "thread": try .packet(thread),
-      "requireExisting": true]
-    return try await withCheckedThrowingContinuation { done in
+      "requireExisting": true, "reportMCP": true]
+    let reply: JSON = try await withCheckedThrowingContinuation { done in
       channel.submit("host/tui", params: params, timeout: Self.controlTimeout, decode: { $0 }) { result in
-        done.resume(with: result.map { $0.string ?? command })
+        done.resume(with: result)
       }
     }
+    if let launch = try? reply["mcp"]?.unpack(MCPLaunch.self) { report(launch) }
+    return reply["command"]?.string ?? reply.string ?? command
   }
 
   /// Synchronous for computed properties. It reads nothing a control could change, so it uses

@@ -624,7 +624,12 @@ final class SessionHost: SubagentHost {
       } else {
         threads[thread.id] = sessions[thread.id]?.thread ?? thread
       }
-      return .string(coordinator.tuiLaunchCommand(baseCommand: base, spec: resolvedSpec(thread.agent), thread: thread))
+      var launch: MCPLaunch?
+      let command = coordinator.tuiLaunchCommand(baseCommand: base, spec: resolvedSpec(thread.agent), thread: thread) {
+        launch = $0
+      }
+      guard p["reportMCP"]?.bool == true, let launch else { return .string(command) }
+      return ["command": .string(command), "mcp": try .packet(launch)]
     case "host/browserNext":
       // The GUI long-polls for browser calls; nil tells it to poll again.
       let wait = min(max(p["wait"]?.double ?? 25, 1), 60)

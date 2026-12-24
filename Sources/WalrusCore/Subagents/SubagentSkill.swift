@@ -146,13 +146,13 @@ public enum SubagentSkill {
     baseDir: URL, entries: [String: JSON] = [:]
   ) throws -> URL {
     let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
+    try PrivateMCPFile.prepare(sessionDir)
     let pluginDir = sessionDir.appendingPathComponent("claude-plugin")
     let manifestDir = pluginDir.appendingPathComponent(".claude-plugin")
     let skillDir = pluginDir.appendingPathComponent("skills/\(skillName)")
     let fm = FileManager.default
     try fm.createDirectory(at: manifestDir, withIntermediateDirectories: true)
     try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
-    chmod(sessionDir.path, 0o700)
 
     let manifest: JSON = [
       "name": "walrus",
@@ -178,12 +178,12 @@ public enum SubagentSkill {
     baseDir: URL, entries: [String: JSON] = [:]
   ) throws -> URL {
     let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
+    try PrivateMCPFile.prepare(sessionDir)
     let rootDir = sessionDir.appendingPathComponent("agy-workspace")
     let pluginDir = rootDir.appendingPathComponent(".agents/plugins/walrus")
     let skillDir = pluginDir.appendingPathComponent("skills/\(skillName)")
     let fm = FileManager.default
     try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
-    chmod(sessionDir.path, 0o700)
 
     let manifest: JSON = ["name": "walrus"]
     try writeSecretFile(manifest.pretty, to: pluginDir.appendingPathComponent("plugin.json"), secret: false)
@@ -216,7 +216,7 @@ public enum SubagentSkill {
   /// including for Walrus's own per-thread bridge credential.
   package static func codexConfigFlags(
     threadID: UUID, socketPath: String, token: String?, helperExecutable: String,
-    baseDir: URL, servers: [SharedMCPServer]
+    baseDir: URL, servers: [SharedMCPServer], store: SharedMCPStore? = nil
   ) throws -> [String] {
     var flags: [String] = []
     func add(_ name: String, _ args: [String]) {
@@ -226,13 +226,13 @@ public enum SubagentSkill {
     }
     if let token {
       let dir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
-      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      try PrivateMCPFile.prepare(dir)
       let file = dir.appendingPathComponent("codex-bridge.json")
       let env: JSON = ["WALRUS_BRIDGE_SOCK": .string(socketPath), "WALRUS_BRIDGE_TOKEN": .string(token)]
       try writeSecretFile(env.compact, to: file, secret: true)
-      add("walrus", ["--codex-bridge", file.path])
+      add("walrus_\(threadID.uuidString.prefix(8).lowercased())", ["--codex-bridge", file.path])
     }
-    for server in servers { add(server.name, server.helperArgs()) }
+    for server in servers { add(server.agentKey, server.helperArgs(store: store)) }
     return flags
   }
 
@@ -317,8 +317,9 @@ public enum SubagentSkill {
 
   private static func writeSecretFile(_ content: String, to url: URL, secret: Bool) throws {
     let data = Data(content.utf8)
-    if (try? Data(contentsOf: url)) != data { try data.write(to: url, options: .atomic) }
-    if secret { chmod(url.path, 0o600) }
+    if secret {
+      if (try? PrivateMCPFile.read(url)) != data { try PrivateMCPFile.write(data, to: url) }
+    } else if (try? Data(contentsOf: url)) != data { try data.write(to: url, options: .atomic) }
   }
 
   static func tomlString(_ s: String) -> String {

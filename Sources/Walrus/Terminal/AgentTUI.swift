@@ -59,18 +59,19 @@ enum OpenInTerminal {
   /// Resolve the displayed command and its private bridge flags once, when a terminal launches.
   static func launchCommand(for session: ThreadSession, model: AppModel) async -> TerminalLaunch {
     let thread = session.thread, spec = session.spec
-    model.sharedMCP.terminalChanges.remove(thread.id)
     let prompt = AgentTUIState.shared.initialPrompt[thread.id]
     let base = await Task.detached(priority: .userInitiated) {
       command(for: thread, spec: spec, initialPrompt: prompt) { ClaudeSessions.exists(id: $0, cwd: $1) }
     }.value
     var launch = base
     if !Task.isCancelled {
+      var revision: MCPLaunch?
       if let host = model.sessionHost {
-        launch = (try? await host.tui(base, thread: thread)) ?? base
+        launch = (try? await host.tui(base, thread: thread) { revision = $0 }) ?? base
       } else {
-        launch = model.subagentCoordinator.tuiLaunchCommand(baseCommand: base, spec: spec, thread: thread)
+        launch = model.subagentCoordinator.tuiLaunchCommand(baseCommand: base, spec: spec, thread: thread) { revision = $0 }
       }
+      model.sharedMCP.terminalLaunches[thread.id] = revision ?? MCPLaunch(ids: [])
     }
     // Like chat agents (ACPAgent), the TUI gets the `open` shim and is marked as an agent, so
     // nothing it opens or launches takes the user's focus. Codex rebuilds PATH in a login

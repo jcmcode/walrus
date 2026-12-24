@@ -230,19 +230,17 @@ public final class SubagentCoordinator {
 
   package func mcpServers(for thread: ThreadInfo, capabilities: JSON?, report: (MCPLaunch) -> Void) -> [JSON] {
     guard !thread.isHidden else { return [] }
-    let servers = try? sharedMCP?.load().filter { $0.applies(to: thread) }
+    let list = try? sharedMCP?.read()
     let helper = resolvedHelperPath
     var result: [JSON] = []
     if let host, bridge.isRunning, offersTools(to: thread, config: host.config), let helper {
       result.append(bridge.mcpServerConfig(for: thread.id, depth: thread.subagentDepth ?? 0, helperExecutable: helper))
     }
-    var launch = MCPLaunch(ids: [], unsupported: [], unavailable: sharedMCP != nil && servers == nil)
-    for server in servers ?? [] {
+    var launch = MCPLaunch(ids: [], unavailable: sharedMCP != nil && list == nil)
+    for server in list?.servers ?? [] where server.applies(to: thread) {
       launch.ids.append(server.id)
-      if server.isHTTP && capabilities?["http"]?.bool != true {
-        launch.unsupported.append(server.name)
-      } else if let helper {
-        result.append(server.entry(helper: helper, acp: true))
+      if let helper {
+        result.append(server.entry(helper: helper, acp: true, http: capabilities?["http"]?.bool == true, store: sharedMCP))
       } else {
         launch.unavailable = true
       }
@@ -279,27 +277,42 @@ public final class SubagentCoordinator {
 
   /// Augment a Terminal UI launch command (`claude`, `codex`, `agy`) with per-session
   /// Walrus MCP + `walrus-subagents` skill injection without touching global agent configs.
-  public func tuiLaunchCommand(baseCommand: String, spec: AgentSpec, thread: ThreadInfo) -> String {
-    guard !thread.isHidden, let helper = resolvedHelperPath,
-      let cliKind = Self.detectCLIKind(baseCommand: baseCommand, spec: spec) else { return baseCommand }
-    let servers = (try? sharedMCP?.load().filter { $0.applies(to: thread) }) ?? []
+  public func tuiLaunchCommand(baseCommand: String, spec: AgentSpec, thread: ThreadInfo,
+    report: (MCPLaunch) -> Void = { _ in }) -> String {
+    guard !thread.isHidden, let cliKind = Self.detectCLIKind(baseCommand: baseCommand, spec: spec) else { return baseCommand }
+    let list = try? sharedMCP?.read()
+    let servers = list?.servers.filter { $0.applies(to: thread) } ?? []
+    var launch = MCPLaunch(ids: servers.map(\.id), unavailable: sharedMCP != nil && list == nil)
+    defer { report(launch) }
+    guard let helper = resolvedHelperPath else {
+      launch.unavailable = launch.unavailable || !servers.isEmpty
+      return baseCommand
+    }
     let tools = bridge.isRunning && host.map { offersTools(to: thread, config: $0.config) } == true
     guard tools || !servers.isEmpty else { return baseCommand }
     let token = tools ? bridge.register(threadID: thread.id, depth: thread.subagentDepth ?? 0) : nil
-    let entries = Dictionary(uniqueKeysWithValues: servers.map { ($0.name, $0.entry(helper: helper, acp: false)) })
+    var entries: [String: JSON] = [:]
+    for server in servers {
+      // Claude already namespaces plugin entries as plugin:walrus:<name>.
+      entries[cliKind == .claude ? server.name : server.agentKey] = server.entry(helper: helper, acp: false, store: sharedMCP)
+    }
+    func failed() -> String {
+      if !servers.isEmpty { launch.unavailable = true }
+      return baseCommand
+    }
     switch cliKind {
     case .claude:
       guard
         let pluginDir = try? SubagentSkill.stageClaudePlugin(
           threadID: thread.id, socketPath: bridge.socketPath, token: token,
           helperExecutable: helper, baseDir: stagingBaseDir, entries: entries)
-      else { return baseCommand }
+      else { return failed() }
       return Self.insertAfterFirstToken("--plugin-dir " + Shell.quote(pluginDir.path), in: baseCommand)
 
     case .codex:
       guard let flags = try? SubagentSkill.codexConfigFlags(
         threadID: thread.id, socketPath: bridge.socketPath, token: token, helperExecutable: helper,
-        baseDir: stagingBaseDir, servers: servers) else { return baseCommand }
+        baseDir: stagingBaseDir, servers: servers, store: sharedMCP) else { return failed() }
       return Self.insertAfterFirstToken(flags.map(Shell.quote).joined(separator: " "), in: baseCommand)
 
     case .agy:
@@ -307,7 +320,7 @@ public final class SubagentCoordinator {
         let rootDir = try? SubagentSkill.stageAgyPlugin(
           threadID: thread.id, socketPath: bridge.socketPath, token: token,
           helperExecutable: helper, baseDir: stagingBaseDir, entries: entries)
-      else { return baseCommand }
+      else { return failed() }
       return Self.insertAfterFirstToken("--add-dir " + Shell.quote(rootDir.path), in: baseCommand)
     }
   }

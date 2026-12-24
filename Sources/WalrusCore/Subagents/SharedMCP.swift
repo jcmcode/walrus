@@ -79,7 +79,8 @@ package struct SharedMCPServer: Codable, Equatable, Identifiable, Sendable {
         guard let address = endpoint.string, !address.isEmpty, item["command"] == nil,
           item["args"] == nil, item["env"] == nil else { throw invalid }
         guard type == nil || ["http", "streamable-http", "streamablehttp"].contains(type) else {
-          throw MCPProblem("Use a Streamable HTTP URL. Legacy SSE servers aren’t supported.")
+          throw MCPProblem(type == "sse" ? "Legacy SSE servers aren’t supported. Use a Streamable HTTP URL."
+            : "Unknown URL server type. Use “http” for Streamable HTTP.")
         }
         server.url = address
         fields = item["headers"]
@@ -113,14 +114,24 @@ package struct SharedMCPServer: Codable, Equatable, Identifiable, Sendable {
     return servers
   }
 
+  private func conflicts(with other: Self) -> Bool {
+    name.lowercased() == other.name.lowercased() && (project == nil || other.project == nil || project == other.project)
+  }
+
+  fileprivate func check(against others: [Self], projects: [Project] = []) throws {
+    try validate()
+    if let other = others.first(where: { conflicts(with: $0) }) {
+      let scope = other.project.map { id in projects.first { $0.id == id }?.name ?? "project \(id)" } ?? "All Projects"
+      throw MCPProblem("“\(other.name)” already exists in \(scope). Choose another name.")
+    }
+    if others.contains(where: { $0.id == id }) { throw MCPProblem("Duplicate server ID.") }
+  }
+
   package static func validate(_ servers: [Self]) throws {
-    var names = Set<String>()
-    var ids = Set<UUID>()
+    var checked: [Self] = []
     for server in servers {
-      try server.validate()
-      guard names.insert(server.name.lowercased()).inserted, ids.insert(server.id).inserted else {
-        throw MCPProblem("A server with this name already exists. Choose a different name.")
-      }
+      try server.check(against: checked)
+      checked.append(server)
     }
   }
 }
@@ -137,25 +148,41 @@ package struct SharedMCPStore: Sendable {
   package let file: URL
   package init(directory: URL) { file = directory.appendingPathComponent("mcp-servers.json") }
 
-  package func load() throws -> [SharedMCPServer] {
-    let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-    if fd == -1 && errno == ENOENT { return [] }
+  /// Keep working entries usable, but never write a partial list over a damaged file.
+  package func read() throws -> (servers: [SharedMCPServer], warning: String?) {
     let problem = MCPProblem("Can’t read mcp-servers.json. Check the file and its permissions (0600).")
-    guard fd >= 0 else { throw problem }
-    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    defer { try? handle.close() }
-    var info = stat()
-    guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
-      info.st_mode & 0o777 == 0o600, let data = try? handle.readToEnd(),
-      let servers = try? JSONDecoder().decode([SharedMCPServer].self, from: data),
-      (try? SharedMCPServer.validate(servers)) != nil else { throw problem }
-    return servers
+    let data: Data
+    do {
+      guard let bytes = try PrivateMCPFile.read(file) else { return ([], nil) }
+      data = bytes
+    } catch { throw problem }
+    guard let entries = (try? JSON.parse(data))?.array else { throw problem }
+    var valid: [SharedMCPServer] = []
+    var invalid: [String] = []
+    for (index, entry) in entries.enumerated() {
+      do {
+        let server = try JSONDecoder().decode(SharedMCPServer.self, from: entry.data())
+        try server.check(against: valid)
+        valid.append(server)
+      } catch {
+        let name = entry["name"]?.string ?? ""
+        invalid.append(name.isEmpty ? "#\(index + 1)" : "“\(name.prefix(64))”")
+      }
+    }
+    return (valid, invalid.isEmpty ? nil : "Check \(invalid.joined(separator: ", ")) in mcp-servers.json, then reload.")
+  }
+
+  package func load() throws -> [SharedMCPServer] {
+    let list = try read()
+    if let warning = list.warning { throw MCPProblem(warning) }
+    return list.servers
   }
 
   /// Changing the command or its secrets invalidates outstanding helper IDs.
   /// A project switch, on the other hand, shouldn't affect other projects.
   package func replacing(_ old: SharedMCPServer?, with server: SharedMCPServer?,
-    in current: [SharedMCPServer]) throws -> [SharedMCPServer] {
+    in current: [SharedMCPServer], projects: [Project] = []) throws -> [SharedMCPServer] {
+    try server?.check(against: current.filter { $0 != old }, projects: projects)
     var updated = current
     if let old {
       guard let index = current.firstIndex(of: old) else { throw MCPProblem("This server has changed.") }
@@ -179,7 +206,7 @@ package struct SharedMCPStore: Sendable {
 
   private func save(_ updated: [SharedMCPServer], replacing current: [SharedMCPServer]) throws {
     guard try load() == current else {
-      throw MCPProblem("Servers changed in another window. Reopen Walrus before saving.")
+      throw MCPProblem("Servers changed in another window. Reload MCP Servers before saving.")
     }
     try save(updated)
   }
@@ -189,47 +216,121 @@ package struct SharedMCPStore: Sendable {
     do {
       let dir = file.deletingLastPathComponent()
       try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-      let tmp = dir.appendingPathComponent(".mcp-\(UUID())")
-      let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-      guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
-      defer { unlink(tmp.path) }
-      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-      try handle.write(contentsOf: JSONEncoder().encode(servers))
-      try handle.close()
-      guard rename(tmp.path, file.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+      try PrivateMCPFile.write(JSONEncoder().encode(servers), to: file)
     } catch { throw MCPProblem("Can’t save mcp-servers.json in Walrus’s support folder.") }
   }
 }
 
+package enum PrivateMCPFile {
+  package static func read(_ file: URL) throws -> Data? {
+    let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    if fd == -1 && errno == ENOENT { return nil }
+    let problem = MCPProblem("Can’t read private file.")
+    guard fd >= 0 else { throw problem }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? handle.close() }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
+      info.st_mode & 0o777 == 0o600, let data = try? handle.readToEnd() else { throw problem }
+    return data
+  }
+
+  static func write(_ data: Data, to file: URL) throws {
+    let dir = file.deletingLastPathComponent()
+    let tmp = dir.appendingPathComponent(".mcp-\(UUID())")
+    let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    defer { unlink(tmp.path) }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    guard fchmod(fd, 0o600) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    try handle.write(contentsOf: data)
+    try handle.close()
+    guard rename(tmp.path, file.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+  }
+
+  static func prepare(_ dir: URL) throws {
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let fd = open(dir.path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    defer { close(fd) }
+    guard fchmod(fd, 0o700) == 0 else { throw CocoaError(.fileWriteUnknown) }
+  }
+}
+
 /// A mirror only needs the attempted revisions and any capability mismatch.
-package struct MCPLaunch: Codable, Equatable, Sendable {
+public struct MCPLaunch: Codable, Equatable, Sendable {
   package var ids: [UUID]
-  package var unsupported: [String]
+  // Older mirrors require this field. New hosts relay HTTP over stdio when needed.
+  package var unsupported: [String] = []
   package var unavailable: Bool
 
-  package func notice(for thread: ThreadInfo, agent: String, servers: [SharedMCPServer]) -> String? {
+  package init(ids: [UUID], unavailable: Bool = false) {
+    self.ids = ids
+    self.unavailable = unavailable
+  }
+
+  package func notice(for thread: ThreadInfo, servers: [SharedMCPServer]) -> String? {
     if unavailable { return "Couldn’t load shared MCP servers. Check MCP Servers in the sidebar." }
     if ids != servers.filter({ $0.applies(to: thread) }).map(\.id) { return Self.pending }
-    if !unsupported.isEmpty {
-      return "\(agent) doesn’t support HTTP MCP servers. Skipped " + unsupported.joined(separator: ", ") + "."
-    }
     return nil
   }
 
+  package static let updating = "MCP servers will be available after Walrus finishes updating background chats."
   package static let pending = "MCP Servers · Applies the next time this chat starts"
 }
 
 extension SharedMCPServer {
   /// Even an adapter which prints its entire config sees only an opaque ID.
   /// Replacing an entry gives it a fresh ID so a stale launch cannot run new code.
-  package func helperArgs() -> [String] { ["--shared-mcp", id.uuidString] }
-
-  func entry(helper: String, acp: Bool) -> JSON {
-    if acp && isHTTP && fields.isEmpty {
-      return ["type": "http", "name": .string(name), "url": .string(url), "headers": []]
+  package func helperArgs(store: SharedMCPStore? = nil) -> [String] {
+    var args = ["--shared-mcp", id.uuidString]
+    #if DEBUG
+    if let dir = store?.file.deletingLastPathComponent(), dir.standardizedFileURL.path != Paths.supportDir.standardizedFileURL.path {
+      args += ["--test-support-dir", dir.path]
     }
-    var config: [String: JSON] = ["command": .string(helper), "args": .array(helperArgs().map(JSON.string))]
-    if acp { config["name"] = .string(name); config["env"] = [] }
+    #endif
+    return args
+  }
+
+  /// Agents can merge command, URL, working directory and environment from an
+  /// existing entry. Give each private revision its own short, recognizable key.
+  package var agentKey: String {
+    "wr_\(name.prefix(32))_\(id.uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+  }
+
+  func entry(helper: String, acp: Bool, http: Bool = false, store: SharedMCPStore?) -> JSON {
+    if acp && http && isHTTP && fields.isEmpty {
+      return ["type": "http", "name": .string(agentKey), "url": .string(url), "headers": []]
+    }
+    var config: [String: JSON] = ["command": .string(helper), "args": .array(helperArgs(store: store).map(JSON.string))]
+    if acp { config["name"] = .string(agentKey); config["env"] = [] }
     return .object(config)
+  }
+}
+
+/// Keep both transport drafts until the user saves. Never move environment
+/// values into HTTP headers or send the inactive transport to the helper.
+package struct MCPForm {
+  package var server: SharedMCPServer
+  package var arguments: String
+  private var otherFields: [SharedMCPServer.Field] = []
+  package var http: Bool {
+    didSet {
+      if oldValue != http { swap(&server.fields, &otherFields) }
+    }
+  }
+
+  package init(_ server: SharedMCPServer) {
+    self.server = server
+    arguments = CommandLine.join(server.arguments)
+    http = server.isHTTP
+  }
+
+  package var draft: SharedMCPServer {
+    var copy = server
+    copy.name = server.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    copy.arguments = http ? [] : CommandLine.split(arguments)
+    if http { copy.command = "" } else { copy.url = "" }
+    return copy
   }
 }

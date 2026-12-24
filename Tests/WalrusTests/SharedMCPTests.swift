@@ -45,10 +45,37 @@ func sharedMCPTests(_ t: T) throws {
   ] {
     t.expect((try? SharedMCPServer.imported(invalid, project: project)) == nil)
   }
+  var form = MCPForm(servers[1])
+  form.http = true
+  t.expect(form.draft.fields.isEmpty && form.draft.command.isEmpty && form.draft.arguments.isEmpty)
+  form.server.url = servers[0].url
+  form.server.fields = servers[0].fields
+  let httpDraft = form.draft
+  form.http = false
+  t.eq(form.draft, servers[1])
+  form.http = true
+  t.eq(form.draft, httpDraft)
+  for kind in ["sse", "remote"] {
+    do {
+      _ = try SharedMCPServer.imported(#"{"docs":{"url":"https://example.org","type":"\#(kind)"}}"#, project: project)
+      t.fail("unsupported type")
+    } catch { t.eq(error.localizedDescription.contains("SSE"), kind == "sse") }
+  }
   try withDirectory("mcp-store") { dir in
     let store = SharedMCPStore(directory: dir)
     try example.write(to: dir.appendingPathComponent(".mcp.json"), atomically: true, encoding: .utf8)
     t.eq(try store.load(), [])
+    let second = Project(name: "Library", path: dir.path)
+    let another = try SharedMCPServer.imported(example, project: second.id)[1]
+    try store.save(servers + [another])
+    t.eq(try store.load(), servers + [another])
+    do {
+      _ = try store.replacing(servers[1], with: s, in: servers + [another], projects: [second])
+      t.fail("scope conflict")
+    } catch { t.expect(error.localizedDescription.contains("Library")) }
+    var duplicate = another
+    duplicate.project = project
+    t.expect((try? store.save(servers + [duplicate])) == nil)
     try store.save(servers)
     t.expect((try? store.save(servers + [s])) == nil)
     t.eq(try store.load(), servers)
@@ -68,6 +95,16 @@ func sharedMCPTests(_ t: T) throws {
     chmod(store.file.path, 0o644)
     t.expect((try? store.load()) == nil)
     chmod(store.file.path, 0o600)
+    var invalid = servers[0]
+    invalid.url = "file:///tmp"
+    let damaged: JSON = [.object(["name": "broken"]), try JSON.parse(JSONEncoder().encode(invalid)),
+      try JSON.parse(JSONEncoder().encode(s))]
+    try damaged.data().write(to: store.file)
+    let partial = try store.read()
+    t.eq(partial.servers, [s])
+    t.expect(partial.warning?.contains("broken") == true && partial.warning?.contains("docs") == true)
+    t.expect((try? store.replacing(s, with: nil, in: [s])) == nil)
+    t.eq(try JSON.parse(Data(contentsOf: store.file)), damaged)
     try Data("[{}]".utf8).write(to: store.file)
     t.expect((try? store.load()) == nil)
   }
@@ -89,32 +126,44 @@ func mcpLaunchTests(_ t: T) throws {
     coordinator.sharedMCP = store
     var launch: MCPLaunch?
     let plain = coordinator.mcpServers(for: thread, capabilities: ["sse": true]) { launch = $0 }
-    t.eq(plain.map { $0["name"]?.string }, ["local"])
-    t.eq(launch?.unsupported, ["docs"])
+    t.eq(plain.map { $0["name"]?.string }, servers.map(\.agentKey))
+    t.eq(launch?.unsupported, [])
     t.eq(launch?.ids, servers.map(\.id))
-    t.expect(launch?.notice(for: thread, agent: "Example", servers: servers)?.contains("Skipped docs") == true)
-    t.eq(launch?.notice(for: thread, agent: "Example", servers: []), MCPLaunch.pending)
+    t.eq(launch?.notice(for: thread, servers: servers), nil)
+    t.expect(plain.allSatisfy { $0["args"]?[0] == "--shared-mcp" })
+    t.eq(launch?.notice(for: thread, servers: []), MCPLaunch.pending)
     thread.parentThreadID = UUID()
     let all = coordinator.mcpServers(for: thread, capabilities: ["http": true]) { launch = $0 }
     t.eq(all.count, 2)
     t.eq(launch?.unsupported, [])
-    t.eq(launch?.notice(for: thread, agent: "Example", servers: servers), nil)
+    t.eq(launch?.notice(for: thread, servers: servers), nil)
     t.expect(!JSON.array(all).compact.contains("masked-"))
     t.expect(all.allSatisfy { $0["args"]?[0] == "--shared-mcp" })
     let codex = AgentSpec.defaults.first { $0.id == "codex" }!
-    let command = coordinator.tuiLaunchCommand(baseCommand: "codex resume demo", spec: codex, thread: thread)
-    t.expect(command.contains("mcp_servers.docs.command") && command.contains("mcp_servers.local.args"))
+    let command = coordinator.tuiLaunchCommand(baseCommand: "codex resume demo", spec: codex, thread: thread) { launch = $0 }
+    t.expect(command.contains("mcp_servers.\(servers[0].agentKey).command") && command.contains("mcp_servers.\(servers[1].agentKey).args"))
+    t.expect(!command.contains("mcp_servers.docs.") && servers[0].agentKey.hasPrefix("wr_docs_"))
+    var off = servers
+    off[1].disabled.insert(id)
+    t.eq(launch?.notice(for: thread, servers: off), MCPLaunch.pending)
+    t.eq(launch?.notice(for: thread, servers: servers), nil)
     t.expect(!command.contains("masked-") && !command.contains("mcp_servers.walrus"))
+    let base = isolation.stagingDir.appendingPathComponent(thread.id.uuidString.lowercased())
+    chmod(base.path, 0o755)
     let flags = try SubagentSkill.codexConfigFlags(threadID: thread.id, socketPath: isolation.socketPath,
       token: "masked-token", helperExecutable: "/bin/echo", baseDir: isolation.stagingDir, servers: servers)
     t.expect(!flags.joined().contains("masked-"))
-    let base = isolation.stagingDir.appendingPathComponent(thread.id.uuidString.lowercased())
+    t.eq(try FileManager.default.attributesOfItem(atPath: base.path)[.posixPermissions] as? Int, 0o700)
+    t.expect(try PrivateMCPFile.read(base.appendingPathComponent("codex-bridge.json")) != nil)
     for (cli, path) in [("claude", "claude-plugin/.mcp.json"), ("agy", "agy-workspace/.agents/plugins/walrus/mcp_config.json")] {
       let result = coordinator.tuiLaunchCommand(baseCommand: cli, spec: codex, thread: thread)
       t.expect(result != cli && !result.contains("masked-"))
       let data = try Data(contentsOf: base.appendingPathComponent(path))
       t.expect(!String(decoding: data, as: UTF8.self).contains("masked-"))
-      t.eq(try JSON.parse(data)["mcpServers"]?.object?.count, 2)
+      let entries = try JSON.parse(data)["mcpServers"]?.object
+      t.eq(entries?.count, 2)
+      t.eq(entries?[cli == "claude" ? "docs" : servers[0].agentKey]?["args"]?[0], "--shared-mcp")
+      t.expect(try PrivateMCPFile.read(base.appendingPathComponent(path)) != nil)
     }
     let custom = AgentSpec(id: "custom", name: "Custom", command: ["custom"])
     t.expect(!SubagentCoordinator.supportsTerminalMCP(custom))
@@ -122,6 +171,14 @@ func mcpLaunchTests(_ t: T) throws {
     servers[0].fields = []
     try store.save(servers)
     t.eq(coordinator.mcpServers(for: thread, capabilities: ["http": true]) { _ in }.first?["type"], "http")
+    let relayed = coordinator.mcpServers(for: thread, capabilities: nil) { _ in }
+    t.eq(relayed.first?["args"]?[0], "--shared-mcp")
+    t.expect(relayed.first?["url"] == nil)
+    chmod(store.file.path, 0o644)
+    _ = coordinator.tuiLaunchCommand(baseCommand: "codex", spec: codex, thread: thread) { launch = $0 }
+    t.expect(launch?.unavailable == true)
+    t.expect(launch?.notice(for: thread, servers: [])?.contains("sidebar") == true)
+    chmod(store.file.path, 0o600)
     thread.isStatusAgent = true
     t.expect(coordinator.mcpServers(for: thread).isEmpty)
     thread.isStatusAgent = false
@@ -151,13 +208,18 @@ func mcpProbeTests(_ t: T) throws {
     server.command = rig.python
     let script = #"""
     import json,sys,os,time,signal
-    open("pid","w").write(str(os.getpid()))
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if os.fork()==0:
+        open("grandchild","w").write(str(os.getpid()))
+        time.sleep(60)
+        os._exit(0)
+    while not os.path.exists("grandchild"): time.sleep(.01)
+    open("pid","w").write(str(os.getpid()))
     assert os.environ["KEY"]=="masked-env"
     for expected in ["initialize","notifications/initialized","tools/list","tools/list"]:
         request=json.loads(input())
         assert request["method"]==expected
-        if sys.argv[1]=="hang": time.sleep(60)
+        if sys.argv[1] in ["hang","cancel"]: time.sleep(60)
         if sys.argv[1]=="error":
             print(json.dumps(dict(id=request["id"],error=dict(code=-32123,message=os.environ["KEY"]))),flush=True)
             break
@@ -167,17 +229,26 @@ func mcpProbeTests(_ t: T) throws {
         print(json.dumps(dict(id=request["id"],result=result)),flush=True)
     time.sleep(60)
     """#
-    for mode in ["ok", "error", "hang"] {
+    for mode in ["ok", "error", "hang", "cancel"] {
+      let grandchild = rig.dir.appendingPathComponent("grandchild")
+      try? FileManager.default.removeItem(at: grandchild)
       server.arguments = ["-c", script, mode]
       var result: String?
-      Task { [server] in
-        do { result = String(try await server.test(cwd: rig.dir.path, timeout: mode == "hang" ? 1 : 5)) }
+      let probe = Task { [server] in
+        do { result = String(try await server.test(cwd: rig.dir.path, timeout: mode == "hang" ? 4 : 20)) }
+        catch is CancellationError { result = "cancelled" }
         catch { result = error.localizedDescription }
       }
-      t.expect(rig.wait { result != nil })
-      t.eq(result, mode == "ok" ? "3" : mode == "error" ? "initialize failed (MCP -32123)." : "Test timed out during initialize.")
+      if mode == "cancel" {
+        t.expect(rig.wait { FileManager.default.fileExists(atPath: grandchild.path) })
+        probe.cancel()
+      }
+      t.expect(rig.wait(15) { result != nil })
+      t.eq(result, mode == "cancel" ? "cancelled" : mode == "ok" ? "3" : mode == "error" ? "initialize failed (MCP -32123)." : "Test timed out during initialize.")
       let pid = Int32(try String(contentsOf: rig.dir.appendingPathComponent("pid"), encoding: .utf8))
       t.expect(pid != nil && !FakeAgentRig.alive(pid))
+      let childPID = Int32(try String(contentsOf: grandchild, encoding: .utf8))
+      t.expect(childPID != nil && !FakeAgentRig.alive(childPID))
     }
   }
 }
@@ -224,9 +295,9 @@ func mcpHostTests(_ t: T) throws {
         t.eq(message, [])
       } else {
         t.eq(session.mcpLaunch?.ids, servers.map(\.id))
-        t.eq(session.mcpLaunch?.unsupported, ["docs"])
+        t.eq(session.mcpLaunch?.unsupported, [])
         if SubagentCoordinator.resolveHelperExecutable() != nil {
-          t.eq(message.array?.map { $0["name"]?.string }, ["local"])
+          t.eq(message.array?.map { $0["name"]?.string }, servers.map(\.agentKey))
         } else { t.expect(session.mcpLaunch?.unavailable == true) }
         let wire = try SessionWire.delivery(session, returned: [])
         t.expect(!String(decoding: wire, as: UTF8.self).contains("masked-"))

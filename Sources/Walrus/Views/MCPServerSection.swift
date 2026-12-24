@@ -8,21 +8,28 @@ import WalrusCore
   var servers: [SharedMCPServer] = []
   var loadError: String?
   var previewOpen = false
-  var terminalChanges = Set<UUID>()
+  var terminalLaunches: [UUID: MCPLaunch] = [:]
 
   init(directory: URL?) {
     store = directory.map(SharedMCPStore.init)
-    do { servers = try store?.load() ?? [] }
+    reload()
+  }
+
+  func reload() {
+    do {
+      let list = try store?.read()
+      servers = list?.servers ?? []
+      loadError = list?.warning
+    }
     catch { loadError = error.localizedDescription }
   }
 
-  func replace(_ old: SharedMCPServer?, with server: SharedMCPServer?, threads: [ThreadInfo]) throws {
+  func replace(_ old: SharedMCPServer?, with server: SharedMCPServer?, threads: [ThreadInfo], projects: [Project]) throws {
     guard let store, loadError == nil else { throw MCPProblem("MCP settings are unavailable.") }
-    let updated = try store.replacing(old, with: server, in: servers)
-    for thread in threads where thread.terminalHandoff == true {
-      let before = servers.filter { $0.applies(to: thread) }.map(\.id)
-      let after = updated.filter { $0.applies(to: thread) }.map(\.id)
-      if before != after { terminalChanges.insert(thread.id) }
+    let updated = try store.replacing(old, with: server, in: servers, projects: projects)
+    // A tmux session reattached after an app restart has no launch report.
+    for thread in threads where thread.terminalHandoff == true && terminalLaunches[thread.id] == nil {
+      terminalLaunches[thread.id] = MCPLaunch(ids: servers.filter { $0.applies(to: thread) }.map(\.id))
     }
     servers = updated
   }
@@ -106,28 +113,33 @@ struct MCPServerSection: View {
               var updated = server
               if enabled { updated.disabled.remove(project.id) } else { updated.disabled.insert(project.id) }
               do {
-                try settings.replace(server, with: updated, threads: model.threads)
+                try settings.replace(server, with: updated, threads: model.threads, projects: model.projects)
                 error = nil
               } catch { self.error = error.localizedDescription }
             }))
             .toggleStyle(.switch).labelsHidden().controlSize(.mini)
-        }.foregroundStyle(Theme.textDim).padding(.leading, 20).padding(.trailing, 6).frame(height: 24)
+        }.disabled(settings.loadError != nil).foregroundStyle(Theme.textDim).padding(.leading, 20).padding(.trailing, 6).frame(height: 24)
       }
       if let problem = settings.loadError ?? error {
         Text(problem).foregroundStyle(Theme.red).padding(.leading, 20)
       }
       if model.needsMCPHostUpdate {
-        Text("Shared servers need the updated session host. Wait for running chats to finish.")
+        Text(MCPLaunch.updating)
           .foregroundStyle(Theme.amber).padding(.leading, 20)
       }
-      Button { draft = SharedMCPServer(project: project.id) } label: {
-        HStack(spacing: 5) {
-          Image(systemName: "plus").font(.system(size: 10))
-          Text("Add Server…")
-        }.padding(.vertical, 4)
+      HStack {
+        Button { draft = SharedMCPServer(project: project.id) } label: {
+          HStack(spacing: 5) {
+            Image(systemName: "plus").font(.system(size: 10))
+            Text("Add Server…")
+          }.padding(.vertical, 4)
+        }
+        .buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.leading, 20)
+        .disabled(settings.loadError != nil)
+        Spacer(minLength: 0)
+        Button("Reload") { settings.reload(); error = nil }
+          .buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.trailing, 6)
       }
-      .buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.leading, 20)
-      .disabled(settings.loadError != nil)
     }
     .font(Theme.ui(11))
     .sheet(item: $draft) { server in
@@ -145,15 +157,16 @@ struct MCPNotice: View {
     let settings = model.sharedMCP
     let thread = session.thread
     let wanted = settings.servers.contains { $0.applies(to: thread) }
-    if model.needsMCPHostUpdate && wanted { return "MCP servers need the updated session host." }
+    if settings.loadError != nil { return "Check MCP Servers in the sidebar." }
+    if model.needsMCPHostUpdate && wanted { return MCPLaunch.updating }
     if terminal {
       if wanted && !SubagentCoordinator.supportsTerminalMCP(session.spec) {
-        return "\(session.spec.name) doesn’t support shared MCP servers in Terminal UI."
+        return "Use Chat to access MCP servers with \(session.spec.name)."
       }
-      return settings.terminalChanges.contains(thread.id) ? MCPLaunch.pending : nil
+      return settings.terminalLaunches[thread.id]?.notice(for: thread, servers: settings.servers)
     }
     guard session.isConnected, let launch = session.mcpLaunch else { return nil }
-    return launch.notice(for: thread, agent: session.spec.name, servers: settings.servers)
+    return launch.notice(for: thread, servers: settings.servers)
   }
 
   var body: some View {
