@@ -156,6 +156,9 @@ lists clean, idle worktrees in the project’s worktree folder for review. It sk
 with ignored local files it can’t match to the main checkout, such as a changed `.env`.
 Unsaved editor tabs block removal. Chats and branches stay. Removal deletes ignored files,
 including build output. Check the local files named in a single worktree’s confirmation.
+Walrus checks for private package changes and worktree-only commits before removal.
+It saves edits and private commits on a recovery branch and resumes interrupted cleanup
+at launch. “Merged” describes branch history, so a later revert still counts as merged.
 
 ## Handing a chat to another agent
 

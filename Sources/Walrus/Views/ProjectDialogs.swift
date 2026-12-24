@@ -88,15 +88,20 @@ struct ProjectDialogs: ViewModifier {
         checkedFiles = nil
         guard let id = model.worktreeRemovalRequest, let thread = model.threadInfo(for: id) else { return }
         let path = thread.effectiveWorktreePath
-        let warning = Snapshots.isIsolatedRun ? nil : await Task.detached(priority: .utility) {
-          Git.localFileWarning(path)
+        let preview: Result<String?, GitError> = Snapshots.isIsolatedRun ? .success(nil) : await Task.detached(priority: .utility) {
+          Git.previewWorktreeRemoval(path)
         }.value
         guard !Task.isCancelled, model.worktreeRemovalRequest == id else { return }
         guard model.threadInfo(for: id)?.effectiveWorktreePath == path else {
           model.worktreeRemovalRequest = nil
           return
         }
-        checkedFiles = (id, path, warning)
+        switch preview {
+        case .success(let warning): checkedFiles = (id, path, warning)
+        case .failure(let error):
+          model.worktreeRemovalRequest = nil
+          model.postNotification(AppNotification(kind: .error, title: "Cannot remove “\(thread.title)”", body: error.message))
+        }
       }
       // A thread deleted, or whose worktree went or started going, while the request waited:
       // drop it rather than ask about a removal that can't happen.

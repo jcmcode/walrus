@@ -191,7 +191,9 @@ extension AppModel {
     Task {
       let missing = await Task.detached(priority: .utility) {
         let fm = FileManager.default
-        let gone = worktrees.filter { !fm.fileExists(atPath: $0.effectiveWorktreePath) }
+        let gone = worktrees.filter {
+          !fm.fileExists(atPath: $0.effectiveWorktreePath) || Git.removalPending($0.effectiveWorktreePath)
+        }
         // A subagent in its parent's folder is missing it with the parent, and only then:
         // a folder gone for another reason has no worktree to recreate.
         let inherited = candidates.filter { child in
@@ -321,6 +323,10 @@ extension AppModel {
       for name in names { Tmux.kill(name) }
       // Already gone (deleted by hand, or by the agent that owned it) is the result asked for.
       // Checked here, off the main thread; archiving says nothing about it.
+      if Git.removalPending(root) {
+        await self?.worktreeRemoved(release, .failure(GitError("Worktree removal is already in progress or needs recovery.")), quiet: quiet)
+        return
+      }
       guard FileManager.default.fileExists(atPath: root) else {
         await self?.worktreeRemoved(release, .success(nil), quiet: quiet)
         return
@@ -394,14 +400,15 @@ extension AppModel {
       // always named: this may be the only time its branch is mentioned.
       guard !quiet || saved != nil else { return }
       let kept = owner.branch.map { "Branch “\($0)” is kept. " } ?? ""
-      let work = saved.map { "Uncommitted changes were saved to branch \($0) and are put back with the worktree. " } ?? ""
+      let work = saved.map { "Saved work is on branch \($0). " } ?? ""
       postNotification(AppNotification(
         kind: .finished, title: "Removed worktree for “\(owner.title)”",
         body: kept + work + "The thread and its transcript stay; use Recreate Worktree to continue it.",
         threadID: owner.id, agent: owner.agent))
     case .failure(let error):
+      refreshMissingWorktrees()
       postNotification(AppNotification(
-        kind: .error, title: "Kept worktree for “\(owner.title)”",
+        kind: .error, title: "Removal needs attention for “\(owner.title)”",
         body: "\(release.root)\n\(error.message)", threadID: owner.id, agent: owner.agent))
     }
   }

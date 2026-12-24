@@ -11,6 +11,7 @@ extension ThreadInfo {
   /// only when the whole checkout is missing: a subagent can start in a subdirectory of one
   /// that is still there, and recreating would not bring that back.
   package var missingFolderMessage: String? {
+    if isWorktree && Git.removalPending(effectiveWorktreePath) { return "Worktree removal in progress or interrupted." }
     guard !FileManager.default.fileExists(atPath: cwd) else { return nil }
     guard isWorktree, !FileManager.default.fileExists(atPath: effectiveWorktreePath) else {
       return "The folder \(cwd) no longer exists."

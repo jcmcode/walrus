@@ -890,6 +890,15 @@ final class AppModel {
       return await self.browserAdmission(thread)
     }
     if !Snapshots.isIsolatedRun {
+      Task {
+        let messages = await Task.detached(priority: .utility) { Git.recoverWorktreeRemovals() }.value
+        guard !messages.isEmpty else { return }
+        refreshMissingWorktrees()
+        for project in projects { worktreeChanges.refresh(project.id) }
+        for message in messages {
+          postNotification(AppNotification(kind: .error, title: "Interrupted worktree removal", body: message))
+        }
+      }
       configureIsland()
       if let bundledFile = SubagentSkill.bundledSkillFile {
         do {
@@ -2287,7 +2296,7 @@ final class AppModel {
         case .failure(let e):
           await self?.postNotification(
             AppNotification(
-              kind: .error, title: "Kept worktree for “\(thread.title)”",
+              kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
               body: "\(path)\n\(e.message)", agent: thread.agent))
         }
       }

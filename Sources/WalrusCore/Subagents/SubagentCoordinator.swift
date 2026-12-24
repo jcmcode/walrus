@@ -997,6 +997,7 @@ public final class SubagentCoordinator {
     }
 
     let wtRoot = child.effectiveWorktreePath
+    guard !Git.removalPending(wtRoot) else { throw CoordinatorError("Worktree removal in progress or interrupted at \(wtRoot).") }
     let parentCWD = parent.cwd
 
     switch action {
@@ -1164,6 +1165,7 @@ public final class SubagentCoordinator {
         throw CoordinatorError(
           "Worktree '\(wtRoot)' was kept: subagent '\(childIDStr)' was started again while it was stopping.")
       }
+      guard !Git.removalPending(wtRoot) else { throw CoordinatorError("Worktree removal pending at \(wtRoot).") }
       guard FileManager.default.fileExists(atPath: wtRoot) else {
         out["removed"] = false
         out["already_removed"] = true

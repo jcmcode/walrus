@@ -12,6 +12,7 @@ struct WalrusApp: App {
   /// agents and terminals Walrus starts never inherit a hook's `GIT_DIR`.
   private static func bootModel() -> AppModel {
     Shell.dropInheritedRepositoryVariables()
+    if !Snapshots.isIsolatedRun { Git.configureRemovalRecovery(beside: Paths.stateFile) }
     return AppModel.shared
   }
 

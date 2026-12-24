@@ -7,7 +7,14 @@ extension AppModel {
   func removeChatlessWorktree(_ row: WorktreeSummary, project: Project) {
     guard !Snapshots.isIsolatedRun, row.owner == nil else { return }
     Task {
-      let warning = await Task.detached(priority: .utility) { Git.localFileWarning(row.id) }.value
+      let preview = await Task.detached(priority: .utility) { Git.previewWorktreeRemoval(row.id) }.value
+      let warning: String?
+      switch preview {
+      case .success(let detail): warning = detail
+      case .failure(let error):
+        postNotification(AppNotification(kind: .error, title: "Cannot remove “\(row.name)”", body: error.message))
+        return
+      }
       let alert = NSAlert()
       alert.messageText = "Remove the worktree for “\(row.name)”?"
       alert.informativeText = "The branch stays. Uncommitted changes and detached commits are saved to a recovery branch. "
@@ -16,7 +23,7 @@ extension AppModel {
       guard await confirmCleanup(alert, button: "Remove Worktree") else { return }
       let item = ListedWorktreeRemoval(row, repo: project.path, managedRoot: nil)
       if let reason = await removeListed(item, project: project) {
-        postNotification(AppNotification(kind: .error, title: "Kept “\(row.name)”", body: reason))
+        postNotification(AppNotification(kind: .error, title: "Removal needs attention for “\(row.name)”", body: reason))
       }
     }
   }
@@ -77,7 +84,7 @@ extension AppModel {
     }
     postNotification(AppNotification(
       kind: skipped.isEmpty ? .finished : .error, title: "Removed \(count) merged worktree\(count == 1 ? "" : "s")",
-      body: skipped.isEmpty ? "Chats and branches kept." : "Skipped\n" + skipped.joined(separator: "\n")))
+      body: skipped.isEmpty ? "Chats and branches kept." : "Skipped or incomplete\n" + skipped.joined(separator: "\n")))
   }
 
   /// A few dozen branches plus skip reasons can push the confirmation off a laptop screen.
@@ -174,7 +181,9 @@ extension AppModel {
     if let reason = listedRefusal(item, project: project, reserved: true) { return reason }
     let result = await Task.detached(priority: .utility) { item.remove() }.value
     switch result {
-    case .failure(let error): return error.message
+    case .failure(let error):
+      refreshMissingWorktrees()
+      return error.message
     case .success(let saved):
       if let release {
         worktreeRemoved(release, result, quiet: true)
