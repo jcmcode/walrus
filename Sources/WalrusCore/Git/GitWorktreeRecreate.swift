@@ -368,15 +368,20 @@ extension Git {
           throw GitError("The missing checkout or its registration changed. Try again.")
         }
       }
-      let marker = recreateURL(path)
+      let open = recreateGitURL(path)
+      do { try Data().write(to: open) } catch { throw GitError("Cannot write \(open.path). \(error.localizedDescription)") }
       try PendingRecreate(path: path, main: main, branch: name).record()
       recreateCheckpoint?(.started)
       let caseConfig = volumeIgnoresCase(path) ? [] : ["-c", "core.ignorecase=false"]
-      let added = g(main, caseConfig + ["worktree", "add"] + (stale == nil ? [] : ["--force"]) + add, timeout: 120)
+      // Git and every hook it starts keep this file open, so a later Walrus can tell whether any
+      // of them is still at work. A process ID wouldn't cover a hook that outlives Git.
+      let added = Shell.run(["/bin/sh", "-c", #"exec 9<"$1" || exit 126; shift; exec "$@""#, "sh", open.path,
+        Shell.which("git") ?? "/usr/bin/git", "-c", "core.quotepath=off", "-C", main] + caseConfig
+        + ["worktree", "add"] + (stale == nil ? [] : ["--force"]) + add, timeout: 120)
       recreateCheckpoint?(.added)
       if !added.ok {
         guard entryExists(path) else {
-          _ = unlink(marker.path)
+          try clearRecreate(path)
           throw fail(added)
         }
         // A hook can outlive Git's time limit and still be writing. Recovery finishes this.
@@ -389,7 +394,7 @@ extension Git {
         result.hookError = fail(added).message
       }
       if let name { markSubagentCheckout(path, branch: name) }
-      finishRecreate(path, main: main, notes: notes, marker: marker, result: &result)
+      finishRecreate(path, main: main, notes: notes, result: &result)
       return .success(result)
     } catch {
       return .failure(kept.isEmpty ? error : GitError(error.message + " " + keptMessage(kept)))
@@ -415,6 +420,8 @@ extension Git {
   }
 
   static func recreateURL(_ path: String) -> URL { journalURL(path).deletingPathExtension().appendingPathExtension("recreating") }
+
+  static func recreateGitURL(_ path: String) -> URL { journalURL(path).deletingPathExtension().appendingPathExtension("git") }
 
   private static func recreated(_ path: String, main: String, branch: String?) -> GitWorktree? {
     worktrees(main).dropFirst().first {
@@ -444,12 +451,12 @@ extension Git {
       checkoutKey(job.path) == checkoutKey(path) else { throw GitError("Cannot read \(marker.path).") }
     let parent = (path as NSString).deletingLastPathComponent
     guard entryExists(parent) else { throw GitError("The folder that held this worktree, \(parent), isn't available. Is its disk connected?") }
-    func clear() throws(GitError) {
-      guard unlink(marker.path) == 0 else { throw removalError("Cannot clear \(marker.path)") }
-    }
+    func clear() throws(GitError) { try clearRecreate(path) }
     let admin = try registration(of: path, main: job.main)
-    guard try !gitIsWorking(on: path, admin: admin) else {
-      throw GitError("Git is still making the checkout at \(path). Walrus will finish when Git is done.")
+    // Nothing below may run while Git or a hook could still write there. That includes dropping
+    // the notes and the recovery branch.
+    if let busy = try workingOn([recreateGitURL(path).path, admin.map { $0 + "/index.lock" }].compactMap { $0 }) {
+      throw GitError("Git is still making the checkout at \(path) (\(busy)). Walrus will finish when that is done.")
     }
     let notes = try RemovalNotes(path, main: job.main)
     let unfinished = admin.map { (try? String(contentsOfFile: $0 + "/locked", encoding: .utf8))?
@@ -476,7 +483,7 @@ extension Git {
     }
     if unwritten == .complete {
       if let branch = job.branch { markSubagentCheckout(path, branch: branch) }
-      finishRecreate(path, main: job.main, notes: notes, marker: marker, restored: true, result: &result)
+      finishRecreate(path, main: job.main, notes: notes, restored: true, result: &result)
       return .finished(result)
     }
     result.recoveryBranch = notes.recovery
@@ -499,15 +506,25 @@ extension Git {
     return nil
   }
 
-  /// Git can outlive the Walrus that started it. Anything unclear counts as still working.
-  private static func gitIsWorking(on path: String, admin: String?) throws(GitError) -> Bool {
-    let list = Shell.run(["/bin/ps", "-axww", "-o", "command="], timeout: 5)
-    guard list.ok, !list.truncated else { throw GitError("Couldn’t check whether Git is still working on \(path).") }
-    if list.stdout.split(separator: "\n").contains(where: { $0.contains("worktree add ") && $0.contains(path) }) { return true }
-    guard let admin, entryExists(admin + "/index.lock") else { return false }
-    // Git keeps this file open for as long as it is checking files out.
-    let open = Shell.run(["/usr/sbin/lsof", "-F", "p", "--", admin + "/index.lock"], timeout: 5)
-    return !(open.status == 1 && open.stdout.isEmpty && open.stderr.isEmpty)
+  /// The program that has one of these files open, if any. Throws when that can't be told.
+  private static func workingOn(_ files: [String]) throws(GitError) -> String? {
+    let files = files.filter(entryExists)
+    if files.isEmpty { return nil }
+    let open = Shell.run(["/usr/sbin/lsof", "-w", "-F", "pc", "--"] + files, timeout: 10)
+    // With several files it exits 1 when any of them is not open.
+    guard open.status == 0 || open.status == 1, !open.truncated, open.stderr.isEmpty else {
+      throw GitError("Couldn’t check whether Git is still working there. \(open.stderr)")
+    }
+    let fields = open.stdout.split(separator: "\n")
+    guard let process = fields.first(where: { $0.hasPrefix("p") })?.dropFirst() else { return nil }
+    return "\(fields.first { $0.hasPrefix("c") }?.dropFirst() ?? "a program"), process \(process)"
+  }
+
+  /// The marker goes last. While it is there, nothing else trusts the checkout.
+  private static func clearRecreate(_ path: String) throws(GitError) {
+    _ = unlink(recreateGitURL(path).path)
+    let marker = recreateURL(path)
+    guard unlink(marker.path) == 0 else { throw removalError("Cannot clear \(marker.path)") }
   }
 
   /// Tests write into the folder at the moments someone else could.
@@ -630,7 +647,7 @@ extension Git {
 
   /// Put the saved work back into a checkout Git has just made, then forget the notes. With
   /// `restored` it was found to be there already, and no file is written.
-  private static func finishRecreate(_ path: String, main: String, notes: RemovalNotes, marker: URL,
+  private static func finishRecreate(_ path: String, main: String, notes: RemovalNotes,
                                      restored: Bool = false, result: inout RecreatedWorktree) {
     let caseConfig = volumeIgnoresCase(path) ? [] : ["-c", "core.ignorecase=false"]
     let (work, index, extras, recovery) = (notes.work, notes.index, notes.extras, notes.recovery)
@@ -680,6 +697,6 @@ extension Git {
     forgetEarlierWork(repo: main, path: path)
     removalSkills?.settle(path, .recreated)
     recreateCheckpoint?(.forgotten)
-    _ = unlink(marker.path)
+    try? clearRecreate(path)
   }
 }

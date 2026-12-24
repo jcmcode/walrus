@@ -471,3 +471,56 @@ func lateWriteTests(_ t: T) throws {
 private extension T {
   func eq<V: Equatable>(_ a: V, _ b: V, _ note: String, line: UInt = #line) { expect(a == b, "\(note): \(a) != \(b)", line: line) }
 }
+
+/// Only Walrus is killed. Git goes on, and so does the hook it started.
+func outlivingGitTests(_ t: T) throws {
+  let fm = FileManager.default
+  for edits in [false, true] {
+    // `ps` prints other than ASCII letters as escapes unless a UTF-8 locale is set.
+    let made = Git.canonicalPath(makeRepo()), repo = made.replacingOccurrences(of: "walrus-git-", with: "walrus-git-café-")
+    try fm.moveItem(atPath: made, toPath: repo)
+    defer { removeCheckout(repo) }
+    Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+    defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    write(repo, "readme", "original\n")
+    try git(repo, ["add", "."])
+    try git(repo, ["commit", "-qm", "base"])
+    let path = try Git.addWorktree(repo: repo, branch: "topic", root: "sibling").get()
+    write(path, "readme", "staged")
+    try git(path, ["add", "readme"])
+    write(path, "readme", "edited")
+    write(path, "new.txt", "untracked")
+    _ = try Git.removeWorktreeKeepingThreads(path: path).get()
+    let flags = repo + "/.git/flags"
+    try fm.createDirectory(atPath: flags, withIntermediateDirectories: false)
+    try hook(repo, "touch '\(flags)/started'; while [ ! -e '\(flags)/go' ]; do sleep 0.05; done; \(edits ? "echo hook > readme; " : "")touch '\(flags)/done'")
+    let nonce = UUID().uuidString
+    write(repo + "/.git", "removal-test", nonce)
+    let worker = Process()
+    worker.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    worker.arguments = ["--removal-worker", repo, nonce, "recreate-never"]
+    worker.standardOutput = FileHandle.nullDevice
+    try worker.run()
+    t.expect(spin(20) { fm.fileExists(atPath: flags + "/started") })
+    kill(worker.processIdentifier, SIGKILL)
+    worker.waitUntilExit()
+    let notes = rev(repo, ["for-each-ref", "refs/walrus/removed"])
+    for _ in 0..<2 {
+      let notices = Git.recoverWorktreeRemovals()
+      t.expect(notices.count == 1 && Git.removalPending(path), "\(notices)")
+      t.eq(rev(repo, ["for-each-ref", "refs/walrus/removed"]), notes)
+      t.eq(rev(repo, ["show", "walrus-wt-delete-1:readme"]), "edited")
+      t.eq(text(path + "/readme"), "original\n")
+    }
+    write(flags, "go", "")
+    t.expect(spin(20) { fm.fileExists(atPath: flags + "/done") })
+    try hook(repo, nil)
+    var message = ""
+    t.expect(spin(20) { message += Git.recoverWorktreeRemovals().joined(); return !Git.removalPending(path) }, message)
+    if edits {
+      t.expect(message.contains("walrus-wt-delete-1"), message)
+      t.eq(text(path + "/readme"), "hook\n")
+      t.eq(rev(repo, ["show", "walrus-wt-delete-1:readme"]), "edited")
+    } else { isBack(t, repo, path) }
+  }
+}
