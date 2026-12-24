@@ -15,6 +15,8 @@ import WalrusCore
 // --browser attaches the walrus MCP with the built-in browser tools, backed by a headless
 // page in this process; each browser call is printed. --browser-external lifts the
 // local-addresses-only policy. Add --subagents to offer the subagent tools too.
+// --options takes no prompt: it prints the settings a new chat would show for the agent, read the
+// way the app reads them before a first message (`SubagentCoordinator.lookUpOptions`).
 // Prints each session/update compactly, then the final transcript. Permission
 // requests are auto-answered (allow_once with --allow, otherwise reject).
 
@@ -32,6 +34,7 @@ func usage() -> Never {
   fail(
     """
     usage: acp-smoke <agent> "<prompt>" [--cwd dir] [--allow] [--session id] [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs] [--attach path]... [--ramble] [--status] [--effort level] [--subagents] [--browser [--browser-external]]
+           acp-smoke <agent> --options
     """)
 }
 
@@ -57,6 +60,7 @@ nonisolated(unsafe) var smokeTempDirToRemove: IsolatedBridgeDir?
 var effort: String?
 var enableBrowser = false
 var browserExternal = false
+var optionsMode = false
 var args = CommandLine.arguments.dropFirst().makeIterator()
 while let a = args.next() {
   switch a {
@@ -73,15 +77,16 @@ while let a = args.next() {
   case "--ramble": rambleMode = true
   case "--status": statusMode = true
   case "--effort": effort = arg(args.next())
+  case "--options": optionsMode = true
   case "--browser": enableBrowser = true
   case "--browser-external": browserExternal = true
   case "-h", "--help": usage()
   default: positional.append(a)
   }
 }
-guard positional.count == 2 else { usage() }
+guard positional.count == (optionsMode ? 1 : 2) else { usage() }
 let agentID = positional[0]
-let prompt = positional[1]
+let prompt = optionsMode ? "" : positional[1]
 cwd = Paths.expand(cwd)
 if !cwd.hasPrefix("/") { cwd = FileManager.default.currentDirectoryPath + "/" + cwd }
 // "/repo/." or "/repo/sub/.." would otherwise name the project "." or "..".
@@ -234,6 +239,33 @@ final class SmokeSubagentHost: SubagentHost {
     for s in sessions.values { s.terminateNow(grace: 0.5) }
     coordinator.bridge.stop()
   }
+}
+
+/// Print what `spec` offers, from a throwaway catalog, and exit.
+@MainActor func printOptions(of spec: AgentSpec) async {
+  guard let iso = try? IsolatedBridgeDir(prefix: "walrus-smoke") else { fail("no temporary directory") }
+  let coordinator = SubagentCoordinator(
+    bridge: SubagentBridgeServer(socketPath: iso.socketPath, secretKey: SubagentBridgeServer.randomKey()),
+    catalogURL: iso.stagingDir.appendingPathComponent("catalog.json"), stagingBaseDir: iso.stagingDir)
+  await coordinator.lookUpOptions(for: spec)
+  coordinator.flushCatalog()
+  let offer = coordinator.offer(for: spec)
+  iso.cleanup()
+  guard offer.knowsSettings else { fail("\(spec.name) didn't say what it offers") }
+  print("\(spec.name): \(offer.models.count) models, starts on \(offer.startModel ?? "-")")
+  print("  effort: \(offer.efforts(for: offer.startModel).joined(separator: ", "))")
+  for s in offer.settings(for: String?.none) {
+    print("  \(s.name) [\(s.id)] = \(s.current ?? "-") of \(s.choices.map(\.id).joined(separator: ", "))")
+  }
+  for m in offer.models {
+    print("  \(m.id): \(offer.settingsByModel[m.id].map { $0.map(\.id).joined(separator: ", ") } ?? "not seen")")
+  }
+  exit(0)
+}
+
+if optionsMode {
+  Task { @MainActor in await printOptions(of: spec) }
+  RunLoop.main.run()
 }
 
 MainActor.assumeIsolated {

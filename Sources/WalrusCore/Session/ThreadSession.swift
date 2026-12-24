@@ -1215,7 +1215,7 @@ public class ThreadSession {
     }
 
     var problems: [String] = []
-    let modelID = model.flatMap { Self.matchChoice($0, in: models) }
+    let modelID = model.flatMap { Self.matchModel($0, in: models) }
     if let model, modelID == nil { problems.append(Self.unavailable("model", model, offered: models)) }
     // Applied after validation, so a refused request elsewhere changes nothing.
     let defaultAuto = mode.map { Self.isDefaultAutoRequest($0, modes: options.modes) } ?? false
@@ -1310,12 +1310,17 @@ public class ThreadSession {
   /// newer request is the one re-applied.
   private func rememberRequestedSetting(_ key: String, _ value: String) {
     let target = Self.matchSetting(key, in: settings)
-    let isEffort = Self.isEffortKey(key) || target?.category == "thought_level"
+    // Cursor's on/off Thinking sits beside its effort option; it isn't another name for it.
+    func namesEffort(_ key: String, _ option: SessionSetting?, _ value: String?) -> Bool {
+      if let option { return option.category == "thought_level" && !option.isToggle }
+      return Self.isEffortKey(key) && !["true", "false", "on", "off"].contains(value?.lowercased())
+    }
+    let isEffort = namesEffort(key, target, value)
     for old in (thread.settings ?? [:]).keys where old != (target?.id ?? key) {
       let oldTarget = Self.matchSetting(old, in: settings)
       let same =
         (target != nil && oldTarget?.id == target?.id)
-        || (isEffort && (Self.isEffortKey(old) || oldTarget?.category == "thought_level"))
+        || (isEffort && namesEffort(old, oldTarget, thread.settings?[old]))
       if same { rememberSetting(old, nil) }
     }
     rememberSetting(target?.id ?? key, value)
@@ -1748,7 +1753,8 @@ public class ThreadSession {
   /// option can change an earlier one, and chat's restore logic can discard a stale preference.
   private func verifyStatusPreferences(_ requested: ThreadInfo) throws {
     func require(_ setting: String, _ value: String, choices: [SessionChoice], current: String?) throws {
-      guard let id = Self.matchChoice(value, in: choices), id == current else {
+      let match = setting == "model" ? Self.matchModel(value, in: choices) : Self.matchChoice(value, in: choices)
+      guard let id = match, id == current else {
         // A retry of this helper must use the same explicit choices.
         updateThread {
           $0.model = requested.model
@@ -1775,8 +1781,9 @@ public class ThreadSession {
     // Subagents ask by name ("opus", "high"); nobody is watching to notice a
     // fallback to the defaults, so a value the agent doesn't offer fails the task.
     var problems: [String] = []
+    let savedModel = thread.model
     if let m = thread.model {
-      if let hit = Self.matchChoice(m, in: models) {
+      if let hit = Self.matchModel(m, in: models) {
         if hit != m { updateThread { $0.model = hit } }
         if hit != options.currentModel,
           !(await applyModel(hit, agent: a, session: sid, gen: gen)), thread.isSubagent
@@ -1795,6 +1802,13 @@ public class ThreadSession {
       }
     }
     guard isLive(gen, a) else { return }
+    // A Cursor model saved with its settings in its id keeps them, unless they were picked since.
+    for (key, value) in Self.modelParameters(savedModel ?? "") {
+      guard let s = Self.matchSetting(key, in: options.settings), Self.matchChoice(value, in: s.choices) != nil,
+        !(thread.settings ?? [:]).keys.contains(where: { Self.matchSetting($0, in: options.settings)?.id == s.id })
+      else { continue }
+      rememberSetting(s.id, value)
+    }
     for (key, value) in (thread.settings ?? [:]).sorted(by: { $0.key < $1.key }) {
       guard let s = Self.matchSetting(key, in: options.settings) else {
         if thread.isSubagent { problems.append(Self.unknownSetting(key, in: options.settings)) }
@@ -1940,6 +1954,18 @@ public class ThreadSession {
       currentModel = options.currentModel
       reportSetterError("model", error)
       return false
+    }
+  }
+
+  /// Select each offered model in turn so `onOptionsChange` reports what each one has. Only for
+  /// a session made to find that out, of an agent that keeps the choice to the session.
+  func visitModels() async {
+    guard let a = agent, let sid = sessionID, isConnected else { return }
+    let gen = generation
+    for id in options.models.map(\.id) where id != options.currentModel {
+      let applied = await applyModel(id, agent: a, session: sid, gen: gen)
+      guard isLive(gen, a) else { return }
+      if applied { publishOptions(refreshCatalog: true) }
     }
   }
 
@@ -2729,6 +2755,30 @@ public class ThreadSession {
     return choices.first { norm($0.id) == want || norm($0.name) == want }?.id
   }
 
+  /// `matchChoice` for models, also finding a Cursor model saved while its settings were
+  /// part of the id (`grok-4.7[effort=high,fast=true]`, now `grok-4.7`).
+  public nonisolated static func matchModel(_ requested: String, in models: [SessionChoice]) -> String? {
+    matchChoice(requested, in: models) ?? modelWithoutParameters(requested).flatMap { matchChoice($0, in: models) }
+  }
+
+  /// `id` without a trailing `[key=value,…]`; nil when it has none. Claude's `opus[1m]` is a
+  /// different model, not a parameter, so it is left alone.
+  nonisolated static func modelWithoutParameters(_ id: String) -> String? {
+    guard id.hasSuffix("]"), let open = id.lastIndex(of: "["), open != id.startIndex, id[open...].contains("=")
+    else { return nil }
+    return String(id[..<open])
+  }
+
+  /// The settings in such an id: `["effort": "high", "fast": "true"]`.
+  nonisolated static func modelParameters(_ id: String) -> [String: String] {
+    guard let bare = modelWithoutParameters(id) else { return [:] }
+    let pairs = id.dropFirst(bare.count + 1).dropLast().split(separator: ",").compactMap { part -> (String, String)? in
+      let kv = part.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+      return kv.count == 2 ? (kv[0], kv[1]) : nil
+    }
+    return Dictionary(pairs) { a, _ in a }
+  }
+
   /// Resolve a requested setting key to an advertised option: its id, its name
   /// or its category. `"effort"` (and `"reasoning"` / `"thinking"`) name the
   /// `thought_level` option, which each agent ids differently (claude `effort`,
@@ -2738,7 +2788,8 @@ public class ThreadSession {
     guard !want.isEmpty else { return nil }
     return settings.first { norm($0.id) == want || norm($0.name) == want }
       ?? settings.first { $0.category.map(norm) == want }
-      ?? (isEffortKey(key) ? settings.first { $0.category == "thought_level" } : nil)
+      // Not an on/off "Thinking" (Cursor), which has no levels.
+      ?? (isEffortKey(key) ? settings.first { $0.category == "thought_level" && !$0.isToggle } : nil)
   }
 
   /// Names callers use for the reasoning-effort option across agents.

@@ -110,6 +110,8 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   /// `finish_agent_worktree remove` of the thread still under way. Window: reads
   /// `SessionDelivery.worktreeRemovedNotices`.
   case worktreeControl
+  /// Host: understands `host/lookUpOptions`.
+  case optionsLookup
 
   package static let all = allCases.map(\.rawValue)
 }

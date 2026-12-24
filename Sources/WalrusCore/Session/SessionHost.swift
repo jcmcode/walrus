@@ -634,6 +634,11 @@ final class SessionHost: SubagentHost {
       return .null
     case "host/offers":
       return try .packet(config.availableAgents().map { coordinator.offer(for: $0) })
+    case "host/lookUpOptions":
+      // Only an enabled agent of the host's own config; the window sends no command to run.
+      let id = p["agent"]?.string
+      if let spec = config.availableAgents().first(where: { $0.id == id }) { await coordinator.lookUpOptions(for: spec) }
+      return try .packet(config.availableAgents().map { coordinator.offer(for: $0) })
     case "host/retireIfIdle":
       guard canRetire(after: ack) else { return false }
       shutdown()
@@ -751,6 +756,7 @@ final class SessionHost: SubagentHost {
     // Otherwise they stay in the transcript under a line saying the agent did not get them.
     for s in sessions.values { s.marksUnsentPrompts = true }
     for s in sessions.values { s.terminateNow() }
+    coordinator.stopLookups()
     store.flush()
     coordinator.flushCatalog()
     finished = true

@@ -285,6 +285,7 @@ struct NewChatView: View {
   /// Snapshots pass offers and a starting draft directly.
   var previewOffers: [AgentOffer]?
   var previewText: String?
+  var previewAgent: String?
 
   @State private var text = ""
   @State private var attachments: [Attachment] = []
@@ -321,7 +322,7 @@ struct NewChatView: View {
       includeDefault: true)
   }
   private var agent: String {
-    if let selectedAgent, model.availableAgents.contains(where: { $0.id == selectedAgent }) { return selectedAgent }
+    if let selectedAgent = selectedAgent ?? previewAgent, model.availableAgents.contains(where: { $0.id == selectedAgent }) { return selectedAgent }
     return model.preferredAgent(for: project)
   }
   private var noAgentAvailable: Bool { model.availableAgents.isEmpty || agent.isEmpty }
@@ -343,6 +344,7 @@ struct NewChatView: View {
   private enum ControlsDensity: Int, CaseIterable {
     case full      // attach, mode, agent settings, model + agent name, effort, send
     case compact   // drop agent name
+    case toggles   // on/off chips stay (Fast mode, Ultracode); other settings collapse
     case overflow  // the agent's settings collapse into the overflow menu
     case minimal   // mode + effort collapse too
   }
@@ -423,6 +425,9 @@ struct NewChatView: View {
       focused = true
       if previewOffers == nil { model.refreshStatusOffers() }
     }
+    .onChange(of: agent, initial: true) { _, agent in
+      if previewOffers == nil { model.lookUpAgentOptions(agent) }
+    }
     // ⌘N or the sidebar's + while this new chat is already up asks for its editor.
     .onChange(of: model.composerFocus) { _, request in
       if request?.thread == project.id { focused = true }
@@ -489,17 +494,27 @@ struct NewChatView: View {
       UnifiedAttachButton { add($0) }
         .disabled(working)
       if density == .minimal {
-        overflowMenu(settingsOnly: false)
+        overflowMenu(settings, settingsOnly: false)
           .disabled(working)
       } else {
         modeMenu
           .disabled(working)
-        if density == .overflow {
-          if !settings.isEmpty { overflowMenu(settingsOnly: true).disabled(working) }
-        } else {
-          ForEach(settings) { s in settingControl(s) }
-            .disabled(working)
+        let inline = density == .overflow ? [] : density == .toggles ? settings.filter(\.isToggle) : settings
+        let collapsed = density == .overflow ? settings : density == .toggles ? settings.filter { !$0.isToggle } : []
+        ForEach(inline) { s in settingControl(s) }
+          .disabled(working)
+        if !collapsed.isEmpty { overflowMenu(collapsed, settingsOnly: true).disabled(working) }
+      }
+      if model.agentOptionLookups.contains(agent) {
+        HStack(spacing: 5) {
+          ProgressView().controlSize(.mini).scaleEffect(0.65)
+          if density == .full {
+            Text("Loading settings…").font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
+          }
         }
+        .help("Asking \(agentName) which settings it has")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading \(agentName)’s settings")
       }
       Spacer(minLength: 8)
       UnifiedModelPicker(
@@ -557,10 +572,9 @@ struct NewChatView: View {
     }
   }
 
-  @ViewBuilder private func overflowMenu(settingsOnly: Bool) -> some View {
+  @ViewBuilder private func overflowMenu(_ settings: [SessionSetting], settingsOnly: Bool) -> some View {
     let modes = settingsOnly ? [] : offer?.modes ?? []
     let efforts = settingsOnly ? [] : offer?.efforts(for: launch.model) ?? []
-    let settings = self.settings
     if !modes.isEmpty || !efforts.isEmpty || !settings.isEmpty {
       let help = settingsOnly ? "More settings" : "Mode, effort and settings"
       let anyOn = settings.contains(where: \.isOn)

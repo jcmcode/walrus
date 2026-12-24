@@ -162,6 +162,20 @@ public final class ACPAgent {
     "claudeCode": ["options": ["mcpServersDelivery": "initialize", "settingsDelivery": "initialize"]]
   ]
 
+  /// What Walrus says it can do. Cursor folds a model's settings into its id
+  /// (`grok-4.7[effort=high,fast=true]`) unless the client asks for them apart; asked, it
+  /// advertises Fast, Context, Thinking and effort like any other agent's settings.
+  nonisolated package static func clientCapabilities(for spec: AgentSpec, allowWrites: Bool) -> JSON {
+    var caps: [String: JSON] = [
+      "fs": ["readTextFile": true, "writeTextFile": .bool(allowWrites)],
+      "terminal": false,
+    ]
+    if spec.command.contains(where: { ($0 as NSString).lastPathComponent == "cursor-agent" }) {
+      caps["_meta"] = ["parameterizedModelPicker": true]
+    }
+    return .object(caps)
+  }
+
   /// Spawn the process and run `initialize`.
   public func start() async throws {
     stopped = false
@@ -195,10 +209,7 @@ public final class ACPAgent {
       "initialize",
       [
         "protocolVersion": 1,
-        "clientCapabilities": [
-          "fs": ["readTextFile": true, "writeTextFile": .bool(allowWrites)],
-          "terminal": false,
-        ],
+        "clientCapabilities": Self.clientCapabilities(for: spec, allowWrites: allowWrites),
         "clientInfo": ["name": "walrus", "title": "Walrus", "version": "0.1.0"],
       ])
     agentInfo = result["agentInfo"]

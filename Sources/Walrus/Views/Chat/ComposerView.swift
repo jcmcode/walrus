@@ -471,6 +471,7 @@ struct ComposerView: View {
   /// How much of the option bar is collapsed into the "more" menu.
   private enum Density: Int, CaseIterable {
     case full  // everything inline
+    case toggles  // on/off chips stay (Fast mode, Ultracode); other secondary settings in overflow
     case compact  // secondary settings in overflow
     case minimal  // only model + mode inline; effort too moves to overflow
     case iconMode  // mode shrinks to its icon
@@ -482,6 +483,7 @@ struct ComposerView: View {
   private func inlineSettings(_ d: Density) -> [SessionSetting] {
     switch d {
     case .full: return session.settings
+    case .toggles: return session.settings.filter { isPrimary($0) || $0.isToggle }
     case .compact: return session.settings.filter(isPrimary)
     case .minimal, .iconMode, .tiny: return []
     }
@@ -490,6 +492,7 @@ struct ComposerView: View {
   private func overflowSettings(_ d: Density) -> [SessionSetting] {
     switch d {
     case .full: return []
+    case .toggles: return session.settings.filter { !isPrimary($0) && !$0.isToggle }
     case .compact: return session.settings.filter { !isPrimary($0) }
     case .minimal, .iconMode, .tiny: return session.settings
     }
@@ -533,7 +536,7 @@ struct ComposerView: View {
       if let pct = session.contextPercent, !(unified && d == .tiny) {
         ContextRing(percent: pct, used: session.contextUsed, size: session.contextSize).fixedSize()
       }
-      if unified { unifiedPicker(groups: unifiedGroups, showsAgentName: d == .full || d == .compact) }
+      if unified { unifiedPicker(groups: unifiedGroups, showsAgentName: d == .full || d == .toggles || d == .compact) }
       actionButtons
     }
   }

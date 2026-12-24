@@ -169,6 +169,43 @@ extension AppModel {
     }
   }
 
+  /// An agent was picked in a new chat: when none of its sessions has said what it offers yet,
+  /// have it start once to find out, so its settings show before the first message.
+  func lookUpAgentOptions(_ agent: String) {
+    guard !Snapshots.isIsolatedRun, !agentOptionLookups.contains(agent),
+      let spec = availableAgents.first(where: { $0.id == agent })
+    else { return }
+    if let offer = cachedAgentOffers.first(where: { $0.id == agent }),
+      !SubagentCoordinator.needsLookup(offer, of: spec) { return }
+    let host = sessionHost
+    if let host, !host.supports(.optionsLookup) { return }
+    agentOptionLookups.insert(agent)
+    let generation = statusOffersGeneration
+    Task { [weak self] in
+      // The model it starts on is known seconds before the last one is: show that meanwhile.
+      let early = Task { [weak self] in
+        for _ in 0..<5 {
+          try await Task.sleep(nanoseconds: 2_000_000_000)
+          self?.refreshStatusOffers()
+        }
+      }
+      defer { early.cancel() }
+      var offers: [AgentOffer]?
+      if let host { offers = try? await host.lookUpOptions(agent: agent) }
+      else { await self?.subagentCoordinator.lookUpOptions(for: spec) }
+      guard let self else { return }
+      agentOptionLookups.remove(agent)
+      // Another agent's lookup finished meanwhile, or the agents were edited: ask for the
+      // current list rather than show one of the two.
+      guard let offers, statusOffersGeneration == generation else { return refreshStatusOffers() }
+      // A plain refresh asked for earlier would bring back the older list.
+      statusOffersTask?.cancel()
+      statusOffersTask = nil
+      statusOffersGeneration = UUID()
+      statusOffers = offers
+    }
+  }
+
   /// A project's own switch. Turning it off cancels its run; the saved report stays.
   func setStatusOn(_ on: Bool, for projectID: UUID) {
     updateProjectStatus(projectID) { $0.enabled = on ? nil : false }

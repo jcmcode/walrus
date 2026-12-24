@@ -440,6 +440,19 @@ public final class SessionHostClient {
     return try await client.request("host/offers").unpack([AgentOffer].self)
   }
 
+  /// Have the host learn what `agent` offers if it doesn't know yet (`lookUpOptions`), then
+  /// every agent's offers. On its own connection: starting an agent takes seconds. Nil when
+  /// the host is from before this.
+  public func lookUpOptions(agent: String) async throws -> [AgentOffer]? {
+    guard supports(.optionsLookup) else { return nil }
+    let client = Self.connection(endpoint)
+    defer { client.close() }
+    DispatchQueue.global().asyncAfter(deadline: .now() + SubagentCoordinator.lookupTimeout + 10) { [weak client] in
+      client?.close()
+    }
+    return try await client.request("host/lookUpOptions", params: ["agent": .string(agent)]).unpack([AgentOffer].self)
+  }
+
   public func session(_ thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem]) -> ThreadSession {
     HostedThreadSession(thread: thread, spec: spec, cached: cached, client: self)
   }

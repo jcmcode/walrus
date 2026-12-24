@@ -40,7 +40,28 @@ enum UnifiedChatSnapshots: SnapshotArea {
       AgentOffer(
         id: "codex", name: "Codex",
         models: [SessionChoice(id: "gpt-5.5", name: "GPT-5.5")], effortsByModel: ["gpt-5.5": ["low", "medium", "high"]],
-        modes: [SessionChoice(id: "agent", name: "Approve for me"), SessionChoice(id: "read-only", name: "Read Only")]),
+        modes: [SessionChoice(id: "agent", name: "Approve for me"), SessionChoice(id: "read-only", name: "Read Only")],
+        settingsByModel: ["gpt-5.5": [
+          SessionSetting(id: "fast-mode", name: "Fast mode", current: "off", choices: onOff, category: "speed"),
+          SessionSetting(
+            id: "collaboration_mode", name: "Collaboration mode", current: "default",
+            choices: [SessionChoice(id: "default", name: "Default"), SessionChoice(id: "plan", name: "Plan")],
+            category: "collaboration_mode"),
+        ]]),
+      AgentOffer(
+        id: "cursor", name: "Cursor", models: [SessionChoice(id: "grok-4.7", name: "Grok 4.7")],
+        effortsByModel: ["grok-4.7": ["low", "medium", "high"]],
+        modes: [SessionChoice(id: "agent", name: "Agent"), SessionChoice(id: "plan", name: "Plan")],
+        settingsByModel: ["grok-4.7": [
+          SessionSetting(
+            id: "context", name: "Context", current: "256k",
+            choices: [SessionChoice(id: "256k", name: "256K"), SessionChoice(id: "500k", name: "500K")],
+            category: "model_config"),
+          SessionSetting(
+            id: "fast", name: "Fast", current: "true",
+            choices: [SessionChoice(id: "false", name: "Off"), SessionChoice(id: "true", name: "Fast")],
+            category: "model_config"),
+        ]]),
     ]
 
     let pr = Snapshots.Renderer(dir: r.dir, model: model)
@@ -66,6 +87,14 @@ enum UnifiedChatSnapshots: SnapshotArea {
       NewThreadSheet(project: model.projects[0], previewOffers: offers)
     }
     model.rememberLaunch(.init(), agent: "claude", in: project.id)
+    // Each agent brings its own settings, and one not heard from yet says it is being asked.
+    for agent in ["codex", "cursor", "agy"] {
+      if agent == "agy" { model.agentOptionLookups = [agent] }
+      pr.shot("unified-new-chat-agent-\(agent)", CGSize(width: 900, height: 420), settle: 0.3) {
+        NewChatView(project: project, previewOffers: offers, previewAgent: agent, previewIsRepository: true)
+      }
+    }
+    model.agentOptionLookups = []
     // Clear the preview draft NewChatView wrote to `newChatDrafts` so later shots start clean.
     model.newChatDrafts.removeAll()
     model.newChatAttachments.removeAll()
@@ -110,6 +139,15 @@ enum UnifiedChatSnapshots: SnapshotArea {
         VStack { Spacer(); ComposerView(session: session, unified: true) }
       }
     }
+    // A running Codex chat with its settings: Fast mode stays in view as the row narrows.
+    let settled = session.settings
+    session.settings = settled + (offers[1].settingsByModel["gpt-5.5"] ?? [])
+    for width in [640.0, 900] {
+      pr.shot("unified-composer-settings-\(Int(width))", CGSize(width: width, height: 150), settle: 0.3) {
+        VStack { Spacer(); ComposerView(session: session, unified: true) }
+      }
+    }
+    session.settings = settled
     pr.shot("unified-new-chat-narrow", CGSize(width: 520, height: 520), settle: 0.3) {
       NewChatView(project: project, previewOffers: offers)
     }

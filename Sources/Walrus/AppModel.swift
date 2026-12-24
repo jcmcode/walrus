@@ -496,6 +496,8 @@ final class AppModel {
   var statusOffers: [AgentOffer]?
   @ObservationIgnored var statusOffersGeneration = UUID()
   @ObservationIgnored var statusOffersTask: Task<Void, Never>?
+  /// Agents being started to learn what they offer (`lookUpAgentOptions`).
+  var agentOptionLookups: Set<String> = []
   /// A relaunch in progress gives existing Status runs a short grace period and prevents new runs.
   @ObservationIgnored var statusUpdatePending = false
   var preparingThreadWorkspaces = 0
@@ -2463,6 +2465,7 @@ final class AppModel {
       if !didHandOff { quitSessionHost(sessionHost) }
     } else {
       subagentCoordinator.bridge.stop()
+      subagentCoordinator.stopLookups()
       for s in sessions.values { s.terminateNow() }
     }
     subagentBridgeRunning = false

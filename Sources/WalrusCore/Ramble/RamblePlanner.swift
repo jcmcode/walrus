@@ -54,6 +54,16 @@ public struct AgentOffer: Codable, Hashable, Sendable {
     startModel = try? c.decodeIfPresent(String.self, forKey: .startModel)
   }
 
+  /// Whether any session has said which settings this agent has (possibly none). Not one that
+  /// still had them in its model ids (Cursor, before Walrus asked for them apart).
+  public var knowsSettings: Bool {
+    (!settingsByModel.isEmpty || settingsWithoutModel != nil)
+      && !models.contains { ThreadSession.modelWithoutParameters($0.id) != nil }
+  }
+
+  /// Whether that is known for every model offered, not only the ones used so far.
+  public var knowsEveryModel: Bool { knowsSettings && models.allSatisfy { settingsByModel[$0.id] != nil } }
+
   /// Efforts for `model`, falling back to every level seen on any model.
   public func efforts(for model: String?) -> [String] {
     if models.isEmpty, let effortsWithoutModel { return effortsWithoutModel }

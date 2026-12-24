@@ -40,7 +40,17 @@ public struct ThreadLaunchOptions: Codable, Hashable, Sendable {
   public func normalized(for offer: AgentOffer?) -> ThreadLaunchOptions {
     guard let offer else { return ThreadLaunchOptions() }
     var o = self
-    if let m = o.model, !offer.models.contains(where: { $0.id == m }) { o.model = nil }
+    if let m = o.model, !offer.models.contains(where: { $0.id == m }) {
+      // A pick remembered from before Cursor's settings left the model id.
+      let bare = ThreadSession.modelWithoutParameters(m)
+      o.model = offer.models.first { $0.id == bare }?.id
+      if o.model != nil {
+        for (key, value) in ThreadSession.modelParameters(m) {
+          if ThreadSession.isEffortKey(key), key != "thinking" { o.effort = o.effort ?? value }
+          else if o.settings?[key] == nil { o.setSetting(key, value) }
+        }
+      }
+    }
     if let md = o.mode, !offer.modes.contains(where: { $0.id == md }) { o.mode = nil }
     if let e = o.effort, !offer.efforts(for: o.model).contains(e) { o.effort = nil }
     let offered = offer.settings(for: o.model)

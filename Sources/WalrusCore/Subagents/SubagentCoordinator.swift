@@ -70,6 +70,16 @@ public final class SubagentCoordinator {
   /// callers can pick a model, mode and effort before spawning. Agents only advertise
   /// these once a session exists, so an agent no thread has run yet is absent.
   private var catalog: [String: AgentOptions]
+  /// Sessions started only to read what an agent offers (`lookUpOptions`), by agent.
+  private var lookups: [String: Lookup] = [:]
+  /// Agents already looked up by this process, so one that fails isn't started again at
+  /// every glance. A chat with it records its options like any other.
+  private var lookedUp = Set<String>()
+
+  private struct Lookup {
+    let session: ThreadSession
+    let task: Task<Void, Never>
+  }
 
   private struct AgentOptions: Codable, Equatable, Sendable {
     var models: [SessionChoice] = []
@@ -290,7 +300,7 @@ public final class SubagentCoordinator {
   public func noteOptions(from session: ThreadSession) {
     let agent = session.thread.agent
     guard !session.models.isEmpty || !session.modes.isEmpty || !session.advertisedModes.isEmpty || !session.settings.isEmpty else {
-      forgetOptions(agent: agent)
+      dropOptions(agent: agent)
       return
     }
     verifiedAgents.insert(agent)
@@ -360,6 +370,75 @@ public final class SubagentCoordinator {
 
   /// Drop what an agent advertised (its command or package changed).
   public func forgetOptions(agent: String) {
+    lookedUp.remove(agent)
+    if let old = lookups.removeValue(forKey: agent) { old.session.shutdown() }
+    dropOptions(agent: agent)
+  }
+
+  /// How long an agent may take to say what it offers.
+  public nonisolated static let lookupTimeout: TimeInterval = 30
+
+  /// Learn what `spec` offers before any chat has used it, so a new chat can show its
+  /// settings as soon as it is picked: start it once in Walrus' own empty folder, read what
+  /// the new session advertises, and stop it. No prompt is sent. Where that is harmless
+  /// (`canVisitModels`) it also selects each model, since they differ in what they have.
+  /// Returns at once when the settings are known, were already asked for, or the adapter
+  /// would have to be installed first.
+  public func lookUpOptions(for spec: AgentSpec, timeout: TimeInterval = lookupTimeout) async {
+    if let running = lookups[spec.id] { return await running.task.value }
+    guard let catalogURL, spec.enabled, Self.needsLookup(offer(for: spec), of: spec), lookedUp.insert(spec.id).inserted else { return }
+    let dir = catalogURL.deletingLastPathComponent().appendingPathComponent("probe", isDirectory: true)
+    let session = ThreadSession(
+      thread: ThreadInfo(projectID: UUID(), agent: spec.id, title: "Agent options", cwd: dir.path), spec: spec)
+    session.onOptionsChange = { [weak self] s in
+      // Not after `forgetOptions`: the command it ran is no longer this agent's.
+      guard let self, self.lookups[spec.id]?.session === s else { return }
+      self.noteOptions(from: s)
+    }
+    let task = Task { [weak self] in
+      let ready = await Task.detached(priority: .userInitiated) {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return !AdapterInstaller.needsInstall(spec)
+      }.value
+      if ready, self?.lookups[spec.id]?.session === session {
+        session.connect()
+        let deadline = Task {
+          try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+          session.shutdown()
+        }
+        await session.waitForConnection()
+        if Self.canVisitModels(spec) { await session.visitModels() }
+        deadline.cancel()
+        await session.terminate()
+      } else if !ready {
+        // Its adapter is still being installed: ask again the next time it is picked.
+        self?.lookedUp.remove(spec.id)
+      }
+      if let self, self.lookups[spec.id]?.session === session { self.lookups[spec.id] = nil }
+    }
+    lookups[spec.id] = Lookup(session: session, task: task)
+    await task.value
+  }
+
+  /// Whether selecting a model in a throwaway session leaves nothing behind. Checked for
+  /// these adapters; Cursor instead saves a model set over ACP as the user's own default.
+  package nonisolated static func canVisitModels(_ spec: AgentSpec) -> Bool {
+    spec.command.contains { ["claude-agent-acp", "codex-acp"].contains(($0 as NSString).lastPathComponent) }
+  }
+
+  /// Whether a lookup could add to what `offer` says about `spec`.
+  public nonisolated static func needsLookup(_ offer: AgentOffer, of spec: AgentSpec) -> Bool {
+    !(canVisitModels(spec) && !offer.models.isEmpty ? offer.knowsEveryModel : offer.knowsSettings)
+  }
+
+  /// Stop lookups still running (quitting).
+  public func stopLookups() {
+    let running = lookups.values.map(\.session)
+    lookups = [:]
+    for s in running { s.terminateNow(grace: 0.1) }
+  }
+
+  private func dropOptions(agent: String) {
     verifiedAgents.remove(agent)
     if catalog.removeValue(forKey: agent) != nil { saveCatalog() }
   }
