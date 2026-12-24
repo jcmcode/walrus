@@ -24,7 +24,7 @@ enum NotificationSnapshots: SnapshotArea {
     feed.add(AppNotification(kind: .ci, title: "#142 Add notifications bell", body: "walrus: CI failing", date: now.addingTimeInterval(-40 * 60)))
     feed.add(AppNotification(kind: .error, title: t3.title, body: "Antigravity error: connection closed", threadID: t3.id, agent: "agy", date: now.addingTimeInterval(-12 * 60)))
     feed.add(AppNotification(kind: .finished, title: t1.title, body: NotificationText.finished(agent: "Claude", items: [ChatItem(kind: .assistant, text: "Moved the Files panel into the sidebar.\n\nAll **212** tests pass and the snapshots match.")]), threadID: t1.id, agent: "claude", date: now.addingTimeInterval(-5 * 60)))
-    feed.add(AppNotification(kind: .needsInput, title: t2.title, body: NotificationText.needsInput(agent: "Codex", permission: PermissionPrompt(id: "1", tool: ToolInfo(id: "t", title: "swift test acp.reconnect", kind: "execute"), options: [])), threadID: t2.id, agent: "codex", date: now.addingTimeInterval(-40)))
+    feed.add(AppNotification(kind: .needsInput, title: t2.title, body: NotificationText.permission(agent: "Codex", permission: PermissionPrompt(id: "1", tool: ToolInfo(id: "t", title: "swift test acp.reconnect", kind: "execute"), options: [])).body, threadID: t2.id, agent: "codex", date: now.addingTimeInterval(-40)))
     m.notifications = feed
 
     let s = Snapshots.Renderer(dir: r.dir, model: m)
