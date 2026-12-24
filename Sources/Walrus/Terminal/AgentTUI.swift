@@ -79,9 +79,8 @@ enum OpenInTerminal {
     if let path = await Task.detached(operation: { AgentShims.prepending(to: Shell.environment["PATH"]) }).value {
       environment["PATH"] = path
       if tuiExecutable(spec) == "codex" {
-        let space = launch.firstIndex(of: " ") ?? launch.endIndex
         let flags = AgentShims.codexFlags(path: path).map(Shell.quote).joined(separator: " ")
-        launch = String(launch[..<space]) + " " + flags + String(launch[space...])
+        launch = CommandLine.inserting(flags, afterFirstWordOf: launch)
       }
     }
     return TerminalLaunch(label: base, command: launch, environment: environment)
@@ -98,7 +97,7 @@ enum OpenInTerminal {
   }
 
   private nonisolated static func tuiExecutable(_ spec: AgentSpec) -> String {
-    let cmd = (spec.tuiCommand ?? spec.id).split(separator: " ").first.map(String.init) ?? ""
+    let cmd = CommandLine.split(spec.tuiCommand ?? spec.id).first ?? ""
     return (cmd as NSString).lastPathComponent
   }
 

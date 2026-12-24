@@ -317,6 +317,8 @@ final class HostedThreadSession: ThreadSession {
 
   override func send(_ text: String, attachments: [Attachment]) { send(text, attachments, named: nil) }
   override func send(_ text: String, attachments: [Attachment], submission: String) {
+    // Goes back under its id even when the host doesn't name submissions.
+    if returnIfChangingCheckout(text, attachments, id: submission) { return }
     send(text, attachments, named: namesSubmissions ? submission : nil)
   }
 
@@ -347,10 +349,13 @@ final class HostedThreadSession: ThreadSession {
       guard let self else { return }
       if let submission, batch.accepted?.contains(submission) == true {
         onSubmissionAccepted?(thread, submission)
-      } else if submission != nil || batch.submissionRefusal != nil {
+      } else if submission != nil {
         // Answered without queueing it (a Terminal UI thread says so in its transcript).
         onPromptsReturned?(thread, back)
         if let reason = batch.submissionRefusal { submissionNotice = reason }
+      } else if let reason = batch.submissionRefusal {
+        submissionNotice = reason
+        onPromptsReturned?(thread, back)
       }
     }, failed: { [weak self] error in
       guard let self else { return nil }
