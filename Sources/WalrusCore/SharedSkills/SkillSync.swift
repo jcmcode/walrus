@@ -188,7 +188,9 @@ extension SkillStore {
     var rows = [UUID: [SkillRow]]()
     let all = names.union(state.copies.map(\.name)).union(state.outputs.keys)
       .union(state.saved.map(\.name)).union(state.removed.keys)
-    let ordered = locations.sorted { $0.key < $1.key }
+    // Missing folders last: the record of one that moved proves whose copy is at the new place.
+    let sorted = locations.sorted { $0.key < $1.key }
+    let ordered = sorted.filter { access($0.key, F_OK) == 0 } + sorted.filter { access($0.key, F_OK) != 0 }
     for name in all.sorted() {
       let url = library.appendingPathComponent(name)
       var item: SkillImport?
@@ -209,7 +211,7 @@ extension SkillStore {
       var conflicts = [String: SkillIssue]()
       var reviewed = Set<String>()
       var withdraw = [String: SkillGit]()
-      let previous = state.copies.filter { $0.name == name }.compactMap(\.copy)
+      let previous = state.copies.filter { $0.name == name }
       func key(_ git: SkillGit) -> String { git.common + "\0" + git.prefix }
       func receipt(_ state: SkillState, _ path: String) -> SkillCopy? {
         state.copies.first { $0.name == name && $0.path == path }
@@ -310,7 +312,11 @@ extension SkillStore {
               let tracked = try target.git?.tracked(name, shared: target.shared(), removing: desired == nil) == true
               if !tracked {
                 let ours = try target.recognize(&current, original: item?.contents, removed: state.removed[name], previous: previous)
-                if !ours && existing == nil { return }
+                if !ours && existing == nil {
+                  // Git checkouts were told by `collision`. A plain folder has no siblings to check.
+                  if desired != nil { throw SkillProblem("An existing skill takes precedence.") }
+                  return
+                }
               }
               if desired == nil && existing == nil && current.copy == nil { return }
               if let git = target.git, desired == nil { withdraw[key(git)] = git }

@@ -200,9 +200,14 @@ final class SkillRemoval {
             // Git saves the skill itself. Our rule still hides files added beside it.
             keep(name, live, owned + "/", try SkillFiles.leftovers(live, placed: [:]).all, edited: false)
           } else {
+            // The user's own can hold the same files. Nothing would be saved or reported if it
+            // passed for a copy that can be placed again.
+            let others = state.copies.filter { $0.name == name }
+            let ours = receipt?.placed != nil || receipt?.pending?.owns(info) == true || SkillMark.matches(live, base, name)
+              || others.contains { $0.moved(info, name: name) { common } }
             let stamps = [receipt?.copy, receipt?.pending].compactMap { $0 }
-              + state.copies.filter { $0.name == name }.compactMap(\.copy) + [state.removed[name]].compactMap { $0 }
-            let known = manifest(live, info, stamps)
+              + others.compactMap(\.copy) + [state.removed[name]].compactMap { $0 }
+            let known = ours ? manifest(live, info, stamps) : nil
             let found = try SkillFiles.leftovers(live, placed: known ?? [:])
             let edited = known == nil || found.changed
             keep(name, live, owned + "/", edited ? found.all : found.extra, edited: edited)

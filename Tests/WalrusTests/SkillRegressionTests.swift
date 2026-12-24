@@ -165,12 +165,13 @@ func skillRecordTests(_ t: T) throws {
     t.expect(try f.refresh().issues.isEmpty)
     t.expect(!String(decoding: try Data(contentsOf: f.exclude), as: UTF8.self).contains("Walrus"))
   }
-  for kind in ["V1", "V2", "V4", "V5", "G5"] {
+  // V4, a copy brought into another clone by hand, is the user's: see skillHandMovedTests.
+  for kind in ["V1", "V2", "V5", "G5"] {
     try withDirectory(kind) { base in
       let f = try SkillFixture(base)
       try f.add()
       let tree = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get()
-      let before = try f.refresh()
+      _ = try f.refresh()
       let moved = base.appendingPathComponent("moved")
       var project = f.project, path = f.repo.path
       switch kind {
@@ -183,12 +184,6 @@ func skillRecordTests(_ t: T) throws {
       case "V2":
         try git(f.repo, "worktree", "move", tree.path, moved.path)
         path = moved.path
-      case "V4":
-        for provider in [".agents", ".claude"] {
-          try f.fm.copyItem(at: f.repo.appendingPathComponent(provider), to: f.other.appendingPathComponent(provider))
-        }
-        path = f.other.path
-        try f.store.choose(before, scope: SkillScope(all: true))
       case "V5":
         try git(f.repo, "worktree", "remove", tree.path)
         try f.fm.moveItem(at: f.repo, to: moved)

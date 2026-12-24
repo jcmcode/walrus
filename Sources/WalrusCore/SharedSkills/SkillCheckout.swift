@@ -135,10 +135,10 @@ struct SkillCheckout {
     return paths
   }
 
-  /// A stash restore can change both identities. Reclaim only a known
-  /// manifest or the original. A tracked path is never ours.
+  /// Whether Walrus placed what is at this path. Without its recorded identity that takes both
+  /// evidence (`SkillOwnership`) and contents Walrus knows. A tracked path is never ours.
   func recognize(_ item: inout SkillCopy, original: SkillFiles?, removed: SkillStamp? = nil,
-    previous: [SkillStamp] = []) throws -> Bool {
+    previous: [SkillCopy] = []) throws -> Bool {
     let name = item.name
     var known = false
     if let agents = try parent(".agents", create: false), let current = try agents.info(name) {
@@ -146,7 +146,9 @@ struct SkillCheckout {
       if !known {
         guard current.st_mode & S_IFMT == S_IFDIR else { return false }
         let folder = try SkillFolder(name, in: agents.fd)
-        var stamps = [item.copy, item.pending].compactMap { $0 } + previous
+        guard item.placed != nil || SkillMark.matches(folder, path, name)
+          || previous.contains(where: { $0.moved(current, name: name) { git?.common } }) else { return false }
+        var stamps = [item.copy, item.pending].compactMap { $0 } + previous.compactMap(\.copy)
         if let original { stamps.append(SkillStamp(current, hash: original.hash, files: original.manifest)) }
         if let removed { stamps.append(removed) }
         for stamp in stamps {
@@ -251,6 +253,8 @@ struct SkillCheckout {
     var displaced = false
     if tracked && git?.tracksCopy(name) == true {
       item.copy = nil
+      // The user committed it, so it stays theirs if they stop tracking it.
+      if let agents, let folder = try? SkillFolder(name, in: agents.fd) { SkillMark.clear(folder) }
     } else if let current, let stamp = item.copy, stamp.owns(current), let agents {
       // Old receipts only had a whole-directory digest. When the original
       // still matches, it supplies the placed paths even after a script ran.
@@ -277,6 +281,8 @@ struct SkillCheckout {
         let folder = try SkillFolder(name, in: agents.fd)
         guard fchmod(folder.fd, current.st_mode & 0o777 | 0o700) == 0 else { throw skillIO(name) }
       }
+      // Copies from before the mark, or that lost it in a stash or a moved checkout.
+      if desired != nil { SkillMark.set(folder, path, name) }
     } else {
       if current != nil && desired != nil { throw conflict }
       if current == nil, item.copy != nil, desired != nil, git?.stashed(name) == true {
@@ -337,6 +343,7 @@ struct SkillCheckout {
           let built = try SkillFolder(temp, in: stage.fd)
           guard let stamp = try stage.info(temp), try SkillFiles.scan(built).hash == desired.hash
           else { throw SkillProblem("Couldn’t verify the staged copy.") }
+          SkillMark.set(built, path, name)
           if let files = item.copy?.files {
             try SkillFiles.carry(from: SkillFolder(name, in: agents.fd), to: built, placed: files)
           }

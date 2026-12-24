@@ -7,7 +7,8 @@ extension SkillStore {
   /// has. Walrus's copies are meant to be ignored, but a branch's own rules can show them, and
   /// a snapshot of "all changes" would then commit them for good. This doesn't rely on those
   /// rules or on a refresh having run. An edited copy still counts as Walrus's. A skill with
-  /// tracked files, or that no record matches, is the user's. Throws when it can't tell.
+  /// tracked files, or that no record says Walrus put here, is the user's, whatever is in it.
+  /// Throws when it can't tell.
   package func managed(_ added: [String], tracked: [String], in top: String) throws -> [String] {
     struct Root { let base, provider, name: String; let info: stat; let path: String }
     let top = Git.canonicalPath(top)
@@ -51,17 +52,22 @@ extension SkillStore {
     }
     let state = try locked { $0 }
 
-    /// By identity wherever the record says it is, because a worktree can move. By contents only
-    /// at the recorded place, for a copy that a stash or a backup brought back.
+    var common: String??
+    func repository() -> String? {
+      if let common { return common }
+      let found = (try? SkillGit.inspect(top))?.common
+      common = found
+      return found
+    }
+    /// By identity at the recorded place or in a checkout that moved. By contents only at the
+    /// recorded place, for a copy that a stash or a backup brought back.
     func ownsCopy(_ base: String, _ name: String, _ info: stat) -> Bool {
-      if state.copies.contains(where: { $0.copy?.owns(info) == true || $0.pending?.owns(info) == true }) { return true }
+      let here = state.copies.filter { $0.path == base && $0.name == name }
+      if here.contains(where: { $0.copy?.owns(info) == true || $0.pending?.owns(info) == true })
+        || state.copies.contains(where: { $0.moved(info, name: name, common: repository) }) { return true }
       guard info.st_mode & S_IFMT == S_IFDIR,
         let folder = try? SkillFolder(base + "/.agents/skills/" + name) else { return false }
-      return state.copies.filter { $0.path == base && $0.name == name }.contains { item in
-        [item.copy, item.pending].compactMap { $0 }.contains { stamp in
-          (try? SkillFiles.placed(in: folder, stamp: stamp).hash) == stamp.hash
-        }
-      }
+      return here.compactMap(\.placed).contains { (try? SkillFiles.placed(in: folder, stamp: $0).hash) == $0.hash }
     }
     return try roots.filter { root in
       guard !state.uncertain(root.base, name: root.name) else { throw Self.unsure(root.path) }
