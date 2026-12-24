@@ -257,7 +257,7 @@ package enum PrivateMCPFile {
   }
 }
 
-/// A mirror only needs the attempted revisions and any capability mismatch.
+/// A mirror only needs the attempted revisions and whether the launch failed.
 public struct MCPLaunch: Codable, Equatable, Sendable {
   package var ids: [UUID]
   // Older mirrors require this field. New hosts relay HTTP over stdio when needed.
@@ -280,7 +280,7 @@ public struct MCPLaunch: Codable, Equatable, Sendable {
 }
 
 extension SharedMCPServer {
-  /// Even an adapter which prints its entire config sees only an opaque ID.
+  /// Production adapters receive only an opaque ID. Tests explicitly select a scratch store.
   /// Replacing an entry gives it a fresh ID so a stale launch cannot run new code.
   package func helperArgs(store: SharedMCPStore? = nil) -> [String] {
     var args = ["--shared-mcp", id.uuidString]

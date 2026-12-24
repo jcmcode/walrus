@@ -53,6 +53,26 @@ import WalrusCore
     shots.shot("mcp-url", CGSize(width: 464, height: 508)) {
       MCPServerSheet(project: project, server: docs, editing: true).fixedSize()
     }
+    do {
+      let testDirectory = dir.appendingPathComponent("isolated-mcp")
+      let store = SharedMCPStore(directory: testDirectory)
+      try store.save([local])
+      let entries: JSON = [try JSON.parse(JSONEncoder().encode(local)), ["name": "broken"]]
+      try entries.data().write(to: store.file)
+      let settings = MCPSettings(directory: testDirectory)
+      guard settings.servers == [local], settings.loadError?.contains("broken") == true else {
+        throw MCPProblem("missing entry warning")
+      }
+      model.sharedMCP.servers = settings.servers
+      model.sharedMCP.loadError = settings.loadError
+      shots.shot("mcp-reload", CGSize(width: Theme.sidebarDefaultWidth, height: 480)) {
+        SidebarView(allProjectsOverride: false)
+      }
+      try store.save([local, docs])
+      settings.reload()
+      guard settings.servers == [local, docs], settings.loadError == nil else { throw MCPProblem("reload failed") }
+      print("PASS MCP partial load and repair")
+    } catch { Snapshots.record("FAIL MCP partial load and repair") }
     local.name = "walrus"
     do {
       try local.validate()

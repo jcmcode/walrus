@@ -11,14 +11,17 @@ and credentials together in `mcp-servers.json` (0600) beside state.json. Never i
 After ACP initialize, `SubagentCoordinator.attachMCP` appends eligible entries independently of
 the Walrus bridge and checks `mcpCapabilities.http`. Hidden sessions get none. A host listing
 `sharedMCP` reads the same file on each launch. Older hosts continue without shared entries
-until replaced. The optional `MCPLaunch` presentation carries only IDs and capability or load
-issues. Comparing IDs shows pending changes without reconnecting the chat.
+until replaced. Compare revision IDs in the optional `MCPLaunch` presentation or opt-in
+`host/tui` reply to show pending changes. A bad entry leaves valid servers usable and the
+list read-only until repaired and reloaded. Only names visible together must be unique.
 
 Command servers, HTTP servers with headers and all supported Terminal UI launches use
 `walrus-mcp --shared-mcp <id>`. The helper reads the private file, then replaces itself with the
-command or forwards stdio to Streamable HTTP. Only credential-free HTTP entries go directly to
-ACP. Codex's bridge token stays in the per-thread staging directory too. Test with
-`swift run walrus-tests mcp` and `WALRUS_SNAPSHOT_ONLY=MCP`.
+command or forwards stdio to Streamable HTTP. Only headerless HTTP entries go directly to
+ACP agents advertising HTTP. Distinct revision keys prevent merging with an agent’s own
+server settings. Claude plugins already namespace their keys. Codex's bridge token stays
+in a private per-thread file. `swift run walrus-tests mcp` builds and exercises the helper
+using an explicit debug-only `--test-support-dir`. Render with `WALRUS_SNAPSHOT_ONLY=MCP`.
 
 ## In the chat
 

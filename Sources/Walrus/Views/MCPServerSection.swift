@@ -20,8 +20,7 @@ import WalrusCore
       let list = try store?.read()
       servers = list?.servers ?? []
       loadError = list?.warning
-    }
-    catch { loadError = error.localizedDescription }
+    } catch { loadError = error.localizedDescription }
   }
 
   func replace(_ old: SharedMCPServer?, with server: SharedMCPServer?, threads: [ThreadInfo], projects: [Project]) throws {
