@@ -1144,6 +1144,20 @@ enum EditorSnapshots: SnapshotArea {
     }
     let area = CGRect(x: 0, y: 0, width: size.width - MarkdownDockGeometry.chatWidth, height: size.height)
     _ = settles { other.editor.text.window === window }
+    // Drag a tab along its own bar to reorder it; dragging onto its own side does nothing.
+    try expect(dock.panes.pane(pane)?.tabs == [doc.id, other.id], "two tabs before reorder")
+    let barY = size.height - MarkdownTabBar.height / 2
+    try expect(drag(other, from: pane, to: CGPoint(x: 20, y: barY))
+      && dock.panes.pane(pane)?.tabs == [other.id, doc.id]
+      && dock.panes.pane(pane)?.selected == other.id,
+      "dragging onto the start of its bar reorders: \(String(describing: dock.panes.pane(pane)?.tabs))")
+    Snapshots.spin(0.1)
+    try expect(!drag(other, from: pane, to: CGPoint(x: 20, y: barY)), "onto its own side now does nothing")
+    try expect(drag(other, from: pane, to: CGPoint(x: area.midX, y: barY))
+      && dock.panes.pane(pane)?.tabs == [doc.id, other.id],
+      "dragging past the end restores the order: \(String(describing: dock.panes.pane(pane)?.tabs))")
+    Snapshots.spin(0.1)
+
     try expect(!drag(other, from: pane, to: CGPoint(x: area.midX, y: area.midY)), "onto its own pane does nothing")
     try expect(drag(other, from: pane, to: CGPoint(x: area.maxX - 40, y: area.midY)) && dock.panes.count == 2
       && dock.panes.current.tabs == [other.id] && dock.panes.ids.last == dock.panes.focused, "to the right edge splits: \(dock.panes.count)")
@@ -1249,6 +1263,10 @@ enum EditorSnapshots: SnapshotArea {
     try picture("editor-drop-quarter")
     _ = hold(.walrusEditorTab, at: CGPoint(x: area.maxX - 120, y: 6))
     try picture("editor-drop-side")
+    // Preview of the insertion line over the other pane's tab bar.
+    _ = hold(.walrusEditorTab, at: CGPoint(x: area.midX + 20, y: size.height - MarkdownTabBar.height / 2))
+    Snapshots.spin(0.25)
+    try picture("editor-drop-tab-line")
     dock.closeTab(other.id, in: dock.panes.focused)
     try expect(settles { other.editor.text.window === window && dock.panes.ids == [pane] }, "one again")
 

@@ -58,6 +58,7 @@ struct EditorPanesView: View {
         }
       }
       .frame(width: size.width, height: size.height, alignment: .topLeading)
+      .coordinateSpace(name: EditorDropTarget.space)
       .background {
         MarkdownPanelFocus(
           dock: dock,

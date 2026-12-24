@@ -61,15 +61,15 @@ struct EditorFileDrag {
   }
 
   /// What the preview shows.
-  struct Shown: Equatable {
-    var frame: CGRect
-    var title: String
-    var symbol: String
+  enum Shown: Equatable {
+    case area(frame: CGRect, title: String, symbol: String)
+    case line(frame: CGRect)
   }
 
   enum Destination: Hashable { case editor, text }
 
   static let types: [UTType] = [.walrusEditorTab, .walrusSession, .fileURL]
+  nonisolated static let space = "editorDropSpace"
 
   let preview = DragPreview<Shown>()
   weak var model: AppModel?
@@ -77,7 +77,50 @@ struct EditorFileDrag {
   var size = CGSize.zero
   /// Spans the editor, to turn a place in the window into one here.
   weak var anchor: NSView?
+  /// Tab frames and tab scroll bounds in `space`, kept outside observation so scrolling and
+  /// dragging never trigger view re-renders.
+  private var tabFrames: [UUID: [UUID: CGRect]] = [:]
+  private var barFrames: [UUID: CGRect] = [:]
   private let id = UUID()
+
+  func setTabFrame(_ frame: CGRect, for tab: UUID, in pane: UUID) {
+    tabFrames[pane, default: [:]][tab] = frame
+  }
+
+  func removeTabFrame(_ tab: UUID, in pane: UUID) {
+    tabFrames[pane]?[tab] = nil
+    if tabFrames[pane]?.isEmpty == true { tabFrames[pane] = nil }
+  }
+
+  func setBarFrame(_ frame: CGRect, for pane: UUID) {
+    barFrames[pane] = frame
+  }
+
+  func removePaneFrames(_ pane: UUID) {
+    tabFrames[pane] = nil
+    barFrames[pane] = nil
+  }
+
+  private func liveTabFrames(in pane: UUID, keeping tabs: [UUID]) -> [UUID: CGRect] {
+    guard let stored = tabFrames[pane] else { return [:] }
+    let live = Set(tabs)
+    if stored.count != live.count || stored.keys.contains(where: { !live.contains($0) }) {
+      let pruned = stored.filter { live.contains($0.key) }
+      tabFrames[pane] = pruned.isEmpty ? nil : pruned
+      return pruned
+    }
+    return stored
+  }
+
+  private func paneAt(_ point: CGPoint) -> UUID? {
+    guard let dock else { return nil }
+    let fits = dock.panes.fit(in: size)
+    let frames = fits ? dock.panes.geometry(in: size).panes.map { ($0.id, $0.frame) } : [(dock.panes.focused, CGRect(origin: .zero, size: size))]
+    func distance(_ frame: CGRect) -> CGFloat {
+      hypot(max(frame.minX - point.x, 0, point.x - frame.maxX), max(frame.minY - point.y, 0, point.y - frame.maxY))
+    }
+    return frames.min(by: { distance($0.1) < distance($1.1) })?.0
+  }
 
   func dragged(_ carries: (UTType) -> Bool) -> Dragged? {
     if carries(.walrusEditorTab) {
@@ -90,9 +133,21 @@ struct EditorFileDrag {
 
   private func landing(_ dragged: Dragged, at point: CGPoint) -> EditorPanes.Landing? {
     guard let dock else { return nil }
-    var tab: EditorTabDrag?
-    if case .tab(let drag) = dragged { tab = drag }
-    return dock.panes.landing(at: point, in: size, header: MarkdownTabBar.height, tab: tab?.tab, from: tab?.pane)
+    var tabID: UUID?
+    var from: UUID?
+    switch dragged {
+    case .tab(let drag):
+      tabID = drag.tab
+      from = drag.pane
+    case .file(let file):
+      tabID = dock.docs.first { $0.url.map { AppModel.sameFile($0, file.url) } ?? false }?.id
+    case .outside, .chat:
+      break
+    }
+    let frames = paneAt(point).flatMap { id in
+      dock.panes.pane(id).map { liveTabFrames(in: id, keeping: $0.tabs) }
+    } ?? [:]
+    return dock.panes.landing(at: point, in: size, header: MarkdownTabBar.height, tab: tabID, from: from, tabFrames: frames)
   }
 
   /// The chat isn't the one beside the code already.
@@ -106,13 +161,22 @@ struct EditorFileDrag {
       guard bringsChat(chat) else { return nil }
       // On the side the chat goes to, wherever in the editor it is let go.
       let side = PaneDropZone.outer(.trailing)
-      return Shown(frame: side.highlight(in: size, share: 1 / 3), title: "Show Beside Code", symbol: side.symbol(moving: false))
+      return .area(frame: side.highlight(in: size, share: 1 / 3), title: "Show Beside Code", symbol: side.symbol(moving: false))
     }
-    guard let landing = landing(dragged, at: point) else { return nil }
+    guard let dock, let landing = landing(dragged, at: point) else { return nil }
+    if let index = landing.index, let tabs = dock.panes.pane(landing.pane)?.tabs {
+      let frames = liveTabFrames(in: landing.pane, keeping: tabs)
+      if let rawX = EditorPanes.tabInsertionX(for: index, in: tabs, frames: frames) {
+        let clip = barFrames[landing.pane] ?? landing.frame
+        let x = max(clip.minX + 1, min(clip.maxX - 1, rawX))
+        let line = CGRect(x: x - 1, y: landing.frame.minY + 4, width: 2, height: max(0, MarkdownTabBar.height - 9))
+        return .line(frame: line)
+      }
+    }
     var moving = false
     if case .tab = dragged { moving = true }
     let title = landing.zone == .center ? moving ? "Move Here" : "Open Here" : landing.zone.title(moving: moving)
-    return Shown(frame: landing.frame, title: title, symbol: landing.zone.symbol(moving: false))
+    return .area(frame: landing.frame, title: title, symbol: landing.zone.symbol(moving: false))
   }
 
   /// Shows where a drag at `point` lands; false where it can't.
@@ -137,15 +201,16 @@ struct EditorFileDrag {
     switch dragged {
     case .tab(let drag):
       EditorTabDrag.source = nil
-      dock.move(drag.tab, from: drag.pane, to: landing.pane, at: landing.zone)
+      dock.move(drag.tab, from: drag.pane, to: landing.pane, at: landing.zone, index: landing.index)
     case .file(let file):
-      model.openDropped([file], in: dock, at: landing.zone, of: landing.pane)
+      model.openDropped([file], in: dock, at: landing.zone, of: landing.pane, index: landing.index)
     case .outside:
+      let zone = landing.zone, pane = landing.pane, index = landing.index
       files { [weak model, weak dock] urls in
         guard let model, let dock else { return }
         var folder: ObjCBool = false
         let files = urls.filter { FileManager.default.fileExists(atPath: $0.path, isDirectory: &folder) && !folder.boolValue }
-        model.openDropped(files.map { EditorFileDrag(url: $0) }, in: dock, at: landing.zone, of: landing.pane)
+        model.openDropped(files.map { EditorFileDrag(url: $0) }, in: dock, at: zone, of: pane, index: index)
       }
     case .chat: break
     }
@@ -224,8 +289,17 @@ struct EditorDropPreview: View {
   var body: some View {
     let shown = preview.target?.zone
     ZStack(alignment: .topLeading) {
-      if let shown {
-        DropHighlight(frame: shown.frame, title: shown.title, symbol: shown.symbol).transition(.opacity)
+      switch shown {
+      case .area(let frame, let title, let symbol):
+        DropHighlight(frame: frame, title: title, symbol: symbol).transition(.opacity)
+      case .line(let frame):
+        Capsule()
+          .fill(Theme.accent)
+          .frame(width: frame.width, height: frame.height)
+          .position(x: frame.midX, y: frame.midY)
+          .transition(.opacity)
+      case nil:
+        EmptyView()
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

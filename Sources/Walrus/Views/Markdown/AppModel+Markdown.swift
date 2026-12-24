@@ -172,17 +172,17 @@ final class MarkdownDock {
     takeKeyboard()
   }
 
-  func move(_ tab: UUID, from: UUID, to: UUID, at zone: PaneDropZone = .center) {
-    arrange { if let next = $0.dropping(tab, from: from, at: zone, of: to) { $0 = next } }
+  func move(_ tab: UUID, from: UUID, to: UUID, at zone: PaneDropZone = .center, index: Int? = nil) {
+    arrange { if let next = $0.dropping(tab, from: from, at: zone, of: to, index: index) { $0 = next } }
     takeKeyboard()
   }
 
-  /// Show `doc` at `zone` of `pane`; other tabs it has stay. With no room for a split it opens
-  /// like any other file.
-  func open(_ doc: MarkdownDocument, at zone: PaneDropZone, of pane: UUID) {
-    guard panes.dropping(doc.id, at: zone, of: pane) != nil else { return open(doc) }
+  /// Show `doc` at `zone` of `pane` (at `index` in its tab bar when given); other tabs it has
+  /// stay. With no room for a split it opens like any other file.
+  func open(_ doc: MarkdownDocument, at zone: PaneDropZone, of pane: UUID, index: Int? = nil) {
+    guard panes.dropping(doc.id, at: zone, of: pane, index: index) != nil else { return open(doc) }
     if self.doc(doc.id) == nil { docs.append(doc) }
-    arrange { if let next = $0.dropping(doc.id, at: zone, of: pane) { $0 = next } }
+    arrange { if let next = $0.dropping(doc.id, at: zone, of: pane, index: index) { $0 = next } }
   }
 
   /// Close a pane and keep its files, in the pane beside it.
@@ -337,7 +337,7 @@ extension AppModel {
   /// `place` puts it at a pane's edge, or in that pane (the one in use when nil).
   func openPanelDocument(
     _ path: String, project: UUID? = nil, line: Int? = nil, from thread: UUID? = nil,
-    at place: (zone: PaneDropZone, pane: UUID?)? = nil
+    at place: (zone: PaneDropZone, pane: UUID?)? = nil, index: Int? = nil
   ) {
     // A file of this Mac picked while a remote project is active gets a pane or app of its own.
     guard let pid = project ?? markdownProjectID, projects.first(where: { $0.id == pid })?.isRemote != true else {
@@ -349,7 +349,11 @@ extension AppModel {
     let dock = dock(for: pid)
     let url = URL(fileURLWithPath: path).standardizedFileURL
     let show = { (doc: MarkdownDocument) in
-      if let place { dock.open(doc, at: place.zone, of: place.pane ?? dock.panes.focused) } else { dock.open(doc) }
+      if let place {
+        dock.open(doc, at: place.zone, of: place.pane ?? dock.panes.focused, index: index)
+      } else {
+        dock.open(doc)
+      }
     }
     let doc: MarkdownDocument
     if let open = dock.docs.first(where: { $0.url.map { Self.sameFile($0, url) } ?? false }) {
@@ -373,12 +377,16 @@ extension AppModel {
     present(dock)
   }
 
-  /// Files let go over the editor: the first where it was dropped, the rest as tabs beside it.
-  func openDropped(_ files: [EditorFileDrag], in dock: MarkdownDock, at zone: PaneDropZone, of pane: UUID) {
+  /// Files let go over the editor: the first where it was dropped, the rest right after it.
+  func openDropped(
+    _ files: [EditorFileDrag], in dock: MarkdownDock, at zone: PaneDropZone, of pane: UUID, index: Int? = nil
+  ) {
     guard let project = markdownDocks.first(where: { $0.value === dock })?.key else { return }
     var place: (zone: PaneDropZone, pane: UUID?) = (zone, pane)
+    var nextIndex = index
     for file in files {
-      openPanelDocument(file.url.path, project: project, line: file.line, from: file.thread, at: place)
+      openPanelDocument(file.url.path, project: project, line: file.line, from: file.thread, at: place, index: nextIndex)
+      nextIndex = index == nil ? nil : dock.panes.current.selected.flatMap { dock.panes.current.tabs.firstIndex(of: $0) }.map { $0 + 1 }
       place = (.center, dock.panes.focused)
     }
   }

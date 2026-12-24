@@ -149,10 +149,10 @@ package struct EditorPanes: Equatable, Sendable {
     return new.id
   }
 
-  /// Move `tab` to another pane, or with an `edge` to a new one there.
+  /// Move `tab` to another pane, reorder within its own with `index`, or with an `edge` to a new one there.
   @discardableResult
-  package mutating func move(_ tab: UUID, from: UUID, to: UUID, edge: PaneEdge? = nil) -> Bool {
-    guard let next = dropping(tab, from: from, at: edge.map { .edge($0) } ?? .center, of: to) else { return false }
+  package mutating func move(_ tab: UUID, from: UUID, to: UUID, edge: PaneEdge? = nil, index: Int? = nil) -> Bool {
+    guard let next = dropping(tab, from: from, at: edge.map { .edge($0) } ?? .center, of: to, index: index) else { return false }
     self = next
     return true
   }
@@ -161,13 +161,31 @@ package struct EditorPanes: Equatable, Sendable {
 
   /// The panes once `tab` is let go at `zone` of `pane`; the one it lands in is in use. It leaves
   /// `from`, whose last tab takes that pane along; without `from` it is a file from elsewhere,
-  /// and any tab it has stays. Nil when there would be too many panes or nothing would change.
-  package func dropping(_ tab: UUID, from: UUID? = nil, at zone: PaneDropZone, of pane: UUID) -> EditorPanes? {
+  /// and any tab it has stays. For `.center`, `index` places it at that slot in `pane`'s tabs as
+  /// shown now (before removing `tab`), clamped to range; nil keeps the append behavior. Nil when
+  /// there would be too many panes or nothing would change.
+  package func dropping(
+    _ tab: UUID, from: UUID? = nil, at zone: PaneDropZone, of pane: UUID, index: Int? = nil
+  ) -> EditorPanes? {
     guard let target = contents[pane], from.map({ contents[$0]?.tabs.contains(tab) == true }) ?? true else { return nil }
     var next = self
     switch zone {
     case .center:
-      if !target.tabs.contains(tab) { next.contents[pane]!.tabs.append(tab) }
+      if let index {
+        let clamped = max(0, min(target.tabs.count, index))
+        if let existing = target.tabs.firstIndex(of: tab) {
+          // Dropping a tab on either side of itself in its own pane changes nothing, even if unselected.
+          if from == pane, clamped == existing || clamped == existing + 1 { return nil }
+          var tabs = target.tabs
+          tabs.remove(at: existing)
+          tabs.insert(tab, at: clamped > existing ? clamped - 1 : clamped)
+          next.contents[pane]!.tabs = tabs
+        } else {
+          next.contents[pane]!.tabs.insert(tab, at: clamped)
+        }
+      } else if !target.tabs.contains(tab) {
+        next.contents[pane]!.tabs.append(tab)
+      }
       next.select(tab, in: pane)
     case .edge(let edge):
       // Nothing to put it beside.
@@ -187,7 +205,7 @@ package struct EditorPanes: Equatable, Sendable {
       next.close(tab, in: from)
       next.focused = landed
     }
-    guard next.count <= Self.limit, from == nil || next.arrangement != arrangement else { return nil }
+    guard next.count <= Self.limit, (from == nil && index == nil) || next.arrangement != arrangement else { return nil }
     return next
   }
 
@@ -197,12 +215,44 @@ package struct EditorPanes: Equatable, Sendable {
     package var zone: PaneDropZone
     /// What the pane it lands in will cover, as the drop leaves the panes.
     package var frame: CGRect
+    /// Insertion slot in `pane`'s current tabs when dropping over a non-empty tab bar.
+    package var index: Int? = nil
+  }
+
+  /// Where a drop at `x` goes among `tabs` (in order, with each tab's frame in the same
+  /// coordinate space as `x`; tabs without a frame are skipped). Before a tab when left of its
+  /// midpoint, else after. Nil when `tabs` is empty or no tab has a frame.
+  package static func tabInsertionIndex(at x: CGFloat, in tabs: [UUID], frames: [UUID: CGRect]) -> Int? {
+    var after: Int?
+    for (i, id) in tabs.enumerated() {
+      guard let frame = frames[id] else { continue }
+      if x < frame.midX { return i }
+      after = i + 1
+    }
+    return after
+  }
+
+  /// Horizontal center for a 2 pt insertion line at `index` among `tabs`. Nil when no tab has a frame.
+  package static func tabInsertionX(for index: Int, in tabs: [UUID], frames: [UUID: CGRect]) -> CGFloat? {
+    let clamped = max(0, min(tabs.count, index))
+    let prev = tabs.prefix(clamped).reversed().compactMap { frames[$0] }.first
+    let next = tabs.dropFirst(clamped).compactMap { frames[$0] }.first
+    switch (prev, next) {
+    case (let a?, let b?): return (a.maxX + b.minX) / 2
+    case (nil, let b?): return b.minX - 1
+    case (let a?, nil): return a.maxX + 1
+    case (nil, nil): return nil
+    }
   }
 
   /// Where `tab` (nil for a file that isn't a tab yet) lands when let go at `point` of an editor
-  /// of `size`. A split there is no room for becomes a tab of the pane under the pointer. Nil
-  /// where letting go would change nothing.
-  package func landing(at point: CGPoint, in size: CGSize, header: CGFloat, tab: UUID? = nil, from: UUID? = nil) -> Landing? {
+  /// of `size`. A split there is no room for becomes a tab of the pane under the pointer. Over a
+  /// non-empty tab bar, `tabFrames` chooses an insertion index. Nil where letting go would change
+  /// nothing.
+  package func landing(
+    at point: CGPoint, in size: CGSize, header: CGFloat, tab: UUID? = nil, from: UUID? = nil,
+    tabFrames: [UUID: CGRect] = [:]
+  ) -> Landing? {
     let whole = CGRect(origin: .zero, size: size), fits = fit(in: size)
     let frames = fits ? geometry(in: size).panes.map { ($0.id, $0.frame) } : [(focused, whole)]
     // The nearest one: an edge between two panes belongs to neither.
@@ -211,13 +261,17 @@ package struct EditorPanes: Equatable, Sendable {
     }
     guard let (pane, frame) = frames.min(by: { distance($0.1) < distance($1.1) }) else { return nil }
     let inside = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
+    let barIndex = header > 0 && inside.y < header
+      ? Self.tabInsertionIndex(at: point.x, in: contents[pane]?.tabs ?? [], frames: tabFrames)
+      : nil
     let zones = [
       PaneDropZone.zone(at: inside, in: frame.size, header: header, frame: frame, workspace: size, panes: frames.count),
       PaneDropZone.zone(at: inside, in: frame.size, header: header), .center,
     ].compactMap { $0 }
     for zone in zones {
-      guard let next = dropping(tab ?? UUID(), from: from, at: zone, of: pane) else { continue }
-      if zone == .center { return Landing(pane: pane, zone: zone, frame: frame) }
+      let index = zone == .center ? barIndex : nil
+      guard let next = dropping(tab ?? UUID(), from: from, at: zone, of: pane, index: index) else { continue }
+      if zone == .center { return Landing(pane: pane, zone: zone, frame: frame, index: index) }
       guard fits, next.fit(in: size), let landed = next.geometry(in: size).panes.first(where: { $0.id == next.focused })
       else { continue }
       return Landing(pane: pane, zone: zone, frame: landed.frame)

@@ -137,6 +137,7 @@ struct EditorEmptyState: View {
 /// the bar at the top right only.
 struct MarkdownTabBar: View {
   @Environment(AppModel.self) private var model
+  @Environment(\.editorDropTarget) private var dropTarget
   @Environment(ChromeGitMonitor.self) private var git: ChromeGitMonitor?
   let dock: MarkdownDock
   let pane: EditorPanes.Pane
@@ -188,6 +189,9 @@ struct MarkdownTabBar: View {
           }
           .scrollIndicators(.never)
           .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { tabsWidth = $0 }
+          .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(EditorDropTarget.space)) } action: { frame in
+            dropTarget?.setBarFrame(frame, for: pane.id)
+          }
           // The tab you are in is never the one cut off.
           .onChange(of: pane.selected, initial: true) { _, id in
             if let id { DispatchQueue.main.async { scroller.scrollTo(id) } }
@@ -215,6 +219,7 @@ struct MarkdownTabBar: View {
       }
       Hairline()
     }
+    .onDisappear { dropTarget?.removePaneFrames(pane.id) }
   }
 
   private var restoreButton: some View {
@@ -319,6 +324,7 @@ private struct ChangesTab: View {
 
 private struct MarkdownTab: View {
   @Environment(AppModel.self) private var model
+  @Environment(\.editorDropTarget) private var dropTarget
   let doc: MarkdownDocument
   let dock: MarkdownDock
   let pane: UUID
@@ -380,6 +386,10 @@ private struct MarkdownTab: View {
       RoundedRectangle(cornerRadius: Theme.radius)
         .stroke(selected ? Theme.border : .clear, lineWidth: 1))
     .contentShape(Rectangle())
+    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(EditorDropTarget.space)) } action: { frame in
+      dropTarget?.setTabFrame(frame, for: doc.id, in: pane)
+    }
+    .onDisappear { dropTarget?.removeTabFrame(doc.id, in: pane) }
     .onTapGesture { dock.select(doc.id, in: pane) }
     .modifier(EditorTabDragSource(tab: doc.id, pane: pane, title: title))
     .onHover { hovered = $0 }
