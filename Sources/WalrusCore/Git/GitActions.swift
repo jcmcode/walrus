@@ -1076,7 +1076,8 @@ extension Git {
   /// Keep the original branch. A recovery branch anchors detached HEAD and saves the working
   /// tree, with a separate parent for the staged tree when both versions are needed.
   public static func removeWorktreeKeepingBranch(path: String) -> Result<String?, GitError> {
-    removeWorktreeSaving(path: path).map(\.recoveryBranch)
+    // Nobody will recreate this one, so name earlier work now if there is nothing newer.
+    removeWorktreeSaving(path: path).map { $0.recoveryBranch ?? $0.earlierBranches.last }
   }
 
   /// What `removeWorktreeSaving` kept of a checkout it removed.
@@ -1092,6 +1093,8 @@ extension Git {
     var extras: String?
     /// The index's tree, whenever `workingCommit` is set (it equals HEAD's when nothing was staged).
     var indexTree: String?
+    /// Work saved at this path before and never put back, on branches of its own.
+    var earlierBranches = [String]()
   }
 
   /// `removeWorktreeKeepingBranch`, saying exactly what was saved, so a caller that brings
@@ -1103,6 +1106,7 @@ extension Git {
     do throws(GitError) {
       let lock = try removalLock(path)
       defer { close(lock) }
+      _ = try finishRecreate(path)
       guard !removalPending(path) else { throw GitError("Interrupted worktree removal at \(path). Recover it before retrying.") }
       let key = checkoutKey(path)
       let wts = worktrees(path)
@@ -1181,6 +1185,7 @@ extension Git {
           }
         }
         removalCheckpoint?(.branch)
+        save.earlierBranches = try keepEarlierWork(wt.path, main: main.path)
         job.wroteNotes = true
         try job.record()
         try saveRemovalNotes(save, bases: bases)

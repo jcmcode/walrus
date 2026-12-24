@@ -135,6 +135,26 @@ extension Git {
       }
     }
 
+    for file in files where file.pathExtension == "recreating" {
+      guard let data = try? Data(contentsOf: file), let job = try? JSONDecoder().decode(PendingRecreate.self, from: data) else {
+        if entryExists(file.path) { problem(file.path, "Cannot read the record of a worktree that was being recreated.") }
+        continue
+      }
+      do throws(GitError) {
+        guard let fd = try openRemovalLock(job.path) else { continue }
+        defer { close(fd) }
+        guard let result = try finishRecreate(job.path) else { continue }
+        var message = "Recreating \(job.path) was interrupted. "
+        if result.restoreFailed, let branch = result.recoveryBranch {
+          message += "Files there changed since, so the saved changes were not put back. They are on branch \(branch)."
+        } else { message += result.restoredChanges ? "Your uncommitted changes are back." : "It is finished now." }
+        if !result.earlierBranches.isEmpty { message += " Earlier saved work is on \(result.earlierBranches.joined(separator: ", "))." }
+        notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: nil))
+      } catch {
+        notices.append(RemovalNotice(project: job.main, path: job.path, message: error.message, reveal: file.path))
+      }
+    }
+
     // Only inspect immediate siblings. Discovery is for reporting, never authority
     // to move or delete anything, even if a folder looks exactly like ours.
     var folders = [String: String]()

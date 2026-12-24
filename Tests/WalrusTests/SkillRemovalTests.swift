@@ -489,15 +489,20 @@ func skillRemovalRaceTests(_ t: T) throws {
         try git(tree, "commit", "-qm", "show skills")
       }
       try r.output("output/result.txt", "round \(round)")
-      let stop = NSLock()
-      var stopped = false
+      let stop = DispatchSemaphore(value: 0)
+      /// Peeks, so every lane sees it.
+      @Sendable func stopped() -> Bool {
+        guard stop.wait(timeout: .now()) == .success else { return false }
+        stop.signal()
+        return true
+      }
       let group = DispatchGroup()
       // Separate stores, as in two processes: the locks are files, not objects.
       for lane in 0..<2 {
         let store = SkillStore(directory: r.f.store.directory)
         DispatchQueue.global().async(group: group) {
           var turn = 0
-          while !stop.withLock({ stopped }) {
+          while !stopped() {
             turn += 1
             if lane == 0 { try? skillWrite(r.f.original, skillMarkdown("demo", "Update \(turn)")) }
             _ = try? store.refresh(projects: [r.f.project, r.f.second], threads: [r.thread])
@@ -506,7 +511,7 @@ func skillRemovalRaceTests(_ t: T) throws {
       }
       let work = SkillWork(), changes = SkillStore(directory: r.f.store.directory)
       @Sendable func change() {
-        guard !stop.withLock({ stopped }) else { return }
+        guard !stopped() else { return }
         work.change {
           if let row = try? changes.refresh(projects: [r.f.project], threads: [], complete: false)[r.f.project.id]?.first(where: { $0.scope != nil }),
             var scope = row.scope {
@@ -525,7 +530,7 @@ func skillRemovalRaceTests(_ t: T) throws {
         t.expect(try here || r.saved().contains { text($0.path + "/output/result.txt") == "round \(round)" }, message(outcome))
         outcome = r.remove()
       }
-      stop.withLock { stopped = true }
+      stop.signal()
       t.expect(group.wait(timeout: .now() + 60) == .success, "deadlock")
       t.expect(work.finishChanges(within: 30), "a confirmed change never finished")
       t.expect(outcome.isOK, message(outcome))

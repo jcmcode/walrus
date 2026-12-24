@@ -57,6 +57,9 @@ Remove All Merged requires a reachable tip with a commit in the branch reflog. T
 - a locked registration or a branch checked out elsewhere fails with no checkout made (a stale registration of the missing folder may already have been cleared);
 - a branch deleted meanwhile is created again at the noted commit; with no note it fails;
 - if the checkout comes back on a different commit than it was removed at, the saved work is not laid over it: it stays on its recovery branch and the notification names it;
+- a failing `post-checkout` hook doesn’t stop it: Git keeps that checkout, so the work goes back and the hook’s error is reported;
+- a `.recreating` file beside the journal marks a recreate until the notes are gone. While it exists the path counts as pending. Recovery, another recreate or a removal finishes it, but only if every file is still the committed or the saved version. Otherwise the recovery branch is named;
+- a removal never overwrites notes whose work wasn’t put back without keeping the branch under `earlier/`, which the next recreate reports;
 - a stale registration of the missing folder is cleared only when it is on a branch with nothing staged; one holding staged work or a detached commit (a folder that was moved, not deleted) is refused with what to run;
 - the recovery branch is deleted only after the checkout provably holds the same files and the same index, and it is the branch the notes name (one step, never through a symbolic branch, never one checked out somewhere). With the `index` note missing it is kept.
 

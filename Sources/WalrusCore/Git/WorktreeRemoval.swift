@@ -37,6 +37,7 @@ extension Git {
 
   public static func removalPending(_ path: String) -> Bool {
     (path as NSString).pathComponents.contains { $0.hasPrefix(".walrus-removing-") } || entryExists(journalURL(path).path)
+      || entryExists(recreateURL(path).path)
   }
 
   /// O_EXLOCK is released by the kernel on a crash. Never unlink a lock file
@@ -469,7 +470,10 @@ extension Git {
       guard committed else { throw GitError("Removal was not committed.") }
       try checkParents()
       if commonID.matches(common) {
-        if discardNotes == true { try dropNotes() }
+        if discardNotes == true {
+          try dropNotes()
+          if separate != true { forgetEarlierWork(repo: main, path: path) }
+        }
       } else if entryExists(parked) {
         // Its recovery branch went with the project. What is left here may be the only copy.
         throw GitError("The project’s Git folder is gone. Move anything you need out of \(parked), then delete it.")
