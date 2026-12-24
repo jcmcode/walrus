@@ -171,23 +171,34 @@ extension Git {
       }
       do throws(GitError) {
         guard let fd = try openRemovalLock(job.path) else { continue }
-        defer { close(fd) }
-        var message = "Recreating \(job.path) was interrupted. "
-        let result: RecreatedWorktree
-        switch try finishRecreate(job.path) {
+        let outcome: InterruptedRecreate
+        do throws(GitError) { outcome = try finishRecreate(job.path) } catch { close(fd); throw error }
+        close(fd)
+        var message = "Recreating \(job.path) was interrupted. ", kept = [String]()
+        var result = RecreatedWorktree()
+        switch outcome {
         case .none: continue
-        case .cleared(let kept):
-          message += "Git hadn’t finished the checkout. Choose Recreate Worktree to start again."
-          if let kept { message += " Files that aren’t in the commit are at \(kept)." }
-          notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: nil))
-          continue
         case .finished(let done): result = done
+        case .cleared(let folders, _):
+          kept = folders
+          // The user asked for it, so carry on from the start.
+          switch recreateWorktree(repo: job.main, path: job.path, branch: job.branch) {
+          case .success(let again): result = again
+          case .failure(let error):
+            message += "\(error.message) Choose Recreate Worktree to try again."
+            if !kept.isEmpty { message += " " + keptMessage(kept) }
+            notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: nil))
+            continue
+          }
         }
+        kept += result.keptFolders
         if result.restoreFailed {
           message += "Files there changed since, so the saved changes were not put back. They are "
             + (result.recoveryBranch.map { "on branch \($0)." } ?? "in commit \(result.savedCommit ?? "").")
         } else { message += result.restoredChanges ? "Your uncommitted changes are back." : "It is finished now." }
         if !result.earlierBranches.isEmpty { message += " Earlier saved work is on \(result.earlierBranches.joined(separator: ", "))." }
+        if let error = result.hookError { message += " The post-checkout hook failed: \(error)" }
+        if !kept.isEmpty { message += " " + keptMessage(kept) }
         notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: nil))
       } catch {
         notices.append(RemovalNotice(project: job.main, path: job.path, message: error.message, reveal: file.path))

@@ -1107,7 +1107,15 @@ extension Git {
     do throws(GitError) {
       let lock = try removalLock(path)
       defer { close(lock) }
-      _ = try finishRecreate(path)
+      if case .cleared(let kept, let main) = try finishRecreate(path) {
+        // Cut off while it was coming back: it is gone again, with its saved work still noted.
+        guard kept.isEmpty, listed == nil, cleanCheckout == nil, keepNotes,
+          case let notes = try RemovalNotes(path, main: main), let head = notes.head else {
+          throw GitError("The worktree was still being recreated, so it was cleared away. "
+            + (kept.isEmpty ? "" : keptMessage(kept) + " ") + "Its saved work is kept.")
+        }
+        return .success(WorktreeSave(main: main, head: head, recoveryBranch: notes.recovery, workingCommit: notes.work))
+      }
       guard !removalPending(path) else { throw GitError("Interrupted worktree removal at \(path). Recover it before retrying.") }
       let key = checkoutKey(path)
       let wts = worktrees(path)

@@ -328,11 +328,11 @@ final class SkillRemoval {
     for (item, record, digest) in made {
       guard let folder = try? self.folder(item.prefix), (try? folder.digest(item.paths)) == digest,
         Git.canonicalPath(path) == path, let live = try? SkillFolder(path), live.same(root) else { continue }
-      let removed: Void? = try? store.locked { state in
+      guard record.remove(ifStill: digest) else { continue }
+      try? store.locked { state in
         state.saved.removeAll { $0.location == record.location }
         try store.save(state)
       }
-      if removed != nil, (try? record.folder()) != nil { try? FileManager.default.removeItem(atPath: record.location) }
     }
     made = []
   }
@@ -386,13 +386,12 @@ extension SkillStore {
       case .restored(let id):
         // The files never left, so a copy that still matches them would only turn up later as
         // an older version.
-        let same = try self.locked { $0.saved }.filter { $0.removal == id && $0.isStillLive() }
+        let same = try self.locked { $0.saved }.filter { $0.removal == id && $0.removeIfLive() }
         try self.locked { state in
           state.saved.removeAll(where: same.contains)
           for i in state.saved.indices where state.saved[i].removal == id && state.saved[i].left != true { state.saved[i].removal = nil }
           try save(state)
         }
-        for saved in same where (try? saved.folder()) != nil { try? FileManager.default.removeItem(atPath: saved.location) }
       }
     }
     try? locked ? apply() : checkoutLock(path, wait: 10, apply)
@@ -400,10 +399,18 @@ extension SkillStore {
 }
 
 private extension SavedSkill {
-  func isStillLive() -> Bool {
+  func removeIfLive() -> Bool {
     guard let saved = try? folder(), let files = try? SkillFiles.allFiles(saved), !files.isEmpty,
-      let live = try? SkillFolder(checkout + "/.agents/skills/" + name), let digest = try? saved.digest(files) else { return false }
-    return (try? live.digest(files)) == digest
+      let live = try? SkillFolder(checkout + "/.agents/skills/" + name), let digest = try? live.digest(files) else { return false }
+    return remove(ifStill: digest)
+  }
+
+  /// The user can open saved files in Finder, so only files that are still the ones compared
+  /// go. False when any stay.
+  func remove(ifStill digest: String) -> Bool {
+    guard (try? folder()) != nil, let files = UnchangedFiles(location), let saved = try? folder(),
+      let names = try? SkillFiles.allFiles(saved), (try? saved.digest(names)) == digest else { return false }
+    return files.remove()
   }
 }
 

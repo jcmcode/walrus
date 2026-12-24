@@ -16,7 +16,9 @@ public enum Git {
     let lock = try removalLock(path)
     defer { close(lock) }
     try releaseCommittedPath(path)
-    _ = try finishRecreate(path)
+    if case .cleared(let kept, _) = try finishRecreate(path), !kept.isEmpty {
+      throw GitError("An unfinished worktree was in the way. \(keptMessage(kept)) Try again.")
+    }
     guard !removalPending(path) else { throw GitError("Removal pending at \(path).") }
     let existed = entryExists(path + "/.git")
     let result = try create()

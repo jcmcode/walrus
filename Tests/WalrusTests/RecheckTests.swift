@@ -287,10 +287,10 @@ func halfMadeCheckoutTests(_ t: T) throws {
     try half { repo, path, _ in
       if next == "recover" {
         let notices = Git.recoverWorktreeRemovals()
-        t.expect(notices.count == 1 && !notices[0].contains("changed since"), "\(notices)")
-        t.expect(!fm.fileExists(atPath: path) && !Git.removalPending(path))
-      }
-      t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges)
+        t.expect(notices.count == 1 && notices[0].contains("are back"), "\(notices)")
+      } else { t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges) }
+      t.eq(try fm.contentsOfDirectory(atPath: repo + ".worktrees"), ["topic"])
+      t.expect(try !fm.contentsOfDirectory(atPath: repo + "/.git").contains { $0.hasPrefix("walrus-unfinished-") })
       isBack(t, repo, path)
       t.expect(Git.recoverWorktreeRemovals().isEmpty)
       t.expect(!Git.worktrees(repo).contains(where: \.isLocked))
@@ -300,11 +300,9 @@ func halfMadeCheckoutTests(_ t: T) throws {
   try half { repo, path, _ in
     write(path, "mine.txt", "mine")
     let message = Git.recoverWorktreeRemovals().joined()
-    t.expect(!fm.fileExists(atPath: path) && !Git.removalPending(path), message)
     let kept = try fm.contentsOfDirectory(atPath: repo + ".worktrees").filter { $0 != "topic" }
     t.expect(kept.count == 1 && message.contains(kept[0]), message)
     t.eq(kept.first.flatMap { text(repo + ".worktrees/" + $0 + "/mine.txt") }, "mine")
-    _ = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
     isBack(t, repo, path)
   }
   // Git can outlive Walrus. Wait for it.
@@ -377,4 +375,99 @@ func forgottenCheckoutTests(_ t: T) throws {
       t.eq(text(path + "/.env"), "local")
     }
   }
+}
+
+/// Someone writes while a cut-off checkout is being checked or cleared. Whatever they wrote is
+/// still there afterwards, and the user is told where.
+func lateWriteTests(_ t: T) throws {
+  let fm = FileManager.default
+  func contents(_ root: String) -> Set<String> {
+    Set((fm.enumerator(atPath: root)?.allObjects as? [String] ?? []).compactMap { text(root + "/" + $0) })
+  }
+  let writes: [(String, (String) throws -> Void)] = [
+    ("new file", { write($0, "mine.txt", "MINE") }),
+    ("ignored file", { write($0, ".env", "MINE") }),
+    ("in a folder", { try fm.createDirectory(atPath: $0 + "/dist/new", withIntermediateDirectories: true); write($0, "dist/new/a", "MINE") }),
+    ("edit", { write($0, "note.nb", "MINE") }),
+    ("edit in place", { path in
+      let file = open(path + "/dist/index.html", O_WRONLY | O_TRUNC)
+      t.expect(file >= 0 && "MINE".withCString { Darwin.write(file, $0, 4) } == 4)
+      close(file)
+    }),
+    // The same length and an older date than the file had.
+    ("disguised edit", { path in
+      try "MINE!\n".write(toFile: path + "/note.nb", atomically: false, encoding: .utf8)
+      try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: path + "/note.nb")
+    }),
+  ]
+  for state in ["unfinished", "added"] {
+    for moment in [Git.AsideStep.moved, .checked] {
+      for (name, change) in writes {
+        for next in ["recover", "recreate"] {
+          try removed { repo, path in
+            let nonce = UUID().uuidString
+            write(repo + "/.git", "removal-test", nonce)
+            _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recreate-" + (state == "added" ? "added" : "started")])
+            if state == "unfinished" {
+              try git(repo, ["worktree", "add", "-q", path, "topic"])
+              let admin = rev(path, ["rev-parse", "--absolute-git-dir"])
+              write(admin, "locked", "initializing")
+              try fm.moveItem(atPath: admin + "/index", toPath: admin + "/index.lock")
+            }
+            var wrote = false
+            Git.asideCheckpoint = { step, folder in
+              guard step == moment, !folder.contains("/.git/") else { return }
+              do { try change(folder); wrote = true } catch { t.fail("\(error)") }
+            }
+            defer { Git.asideCheckpoint = nil }
+            let told: String
+            if next == "recover" { told = Git.recoverWorktreeRemovals().joined() }
+            else { told = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().keptFolders.joined() }
+            Git.asideCheckpoint = nil
+            let label = "\(state), \(moment), \(name), \(next)"
+            let kept = try fm.contentsOfDirectory(atPath: repo + ".worktrees").filter { $0 != "topic" }
+            t.expect(wrote && kept.count == 1 && told.contains(kept[0]), "\(label): \(kept) \(told)")
+            t.expect(kept.contains { contents(repo + ".worktrees/" + $0).contains { $0.hasPrefix("MINE") } }, label)
+            isBack(t, repo, path)
+            t.expect(Git.recoverWorktreeRemovals().isEmpty, label)
+          }
+        }
+      }
+    }
+  }
+  // Killed between moving it and clearing it: found again by name, and still reported.
+  for keep in [false, true] {
+    try removed { repo, path in
+      let nonce = UUID().uuidString
+      write(repo + "/.git", "removal-test", nonce)
+      func run(_ action: String) -> Shell.Result { Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, action]) }
+      _ = run("recreate-added")
+      _ = run("aside")
+      let folder = try fm.contentsOfDirectory(atPath: repo + ".worktrees").first { $0.contains("-unfinished-") }
+      guard let folder else { return t.fail("not moved aside") }
+      if keep { write(repo + ".worktrees/" + folder, "mine.txt", "MINE") }
+      let told = Git.recoverWorktreeRemovals().joined()
+      isBack(t, repo, path)
+      t.eq(told.contains(folder), keep, told)
+      t.eq(text(repo + ".worktrees/" + folder + "/mine.txt"), keep ? "MINE" : nil)
+    }
+  }
+  // Something staged there is only in its registration.
+  try removed { repo, path in
+    let nonce = UUID().uuidString
+    write(repo + "/.git", "removal-test", nonce)
+    _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recreate-added"])
+    Git.asideCheckpoint = { step, folder in
+      if step == .moved, folder.contains("/.git/") { write(folder, "refs-note", "MINE") }
+    }
+    defer { Git.asideCheckpoint = nil }
+    let told = Git.recoverWorktreeRemovals().joined()
+    let kept = try fm.contentsOfDirectory(atPath: repo + "/.git").first { $0.hasPrefix("walrus-unfinished-") }
+    t.expect(kept.map { told.contains($0) && text(repo + "/.git/" + $0 + "/refs-note") == "MINE" } == true, told)
+    isBack(t, repo, path)
+  }
+}
+
+private extension T {
+  func eq<V: Equatable>(_ a: V, _ b: V, _ note: String, line: UInt = #line) { expect(a == b, "\(note): \(a) != \(b)", line: line) }
 }
