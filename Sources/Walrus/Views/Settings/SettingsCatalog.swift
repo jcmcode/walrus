@@ -7,16 +7,18 @@ enum SettingsTab: String, CaseIterable, Identifiable {
   case general, appearance, appIcon, notifications, island
   case agents, subagents, ramble, status
   case terminal, browser, usage, github
+  case docs
 
   static let selectionKey = "selectedSettingsTab"
 
   var id: String { rawValue }
 
-  /// The sidebar's groups, in order: the app, working with agents, and the tools around them.
+  /// The sidebar's groups, in order: the app, working with agents, the tools around them, and help.
   static let groups: [[SettingsTab]] = [
     [.general, .appearance, .appIcon, .notifications, .island],
     [.agents, .subagents, .ramble, .status],
     [.terminal, .browser, .github, .usage],
+    [.docs],
   ]
 
   var title: String {
@@ -34,6 +36,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case .browser: "Browser"
     case .usage: "Usage"
     case .github: "GitHub"
+    case .docs: "Docs"
     }
   }
 
@@ -52,6 +55,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case .browser: "globe"
     case .usage: "gauge.with.dots.needle.50percent"
     case .github: "tray.full"
+    case .docs: "book"
     }
   }
 }
@@ -199,29 +203,43 @@ enum SettingID: String, CaseIterable, Identifiable {
   /// Settings matching every word of `query`, best first: words in the row's own title count
   /// for more than its page's name, which counts for more than the hidden keywords.
   static func search(_ query: String, in config: WalrusConfig) -> [SettingID] {
-    let wanted = words(query)
+    let wanted = SettingsSearch.words(query)
     guard !wanted.isEmpty else { return [] }
     var hits: [(id: SettingID, score: Int)] = []
     for id in allCases where id.isShown(config) {
       let (tab, title, keywords) = id.entry
-      let sources = [(words(title), 6), (words(tab.title), 3), (words(keywords), 1)]
-      var score = 0
-      let all = wanted.allSatisfy { word in
-        let best = sources.compactMap { list, weight in
-          list.contains(word) ? weight + 1 : list.contains { $0.hasPrefix(word) } ? weight : nil
-        }.max()
-        score += best ?? 0
-        return best != nil
+      if let score = SettingsSearch.score(wanted, in: [(title, 6), (tab.title, 3), (keywords, 1)]) {
+        hits.append((id, score))
       }
-      if all { hits.append((id, score)) }
     }
-    // Stable: ties keep the window's own order.
-    return hits.enumerated()
+    return SettingsSearch.ranked(hits)
+  }
+}
+
+/// How the window's search matches, shared by settings and docs.
+enum SettingsSearch {
+  /// nil unless every wanted word starts a word in one of `sources`, which are weighted.
+  static func score(_ wanted: [String], in sources: [(text: String, weight: Int)]) -> Int? {
+    let sources = sources.map { (words($0.text), $0.weight) }
+    var score = 0
+    for word in wanted {
+      let best = sources.compactMap { list, weight in
+        list.contains(word) ? weight + 1 : list.contains { $0.hasPrefix(word) } ? weight : nil
+      }.max()
+      guard let best else { return nil }
+      score += best
+    }
+    return score
+  }
+
+  /// Best first. Stable: ties keep the window's own order.
+  static func ranked<ID>(_ hits: [(id: ID, score: Int)]) -> [ID] {
+    hits.enumerated()
       .sorted { ($0.element.score, $1.offset) > ($1.element.score, $0.offset) }
       .map(\.element.id)
   }
 
-  private static func words(_ s: String) -> [String] {
+  static func words(_ s: String) -> [String] {
     s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
       .split { !$0.isLetter && !$0.isNumber }.map(String.init)
   }

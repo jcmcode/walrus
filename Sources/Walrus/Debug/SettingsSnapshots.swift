@@ -41,9 +41,13 @@ enum SettingsSnapshots: SnapshotArea {
     shot("status-full", .status, height: 1100)
     tokenUsage(s, m, theme)
     shot("search", .notifications, query: "font")
+    shot("search-docs", .docs, query: "worktree")
     shot("search-empty", .general, query: "zzz")
     s.shot("settings-agents-open-\(theme)", CGSize(width: 624, height: 720), settle: 0.4) {
       AgentsSettings(expanded: "claude")
+    }
+    s.shot("settings-docs-open-\(theme)", CGSize(width: 624, height: 4200), settle: 0.4) {
+      DocsSettings(expanded: Set(DocTopic.all.map(\.id)))
     }
     let found = SettingsNavigator()
     found.highlighted = .accentColor
@@ -63,6 +67,7 @@ enum SettingsSnapshots: SnapshotArea {
 
     checkCatalog(m)
     checkSearch(m)
+    checkDocs()
     checkWindow(m)
     // Leaves the run's own theme in place for later areas.
     Theme.apply(r.model.config)
@@ -153,6 +158,18 @@ enum SettingsSnapshots: SnapshotArea {
     check(SettingID.search("zzz", in: m.config).isEmpty && SettingID.search("  ", in: m.config).isEmpty, "no false matches")
   }
 
+  private static func checkDocs() {
+    let entries = DocTopic.all.flatMap(\.entries)
+    let ids = DocTopic.all.map(\.id) + entries.map(\.id)
+    check(Set(ids).count == ids.count, "every docs title is unique")
+    let unreadable = entries.filter { (try? AttributedString(markdown: $0.text)) == nil || $0.text.contains("\n") }
+    check(unreadable.isEmpty, "docs text is one paragraph of valid Markdown")
+    for query in ["worktree", "hand off", "shortcut", "quit", "pull request", "subagents"] {
+      check(!DocTopic.search(query).isEmpty, "“\(query)” finds docs")
+    }
+    check(DocTopic.search("zzz").isEmpty && DocTopic.search(" ").isEmpty, "no false docs matches")
+  }
+
   /// In a real titled window: the content fills it under the title bar, and opening a page by
   /// its saved name or from a search result lands there.
   private static func checkWindow(_ m: AppModel) {
@@ -188,6 +205,15 @@ enum SettingsSnapshots: SnapshotArea {
     navigator.reveal(.theme)
     let moved = Snapshots.wait(upTo: 3, step: 0.05) { offset() > before + 50 }
     check(moved && navigator.highlighted == .theme, "a result scrolls to its row and marks it")
+
+    let docs = NSHostingView(rootView: DocsSettings().environment(navigator).environment(m))
+    small.contentView = docs
+    Snapshots.spin(0.3)
+    navigator.doc = DocTopic.all.last?.entries.last
+    let shown = Snapshots.wait(upTo: 3, step: 0.05) {
+      (docs.firstDescendant(of: NSScrollView.self)?.contentView.bounds.origin.y ?? 0) > 200
+    }
+    check(shown, "a docs result opens its topic and scrolls to the entry")
   }
 
   private static func host<V: View>(_ view: V, _ m: AppModel, height: CGFloat) -> NSWindow {

@@ -39,7 +39,7 @@ Logic that lives in the app target can't be reached by `walrus-tests`, so some s
 - `TerminalMode` with `WALRUS_TERMINAL_FOCUS_CHECK=1`: clicks and types between a chat, its drawer and a terminal beside it, and prints `terminal focus: ok`. Hit-test with `visibleBounds`, never `visibleRect` (unclipped since macOS 14).
 - `GitGraph`: `GitGraphChecks` clicks lines and presses ⌥ arrows in the branch graph, loads one branch of a throwaway repository, and prints `git graph: ok`. `WALRUS_GRAPH_LIVE=/path/to/repo` also renders that repository (read-only); look at one with many branches, because the tidy fixtures hide crowding. Those PNGs hold real commit messages, so don't share them.
 - `GitHub`: `GitScreenKeyChecks` presses real keys in the issue list and the branch graph (arrows, ⌘↩, Esc) and prints `git screen keys: ok`. `GitHubIssueChecks` closes and reopens the issue editor with unsent text and prints `github issues: ok`.
-- `Settings`: search offers exactly the rows each page shows, results scroll to their row, ⌘F stays in the window, and saved page names still open (`PASS` / `FAIL` lines).
+- `Settings`: search offers exactly the rows each page shows, docs entries can be found, results scroll to their row, ⌘F stays in the window, and saved page names still open (`PASS` / `FAIL` lines).
 - `ThreadList`: the sidebar's Threads tab, its order against ⌃Tab's, and switching project from it (`PASS` / `FAIL` lines).
 - `Landing`: the branch menu, Create Pull Request sheet and checks list with sample data. It never runs git or `gh`.
 - `LayoutSoak` also checks prompt jumps and find on its long transcript (`TranscriptToolsSoak`). `WALRUS_SOAK_WORKING=1` soaks it mid-turn with the "Working…" indicator and its elapsed time (`untimed` leaves the timer out).

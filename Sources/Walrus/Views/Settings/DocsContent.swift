@@ -1,0 +1,149 @@
+import Foundation
+
+/// One question and its answer. `text` is a single short paragraph with inline Markdown.
+struct DocEntry: Identifiable, Hashable {
+  let title: String
+  let text: String
+  var id: String { title }
+
+  init(_ title: String, _ text: String) {
+    self.title = title
+    self.text = text
+  }
+}
+
+/// A group of entries in Settings › Docs.
+struct DocTopic: Identifiable {
+  let title: String
+  let symbol: String
+  let entries: [DocEntry]
+  var id: String { title }
+
+  init(_ title: String, symbol: String, entries: [DocEntry]) {
+    self.title = title
+    self.symbol = symbol
+    self.entries = entries
+  }
+
+  /// Entries matching every word of `query`, best first.
+  static func search(_ query: String) -> [DocEntry] {
+    let wanted = SettingsSearch.words(query)
+    guard !wanted.isEmpty else { return [] }
+    var hits: [(id: DocEntry, score: Int)] = []
+    for topic in all {
+      for entry in topic.entries {
+        if let score = SettingsSearch.score(wanted, in: [(entry.title, 6), (topic.title, 3), (entry.text, 1)]) {
+          hits.append((entry, score))
+        }
+      }
+    }
+    return SettingsSearch.ranked(hits)
+  }
+
+  /// Everything the Docs page says. Name buttons and settings exactly as the app does, and keep
+  /// each answer to a few plain sentences.
+  static let all: [DocTopic] = [
+    DocTopic("Getting started", symbol: "sparkles", entries: [
+      DocEntry("What is Walrus?", "A Mac app that runs coding agents side by side. It uses agents installed on your Mac, such as Claude Code or Codex, with your own accounts."),
+      DocEntry("Install what’s missing", "Press ⌘K and choose **Set Up Walrus…** to see what your Mac needs. **Install Missing Tools…** opens Terminal and asks before installing anything."),
+      DocEntry("Add a project", "Press ⌘O and choose a folder, or drop a folder on the sidebar."),
+      DocEntry("Start your first chat", "Press ⌘N, then type what you want and press ⏎. Pick the agent and model at the message box."),
+      DocEntry("Turn agents on or add your own", "Use the switches in **Settings › Agents**. For another agent that supports the Agent Client Protocol, click **Add Agent**, enter its **Chat command**, then click **Test**."),
+    ]),
+    DocTopic("Chats", symbol: "bubble.left.and.bubble.right", entries: [
+      DocEntry("Unified chat or agent session?", "A unified chat lets you switch agents later. An agent session keeps the agent you pick first. ⌘N and ⇧⌘N start one each; **Settings › General** chooses which is which."),
+      DocEntry("Change agent, model or permissions", "Use the menus at the message box. Switching agents works only in unified chats, and the new agent gets a text record of the chat. ⇧Tab steps through permission modes, skipping full access."),
+      DocEntry("Answer a permission prompt", "With the message box empty, press ⏎ to allow or ⎋ to deny. ⌥⌘⏎ always allows, when the agent offers that."),
+      DocEntry("Send while the agent is working", "Press ⏎ to queue a follow-up. You can edit or remove queued messages, and some agents let you send one right away."),
+      DocEntry("Attach files and reuse prompts", "Drop or paste files and images into a chat. Press ⌘↑ or ⌘↓ to bring back earlier prompts. Unsent drafts are saved, even if you quit."),
+      DocEntry("Stop, retry, search or export", "Press ⌘. to stop. After a failed turn, click **Retry last message**, which may repeat work already done. ⌘F searches the chat; **Thread › Export Transcript…** saves it."),
+      DocEntry("Hand work to another agent", "Choose **Thread › Hand Off to Agent…**. Pick the agents and click **Prepare handoff**. Edit the summary, then click **Start thread**."),
+    ]),
+    DocTopic("Projects and threads", symbol: "folder", entries: [
+      DocEntry("Switch projects", "Use the project switcher at the top of the sidebar, ⌃1 to ⌃9, or ⇧⌘] and ⇧⌘[. Agents in other projects keep running."),
+      DocEntry("See all your threads", "**Project** shows one project’s chats. **Threads** lists open threads from every project, newest first. Press ⇧⌘K to switch between them."),
+      DocEntry("Organize threads", "In **Project**, right-click a thread to **Pin** it or **Move to Group**. Drag a group’s header to move the group."),
+      DocEntry("Archive or delete?", "Right-click a thread. Archiving hides it and keeps the transcript, so you can restore it from **Archived**. Deleting removes the transcript for good. Either can also remove its worktree."),
+      DocEntry("Find an old thread", "Press ⇧⌘F to filter the sidebar. It searches archived threads too."),
+    ]),
+    DocTopic("Worktrees", symbol: "arrow.triangle.branch", entries: [
+      DocEntry("What is a worktree?", "A separate copy of your project on its own git branch. Agents can work in parallel without changing each other’s files or your main folder."),
+      DocEntry("Start a chat in a worktree", "In a new chat, choose **New worktree** instead of **Local**. In an agent session, turn on **Isolate in a git worktree**. The project must use git."),
+      DocEntry("Set up new worktrees", "Right-click a project and choose **New Worktree Setup…** to copy files such as `.env` and run a command such as `npm install`. The agent doesn’t wait for the command to finish."),
+      DocEntry("Free up disk space", "Right-click a thread and choose **Remove Worktree…**. The chat, branch and uncommitted changes are kept, but ignored files are deleted. **Recreate Worktree** brings it back."),
+      DocEntry("What archiving does to a worktree", "Archiving also removes a worktree Walrus made, unless another thread is using it. You can turn this off in **Settings › General**."),
+      DocEntry("Bring the work back", "Right-click the thread and choose **Merge Branch into Base…**, or create a pull request. Both are covered under **Changes and Git**."),
+    ]),
+    DocTopic("Window and panes", symbol: "rectangle.split.2x1", entries: [
+      DocEntry("Split the window", "Drag a chat from the sidebar to an edge of an open one. Drag a pane’s header to rearrange panes, or drag the dividers to resize them."),
+      DocEntry("Focus, zoom or close a pane", "Press ⌥⌘← or ⌥⌘→ to move between panes and ⇧⌘⏎ to zoom one. ⌘W closes the active pane of a split; the chat keeps running and stays in the sidebar."),
+      DocEntry("Switch between Agents and Code", "Use **Agents** and **Code** above the sidebar, or press ⇧⌘M. **Code** puts the editor beside one chat. Your split is still there when you go back to **Agents**."),
+      DocEntry("Collapse the sidebar", "Press ⌃⌘S or click the sidebar button at the top left."),
+      DocEntry("Find anything quickly", "Press ⌘K for the command palette. Type to jump to a chat, file, issue or pull request, or to run a command."),
+    ]),
+    DocTopic("Files and editor", symbol: "doc.text", entries: [
+      DocEntry("Find and open files", "Press ⌘P to go to a file by name. Press ⇧⌘E for the file list, where you can filter by name or search inside files."),
+      DocEntry("Edit a file", "Open a file and type in the editor. Nothing is written until you save with ⌘S."),
+      DocEntry("Ask about selected code", "Select lines, press ⌘L and type a question or change. ⏎ sends it to the chat named in the card, ⌘⏎ to a new one. The file is saved first so the agent sees your edits."),
+      DocEntry("Use your own editor", "Choose one in **Settings › General** under **Open files in**. Then ⌘-click a file link in chat, or right-click a file and choose **Open in External Editor**."),
+      DocEntry("Errors and autocomplete", "Click the lightbulb beside the language name at the bottom of the editor, then **Turn On for This Project**. Only do this for code you trust, since it can run the project’s build scripts. A language server must be installed."),
+      DocEntry("Markdown, CSV, pictures and notes", "Pictures and PDFs open in the editor. Markdown opens with **Preview**, **Split** and **Code** views. In a CSV, select cells and right-click to ask an agent about them. Press ⌥⌘N for a new note."),
+    ]),
+    DocTopic("Changes and Git", symbol: "plusminus", entries: [
+      DocEntry("Review changes", "Press ⇧⌘D to see changed files and diffs. In a worktree, switch from **Working Tree** to **Branch** to see everything since it branched off."),
+      DocEntry("Stage, discard and commit", "Stage or discard whole files or single hunks. Type a commit message, or click the sparkles button to have the chat’s agent write one, where that agent supports it."),
+      DocEntry("Ask about a change", "Right-click a hunk and choose **Ask Agent About This Hunk**, or comment on a line. The text goes into the message box and is not sent until you send it."),
+      DocEntry("Create a pull request", "Click **Branch** in the right-hand bar, then **Create Pull Request…**. Once it exists, **Checks** shows CI results and **Send Failures to Agent** adds the failing logs to your message. Needs the `gh` tool."),
+      DocEntry("Merge a worktree branch", "Right-click the thread and choose **Merge Branch into Base…**. Your main checkout must be clean and on the base branch. It never pushes, and refuses if there are conflicts."),
+      DocEntry("Issues, PRs and branch graph", "Press ⇧⌘G for GitHub issues and pull requests, where you can create and edit issues, and **Assign to Agent…** starts work on one. Press ⇧⌘Y for the branch graph."),
+      DocEntry("See how the code connects", "Press ⌥⌘Y for the code map. It shows what uses each folder, file, function or type, and what it uses. It reads Swift, TypeScript, JavaScript, Svelte and Vue, and never runs your code."),
+    ]),
+    DocTopic("Terminal", symbol: "terminal", entries: [
+      DocEntry("Open a terminal", "Press ⌘T for a terminal beside the current chat, in its folder. Press ⌘J to show or hide a terminal drawer under the chat."),
+      DocEntry("Use the agent’s own terminal UI", "Pick **Terminal UI** on the **Chat | Terminal UI** switch, or press ⇧⌘T. It continues the same conversation, and you can switch back to **Chat**."),
+      DocEntry("Do terminals keep running?", "Yes. Terminals run in tmux, so they keep going after you quit and are there when you reopen Walrus."),
+      DocEntry("Send output to the agent", "Click the insert-text button on a terminal’s bar, or search ⌘K for **Insert Terminal Output into Message**. Nothing is sent until you send it."),
+      DocEntry("Change colors and font", "In **Settings › Terminal**, keep **Match Walrus** or choose **Use my Ghostty config**. You don’t need the Ghostty app for the default look."),
+    ]),
+    DocTopic("Browser", symbol: "globe", entries: [
+      DocEntry("Open the browser", "Press ⇧⌘O. Once a chat has a page, a globe on the chat opens it too. You and the chat’s agent share the same page."),
+      DocEntry("Let agents use it", "Ask an agent to open or test a page. This is on by default; turn it off in **Settings › Browser**. Click **Take over** to pause the agent’s actions while you use the page, then **Hand back**."),
+      DocEntry("Open other websites", "By default only addresses on your Mac, such as localhost, open. Turn on **Allow sites beyond this Mac** in **Settings › Browser**. The browser does not use your other browsers’ logins."),
+      DocEntry("Send errors or a screenshot", "Click the camera to attach a screenshot, or the console errors count at the bottom to add the errors to your message. Nothing is sent until you send it."),
+    ]),
+    DocTopic("Subagents, Ramble and Status", symbol: "point.3.connected.trianglepath.dotted", entries: [
+      DocEntry("Let agents hand work to each other", "Ask an agent to use another, such as “have Codex review this”. This is on by default. Choose which agents may take part, or turn it off, in **Settings › Subagents**."),
+      DocEntry("Review what subagents are allowed to do", "Subagents’ permission requests are approved for you by default. To answer them yourself, turn off **Approve subagents’ permission requests automatically** in **Settings › Subagents**."),
+      DocEntry("Turn loose ideas into sessions with Ramble", "Press ⇧⌘B, type everything on your mind and click **Organize**. Nothing starts until you click **Approve** or **Approve All**. Each session gets its own worktree and runs in the agent’s auto mode."),
+      DocEntry("See what is left to do with Status", "Press ⇧⌘U and click **Run now** for a report on a project’s open threads. It only reads them. Set a schedule or turn it off in **Settings › Status**."),
+    ]),
+    DocTopic("Notifications and usage", symbol: "bell", entries: [
+      DocEntry("Choose what notifies you", "Open **Settings › Notifications** to pick needs input, finished and error alerts, sound, pull request updates and usage warnings. To silence one thread, right-click it and choose **Mute Notifications**."),
+      DocEntry("Answer from a banner", "Some permission banners offer **Allow Once** and **Deny**. These appear only when the whole command can be shown. Otherwise, click the banner to open the thread and review it."),
+      DocEntry("Jump to what needs you", "Press ⇧⌘J to go to the next thread needing attention: permission requests first, then errors, then unread."),
+      DocEntry("Keep an eye on agents from other apps", "Turn on **Show the island** in **Settings › Island**. It appears at the top of your display while agents work or wait, so you can approve requests, reply or stop a turn."),
+      DocEntry("Check limits, tokens and cost", "Plan limits show in the sidebar. **Settings › Usage** shows tokens and estimated cost at API list prices, read from local agent logs. Cursor provides no token counts."),
+    ]),
+    DocTopic("Quitting, updates and your data", symbol: "externaldrive", entries: [
+      DocEntry("Close the window or quit", "Closing the window leaves agents running. If they are working when you quit, **Quit** keeps them going for 10 minutes so you can reopen. **Stop Agents and Quit** stops them now."),
+      DocEntry("Update Walrus", "Choose **Walrus › Check for Updates…**, or set automatic checks and installs in **Settings › General**."),
+      DocEntry("Find your settings and history", "Settings are in `~/.config/walrus/config.json`. Threads, drafts and other app data are in `~/Library/Application Support/walrus`."),
+      DocEntry("Change how Walrus looks", "Pick a theme, accent color, text size and code font in **Settings › Appearance**. Press ⌃⌘T to try the next theme."),
+    ]),
+    DocTopic("Troubleshooting", symbol: "wrench.and.screwdriver", entries: [
+      DocEntry("An agent is missing or won’t start", "Open **Settings › Agents**, expand the agent and click **Test**. If you’re signed out, sign in with the agent’s own command in a terminal. ⌘K › **Set Up Walrus…** checks for missing tools."),
+      DocEntry("macOS blocks the first launch", "Walrus isn’t notarized by Apple yet. Open **System Settings › Privacy & Security** and click **Open Anyway**. You only need to do this once."),
+      DocEntry("GitHub features don’t work", "Walrus needs the GitHub CLI. In a terminal, run `brew install gh`, then `gh auth login`."),
+      DocEntry("Subagent or browser tools are missing", "Check the feature is on in **Settings › Subagents** or **Settings › Browser**, then click **Apply to Sessions** there. Busy chats and Terminal UI sessions pick it up when restarted."),
+      DocEntry("A prompt didn’t send", "Look in the message box, where unsent prompts usually return, or under **Not sent to the agent:** in the chat. If a turn failed, click **Retry last message**."),
+      DocEntry("Report a bug", "Open an issue at `github.com/jcmcode/walrus/issues`. Include your Walrus version, shown in **Settings › General**, and leave out private code or credentials."),
+    ]),
+    DocTopic("Keyboard shortcuts", symbol: "keyboard", entries: [
+      DocEntry("Chat shortcuts", "⌘N new chat · ⇧⌘N new agent session (**Settings › General** can swap them) · ⇧⌘B new Ramble · ⌘O add project · ⌘. stop · ⌘F find in chat · ⌘G find next · ⌃⌘↑ / ⌃⌘↓ previous or next prompt"),
+      DocEntry("Navigation shortcuts", "⌘K command palette · ⌘1–9 jump to thread · ⌃Tab / ⌃⇧Tab next or previous thread · ⇧⌘J next needing attention · ⇧⌘K all threads · ⇧⌘F filter threads · ⌃1–9 switch project · ⌘, settings"),
+      DocEntry("Pane and view shortcuts", "⌘T new terminal · ⌘J terminal drawer · ⇧⌘T Chat or Terminal UI · ⇧⌘M Agents or Code · ⇧⌘E files · ⇧⌘O browser · ⌥⌘← / ⌥⌘→ switch pane · ⇧⌘⏎ zoom · ⌘W close · ⌃⌘S sidebar"),
+      DocEntry("Message box and permission shortcuts", "⏎ send · ⇧⏎ new line · ⌘↑ / ⌘↓ earlier or later prompt · ⇧Tab change permission mode. With the message box empty: ⏎ allow · ⎋ deny · ⌥⌘⏎ always allow"),
+      DocEntry("Git and tool shortcuts", "⇧⌘D changes · ⇧⌘G GitHub issues and pull requests · ⇧⌘Y branch graph · ⌥⌘Y code map · ⇧⌘U Status · ⌘P go to file · ⌘L ask about selected code in the editor"),
+    ]),
+  ]
+}
