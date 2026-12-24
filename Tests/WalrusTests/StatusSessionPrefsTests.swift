@@ -4,7 +4,7 @@ import WalrusCore
 /// This agent advertises a plan mode and can refuse (or silently substitute) an advertised choice.
 let statusAgentScript = #"""
 import json, sys
-mode, model, effort = "auto", "small", "low"
+mode, model, effort, ultracode = "auto", "small", "low", "off"
 offered = ["auto"] if "--auto-only" in sys.argv else ["auto", "plan", "full-access"]
 modes = [{"id": m, "name": m.title()} for m in offered]
 def option(key, category, current, values):
@@ -15,6 +15,8 @@ def options():
     if "--no-effort" not in sys.argv:
         result.append(option("reasoning_effort", "thought_level", effort,
                              ["low", "high"] + (["max"] if model == "big" else [])))
+    if "--ultracode" in sys.argv:
+        result.append(option("ultracode", "model_config", ultracode, ["on", "off"]))
     return result
 for line in sys.stdin:
     request = json.loads(line)
@@ -33,6 +35,7 @@ for line in sys.stdin:
         else:
             if "--ignore=" + key not in sys.argv:
                 if key == "model": model = params["value"]
+                elif key == "ultracode": ultracode = params["value"]
                 else:
                     effort = params["value"]
                     if "--reset-model" in sys.argv: model = "small"
@@ -40,7 +43,8 @@ for line in sys.stdin:
     elif method == "session/set_mode":
         mode = params["modeId"]
     elif method == "session/prompt":
-        update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": " ".join([mode, model, effort])}}
+        said = [mode, model, effort] + (["ultracode=" + ultracode] if "--ultracode" in sys.argv else [])
+        update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": " ".join(said)}}
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s", "update": update}}))
         reply["result"] = {"stopReason": "end_turn"}
     print(json.dumps(reply), flush=True)
@@ -99,6 +103,66 @@ func statusSessionPrefsTests(_ t: T) throws {
     run(model: "big", effort: "max", reply: "plan big max")
     run(reply: "plan small low")
     run(model: "haiku", effort: "ultra", planner: true, reply: "plan small low")
+  }
+}
+
+/// A pick made in one chat is applied before its first prompt, and the catalog new chats read
+/// still says what a fresh session starts with.
+func launchSettingsSessionTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
+    defer { rig.cleanup() }
+    try statusAgentScript.write(to: rig.script, atomically: true, encoding: .utf8)
+    let catalog = rig.dir.appendingPathComponent("catalog.json")
+    let coordinator = SubagentCoordinator(
+      bridge: SubagentBridgeServer(
+        socketPath: rig.dir.appendingPathComponent("unused.sock").path, secretKey: Data("test".utf8)),
+      catalogURL: catalog, stagingBaseDir: rig.dir.appendingPathComponent("bridge-sessions"))
+    let (s, _) = rig.session(flags: ["--ultracode"])
+    defer { s.terminateNow() }
+    s.onOptionsChange = { coordinator.noteOptions(from: $0) }
+    s.updateThread { ThreadLaunchOptions(effort: "high", settings: ["ultracode": "on"]).apply(to: &$0) }
+    var turns = 0
+    s.onTurnEnd = { _, _ in turns += 1 }
+    s.send("go")
+    t.expect(rig.wait { turns > 0 }, "the turn ends")
+    t.eq(s.latestAssistantReply, "auto small high ultracode=on")
+    t.eq(s.thread.settings?["ultracode"], "on")
+
+    let offered = coordinator.offer(for: s.spec).settings(for: "small")
+    t.eq(offered.map(\.id), ["ultracode"])  // effort has its own picker
+    t.eq(offered.first?.current, "off")  // a chat's pick isn't the next one's default
+    coordinator.flushCatalog()
+    let saved = try JSON.parse(Data(contentsOf: catalog))["fake"]?["settingsByModel"]?["small"]
+    t.eq(saved?.array?.count, 1)
+
+    // Switching models later doesn't change what the next session starts on.
+    s.setModel("big")
+    t.expect(rig.wait { coordinator.offer(for: s.spec).settingsByModel["big"] != nil }, "big is recorded")
+    t.eq(coordinator.offer(for: s.spec).startModel, "small")
+
+    // A restored thread keeps its own model's start value over other models' older ones.
+    let onOff = ["off", "on"].map { SessionChoice(id: $0, name: $0) }
+    func entry(_ v: String) -> [SessionSetting] {
+      [SessionSetting(id: "ultracode", name: "ultracode", current: v, choices: onOff)]
+    }
+    let models = ["a", "b", "c", "d"].map { SessionChoice(id: $0, name: $0) }
+    let stale = try String(decoding: JSONEncoder().encode(models), as: UTF8.self)
+    let off = try String(decoding: JSONEncoder().encode(entry("off")), as: UTF8.self)
+    let on = try String(decoding: JSONEncoder().encode(entry("on")), as: UTF8.self)
+    try Data(#"{"fake":{"models":\#(stale),"modes":[],"effortsByModel":{},"startModel":"c","settingsByModel":{"a":\#(off),"b":\#(off),"c":\#(on),"d":\#(off)}}}"#.utf8)
+      .write(to: catalog)
+    let reopened = SubagentCoordinator(
+      bridge: SubagentBridgeServer(
+        socketPath: rig.dir.appendingPathComponent("unused2.sock").path, secretKey: Data("test".utf8)),
+      catalogURL: catalog, stagingBaseDir: rig.dir.appendingPathComponent("bridge-sessions"))
+    let (old, _) = rig.session()
+    old.models = models
+    old.currentModel = "c"
+    old.settings = entry("off")
+    reopened.noteOptions(from: old)
+    t.eq(reopened.offer(for: old.spec).settings(for: "c").first?.current, "on")
+    t.eq(reopened.offer(for: old.spec).startModel, "c")
   }
 }
 

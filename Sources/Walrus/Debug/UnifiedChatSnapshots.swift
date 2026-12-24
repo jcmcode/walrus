@@ -24,13 +24,19 @@ enum UnifiedChatSnapshots: SnapshotArea {
     let other = Project(name: "agent-sdk", path: "/Users/dev/Projects/agent-sdk")
     model.projects = [project, other]
 
+    let onOff = [SessionChoice(id: "off", name: "Off"), SessionChoice(id: "on", name: "On")]
+    let claudeSettings = [
+      SessionSetting(id: "fast", name: "Fast mode", current: "off", choices: onOff, category: "speed"),
+      SessionSetting(id: "ultracode", name: "Ultracode", current: "off", choices: onOff, category: "model_config"),
+    ]
     let offers = [
       AgentOffer(
         id: "claude", name: "Claude",
         models: [SessionChoice(id: "opus", name: "Opus 4.7"), SessionChoice(id: "sonnet", name: "Sonnet 4.6")],
         effortsByModel: ["opus": ["low", "medium", "high", "max"], "sonnet": ["low", "high"]],
         modes: [SessionChoice(id: "default", name: "Ask"), SessionChoice(id: "auto", name: "Auto"),
-                SessionChoice(id: "plan", name: "Plan")]),
+                SessionChoice(id: "plan", name: "Plan")],
+        settingsByModel: ["opus": claudeSettings, "sonnet": []]),
       AgentOffer(
         id: "codex", name: "Codex",
         models: [SessionChoice(id: "gpt-5.5", name: "GPT-5.5")], effortsByModel: ["gpt-5.5": ["low", "medium", "high"]],
@@ -47,6 +53,19 @@ enum UnifiedChatSnapshots: SnapshotArea {
         project: project, previewOffers: offers,
         previewText: "Add a --verbose flag to the CLI and cover it with a test.\nKeep the help text in sync.")
     }
+    // Ultracode picked before the first message, and the same row where it has to collapse.
+    // Seeded as the project's last picks, which is how a new chat opens with it on.
+    model.rememberLaunch(
+      ThreadLaunchOptions(model: "opus", effort: "high", settings: ["ultracode": "on"]), agent: "claude", in: project.id)
+    for width in [1100.0, 600, 480] {
+      pr.shot("unified-new-chat-settings-\(Int(width))", CGSize(width: width, height: 520), settle: 0.3) {
+        NewChatView(project: model.projects[0], previewOffers: offers, previewIsRepository: true)
+      }
+    }
+    pr.shot("unified-agent-session-settings", CGSize(width: 490, height: 620), settle: 0.3) {
+      NewThreadSheet(project: model.projects[0], previewOffers: offers)
+    }
+    model.rememberLaunch(.init(), agent: "claude", in: project.id)
     // Clear the preview draft NewChatView wrote to `newChatDrafts` so later shots start clean.
     model.newChatDrafts.removeAll()
     model.newChatAttachments.removeAll()

@@ -36,4 +36,50 @@ func threadLaunchOptionsTests(_ t: T) throws {
   t.eq(decoded.modes, [])
   t.eq(decoded.effortsWithoutModel, nil)
   t.eq(decoded.efforts(for: nil), ["high"])
+  t.eq(decoded.settings(for: nil), [])
+  let oldLaunch = try JSONDecoder().decode(ThreadLaunchOptions.self, from: Data(#"{"model":"opus"}"#.utf8))
+  t.eq(oldLaunch, ThreadLaunchOptions(model: "opus"))
+}
+
+/// An agent's other settings (ultracode, fast mode) can be picked before a session exists.
+func launchSettingsTests(_ t: T) throws {
+  let onOff = [SessionChoice(id: "off", name: "Off"), SessionChoice(id: "on", name: "On")]
+  let ultracode = SessionSetting(id: "ultracode", name: "Ultracode", current: "off", choices: onOff)
+  let fast = SessionSetting(id: "fast", name: "Fast", current: nil, choices: onOff)
+  let offer = AgentOffer(
+    id: "claude", name: "Claude",
+    models: ["default", "opus", "haiku", "unseen"].map { SessionChoice(id: $0, name: $0) },
+    effortsByModel: ["opus": ["low", "high"]],
+    settingsByModel: ["opus": [fast, ultracode], "default": [ultracode], "haiku": []],
+    startModel: "default")
+  t.eq(offer.settings(for: "opus").map(\.id), ["fast", "ultracode"])
+  // a model seen without settings has none
+  t.eq(offer.settings(for: "haiku"), [])
+  // an unseen model offers what others do
+  t.eq(offer.settings(for: "unseen").map(\.id), ["fast", "ultracode"])
+  // no pick reads the model a session starts on, whatever it is called
+  t.eq(offer.settings(for: String?.none).map(\.id), ["ultracode"])
+  var pinned = offer
+  pinned.startModel = "opus"
+  t.eq(pinned.settings(for: String?.none).map(\.id), ["fast", "ultracode"])
+  pinned.startModel = nil
+  t.eq(pinned.settings(for: String?.none).map(\.id), ["fast", "ultracode"])  // unknown: every setting seen
+  t.eq(try JSONDecoder().decode(AgentOffer.self, from: JSONEncoder().encode(offer)), offer)
+
+  var launch = ThreadLaunchOptions(model: "opus", effort: "high")
+  launch.setSetting("ultracode", "on")
+  t.expect(!launch.isDefault)
+  t.eq(launch.normalized(for: offer), launch)
+  t.eq(offer.settings(for: launch).map(\.isOn), [false, true])
+  t.eq(try JSONDecoder().decode(ThreadLaunchOptions.self, from: JSONEncoder().encode(launch)), launch)
+  var thread = ThreadInfo(projectID: UUID(), agent: "claude", title: "x", cwd: "/tmp")
+  launch.apply(to: &thread)
+  t.eq(thread.settings, ["effort": "high", "ultracode": "on"])
+
+  // Another model, a value that isn't offered and an unknown setting all fall away.
+  launch.model = "haiku"
+  t.eq(launch.normalized(for: offer).settings, nil)
+  t.eq(ThreadLaunchOptions(settings: ["ultracode": "max", "gone": "on"]).normalized(for: offer), ThreadLaunchOptions())
+  launch.setSetting("ultracode", nil)
+  t.eq(launch.settings, nil)
 }

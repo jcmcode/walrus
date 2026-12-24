@@ -266,6 +266,12 @@ public class ThreadSession {
   /// Fires when the advertised modes / models / settings change (e.g. on connect),
   /// so the subagent tools can tell callers what each agent offers.
   @ObservationIgnored public var onOptionsChange: ((ThreadSession) -> Void)?
+  /// Setting values the agent gave this thread's session when it was created, before any saved
+  /// pick was applied: what a new chat starts with. Empty for a restored session, which
+  /// reports the thread's own values.
+  @ObservationIgnored public internal(set) var newSessionSettings: [String: String] = [:]
+  /// The model that session started on, likewise; nil for a restored one.
+  @ObservationIgnored public internal(set) var newSessionModel: String?
   /// Fires when `cancel()` is invoked on this session.
   @ObservationIgnored public var onCancel: (() -> Void)?
   /// Evaluated on each connect to supply ACP `mcpServers` (e.g. Walrus's subagent bridge).
@@ -1647,6 +1653,7 @@ public class ThreadSession {
         .compactMap { $0 }.joined(separator: " ")
 
       var setup: ACPSessionSetup
+      var isNew = false
       if let sid = thread.acpSessionID, a.supportsLoad {
         sessionID = sid
         replay = TranscriptReducer()
@@ -1685,9 +1692,11 @@ public class ThreadSession {
           appendItem(ChatItem(kind: .info,
             text: "Couldn't restore the previous \(spec.name) session (\(Self.describe(error))). Started a new one."))
           setup = try await a.newSession()
+          isNew = true
         }
       } else {
         setup = try await a.newSession()
+        isNew = true
       }
       guard !stale() else { return a.stop() }
       sessionID = setup.sessionID
@@ -1695,6 +1704,9 @@ public class ThreadSession {
         updateThread { $0.acpSessionID = setup.sessionID }
       }
       options = SessionOptions(modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
+      newSessionModel = isNew ? options.currentModel : nil
+      newSessionSettings =
+        isNew ? Dictionary(options.settings.compactMap { s in s.current.map { (s.id, $0) } }) { a, _ in a } : [:]
       publishOptions(refreshCatalog: true)
       isConnected = true
       let statusRequest = thread.isStatusAgent == true ? thread : nil

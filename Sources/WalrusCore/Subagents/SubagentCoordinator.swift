@@ -80,6 +80,12 @@ public final class SubagentCoordinator {
     var effortsByModel: [String: [String]] = [:]
     var effortsWithoutModel: [String]?
     var effortID: String?
+    /// Every other setting, per model like efforts (see `AgentOffer.settingsByModel`).
+    /// Optional: catalogs written by older builds don't have them.
+    var settingsByModel: [String: [SessionSetting]]?
+    var settingsWithoutModel: [SessionSetting]?
+    /// The model a new session last started on when none was asked for.
+    var startModel: String?
   }
 
   /// A checkout occupies a child slot before its ThreadSession exists. Tickets let a
@@ -308,6 +314,25 @@ public final class SubagentCoordinator {
     } else if !o.effortsByModel.values.contains(where: { !$0.isEmpty }) {
       o.effortID = nil
     }
+    // Kept with the value a new session starts with, not this thread's pick: turning
+    // ultracode on in one chat must not make it look on in the next new one.
+    // A restored thread can't say what that is, so this model's own entry stands; another
+    // model's may be out of date.
+    let known = o.settingsByModel ?? [:]
+    let earlier = (session.currentModel.flatMap { known[$0] } ?? []) + (o.settingsWithoutModel ?? [])
+      + known.sorted { $0.key < $1.key }.flatMap(\.value)
+    let others = session.settings.filter { $0.id != effort?.id }.map { s in
+      var s = s
+      s.current = session.newSessionSettings[s.id]
+        ?? earlier.first { $0.id == s.id && $0.current != nil }?.current
+      return s
+    }
+    o.settingsWithoutModel = offeredModels.isEmpty ? others : nil
+    var byModel = (o.settingsByModel ?? [:]).filter { offeredModels.contains($0.key) }
+    if let model = session.currentModel, offeredModels.contains(model) { byModel[model] = others }
+    o.settingsByModel = byModel
+    if let start = session.newSessionModel { o.startModel = start }
+    if let start = o.startModel, !offeredModels.contains(start) { o.startModel = nil }
     guard catalog[agent] != o else { return }
     catalog[agent] = o
     saveCatalog()
@@ -319,7 +344,9 @@ public final class SubagentCoordinator {
     return AgentOffer(
       id: spec.id, name: spec.name, models: known?.models ?? [],
       effortsByModel: known?.effortsByModel.filter { !$0.value.isEmpty } ?? [:],
-      effortsWithoutModel: known?.effortsWithoutModel, modes: knownModes(agent: spec.id) ?? [])
+      effortsWithoutModel: known?.effortsWithoutModel, modes: knownModes(agent: spec.id) ?? [],
+      settingsByModel: known?.settingsByModel ?? [:], settingsWithoutModel: known?.settingsWithoutModel,
+      startModel: known?.startModel)
   }
 
   /// A legacy subagent-only list cannot establish that the agent lacks a read-only mode.

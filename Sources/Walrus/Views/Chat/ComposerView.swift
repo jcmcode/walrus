@@ -565,33 +565,13 @@ struct ComposerView: View {
   @ViewBuilder
   private func settingControl(_ s: SessionSetting) -> some View {
     if s.isToggle {
-      toggleChip(s)
+      SettingToggleChip(setting: s) { toggle(s) }
     } else {
       pill(
         s.name, Self.categoryIcon(s), s.choices, s.current,
         prefix: Self.settingPrefix(s), detail: s.detail
       ) { session.setSetting(s.id, value: $0) }
     }
-  }
-
-  private func toggleChip(_ s: SessionSetting) -> some View {
-    let on = s.isOn
-    return Button { toggle(s) } label: {
-      HStack(spacing: 4) {
-        Image(systemName: Self.categoryIcon(s))
-          .font(.system(size: 9.5))
-        Text(s.name).font(Theme.ui(11.5, .medium)).lineLimit(1)
-      }
-      .foregroundStyle(on ? Theme.accent : Theme.textMuted)
-      .padding(.horizontal, 8).padding(.vertical, 3.5)
-      .background(on ? Theme.accent.opacity(0.16) : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(
-        RoundedRectangle(cornerRadius: Theme.radius)
-          .stroke(on ? Theme.accent.opacity(0.55) : Theme.border, lineWidth: 1))
-      .fixedSize()
-    }
-    .buttonStyle(.plain)
-    .help((s.detail.map { $0 + "\n" } ?? "") + "\(s.name): \(on ? "on" : "off") (click to turn \(on ? "off" : "on"))")
   }
 
   private func toggle(_ s: SessionSetting) {
@@ -984,5 +964,36 @@ final class ComposerPeers {
     revisions[thread, default: 0] &+= 1
     for other in others { other.adopt?() }
     return true
+  }
+}
+
+/// An on/off agent setting (Claude's fast mode, ultracode) as a chip, in a running chat's
+/// composer and in a new chat's.
+struct SettingToggleChip: View {
+  let setting: SessionSetting
+  let action: () -> Void
+  @Environment(\.isEnabled) private var isEnabled
+
+  var body: some View {
+    let on = setting.isOn
+    Button(action: action) {
+      HStack(spacing: 4) {
+        Image(systemName: ComposerView.categoryIcon(setting))
+          .font(.system(size: 9.5))
+        Text(setting.name).font(Theme.ui(11.5, .medium)).lineLimit(1)
+      }
+      .foregroundStyle(on ? Theme.accent : Theme.textMuted)
+      .padding(.horizontal, 8).padding(.vertical, 3.5)
+      .background(on ? Theme.accent.opacity(0.16) : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+      .overlay(
+        RoundedRectangle(cornerRadius: Theme.radius)
+          .stroke(on ? Theme.accent.opacity(0.55) : Theme.border, lineWidth: 1))
+      .fixedSize()
+    }
+    .buttonStyle(.plain)
+    .opacity(isEnabled ? 1 : 0.55)
+    .help((setting.detail.map { $0 + "\n" } ?? "")
+      + "\(setting.name): \(on ? "on" : "off") (click to turn \(on ? "off" : "on"))")
+    .accessibilityValue(on ? "On" : "Off")
   }
 }

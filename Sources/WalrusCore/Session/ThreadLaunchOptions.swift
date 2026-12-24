@@ -11,14 +11,29 @@ public struct ThreadLaunchOptions: Codable, Hashable, Sendable {
   public var model: String?
   public var mode: String?
   public var effort: String?
+  /// The agent's other settings by option id (Claude's `ultracode`, `fast`, …), only the ones
+  /// picked. Optional so launches remembered by older builds still decode.
+  public var settings: [String: String]?
 
-  public init(model: String? = nil, mode: String? = nil, effort: String? = nil) {
+  public init(
+    model: String? = nil, mode: String? = nil, effort: String? = nil, settings: [String: String]? = nil
+  ) {
     self.model = model
     self.mode = mode
     self.effort = effort
+    self.settings = settings
   }
 
-  public var isDefault: Bool { model == nil && mode == nil && effort == nil }
+  public var isDefault: Bool {
+    model == nil && mode == nil && effort == nil && (settings ?? [:]).isEmpty
+  }
+
+  /// Pick `value` for the setting `id`; nil goes back to the agent's default.
+  public mutating func setSetting(_ id: String, _ value: String?) {
+    var all = settings ?? [:]
+    all[id] = value
+    settings = all.isEmpty ? nil : all
+  }
 
   /// Drop picks the agent doesn't offer (after switching agent or model). With nothing
   /// known about the agent, everything resets to Default.
@@ -28,6 +43,11 @@ public struct ThreadLaunchOptions: Codable, Hashable, Sendable {
     if let m = o.model, !offer.models.contains(where: { $0.id == m }) { o.model = nil }
     if let md = o.mode, !offer.modes.contains(where: { $0.id == md }) { o.mode = nil }
     if let e = o.effort, !offer.efforts(for: o.model).contains(e) { o.effort = nil }
+    let offered = offer.settings(for: o.model)
+    let kept = (o.settings ?? [:]).filter { id, value in
+      offered.contains { $0.id == id && $0.choices.contains { $0.id == value } }
+    }
+    o.settings = kept.isEmpty ? nil : kept
     return o
   }
 
@@ -35,10 +55,9 @@ public struct ThreadLaunchOptions: Codable, Hashable, Sendable {
   public func apply(to thread: inout ThreadInfo) {
     if let model { thread.model = model }
     if let mode { thread.mode = mode }
-    if let effort {
-      var s = thread.settings ?? [:]
-      s["effort"] = effort  // matched to the agent's own effort option on connect
-      thread.settings = s
-    }
+    var s = thread.settings ?? [:]
+    for (id, value) in settings ?? [:] { s[id] = value }
+    if let effort { s["effort"] = effort }  // matched to the agent's own effort option on connect
+    if !s.isEmpty { thread.settings = s }
   }
 }

@@ -335,13 +335,14 @@ struct NewThreadSheet: View {
     .task(id: terminalUI) { await loadOffers() }
   }
 
-  /// Model / effort / mode, from what this agent advertised on an earlier session.
+  /// Model / effort / mode and the agent's other settings, from what this agent advertised on an earlier session.
   /// Everything stays on Default, and can still be changed in chat afterwards.
   @ViewBuilder private var optionsSection: some View {
     VStack(alignment: .leading, spacing: 6) {
       sectionLabel("Options")
       let efforts = offer?.efforts(for: launch.model) ?? []
-      if let offer, !offer.models.isEmpty || !efforts.isEmpty || !offer.modes.isEmpty {
+      let settings = offer?.settings(for: launch.model) ?? []
+      if let offer, !offer.models.isEmpty || !efforts.isEmpty || !offer.modes.isEmpty || !settings.isEmpty {
         HStack(spacing: 8) {
           if !offer.models.isEmpty {
             optionMenu("Model", value: launch.model, choices: offer.models) { v in updateLaunch { $0.model = v } }
@@ -361,8 +362,18 @@ struct NewThreadSheet: View {
             ) { v in updateLaunch { $0.mode = v } }
           }
         }
+        // Rows of three, as wide as the row above.
+        ForEach(Array(stride(from: 0, to: settings.count, by: 3)), id: \.self) { start in
+          HStack(spacing: 8) {
+            ForEach(settings[start..<min(start + 3, settings.count)]) { s in
+              optionMenu(s.name, value: launch.settings?[s.id], choices: s.choices) { v in
+                updateLaunch { $0.setSetting(s.id, v) }
+              }
+            }
+          }
+        }
       } else {
-        Text("Model, effort and mode appear here once this agent has run a session. Default for now.")
+        Text("Model, effort, mode and other settings appear here once this agent has run a session. Default for now.")
           .font(Theme.ui(11))
           .foregroundStyle(Theme.textFaint)
       }

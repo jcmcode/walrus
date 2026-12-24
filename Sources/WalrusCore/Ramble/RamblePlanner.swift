@@ -11,10 +11,21 @@ public struct AgentOffer: Codable, Hashable, Sendable {
   public var effortsWithoutModel: [String]?
   /// Modes the agent advertised (every one; subagent filtering happens elsewhere).
   public var modes: [SessionChoice]
+  /// The agent's other settings (Claude's fast mode and ultracode, …) per model id, without
+  /// effort. A model seen with none has an empty list; an unseen model is absent. `current`
+  /// is what a new session starts with, nil when that isn't known.
+  public var settingsByModel: [String: [SessionSetting]]
+  /// The same, for an agent that offers no model choices.
+  public var settingsWithoutModel: [SessionSetting]?
+  /// The model a session starts on when none is picked, as last seen. Not always the one
+  /// called "default": the user can pin a model in the agent's own settings.
+  public var startModel: String?
 
   public init(
     id: String, name: String, models: [SessionChoice] = [], effortsByModel: [String: [String]] = [:],
-    effortsWithoutModel: [String]? = nil, modes: [SessionChoice] = []
+    effortsWithoutModel: [String]? = nil, modes: [SessionChoice] = [],
+    settingsByModel: [String: [SessionSetting]] = [:], settingsWithoutModel: [SessionSetting]? = nil,
+    startModel: String? = nil
   ) {
     self.id = id
     self.name = name
@@ -22,6 +33,9 @@ public struct AgentOffer: Codable, Hashable, Sendable {
     self.effortsByModel = effortsByModel
     self.effortsWithoutModel = effortsWithoutModel
     self.modes = modes
+    self.settingsByModel = settingsByModel
+    self.settingsWithoutModel = settingsWithoutModel
+    self.startModel = startModel
   }
 
   /// Older hosts omit newer option fields.
@@ -34,6 +48,10 @@ public struct AgentOffer: Codable, Hashable, Sendable {
     effortsWithoutModel = try c.decodeIfPresent([String].self, forKey: .effortsWithoutModel)
     // A malformed list must not make the whole offer undecodable (older/newer hosts).
     modes = (try? c.decodeIfPresent([SessionChoice].self, forKey: .modes)) ?? []
+    settingsByModel =
+      (try? c.decodeIfPresent([String: [SessionSetting]].self, forKey: .settingsByModel)) ?? [:]
+    settingsWithoutModel = try? c.decodeIfPresent([SessionSetting].self, forKey: .settingsWithoutModel)
+    startModel = try? c.decodeIfPresent(String.self, forKey: .startModel)
   }
 
   /// Efforts for `model`, falling back to every level seen on any model.
@@ -45,6 +63,28 @@ public struct AgentOffer: Codable, Hashable, Sendable {
       for e in list where !seen.contains(e) { seen.append(e) }
     }
     return seen
+  }
+
+  /// Settings for `model` (nil: the one a session starts on), falling back to every setting seen
+  /// on any model while this one hasn't been used. One it turns out not to have is dropped
+  /// when the session connects.
+  public func settings(for model: String?) -> [SessionSetting] {
+    if models.isEmpty, let settingsWithoutModel { return settingsWithoutModel }
+    if let id = model ?? startModel, let known = settingsByModel[id] { return known }
+    var seen: [SessionSetting] = []
+    // Sorted by model id too, so the order can't change between redraws.
+    let lists = settingsByModel.sorted { ($1.value.count, $0.key) < ($0.value.count, $1.key) }
+    for s in lists.flatMap(\.value) where !seen.contains(where: { $0.id == s.id }) { seen.append(s) }
+    return seen
+  }
+
+  /// The settings a chat started with `launch` would have, with its picks as the current values.
+  public func settings(for launch: ThreadLaunchOptions) -> [SessionSetting] {
+    settings(for: launch.model).map { s in
+      var s = s
+      if let pick = launch.settings?[s.id] { s.current = pick }
+      return s
+    }
   }
 }
 

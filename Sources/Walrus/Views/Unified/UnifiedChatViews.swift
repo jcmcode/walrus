@@ -341,9 +341,10 @@ struct NewChatView: View {
   }
 
   private enum ControlsDensity: Int, CaseIterable {
-    case full     // attach, mode, model + agent name, effort, send
-    case compact  // drop agent name
-    case minimal  // collapse mode + effort into overflow menu
+    case full      // attach, mode, agent settings, model + agent name, effort, send
+    case compact   // drop agent name
+    case overflow  // the agent's settings collapse into the overflow menu
+    case minimal   // mode + effort collapse too
   }
 
   var body: some View {
@@ -488,11 +489,17 @@ struct NewChatView: View {
       UnifiedAttachButton { add($0) }
         .disabled(working)
       if density == .minimal {
-        overflowMenu
+        overflowMenu(settingsOnly: false)
           .disabled(working)
       } else {
         modeMenu
           .disabled(working)
+        if density == .overflow {
+          if !settings.isEmpty { overflowMenu(settingsOnly: true).disabled(working) }
+        } else {
+          ForEach(settings) { s in settingControl(s) }
+            .disabled(working)
+        }
       }
       Spacer(minLength: 8)
       UnifiedModelPicker(
@@ -516,10 +523,47 @@ struct NewChatView: View {
     }
   }
 
-  @ViewBuilder private var overflowMenu: some View {
-    let modes = offer?.modes ?? []
-    let efforts = offer?.efforts(for: launch.model) ?? []
-    if !modes.isEmpty || !efforts.isEmpty {
+  /// What the chosen agent offers besides model, mode and effort (Claude's fast mode and
+  /// ultracode, …), with this chat's picks. Applied before the first message is sent.
+  private var settings: [SessionSetting] { offer?.settings(for: launch) ?? [] }
+
+  private func pick(_ s: SessionSetting, _ value: String) {
+    updateLaunch { $0.setSetting(s.id, value) }
+  }
+
+  private func toggle(_ s: SessionSetting) {
+    if let c = s.isOn ? s.offChoice : s.onChoice { pick(s, c.id) }
+  }
+
+  @ViewBuilder private func settingChoices(_ s: SessionSetting) -> some View {
+    ForEach(s.choices) { c in
+      Button { pick(s, c.id) } label: {
+        if c.id == s.current { Label(c.name, systemImage: "checkmark") } else { Text(c.name) }
+      }
+    }
+  }
+
+  private func settingTitle(_ s: SessionSetting) -> String {
+    "\(s.name): \(s.choices.first { $0.id == s.current }?.name ?? "Default")"
+  }
+
+  @ViewBuilder private func settingControl(_ s: SessionSetting) -> some View {
+    if s.isToggle {
+      SettingToggleChip(setting: s) { toggle(s) }
+    } else {
+      UnifiedQuietMenu(symbol: ComposerView.categoryIcon(s), title: settingTitle(s), help: s.detail ?? s.name) {
+        settingChoices(s)
+      }
+    }
+  }
+
+  @ViewBuilder private func overflowMenu(settingsOnly: Bool) -> some View {
+    let modes = settingsOnly ? [] : offer?.modes ?? []
+    let efforts = settingsOnly ? [] : offer?.efforts(for: launch.model) ?? []
+    let settings = self.settings
+    if !modes.isEmpty || !efforts.isEmpty || !settings.isEmpty {
+      let help = settingsOnly ? "More settings" : "Mode, effort and settings"
+      let anyOn = settings.contains(where: \.isOn)
       let auto = ThreadSession.preferredAutoModeID(in: modes)
       let currentMode = launch.mode ?? auto
       let modeName = modes.first { $0.id == currentMode }?.name ?? "Default mode"
@@ -552,19 +596,33 @@ struct NewChatView: View {
             Label("Effort: \(launch.effort?.capitalized ?? "Default")", systemImage: "brain")
           }
         }
+        ForEach(settings) { s in
+          if s.isToggle {
+            Button { toggle(s) } label: {
+              Label(s.name, systemImage: s.isOn ? "checkmark.circle.fill" : "circle")
+            }
+          } else {
+            Menu { settingChoices(s) } label: {
+              Label(settingTitle(s), systemImage: ComposerView.categoryIcon(s))
+            }
+          }
+        }
       } label: {
         Image(systemName: "ellipsis")
           .font(.system(size: 11, weight: .semibold))
-          .foregroundStyle(working ? Theme.textFaint : Theme.textDim)
+          // Tinted while a toggle inside is on, so remembered ultracode is never out of sight.
+          .foregroundStyle(working ? Theme.textFaint : anyOn ? Theme.accent : Theme.textDim)
           .frame(width: 26, height: 26)
+          .background(anyOn ? Theme.accent.opacity(0.16) : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
           .contentShape(Rectangle())
       }
-      .menuStyle(.borderlessButton)
+      .menuStyle(.button)
+      .buttonStyle(.plain)
       .menuIndicator(.hidden)
       .fixedSize()
       .opacity(working ? 0.55 : 1)
-      .help("Mode and effort")
-      .accessibilityLabel("Mode and effort")
+      .help(anyOn ? help + "\nOn: " + settings.filter(\.isOn).map(\.name).joined(separator: ", ") : help)
+      .accessibilityLabel(help)
     }
   }
 
