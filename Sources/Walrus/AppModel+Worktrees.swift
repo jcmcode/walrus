@@ -119,11 +119,13 @@ extension AppModel {
     let others = release.users.filter { $0.id != thread.id }.map { "“\($0.title)”" }
     let named = others.prefix(3).joined(separator: ", ") + (others.count > 3 ? " and \(others.count - 3) more" : "")
     let shared = others.isEmpty ? "" : " Also used by \(named), which stop\(others.count == 1 ? "s" : "") too."
+    let unsaved = checkoutDocuments(release.root).filter(\.isDirty).map { "“\($0.title)”" }
+    let typed = unsaved.isEmpty ? "" : " Edits in the editor aren’t saved with it: save \(unsaved.joined(separator: ", ")) first to keep them."
     return "The thread and its transcript stay"
       + (release.owner.branch.map { ", and so does the branch “\($0)”" } ?? "")
       + ". Uncommitted changes are saved to a recovery branch and put back when you recreate the worktree. "
       + "Ignored files (build output, dependencies, local config) are deleted, and terminals in it are closed."
-      + shared + "\n\n" + release.root
+      + shared + typed + "\n\n" + release.root
   }
 
   /// False, with a notice, while a removal or recreation is working on one of these threads'

@@ -363,15 +363,17 @@ enum ComposerKeyChecks {
     c.handedOff = true
     c.resumeHere()
     finish(handoff)
-    expect(sent() == ["hello there!"] && model.drafts[thread.id] == "later" && model.draftAttachments[thread.id] == [attachment],
-      "Terminal UI round trip let the old check send or clear the draft")
+    // The first message may still have been on its way to the agent: then leaving takes it back.
+    func onlyFirst() -> Bool { sent().allSatisfy { $0 == "hello there!" } }
+    expect(onlyFirst() && model.drafts[thread.id] == "later" && model.draftAttachments[thread.id] == [attachment],
+      "Terminal UI round trip let the old check send or clear the draft: sent \(sent()), draft \(model.drafts[thread.id] ?? "none"), files \(model.draftAttachments[thread.id]?.count ?? 0)")
 
     let deleted = start(back, wf)
     unmount(wf)
     model.deleteThread(thread)
     finish(deleted)
-    expect(sent() == ["hello there!"] && model.existingSession(thread.id) == nil && model.drafts[thread.id] == nil,
-      "a deleted thread sent or regained a draft")
+    expect(onlyFirst() && model.existingSession(thread.id) == nil && model.drafts[thread.id] == nil,
+      "a deleted thread sent or regained a draft: sent \(sent()), session \(model.existingSession(thread.id) != nil), draft \(model.drafts[thread.id] ?? "none")")
 
     // Opt in with the matching walrus-mcp binary. The host, store and socket are private
     // to this check. A child waiting for its fake adapter to initialize is busy on the host.

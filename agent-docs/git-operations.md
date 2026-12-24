@@ -32,3 +32,7 @@ Every operation goes through one review: `AppModel.reviewGitOperation(_:project:
 ## Checks
 
 `swift run walrus-tests git-op` (plans against real repositories, running, undoing). `WALRUS_GIT_OPS_LIVE=1 WALRUS_SNAPSHOT=/tmp/snaps WALRUS_SNAPSHOT_ONLY=TerminalMode swift run Walrus` merges, rebases and undoes through a real `AppModel` in a throwaway repository and prints `ok git operations live`. `WALRUS_SNAPSHOT_ONLY=GitGraph` renders the graph and every state of the sheet.
+
+## Folders and terminals
+
+Every operation that moves HEAD goes through `moveHead`, which refuses a commit that lacks the folder of a project open in Walrus (`requireProjectFolder`): Git would remove it. Removing a folder first closes its own terminals that sit at a prompt; one with something running refuses the removal and is named. The rail's Pull goes through `AppModel.pull`, because it moves HEAD too.

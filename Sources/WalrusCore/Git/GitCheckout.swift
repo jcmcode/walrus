@@ -137,12 +137,18 @@ extension Git {
   /// Git may happily remove the working directory of a project opened below the root.
   /// A file or symlink at the same name won't keep that project usable either.
   package static func requireProjectFolder(_ path: String, root: String, on branch: Branch) throws(GitError) {
+    try requireProjectFolder(path, root: root, at: branch.tip, named: branch.name)
+  }
+
+  package static func requireProjectFolder(
+    _ path: String, root: String, at commit: String, named name: String
+  ) throws(GitError) {
     let folder = canonicalPath(path), top = canonicalPath(root)
     guard folder != top else { return }
     let prefix = String(folder.dropFirst(top.count + 1))
     guard folder.hasPrefix(top + "/"),
-      output(checkoutGit(root, ["cat-file", "-t", branch.tip + ":" + prefix])) == "tree"
-    else { throw GitError("“\(branch.name)” doesn't contain the project folder \(folder). Open that branch in a new worktree instead.") }
+      output(checkoutGit(root, ["cat-file", "-t", commit + ":" + prefix])) == "tree"
+    else { throw GitError("“\(name)” doesn't contain the project folder \(folder). Open it in a new worktree instead.") }
   }
 
   /// `start` is a full commit ID, never a name; without one the branch starts at HEAD.
