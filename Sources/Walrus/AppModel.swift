@@ -447,6 +447,10 @@ final class AppModel {
   @ObservationIgnored var checkoutsBeingDeleted: Set<String> = []
   /// Non-nil → the detail area shows this project's educational Git Branch Graph screen.
   var gitGraphProject: UUID?
+  /// That screen shows the code map instead of the branches.
+  var graphShowsCode = false
+  /// The last code map, kept so coming back from the editor finds it as it was left.
+  @ObservationIgnored var codeMap: CodeMapModel?
   /// Non-nil → the detail area shows a new unified chat's composer for this project. No thread
   /// exists until its first message is sent.
   var newChatProject: UUID?
@@ -586,7 +590,6 @@ final class AppModel {
   @ObservationIgnored var worktreeEpoch = 0
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
   @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
-  var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
   var markdownDocks: [UUID: MarkdownDock] = [:]
   /// The left column is open. Where the window has no room for it, it shows on request only.
@@ -651,19 +654,13 @@ final class AppModel {
     }
   }
 
-  /// Show a file of the checkout at `cwd` in Walrus: pictures in the Files panel, everything
-  /// else in the editor beside the chat.
+  /// Show a file of the checkout at `cwd` in the editor beside the chat.
   func openFile(_ path: String, in cwd: String, line: Int? = nil) {
     guard let target = FileReference.resolve(path, cwd: cwd) else { return }
     // A name that itself ends in ":12" is on disk as written.
     let asNamed = path.hasPrefix("/") ? path : (cwd as NSString).appendingPathComponent(path)
     let exact = FileManager.default.fileExists(atPath: asNamed)
     let file = exact ? asNamed : target.absolutePath
-    if PromptBuilder.isImage(path: file) {
-      if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
-      openFileRequest = FileOpenRequest(cwd: cwd, path: path, line: nil)
-      return showFiles()
-    }
     // The chat in front when it shares the checkout, so "Ask Agent" goes to it.
     let here = [chromeThread].compactMap { $0 }.first { $0.cwd == cwd } ?? threads.first { $0.cwd == cwd && !$0.archived }
     openDocument(file, project: here?.projectID, line: line ?? (exact ? nil : target.line), from: here?.id)
@@ -674,10 +671,6 @@ final class AppModel {
     guard let thread = threads.first(where: { $0.id == threadID }),
       let target = FileReference.resolve(path, cwd: thread.cwd)
     else { return }
-    if PromptBuilder.isImage(path: target.absolutePath) {
-      if selection != threadID { select(threadID) }
-      return openFile(target.relativePath ?? target.absolutePath, in: thread.cwd)
-    }
     openDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
   }
 
@@ -2723,9 +2716,12 @@ final class AppModel {
 
   /// Show a project's educational Git Branch Graph in the detail area.
   func openGitGraph(_ project: Project, cwd: String? = nil) {
+    // From one of its two views to the other: the same checkout.
+    let open = gitGraphProject == project.id ? gitGraphCWD : nil
     leaveBoards()
     if project.id != spaces.active { switchProject(project.id) }
-    gitGraphCWD = cwd ?? (selectedThread?.projectID == project.id ? selectedThread?.cwd : nil) ?? project.path
+    graphShowsCode = false
+    gitGraphCWD = cwd ?? open ?? (chromeThread?.projectID == project.id ? chromeThread?.cwd : nil) ?? project.path
     gitGraphProject = project.id
     showMainWindow()
   }
@@ -2733,6 +2729,8 @@ final class AppModel {
   func closeGitGraph() {
     gitGraphProject = nil
     gitGraphCWD = nil
+    graphShowsCode = false
+    codeMap?.cancel()
   }
 
   /// Project whose Git Branch Graph should open: the open graph's, the active one, or the first.
@@ -2853,12 +2851,4 @@ struct GitHubAssignRequest: Identifiable {
   let project: Project
   let item: GitHubItem
   var agent: String?
-}
-
-struct FileOpenRequest: Equatable {
-  let id = UUID()
-  let cwd: String
-  let path: String
-  /// 1-based line to scroll to and mark, when the reference named one.
-  var line: Int? = nil
 }

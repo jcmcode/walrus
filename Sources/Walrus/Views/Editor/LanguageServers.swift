@@ -294,7 +294,7 @@ extension AppModel {
     var all = editorTabsShape.filter { !$0.value.tabs.isEmpty || $0.value.visible }
     for (id, dock) in markdownDocks {
       let lines = Dictionary(dock.docs.compactMap { doc in
-        doc.url.map { ($0.path, doc.restoredLine ?? (doc.loaded && doc.isCode ? doc.caret.lines.lowerBound : nil)) }
+        doc.url.map { ($0.path, doc.restoredLine ?? (doc.showsCodeEditor ? doc.caret.lines.lowerBound : nil)) }
       }, uniquingKeysWith: { a, _ in a })
       guard var tabs = all[id] else { continue }
       for i in tabs.tabs.indices { tabs.tabs[i].line = lines[tabs.tabs[i].path] ?? nil }

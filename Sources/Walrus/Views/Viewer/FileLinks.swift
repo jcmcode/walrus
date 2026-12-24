@@ -85,7 +85,7 @@ enum FileLinkRewriter {
   static func apply(_ a: AttributedString, map: [String: String]) -> AttributedString {
     guard !map.isEmpty else { return a }
     var out = a
-    if map.values.contains(where: { PromptBuilder.isImage(path: $0) }) {
+    if map.values.contains(where: { FileViewer.of($0) != nil }) {
       let text = String(a.characters)
       for match in FileReference.imageReferences(in: text) {
         guard let abs = map[String(text[match])], let url = url(forAbsolute: abs),
@@ -220,7 +220,7 @@ private struct FileLinkResolverModifier: ViewModifier {
             return .handled
           }
           // A file:// link is clickable even before the background existence check finishes.
-          if url.isFileURL, let ctx, PromptBuilder.isImage(path: url.path) {
+          if url.isFileURL, let ctx, FileViewer.of(url.path) != nil {
             FileActions.open(url.path, viewer: ctx.open)
             return .handled
           }

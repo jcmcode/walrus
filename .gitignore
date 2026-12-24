@@ -19,6 +19,7 @@
 
 # Allow the public subsystem guides individually so agent notes and plans stay private.
 !/agent-docs/browser.md
+!/agent-docs/code-map.md
 !/agent-docs/composer.md
 !/agent-docs/diff-landing.md
 !/agent-docs/editor.md

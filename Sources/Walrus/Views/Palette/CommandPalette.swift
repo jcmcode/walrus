@@ -434,17 +434,23 @@ private extension CommandPalette {
       out.append(
         PaletteItem(
           id: "git-graph", category: "Actions",
-          title: model.gitGraphProject != nil ? "Close Git Branch Graph" : "Git Branch Graph — \(p.name)",
+          title: model.branchGraphShown ? "Close Git Branch Graph" : "Git Branch Graph — \(p.name)",
           subtitle: "Visualize main, branches, HEAD & contextual git commands",
           symbol: "point.topleft.down.to.point.bottomright.curvepath", tint: Theme.accent, shortcut: "⇧⌘Y",
           searchText: "git graph branch history commits tree",
           action: { [model] in
-            if model.gitGraphProject != nil {
+            if model.branchGraphShown {
               model.closeGitGraph()
             } else {
               model.openGitGraph(p)
             }
           }))
+      out.append(
+        PaletteItem(
+          id: "code-map", category: "Actions", title: model.codeMapShown ? "Close Code Map" : "Code Map — \(p.name)",
+          subtitle: "See how files, functions and types connect", symbol: "map", tint: Theme.accent, shortcut: "⌥⌘Y",
+          searchText: "code map graph files functions types calls dependencies explore architecture",
+          action: { [model] in model.toggleCodeMap(p) }))
     }
     if let source = model.selectedThread, model.canHandOff(source) {
       out.append(

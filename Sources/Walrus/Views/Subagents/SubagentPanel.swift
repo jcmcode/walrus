@@ -172,7 +172,7 @@ struct SubagentButton: View {
         onOpenFile: { path, thread in
           if let target = FileReference.resolve(path, cwd: thread.cwd),
             FileReference.isMarkdown(target.absolutePath) || CSVTable.isCSV(target.absolutePath)
-              || PromptBuilder.isImage(path: target.absolutePath)
+              || FileViewer.of(target.absolutePath) != nil
           {
             model.openFile(path, in: thread.id)
           } else {

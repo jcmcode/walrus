@@ -11,7 +11,8 @@ struct MarkdownLineJump: Equatable {
 }
 
 /// One file (or an unsaved new markdown one) open in the editor panel: markdown and CSV with
-/// a preview, any other text file in the code editor (`CodeEditorView`).
+/// a preview, pictures and PDFs in a viewer (`MediaViewer`), any other text file in the code
+/// editor (`CodeEditorView`).
 ///
 /// Unlike notes, nothing is written until the user saves: an agent may still be writing its
 /// artifact, and an autosave would race it. A clean document follows the file as the agent
@@ -108,7 +109,7 @@ final class MarkdownDocument: Identifiable {
     untitledTitle = url.lastPathComponent
     defaultDirectory = url.deletingLastPathComponent()
     self.mode = mode
-    if isCode { self.mode = .edit }
+    if isCode, !(isSVG && mode == .preview) { self.mode = .edit }
   }
 
   init(untitled title: String, directory: URL?) {
@@ -123,9 +124,27 @@ final class MarkdownDocument: Identifiable {
   var isCSV: Bool { url.map { CSVTable.isCSV($0.path) } ?? false }
   /// Shown in the code editor: any saved file without a preview of its own. A document that
   /// has no file yet is markdown until it is saved under another name.
-  var isCode: Bool { url.map { !CSVTable.isCSV($0.path) && !FileReference.isMarkdown($0.path) } ?? false }
+  var isCode: Bool {
+    url.map { !CSVTable.isCSV($0.path) && !FileReference.isMarkdown($0.path) && FileViewer.of($0.path) == nil } ?? false
+  }
+  /// A picture or PDF: shown, never edited or saved.
+  var isMedia: Bool { url.map { FileViewer.of($0.path) != nil } ?? false }
+  /// Code that is also a picture: it opens drawn, with its code one click away.
+  var isSVG: Bool { url.map { FileViewer.isSVG($0.path) } ?? false }
+  /// What a picture or PDF is shown in, once it has been read.
+  private(set) var media: MediaViewer?
+  /// What an SVG's preview is drawn in.
+  @ObservationIgnored private(set) lazy var drawing = MediaViewer(pdf: false)
+  /// The SVG as it stands can't be drawn.
+  var drawingFailed = false
+  @ObservationIgnored private var mediaRead: Task<MediaRead, Never>?
+  /// The viewer on screen, if that is what the tab shows.
+  var shownViewer: MediaViewer? {
+    guard loaded, loadError == nil else { return nil }
+    return isMedia ? media : isSVG && mode == .preview && !drawingFailed ? drawing : nil
+  }
   /// The code editor is what its tab shows: not while it is read, or when it can't be.
-  var showsCodeEditor: Bool { isCode && loaded && loadError == nil }
+  var showsCodeEditor: Bool { isCode && loaded && loadError == nil && !(isSVG && mode == .preview) }
   /// Compared byte for byte. Two spellings of an accent are the same prose, but in code and
   /// data they are an edit that has to be saved.
   private var isExact: Bool { isCSV || isCode }
@@ -175,7 +194,7 @@ final class MarkdownDocument: Identifiable {
   @ObservationIgnored var writeBlocker: ((URL) -> String?)?
   /// The text on screen is the document's real content, so writing it can't blank a file
   /// that failed to load or hasn't loaded yet.
-  var canSave: Bool { isUntitled || (loaded && loadError == nil) }
+  var canSave: Bool { isUntitled || (loaded && loadError == nil && !isMedia) }
   /// Unsaved edits. A new document counts once it has any text.
   var isDirty: Bool { isUntitled ? !text.isEmpty : (loaded && loadError == nil && buffer.isDirty) }
   var title: String { url?.lastPathComponent ?? untitledTitle }
@@ -187,6 +206,10 @@ final class MarkdownDocument: Identifiable {
   func load() {
     guard let url, !loaded, watcher == nil else { return }
     if let restoredLine, isCode { jumpTo(line: restoredLine) }
+    if isMedia {
+      readMedia()
+      return watch()
+    }
     if Snapshots.requested != nil {
       accept(ScratchDocument.read(url))
     } else {
@@ -206,6 +229,8 @@ final class MarkdownDocument: Identifiable {
     watcher?.cancel()
     watcher = nil
     readGeneration += 1
+    mediaRead?.cancel()
+    media = nil
     onClose?(self)
     if isCode { editor.close() }
   }
@@ -218,6 +243,7 @@ final class MarkdownDocument: Identifiable {
 
   private func diskChanged() {
     guard let url else { return }
+    if isMedia { return readMedia() }
     let generation = beginRead()
     Task { [weak self] in
       let result = await Task.detached(priority: .utility) { ScratchDocument.read(url) }.value
@@ -246,6 +272,40 @@ final class MarkdownDocument: Identifiable {
         self.replace(with: disk, target: target)
       }
     }
+  }
+
+  /// Read a picture or PDF, and again each time it is rewritten.
+  private func readMedia() {
+    guard let url else { return }
+    let generation = beginRead()
+    mediaRead?.cancel()
+    let read = Task.detached(priority: .userInitiated) { MediaRead.read(url) }
+    mediaRead = read
+    Task { [weak self] in
+      let result = await read.value
+      guard let self, self.readGeneration == generation, self.url == url else { return }
+      self.reading = nil
+      self.accept(result)
+    }
+  }
+
+  private func accept(_ result: MediaRead) {
+    loaded = true
+    if case .failed(let error, let gone) = result.content {
+      missing = gone
+      loadError = error
+      return
+    }
+    let viewer = media ?? MediaViewer(pdf: url.map { FileViewer.of($0.path) == .pdf } ?? false)
+    switch result.content {
+    case .failed: return
+    case .picture(let image): viewer.show(image, bytes: result.bytes)
+    case .pdf(let pdf): viewer.show(pdf, bytes: result.bytes)
+    }
+    missing = false
+    loadError = nil
+    restored = false
+    media = viewer
   }
 
   private func accept(_ result: ScratchDocument.DiskRead) {
@@ -280,6 +340,10 @@ final class MarkdownDocument: Identifiable {
   /// Take the file's current contents, dropping unsaved edits.
   func reloadFromDisk() {
     guard let url else { return }
+    if isMedia {
+      readMedia()
+      return watch()  // it may have given up while the file was missing
+    }
     let generation = beginRead(), asked = textRevision
     Task { [weak self] in
       let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
@@ -428,6 +492,7 @@ final class MarkdownDocument: Identifiable {
     if moved {
       watch()
       if isCode { mode = .edit }
+      if isMedia { reloadFromDisk() }  // text saved under a picture's name
     }
     return true
   }

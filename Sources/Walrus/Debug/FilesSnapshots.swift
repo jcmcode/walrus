@@ -1,3 +1,5 @@
+import IOSurface
+import PDFKit
 import SwiftUI
 import WalrusCore
 
@@ -43,7 +45,7 @@ enum FilesSnapshots {
       FilesPanel(cwd: dir.path, threadID: UUID(), previewQuery: "marker", searchMode: .contents)
     }
     checkoutMemory(in: dir, renderer: r)
-    imagePreviews(in: dir, renderer: r)
+    viewers(in: dir, renderer: r)
 
     func editorSettings(_ name: String) {
       r.shot(name, CGSize(width: 520, height: 300), settle: 0.3) {
@@ -93,7 +95,33 @@ enum FilesSnapshots {
     model.store.flush()
   }
 
-  private static func imagePreviews(in dir: URL, renderer: Snapshots.Renderer) {
+  /// PDFKit paints pages into surfaces that no snapshot or layer copy includes, so a page looks
+  /// blank in the PNG: look for ink in the surfaces themselves.
+  private static func drawsText(_ view: PageView) -> Bool {
+    let container = NSView()
+    let window = Snapshots.hiddenWindow(container, size: CGSize(width: 480, height: 600))
+    defer { window.close() }
+    view.removeFromSuperview()
+    view.frame = container.bounds
+    container.addSubview(view)
+    func hasInk(_ layer: CALayer) -> Bool {
+      if let surface = layer.contents as? IOSurface, surface.bytesPerElement == 4 {
+        surface.lock(options: .readOnly, seed: nil)
+        defer { surface.unlock(options: .readOnly, seed: nil) }
+        let bytes = surface.baseAddress.assumingMemoryBound(to: UInt8.self)
+        var dark = 0
+        for y in 0..<surface.height {
+          for x in 0..<surface.width where bytes[y * surface.bytesPerRow + x * 4 + 1] < 60 { dark += 1 }
+        }
+        if dark > 100 { return true }
+      }
+      return layer.sublayers?.contains(where: hasInk) ?? false
+    }
+    return Snapshots.wait(upTo: 5, step: 0.1) { view.layer.map(hasInk) ?? false }
+  }
+
+  /// Pictures, PDFs and SVGs open as tabs of the editor, from a chat's links and the tree alike.
+  private static func viewers(in dir: URL, renderer: Snapshots.Renderer) {
     let checkout = dir.appendingPathComponent("docs")
     let project = Project(name: "Preview", path: checkout.path)
     let thread = ThreadInfo(projectID: project.id, agent: "codex", title: "Image previews", cwd: checkout.path)
@@ -129,18 +157,80 @@ enum FilesSnapshots {
     precondition(links == [inside.path, outside.path, outside.path, inside.path, literal.path, literal.path],
                  "Missing image links: \(links)")
     precondition(String(rewritten.characters).contains("outside.jpeg, ../outside.jpeg"))
-    model.openFile(literal.path, in: thread.id)
-    precondition(model.openFileRequest?.path == literal.lastPathComponent)
-
-    for (name, link, expected) in [("files-image", links[0], inside.lastPathComponent),
-                                   ("files-image-outside", links[1], outside.path)] {
-      model.openFile(link, in: thread.id)
-      precondition(model.openFileRequest?.path == expected && model.showsFiles && model.columnShown)
-      shots.shot(name, CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 550), settle: 0.6) {
-        SidebarView()
-      }
-      precondition(model.openFileRequest == nil)
+    for (name, link) in [("files-literal", literal), ("files-image", inside), ("files-image-outside", outside)] {
+      model.openFile(link.path, in: thread.id)
+      precondition(model.showingCode && model.markdownDock?.selected?.url?.path == link.standardizedFileURL.path, name)
     }
-    print("PASS image references open in Files")
+    guard let dock = model.markdownDock else { preconditionFailure("No editor") }
+    let size = CGSize(width: 1200, height: 720)
+    func open(_ url: URL) -> MarkdownDocument {
+      model.openFile(url.path, in: thread.id)
+      guard let doc = dock.selected else { preconditionFailure("\(url.lastPathComponent) didn't open") }
+      precondition(Snapshots.wait(upTo: 5, step: 0.03) { doc.shownViewer != nil || doc.loadError != nil })
+      return doc
+    }
+    let picture = open(inside)
+    precondition(dock.docs.count == 3, "opened again, it has one tab")
+    precondition(picture.isMedia && !picture.canSave && !picture.isDirty && picture.shownViewer != nil && picture.loadError == nil)
+    precondition(!dock.isProse, "it gets the room code does")
+    model.codeShowsFiles = true
+    shots.shot("files-image", size, settle: 0.6) { RootView(git: ChromeGitMonitor()) }
+    guard let viewer = picture.shownViewer, let scroll = viewer.view as? PictureScrollView else { preconditionFailure("No viewer") }
+    precondition(viewer.fits && scroll.magnification < 1, "a large picture is shown whole: \(scroll.magnification)")
+    viewer.zoom(.actual)
+    precondition(!viewer.fits && viewer.scale == 1)
+    shots.shot("files-image-zoomed", size, settle: 0.4) { RootView(git: ChromeGitMonitor()) }
+    precondition(scroll.magnification == 1, "a zoom outlives a layout and a remount: \(scroll.magnification)")
+
+    // Rewritten by an agent, half written, gone and back.
+    func becomes(_ what: String, _ done: () -> Bool) { precondition(Snapshots.wait(upTo: 8, step: 0.05, until: done), what) }
+    try? Data("half".utf8).write(to: inside)
+    becomes("an unreadable picture says so") { picture.loadError != nil && !picture.missing }
+    try? jpeg.write(to: inside, options: .atomic)
+    becomes("it recovers") { picture.loadError == nil && picture.shownViewer != nil }
+    precondition(!viewer.fits, "in the same place")
+
+    let report = checkout.appendingPathComponent("Report.pdf")
+    func writeReport(pages: Int) {
+      var box = CGRect(x: 0, y: 0, width: 612, height: 792)
+      let context = CGContext(report as CFURL, mediaBox: &box, nil)!
+      for page in 1...pages {
+        context.beginPDFPage(nil)
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        ("Report, page \(page)" as NSString).draw(at: CGPoint(x: 72, y: 690), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 28)])
+        NSGraphicsContext.current = nil
+        context.endPDFPage()
+      }
+      context.closePDF()
+    }
+    writeReport(pages: 5)
+    let doc = open(report)
+    shots.shot("files-pdf", size, settle: 0.8) { RootView(git: ChromeGitMonitor()) }
+    guard let pages = doc.shownViewer, let view = pages.view as? PageView else { preconditionFailure("No PDF viewer") }
+    precondition(pages.pages == 5 && doc.loadError == nil)
+    precondition(drawsText(view), "the page is painted")
+    if let third = view.document?.page(at: 2) { view.go(to: third) }
+    becomes("the toolbar follows the page: \(pages.page)") { pages.page == 3 }
+    writeReport(pages: 6)
+    becomes("a rebuilt PDF is shown on the page being read: \(pages.page) of \(pages.pages)") { pages.pages == 6 && pages.page == 3 }
+
+    let logo = checkout.appendingPathComponent("logo.svg")
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"160\"><circle cx=\"120\" cy=\"80\" r=\"70\" fill=\"teal\"/></svg>\n"
+    try? svg.write(to: logo, atomically: true, encoding: .utf8)
+    let drawing = open(logo)
+    precondition(drawing.mode == .preview && drawing.isCode && !drawing.showsCodeEditor)
+    shots.shot("files-svg", size, settle: 0.6) { RootView(git: ChromeGitMonitor()) }
+    drawing.mode = drawing.nextMode
+    precondition(drawing.mode == .edit && drawing.showsCodeEditor)
+    shots.shot("files-svg-code", size, settle: 0.6) { RootView(git: ChromeGitMonitor()) }
+    drawing.text = "<svg"
+    drawing.mode = .preview
+    shots.shot("files-svg-broken", size, settle: 0.6) { RootView(git: ChromeGitMonitor()) }
+    precondition(drawing.shownViewer == nil, "an SVG that can't be drawn has no viewer to zoom or type into")
+    drawing.text = svg
+    shots.shot("files-svg-mended", size, settle: 0.6) { RootView(git: ChromeGitMonitor()) }
+    precondition(drawing.shownViewer != nil, "mended, it does")
+    for doc in dock.docs { doc.close() }
+    print("PASS pictures, PDFs and SVGs open in the editor")
   }
 }

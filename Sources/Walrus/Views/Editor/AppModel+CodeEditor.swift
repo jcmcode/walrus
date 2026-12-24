@@ -51,7 +51,7 @@ extension AppModel {
   func editorSelection(_ doc: MarkdownDocument, for cwd: String) -> EditorSelection? {
     guard let url = doc.url, doc.loaded, doc.loadError == nil else { return nil }
     let path = editorPath(url, in: cwd) ?? url.path
-    guard doc.isCode else {
+    guard doc.showsCodeEditor else {
       return EditorSelection(path: path, lines: nil, text: nil, language: doc.language, unsaved: doc.isDirty)
     }
     let caret = doc.caret
@@ -246,7 +246,7 @@ extension AppModel {
       if let blocked = writeBlocker(for: url) { return blocked }
       do { try CheckoutFiles.create(url) } catch { return error.message }
       openPanelDocument(url.path, project: thread.flatMap(threadInfo(for:))?.projectID, from: thread)
-      if let doc = markdownDock?.selected, !doc.isCode { doc.mode = .edit }
+      if let doc = markdownDock?.selected { doc.mode = .edit }
       return nil
     }
   }
@@ -274,7 +274,7 @@ extension AppModel {
         // An empty one says nothing: another project's tab on this file may hold the question.
         if !old.askText.isEmpty { doc.askText = old.askText }
         doc.load()
-        if old.isCode { doc.jumpTo(line: old.restoredLine ?? old.caret.lines.lowerBound) }
+        if old.isCode, old.mode == .edit { doc.jumpTo(line: old.restoredLine ?? old.caret.lines.lowerBound) }
         dock.docs[at] = doc
         if dock.selectedID == old.id { dock.selectedID = doc.id }
         old.close()
