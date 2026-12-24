@@ -26,6 +26,13 @@ struct StatusBar: View {
             color: msg.isError ? Theme.red : Theme.green
           )
           .help(msg.detail ?? msg.text)
+        } else if let t = thread, model.isRemote(t), let p = model.newThreadTarget {
+          // Where the chat works, not the project's checkout here.
+          projectItem(p)
+          if !p.isRemote { item(model.deviceName(t), symbol: DeviceBadge.symbol, color: Theme.textDim).help(model.displayPlace(t)) }
+          if let branch = t.branch { item(branch, symbol: "arrow.triangle.branch", color: Theme.textDim) }
+        } else if let p = model.newThreadTarget, p.isRemote {
+          projectItem(p)
         } else if let p = model.newThreadTarget, let place = model.workPlace {
           projectItem(p)
           location(place.cwd, project: p)
@@ -68,8 +75,9 @@ struct StatusBar: View {
     HStack(spacing: 5) {
       Circle().fill(Theme.projectColor(p)).frame(width: 6, height: 6)
       Text(p.name).foregroundStyle(Theme.text).lineLimit(1).truncationMode(.middle)
+      if p.isRemote { item(model.deviceName(p), symbol: DeviceBadge.symbol, color: Theme.textDim) }
     }
-    .help("Project \(p.name) · ⌃1–9 / ⇧⌘] to switch")
+    .help("Project \(p.isRemote ? "\(p.name) · \(model.displayPlace(p))" : p.name) · ⌃1–9 / ⇧⌘] to switch")
   }
 
   // MARK: Left

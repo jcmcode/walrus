@@ -19,6 +19,7 @@ final class AppModel {
     // installed app's host): a missing adapter fails the run with this message instead.
     AdapterInstaller.refuseInstalls(
       "This isolated run doesn't install agent adapters. Install it from the Walrus app (or run it once) first.")
+    RemoteConnection.refuse("This isolated run doesn't connect to other devices.")
     let tmp: URL
     if StatusE2E.requested != nil {
       StatusE2E.prepareRoot()
@@ -63,6 +64,11 @@ final class AppModel {
         statusOffersTask?.cancel()
         statusOffersTask = nil
         refreshOffersAfterEdit(from: oldValue.agents)
+      }
+      if oldValue.remoteDevicesEnabled != config.remoteDevicesEnabled { allowDeviceErrands() }
+      if oldValue.devices != config.devices || oldValue.remoteDevicesEnabled != config.remoteDevicesEnabled {
+        // Sessions run here (no host) follow an edited or removed device too.
+        for s in sessions.values { s.configurePermissions(config: config, project: project(for: s.thread)) }
       }
       if oldValue.status != config.status { statusConfigChanged(from: oldValue.status) }
       if oldValue.island != config.island { configureIsland() }
@@ -120,8 +126,16 @@ final class AppModel {
   var projects: [Project] = [] {
     didSet {
       // The host uses project roots for permissions. Sidebar edits only need a store write.
-      if sessionHost != nil, !projects.elementsEqual(oldValue, by: { $0.id == $1.id && $0.path == $1.path }) {
+      if sessionHost != nil, !projects.elementsEqual(oldValue, by: { $0.id == $1.id && $0.path == $1.path && $0.remote == $1.remote && $0.copies == $1.copies }) {
         syncSubagentBridge()
+      }
+      // A chat on a device finds it through its project: one linked again can connect at once,
+      // and one unlinked stops.
+      for p in projects where p.isRemote || p.copies != nil || oldValue.contains(where: { $0.id == p.id && $0.copies != nil }) {
+        guard let old = oldValue.first(where: { $0.id == p.id }), old.copies != p.copies || old.remote != p.remote else { continue }
+        for s in sessions.values where s.thread.projectID == p.id && s.thread.isRemote {
+          s.configurePermissions(config: config, project: p)
+        }
       }
       // Keep a valid active project (projects assigned directly, e.g. snapshots).
       if spaces.active.map({ id in !projects.contains { $0.id == id } }) ?? true, let first = projects.first {
@@ -567,6 +581,8 @@ final class AppModel {
   /// copy back (or drop a new issue), so its result gets these on top.
   @ObservationIgnored var githubWrites: [UUID: [(item: GitHubItem, at: Date)]] = [:]
   var handoffDraft: HandoffDraft?
+  /// Threads whose branch is being fetched from their device, for the line that says so.
+  var bringingBranch: Set<UUID> = []
   /// The confirmation sheet for switching a thread's agent mid-conversation.
   var agentSwitchRequest: AgentSwitchRequest?
   /// Non-nil → the New Thread sheet is open. When new sessions are unified chats by default
@@ -587,11 +603,16 @@ final class AppModel {
   /// The sheet was asked for by name (an agent session: ⇧⌘N, the new chat's Agent session…),
   /// so a unified default doesn't turn it into a new chat. Reset when `newThreadProject` is nil.
   var newThreadSheetForced = false
+  var showAddRemoteProject = false
   /// Remove / rename prompts raised from the shared project context menu (`AppModel+Projects`).
   var projectPrompts = ProjectPrompts()
   var threadGroupEditor: ThreadGroupEditRequest?
   /// Project whose new-worktree setup sheet is open.
-  var worktreeSetupEditor: Project?
+  /// Local project whose copies on devices are being managed.
+  var copiesEditor: Project?
+  var worktreeSetupEditor: Project? {
+    didSet { if worktreeSetupEditor?.isRemote == true { worktreeSetupEditor = nil } }  // no worktrees there
+  }
   var sidebarFilterRequested = false
   /// A thread the sidebar should start renaming, or confirm deleting: asked from the command
   /// palette, answered by the sidebar's own editor and confirmation dialog.
@@ -653,10 +674,11 @@ final class AppModel {
   }
 
   var rightFilesShown: Bool {
-    showingWorkspace && !showingCode && workspace.root != nil && showDiff && inspectorTab == .files
+    showingWorkspace && !showingCode && offersInspector && workspace.root != nil && showDiff && inspectorTab == .files
   }
 
   func openInspector(_ tab: InspectorTab) {
+    if refusesRemote(!offersInspector) { return }
     leaveBoards()
     terminalFilled = false
     if showingCode, let dock = markdownDock {
@@ -675,6 +697,7 @@ final class AppModel {
   }
 
   func toggleInspector(_ tab: InspectorTab) {
+    if refusesRemote(!offersInspector) { return }
     // In a pane other than the one in use, asking for the changes goes there: with little room
     // that pane isn't even on screen.
     let shown = tab == .files ? rightFilesShown : changesShown
@@ -687,7 +710,8 @@ final class AppModel {
 
   /// Show a file of the checkout at `cwd` in the editor beside the chat.
   func openFile(_ path: String, in cwd: String, line: Int? = nil) {
-    guard let target = FileReference.resolve(path, cwd: cwd) else { return }
+    // A device's path can name an unrelated file here.
+    guard !RemoteAnchor.isAnchor(cwd), let target = FileReference.resolve(path, cwd: cwd) else { return }
     // A name that itself ends in ":12" is on disk as written.
     let asNamed = path.hasPrefix("/") ? path : (cwd as NSString).appendingPathComponent(path)
     let exact = FileManager.default.fileExists(atPath: asNamed)
@@ -700,7 +724,7 @@ final class AppModel {
 
   /// A file named in a chat, opened beside it, including artifacts outside the checkout.
   func openFile(_ path: String, in threadID: UUID) {
-    guard let thread = threads.first(where: { $0.id == threadID }),
+    guard let thread = threads.first(where: { $0.id == threadID }), !isRemote(thread),
       let target = FileReference.resolve(path, cwd: thread.cwd)
     else { return }
     openDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
@@ -725,6 +749,7 @@ final class AppModel {
   /// A failed listing leaves `fileIndex[cwd]` nil (so the next open retries) and records
   /// `fileIndexErrors[cwd]`; retries are spaced 10 s apart unless `force` (the Refresh button).
   func loadFileIndex(for cwd: String, force: Bool = false) async -> [String] {
+    guard !RemoteAnchor.isAnchor(cwd) else { return [] }
     if !force, let failed = fileIndexFailedAt[cwd], Date().timeIntervalSince(failed) < 10 {
       return fileIndex[cwd] ?? []
     }
@@ -930,7 +955,12 @@ final class AppModel {
     // Derived like `agentNames`: set here rather than relying on observers during init.
     chatIconLook = ChatIconLook(config)
     self.lastAgent = state.lastAgent
-    projects = state.projects
+    // A build from before devices saves the index without where a remote project is.
+    projects = state.projects.map(RemoteAnchor.recover)
+    // The folder has to exist for whatever still opens it; one that can't be made only means
+    // that thing fails.
+    for p in projects where p.isRemote { try? RemoteAnchor.prepare(p) }
+    allowDeviceErrands()
     unifiedThreadIDs = Set(state.projects.flatMap { $0.unifiedThreads ?? [] })
     threads = state.threads
     rambles = state.rambles ?? []
@@ -976,6 +1006,7 @@ final class AppModel {
       startSessionHost()
       resolveSubmissions()
       syncSubagentBridge()
+      reconnectDeviceTurns()
       refreshReadyAgents()
       if sessionHost == nil, !DemoData.isEnabled { AdapterInstaller.prewarm(config.agents) }
     }
@@ -1238,8 +1269,8 @@ final class AppModel {
   /// A subagent's pane gives its top-level thread: a subagent pane comes and goes on its own,
   /// so a terminal owned by it would vanish with it and never come back beside the chat.
   var companionOwner: ThreadInfo? {
-    let thread = selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
-    return thread.flatMap(companionOwner(for:))
+    // Not a remote chat: a shell beside it would be on this Mac, so ⌘T opens a project terminal.
+    chromeThread.flatMap { isRemote($0) ? nil : companionOwner(for: $0) }
   }
 
   /// The chat a terminal opened beside `thread` belongs to (see `companionOwner`): its top-level
@@ -1444,9 +1475,10 @@ final class AppModel {
   }
 
   /// The thread whose browser the top bar's globe toggles: the selected thread, or the owner of
-  /// the selected browser pane. Hidden helper threads (planners, Status) never get one.
+  /// the selected browser pane. Hidden helper threads (planners, Status) never get one, nor do
+  /// remote threads, whose agents can't reach it.
   var browserThread: ThreadInfo? {
-    if let thread = selectedThread { return thread.isHidden ? nil : thread }
+    if let thread = selectedThread { return thread.isHidden || isRemote(thread) ? nil : thread }
     guard let id = selection, let page = browsers.page(pane: id) else { return nil }
     return threadInfo(for: page.thread.id)
   }
@@ -1542,15 +1574,15 @@ final class AppModel {
 
   /// Agent preselected for a new thread in `project` (per-project default, last used when
   /// enabled, then the global default — falling back to an installed agent when known).
-  func preferredAgent(for project: Project, includeProjectDefault: Bool = true) -> String {
+  func preferredAgent(for project: Project, on device: RemoteDevice? = nil, includeProjectDefault: Bool = true) -> String {
     var current = projects.first { $0.id == project.id } ?? project
     if !includeProjectDefault { current.defaultAgent = nil }
     return current.preferredAgent(
-      enabled: availableAgents.map(\.id),
+      enabled: (device.map { availableAgents(on: $0) } ?? availableAgents(in: current)).map(\.id),
       globalLast: lastAgent,
       globalDefault: config.defaultAgent,
       rememberLast: config.rememberLastAgent,
-      available: readyAgentIDs,
+      available: current.isRemote || device != nil ? nil : readyAgentIDs,  // probed on this Mac
       globalDefaultIsExplicit: config.hasExplicitDefaultAgent) ?? ""
   }
 
@@ -1855,6 +1887,10 @@ final class AppModel {
     if isSwitchingCheckout(thread.cwd) { return "Changing checkout…" }
     if missingWorktrees.contains(thread.id) { return "This thread’s worktree is not on disk. Recreate it to continue." }
     if worktreeWork.contains(thread.id) { return "This thread’s worktree is being removed." }
+    if isRemote(thread),
+      case .unavailable(let reason) = SessionRoute.resolve(thread, project: project(for: thread), config: config) {
+      return reason
+    }
     if let a = config.agent(thread.agent), a.enabled { return nil }
     return "Agent ‘\(agentName(thread.agent))’ is missing or disabled — enable it in Settings"
   }
@@ -1914,8 +1950,8 @@ final class AppModel {
 
   /// Picker rows: the available agents, plus `selected` when it's no longer one of them
   /// so a saved choice never renders as a blank picker.
-  func agentChoices(keeping selected: String?) -> [AgentSpec] {
-    var out = availableAgents
+  func agentChoices(in project: Project? = nil, keeping selected: String?) -> [AgentSpec] {
+    var out = availableAgents(in: project)
     if let selected, !out.contains(where: { $0.id == selected }), let spec = config.agent(selected) {
       out.append(spec)
     }
@@ -2032,7 +2068,7 @@ final class AppModel {
     let s = host?.session(thread, spec: spec, cached: cachedItems)
       ?? ThreadSession(thread: thread, spec: spec, cachedItems: reconcileReturned(thread.id, cachedItems))
     s.checkoutChanging = { [weak self] cwd in self?.isSwitchingCheckout(cwd) == true }
-    s.configurePermissions(config: config, projectPath: project(for: thread)?.path)
+    s.configurePermissions(config: config, project: project(for: thread))
     if isStatus {
       s.onNeedsInput = { [weak s] _ in s?.answerPlannerPermission() }
       s.onTurnEnd = { [weak self] info, reason in self?.statusTurnEnded(info, stopReason: reason) }
@@ -2088,10 +2124,18 @@ final class AppModel {
   var quitBusyCount: Int {
     let shared = StatusHelperCleanup(threads).sharedIDs
     return sessions.values.filter {
-      ($0.isBusy || $0.hasPendingPrompts)
+      ($0.isBusy || $0.hasPendingPrompts) && !outlivesQuit($0)
         && (shared.contains($0.thread.id)
           || !$0.thread.isStatusHelper(in: statusWorkDir, trackedID: statusRuns[$0.thread.projectID]?.threadID))
     }.count
+  }
+
+  /// Agents working on devices, which quitting only disconnects from. One with follow-ups
+  /// queued here isn't counted: those wait in this Mac's queue.
+  var deviceBusyCount: Int { sessions.values.filter(outlivesQuit).count }
+
+  private func outlivesQuit(_ session: ThreadSession) -> Bool {
+    session.thread.isRemote && session.thread.remoteTurn == true && session.isBusy && !session.hasPendingPrompts
   }
 
   // MARK: - Mutations
@@ -2119,9 +2163,10 @@ final class AppModel {
     for d in rambles where d.projectID == project.id { discardRambleReceipts(in: d) }
     rambles.removeAll { $0.projectID == project.id }
     if let d = openRambleID, !rambles.contains(where: { $0.id == d }) { openRambleID = nil }
-    deleteThreads(ThreadDeletion(removingProject: project.id, from: threads))
+    deleteThreads(ThreadDeletion(removingProject: project.id, from: threads), forgetting: true)
     spaces.removeProject(project.id, order: projects.map(\.id))
     projects.removeAll { $0.id == project.id }
+    RemoteAnchor.remove(project)
     if let next = activeProject, workspace.root == nil {
       spaces.activate(next.id, fallback: mostRecentThread(in: next)?.id)
     }
@@ -2157,16 +2202,22 @@ final class AppModel {
     isWorktree: Bool = false, worktreePath: String? = nil, title: String? = nil, linkedItem: GitHubRef? = nil,
     terminalUI: Bool = false, prompt: String = "", launch: ThreadLaunchOptions = .init(),
     worktreeBaseSHA: String? = nil, freshWorktree: FreshWorktrees.Token? = nil,
-    select: Bool = true
+    placement: DevicePlacement? = nil, select: Bool = true
   ) -> ThreadInfo {
+    // A remote project has one place to work, its folder on the device: a local folder would
+    // run the agent here.
+    let remote = project.isRemote || placement != nil
+    let isWorktree = isWorktree && !remote, terminalUI = terminalUI && !remote
     var t = ThreadInfo(
       projectID: project.id, agent: agent, title: title ?? "New thread",
-      cwd: cwd ?? project.path, branch: branch, isWorktree: isWorktree, worktreePath: worktreePath)
+      cwd: remote ? project.path : cwd ?? project.path, branch: remote ? nil : branch, isWorktree: isWorktree,
+      worktreePath: remote ? nil : worktreePath)
     // Where the branch review starts: given for a worktree cut just now, else whatever a
     // thread already in this checkout recorded.
     t.worktreeBaseSHA = worktreeBaseSHA ?? (!isWorktree ? nil : threads.first {
       $0.isWorktree && $0.effectiveWorktreePath == t.effectiveWorktreePath && $0.worktreeBaseSHA != nil
     }?.worktreeBaseSHA)
+    placement?.apply(to: &t)
     t.linkedItem = linkedItem
     if !terminalUI { launch.apply(to: &t) }
     if terminalUI, let spec = config.agent(agent) {
@@ -2246,11 +2297,16 @@ final class AppModel {
 
   private var workingDirectories: [String] { threads.flatMap(\.protectedCheckoutDirectories) + projects.map(\.path) }
 
-  private func deleteThreads(_ deletion: ThreadDeletion) {
+  /// `forgetting`: the project is being removed, which leaves every checkout where it is.
+  private func deleteThreads(_ deletion: ThreadDeletion, forgetting: Bool = false) {
     guard !deletion.threads.isEmpty else { return }
+    let onDevices = forgetting ? [] : deviceWorktrees(leavingWith: deletion.threads)
     var terminalNames: Set<String> = []
     var tabPrefixes: [String] = []
     let cleanup = StatusHelperCleanup(threads)
+    // Threads whose worktree is not theirs to clean up. Nothing of a remote project is a
+    // checkout here, whatever its record says.
+    let keepsWorktree = cleanup.sharedIDs.union(deletion.threads.filter(isRemote).map(\.id))
     var ordinary: [ThreadInfo] = []
     for thread in deletion.threads {
       if !removeStatusThread(thread, cleanup: cleanup) { ordinary.append(thread) }
@@ -2291,6 +2347,7 @@ final class AppModel {
       terminalNames.formUnion(names)
       tabPrefixes.append(base + "-")
     }
+    removeDeviceWorktrees(onDevices, of: deletion.threads.map(\.id), after: agentsStopped)
     let deleted = Set(exclusive.map(\.id))
     let sharedRecords = Set(ordinary.filter { cleanup.sharedIDs.contains($0.id) })
     threads.removeAll { deleted.contains($0.id) || sharedRecords.contains($0) }
@@ -2318,7 +2375,7 @@ final class AppModel {
     // `finish_agent_worktree remove` (in the host via `agentsStopped`, or in-process) first so
     // we don't drop notes before that removal writes them.
     let removedEarlier = deletion.worktrees(protecting: workingDirectories)
-      .filter { !cleanup.sharedIDs.contains($0.id) }
+      .filter { !keepsWorktree.contains($0.id) }
       .compactMap { t in projects.first { $0.id == t.projectID }.map { (repo: $0.path, path: t.effectiveWorktreePath) } }
     let hasHost = sessionHost != nil
     if !removedEarlier.isEmpty {
@@ -2333,7 +2390,7 @@ final class AppModel {
 
     guard !terminalNames.isEmpty else { return }
     let leaving = Set(deletion.worktrees(protecting: workingDirectories)
-      .filter { !$0.isHidden && !cleanup.sharedIDs.contains($0.id) }.map(\.effectiveWorktreePath))
+      .filter { !$0.isHidden && !keepsWorktree.contains($0.id) }.map(\.effectiveWorktreePath))
     checkoutsBeingDeleted.formUnion(leaving)
     for root in leaving {
       languageServers.stop(in: root)
@@ -2358,7 +2415,7 @@ final class AppModel {
       // Children before parents: a branch a subagent's own subagent merged into still stands
       // when the child's is checked.
       for thread in deletion.worktrees(protecting: directories).reversed()
-      where !thread.isHidden && !cleanup.sharedIDs.contains(thread.id) {
+      where !thread.isHidden && !keepsWorktree.contains(thread.id) {
         // The checkout root: a subagent can start in a subdirectory of its worktree.
         let path = thread.effectiveWorktreePath
         let exists = FileManager.default.fileExists(atPath: path)
@@ -2719,13 +2776,15 @@ final class AppModel {
     isWorktree: Bool = false, worktreePath: String? = nil, firstMessage: String = "", title: String? = nil,
     linkedItem: GitHubRef? = nil, terminalUI: Bool = false, launch: ThreadLaunchOptions = .init(),
     worktreeBaseSHA: String? = nil, freshWorktree: FreshWorktrees.Token? = nil,
-    select: Bool = true
+    placement: DevicePlacement? = nil, select: Bool = true
   ) -> ThreadInfo {
-    let changing = isSwitchingCheckout(cwd ?? project.path)
+    let terminalUI = terminalUI && !project.isRemote && placement == nil  // the message goes to the chat instead
+    // A chat on a device doesn't work in the checkout here, whatever is happening to it.
+    let changing = placement == nil && isSwitchingCheckout(cwd ?? project.path)
     let t = createThread(
       in: project, agent: agent, cwd: cwd, branch: branch, isWorktree: isWorktree, worktreePath: worktreePath, title: title,
       linkedItem: linkedItem, terminalUI: terminalUI && !changing, prompt: firstMessage, launch: launch,
-      worktreeBaseSHA: worktreeBaseSHA, freshWorktree: freshWorktree, select: select)
+      worktreeBaseSHA: worktreeBaseSHA, freshWorktree: freshWorktree, placement: placement, select: select)
     if changing {
       if !firstMessage.isEmpty { insertIntoComposer(firstMessage, thread: t.id, focus: false) }
       return t
@@ -2779,7 +2838,7 @@ final class AppModel {
   /// On failure the previous items are kept and `error` is set.
   func refreshGitHub(_ project: Project) {
     let id = project.id
-    guard !Snapshots.isIsolatedRun, !githubLoading.contains(id) else { return }
+    guard !project.isRemote, !Snapshots.isIsolatedRun, !githubLoading.contains(id) else { return }
     githubLoading.insert(id)
     let path = project.path
     let started = Date()
@@ -2816,6 +2875,7 @@ final class AppModel {
 
   /// Show a project's issues & PRs in the detail area, optionally focusing `item`.
   func openGitHub(_ project: Project, item: GitHubItem? = nil) {
+    if refusesRemote(project.isRemote) { return }
     leaveBoards()
     if project.id != spaces.active { switchProject(project.id) }
     githubFocusItem = item?.id
@@ -2830,6 +2890,7 @@ final class AppModel {
 
   /// Show a project's educational Git Branch Graph in the detail area.
   func openGitGraph(_ project: Project, cwd: String? = nil) {
+    if refusesRemote(project.isRemote) { return }
     // From one of its two views to the other: the same checkout.
     let open = gitGraphProject == project.id ? gitGraphCWD : nil
     leaveBoards()
@@ -2852,10 +2913,16 @@ final class AppModel {
   }
 
   /// Project whose Git Branch Graph should open: the open graph's, the active one, or the first.
-  var gitGraphTargetProject: Project? { projects.first { $0.id == gitGraphProject } ?? newThreadTarget }
+  /// Nil when that one is on another device.
+  var gitGraphTargetProject: Project? { boardTarget(gitGraphProject) }
 
-  /// Project whose GitHub view ⇧⌘G should open: the GitHub view's, the active one, or the first.
-  var githubTargetProject: Project? { projects.first { $0.id == githubProject } ?? newThreadTarget }
+  /// Project whose GitHub view ⇧⌘G should open, by the same rule.
+  var githubTargetProject: Project? { boardTarget(githubProject) }
+
+  private func boardTarget(_ open: UUID?) -> Project? {
+    let project = projects.first { $0.id == open } ?? newThreadTarget
+    return project?.isRemote == true ? nil : project
+  }
 
   /// Non-archived thread already working on `item` in `project`.
   func thread(linkedTo item: GitHubItem, in project: Project) -> ThreadInfo? {
@@ -2866,6 +2933,7 @@ final class AppModel {
   }
 
   func assign(_ item: GitHubItem, in project: Project, agent: String? = nil) {
+    if refusesRemote(project.isRemote) { return }
     githubAssign = GitHubAssignRequest(project: project, item: item, agent: agent)
   }
 }
@@ -2880,6 +2948,12 @@ extension AppModel: SubagentHost {
   }
 
   func projectPaths() -> [String] { projects.map(\.path) }
+
+  func subagentProjects() -> [Project] { projects }
+  func storeRemoteSubagent(_ thread: ThreadInfo) {
+    threads.append(thread)
+    persist()
+  }
 
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,

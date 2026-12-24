@@ -16,7 +16,9 @@ struct ActivityRail: View {
   @State private var pullRequestSheet: CreatePullRequestRequest?
 
   var body: some View {
-    let place = model.workPlace
+    // What a chat on a device works on isn't the checkout here.
+    let elsewhere = model.isRemote(thread)
+    let place = elsewhere ? nil : model.workPlace
     let s = git.summary(in: place?.cwd)
     // Nothing writes to a checkout that is missing or on its way out.
     let locked = place.map { model.checkoutLocked($0.cwd, thread: $0.thread) } ?? true
@@ -26,7 +28,7 @@ struct ActivityRail: View {
         divider
       }
       // In Code view they are the editor's first tab.
-      if !model.showingCode {
+      if !model.showingCode, !elsewhere {
         RailButton(
           "Changes", symbol: "plusminus", help: changesHelp(s), active: model.changesShown,
           badge: GitSyncSummary.badge(s?.changed ?? 0), badgeColor: Theme.amber
@@ -52,20 +54,21 @@ struct ActivityRail: View {
         if model.branchGraphShown {
           model.closeGitGraph()
         } else if let p = model.project(for: thread) {
-          model.openGitGraph(p, cwd: place?.cwd ?? p.path)
+          model.openGitGraph(p, cwd: model.workPlace?.cwd ?? p.path)
         }
       }
       RailButton(
         "Map", symbol: "map", help: "Code map: how files, functions and types connect (⌥⌘Y)", active: model.codeMapShown
-      ) { model.toggleCodeMap(model.project(for: thread), cwd: place?.cwd ?? thread.cwd) }
+      ) { model.toggleCodeMap(model.project(for: thread), cwd: model.workPlace?.cwd) }
 
-      divider
-
-      prStatus(s)
+      if !elsewhere {
+        divider
+        prStatus(s)
+      }
 
       Spacer(minLength: 8)
 
-      if let s {
+      if let s, !elsewhere {
         if s.canPush || git.busy == "push" {
           RailButton(
             s.hasUpstream ? "Push" : "Publish", symbol: "arrow.up", help: pushHelp(s),
@@ -82,10 +85,12 @@ struct ActivityRail: View {
         }
       }
       // Always there: the summary is briefly nil while another checkout is read.
-      RailButton(
-        "Fetch", symbol: "arrow.triangle.2.circlepath", help: "Fetch from the remote", busy: git.busy == "fetch"
-      ) { git.fetch() }
-      .disabled(locked || s == nil || git.busy != nil)
+      if !elsewhere {
+        RailButton(
+          "Fetch", symbol: "arrow.triangle.2.circlepath", help: "Fetch from the remote", busy: git.busy == "fetch"
+        ) { git.fetch() }
+        .disabled(locked || s == nil || git.busy != nil)
+      }
     }
     .padding(.vertical, 7)
     .frame(width: Theme.railWidth)

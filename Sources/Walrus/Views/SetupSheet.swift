@@ -189,7 +189,7 @@ struct SetupNotice: View {
   @Environment(AppModel.self) private var model
 
   var body: some View {
-    if let report = model.setupReport, let headline = report.headline {
+    if let report = model.setupReport, let headline = report.headline, !model.worksOnlyOnDevices {
       let tint = report.isBlocked ? Theme.amber : Theme.textMuted
       Button {
         model.showSetup = true

@@ -67,7 +67,7 @@ func statusSessionPrefsTests(_ t: T) throws {
         $0.model = model
         $0.settings = effort.map { ["effort": $0] }
       }
-      s.configurePermissions(config: WalrusConfig(agents: [s.spec]), projectPath: nil)
+      s.configurePermissions(config: WalrusConfig(agents: [s.spec]), project: nil)
       var errors: [String] = []
       var turns = 0
       var prompts = 0

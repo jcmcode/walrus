@@ -20,8 +20,10 @@ public enum PromptBuilder {
   /// Embedded text cap per file.
   public static let maxEmbeddedBytes = 200_000
 
+  /// `elsewhere`: the agent is on another device. It gets a file's name, not where it is on
+  /// this Mac, which is private and which it could mistake for a path of its own.
   public static func blocks(
-    text: String, attachments: [Attachment], caps: PromptCapabilities
+    text: String, attachments: [Attachment], caps: PromptCapabilities, elsewhere: Bool = false
   ) -> [JSON] {
     var out: [JSON] = []
     var notes: [String] = []
@@ -47,7 +49,7 @@ public enum PromptBuilder {
           out.append(
             ["type": "resource",
               "resource": [
-                "uri": .string(url.absoluteString), "mimeType": .string(a.mimeType ?? "text/plain"),
+                "uri": .string((elsewhere ? URL(fileURLWithPath: "/" + url.lastPathComponent) : url).absoluteString), "mimeType": .string(a.mimeType ?? "text/plain"),
                 "text": .string(text),
               ]])
         } else {
@@ -63,6 +65,12 @@ public enum PromptBuilder {
       first.append(["type": "text", "text": .string("Note: " + notes.joined(separator: "; "))])
     }
     return first + out
+  }
+
+  /// The attachments that `blocks` could only send as a link to the file. An agent on
+  /// another device can't follow one.
+  static func linkedNames(_ blocks: [JSON]) -> [String] {
+    blocks.filter { $0["type"]?.string == "resource_link" }.compactMap { $0["name"]?.string }
   }
 
   static func link(_ a: Attachment) -> JSON {

@@ -117,8 +117,15 @@ final class ChromeGitMonitor {
     .seconds(min(4 + max(0, unchanged - 10), 10))
   }
 
+  /// Git isn't asked about a remote thread's anchor: with a repository in a folder above it
+  /// (dotfiles kept in the home folder) it would answer for that one.
+  nonisolated static func watchable(_ cwd: String?) -> String? {
+    cwd.flatMap { RemoteAnchor.isAnchor($0) ? nil : $0 }
+  }
+
   /// Poll loop; run from `.task(id: cwd)` so it cancels when the selection changes.
-  func watch(_ cwd: String?) async {
+  func watch(_ folder: String?) async {
+    let cwd = Self.watchable(folder)
     guard !Task.isCancelled, Snapshots.requested == nil else { return }  // snapshots inject sample state
     Self.shown = self
     if cwd != self.cwd {

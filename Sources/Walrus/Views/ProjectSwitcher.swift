@@ -23,7 +23,7 @@ struct ProjectSwitcher: View {
               .font(Theme.ui(12.5, .semibold))
               .foregroundStyle(Theme.text)
               .lineLimit(1).truncationMode(.middle)
-            Text(project.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "Add a folder to start")
+            Text(project.map(model.displayPlace) ?? "Add a folder to start")
               .font(Theme.mono(9.5))
               .foregroundStyle(Theme.textMuted)
               .lineLimit(1).truncationMode(.head)
@@ -92,6 +92,12 @@ struct ProjectSwitcherList: View {
           dismiss()
           ProjectPicker.present(model)
         }
+        if model.config.remoteDevicesEnabled {
+          footerRow("Add Remote Project…", symbol: "server.rack", key: nil) {
+            dismiss()
+            model.showAddRemoteProject = true
+          }
+        }
         footerRow(
           allProjects ? "Show Only This Project" : "Show All Projects in Sidebar",
           symbol: allProjects ? "rectangle" : "square.stack", key: nil
@@ -137,7 +143,7 @@ private struct ProjectSwitcherRow: View {
               .font(Theme.ui(12, active ? .semibold : .medium))
               .foregroundStyle(active ? Theme.text : Theme.textDim)
               .lineLimit(1)
-            Text((project.path as NSString).abbreviatingWithTildeInPath)
+            Text(model.displayPlace(project))
               .font(Theme.mono(9.5)).foregroundStyle(Theme.textMuted)
               .lineLimit(1).truncationMode(.head)
           }
@@ -216,8 +222,10 @@ struct ProjectContextMenu: View {
     }
     NewSessionMenuItems(project: current)
     Button("New Group…") { model.threadGroupEditor = ThreadGroupEditRequest(projectID: current.id) }
-    Button("GitHub Issues & PRs") { model.openGitHub(current) }
-    Button("Refresh GitHub") { model.refreshGitHub(current) }
+    if !current.isRemote {
+      Button("GitHub Issues & PRs") { model.openGitHub(current) }
+      Button("Refresh GitHub") { model.refreshGitHub(current) }
+    }
     Divider()
     Menu("Color") {
       ForEach(ProjectColors.keys, id: \.self) { key in
@@ -237,7 +245,7 @@ struct ProjectContextMenu: View {
         checkLabel(label, checked: current.defaultAgent == nil)
       }
       Divider()
-      ForEach(model.availableAgents) { a in
+      ForEach(model.availableAgents(in: current)) { a in
         Button {
           model.setProjectDefaultAgent(current, a.id)
         } label: {
@@ -245,7 +253,12 @@ struct ProjectContextMenu: View {
         }
       }
     }
-    Button("New Worktree Setup…") { model.worktreeSetupEditor = current }
+    if !current.isRemote {
+      Button("New Worktree Setup…") { model.worktreeSetupEditor = current }
+      if model.config.remoteDevicesEnabled {
+        Button("Copies on Devices…") { model.copiesEditor = current }
+      }
+    }
     Divider()
     Button("Rename…") { model.beginProjectRename(current) }
     Button("Move Up") { withAnimation(Theme.snappy) { model.moveProject(current, by: -1) } }
@@ -253,9 +266,11 @@ struct ProjectContextMenu: View {
     Button("Move Down") { withAnimation(Theme.snappy) { model.moveProject(current, by: 1) } }
       .disabled(model.projects.last?.id == current.id)
     Divider()
-    Button("Copy Path") { NSPasteboard.copyText(current.path) }
-    Button("Reveal in Finder") {
-      NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: current.path)
+    Button("Copy Path") { NSPasteboard.copyText(current.isRemote ? model.displayPath(current) : current.path) }
+    if !current.isRemote {
+      Button("Reveal in Finder") {
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: current.path)
+      }
     }
     Divider()
     Button("Remove Project…", role: .destructive) { model.pendingProjectRemoval = current }

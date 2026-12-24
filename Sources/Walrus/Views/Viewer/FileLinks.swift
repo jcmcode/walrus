@@ -19,6 +19,15 @@ struct FileLinkContext: Equatable {
   /// reads the path's extension must not be handed a suffix.
   var acceptsLine = false
 
+  /// The text is about files on another device. A path in it may also exist here, as some
+  /// other file, so nothing in it is looked up or opened.
+  var isRemote: Bool { RemoteAnchor.isAnchor(baseDir) }
+
+  /// Whether `url` names a file here, directly or through an editor (`vscode://file/…`).
+  static func opensLocalFile(_ url: URL) -> Bool {
+    url.isFileURL || url.scheme == FileLinkRewriter.scheme || url.host == "file"
+  }
+
   /// Without an `owner`, every context is distinct, as any closure would be.
   init(
     baseDir: String, owner: String = UUID().uuidString, acceptsLine: Bool = false,
@@ -81,9 +90,27 @@ enum FileLinkRewriter {
     return items.first { $0.name == "path" }?.value
   }
 
+  /// The map of a remote chat (`FileLinkContext.isRemote`): file links lose their link, since a
+  /// click could only do nothing. Sent as the map because every place that draws a link, and
+  /// the cache of built prose, already depends on it.
+  static let plain = ["\u{0}plain": ""]
+
+  /// `a` with the links that name files as text; web links stay.
+  private static func withoutFileLinks(_ a: AttributedString) -> AttributedString {
+    var out = a
+    for run in a.runs {
+      guard let link = run.link, link.scheme == nil || FileLinkContext.opensLocalFile(link) else { continue }
+      out[run.range].link = nil
+      out[run.range].foregroundColor = nil
+      out[run.range].underlineStyle = nil
+    }
+    return out
+  }
+
   /// Link verified paths while preserving any explicit markdown link around an image name.
   static func apply(_ a: AttributedString, map: [String: String]) -> AttributedString {
     guard !map.isEmpty else { return a }
+    if map == plain { return withoutFileLinks(a) }
     var out = a
     if map.values.contains(where: { FileViewer.of($0) != nil }) {
       let text = String(a.characters)
@@ -132,6 +159,13 @@ enum FileLinkRewriter {
 /// Opens file references: ⌘-click goes to the editor (the default app unless one is set in
 /// Settings), plain click to the in-app viewer.
 enum FileActions {
+  /// A file the user attached, in its default app.
+  @MainActor
+  static func openAttachment(_ path: String) {
+    guard !Snapshots.isIsolatedRun else { return }
+    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+  }
+
   @MainActor
   static func open(_ abs: String, line: Int? = nil, acceptsLine: Bool = true, viewer: (String) -> Void) {
     if NSEvent.modifierFlags.contains(.command) {
@@ -201,8 +235,11 @@ private struct FileLinkResolverModifier: ViewModifier {
   /// before rescanning it.
   private static let debounce: Duration = .milliseconds(250)
 
+  /// Where to look paths up; nil without a context, or for text from another device.
+  private var base: String? { ctx.flatMap { $0.isRemote ? nil : $0.baseDir } }
+
   private var shown: [String: String] {
-    guard let base = ctx?.baseDir else { return [:] }
+    guard let base else { return [:] }
     if let resolved, resolved.base == base { return resolved.map }
     if let cached = FileLinkCache.cachedResult(in: text, base: base) { return cached }
     return history.base == base ? history.last ?? [:] : [:]
@@ -210,10 +247,11 @@ private struct FileLinkResolverModifier: ViewModifier {
 
   func body(content: Content) -> some View {
     content
-      .environment(\.fileLinkMap, shown)
+      .environment(\.fileLinkMap, ctx?.isRemote == true ? FileLinkRewriter.plain : shown)
       .environment(
         \.openURL,
         OpenURLAction { url in
+          if ctx?.isRemote == true, FileLinkContext.opensLocalFile(url) { return .discarded }
           if let abs = FileLinkRewriter.absolutePath(from: url), let ctx {
             FileActions.open(
               abs, line: FileLinkRewriter.line(from: url), acceptsLine: ctx.acceptsLine, viewer: ctx.open)
@@ -228,8 +266,8 @@ private struct FileLinkResolverModifier: ViewModifier {
           return url.scheme == nil ? .discarded : .systemAction
         }
       )
-      .task(id: Key(text: text, base: ctx?.baseDir)) {
-        guard let base = ctx?.baseDir else {
+      .task(id: Key(text: text, base: base)) {
+        guard let base else {
           if resolved != nil { resolved = nil }
           return
         }

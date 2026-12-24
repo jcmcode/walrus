@@ -121,8 +121,11 @@ private struct MenuThreadRow: View {
           .frame(width: 18)
         VStack(alignment: .leading, spacing: 1) {
           Text(thread.title).font(Theme.ui(12, .medium)).foregroundStyle(Theme.text).lineLimit(1)
-          Text(model.config.agent(thread.agent)?.name ?? thread.agent)
-            .font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+          HStack(spacing: 6) {
+            Text(model.config.agent(thread.agent)?.name ?? thread.agent)
+              .font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+            DeviceMark(thread: thread)
+          }
         }
         Spacer(minLength: 6)
         Text(needs ? "Needs input" : st == .starting ? "Starting" : "Working")

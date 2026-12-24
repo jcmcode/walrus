@@ -30,6 +30,8 @@ struct SessionPresentation: Codable, Equatable {
   var hostStopCount: Int?
   /// The queued ids "Send now" can steer into the running turn.
   var steerableIDs: [String]?
+  /// The connection to the thread's device is down for now.
+  var offline: Bool?
 
   @MainActor init(_ s: ThreadSession) {
     thread = s.thread
@@ -56,6 +58,7 @@ struct SessionPresentation: Codable, Equatable {
     pendingRetry = s.hasPendingPrompts && s.queued.isEmpty ? true : nil
     hostStopCount = s.stopCount
     steerableIDs = s.steerableIDs.isEmpty ? nil : s.steerableIDs
+    offline = s.isOffline ? true : nil
   }
 }
 
@@ -290,6 +293,20 @@ final class HostedThreadSession: ThreadSession {
     prepare: @escaping @MainActor () -> Void = {},
     applied: @escaping @MainActor (SessionDelivery) -> Void = { _ in },
     failed: @escaping @MainActor (Error) -> String? = { _ in nil }) {
+    // Known here already, and an older host might run a thread it can't place on this Mac.
+    if case .unavailable(let reason) = route {
+      switch action {
+      case .connect, .send, .retry, .switchAgent:
+        prepare()
+        let error = HostControlChannel.NotSent(RemoteError(message: reason))
+        let message = failed(error) ?? reason
+        status = .error
+        lastError = message
+        onError?(thread, message)
+        return
+      default: break
+      }
+    }
     let shown = hostHasSession ? nil : items
     let sending: Bool
     switch action {
@@ -506,6 +523,7 @@ final class HostedThreadSession: ThreadSession {
     if remote.queued != s.queued { remote.queued = s.queued }
     if remote.queuedIDs != s.queuedIDs { remote.queuedIDs = s.queuedIDs }
     if remote.steerableIDs != (s.steerableIDs ?? []) { remote.steerableIDs = s.steerableIDs ?? [] }
+    if isOffline != (s.offline == true) { isOffline = s.offline == true }
     if remote.pendingRetry != (s.pendingRetry == true) { remote.pendingRetry = s.pendingRetry == true }
     if remote.pid != s.pid { remote.pid = s.pid }
     let retryID = client.supports(.retry) ? s.retryItemID : nil

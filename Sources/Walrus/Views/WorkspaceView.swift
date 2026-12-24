@@ -321,6 +321,7 @@ private struct PaneHeader: View {
             .font(Theme.ui(10.5))
             .foregroundStyle(Theme.textMuted)
             .lineLimit(1)
+          DeviceMark(thread: thread, color: active ? Theme.textDim : Theme.textMuted)
           if thread.archived {
             Image(systemName: "archivebox").font(.system(size: 9.5)).foregroundStyle(Theme.textMuted)
           }

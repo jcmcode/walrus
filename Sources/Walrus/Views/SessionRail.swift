@@ -113,6 +113,17 @@ private struct RailThreadButton: View {
               .overlay { Circle().strokeBorder(Theme.panel, lineWidth: 1) }
           }
         }
+        .overlay(alignment: .topLeading) {
+          if model.isRemote(thread) {
+            Image(systemName: DeviceBadge.symbol)
+              .font(.system(size: 7.5, weight: .semibold))
+              .foregroundStyle(Theme.textDim)
+              .frame(width: 13, height: 13)
+              .background(Theme.panel, in: Circle())
+              .overlay { Circle().strokeBorder(Theme.borderStrong, lineWidth: 0.75) }
+              .offset(x: -2, y: -2)
+          }
+        }
         .frame(width: 38, height: 36)
         .contentShape(Rectangle())
     }
@@ -129,8 +140,9 @@ private struct RailThreadButton: View {
     let agent = model.agentName(thread.agent)
     var fields = [(label: "Project", value: project.name)]
     if let group { fields.append(("Group", group.name)) }
-    let path = thread.isWorktree ? thread.effectiveWorktreePath : thread.cwd
-    let folder = (path as NSString).abbreviatingWithTildeInPath
+    if let device = model.deviceLabel(thread) { fields.append(("Runs on", device)) }
+    let folder = thread.isWorktree
+      ? (thread.effectiveWorktreePath as NSString).abbreviatingWithTildeInPath : model.isRemote(thread) ? model.folder(of: thread) : model.displayPlace(thread)
     fields.append((thread.isWorktree ? "Worktree" : "Folder", folder))
     if let branch = thread.branch, !branch.isEmpty { fields.append(("Branch", branch)) }
     return RailThreadDetails(title: thread.title, fields: fields, agentStatus: "\(agent) · \(threadStatusLabel(status))")

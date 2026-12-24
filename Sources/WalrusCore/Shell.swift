@@ -187,7 +187,7 @@ public enum Shell {
   }
 
   /// On timeout the child is terminated (then killed) and whatever output arrived is returned.
-  static func capture(
+  package static func capture(
     _ exe: String, _ args: [String], env: [String: String]?, cwd: String?,
     timeout: TimeInterval, input: String? = nil
   ) -> Result {

@@ -12,6 +12,7 @@ struct EditorFilePlace {
   /// `chat` works in another checkout, so it doesn't see this file. By checkout rather than
   /// folder: a chat may run in a subfolder of the one the file is in.
   func isOutside(_ chat: ThreadInfo) -> Bool {
+    if chat.isRemote { return true }  // on another machine altogether
     // A chat can work in a worktree that isn't recorded as its own (`editorSource`).
     guard chat.isWorktree else { return !Git.path(chat.cwd, isInside: root) }
     let theirs = chat.effectiveWorktreePath

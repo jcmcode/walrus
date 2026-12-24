@@ -14,7 +14,21 @@ package enum NotificationText {
 
   /// "Claude: Fixed the flaky test…" from the end of the latest reply, or "Claude finished"
   /// when the turn produced no prose (tool-only turns, transcripts not mirrored yet).
-  package static func finished(agent: String, items: [ChatItem]) -> String {
+  /// "Codex on Build box": whoever a banner is about, with the machine it runs on when that
+  /// isn't this Mac. A device's name is the user's own text, so it is kept to what a banner
+  /// can draw and to a length that leaves room for the command.
+  package static func named(_ agent: String, on device: String?) -> String {
+    guard let device else { return agent }
+    let shown = String(String.UnicodeScalarView(device.unicodeScalars.filter { !isUndisplayed($0) && !$0.properties.isWhitespace || $0 == " " }))
+      .trimmingCharacters(in: .whitespaces)
+    guard !shown.isEmpty else { return "\(agent) on another device" }
+    return "\(agent) on " + (shown.count > maxDeviceName ? String(shown.prefix(maxDeviceName - 1)) + "…" : shown)
+  }
+
+  package static let maxDeviceName = 24
+
+  package static func finished(agent: String, device: String? = nil, items: [ChatItem]) -> String {
+    let agent = named(agent, on: device)
     let ending = replyEnding(in: items, maxLength: max(20, bodyLimit - agent.count - 2))
     return ending.isEmpty ? "\(agent) finished" : "\(agent): \(ending)"
   }
@@ -128,10 +142,12 @@ package enum NotificationText {
   /// the command, its directory and `benignKeys`. Otherwise the banner still shows what it
   /// can but opens the thread instead of answering.
   package static func permission(
-    agent: String, permission: PermissionPrompt?, subagent: Bool = false,
+    agent: String, permission: PermissionPrompt?, subagent: Bool = false, device: String? = nil,
     threadCWD: String? = nil, sessionCWD: String? = nil
   ) -> PermissionSummary {
-    let who = subagent ? "\(agent) subagent" : agent
+    // The device is part of what is approved: it counts toward the same length limit, and a
+    // command that no longer fits beside it is reviewed in the thread.
+    let who = named(subagent ? "\(agent) subagent" : agent, on: device)
     func described(_ what: String) -> PermissionSummary {
       PermissionSummary(body: "\(who) \(what). Open the thread to review it.", complete: false)
     }
@@ -206,11 +222,11 @@ package enum NotificationText {
   }
 
   package static func needsInput(
-    agent: String, permission: PermissionPrompt?, subagent: Bool = false,
+    agent: String, permission: PermissionPrompt?, subagent: Bool = false, device: String? = nil,
     threadCWD: String? = nil, sessionCWD: String? = nil
   ) -> String {
     self.permission(
-      agent: agent, permission: permission, subagent: subagent,
+      agent: agent, permission: permission, subagent: subagent, device: device,
       threadCWD: threadCWD, sessionCWD: sessionCWD
     ).body
   }
@@ -225,7 +241,8 @@ package enum NotificationText {
     }
   }
 
-  package static func error(agent: String, message: String) -> String {
+  package static func error(agent: String, device: String? = nil, message: String) -> String {
+    let agent = named(agent, on: device)
     let text = plain(message, maxLength: max(20, bodyLimit - agent.count - 8))
     return text.isEmpty ? "\(agent) hit an error" : "\(agent) error: \(text)"
   }
