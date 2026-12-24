@@ -111,6 +111,11 @@ struct DiffPanel: View {
     } message: {
       Text(model.error ?? "")
     }
+    .alert("Not everything was included", isPresented: Binding(get: { model.leftOut != nil }, set: { if !$0 { model.leftOut = nil } })) {
+      Button("OK") {}
+    } message: {
+      Text(model.leftOut ?? "")
+    }
   }
 
   private func placeholder(_ title: String, systemImage: String, detail: String?) -> some View {
@@ -170,6 +175,8 @@ final class DiffModel {
   var commitMessage = ""
   var committing = false
   var commitSuccess: String?
+  /// What Stage All or a commit of everything left out, although it can be the user's.
+  var leftOut: String?
   /// A generated commit message is on its way (one CLI run of the thread's agent).
   var generatingMessage = false
   /// Why the last generation failed, shown under the commit field.
@@ -498,7 +505,17 @@ final class DiffModel {
   }
 
   func stage(_ c: GitFileChange) { mutate { Git.stage($0, path: c.path, renamedFrom: c.renamedFrom) } }
-  func stageAll() { mutate { Git.stageAll($0) } }
+  func stageAll() {
+    guard !locked, loaded else { return }
+    let cwd = cwd
+    Task {
+      switch await Task.detached(operation: { Git.stageAll(cwd) }).value {
+      case .success(let left): leftOut = left
+      case .failure(let e): error = e.message
+      }
+      await refresh(force: true)
+    }
+  }
   func unstage(_ c: GitFileChange) { mutate { Git.unstage($0, path: c.path, origPath: c.renamedFrom) } }
   func unstageAll() { mutate { Git.unstageAll($0) } }
 
@@ -560,9 +577,10 @@ final class DiffModel {
       let res = await Task.detached { Git.commit(cwd, message: msg, reviewed: seen, stageAllIfNone: true) }.value
       committing = false
       switch res {
-      case .success:
+      case .success(let left):
         commitMessage = ""
         commitSuccess = "Committed"
+        leftOut = left
         await refresh(force: true)
         try? await Task.sleep(nanoseconds: 2_000_000_000)
         commitSuccess = nil

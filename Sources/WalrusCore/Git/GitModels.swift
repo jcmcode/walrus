@@ -365,31 +365,37 @@ extension Git {
   }
 
   /// Everything except the skill copies Walrus placed. A branch switched to elsewhere can show
-  /// those to Git before a refresh takes them back. What it leaves out without being sure, or
-  /// although someone's work can be in it, is an error that says so, which stops a commit too.
-  /// The rest is staged by then, so committing again goes on without it.
-  public static func stageAll(_ cwd: String) -> Result<Void, GitError> {
+  /// those to Git before a refresh takes them back. The result names what was left out without
+  /// being sure, or although someone's work can be in it. Nil when that isn't the case.
+  public static func stageAll(_ cwd: String) -> Result<String?, GitError> {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
     let found: SkillStore.Claims, changed: [String]
     do {
       found = try skillClaims(root)
       changed = try found.ours.isEmpty ? [] : removalSkills?.changed(found.ours, in: root) ?? []
     } catch { return .failure(GitError(error.localizedDescription)) }
-    let unclear = found.unclear + found.alike, left = found.ours + unclear
-    guard !left.isEmpty else { return result(git(root, ["add", "-A"])) }
+    let unclear = found.unclear + found.alike, left = found.ours + found.leftovers + unclear
+    guard !left.isEmpty else { return result(git(root, ["add", "-A"])).map { nil } }
     let added = g(root, ["add", "-A", "--", "."] + left.map { ":(top,exclude,literal)" + $0 })
-    guard added.ok else { return result(added) }
-    let empty = git(root, ["diff", "--cached", "--quiet"]).ok
-    func list(_ paths: [String]) -> String { paths[0] + (paths.count > 1 ? " and \(paths.count - 1) more" : "") }
-    var notes = [String]()
-    if !changed.isEmpty { notes.append("Left out \(list(changed)): Walrus placed this skill copy, but it has changes. Keep them in Skills, or stage the files one by one.") }
-    if !unclear.isEmpty { notes.append("Left out \(list(unclear)): Walrus can’t tell whether it or you put this skill there. If it’s yours, stage the files one by one.") }
-    // A merge that changes nothing still has to be committed.
-    if notes.isEmpty, empty, !git(root, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok {
-      return .failure(GitError("There is nothing to stage except Walrus’s skill copies, which don’t belong in a commit."))
+    guard added.ok else { return result(added).map { nil } }
+    /// Every skill by name. A link to one is said with it.
+    func list(_ paths: [String]) -> String {
+      func link(_ path: String) -> Bool { (try? FileManager.default.destinationOfSymbolicLink(atPath: root + "/" + path)) != nil }
+      func partner(_ path: String, _ from: String, _ to: String) -> String? {
+        path.contains(from) ? path.replacingOccurrences(of: from, with: to) : nil
+      }
+      let agents = ".agents/skills/", claude = ".claude/skills/"
+      return paths.compactMap { path in
+        if link(path), let skill = partner(path, claude, agents), paths.contains(skill) { return nil }
+        guard let other = partner(path, agents, claude), paths.contains(other), link(other) else { return path }
+        return path + " and its .claude/skills link"
+      }.joined(separator: ", ")
     }
-    guard !notes.isEmpty else { return .success(()) }
-    return .failure(GitError((notes + (empty ? [] : ["Everything else is staged."])).joined(separator: " ")))
+    var notes = [String]()
+    if !changed.isEmpty { notes.append("Left out \(list(changed)). Walrus placed this, but it has changes. Keep them in Skills, or stage the files one by one.") }
+    if !unclear.isEmpty { notes.append("Left out \(list(unclear)). Walrus can’t tell whether it or you put this there. If it’s yours, stage the files one by one.") }
+    if !found.leftovers.isEmpty { notes.append("Left out \(list(found.leftovers)). These are old skill copies Walrus no longer keeps track of. Delete them if you don’t need them.") }
+    return .success(notes.isEmpty ? nil : notes.joined(separator: "\n\n"))
   }
 
   /// Whose the skill folders and links are that `git add -A` would take in, relative to `root`.
@@ -441,10 +447,10 @@ extension Git {
   /// Commit what the user was looking at (`reviewed`), staging everything first when nothing was
   /// staged and they were told so. Agents write while a list is on screen, so it is read again
   /// here and a checkout that no longer matches is refused: staging all would otherwise take in
-  /// files nobody has seen.
+  /// files nobody has seen. The result says what staging everything left out (`stageAll`).
   public static func commit(
     _ cwd: String, message: String, reviewed: GitStatus, stageAllIfNone: Bool
-  ) -> Result<String, GitError> {
+  ) -> Result<String?, GitError> {
     guard let now = status(cwd) else { return .failure(GitError("not a git repository")) }
     func files(_ s: GitStatus, stagedOnly: Bool) -> Set<String> {
       Set(s.files.filter { !stagedOnly || $0.area == .staged }.map { "\($0.status) \($0.id)" })
@@ -457,8 +463,18 @@ extension Git {
     else {
       return .failure(GitError("The changes are not the ones shown any more, so nothing was committed. Look at the updated list and commit again."))
     }
-    if stagesAll, case .failure(let e) = stageAll(cwd) { return .failure(e) }
-    return commit(cwd, message: message)
+    guard stagesAll else { return commit(cwd, message: message).map { _ in nil } }
+    let left: String?
+    switch stageAll(cwd) {
+    case .failure(let e): return .failure(e)
+    case .success(let note): left = note
+    }
+    // A merge that changes nothing still has to be committed.
+    if git(cwd, ["diff", "--cached", "--quiet"]).ok, !git(cwd, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).ok,
+      let status = status(cwd), !status.files.isEmpty {
+      return .failure(GitError(left ?? "There is nothing to commit except Walrus’s skill copies."))
+    }
+    return commit(cwd, message: message).map { _ in left }
   }
 
   public static func branches(_ cwd: String) -> [String] {

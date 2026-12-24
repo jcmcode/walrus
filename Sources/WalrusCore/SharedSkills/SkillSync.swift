@@ -134,6 +134,8 @@ extension SkillStore {
         let main = paths.values.compactMap { try? checkout($0).git }.first { $0.common == git.common } ?? git
         list[0].path = main.prefix.isEmpty ? main.path : String(main.path.dropLast(main.prefix.count))
       }
+      // Git keeps the capitals a folder had when it was added.
+      for i in list.indices where !list[i].isBare { list[i].path = Git.canonicalPath(list[i].path) }
       trees[git.common] = list
       return list
     }
@@ -305,11 +307,9 @@ extension SkillStore {
               let tracked = try target.git?.tracked(name, shared: target.shared(), removing: desired == nil) == true
               if !tracked {
                 let ours = try target.recognize(&current, previous: previous)
-                if !ours && existing == nil {
-                  // Git checkouts were told by `collision`. A plain folder has no siblings to check.
-                  if desired != nil { throw SkillProblem(precedence(target)) }
-                  return
-                }
+                // Git checkouts were told by `collision`. A plain folder has no siblings to check.
+                if !ours && desired != nil { throw SkillProblem(precedence(target)) }
+                if !ours && existing == nil { return }
               }
               if desired == nil && existing == nil && current.copy == nil { return }
               if let git = target.git, desired == nil { withdraw[key(git)] = git }
@@ -394,7 +394,9 @@ extension SkillStore {
               let needed = try locked { latest in
                 // A checkout that is away can't keep the user's own skill hidden here. Its copy
                 // is withdrawn once it is back.
+                // Nor can a record that has nothing left at these paths.
                 latest.copies.contains { belongs($0) && $0.withdrawn != true
+                  && ($0.copy != nil || $0.link != nil || $0.pending != nil)
                   && (conflicts[key(git)] == nil || access($0.path, F_OK) == 0) }
               }
               if !unrecorded && !needed { try git.exclude(name, enabled: false) }
@@ -466,6 +468,17 @@ extension SkillStore {
         if let warning { warnings[id] = warning }
       } catch { warnings[id] = "Check the skill folders. " + error.localizedDescription }
     }
+    // Old copies whose record is lost would otherwise be seen by nobody but Git.
+    for (path, id) in ordered where launch == nil && ids.contains(id) {
+      guard let agents = try? SkillFolder(path + "/.agents"), let names = try? agents.names() else { continue }
+      let history = try locked { $0.layouts[path]?.history.map { ".walrus-" + $0.uuidString } }
+      for name in names where Self.isHistory(name) && name != history {
+        let url = URL(fileURLWithPath: path + "/.agents/" + name, isDirectory: true)
+        var row = SkillRow("Old skill copies", url: url, source: "Project · .agents")
+        row.issues = [SkillIssue(url.path, "Walrus no longer keeps track of these. Delete the folder if you don’t need them")]
+        rows[id, default: []].append(row)
+      }
+    }
     for project in projects {
       if state.partial && (state.uncertain(paths[project.id] ?? "") || names.contains(where: state.unreadable)) {
         warnings[project.id] = "Some skill settings couldn’t be read. Choose projects again for any affected skill."
@@ -507,6 +520,11 @@ extension SkillStore {
     guard !trees.contains(where: { $0.path == root }) else { return false }
     let parts = path.split(separator: "/")
     return parts.first != "Volumes" || parts.count < 2 || access("/Volumes/" + parts[1], F_OK) == 0
+  }
+
+  /// The name of a folder for replaced copies. Nobody else makes one like it.
+  static func isHistory(_ name: String) -> Bool {
+    name.hasPrefix(".walrus-") && UUID(uuidString: String(name.dropFirst(8))) != nil
   }
 
   private static func discovered(_ path: String, source: String, owned: [SkillCopy]) -> [SkillRow] {

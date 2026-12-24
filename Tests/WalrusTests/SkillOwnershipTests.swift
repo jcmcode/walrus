@@ -168,8 +168,14 @@ func skillOwnRemovalTests(_ t: T) throws {
     t.expect(row.issues.contains { $0.path == Git.canonicalPath(tree.path) && $0.message.contains("precedence") })
     t.eq(contents(tree), before)
     t.expect(!f.rules(f.repo).contains("Walrus"))
-    let made = try Git.createSubagentWorktree(parentCWD: tree.path, branch: "child", root: "sibling", changes: .all, skills: f.store).get()
-    t.expect(f.has(URL(fileURLWithPath: made.cwd), copyPath + "/notes.txt"), "the user's skill was left out")
+    // Its files match the library's, so a snapshot asks. Staging it is the answer.
+    func spawn() -> Result<SubagentWorktreeResult, GitError> {
+      Git.createSubagentWorktree(parentCWD: tree.path, branch: "child", root: "sibling", changes: .all, skills: f.store)
+    }
+    guard case .failure(let error) = spawn() else { return t.fail("took a skill along without asking") }
+    t.expect(error.message.contains(copyPath) && error.message.contains("stage it"), error.message)
+    try git(tree, "add", copyPath, linkPath)
+    t.expect(f.has(URL(fileURLWithPath: try spawn().get().cwd), copyPath + "/notes.txt"), "the user's skill was left out")
   }
 }
 
@@ -205,12 +211,15 @@ func skillHandMovedTests(_ t: T) throws {
         defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
         // The shared rule still hides one moved between worktrees.
         if !kind.hasPrefix("worktree") {
-          let made = try Git.createSubagentWorktree(parentCWD: there.path, branch: "child", root: "sibling", changes: .all, skills: f.store).get()
-          let carried = made.cwd + "/" + folder
-          t.eq((try? f.fm.contentsOfDirectory(atPath: carried))?.sorted(), edited ? ["SKILL.md", "more.md"] : ["SKILL.md"])
+          switch Git.createSubagentWorktree(parentCWD: there.path, branch: "child", root: "sibling", changes: .all, skills: f.store) {
+          case .success(let made):
+            t.expect(edited || kind == "renamed", label + ": didn't ask")
+            t.eq((try? f.fm.contentsOfDirectory(atPath: made.cwd + "/" + folder))?.sorted(), edited ? ["SKILL.md", "more.md"] : ["SKILL.md"])
+          case .failure(let error): t.expect(!edited && kind != "renamed" && error.message.contains(folder), label + ": " + error.message)
+          }
           // Unchanged files could be a copy whose record was lost, so those it asks about.
-          if case .failure(let error) = Git.stageAll(there.path) {
-            t.expect(!edited && kind != "renamed" && error.message.contains(folder), label + ": " + error.message)
+          if let left = try Git.stageAll(there.path).get() {
+            t.expect(!edited && kind != "renamed" && left.contains(folder), label + ": " + left)
             t.expect((try? Git.stage(there.path, path: folder + "/SKILL.md").get()) != nil, label)
           }
           t.expect(Shell.run(["git", "diff", "--cached", "--name-only"], cwd: there.path).stdout.contains(folder + "/SKILL.md"), label)
@@ -334,13 +343,34 @@ func skillLeftBehindTests(_ t: T) throws {
         t.expect(rows[f.project.id]?.contains { $0.source == "Project · .agents" } == true, kind)
         same()
       }
-      try f.fm.removeItem(at: f.copy)
-      try f.fm.removeItem(at: f.link)
+      // Just what the row says. The link that led to the folder is no obstacle.
       try f.store.choose(f.refresh(), scope: SkillScope(projects: [f.project.id]))
+      t.expect(try f.refresh().issues.contains { $0.message.contains("Delete that folder") }, kind)
+      try f.fm.removeItem(at: f.copy)
       t.eq(try f.refresh().issues.map(\.message), [])
       t.eq(f.store.verifiedPaths(in: f.repo.path).count, 2)
       f.clean(t, f.repo)
     }
+  }
+  // Without Git the row has to say it as well.
+  try withDirectory("plain-restored") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    let plain = base.appendingPathComponent("plain"), project = Project(name: "Plain", path: plain.path)
+    try f.fm.createDirectory(at: plain, withIntermediateDirectories: false)
+    try f.store.choose(f.refresh(), scope: SkillScope(projects: [project.id]))
+    _ = try f.row([project], project.id)
+    try f.fm.copyItem(at: plain, to: base.appendingPathComponent("backup"))
+    try f.fm.removeItem(at: plain)
+    try f.fm.moveItem(at: base.appendingPathComponent("backup"), to: plain)
+    let before = contents(plain)
+    for _ in 0..<2 {
+      t.expect(try f.row([project], project.id).issues.contains { $0.message.contains("Delete that folder") })
+      t.eq(contents(plain), before)
+    }
+    try f.fm.removeItem(at: plain.appendingPathComponent(copyPath))
+    t.eq(try f.row([project], project.id).issues.map(\.message), [])
+    t.eq(f.store.verifiedPaths(in: plain.path).count, 2)
   }
   // A folder the user committed is theirs, also once they stop tracking it.
   try withDirectory("adopted") { base in
@@ -372,6 +402,81 @@ func skillLeftBehindTests(_ t: T) throws {
     try f.store.choose(f.row([project], project.id), scope: SkillScope(projects: [project.id]))
     t.expect(try f.row([project], project.id).issues.isEmpty)
     t.eq(f.store.verifiedPaths(in: moved.path).count, 2)
+  }
+}
+
+/// Replaced copies that lost their identity, then the user's own skill in the copy's place. It
+/// must reach Git, and the old copies may not hold up anything or disappear unseen.
+func skillLostGenerationTests(_ t: T) throws {
+  for how in ["stash", "backup", "number"] {
+    for end in ["on", "off", "remove"] {
+      try withDirectory("generation") { base in
+        let f = try SkillFixture(base)
+        let label = how + " " + end
+        try f.add()
+        let tree = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get().path
+        _ = try f.refresh()
+        try skillWrite(f.original, skillMarkdown("demo", "New"))
+        _ = try f.refresh()
+        let dirs = [f.repo, URL(fileURLWithPath: tree)]
+        func generations(_ dir: URL) -> [String] {
+          ((try? f.fm.contentsOfDirectory(atPath: dir.path + "/.agents")) ?? []).filter { $0.hasPrefix(".walrus-") }
+        }
+        for dir in dirs { t.eq(generations(dir).count, 1) }
+        for dir in dirs {
+          switch how {
+          case "stash":
+            let stash = Shell.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "stash", "push", "-a"], cwd: dir.path)
+            guard stash.ok else { throw GitError(stash.stderr) }
+            for provider in [".agents", ".claude"] { try? f.fm.removeItem(at: dir.appendingPathComponent(provider)) }
+            try git(dir, "stash", "pop")
+          case "backup":
+            for provider in [".agents", ".claude"] {
+              let live = dir.appendingPathComponent(provider), backup = base.appendingPathComponent(UUID().uuidString)
+              try f.fm.moveItem(at: live, to: backup)
+              try f.fm.copyItem(at: backup, to: live)
+            }
+          default: break
+          }
+        }
+        if how == "number" {
+          let state = try JSONSerialization.jsonObject(with: Data(contentsOf: f.settings))
+          try JSONSerialization.data(withJSONObject: editStamps(state) { $0["device"] = 7 }).write(to: f.settings)
+        }
+        _ = try f.refresh()
+        for dir in dirs {
+          try f.fm.removeItem(at: dir.appendingPathComponent(copyPath))
+          try skillWrite(dir.appendingPathComponent(copyPath + "/SKILL.md"), "personal")
+        }
+        if end != "on" { try f.store.choose(f.refresh(), scope: end == "off" ? SkillScope() : nil) }
+        let mine = dirs.map { contents($0).filter { $0.key.hasPrefix(copyPath) } }
+        for _ in 0..<2 {
+          let rows = try f.store.refresh(projects: [f.project], threads: [chat(f.project, tree)])[f.project.id] ?? []
+          t.eq(dirs.map { contents($0).filter { $0.key.hasPrefix(copyPath) } }, mine)
+          for dir in dirs {
+            t.expect(Shell.run(["git", "status", "--porcelain", "-uall"], cwd: dir.path).stdout.contains(copyPath), label + ": hidden")
+            // On a known disk with a new number they are still Walrus's, and cleaned up as such.
+            for name in generations(dir) where how != "number" {
+              t.expect(rows.contains { $0.url.lastPathComponent == name && !$0.issues.isEmpty }, label + ": nobody mentions \(name)")
+            }
+          }
+          t.expect(!f.rules(f.repo).contains("/.agents/skills/demo"), label)
+        }
+        if how != "number" { for dir in dirs { t.eq(generations(dir).count, 1) } }
+        Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
+        defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+        let left = try Git.stageAll(f.repo.path).get()
+        t.expect(Shell.run(["git", "diff", "--cached", "--name-only"], cwd: f.repo.path).stdout.contains(copyPath), label)
+        t.expect(!Shell.run(["git", "diff", "--cached", "--name-only"], cwd: f.repo.path).stdout.contains(".walrus-"), label)
+        if how != "number" { t.expect(left?.contains(".walrus-") == true, label + ": " + (left ?? "silent")) }
+        try git(f.repo, "rm", "-rq", "--cached", ".agents")
+        let made = try Git.createSubagentWorktree(parentCWD: f.repo.path, branch: "child", root: "sibling", changes: .all, skills: f.store).get()
+        t.eq(try? String(contentsOfFile: made.cwd + "/" + copyPath + "/SKILL.md", encoding: .utf8), "personal")
+        t.eq(generations(URL(fileURLWithPath: made.cwd)), [])
+        let recovery = try Git.removeWorktreeKeepingThreads(path: tree).get()
+        t.expect(recovery.map { Shell.run(["git", "ls-tree", "-r", "--name-only", $0], cwd: f.repo.path).stdout.contains(copyPath) } == true, label)
+      }
+    }
   }
 }
 
@@ -491,7 +596,7 @@ func skillRelocatedTests(_ t: T) throws {
             try skillWrite(now.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
             Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
             defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
-            t.expect((try? Git.stageAll(now.path).get()) != nil, label)
+            t.eq(try Git.stageAll(now.path).get(), nil)
             t.eq(Shell.run(["git", "diff", "--cached", "--name-only"], cwd: now.path).stdout, ".gitignore\n")
           }
           try f.store.choose(f.row([project], project.id), scope: SkillScope())
@@ -617,9 +722,7 @@ private func skillLife(_ t: T, _ label: String, known: Bool, in make: (_ body: (
         try skillWrite(f.original, skillMarkdown("demo", "New"))
         try show()
         guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
-        var said: String?
-        let result = step == "stage" ? Git.stageAll(f.repo.path) : Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true).map { _ in }
-        if case .failure(let error) = result { said = error.message }
+        let said = try (step == "stage" ? Git.stageAll(f.repo.path) : Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true)).get()
         t.expect(known ? said == nil : said?.contains(copyPath) == true, note + ": " + (said ?? "silent"))
         let paths = Shell.run(["git", "ls-files"], cwd: f.repo.path).stdout
         t.eq(paths, ".gitignore\nnotes.txt\n")

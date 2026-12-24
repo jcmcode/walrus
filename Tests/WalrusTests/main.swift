@@ -104,6 +104,7 @@ runSuites([
   ("skills.ownership.left", skillLeftBehindTests),
   ("skills.ownership.interrupted", skillInterruptedTests),
   ("skills.ownership.relocated", skillRelocatedTests),
+  ("skills.ownership.generation", skillLostGenerationTests),
   ("skills.ownership.disk", skillDiskTests),
   ("skills.ownership.image", skillImageTests),
   ("skills.ownership.aside", skillSetAsideTests),

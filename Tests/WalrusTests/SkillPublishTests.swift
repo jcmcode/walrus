@@ -251,6 +251,13 @@ func skillStageAllTests(_ t: T) throws {
     if case .failure(let error) = result { return error.message }
     return nil
   }
+  /// What it said, whether or not it went through.
+  func message(_ result: Result<String?, GitError>) -> String? {
+    switch result {
+    case .success(let left): left
+    case .failure(let error): error.message
+    }
+  }
   for (commits, worked) in [(false, false), (true, false), (false, true), (true, true)] {
     try shown { f in
       try skillWrite(f.repo.appendingPathComponent("notes.txt"), "notes")
@@ -261,16 +268,8 @@ func skillStageAllTests(_ t: T) throws {
       let mine: Set = ["notes.txt", ".agents/skills/mine/SKILL.md", ".claude/skills/mine"]
       if commits {
         guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
-        let head = try output(f.repo, "rev-parse", "HEAD")
-        var stopped = message(Git.commit(f.repo.path, message: "work", reviewed: seen, stageAllIfNone: true))
-        if worked {
-          t.expect(stopped?.contains(copyPath) == true, stopped ?? "silent")
-          t.eq(try output(f.repo, "rev-parse", "HEAD"), head)
-          t.eq(try staged(f), mine)
-          guard let now = Git.status(f.repo.path) else { return t.fail("no status") }
-          stopped = message(Git.commit(f.repo.path, message: "work", reviewed: now, stageAllIfNone: true))
-        }
-        t.eq(stopped, nil)
+        let said = message(Git.commit(f.repo.path, message: "work", reviewed: seen, stageAllIfNone: true))
+        t.expect(worked ? said?.contains(copyPath) == true : said == nil, said ?? "silent")
         t.eq(Set(try output(f.repo, "show", "--name-only", "--format=", "HEAD").split(separator: "\n").map(String.init)), mine)
       } else {
         let said = message(Git.stageAll(f.repo.path))
@@ -295,13 +294,16 @@ func skillStageAllTests(_ t: T) throws {
     t.eq(message(Git.stageAll(f.repo.path)), nil)
     t.eq(try staged(f), [copyPath + "/SKILL.md"])
   }
-  // Nothing else to take: say why instead of Git's "nothing added to commit".
+  // Nothing else to take: say why instead of Git's "nothing added to commit". An edit is named.
   try shown { f in
     guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
     let head = try output(f.repo, "rev-parse", "HEAD")
-    for error in [message(Git.stageAll(f.repo.path)), message(Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true))] {
-      t.expect(error?.contains("skill copies") == true, error ?? "staged")
-    }
+    t.eq(message(Git.stageAll(f.repo.path)), nil)
+    let error = message(Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true))
+    t.expect(error?.contains("skill copies") == true, error ?? "staged")
+    try skillWrite(f.copy.appendingPathComponent("SKILL.md"), "edited")
+    let edited = message(Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true))
+    t.expect(edited?.contains(copyPath) == true, edited ?? "staged")
     t.eq(try output(f.repo, "rev-parse", "HEAD"), head)
     t.eq(try staged(f), [])
   }
@@ -320,17 +322,25 @@ func skillStageAllTests(_ t: T) throws {
         }
         if refreshed { for _ in 0..<3 { _ = try? f.refresh() } }
         guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
-        let head = try output(f.repo, "rev-parse", "HEAD")
-        for error in [message(Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true)), message(Git.stageAll(f.repo.path))] {
-          t.expect(error?.contains(copyPath) == true && error?.contains("Everything else is staged") == true, "\(kind): \(error ?? "silent")")
+        for said in [message(Git.stageAll(f.repo.path)), try { () -> String? in
+          t.eq(try staged(f), ["notes.txt", ".agents/skills/mine/SKILL.md"])
+          try git(f.repo, "reset", "-q")
+          return message(Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true))
+        }()] {
+          t.expect(said?.contains(copyPath) == true && said?.contains("mine") == false, "\(kind): \(said ?? "silent")")
         }
-        t.eq(try staged(f), ["notes.txt", ".agents/skills/mine/SKILL.md"])
-        t.eq(try output(f.repo, "rev-parse", "HEAD"), head)
-        guard let now = Git.status(f.repo.path) else { return t.fail("no status") }
-        t.eq(message(Git.commit(f.repo.path, message: "x", reviewed: now, stageAllIfNone: true)), nil)
+        t.eq(try output(f.repo, "show", "--name-only", "--format=", "HEAD"), ".agents/skills/mine/SKILL.md\nnotes.txt\n")
         t.expect(f.has(f.repo, copyPath + "/SKILL.md"))
       }
     }
+  }
+  // A folder of the user's in the link's place is named too.
+  try shown { f in
+    try f.fm.removeItem(at: f.store.directory.appendingPathComponent("project-skills.json"))
+    try f.fm.removeItem(at: f.link)
+    try skillWrite(f.link.appendingPathComponent("SKILL.md"), "mine")
+    let said = message(Git.stageAll(f.repo.path))
+    t.expect(said?.contains(copyPath) == true && said?.contains(linkPath) == true, said ?? "silent")
   }
   // Another project that never used Walrus's skills, with only its own.
   try shown { f in
@@ -340,7 +350,8 @@ func skillStageAllTests(_ t: T) throws {
     t.eq(try output(f.other, "diff", "--cached", "--name-only"), ".agents/skills/mine/SKILL.md\n")
   }
   // A merge resolved to what was there has nothing to stage and still gets its commit.
-  try shown { f in
+  for edited in [false, true] { try shown { f in
+    if edited { try skillWrite(f.copy.appendingPathComponent("SKILL.md"), "edited") }
     let file = f.repo.appendingPathComponent("a.txt")
     func save(_ text: String) throws {
       try skillWrite(file, text)
@@ -356,8 +367,18 @@ func skillStageAllTests(_ t: T) throws {
     try skillWrite(file, "ours")
     try git(f.repo, "add", "a.txt")
     guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
-    t.eq(message(Git.commit(f.repo.path, message: "merge", reviewed: seen, stageAllIfNone: true)), nil)
+    t.eq(message(Git.commit(f.repo.path, message: "merge", reviewed: seen, stageAllIfNone: true))?.contains(copyPath), edited ? true : nil)
     t.eq(try output(f.repo, "rev-list", "--parents", "-n1", "HEAD").split(separator: " ").count, 3)
+  } }
+  // Every skill is named, not a count.
+  try shown { f in
+    let other = f.base.appendingPathComponent("other.md")
+    try skillWrite(other, skillMarkdown("second"))
+    try f.store.add(SkillImport(url: other), to: f.project.id)
+    try skillWrite(f.repo.appendingPathComponent(".agents/skills/second/SKILL.md"), skillMarkdown("second"))
+    try skillWrite(f.copy.appendingPathComponent("SKILL.md"), "edited")
+    let said = message(Git.stageAll(f.repo.path))
+    t.expect(said?.contains(copyPath) == true && said?.contains(".agents/skills/second") == true, said ?? "silent")
   }
 }
 

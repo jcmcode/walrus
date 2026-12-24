@@ -9,10 +9,12 @@ extension SkillStore {
   /// rules or on a refresh having run. An edited copy still counts as Walrus's. A skill with
   /// tracked files, or that no record proves is Walrus's, is the user's, whatever is in it.
   /// Throws when it can't tell.
-  package func managed(_ added: [String], tracked: [String], in top: String) throws -> [String] {
+  /// A recovery branch keeps a folder that only has a library skill's files (`savingAlike`), as
+  /// nothing may be lost or hold up a removal. Any other snapshot asks, like `Git.stageAll`.
+  package func managed(_ added: [String], tracked: [String], in top: String, savingAlike: Bool = false) throws -> [String] {
     let found = try claims(added, tracked: tracked, in: top)
-    if let first = found.unclear.first { throw Self.unsure(first, lost: found.lost) }
-    return found.ours
+    if let first = found.unclear.first ?? (savingAlike ? nil : found.alike.first) { throw Self.unsure(first, lost: found.lost) }
+    return found.ours + found.leftovers
   }
 
   struct Claims {
@@ -21,6 +23,9 @@ extension SkillStore {
     var unclear = [String]()
     /// No more than the same files as a library skill. The user's, unless a record was lost.
     var alike = [String]()
+    /// Old copies in `.agents/.walrus-*` that no record names. Never a skill of the user's, so
+    /// they stop nothing, but nothing proves they may go either.
+    var leftovers = [String]()
     var lost = false
   }
 
@@ -33,7 +38,7 @@ extension SkillStore {
       let parts = file.components(separatedBy: "/")
       for i in parts.indices.dropLast() {
         let provider = parts[i].lowercased()
-        if provider == ".agents", parts[i + 1].hasPrefix(".walrus-"), UUID(uuidString: String(parts[i + 1].dropFirst(8))) != nil {
+        if provider == ".agents", Self.isHistory(parts[i + 1]) {
           paths[parts[...(i + 1)].joined(separator: "/")] = i
         } else if [".agents", ".claude"].contains(provider), parts[i + 1].lowercased() == "skills", i + 2 < parts.count {
           paths[parts[...(i + 2)].joined(separator: "/")] = i
@@ -71,15 +76,16 @@ extension SkillStore {
       // Without any records only the names can tell: a skill Walrus never had isn't its copy.
       result.lost = try support.names().contains { $0.hasPrefix("unreadable-skills-") }
       let earlier = (try? SkillFolder("previous-skills", in: support.fd).names()) ?? []
+      result.leftovers = roots.filter { Self.isHistory($0.name) }.map(\.path)
       let known = roots.filter { root in
-        (try? library?.info(root.name)) != nil || root.name.hasPrefix(".walrus-")
-          || earlier.contains { $0.count > 37 && $0.dropLast(37) == root.name.prefix(48) }
+        !Self.isHistory(root.name) && ((try? library?.info(root.name)) != nil
+          || earlier.contains { $0.count > 37 && $0.dropLast(37) == root.name.prefix(48) })
       }.map(\.path)
       if result.lost { result.unclear = known } else { result.alike = known }
       return result
     }
 
-    enum Owner { case walrus, user, unclear, alike }
+    enum Owner { case walrus, user, unclear, alike, leftover }
     /// Proof only (`SkillOwnership`). What looks like a copy that a stash or a backup brought
     /// back is said, not guessed. The next refresh gives it to the user.
     func owner(_ base: String, _ name: String, _ info: stat) -> Owner {
@@ -97,12 +103,12 @@ extension SkillStore {
       return ([original].compactMap { $0 } + records.compactMap(\.copy)).contains(where: matches) ? .alike : .user
     }
     func owner(of root: Root) -> Owner {
-      if state.uncertain(root.base, name: root.name) { return .unclear }
-      if root.name.hasPrefix(".walrus-") {
+      if Self.isHistory(root.name) {
         let relative = ".agents/" + root.name
         return state.layouts.values.contains { $0.folders[relative]?.owns(root.info) == true }
-          || state.layouts[root.base]?.history.map({ ".walrus-" + $0.uuidString }) == root.name ? .walrus : .unclear
+          || state.layouts[root.base]?.history.map({ ".walrus-" + $0.uuidString }) == root.name ? .walrus : .leftover
       }
+      if state.uncertain(root.base, name: root.name) { return .unclear }
       if root.provider == ".agents" { return owner(root.base, root.name, root.info) }
       let links = (state.copies.compactMap(\.link) + state.layouts.values.flatMap(\.links.values)).map { $0.match(root.info) }
       if links.contains(.same) { return .walrus }
@@ -117,6 +123,7 @@ extension SkillStore {
       case .walrus: result.ours.append(root.path)
       case .unclear: result.unclear.append(root.path)
       case .alike: result.alike.append(root.path)
+      case .leftover: result.leftovers.append(root.path)
       case .user: break
       }
     }

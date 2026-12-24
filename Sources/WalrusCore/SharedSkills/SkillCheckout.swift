@@ -135,8 +135,8 @@ struct SkillCheckout {
       known = true
     }
     if try !shared(), let claude = try? parent(".claude", create: false), let link = try claude.info(name) {
-      // A link to a copy that is Walrus's goes with it, whoever made it: it would lead nowhere.
-      guard known || item.link?.owns(link) == true else { return false }
+      // A link with Walrus's exact target belongs to the copy, whoever made it. Without a folder
+      // there it leads nowhere, so it is no skill of the user's either.
       var candidate = item
       candidate.link = SkillStamp(link, hash: item.target)
       guard try matchesLink(candidate, claude) else { return false }
@@ -390,6 +390,10 @@ struct SkillCheckout {
         remaining.append(old)
         continue
       }
+      // The disk is known and this isn't the folder Walrus put aside, as after a stash. It is no
+      // copy to clean up any more, and the Skills list shows the folder.
+      if old.parent.hasPrefix(path + "/.agents/.walrus-"), let info = try? SkillFolder(old.parent).info(old.name),
+        old.stamp.match(info) == .other { continue }
       do {
         var current = live
         if current == nil, let last = retired.last, last.id != old.id {
