@@ -264,3 +264,23 @@ func staleWriteTests(_ t: T) throws {
     t.expect(!Git.removalPending(path) && text(path + "/readme") == "edited")
   }
 }
+
+/// Pruned while its disk was away: the folder is back, but Git no longer knows it.
+func forgottenCheckoutTests(_ t: T) throws {
+  for step in [Git.RemovalStep.notes, .locked] {
+    try interrupted(step) { repo, path, _ in
+      let away = repo + ".away"
+      defer { try? FileManager.default.removeItem(atPath: away) }
+      write(path, ".env", "local")
+      try FileManager.default.moveItem(atPath: path, toPath: away)
+      if step == .locked { try git(repo, ["worktree", "unlock", path]) }
+      try git(repo, ["worktree", "prune", "--expire", "now"])
+      try FileManager.default.moveItem(atPath: away, toPath: path)
+      _ = Git.recoverWorktreeRemovals()
+      t.expect(!Git.removalPending(path) && Git.linkedWorktrees(repo).contains { $0.path == path && $0.branch == "topic" && !$0.isLocked }, "\(step)")
+      t.eq(rev(path, ["status", "--porcelain"]), "M readme")
+      t.eq(text(path + "/readme"), "edited")
+      t.eq(text(path + "/.env"), "local")
+    }
+  }
+}

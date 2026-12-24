@@ -64,7 +64,7 @@ extension Git {
   private static func reviveDismissed(_ file: URL) -> UUID? {
     guard let data = try? Data(contentsOf: file), let job = try? JSONDecoder().decode(RemovalJournal.self, from: data),
       job.dismissedURL.lastPathComponent == file.lastPathComponent else { return nil }
-    if job.rootID.matches(job.parked) {
+    if job.rootID.matches(job.parked) || (job.rootID.matches(job.path) && job.commonID.matches(job.common)) {
       _ = renamex_np(file.path, file.deletingPathExtension().path, UInt32(RENAME_EXCL))
     }
     return job.id
