@@ -131,9 +131,9 @@ enum CodeMapInputChecks {
       @MainActor func scroll() -> NSScrollView? {
         w.contentView?.descendants(of: NSScrollView.self).max { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }
       }
-      func visible() -> CGRect { scroll()?.documentVisibleRect ?? .zero }
-      func rect(_ id: Int) -> CGRect { CodeMapCanvas(model: large) {}.rect(id, in: scroll()?.bounds.size ?? .zero) }
-      func isInside(_ id: Int?) -> Bool { id.map { visible().insetBy(dx: -0.5, dy: -0.5).contains(rect($0)) } ?? false }
+      @MainActor func visible() -> CGRect { scroll()?.documentVisibleRect ?? .zero }
+      @MainActor func rect(_ id: Int) -> CGRect { CodeMapCanvas(model: large) {}.rect(id, in: scroll()?.bounds.size ?? .zero) }
+      @MainActor func isInside(_ id: Int?) -> Bool { id.map { visible().insetBy(dx: -0.5, dy: -0.5).contains(rect($0)) } ?? false }
       let whole = scroll()?.documentView?.bounds.size ?? .zero
       expect(whole.width > visible().width + 20 && whole.height > visible().height + 20, "the map to scroll fits its window")
 
