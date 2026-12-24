@@ -45,6 +45,26 @@ public enum AttachmentStaging {
       && !isDir.boolValue
   }
 
+  /// An existing folder. It can't be a prompt block, so a drop puts its path in the message.
+  public static func isFolder(_ url: URL) -> Bool {
+    guard url.isFileURL else { return false }
+    var isDir: ObjCBool = false
+    return FileManager.default.fileExists(atPath: url.standardizedFileURL.path, isDirectory: &isDir) && isDir.boolValue
+  }
+
+  /// What dropped folders add to the message: `@path/` for one inside `cwd` (relative, so it
+  /// still holds in a worktree of the same project), the full path for any other. A path with
+  /// a space in it is quoted, since a mention ends at the first space.
+  public static func folderMentions(_ folders: [URL], cwd: String) -> String {
+    let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath()
+    return folders.map { folder in
+      let inside = FileReference.relativePath(of: folder.standardizedFileURL.resolvingSymlinksInPath(), inside: base)
+      let path = (inside ?? folder.standardizedFileURL.path) + "/"
+      if path.contains(where: \.isWhitespace) { return "`\(path)` " }
+      return (inside == nil ? path : "@" + path) + " "
+    }.joined()
+  }
+
   /// Formats agents take inline; anything else (HEIC, TIFF, BMP) is converted to PNG.
   static let inlineImageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp"]
 

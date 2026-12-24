@@ -226,7 +226,7 @@ extension AppModel {
     }
     for user in release.users {
       existingSession(user.id)?.shutdown()
-      subagentCoordinator.noteSessionCancelled(user.id)
+      subagentCoordinator.dropPendingSpawns(of: user.id)
     }
     finishWorktreeRemoval(release, ids: ids, quiet: quiet, archiveRoot: archiveRoot, waitedOnHost: false)
   }

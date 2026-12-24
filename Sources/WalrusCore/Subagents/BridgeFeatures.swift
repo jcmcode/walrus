@@ -14,12 +14,14 @@ public enum BridgeFeatures {
   public static let finishAgentWorktree = "finish_agent_worktree"
   /// The `browser_*` tools exist.
   public static let browser = "browser"
+  /// `cancel_agent` also stops the agents below the one it names.
+  public static let cancelDescendants = "cancel_descendants"
 
   /// The tools in `BrowserTools.pageTools` exist.
   public static let browserPageTools = "browser_page_tools"
 
   /// Everything this build's coordinator supports (advertised in `bridge/meta`).
-  public static let all = [worktreeBaseChanges, finishAgentWorktree, browser, browserPageTools]
+  public static let all = [worktreeBaseChanges, finishAgentWorktree, browser, browserPageTools, cancelDescendants]
 
   /// What a host advertises: `all`, less the browser tools the window in front of it can't run.
   public static func offered(pageTools: Bool) -> [String] {

@@ -66,7 +66,9 @@ struct ThreadView: View {
           SubagentSidePanel(session: session, panel: subagents, wide: fitsSubagents)
         }
         .animation(.smooth(duration: 0.3), value: empty)
-        .attachmentDropZone(thread: thread.id, enabled: canCompose, composerTargeted: composerDropTargeted)
+        .attachmentDropZone(enabled: canCompose, composerTargeted: composerDropTargeted) {
+          model.attach($0, to: thread.id)
+        }
       }
       if terminalMounted {
         TerminalDrawer(

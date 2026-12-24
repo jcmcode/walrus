@@ -222,7 +222,7 @@ struct MessageAttachments: View {
   }
 }
 
-/// Drop overlay shown over a thread while files or images are dragged onto it.
+/// Drop overlay shown over a chat while files or images are dragged onto it.
 struct AttachDropOverlay: View {
   var body: some View {
     RoundedRectangle(cornerRadius: Theme.radiusLarge)
@@ -232,7 +232,7 @@ struct AttachDropOverlay: View {
           .strokeBorder(Theme.accent.opacity(0.85), style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])))
       .overlay {
         VStack(spacing: 8) {
-          Image(systemName: "photo.badge.plus").font(.system(size: 26, weight: .medium))
+          Image(systemName: "paperclip").font(.system(size: 26, weight: .medium))
           Text("Drop to attach").font(Theme.ui(13, .semibold))
         }
         .foregroundStyle(Theme.accent)
@@ -250,24 +250,32 @@ struct AttachDropOverlay: View {
 enum AttachmentDrop {
   static let types: [UTType] = [.fileURL, .image]
 
-  /// Attachments for every provider, in drop order. Staging runs off the main thread.
-  static func load(_ providers: [NSItemProvider]) async -> [Attachment] {
-    var out: [Attachment] = []
-    for p in providers {
-      guard let payload = await payload(p) else { continue }
-      out += await payload.resolve()
+  /// What every provider carries, in drop order. All of them load at once, so one slow item
+  /// (an image still coming from a browser) doesn't hold up the rest. Staging runs off the
+  /// main thread.
+  @MainActor
+  static func load(_ providers: [NSItemProvider]) async -> DroppedContent {
+    let loads = providers.map { p in
+      Task { @MainActor in await payload(p)?.resolve() ?? DroppedContent() }
+    }
+    var out = DroppedContent()
+    for load in loads {
+      let part = await load.value
+      out.attachments += part.attachments
+      out.folders += part.folders
     }
     return out
   }
 
-  /// A file URL if the provider has one that resolves to a regular file, else its best
+  /// A file URL if the provider has one that resolves to a file or folder, else its best
   /// image representation (so an image whose URL fails to load still attaches).
+  @MainActor
   private static func payload(_ p: NSItemProvider) async -> AttachmentPayload? {
     if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
       let url: URL? = await withCheckedContinuation { cont in
         _ = p.loadObject(ofClass: URL.self) { url, _ in cont.resume(returning: url) }
       }
-      if let url, AttachmentStaging.isAttachableFile(url) { return .files([url]) }
+      if let url, AttachmentStaging.isAttachableFile(url) || AttachmentStaging.isFolder(url) { return .files([url]) }
     }
     guard let type = imageType(of: p) else { return nil }
     let data: Data? = await withCheckedContinuation { cont in
@@ -289,24 +297,38 @@ enum AttachmentDrop {
 }
 
 extension View {
-  /// Makes the whole view a drop target that attaches files and images to `thread`'s
-  /// composer, so a drop doesn't have to land precisely on the text box.
+  /// Makes the whole view a drop target that hands files, folders and images to `onAttach`
+  /// (a chat's composer), so a drop doesn't have to land precisely on the text box.
   /// `composerTargeted` is the composer editor's own drag state (it is an AppKit view and
   /// takes drags over it before SwiftUI sees them); either one shows the overlay.
-  func attachmentDropZone(thread: UUID, enabled: Bool = true, composerTargeted: Bool = false) -> some View {
-    modifier(AttachmentDropZone(thread: thread, enabled: enabled, composerTargeted: composerTargeted))
+  func attachmentDropZone(
+    enabled: Bool = true, composerTargeted: Bool = false, onAttach: @escaping (DroppedContent) -> Void
+  ) -> some View {
+    modifier(AttachmentDropZone(enabled: enabled, composerTargeted: composerTargeted, onAttach: onAttach))
+  }
+
+  /// Lets a file row be dragged into a chat, a terminal or another app. `url` is asked only
+  /// when a drag starts; nil (a file outside the checkout) carries nothing.
+  func fileDragSource(name: String, symbol: String, url: @escaping () -> URL?) -> some View {
+    onDrag {
+      url().map { NSItemProvider(object: $0 as NSURL) } ?? NSItemProvider()
+    } preview: {
+      Label(name, systemImage: symbol)
+        .font(Theme.ui(12)).foregroundStyle(Theme.text).lineLimit(1)
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
+    }
   }
 }
 
 private struct AttachmentDropZone: ViewModifier {
-  @Environment(AppModel.self) private var model
   /// The workspace pane this chat is in. AppKit gives a drag only to the frontmost drop target
   /// under the pointer, which over a chat is this one, so a session dragged here to split the
   /// pane is passed on to the pane (see `PaneDropTarget`).
   @Environment(\.paneDropTarget) private var pane
-  let thread: UUID
   let enabled: Bool
   let composerTargeted: Bool
+  let onAttach: (DroppedContent) -> Void
   @State private var targeted = false
   /// This zone's origin in the pane, to turn a drop location into the pane's.
   @State private var origin: CGPoint = .zero
@@ -321,10 +343,7 @@ private struct AttachmentDropZone: ViewModifier {
       .onDrop(
         of: AttachmentDrop.types + (pane == nil ? [] : [.walrusSession]),
         delegate: Delegate(enabled: enabled, targeted: $targeted, pane: pane, origin: origin) { providers in
-          Task { @MainActor in
-            let attachments = await AttachmentDrop.load(providers)
-            model.attach(attachments, to: thread)
-          }
+          Task { @MainActor in onAttach(await AttachmentDrop.load(providers)) }
         }
       )
       .overlay { if showing { AttachDropOverlay() } }

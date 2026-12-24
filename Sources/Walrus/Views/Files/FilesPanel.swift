@@ -237,6 +237,7 @@ struct FilesPanel: View {
                   onMention: threadID != nil ? { mention(node.path) } : nil,
                   menu: { fileMenu(node.path) }
                 )
+                .fileDragSource(name: node.name, symbol: FileIcon.symbol(for: node.path)) { safeFileURL(node.path) }
               }
             }
             .frame(height: 22)
@@ -248,35 +249,39 @@ struct FilesPanel: View {
   }
 
   private func folderRow(_ node: FileNode, depth: Int, expanded: Bool) -> some View {
-    Button {
+    func toggle() {
       withAnimation(.easeOut(duration: 0.1)) {
         if expanded { state.expandedDirs.remove(node.path) } else { state.expandedDirs.insert(node.path) }
       }
-    } label: {
-      HStack(spacing: 5) {
-        Image(systemName: "chevron.right")
-          .font(.system(size: 8.5, weight: .semibold))
-          .foregroundStyle(Theme.textMuted)
-          .rotationEffect(.degrees(expanded ? 90 : 0))
-          .frame(width: 10)
-        Image(systemName: expanded ? "folder.fill" : "folder")
-          .font(.system(size: 11))
-          .foregroundStyle(Theme.blue.opacity(0.85))
-        Text(node.name)
-          .font(Theme.ui(12))
-          .foregroundStyle(Theme.textDim)
-          .lineLimit(1)
-        Spacer(minLength: 4)
-        Text("\(node.fileCount)")
-          .font(Theme.mono(10))
-          .foregroundStyle(Theme.textFaint)
-      }
-      .padding(.leading, CGFloat(depth) * 14 + 8)
-      .padding(.trailing, 10)
-      .frame(height: 22)
-      .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    // A tap, not a Button: a button keeps the mouse, so the row couldn't be dragged.
+    return HStack(spacing: 5) {
+      Image(systemName: "chevron.right")
+        .font(.system(size: 8.5, weight: .semibold))
+        .foregroundStyle(Theme.textMuted)
+        .rotationEffect(.degrees(expanded ? 90 : 0))
+        .frame(width: 10)
+      Image(systemName: expanded ? "folder.fill" : "folder")
+        .font(.system(size: 11))
+        .foregroundStyle(Theme.blue.opacity(0.85))
+      Text(node.name)
+        .font(Theme.ui(12))
+        .foregroundStyle(Theme.textDim)
+        .lineLimit(1)
+      Spacer(minLength: 4)
+      Text("\(node.fileCount)")
+        .font(Theme.mono(10))
+        .foregroundStyle(Theme.textFaint)
+    }
+    .padding(.leading, CGFloat(depth) * 14 + 8)
+    .padding(.trailing, 10)
+    .frame(height: 22)
+    .contentShape(Rectangle())
+    .onTapGesture(perform: toggle)
+    .fileDragSource(name: node.name, symbol: "folder") { safeFileURL(node.path) }
+    .accessibilityElement(children: .ignore)
+    .accessibilityAddTraits(.isButton)
+    .accessibilityAction { toggle() }
     .contextMenu {
       Button("New File in “\(node.name)”…") { ask(.create(folder: node.path)) }.disabled(worktreeLocked)
       Button("Copy Relative Path") { NSPasteboard.copyText(node.path) }
@@ -314,6 +319,7 @@ struct FilesPanel: View {
     .padding(.horizontal, 4)
     .contentShape(Rectangle())
     .onTapGesture { open(path) }
+    .fileDragSource(name: name, symbol: FileIcon.symbol(for: path)) { safeFileURL(path) }
     .contextMenu { fileMenu(path) }
   }
 

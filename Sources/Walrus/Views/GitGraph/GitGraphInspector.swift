@@ -20,7 +20,10 @@ struct GitCommitInspector: View {
   let onShowCommands: () -> Void
   /// Starts over for each commit (the view is keyed by its hash).
   @State private var showsAllFiles = false
+  @State private var showsAllBranches = false
   private static let filePreview = 12
+  private static let branchPreview = 6
+  private static let childPreview = 5
 
   var body: some View {
     let c = node.commit
@@ -46,6 +49,7 @@ struct GitCommitInspector: View {
       }
 
       if graph.isDetachedHead && c.isHead { detachedWarning }
+      connections
       if detail != nil || loadingDetail { files }
       branches
     }
@@ -67,25 +71,86 @@ struct GitCommitInspector: View {
       .buttonStyle(.plain)
       .help("Copy commit hash \(c.hash)")
       .accessibilityLabel(copiedHash ? "Copied" : "Copy commit hash \(c.shortHash)")
+    }
+  }
 
-      ForEach(Array(c.parents.enumerated()), id: \.offset) { index, parent in
-        let short = String(parent.prefix(7))
-        let loaded = graph.nodes.contains { $0.commit.hash == parent }
-        Button {
-          if loaded { onJumpToCommit(parent) }
-        } label: {
-          HStack(spacing: 5) {
-            Text(c.parents.count == 1 ? "Parent" : "Parent \(index + 1)")
-              .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
-            Text(short).font(Theme.mono(11)).foregroundStyle(loaded ? Theme.accent : Theme.textMuted)
+  /// Where the commit sits: its branch, what that grew from and went into, and the commits
+  /// around it. Each one is a click away.
+  private var connections: some View {
+    let c = node.commit
+    let links = graph.connections(of: node)
+    let color = GitGraphStyle.laneColor(node.colorIndex)
+    return VStack(alignment: .leading, spacing: 2) {
+      SectionLabel("Connections").padding(.bottom, 3)
+      connection("Branch") {
+        HStack(spacing: 6) {
+          Circle().fill(color).frame(width: 7, height: 7)
+          Text(links.branchName ?? "Unnamed").font(Theme.mono(11, .medium)).foregroundStyle(Theme.text)
+            .lineLimit(1).truncationMode(.middle)
+          if !node.isOnMainSpine {
+            Text(links.commitCount == 1 ? "1 commit" : "\(links.commitCount) commits")
+              .font(Theme.ui(11)).foregroundStyle(Theme.textMuted).fixedSize()
           }
-          .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(!loaded)
-        .help(loaded ? "Go to parent commit \(short)" : "Parent commit \(short) is older than the commits loaded here")
+        .help(links.branchName ?? "No branch or merge message names this line")
+      }
+      if let from = links.startedFrom { commitLink("Started from", from, showsBranch: true) }
+      if let merge = links.mergedBy { commitLink("Merged by", merge, showsBranch: true) }
+      ForEach(Array(c.parents.enumerated()), id: \.offset) { index, parent in
+        let label = index == 0 ? (c.isMerge ? "Merged onto" : "Parent") : "Merged in"
+        if let found = graph.node(parent) {
+          // The first commit of a branch already said where it started from.
+          if index > 0 || found.id != links.startedFrom?.id { commitLink(label, found, showsBranch: c.isMerge) }
+        } else {
+          connection(label) {
+            Text("\(parent.prefix(7)), not loaded").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+              .help("Older than the commits loaded here")
+          }
+        }
+      }
+      // The same branch first, then the ones that leave here.
+      let others = links.children.filter { $0.id != links.mergedBy?.id }
+      let next = others.filter { $0.colorIndex == node.colorIndex }
+        + others.filter { $0.colorIndex != node.colorIndex }
+      ForEach(next.prefix(Self.childPreview)) { child in
+        let merges = child.commit.parents.dropFirst().contains(c.hash)
+        let same = child.colorIndex == node.colorIndex
+        commitLink(merges ? "Merged by" : same ? "Next" : "Branched off", child, showsBranch: !same)
+      }
+      if next.count > Self.childPreview {
+        connection("") {
+          Text("and \(next.count - Self.childPreview) more").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+        }
       }
     }
+  }
+
+  private func connection(_ label: String, @ViewBuilder _ value: () -> some View) -> some View {
+    HStack(spacing: 8) {
+      Text(label).font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+        .frame(width: 78, alignment: .leading)
+      value()
+      Spacer(minLength: 0)
+    }
+    .frame(height: 22)
+  }
+
+  private func commitLink(_ label: String, _ target: GitGraphNode, showsBranch: Bool) -> some View {
+    Button { onJumpToCommit(target.commit.hash) } label: {
+      connection(label) {
+        Circle().fill(GitGraphStyle.laneColor(target.colorIndex)).frame(width: 7, height: 7)
+        if showsBranch, let name = target.lineName {
+          // Not fixed: a long name shares the row with the subject instead of pushing it out.
+          Text(name.middleTruncated(to: 24)).font(Theme.mono(11)).foregroundStyle(Theme.textDim)
+            .lineLimit(1).truncationMode(.middle)
+        }
+        Text(target.commit.subject).font(Theme.ui(12)).foregroundStyle(Theme.accent)
+          .lineLimit(1)
+      }
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help("Go to \(target.commit.shortHash): \(target.commit.subject)")
   }
 
   private var detachedWarning: some View {
@@ -153,15 +218,25 @@ struct GitCommitInspector: View {
           }
         }
         ChipFlowLayout(spacing: 12, lineSpacing: 6) {
-          ForEach(names, id: \.self) { name in
-            let tint = graph.branches.first { $0.name == name }
-              .map { GitGraphStyle.laneColor($0.colorIndex) } ?? Theme.textMuted
-            HStack(spacing: 5) {
-              Circle().fill(tint).frame(width: 6, height: 6)
-              Text(name).font(Theme.mono(11)).foregroundStyle(Theme.textDim)
-                .lineLimit(1).truncationMode(.middle)
+          ForEach(showsAllBranches ? names[...] : names.prefix(Self.branchPreview), id: \.self) { name in
+            let branch = graph.branches.first { $0.name == name }
+            Button { if let branch { onJumpToCommit(branch.tipHash) } } label: {
+              HStack(spacing: 5) {
+                Circle().fill(branch.map { GitGraphStyle.laneColor($0.colorIndex) } ?? Theme.textMuted)
+                  .frame(width: 6, height: 6)
+                Text(name).font(Theme.mono(11)).foregroundStyle(Theme.textDim)
+                  .lineLimit(1).truncationMode(.middle)
+              }
+              .contentShape(Rectangle())
             }
-            .help(name)
+            .buttonStyle(.plain)
+            .disabled(branch == nil)
+            .help(branch == nil ? name : "Go to the latest commit of \(name)")
+          }
+          if !showsAllBranches, names.count > Self.branchPreview {
+            Button("Show all \(names.count)") { showsAllBranches = true }
+              .buttonStyle(.plain)
+              .font(Theme.ui(12, .medium)).foregroundStyle(Theme.accent)
           }
         }
       }
@@ -371,6 +446,14 @@ struct GitGraphKey: View {
         KeyHint("↓")
         Text("Step through commits, newest first").font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
       }
+      HStack(spacing: 5) {
+        KeyHint("⌥↑")
+        KeyHint("⌥↓")
+        Text("Stay on the same branch").font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+      }
+      Text("Point at a line to see its branch. Click it to go to its latest commit.")
+        .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
+        .frame(width: 250, alignment: .leading).fixedSize(horizontal: false, vertical: true)
     }
     .padding(14)
     .fixedSize()

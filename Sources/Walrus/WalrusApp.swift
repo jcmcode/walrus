@@ -69,6 +69,10 @@ struct WalrusApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
   @MainActor private var terminationWait: Task<Void, Never>?
 
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    MainActor.assumeIsolated { WindowGuard.install() }  // no-op outside isolated runs
+  }
+
   func applicationDidFinishLaunching(_ notification: Notification) {
     // Isolated runs (snapshots, soaks, Status E2E) are headless checks that agents launch while
     // the user works elsewhere, so they get no Dock icon, no main window and never take focus

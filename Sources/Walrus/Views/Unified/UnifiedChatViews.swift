@@ -432,6 +432,8 @@ struct NewChatView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .themedSurface(.content)
+    // The whole page, like a chat: a drop needn't land on the text box.
+    .attachmentDropZone(enabled: !working, composerTargeted: dropTargeted) { drop($0) }
     .task(id: project.path) {
       guard previewIsRepository == nil else { return }
       let path = project.path
@@ -491,7 +493,7 @@ struct NewChatView: View {
         ComposerTextView(
           text: $text, focused: $focused, height: $editorHeight, dropTargeted: $dropTargeted,
           sync: editor, onKey: { handleKey($0, $1) },
-          onAttach: { add($0) }
+          onAttach: { drop($0) }
         )
         .frame(height: max(editorHeight, 36), alignment: .top)
       }
@@ -813,6 +815,19 @@ struct NewChatView: View {
     var next = launch
     change(&next)
     launches[agent] = next.normalized(for: offer)
+  }
+
+  /// A paste or drop: files to the tray, folders to the text as paths (see `AppModel.attach`).
+  private func drop(_ dropped: DroppedContent) {
+    guard !dropped.isEmpty else {
+      if !Snapshots.isIsolatedRun { NSSound.beep() }
+      return
+    }
+    add(dropped.attachments)
+    guard !dropped.folders.isEmpty, !working else { return }
+    text = ComposerInsertion.merged(
+      draft: text, inserting: AttachmentStaging.folderMentions(dropped.folders, cwd: project.path))
+    focused = !covered
   }
 
   private func add(_ new: [Attachment]) {

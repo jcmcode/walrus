@@ -43,6 +43,7 @@ struct GitFilterField: View {
   /// ↑ and ↓ step through the results without leaving the field.
   let onMove: (Int) -> Void
   let onSubmit: () -> Void
+  var maxWidth: CGFloat = 240
   @FocusState private var focused: Bool
 
   var body: some View {
@@ -71,7 +72,7 @@ struct GitFilterField: View {
     }
     .padding(.leading, 8).padding(.trailing, 5)
     .frame(height: 26)
-    .frame(minWidth: 110, maxWidth: 240)
+    .frame(minWidth: 110, maxWidth: maxWidth)
     .themedSurface(.field, in: shape)
     .overlay { shape.stroke(focused ? Theme.accent.opacity(0.7) : Theme.border, lineWidth: 1) }
   }

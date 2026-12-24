@@ -741,7 +741,9 @@ private struct CrossSubagentDetailView: View {
           ComposerView(session: session, dropTargeted: $composerDropTargeted)
             .disabled(!canCompose)
         }
-        .attachmentDropZone(thread: session.thread.id, enabled: canCompose, composerTargeted: composerDropTargeted)
+        .attachmentDropZone(enabled: canCompose, composerTargeted: composerDropTargeted) {
+          model.attach($0, to: session.thread.id)
+        }
         // Fresh composer state (draft text, focus, drag) per subagent shown in this sheet.
         .id(session.thread.id)
       } else {

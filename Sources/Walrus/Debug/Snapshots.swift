@@ -203,6 +203,7 @@ enum Snapshots {
     }
     let r = Renderer(dir: dir, model: model)
     let areas: [any SnapshotArea.Type] = [
+      WindowGuardSnapshots.self,
       ShellSnapshots.self, ChromeSnapshots.self, ChatSnapshots.self, DiffSnapshots.self, GitGraphSnapshots.self,
       GitHubSnapshots.self, LogoSnapshots.self, ComposerSnapshots.self, NotificationSnapshots.self,
       IslandSnapshots.self, ViewerSnapshots.self, CSVSnapshots.self, TerminalModeSnapshots.self,
@@ -212,10 +213,10 @@ enum Snapshots {
       MessageSearchSnapshots.self,
       LandingSnapshots.self, MarkdownSnapshots.self, EditorSnapshots.self, LayoutSnapshots.self, UnifiedChatSnapshots.self, SetupSnapshots.self, SettingsSnapshots.self,
     ]
-    var strays: [String] = []
+    var sightings = 0
     for area in areas where want(area) {
       autoreleasepool { area.render(r) }
-      strays += closeStrayWindows(after: "\(area)")
+      newSightings(after: "\(area)", since: &sightings)
     }
     if only == ["HandoffFlow"] {
       do { try HandoffFlow.run(model) } catch { fail("handoff flow: \(error.localizedDescription)") }
@@ -227,25 +228,18 @@ enum Snapshots {
     if only?.contains("TypingSoak") == true { LayoutSoakSnapshots.checkTyping() }
     if only == ["NavigationSoak"] { LayoutSoakSnapshots.checkNavigation(r) }
     if only?.contains("ThemeContrast") == true { ThemeSnapshots.checkContrast() }
-    strays += closeStrayWindows(after: "the run")
-    exit(strays.isEmpty && recordedFailures.isEmpty ? 0 : EXIT_FAILURE)
+    newSightings(after: "the run", since: &sightings)
+    exit(recordedFailures.isEmpty ? 0 : EXIT_FAILURE)
   }
 
-  /// A snapshot run draws only into windows that are far off screen or at alpha 0, because it
-  /// runs while the user works in other apps. A window they can see (the About panel that a
-  /// stray key event opened, an alert, a sheet's parent) is a bug in the area that just ran:
-  /// close it at once and fail the run, so it is fixed instead of left popping up.
-  private static func closeStrayWindows(after area: String) -> [String] {
-    let screens = NSScreen.screens.map(\.frame)
-    let strays = NSApp.windows.filter { w in
-      w.isVisible && w.alphaValue > 0 && screens.contains { $0.intersects(w.frame) }
-    }
-    return strays.map { w in
-      let what = "\(type(of: w)) \"\(w.title)\" \(Int(w.frame.width))x\(Int(w.frame.height))"
-      w.close()
-      print("FAIL window on screen after \(area): \(what)")
-      return what
-    }
+  /// A snapshot run goes on while the user works in other apps, so none of its windows may be
+  /// seen. `WindowGuard` hides them all and watches throughout; anything it saw fails the run.
+  private static func newSightings(after area: String, since count: inout Int) {
+    let all = WindowGuard.sightings
+    guard all.count > count else { return }
+    count = all.count
+    print("FAIL window on screen during \(area); seen so far: \(all.joined(separator: ", "))")
+    record("window on screen during \(area)")
   }
 }
 

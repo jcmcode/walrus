@@ -23,6 +23,14 @@ server settings. Claude plugins already namespace their keys. Codex's bridge tok
 in a private per-thread file. `swift run walrus-tests mcp` builds and exercises the helper
 using an explicit debug-only `--test-support-dir`. Render with `WALRUS_SNAPSHOT_ONLY=MCP`.
 
+## Orchestrators
+
+A subagent below the depth limit, on an agent allowed to start others (`canInvokeSubagents`), gets the same tools as a user chat, so it can run its own subagents. The limit is checked against the caller's `subagentDepth`: with `subagentMaxDepth` 3, levels 0 to 2 can spawn and level 3 gets no subagent tools.
+
+- Agents only control their direct children (`resolveOwnedChild`). The MCP instructions, the `spawn_agent` description and `can_spawn_subagents` in `list_agents` say whether the agents a caller spawns can nest further.
+- Nothing wakes an agent when its background subagents finish. A child that ended its turn too early is `idle` with `running_subagents` and a note, so its parent can send it back to wait.
+- Stopping an agent stops everything below it, including through a child that is itself idle (`noteSessionCancelled`). Removing a thread's worktree only stops the threads in that checkout and drops its unfinished spawns (`dropPendingSpawns`); its subagents elsewhere keep working.
+
 ## In the chat
 
 `Views/Subagents/SubagentPanel.swift` shows a chat's subagents as one tree growing from the chat: "Walrus agents" (child threads, with their own children nested) and "Inside <agent>" (the agent's native subagents). `SubagentRoster` reads both kinds into one `SubagentPhase`.
