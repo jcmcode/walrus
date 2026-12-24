@@ -7,6 +7,8 @@ package enum CodeMapPlace: Hashable, Sendable {
   /// A folder without the subfolders that have a box of their own beside it.
   case rest(String, besides: [String])
   case file(String)
+  /// Part of a file too big for one screen (`CodeMapOutline`), by the names down to it.
+  case part(file: String, path: [String])
   /// A function, type or constant: its file, its title and which one of that title it is.
   case symbol(file: String, title: String, number: Int)
 
@@ -52,6 +54,8 @@ package struct CodeMapScope: Sendable {
 
   package static let mostInside = 45
   package static let mostOutside = 12
+  /// A file or part of one with more functions and types than this shows its parts instead.
+  static let mostTogether = 30
 }
 
 extension CodeMap {
@@ -88,17 +92,23 @@ extension CodeMap {
   }
 
   /// Whether a place still exists: a file can go between two readings.
-  package func has(_ place: CodeMapPlace) -> Bool {
+  package func has(_ place: CodeMapPlace, _ outline: CodeMapOutline = .init()) -> Bool {
     switch place {
     case .symbol: symbol(at: place) != nil
+    case .part: part(at: place, outline) != nil
     default: place == .root || !files(at: place, tests: true).isEmpty
     }
+  }
+
+  func part(at place: CodeMapPlace, _ outline: CodeMapOutline) -> CodeMapOutline.Part? {
+    guard case .part(let path, let names) = place else { return nil }
+    return file(at: path).flatMap { outline.part(names, in: $0) }
   }
 
   /// The files at a place, a function's being the one it is in.
   func files(at place: CodeMapPlace, tests: Bool) -> [Int] {
     switch place {
-    case .file(let path), .symbol(let path, _, _): return file(at: path).map { [$0] } ?? []
+    case .file(let path), .part(let path, _), .symbol(let path, _, _): return file(at: path).map { [$0] } ?? []
     case .area(let area, let loose):
       return files.indices.filter { n in
         guard tests || !files[n].isTest else { return false }
@@ -179,11 +189,11 @@ extension CodeMap {
   // MARK: Scopes
 
   /// What to show at an area or a file. A function or type has `CodeMapFocus`.
-  package func scope(_ place: CodeMapPlace, tests asked: Bool, all: Bool = false) -> CodeMapScope {
+  package func scope(_ place: CodeMapPlace, _ outline: CodeMapOutline = .init(), tests asked: Bool, all: Bool = false) -> CodeMapScope {
     let tests = showsTests(place, asked)
     switch place {
     case .area, .rest: return areaScope(place, tests: tests, all: all)
-    case .file(let path): return file(at: path).map { fileScope($0, tests: tests, all: all) } ?? CodeMapScope()
+    case .file(let path), .part(let path, _): return file(at: path).map { fileScope($0, place, outline, tests: tests, all: all) } ?? CodeMapScope()
     case .symbol: return CodeMapScope()
     }
   }
@@ -218,15 +228,16 @@ extension CodeMap {
   private func item(_ area: Area) -> Item {
     let word = area.loose ? "loose" : area.besides.isEmpty ? "area" : "rest"
     let size = area.besides.isEmpty ? count(area.files.count) : area.files.count == 1 ? "1 other file" : "\(area.files.count) other files"
-    let parent = (area.path as NSString).deletingLastPathComponent
+    let parent = ((area.path as NSString).deletingLastPathComponent as NSString).lastPathComponent
     return Item(
       place: area.place, title: area.path.isEmpty ? "Top folder" : (area.path as NSString).lastPathComponent,
       subtitle: (parent.isEmpty ? "" : parent + " · ") + size, word: word, size: area.files.count)
   }
 
-  private func item(file n: Int, under folder: String = "") -> Item {
+  /// `near` names only the folder it is in: the whole path of an outside file never fits.
+  private func item(file n: Int, under folder: String = "", near: Bool = false) -> Item {
     let own = files[n].folder
-    let shown = !folder.isEmpty && (own == folder || own.hasPrefix(folder + "/")) ? String(own.dropFirst(folder.count + 1)) : own
+    let shown = !folder.isEmpty && (own == folder || own.hasPrefix(folder + "/")) ? String(own.dropFirst(folder.count + 1)) : near ? (own as NSString).lastPathComponent : own
     return Item(
       place: .file(files[n].path), title: files[n].name, subtitle: (shown.isEmpty ? "" : shown + " · ") + "\(files[n].lines) lines", kind: .file,
       word: "file", size: files[n].lines)
@@ -263,37 +274,72 @@ extension CodeMap {
     return scope(items, inside: insideCount, tests: tests, all: all) { itemOf[self.symbols[$0].file] }
   }
 
-  private func fileScope(_ file: Int, tests: Bool, all: Bool) -> CodeMapScope {
+  /// The functions and types in part of a file, in its order.
+  package func symbols(at place: CodeMapPlace, _ outline: CodeMapOutline) -> [Int] { part(at: place, outline)?.symbols ?? [] }
+
+  /// The boxes of a file or a part of one.
+  func boxes(in place: CodeMapPlace, _ outline: CodeMapOutline) -> [CodeMapOutline.Content] {
+    if let part = part(at: place, outline) { return outline.boxes(in: part) }
+    guard case .file(let path) = place, let file = file(at: path) else { return [] }
+    return outline.files[file].map(outline.boxes(in:)) ?? boxed(in: file).map { .symbol($0) }
+  }
+
+  private func item(_ content: CodeMapOutline.Content, in file: Int) -> Item {
+    switch content {
+    case .symbol(let n):
+      let s = symbols[n]
+      if s.kind == .file {
+        return Item(
+          place: .symbol(file: files[file].path, title: s.name, number: 0), title: "Top-level code", subtitle: s.word, kind: s.kind, word: s.word,
+          size: s.endLine - s.line + 1)
+      }
+      let owner = s.parent.flatMap { symbols[$0].kind == .file ? nil : symbols[$0].name } ?? ""
+      return Item(place: place(of: n), title: s.name, subtitle: owner.isEmpty ? s.word : owner, kind: s.kind, word: s.word, size: s.endLine - s.line + 1)
+    case .part(let part):
+      let functions = part.symbols.count { symbols[$0].kind == .function }
+      let types = part.symbols.count { symbols[$0].kind == .type || symbols[$0].kind == .extension }
+      let (many, name) = functions > 0 ? (functions, "function") : types > 0 ? (types, "type") : (part.symbols.count, "constant")
+      let count = "\(many) \(name)\(many == 1 ? "" : "s")"
+      let (word, kind, subtitle): (String, CodeSymbolKind?, String) = switch part.kind {
+      case .section: ("section", nil, count)
+      case .type(let n): (symbols[n].word, symbols[n].kind, "\(symbols[n].word) · \(count)")
+      case .helpers: ("helpers", nil, "and \(part.symbols.count - 1) only it uses")
+      }
+      return Item(place: .part(file: files[file].path, path: part.path), title: part.name, subtitle: subtitle, kind: kind, word: word, size: part.symbols.count)
+    }
+  }
+
+  private func fileScope(_ file: Int, _ place: CodeMapPlace, _ outline: CodeMapOutline, tests: Bool, all: Bool) -> CodeMapScope {
     var items: [Item] = []
     var itemOf: [Int: Int] = [:]
-    for n in files[file].symbols {
-      let s = symbols[n]
-      let member = s.parent.map { symbols[$0].kind != .file } ?? false
-      // A property is part of its type's box; there are too many, and they connect to little.
-      if s.kind == .value, member {
-        itemOf[n] = s.parent.flatMap { itemOf[$0] }
-        continue
+    func add(_ contents: [CodeMapOutline.Content]) {
+      for content in contents {
+        for n in content.symbols { itemOf[n] = items.count }
+        items.append(item(content, in: file))
       }
-      if s.kind == .file, outgoing[n].isEmpty { continue }
-      itemOf[n] = items.count
-      let owner = member ? symbols[s.parent!].name : ""
-      items.append(
-        Item(
-          place: s.kind == .file ? .symbol(file: files[file].path, title: s.name, number: 0) : place(of: n),
-          title: s.kind == .file ? "Top-level code" : s.name, subtitle: owner.isEmpty ? s.word : owner, kind: s.kind, word: s.word,
-          size: s.endLine - s.line + 1))
     }
+    add(boxes(in: place, outline))
     let insideCount = items.count
+    // The rest of the file, in the boxes passed on the way here.
+    if case .part(let path, _) = place {
+      let levels = trail(to: place, outline, tests: tests).filter { if case .part = $0 { true } else { $0 == .file(path) } }
+      for level in levels where level != place {
+        add(boxes(in: level, outline).filter { content in content.symbols.allSatisfy { itemOf[$0] == nil } })
+      }
+    }
+    for n in files[file].symbols where symbols[n].kind == .value && itemOf[n] == nil {
+      itemOf[n] = symbols[n].parent.flatMap { itemOf[$0] }
+    }
     var outside: [Int: Int] = [:]
-    for n in files[file].symbols {
+    for n in files[file].symbols where itemOf[n].map({ $0 < insideCount }) == true {
       for l in outgoing[n] + incoming[n] {
         let other = symbols[links[l].from == n ? links[l].to : links[l].from].file
         guard other != file, outside[other] == nil, tests || !files[other].isTest else { continue }
         outside[other] = items.count
-        items.append(item(file: other))
+        items.append(item(file: other, near: true))
       }
     }
-    var scope = scope(items, inside: insideCount, tests: tests, all: all, ownFile: true) { n in
+    var scope = scope(items, inside: insideCount, tests: tests, all: all, ownFile: file) { n in
       self.symbols[n].file == file ? itemOf[n] : outside[self.symbols[n].file]
     }
     // A type leads to the members nothing else here uses: the ways into it.
@@ -310,7 +356,7 @@ extension CodeMap {
     return scope
   }
 
-  private func scope(_ items: [Item], inside: Int, tests: Bool, all: Bool, ownFile: Bool = false, of itemOf: (Int) -> Int?) -> CodeMapScope {
+  private func scope(_ items: [Item], inside: Int, tests: Bool, all: Bool, ownFile: Int? = nil, of itemOf: (Int) -> Int?) -> CodeMapScope {
     struct Pair: Hashable {
       var from: Int
       var to: Int
@@ -320,7 +366,7 @@ extension CodeMap {
       guard let a = itemOf(link.from), let b = itemOf(link.to), a != b, a < inside || b < inside else { continue }
       // Among a file's own functions the calls are the story. Which of its types each one names
       // or reads would bury them, and is on that function's own screen.
-      if ownFile, a < inside, b < inside, link.role != .calls, link.role != .makes, link.role != .inherits,
+      if let ownFile, symbols[link.from].file == ownFile, symbols[link.to].file == ownFile, link.role != .calls, link.role != .makes, link.role != .inherits,
         symbols[link.to].kind != .function, items[b].kind != .value
       { continue }
       if !tests, files[symbols[link.from].file].isTest || files[symbols[link.to].file].isTest { continue }
@@ -373,15 +419,17 @@ extension CodeMap {
     // all of its own calls, unless there are too many to follow, and leaves what is outside for when a box is chosen.
     var out: [Int: [Int]] = [:], back: [Int: [Int]] = [:]
     for (n, edge) in scope.edges.enumerated() {
-      if ownFile, scope.nodes[edge.from].side != .inside || scope.nodes[edge.to].side != .inside { continue }
+      if ownFile != nil, scope.nodes[edge.from].side != .inside || scope.nodes[edge.to].side != .inside { continue }
       out[edge.from, default: []].append(n)
       back[edge.to, default: []].append(n)
     }
     for list in Array(out.values) + Array(back.values) {
       if let n = list.max(by: { scope.edges[$0].weight < scope.edges[$1].weight }) { scope.edges[n].isMain = true }
     }
-    if ownFile {
-      let few = scope.edges.count { scope.nodes[$0.from].side == .inside && scope.nodes[$0.to].side == .inside } <= 70
+    if ownFile != nil {
+      // Parts of a big file nearly all use each other, so theirs are too many much sooner.
+      let parts = scope.nodes.contains { if case .part = $0.place { $0.side == .inside } else { false } }
+      let few = scope.edges.count { scope.nodes[$0.from].side == .inside && scope.nodes[$0.to].side == .inside } <= (parts ? shown.count * 3 / 2 : 70)
       for n in scope.edges.indices {
         scope.edges[n].isMain = (few || scope.edges[n].isMain) && scope.nodes[scope.edges[n].from].side == .inside && scope.nodes[scope.edges[n].to].side == .inside
       }
@@ -392,8 +440,14 @@ extension CodeMap {
 
 extension CodeMap {
   /// A place and everything it is in, the whole map first: the boxes to open to get there.
-  package func trail(to place: CodeMapPlace, tests asked: Bool) -> [CodeMapPlace] {
-    if case .symbol(let path, _, _) = place { return trail(to: .file(path), tests: asked) + [place] }
+  package func trail(to place: CodeMapPlace, _ outline: CodeMapOutline = .init(), tests asked: Bool) -> [CodeMapPlace] {
+    switch place {
+    case .symbol(let path, _, _): return trail(to: .file(path), tests: asked) + parts(to: symbol(at: place).map { [$0] } ?? [], in: path, outline) + [place]
+    case .part(let path, _):
+      let parts = parts(to: part(at: place, outline)?.symbols ?? [], in: path, outline)
+      return trail(to: .file(path), tests: asked) + (parts.contains(place) ? parts : parts + [place])
+    default: break
+    }
     let tests = showsTests(place, asked)
     guard place != .root else { return [.root] }
     let inside = files(at: place, tests: tests)
@@ -411,12 +465,27 @@ extension CodeMap {
     return out.filter { $0 == .root || own.isSubset(of: files(at: $0, tests: tests)) } + [place]
   }
 
+  /// The boxes of a big file to open to get to `symbols`, the file itself not among them.
+  private func parts(to symbols: [Int], in path: String, _ outline: CodeMapOutline) -> [CodeMapPlace] {
+    var out: [CodeMapPlace] = []
+    var level = CodeMapPlace.file(path)
+    while let first = symbols.first, out.count < 20 {
+      let next = boxes(in: level, outline).lazy.compactMap { if case .part(let part) = $0 { part } else { nil } }
+        .first { $0.symbols.contains(first) && $0.symbols.count >= symbols.count }
+      guard let next, .part(file: path, path: next.path) != level else { break }
+      level = .part(file: path, path: next.path)
+      out.append(level)
+    }
+    return out
+  }
+
   package func name(of place: CodeMapPlace) -> String {
     switch place {
     case .area(let path, _) where path.isEmpty: "Top folder"
     case .area(let path, let loose): (path as NSString).lastPathComponent + (loose ? " files" : "")
     case .rest(let path, _): (path.isEmpty ? "Top folder" : (path as NSString).lastPathComponent) + " (other files)"
     case .file(let path): (path as NSString).lastPathComponent
+    case .part(_, let path): path.last ?? ""
     case .symbol(let file, let title, _): title == (file as NSString).lastPathComponent ? "Top-level code" : title
     }
   }
@@ -431,15 +500,16 @@ extension CodeMap {
     package init() {}
   }
 
-  package func summary(_ place: CodeMapPlace, tests asked: Bool) -> Summary {
+  package func summary(_ place: CodeMapPlace, _ outline: CodeMapOutline = .init(), tests asked: Bool) -> Summary {
     let tests = showsTests(place, asked)
     let inside = files(at: place, tests: tests)
     var out = Summary()
     var used: [(symbol: Int, files: Int)] = []
+    let part = part(at: place, outline)
     for f in inside {
       out.files += 1
-      out.lines += files[f].lines
-      for n in files[f].symbols {
+      out.lines += part.map { lines(of: $0.symbols) } ?? files[f].lines
+      for n in part?.symbols ?? Array(files[f].symbols) {
         switch symbols[n].kind {
         case .function: out.functions += 1
         case .type: out.types += 1
@@ -452,5 +522,11 @@ extension CodeMap {
     }
     out.mostUsed = Array(used.sorted { ($1.files, $0.symbol) < ($0.files, $1.symbol) }.prefix(7))
     return out
+  }
+
+  /// Lines of code in some symbols, counting those inside one another once.
+  private func lines(of some: [Int]) -> Int {
+    let types = Set(some.filter { symbols[$0].kind == .type || symbols[$0].kind == .extension })
+    return some.filter { n in !types.contains(n) && symbols[n].kind != .file }.map { symbols[$0].endLine - symbols[$0].line + 1 }.reduce(0, +)
   }
 }

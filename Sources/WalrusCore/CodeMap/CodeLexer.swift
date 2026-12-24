@@ -172,7 +172,10 @@ struct CodeLexer {
   ]
 
   private mutating func mark() {
-    for m in Self.marks where has(m) {
+    // The second character of any of them, so most are told by one look.
+    let next = at(1)
+    let long = next == 61 || next == 46 || next == 60 || next == 62 || next == 38 || next == 124 || next == 63 || next == 58 || next == 42
+    for m in Self.marks where long && has(m) {
       emit(.mark, m.description)
       i += m.utf8CodeUnitCount
       return
@@ -403,7 +406,7 @@ struct CodeLexer {
   private mutating func tagName() {
     guard Self.isStart(at()) else { return }
     let name = word()
-    if name.first?.isUppercase == true || at() == 46 { emit(.tag, name) }
+    if name.isCapitalized || at() == 46 { emit(.tag, name) }
     while at() == 46 {
       emit(.mark, ".")
       i += 1

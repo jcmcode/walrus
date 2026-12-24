@@ -152,3 +152,37 @@ package struct CodeMapLayout: Sendable {
     return (Array(columns.dropFirst().dropLast()), columns[0], columns[columns.count - 1])
   }
 }
+
+/// How wide the boxes and the gaps between them are drawn, and how far out the map is zoomed to
+/// fit. With little room the columns give way before the text does.
+package struct CodeMapWidths: Sendable, Equatable {
+  package var box: Double
+  package var gap: Double
+  package var margin: Double
+  /// The whole map's, before zooming.
+  package var content: Double
+  package var fit: Double
+  package var isNarrow: Bool { box < Self.wide.box }
+
+  private static let wide = (box: 200.0, gap: 50.0, margin: 26.0)
+  /// A name still reads: about sixteen letters, and the tooltip has the rest.
+  private static let narrow = (box: 144.0, gap: 28.0, margin: 14.0)
+  /// Smaller than this the text can't be read, so what doesn't fit is scrolled to.
+  package static let smallest = 0.65
+
+  package init(columns: Int, viewport: Double) {
+    let n = Double(max(1, columns)), room = viewport - 2
+    func total(_ w: (box: Double, gap: Double, margin: Double)) -> Double { n * w.box + (n - 1) * w.gap + 2 * w.margin }
+    // From 1080 points on nothing is squeezed, and at 680 as much as is needed. Between, in
+    // proportion, so nothing jumps while the window is resized.
+    let least = min(1, max(0, (viewport - 680) / 400))
+    let fits = (room - total(Self.narrow)) / (total(Self.wide) - total(Self.narrow))
+    let s = min(1, max(least, fits))
+    func between(_ a: Double, _ b: Double) -> Double { a + (b - a) * s }
+    box = between(Self.narrow.box, Self.wide.box)
+    gap = between(Self.narrow.gap, Self.wide.gap)
+    margin = between(Self.narrow.margin, Self.wide.margin)
+    content = n * box + (n - 1) * gap + 2 * margin
+    fit = min(1, max(Self.smallest, room / content))
+  }
+}

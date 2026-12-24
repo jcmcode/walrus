@@ -517,7 +517,7 @@ private extension CommandPalette {
         PaletteItem(
           id: "code-map", category: "Actions", title: model.codeMapShown ? "Close Code Map" : "Code Map — \(p.name)",
           subtitle: "See how files, functions and types connect", symbol: "map", tint: Theme.accent, shortcut: "⌥⌘Y",
-          searchText: "code map graph files functions types calls dependencies explore architecture",
+          searchText: "graph calls dependencies", bias: 6,  // its name typed out is it, not "Show Code"
           action: { [model] in model.toggleCodeMap(p) }))
     }
     out += model.editorPaletteItems()

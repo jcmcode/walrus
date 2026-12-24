@@ -37,7 +37,10 @@ struct CodeMapDetails: View {
     let place = model.trail.last ?? .root
     func count(_ n: Int, _ one: String) -> String { "\(n.formatted()) \(one)\(n == 1 ? "" : "s")" }
     var isFile = false
-    if case .file = place { isFile = true }
+    switch place {
+    case .file, .part: isFile = true
+    default: break
+    }
     return Group {
       VStack(alignment: .leading, spacing: 5) {
         Text(place == .root ? "The whole project" : map.name(of: place)).font(Theme.ui(14, .semibold)).foregroundStyle(Theme.text)
@@ -46,8 +49,8 @@ struct CodeMapDetails: View {
             .compactMap { $0 }.joined(separator: " · ")
         )
         .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
-        if case .file(let path) = place {
-          GitScreenButton(title: "Open in Editor", symbol: "doc.text") { open(path, 1) }.padding(.top, 6)
+        if let start = start(of: place) {
+          GitScreenButton(title: "Open in Editor", symbol: "doc.text") { open(start.path, start.line) }.padding(.top, 6)
         }
       }
       if !s.mostUsed.isEmpty {
@@ -60,6 +63,16 @@ struct CodeMapDetails: View {
           }
         }
       }
+    }
+  }
+
+  /// Where the code of a place starts. A folder has none.
+  private func start(of place: CodeMapPlace) -> (path: String, line: Int)? {
+    switch place {
+    case .file(let path): (path, 1)
+    case .part(let path, _): (path, map.symbols(at: place, model.outline).map { map.symbols[$0].line }.min() ?? 1)
+    case .symbol(let path, _, _): (path, map.symbol(at: place).map { map.symbols[$0].line } ?? 1)
+    case .area, .rest: nil
     }
   }
 
@@ -82,16 +95,29 @@ struct CodeMapDetails: View {
       }
       HStack(spacing: 8) {
         GitScreenButton(title: "Look Inside", key: "↩") { model.go(to: node.place) }
-        if let symbol {
-          GitScreenButton(title: "Open in Editor") { open(map.files[map.symbols[symbol].file].path, map.symbols[symbol].line) }
-        } else if case .file(let path) = node.place {
-          GitScreenButton(title: "Open in Editor") { open(path, 1) }
+        if let start = start(of: node.place) {
+          GitScreenButton(title: "Open in Editor") { open(start.path, start.line) }
         }
       }
       .padding(.top, 6)
     }
+    if case .part = node.place { inside(node.place) }
     neighbors("Used by", scope, scope.edges.filter { $0.to == node.id && !$0.links.isEmpty }, \.from)
     neighbors("Uses", scope, scope.edges.filter { $0.from == node.id && !$0.links.isEmpty }, \.to)
+  }
+
+  /// What is in part of a file, to go straight to one of them.
+  private func inside(_ place: CodeMapPlace) -> some View {
+    let all = map.symbols(at: place, model.outline)
+    // "and 1 more" would take the room of the one it hides.
+    let most = all.count > 14 ? 12 : 14
+    return VStack(alignment: .leading, spacing: 2) {
+      title("Inside")
+      ForEach(all.prefix(most), id: \.self) { n in
+        CodeMapRow(icon: map.symbols[n].kind, title: map.symbols[n].name) { model.go(to: map.place(of: n)) }
+      }
+      if all.count > most { Text("and \(all.count - most) more").font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted).padding(.top, 4) }
+    }
   }
 
   @ViewBuilder private func neighbors(
