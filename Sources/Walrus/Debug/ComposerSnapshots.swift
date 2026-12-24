@@ -35,7 +35,7 @@ enum ComposerSnapshots: SnapshotArea {
           id: "collaboration_mode", name: "Collaboration Mode", current: "default",
           choices: [ch("default", "Default", "Normal coding"), ch("plan", "Plan", "Plan before editing")]),
       ]
-    case "antigravity":
+    case "agy":
       s.models = [ch("gemini", "Gemini 3 Pro")]
       s.currentModel = "gemini"
       s.modes = [ch("default", "Default"), ch("plan", "Plan")]
@@ -140,7 +140,7 @@ enum ComposerSnapshots: SnapshotArea {
       ComposerView(session: refused)
     }
 
-    for agent in ["claude", "codex", "antigravity"] {
+    for agent in ["claude", "codex", "agy"] {
       let s = session(agent)
       for w in [800.0, 380.0, 340.0] {
         r.shot("composer-\(agent)-\(Int(w))", CGSize(width: w, height: 110)) { composer(s) }
