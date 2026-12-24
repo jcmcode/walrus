@@ -237,6 +237,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     text.configurePlainTextFlags()
     text.textContainerInset = NSSize(width: 4, height: 8)
     text.onZoom = { [weak self] in self?.doc?.editorActions?.zoom($0) }
+    text.isEditable = doc?.readOnly != true
     text.isAutomaticTextCompletionEnabled = false
     text.smartInsertDeleteEnabled = false
     ruler.host = self
@@ -787,6 +788,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   }
 
   func askAgent() {
+    guard doc?.readOnly != true else { return }
     onKeyboard?()  // a problem's card can be clicked over a pane that isn't in use
     doc?.askRequests += 1
   }
@@ -797,7 +799,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
 
   /// The committed text of the change on `line`, in a popover on its mark.
   func showChange(at line: Int, from rect: NSRect) {
-    guard let doc, doc.changesRevision == doc.textRevision, let change = change(at: line) else { return }
+    guard let doc, !doc.readOnly, doc.changesRevision == doc.textRevision, let change = change(at: line) else { return }
     let popover = NSPopover()
     popover.behavior = .transient
     popover.contentViewController = NSHostingController(rootView: ChangePopover(

@@ -415,7 +415,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
       m.openFile(path, in: chat.id)
       m.openFile(path, in: chat.cwd)
     }
-    check(m.markdownDocks.isEmpty, "a server path never opens the file of that name here")
+    check(m.markdownDocks.isEmpty && m.readers.isEmpty, "a server path never opens the file of that name here")
 
     let text = "See `\(file.path)`."
     func resolved(_ base: String) -> [String: String]? {

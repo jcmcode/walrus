@@ -235,12 +235,12 @@ enum ScratchWindows {
     model.refreshStashedTerminals()  // store-only changes (an archived chat's terminals)
   }
 
-  static func chooseFiles(in directory: URL? = nil, contentTypes: [UTType]? = nil) -> [URL] {
+  static func chooseFiles(in directory: URL? = nil, contentTypes: [UTType]? = nil, multiple: Bool = true) -> [URL] {
     let panel = NSOpenPanel()
     panel.directoryURL = directory
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
-    panel.allowsMultipleSelection = true
+    panel.allowsMultipleSelection = multiple
     if let contentTypes { panel.allowedContentTypes = contentTypes }
     panel.prompt = "Open"
     return panel.runModal() == .OK ? panel.urls : []
@@ -1654,8 +1654,8 @@ struct ScratchEditorView: View {
   private func openFromPreview(_ path: String) {
     let url = URL(fileURLWithPath: path)
     if CSVTable.isCSV(path) {
-      model.openPanelDocument(path, project: ScratchStore.shared.entry(id)?.projectID)
-      if context.isWindow, model.markdownDock?.isShown == true { model.showMainWindow() }
+      model.openDocument(path, project: ScratchStore.shared.entry(id)?.projectID)
+      if context.isWindow, model.markdownDock?.isShown == true || model.reader != nil { model.showMainWindow() }
     } else if ["md", "markdown", "txt", "text"].contains(url.pathExtension.lowercased()) {
       AppModel.shared.openInEditor(url)
     } else {

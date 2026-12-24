@@ -50,7 +50,7 @@ struct CodeMapDetails: View {
         )
         .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
         if let start = start(of: place) {
-          GitScreenButton(title: "Open in Editor", symbol: "doc.text") { open(start.path, start.line) }.padding(.top, 6)
+          GitScreenButton(title: "Open File", symbol: "doc.text") { open(start.path, start.line) }.padding(.top, 6)
         }
       }
       if !s.mostUsed.isEmpty {
@@ -96,7 +96,7 @@ struct CodeMapDetails: View {
       HStack(spacing: 8) {
         GitScreenButton(title: "Look Inside", key: "↩") { model.go(to: node.place) }
         if let start = start(of: node.place) {
-          GitScreenButton(title: "Open in Editor") { open(start.path, start.line) }
+          GitScreenButton(title: "Open File") { open(start.path, start.line) }
         }
       }
       .padding(.top, 6)

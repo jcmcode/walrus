@@ -72,11 +72,15 @@ final class CodeTextView: ScratchTextView {
   }
 
   /// Esc (and F5) ask AppKit's own word list to complete. Esc closes ours, or nothing.
-  override func complete(_ sender: Any?) { host?.completion.dismiss() }
+  override func complete(_ sender: Any?) {
+    if host?.doc?.readOnly == true { return cancelOperation(sender) }
+    host?.completion.dismiss()
+  }
   override func cancelOperation(_ sender: Any?) {
     if host?.completion.shown == true { return host?.completion.dismiss() ?? () }
     // Picking other lines for a question leaves the keyboard here with the card open.
     if host?.ask.isOpen == true { return host?.ask.dismiss() ?? () }
+    if host?.doc?.readOnly == true { return FileReaderMarker.pressEscape() }
     super.cancelOperation(sender)
   }
 
@@ -194,6 +198,7 @@ final class CodeTextView: ScratchTextView {
   /// What can be done with the code comes before AppKit's own items.
   override func menu(for event: NSEvent) -> NSMenu? {
     let menu = super.menu(for: event) ?? NSMenu()
+    if host?.doc?.readOnly == true { return menu }
     func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
       let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
       item.target = self
@@ -256,7 +261,7 @@ final class CodeTextView: ScratchTextView {
   /// Just under the selection, after whatever code is on that line.
   func placeAskButton() {
     let range = selectedRange()
-    guard let host, range.length > 0, host.isSettled, !host.ask.isOpen,
+    guard let host, host.doc?.readOnly != true, range.length > 0, host.isSettled, !host.ask.isOpen,
       case let last = host.index.lines(in: range).upperBound,
       let line = lineFragments(host.index.range(ofLines: last...last), index: host.index)
     else {

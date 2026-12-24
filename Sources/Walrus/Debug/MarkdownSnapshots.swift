@@ -97,10 +97,10 @@ enum MarkdownSnapshots: SnapshotArea {
     // An agent's plan, clicked in the top-left session of a quartet: on that session's left.
     shot("markdown-quartet", model(1) { m in
       quartet(m)
-      m.openFile("docs/plan.md", in: a)
+      m.openInCode("docs/plan.md", in: a)
     })
     // One session: the panel sits beside it.
-    shot("markdown-single", model(2) { m in m.openFile("docs/plan.md", in: a) })
+    shot("markdown-single", model(2) { m in m.openInCode("docs/plan.md", in: a) })
     // A blank document from the top bar, in Code view with some text typed.
     shot("markdown-new-code", model(3) { m in
       m.placeThread(b, beside: a, edge: .trailing)
@@ -111,7 +111,7 @@ enum MarkdownSnapshots: SnapshotArea {
     shot("markdown-split", model(4) { m in
       m.placeThread(b, beside: a, edge: .trailing)
       m.newMarkdown()
-      m.openFile("docs/plan.md", in: a)
+      m.openInCode("docs/plan.md", in: a)
       if let doc = m.markdownDock?.selected {
         doc.mode = .split
         doc.text += "\n## Follow-ups\n\n- Watch the divider drag\n"
@@ -119,7 +119,7 @@ enum MarkdownSnapshots: SnapshotArea {
     })
     shot("markdown-expanded", model(5) { m in
       quartet(m)
-      m.openFile("docs/plan.md", in: a)
+      m.openInCode("docs/plan.md", in: a)
       m.markdownDock?.expanded = true
     })
 
@@ -130,7 +130,7 @@ enum MarkdownSnapshots: SnapshotArea {
     }.joined(separator: "\n") + "\n"
     try? longText.write(to: longURL, atomically: true, encoding: .utf8)
     shot("markdown-line", model(8) { m in
-      m.openFile("docs/notes.md:120", in: a)
+      m.openInCode("docs/notes.md:120", in: a)
     })
 
     // The Markdown mark at two sizes.
@@ -160,33 +160,33 @@ enum MarkdownSnapshots: SnapshotArea {
       Snapshots.wait(upTo: seconds, step: 0.03, until: done)
     }
 
-    m.openFile("docs/plan.md", in: threadID)
+    m.openInCode("docs/plan.md", in: threadID)
     guard let dock = m.markdownDock, let doc = dock.selected else { throw Failure(description: "no panel after click") }
     try expect(dock.isShown && dock.docs.count == 1, "panel shown with one tab")
     try expect(doc.text == Self.plan && !doc.isDirty && doc.mode == .preview, "plan loaded clean in preview")
-    m.openFile(plan.path, in: threadID)
+    m.openInCode(plan.path, in: threadID)
     try expect(dock.docs.count == 1, "same file reuses its tab")
 
     // Clicking a `file.md:line` link opens at that line, switching out of Preview to Code;
     // re-clicking the same link mints a new jump id so it scrolls again; Split stays Split.
-    m.openFile("docs/plan.md:12", in: threadID)
+    m.openInCode("docs/plan.md:12", in: threadID)
     guard let firstJump = doc.lineJump else { throw Failure(description: "line jump set") }
     try expect(dock.docs.count == 1 && doc.mode == .edit && firstJump.line == 12, "preview switched to code at line 12")
-    m.openFile("docs/plan.md:12", in: threadID)
+    m.openInCode("docs/plan.md:12", in: threadID)
     try expect(doc.lineJump?.line == 12 && doc.lineJump?.id != firstJump.id, "re-clicking same link mints a fresh jump")
     doc.mode = .split
-    m.openFile("docs/plan.md:5", in: threadID)
+    m.openInCode("docs/plan.md:5", in: threadID)
     try expect(doc.mode == .split && doc.lineJump?.line == 5, "split stays split at line 5")
-    m.openFile("docs/plan.md", in: threadID)
+    m.openInCode("docs/plan.md", in: threadID)
     try expect(doc.lineJump == nil, "opening without a line clears the line jump")
     // An edit moves lines: the jump is dropped, so a recreated editor can't re-apply it.
-    m.openFile("docs/plan.md:12", in: threadID)
+    m.openInCode("docs/plan.md:12", in: threadID)
     let original = doc.text
     doc.text = "\n\n" + original
     try expect(doc.lineJump == nil, "an edit drops the line jump")
     doc.text = original
     // So does a later replacement of a clean document from disk.
-    m.openFile("docs/plan.md:3", in: threadID)
+    m.openInCode("docs/plan.md:3", in: threadID)
     doc.mode = .preview
 
     // An agent rewrites the file: a clean document follows it.

@@ -37,7 +37,7 @@ enum CSVChatChecks {
       let navigator = SubagentNavigator.shared
       navigator.open(.session(threadID: child.id), owner: owner.id)
       defer { navigator.close() }
-      model.openFile("counts.csv", in: child.id)
+      model.openInCode("counts.csv", in: child.id)
       guard navigator.path.isEmpty, navigator.ownerThreadID == nil,
         let dock = model.markdownDock, dock.isShown, let doc = dock.selected,
         doc.discussionThread == child.id, doc.text.contains("Pin,4")

@@ -236,6 +236,8 @@ final class MarkdownDocument: Identifiable {
   @ObservationIgnored var restored = false
   /// The line to put the caret on once a restored file is first shown.
   @ObservationIgnored var restoredLine: Int?
+  /// Only read, in Agents (`FileReader`): its text can be selected and copied.
+  @ObservationIgnored var readOnly = false
   /// Go to definition and back, which open other files.
   @ObservationIgnored var editorActions: EditorActions?
   @ObservationIgnored var onSaved: ((MarkdownDocument) -> Void)?

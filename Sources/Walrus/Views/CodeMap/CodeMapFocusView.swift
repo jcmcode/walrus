@@ -60,7 +60,7 @@ struct CodeMapFocusView: View {
           Text("\(it.word) in \(map.files[it.file].name), line \(it.line)").font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted).lineLimit(1)
         }
         Spacer(minLength: 8)
-        GitScreenButton(title: "Open in Editor") { open(path, it.line) }
+        GitScreenButton(title: "Open File") { open(path, it.line) }
       }
       .padding(.horizontal, 16).padding(.vertical, 12)
       Hairline()

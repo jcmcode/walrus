@@ -237,7 +237,9 @@ private struct WorkspaceDetail: View {
   /// Held here until the drag ends, so the defaults aren't written on every frame.
   @State private var liveInspectorWidth: CGFloat?
 
-  var body: some View {
+  var body: some View { FileReaderHost { content } }
+
+  @ViewBuilder private var content: some View {
     if let root = model.workspace.root {
       if let project = model.project(model.newChatProject) {
         NewChatView(project: project)
@@ -286,14 +288,8 @@ private struct WorkspaceDetail: View {
 
 /// Files on the right in Code view: the tree of the checkout being worked in.
 private struct CodeFiles: View {
-  @Environment(AppModel.self) private var model
-
   var body: some View {
-    if let place = model.workPlace {
-      FilesPanel(cwd: place.cwd, threadID: place.thread, state: model.filePanelState(for: place.cwd))
-        .id(place.cwd)
-        .background(CodeFilesMarker())
-    }
+    VStack(spacing: 0) { CheckoutFilesList() }.background(CodeFilesMarker())
   }
 }
 

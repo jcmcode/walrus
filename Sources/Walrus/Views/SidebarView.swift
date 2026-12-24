@@ -53,21 +53,7 @@ struct SidebarView: View {
     VStack(spacing: 0) {
       if !model.projects.isEmpty { SidebarModeSwitch() }
       if model.showsFiles, model.workPlace != nil || model.filesElsewhere != nil {
-        if let note = model.filesElsewhere {
-          Label(note, systemImage: "server.rack")
-            .font(Theme.ui(11.5))
-            .foregroundStyle(Theme.textDim)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-        }
-        if let place = model.workPlace {
-          FilesPanel(cwd: place.cwd, threadID: place.thread, state: model.filePanelState(for: place.cwd))
-            .id(place.cwd)
-        } else {
-          Spacer(minLength: 0)
-        }
+        CheckoutFilesList()
       } else {
         chats
       }
@@ -760,6 +746,29 @@ private struct ThreadRowMenu: View {
       Button(model.archiveTitle(for: thread)) { model.archiveThread(thread) }
     }
     Button("Delete Thread…", role: .destructive, action: delete)
+  }
+}
+
+/// The files of the checkout being worked in, on whichever side the view has them.
+struct CheckoutFilesList: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    if let note = model.filesElsewhere {
+      Label(note, systemImage: "server.rack")
+        .font(Theme.ui(11.5))
+        .foregroundStyle(Theme.textDim)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+    if let place = model.workPlace {
+      FilesPanel(cwd: place.cwd, threadID: place.thread, state: model.filePanelState(for: place.cwd))
+        .id(place.cwd)
+    } else {
+      Spacer(minLength: 0)
+    }
   }
 }
 

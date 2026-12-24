@@ -650,6 +650,7 @@ private struct PaneMouseFocus: NSViewRepresentable {
     override func observe(_ event: NSEvent) -> NSEvent? {
       guard isUnder(event),
         !MarkdownPanelHitArea.contains(event),  // the markdown panel lies over this pane
+        !FileReaderMarker.contains(event),  // or a file being read, over the chats
         !TerminalPanelMarker.contains(event)  // or the terminal panel, filling the window
       else { return event }
       action?()

@@ -1093,7 +1093,7 @@ private struct FileRow: View {
           appModel.insertIntoComposer("@\(change.path) ", thread: tid)
         }
       }
-      Button("Open in Editor") { appModel.openFile(model.fullURL(change).path, in: model.cwd) }
+      Button("Open File") { appModel.openFile(model.fullURL(change).path, in: model.cwd) }
       Button("Copy Relative Path") { NSPasteboard.copyText(change.path) }
       Divider()
       Button("Open in External Editor") { model.openInEditor(change) }
@@ -1127,7 +1127,7 @@ private struct FileRow: View {
           }
         }
       }
-      icon("square.and.pencil", "Open in editor", Theme.textMuted) {
+      icon("square.and.pencil", "Open file", Theme.textMuted) {
         appModel.openFile(model.fullURL(change).path, in: model.cwd)
       }
     }
@@ -1393,7 +1393,7 @@ private struct DiffRowView: View {
           }
           .onHover { hover = $0 }
           .contextMenu {
-            Button("Open in Editor at This Line") {
+            Button("Open File at This Line") {
               guard let change = model.selected else { return }
               appModel.openFile(model.fullURL(change).path, in: model.cwd, line: row.newNo ?? row.oldNo)
             }

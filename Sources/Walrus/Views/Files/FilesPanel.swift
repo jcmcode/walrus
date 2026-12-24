@@ -22,8 +22,8 @@ extension AppModel {
   }
 }
 
-/// The file tree and search of a thread's working directory. Files open in the editor beside
-/// the chat (`MarkdownPanel`), the one place a file is shown, pictures and PDFs included.
+/// The file tree and search of a thread's working directory. Files open in the editor
+/// in Code (`MarkdownPanel`) and in `FileReader` in Agents, pictures and PDFs included.
 struct FilesPanel: View {
   let cwd: String
   var threadID: UUID? = nil
@@ -83,9 +83,10 @@ struct FilesPanel: View {
     state.searchMode == .contents ? ContentSearch(cwd: cwd, query: state.query) : nil
   }
 
-  /// The file the editor shows, when it is in this checkout: the tree marks it.
+  /// The file on screen, when it is in this checkout: the tree marks it.
   private var editorPath: String? {
-    guard let dock = model.markdownDock, dock.isShown, let url = dock.selected?.url else { return nil }
+    let dock = model.markdownDock
+    guard let url = (dock?.isShown == true ? dock?.selected : model.reader)?.url else { return nil }
     return model.editorPath(url, in: cwd)
   }
 
@@ -378,7 +379,7 @@ struct FilesPanel: View {
     // The name in the tree, not what a link in the checkout points at: Save keeps the link.
     let named = URL(fileURLWithPath: cwd).appendingPathComponent(path)
     guard !isStaticPreview, !url.hasDirectoryPath else { return }
-    model.openPanelDocument(
+    model.openDocument(
       named.path, project: threadID.flatMap(model.threadInfo(for:))?.projectID, line: line, from: threadID)
   }
 

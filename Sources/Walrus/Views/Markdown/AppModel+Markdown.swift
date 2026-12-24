@@ -228,7 +228,7 @@ extension AppModel {
   /// Worked out, not reported by the views: a report that came late, or not at all, had
   /// notifications count a hidden chat as seen.
   var markdownCoveredPanes: Set<UUID> {
-    if terminalFillsContent { return Set(workspace.threadIDs) }
+    if terminalFillsContent || readerFillsContent { return Set(workspace.threadIDs) }
     guard let dock = markdownDock, dock.isShown else { return [] }
     let all = Set(workspace.threadIDs)
     guard !dock.alone, let beside = workspace.active else { return all }
@@ -249,10 +249,10 @@ extension AppModel {
 
   var coveredByBoard: Bool { openRambleID != nil || githubProject != nil || gitGraphProject != nil }
 
-  /// The editor, or the terminal panel, fills the window: no pane can be seen, so none may be
+  /// The editor, the terminal panel or a file being read fills the window: no pane can be seen, so none may be
   /// typed into or closed.
   var codeHidesPanes: Bool {
-    if terminalFillsContent { return true }
+    if terminalFillsContent || readerFillsContent { return true }
     guard let dock = markdownDock, showingCode else { return false }
     return dock.alone
   }
@@ -270,6 +270,7 @@ extension AppModel {
   func revealPanes() {
     peek = nil
     terminalFilled = false
+    readerExpanded = false
     guard let dock = markdownDock, dock.isShown else { return }
     if dock.expanded { dock.expanded = false }
     if dock.maximized { dock.maximized = false }
@@ -295,7 +296,7 @@ extension AppModel {
   var markdownPanelFocused: Bool { markdownDock.map { $0.isShown && $0.focused } ?? false }
 
   /// The project whose panel the window shows: the active one (the first, before any is).
-  private var markdownProjectID: UUID? { activeProjectID ?? newThreadTarget?.id }
+  var markdownProjectID: UUID? { activeProjectID ?? newThreadTarget?.id }
 
   private func dock(for project: UUID) -> MarkdownDock {
     if let dock = markdownDocks[project] { return dock }
@@ -305,7 +306,7 @@ extension AppModel {
   }
 
   private func present(_ dock: MarkdownDock, focus: Bool = true) {
-    // A file picked from the list on the left: the list comes along to the right.
+    // Coming from Agents with the list open on the left: it comes along to the right.
     if showsFiles, columnShown { codeShowsFiles = true }
     peek = nil
     terminalFilled = false
@@ -382,7 +383,9 @@ extension AppModel {
   /// A user-picked document may live outside the checkout.
   func choosePanelDocuments(contentTypes: [UTType] = MarkdownPanelActions.contentTypes) {
     let folder = (offersCode ? newThreadTarget : nil).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
-    for url in ScratchWindows.chooseFiles(in: folder, contentTypes: contentTypes) { openPanelDocument(url.path) }
+    for url in ScratchWindows.chooseFiles(in: folder, contentTypes: contentTypes, multiple: showingCode) {  // Agents shows one at a time
+      openDocument(url.path, project: nil)
+    }
   }
 
   /// ⇧⌘M: from the agents to the code and back.
@@ -430,6 +433,7 @@ extension AppModel {
 
   /// Back beside the code, keyboard included; with nothing to bring back, a new chat.
   func bringBackChat() {
+    if readerFillsContent { return toggleReaderExpanded() }
     if let id = hiddenChat {
       bringForward(id)
     } else if let project = newThreadTarget {
@@ -459,6 +463,8 @@ extension AppModel {
   var enlargeTitle: String? {
     if terminalFillsContent { return "Restore Terminal Panel" }
     if showingCode { return editorMaximized ? "Restore Editor" : "Maximize Editor" }
+    if readerFillsContent { return "Restore Chats" }
+    if reader != nil, FileReaderMarker.hasKeyboard || workspace.threadIDs.count < 2 { return "Expand File" }
     guard showingWorkspace, selection != nil, workspace.threadIDs.count > 1 else { return nil }
     return workspace.zoomed != nil ? "Restore Panes" : "Zoom Pane"
   }
@@ -473,6 +479,7 @@ extension AppModel {
   func toggleEnlarged() {
     if terminalFillsContent { return toggleTerminalFill() }
     if showingCode { return toggleMaximizedEditor() }
+    if reader != nil, readerExpanded || FileReaderMarker.hasKeyboard || workspace.threadIDs.count < 2 { return toggleReaderExpanded() }
     if enlargeTitle != nil, let id = selection { toggleZoom(id) }
   }
 
@@ -585,6 +592,7 @@ extension AppModel {
   /// Drop what is remembered for checkouts no thread or project has any more, and for `removed`,
   /// a worktree that was just taken off disk. One still on screen goes with its next cleanup.
   func forgetCheckouts(removed: String? = nil) {
+    if let removed { forgetReaders { _, path in path.hasPrefix(removed + "/") } }
     let known = Set(threads.map(\.cwd) + projects.map(\.path) + markdownDocks.values.flatMap(\.visitedCheckouts))
     func gone(_ cwd: String) -> Bool {
       !known.contains(cwd) || removed.map { cwd == $0 || cwd.hasPrefix($0 + "/") } == true
@@ -820,7 +828,11 @@ extension AppModel {
   /// False keeps the project: a save was refused or cancelled, and closing the document
   /// would lose what the user asked to keep.
   func discardMarkdownDock(for project: UUID, beforeClose: () -> Bool) -> Bool {
-    guard let dock = markdownDocks[project] else { return beforeClose() }
+    guard let dock = markdownDocks[project] else {
+      guard beforeClose() else { return false }
+      forgetReaders { id, _ in id == project }
+      return true
+    }
     let dirty = dock.docs.filter(\.isDirty)
     if !dirty.isEmpty {
       let alert = NSAlert(
@@ -832,6 +844,7 @@ extension AppModel {
       if alert.runModal() == .alertFirstButtonReturn, !saveDirty(dirty) { return false }
     }
     guard beforeClose() else { return false }
+    forgetReaders { id, _ in id == project }
     markdownDocks[project] = nil
     for doc in dock.docs { doc.close() }
     return true

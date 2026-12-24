@@ -660,6 +660,9 @@ final class AppModel {
   var codeShowsFiles = AppModel.viewDefaults?.object(forKey: "codeShowsFiles") as? Bool ?? true {
     didSet { Self.viewDefaults?.set(codeShowsFiles, forKey: "codeShowsFiles") }
   }
+  /// Files being read in Agents, one per project (`FileReader`), and whether it is over the chats.
+  var readers: [UUID: MarkdownDocument] = [:]
+  var readerExpanded = false
   /// Only the mounted tree observes its checkout's searches and expanded folders.
   @ObservationIgnored var filePanelStates: [String: FilePanelState] = [:]
   /// Each checkout's changes (`changes(in:)`).
@@ -677,7 +680,7 @@ final class AppModel {
   var changesShown: Bool {
     if showingCode { return markdownDock?.panes.changesPane != nil && workPlace != nil }
     return githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
-      && showDiff
+      && showDiff && reader == nil
   }
 
   func openChanges() {
@@ -691,6 +694,7 @@ final class AppModel {
         dock.showsChanges = true
       }
     } else {
+      closeReader()  // in the same place
       showDiff = true
     }
   }
@@ -706,7 +710,7 @@ final class AppModel {
     }
   }
 
-  /// Show a file of the checkout at `cwd` in the editor beside the chat.
+  /// Show a file of the checkout at `cwd`: in the editor in Code, beside the chats in Agents.
   func openFile(_ path: String, in cwd: String, line: Int? = nil) {
     // A device's path can name an unrelated file here.
     guard !RemoteAnchor.isAnchor(cwd), let target = FileReference.resolve(path, cwd: cwd) else { return }
@@ -728,15 +732,20 @@ final class AppModel {
     openDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
   }
 
-  private func openDocument(_ path: String, project: UUID?, line: Int?, from thread: UUID?) {
+  /// Where the user is decides where a file opens; only they change the view.
+  func openDocument(_ path: String, project: UUID?, line: Int? = nil, from thread: UUID? = nil) {
     var isFolder: ObjCBool = false
     if FileManager.default.fileExists(atPath: path, isDirectory: &isFolder), isFolder.boolValue {
       return openInExternalEditor(URL(fileURLWithPath: path))
     }
     // A subagent's detail sheet uses the regular transcript. Its link has to reveal the
-    // editor in the workspace underneath.
+    // file in the workspace underneath.
     if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
-    openPanelDocument(path, project: project, line: line, from: thread)
+    if let target = project ?? markdownProjectID, markdownDocks[target]?.isShown != true {
+      openReader(path, project: target, line: line, from: thread)
+    } else {
+      openPanelDocument(path, project: project, line: line, from: thread)
+    }
   }
 
   func refreshFileIndex(for cwd: String) {
@@ -1531,6 +1540,7 @@ final class AppModel {
   func switchProject(_ id: UUID) {
     guard let project = projects.first(where: { $0.id == id }) else { return }
     peek = nil
+    if id != activeProjectID { readerExpanded = false }
     githubProject = nil
     if newChatProject != id { newChatProject = nil }
     closeGitGraph()
@@ -1699,6 +1709,10 @@ final class AppModel {
       return
     }
     if closeInEditor() { return }
+    // Being read, a file goes before the window does, and before the chats when it has the keyboard.
+    if reader != nil, readerExpanded || FileReaderMarker.hasKeyboard || !showingWorkspace || workspace.threadIDs.count < 2 {
+      return closeReader()
+    }
     if showingCode, workspace.root == nil { return closeNewChatBesideCode() }
     guard showingCode || (showingWorkspace && workspace.threadIDs.count > 1) else {
       main.performClose(nil)

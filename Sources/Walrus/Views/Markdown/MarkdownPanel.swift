@@ -32,7 +32,7 @@ struct MarkdownDockHost<Content: View>: View {
         // Behind an editor that fills the window it would still take clicks and VoiceOver.
         .allowsHitTesting(!(shown && placement.mode == .cover))
         .accessibilityHidden(shown && placement.mode == .cover)
-        .environment(\.workspaceCovered, shown && placement.mode == .cover || model.terminalFillsContent)
+        .environment(\.workspaceCovered, shown && placement.mode == .cover || model.terminalFillsContent || model.readerFillsContent)
         if shown, let dock {
           MarkdownPanel(
             dock: dock, mode: placement.mode, width: placement.width, viewport: proxy.size.width,
@@ -549,13 +549,7 @@ struct MarkdownDocumentPane: View {
         text: previewText, directory: doc.baseDirectory, acceptsLine: true,
         linkOwner: "markdown-panel-\(ObjectIdentifier(doc).hashValue)"
       ) { path in
-        let target = FileReference.resolve(path, cwd: doc.baseDirectory)
-        let abs = target?.absolutePath ?? path
-        if let thread = doc.discussionThread, model.threadInfo(for: thread) != nil {
-          model.openFile(target?.line.map { "\(abs):\($0)" } ?? abs, in: thread)
-        } else {
-          model.openFile(abs, in: doc.baseDirectory, line: target?.line)
-        }
+        model.openLink(path, in: doc)
       }
     }
   }

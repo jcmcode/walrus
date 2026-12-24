@@ -50,7 +50,7 @@ enum CodeChatSnapshots: SnapshotArea {
     m.threads = [front, second, away]
     for chat in m.threads { _ = m.session(for: chat, cachedItems: Array(DemoData.items.prefix(4))) }
     m.selection = front.id
-    m.openFile("Sources/Measure.swift", in: front.id)
+    m.openInCode("Sources/Measure.swift", in: front.id)
     guard let dock = m.markdownDock, let doc = dock.selected else { throw MarkdownSnapshots.Failure(description: "no file") }
     m.sidebarVisible = true
 
@@ -296,7 +296,7 @@ enum CodeChatSnapshots: SnapshotArea {
     }
     let loneHead = Git.resolveCommit(lone.path)
     m.chooseCheckout(lone.path)
-    m.openFile("Only.swift", in: lone.path)
+    m.openInCode("Only.swift", in: lone.path)
     guard let stray = dock.selected, stray.title == "Only.swift", stray.loaded else { throw MarkdownSnapshots.Failure(description: "not open") }
     try expect(m.editorTargets(stray).isEmpty, "no chat works there: \(m.editorTargets(stray).map(\.title))")
     // The composer's line about the open file follows the same rule, and so does the code map.
@@ -320,7 +320,7 @@ enum CodeChatSnapshots: SnapshotArea {
     m.sendsEditorContext = false
     // A CSV's questions, also after it was opened from a chat somewhere else.
     try "Part,Count\nPin,4\n".write(to: lone.appendingPathComponent("parts.csv"), atomically: true, encoding: .utf8)
-    m.openFile("parts.csv", in: lone.path)
+    m.openInCode("parts.csv", in: lone.path)
     guard let parts = dock.selected, parts.isCSV else { throw MarkdownSnapshots.Failure(description: "no csv") }
     parts.discussionThread = front.id
     try expect(m.discussionTarget(parts, in: project)?.id == there.id, "a CSV asks in its own checkout")
@@ -338,12 +338,12 @@ enum CodeChatSnapshots: SnapshotArea {
     // Pictures have no code to ask about; a drawn SVG has no lines.
     let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
     try Data(base64Encoded: pixel)!.write(to: lone.appendingPathComponent("dot.png"))
-    m.openFile("dot.png", in: lone.path)
+    m.openInCode("dot.png", in: lone.path)
     try expect(settles { dock.selected?.media != nil }, "the picture is shown")
     try expect(m.askableDocument == nil && !m.editorPaletteItems().contains { $0.id.hasPrefix("ask-") }, "nothing to ask about a picture")
     try "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\">\n<g/></svg>\n".write(
       to: lone.appendingPathComponent("logo.svg"), atomically: true, encoding: .utf8)
-    m.openFile("logo.svg", in: lone.path)
+    m.openInCode("logo.svg", in: lone.path)
     guard let logo = dock.selected, logo.isSVG else { throw MarkdownSnapshots.Failure(description: "no svg") }
     func offered() -> String? { m.editorPaletteItems().first { $0.id == "ask-explain" }?.title }
     logo.mode = .edit
@@ -376,7 +376,7 @@ enum CodeChatSnapshots: SnapshotArea {
     try "Secret.swift\n".write(to: lone.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
     for (name, ignored) in [("Fresh.swift", false), ("Secret.swift", true)] {
       try "let a = 1\n".write(to: lone.appendingPathComponent(name), atomically: true, encoding: .utf8)
-      m.openFile(name, in: lone.path)
+      m.openInCode(name, in: lone.path)
       guard let new = dock.selected, new.title == name else { throw MarkdownSnapshots.Failure(description: "not open: \(name)") }
       m.openEditorTask(new, instruction: "Finish it")
       try expect(settles { m.handoffDraft?.canCreateWorktree == true }, "\(name) read")

@@ -52,7 +52,8 @@ A lightweight native macOS app for working with all your coding agents in one pl
 - **Ask about code.** Select lines in the editor and press ⌘L. Type a question or a change in the card that
   opens there, then ⏎ sends it to the chat beside the code, or ⌘⏎ to a new agent. The file, the lines and
   the right worktree go with it.
-- **Files.** ⇧⌘E lists the checkout, in the sidebar in Agents and on the right in Code, and searches file names or contents. Pictures, PDFs
+- **Files.** ⇧⌘E lists the checkout, in the sidebar in Agents and on the right in Code, and searches file names or contents. In Agents a file
+  opens in a panel beside the chat, to read only, that expands over it; in Code it opens in the editor. Pictures, PDFs
   and SVGs open at full size in the editor, with zoom. File links in chat open at the line they name, ⌘-click opens a
   link in your editor, and **Open in Editor** uses the editor set in Settings › General.
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console

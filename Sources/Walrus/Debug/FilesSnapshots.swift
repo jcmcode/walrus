@@ -158,13 +158,13 @@ enum FilesSnapshots {
                  "Missing image links: \(links)")
     precondition(String(rewritten.characters).contains("outside.jpeg, ../outside.jpeg"))
     for (name, link) in [("files-literal", literal), ("files-image", inside), ("files-image-outside", outside)] {
-      model.openFile(link.path, in: thread.id)
+      model.openInCode(link.path, in: thread.id)
       precondition(model.showingCode && model.markdownDock?.selected?.url?.path == link.standardizedFileURL.path, name)
     }
     guard let dock = model.markdownDock else { preconditionFailure("No editor") }
     let size = CGSize(width: 1200, height: 720)
     func open(_ url: URL) -> MarkdownDocument {
-      model.openFile(url.path, in: thread.id)
+      model.openInCode(url.path, in: thread.id)
       guard let doc = dock.selected else { preconditionFailure("\(url.lastPathComponent) didn't open") }
       precondition(Snapshots.wait(upTo: 5, step: 0.03) { doc.shownViewer != nil || doc.loadError != nil })
       return doc
