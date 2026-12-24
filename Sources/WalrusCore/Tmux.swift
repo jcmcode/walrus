@@ -97,7 +97,7 @@ public enum Tmux {
     // particular a later attach must never update an older agent's server IDs.
     var run = (command?.isEmpty == false ? " " + Shell.quote(command!) : "") + " \\; " + options
     if let mcp, let data = try? JSONEncoder().encode(mcp) {
-      run += " \\; set-option -t \(target) @walrus-mcp " + Shell.quote(data.base64EncodedString())
+      run += " \\; set-option -t \(quotedTarget("=" + name + ":")) @walrus-mcp " + Shell.quote(data.base64EncodedString())
     }
     // Start at the terminal's size when it reports one. Ghostty can launch before the pane
     // is laid out (0 columns), which tmux rejects; then use tmux's default size, and the
@@ -154,11 +154,14 @@ public enum Tmux {
     }
   }
 
+  /// The colon matters: without it tmux 3.8 finds no option on an exact name, and says nothing.
   /// Nil while Ghostty hasn't started tmux yet. A live pre-report session
   /// is different from an agent launched with an empty server list.
   package static func terminalMCP(_ name: String, socket: String = Tmux.socket) -> TerminalMCP? {
-    let read = Shell.run(["tmux", "-L", socket, "show-options", "-qv", "-t", "=\(name)", "@walrus-mcp"], timeout: 3)
+    let read = Shell.run(["tmux", "-L", socket, "show-options", "-qv", "-t", "=\(name):", "@walrus-mcp"], timeout: 3)
     guard read.ok else { return nil }
+    // `-q` also succeeds for a session that doesn't exist.
+    if read.stdout.isEmpty, !hasSession(name, socket: socket) { return nil }
     guard let data = Data(base64Encoded: read.stdout.trimmingCharacters(in: .newlines)),
       let report = try? JSONDecoder().decode(MCPLaunch.self, from: data)
     else { return .unknown }

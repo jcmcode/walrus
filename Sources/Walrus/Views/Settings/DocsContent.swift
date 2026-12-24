@@ -61,8 +61,6 @@ struct DocTopic: Identifiable {
       DocEntry("Hand work to another agent", "Choose **Thread › Hand Off to Agent…**. Pick the agents and click **Prepare handoff**. Edit the summary, then click **Start thread**."),
     ]),
     DocTopic("Projects and threads", symbol: "folder", entries: [
-      DocEntry("Share an agent skill", "Drop a folder, ZIP, .skill or Markdown file on **Skills** in **Project**. For a collection, choose one skill by folder. Review the files first. Agents can run included scripts. Right-click a skill for **Choose Projects…**. A project inside another folder can also use that folder’s skills."),
-      DocEntry("Switch off a skill", "Use its switch in **Skills**, then start a new chat. An amber dot means there’s something to check. **Show Saved Files** opens edited copies and script output. **Keep As Original** shares your edits with selected projects. Script output returns when you switch the skill on again."),
       DocEntry("Switch projects", "Use the project switcher at the top of the sidebar, ⌃1 to ⌃9, or ⇧⌘] and ⇧⌘[. Agents in other projects keep running."),
       DocEntry("See all your threads", "**Project** shows one project’s chats. **Threads** lists open threads from every project, newest first. Press ⇧⌘K to switch between them."),
       DocEntry("Organize threads", "In **Project**, right-click a thread to **Pin** it or **Move to Group**. Drag a group’s header to move the group."),
@@ -86,8 +84,9 @@ struct DocTopic: Identifiable {
     ]),
     DocTopic("Skills", symbol: "book.closed", entries: [
       DocEntry("What is a skill?", "A folder of instructions for a task. An agent loads them when it needs them. The instructions are in a file called `SKILL.md`. The folder can also contain scripts or reference files. Agents can run the scripts, so only add skills you trust."),
-      DocEntry("Add a skill", "In the Project sidebar, choose **Skills › Add Skill…** or drop a folder, ZIP, `.skill` or single Markdown file onto **Skills**. Review the files before adding them. Walrus puts a copy in the project that Git ignores."),
-      DocEntry("Share a skill", "A skill starts in this project only. Right-click it and click **Choose Projects…** to pick other projects or **All Projects**. New chats pick up changes."),
+      DocEntry("Add a skill", "In the Project sidebar, choose **Skills › Add Skill…** or drop a folder, ZIP, `.skill` or single Markdown file onto **Skills**. For a collection, choose one skill by folder. Review the files before adding them. Walrus puts a copy in the project that Git ignores."),
+      DocEntry("Share a skill", "A skill starts in this project only. Right-click it and click **Choose Projects…** to pick other projects or **All Projects**. New chats pick up changes. A project inside another folder can also use that folder’s skills."),
+      DocEntry("Turn off a skill", "Use its switch in **Skills**, then start a new chat. An amber dot means there’s something to check. Files its scripts made come back if you turn it on again."),
       DocEntry("Keep edits or find saved files", "If you edit the project copy, **Keep As Original** saves your edits for every project using the skill. **Discard** restores the original or removes the copy if it’s turned off. After turning a skill off, use **Show Saved Files** to find files its scripts created."),
     ]),
     DocTopic("Window and panes", symbol: "rectangle.split.2x1", entries: [
