@@ -13,25 +13,23 @@ struct AppIconMark: View {
   /// Rendered icons by settings and size. Cleared whenever the setting changes, so it holds
   /// only the current icon at the few sizes on screen.
   @MainActor private static var cache: [CGFloat: NSImage] = [:]
-  @MainActor private static var cachedLook: String?
+  @MainActor private static var cachedLook: ChatIconLook?
 
   var body: some View {
-    let look = model.chatIconLook
-    Image(nsImage: Self.image(look.settings, accent: look.accent, size: size))
+    Image(nsImage: Self.image(model.chatIconLook, size: size))
       .interpolation(.high)
       .resizable()
       .frame(width: size, height: size)
       .accessibilityLabel("Walrus")
   }
 
-  @MainActor private static func image(_ settings: AppIconSettings, accent: String, size: CGFloat) -> NSImage {
-    let look = "\(settings)|\(accent)"
+  @MainActor private static func image(_ look: ChatIconLook, size: CGFloat) -> NSImage {
     if cachedLook != look {
       cachedLook = look
       cache = [:]
     }
     if let hit = cache[size] { return hit }
-    let made = AppIconLook(settings, accentHex: accent).image(AppIconGlyph.resolve(settings.glyph), size: size)
+    let made = AppIconLook(look.settings, accentHex: look.accent).image(AppIconGlyph.resolve(look.settings.glyph), size: size)
     cache[size] = made
     return made
   }
@@ -96,19 +94,9 @@ struct UnifiedModelPicker: View {
   private var unavailable: Bool { groups.isEmpty || agent.isEmpty }
   private var active: Bool { isEnabled && !unavailable }
 
-  private var displayModelName: String {
-    UnifiedModelCatalog.modelName(model, agent: agent, in: groups)
-  }
-
-  /// An agent that advertises a model with id "default" uses that entry as the default
-  /// rather than showing two.
-  private func isSelected(_ entry: UnifiedModelCatalog.Entry) -> Bool {
-    UnifiedModelCatalog.isSelected(entry, agent: agent, model: model)
-  }
-
   var body: some View {
     let standsFor = model == nil ? defaultModel : nil
-    let modelName = displayModelName
+    let modelName = UnifiedModelCatalog.modelName(model, agent: agent, in: groups)
     let fullName = standsFor.map { "\(modelName) (\($0))" } ?? modelName
     Menu {
       ForEach(groups) { group in
@@ -116,7 +104,8 @@ struct UnifiedModelPicker: View {
         Section(group.name) {
           ForEach(Array(group.entries.enumerated()), id: \.element.id) { idx, entry in
             Button { onPick(entry) } label: {
-              if isSelected(entry) {
+              // An advertised "default" model serves as the default choice too.
+              if UnifiedModelCatalog.isSelected(entry, agent: agent, model: model) {
                 Label { Text(entry.name); Text(entry.agentName) } icon: { Image(systemName: "checkmark") }
               } else {
                 Text(entry.name)
@@ -189,7 +178,7 @@ struct UnifiedModelPicker: View {
 struct UnifiedQuietMenu<Content: View>: View {
   let symbol: String?
   let title: String
-  var help: String = ""
+  let help: String
   @ViewBuilder let content: () -> Content
   @Environment(\.isEnabled) private var isEnabled
   @State private var hover = false
@@ -266,7 +255,7 @@ struct UnifiedAttachButton: View {
 /// The round send button of a unified composer.
 struct UnifiedSendButton: View {
   let enabled: Bool
-  var working = false
+  let working: Bool
   let action: () -> Void
 
   var body: some View {
@@ -468,6 +457,9 @@ struct NewChatView: View {
 
   private var composer: some View {
     let currentGroups = groups
+    // What the chosen agent offers besides model, mode and effort (Claude's fast mode and
+    // ultracode, …), with this chat's picks. Applied before the first message is sent.
+    let settings = offer?.settings(for: launch) ?? []
     return VStack(alignment: .leading, spacing: 10) {
       if !attachments.isEmpty {
         AttachmentTray(
@@ -500,7 +492,7 @@ struct NewChatView: View {
       .disabled(working)
       ViewThatFits(in: .horizontal) {
         ForEach(ControlsDensity.allCases, id: \.rawValue) { d in
-          controls(d, groups: currentGroups)
+          controls(d, groups: currentGroups, settings: settings)
         }
       }
     }
@@ -512,7 +504,7 @@ struct NewChatView: View {
     }
   }
 
-  private func controls(_ density: ControlsDensity, groups: [UnifiedModelCatalog.Group]) -> some View {
+  private func controls(_ density: ControlsDensity, groups: [UnifiedModelCatalog.Group], settings: [SessionSetting]) -> some View {
     HStack(spacing: 6) {
       UnifiedAttachButton { add($0) }
         .disabled(working)
@@ -566,10 +558,6 @@ struct NewChatView: View {
     }
   }
 
-  /// What the chosen agent offers besides model, mode and effort (Claude's fast mode and
-  /// ultracode, …), with this chat's picks. Applied before the first message is sent.
-  private var settings: [SessionSetting] { offer?.settings(for: launch) ?? [] }
-
   private func pick(_ s: SessionSetting, _ value: String) {
     updateLaunch { $0.setSetting(s.id, value) }
   }
@@ -612,28 +600,14 @@ struct NewChatView: View {
       Menu {
         if !modes.isEmpty {
           Menu {
-            ForEach(modes) { mode in
-              Button {
-                updateLaunch { $0.mode = mode.id == auto ? nil : mode.id }
-              } label: {
-                if mode.id == currentMode { Label(mode.name, systemImage: "checkmark") } else { Text(mode.name) }
-              }
-            }
+            modeChoices(modes, auto: auto, current: currentMode)
           } label: {
             Label("Mode: \(modeName)", systemImage: ComposerView.modeIcon(currentMode ?? ""))
           }
         }
         if !efforts.isEmpty {
           Menu {
-            Button { updateLaunch { $0.effort = nil } } label: {
-              if launch.effort == nil { Label("Default", systemImage: "checkmark") } else { Text("Default") }
-            }
-            Divider()
-            ForEach(efforts, id: \.self) { e in
-              Button { updateLaunch { $0.effort = e } } label: {
-                if launch.effort == e { Label(e.capitalized, systemImage: "checkmark") } else { Text(e.capitalized) }
-              }
-            }
+            effortChoices(efforts)
           } label: {
             Label("Effort: \(launch.effort?.capitalized ?? "Default")", systemImage: "brain")
           }
@@ -674,13 +648,17 @@ struct NewChatView: View {
       let current = launch.mode ?? auto
       let name = offer.modes.first { $0.id == current }?.name ?? "Default mode"
       UnifiedQuietMenu(symbol: ComposerView.modeIcon(current ?? ""), title: name, help: "Permission mode") {
-        ForEach(offer.modes) { mode in
-          Button {
-            updateLaunch { $0.mode = mode.id == auto ? nil : mode.id }
-          } label: {
-            if mode.id == current { Label(mode.name, systemImage: "checkmark") } else { Text(mode.name) }
-          }
-        }
+        modeChoices(offer.modes, auto: auto, current: current)
+      }
+    }
+  }
+
+  @ViewBuilder private func modeChoices(_ modes: [SessionChoice], auto: String?, current: String?) -> some View {
+    ForEach(modes) { mode in
+      Button {
+        updateLaunch { $0.mode = mode.id == auto ? nil : mode.id }
+      } label: {
+        if mode.id == current { Label(mode.name, systemImage: "checkmark") } else { Text(mode.name) }
       }
     }
   }
@@ -689,15 +667,19 @@ struct NewChatView: View {
     let efforts = offer?.efforts(for: launch.model) ?? []
     if !efforts.isEmpty {
       UnifiedQuietMenu(symbol: nil, title: launch.effort?.capitalized ?? "Effort", help: "Effort (the model's default until you pick one)") {
-        Button { updateLaunch { $0.effort = nil } } label: {
-          if launch.effort == nil { Label("Default", systemImage: "checkmark") } else { Text("Default") }
-        }
-        Divider()
-        ForEach(efforts, id: \.self) { e in
-          Button { updateLaunch { $0.effort = e } } label: {
-            if launch.effort == e { Label(e.capitalized, systemImage: "checkmark") } else { Text(e.capitalized) }
-          }
-        }
+        effortChoices(efforts)
+      }
+    }
+  }
+
+  @ViewBuilder private func effortChoices(_ efforts: [String]) -> some View {
+    Button { updateLaunch { $0.effort = nil } } label: {
+      if launch.effort == nil { Label("Default", systemImage: "checkmark") } else { Text("Default") }
+    }
+    Divider()
+    ForEach(efforts, id: \.self) { e in
+      Button { updateLaunch { $0.effort = e } } label: {
+        if launch.effort == e { Label(e.capitalized, systemImage: "checkmark") } else { Text(e.capitalized) }
       }
     }
   }
