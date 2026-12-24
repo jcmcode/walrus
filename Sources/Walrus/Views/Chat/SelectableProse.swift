@@ -31,14 +31,6 @@ enum ProseSegment {
     return out
   }
 
-  /// Content identity of a run, computed once per `MarkdownView` body rather than on
-  /// every sizing pass (it walks every character).
-  static func key(_ run: [MDBlock]) -> Int {
-    var h = Hasher()
-    for block in run { block.combine(into: &h) }
-    return h.finalize()
-  }
-
   /// TextKit ignores spacing before the first paragraph; a heading opening a run gets
   /// the top padding it had as a SwiftUI view.
   static func leadingPadding(_ run: [MDBlock]) -> CGFloat {
@@ -54,25 +46,6 @@ extension MDBlock {
     case .paragraph, .heading, .list: true
     case .quote(let inner): inner.allSatisfy(\.isProse)
     case .code, .table, .rule: false
-    }
-  }
-
-  func combine(into h: inout Hasher) {
-    switch self {
-    case .paragraph(let a): h.combine(0); h.combine(a)
-    case .heading(let level, let a): h.combine(1); h.combine(level); h.combine(a)
-    case .list(let items):
-      h.combine(2)
-      for item in items {
-        h.combine(item.indent); h.combine(item.marker); h.combine(item.text)
-      }
-    case .quote(let inner):
-      h.combine(3)
-      for block in inner { block.combine(into: &h) }
-      h.combine(-3)
-    case .code(let lang, let text, _): h.combine(4); h.combine(lang); h.combine(text)
-    case .table: h.combine(5)
-    case .rule: h.combine(6)
     }
   }
 }
@@ -266,7 +239,8 @@ enum ProseStats {
 /// across rebuilds so a streaming message doesn't drop what the reader is selecting.
 struct SelectableProse: NSViewRepresentable {
   let blocks: [MDBlock]
-  /// `ProseSegment.key(blocks)`.
+  /// Content identity of a run, computed once per `MarkdownView` body rather than on
+  /// every sizing pass (it walks every character).
   let contentKey: Int
   /// The whole message's markdown, for the context menu's "Copy Entire Message".
   var messageText: String?

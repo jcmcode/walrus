@@ -61,7 +61,7 @@ struct ActivityRail: View {
 
       divider
 
-      prStatus(s)
+      prStatus(s, place: place, locked: locked)
 
       Spacer(minLength: 8)
 
@@ -100,8 +100,7 @@ struct ActivityRail: View {
   }
 
   @ViewBuilder
-  private func prStatus(_ s: GitSyncSummary?) -> some View {
-    let place = model.workPlace
+  private func prStatus(_ s: GitSyncSummary?, place: (cwd: String, thread: UUID?)?, locked: Bool) -> some View {
     if let pr = git.pr, git.cwd == place?.cwd {
       RailButton("#\(pr.number)", symbol: "arrow.triangle.pull", help: prHelp(pr), tint: prColor(pr)) {
         if let u = URL(string: pr.url) { NSWorkspace.shared.open(u) }
@@ -128,7 +127,7 @@ struct ActivityRail: View {
         if s?.detached == false { branchMenu.toggle() } else { model.toggleInspector(.diff) }
       }
       // Everything in the branch menu works from the checkout.
-      .disabled(s == nil || (place.map { model.checkoutLocked($0.cwd, thread: $0.thread) } ?? true))
+      .disabled(s == nil || locked)
       .popover(isPresented: $branchMenu, arrowEdge: .leading) {
         BranchLandingMenu(
           branch: s?.branch ?? "", actions: git.branchActions(in: place?.cwd).filter { $0.id != "git-rebase" },
@@ -169,15 +168,14 @@ struct ActivityRail: View {
     return "Changes · \(s.changed) files (\(s.staged) staged, \(s.unstaged) modified, \(s.untracked) new) (⇧⌘D)"
   }
 
-  private func pushHelp(_ s: GitSyncSummary?) -> String {
-    guard let s else { return "Push" }
+  private func pushHelp(_ s: GitSyncSummary) -> String {
     if s.detached { return "Push · detached HEAD" }
     if !s.hasUpstream { return "Publish \(s.branch)" }
     return s.ahead > 0 ? "Push \(s.ahead) commit\(s.ahead == 1 ? "" : "s")" : "Push · up to date"
   }
 
-  private func pullHelp(_ s: GitSyncSummary?) -> String {
-    guard let s, s.hasUpstream else { return "Pull · no upstream" }
+  private func pullHelp(_ s: GitSyncSummary) -> String {
+    guard s.hasUpstream else { return "Pull · no upstream" }
     return s.behind > 0 ? "Pull \(s.behind) commit\(s.behind == 1 ? "" : "s") (fast-forward)" : "Pull · up to date"
   }
 

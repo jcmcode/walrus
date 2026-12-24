@@ -197,12 +197,12 @@ struct ToolRow: View {
   }
 
   var body: some View {
-    if tool.subagent != nil {
-      SubagentCard(tool: tool)  // Agent/Task launches: see Views/Subagents
+    if let info = tool.subagent {
+      SubagentCard(toolID: tool.id, info: info)  // Agent/Task launches: see Views/Subagents
     } else if let childID = WalrusSubagentLink.extractThreadID(from: tool),
       let child = model.threadInfo(for: childID)
     {
-      CrossSubagentCard(thread: child, tool: tool)
+      CrossSubagentCard(thread: child)
     } else {
       row
     }
@@ -321,9 +321,8 @@ private struct ToolRowHeader: View {
 struct PlanCard: View {
   let entries: [PlanEntry]
 
-  private var doneCount: Int { entries.filter { $0.status == "completed" }.count }
-
   var body: some View {
+    let doneCount = entries.count { $0.status == "completed" }
     VStack(alignment: .leading, spacing: 8) {
       HStack(spacing: 6) {
         Image(systemName: "list.bullet.clipboard")
@@ -343,7 +342,7 @@ struct PlanCard: View {
           ZStack(alignment: .leading) {
             Capsule().fill(Theme.raised)
             Capsule().fill(doneCount == entries.count ? Theme.green : Theme.accent)
-              .frame(width: geo.size.width * CGFloat(doneCount) / CGFloat(max(entries.count, 1)))
+              .frame(width: geo.size.width * CGFloat(doneCount) / CGFloat(entries.count))
           }
         }
         .frame(height: 3)
@@ -417,7 +416,7 @@ private struct ApprovalText: View {
   private static let maxLines = 24
 
   var body: some View {
-    let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+    let lines = 1 + text.count(where: \.isNewline)
     let long = lines > Self.maxLines || text.count > 2_000
     VStack(alignment: .leading, spacing: 6) {
       Group {
@@ -453,13 +452,10 @@ struct PermissionCard: View {
     return o?.id == firstAllow?.id ? nil : o
   }
 
-  private var request: CommandRequest? { prompt.tool.flatMap(CommandRequest.init) }
-
   /// Agents title a request with the command itself, cut to fit. The whole command is right
   /// below, so the title only says what is being asked.
-  private var title: String {
-    guard let tool = prompt.tool else { return "Permission requested" }
-    return request == nil ? tool.title : "Run this command?"
+  private func title(for request: CommandRequest?) -> String {
+    request == nil ? prompt.tool?.title ?? "Permission requested" : "Run this command?"
   }
 
   private func content(besides request: CommandRequest) -> ToolInfo? {
@@ -473,14 +469,14 @@ struct PermissionCard: View {
   }
 
   var body: some View {
-    let request = request
+    let request = prompt.tool.flatMap(CommandRequest.init)
     HStack(spacing: 0) {
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 8) {
           Image(systemName: toolIcon(prompt.tool?.kind))
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(Theme.amber)
-          Text(title)
+          Text(title(for: request))
             .font(Theme.ui(12.5, .semibold))
             .foregroundStyle(Theme.text)
             .lineLimit(2)

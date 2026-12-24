@@ -41,7 +41,7 @@ struct ComposerTextView: NSViewRepresentable {
   /// The draft revision `text` belongs to, and where the view reports what it installed.
   var revision = 0
   var sync: ComposerEditorSync?
-  var maxLines = 12
+  private static let maxLines: CGFloat = 12
   /// Gets the key and its modifiers (only ⇧⌃⌥⌘); returns true if it consumed the key.
   var onKey: (ComposerKey, NSEvent.ModifierFlags) -> Bool
   var onAttach: (DroppedContent) -> Void
@@ -91,11 +91,10 @@ struct ComposerTextView: NSViewRepresentable {
 
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     let coordinator = context.coordinator
-    var needsLayout = coordinator.parent.maxLines != maxLines
     coordinator.parent = self
     coordinator.covered = context.environment.workspaceCovered
     guard let tv = scroll.documentView as? ComposerNSTextView else { return }
-    if coordinator.applyStyleIfNeeded(tv) { needsLayout = true }
+    var needsLayout = coordinator.applyStyleIfNeeded(tv)
     if tv.isEditable != isEnabled {
       tv.isEditable = isEnabled
       tv.isSelectable = isEnabled
@@ -196,7 +195,7 @@ struct ComposerTextView: NSViewRepresentable {
       lm.ensureLayout(for: tc)
       let line = lm.defaultLineHeight(for: tv.font ?? ComposerTextView.nsFont()) + 2
       let used = max(lm.usedRect(for: tc).height, line)
-      let h = ceil(min(used, line * CGFloat(parent.maxLines)))
+      let h = ceil(min(used, line * ComposerTextView.maxLines))
       if pendingHeight != nil {
         pendingHeight = h
         return
@@ -450,7 +449,7 @@ final class ComposerNSTextView: NSTextView {
 
   override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
     guard isEditable else { return false }
-    return interceptingDrag ? true : super.prepareForDragOperation(sender)
+    return interceptingDrag || super.prepareForDragOperation(sender)
   }
 
   override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {

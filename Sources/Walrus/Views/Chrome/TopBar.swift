@@ -69,7 +69,7 @@ struct TopBar: View {
         }
         .frame(height: Theme.topBarHeight)
 
-        if !collapsedSearch, let w = layout.searchWidth {
+        if let w = layout.searchWidth {
           SearchField()
             .frame(width: w)
             .position(x: layout.searchCenterX, y: Theme.topBarHeight / 2)
@@ -323,7 +323,7 @@ struct ThreadTitleCluster: View {
   let session: ThreadSession?
   var branch: String?
   @State private var switching = false
-  var room: CGFloat = .infinity
+  let room: CGFloat
 
   var body: some View {
     let showModel = room >= 470
@@ -367,7 +367,7 @@ struct ThreadTitleCluster: View {
   }
 
   private func agentBadge(showModel: Bool) -> some View {
-    let name = model.config.agent(thread.agent)?.name ?? thread.agent
+    let name = model.agentName(thread.agent)
     let modelName = session.flatMap { s in
       s.currentModel.map { m in s.models.first { $0.id == m }?.name ?? m }
     }

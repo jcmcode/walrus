@@ -23,7 +23,7 @@ private enum IslandPalette {
 }
 
 struct IslandView: View {
-  @Bindable var island: ActivityIslandController
+  let island: ActivityIslandController
   var previewLayout: IslandLayout?
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @FocusState private var editing: Bool
@@ -137,7 +137,7 @@ struct IslandView: View {
   }
 
   private var primaryWorkingRow: IslandActivity.Row? {
-    activity.rows.first { $0.phase == .working || $0.phase == .starting }
+    activity.rows.first { $0.phase.isBusy }
   }
 
   private var signal: (symbol: String, tint: Color) {
@@ -358,7 +358,7 @@ struct IslandView: View {
         }
         .help(deny.name)
       }
-      if prompt == nil || (actions?.allow == nil && actions?.deny == nil) {
+      if actions?.allow == nil && actions?.deny == nil {
         Button { island.expand() } label: {
           Text("Review")
             .font(Theme.ui(11, .semibold))
@@ -491,7 +491,6 @@ struct IslandView: View {
     let summary = IslandActivity.permissionSummary(prompt)
     let firstAllowID = prompt?.options.first(where: { $0.kind == "allow_once" })?.id
       ?? prompt?.options.first(where: { $0.kind.hasPrefix("allow") })?.id
-    let partitioned = prompt.map { IslandActivity.partitionOptions($0.options, maxInline: 3) }
 
     return VStack(alignment: .leading, spacing: 7) {
       HStack(spacing: 8) {
@@ -521,7 +520,8 @@ struct IslandView: View {
       }
 
       HStack(spacing: 6) {
-        if let prompt, let partitioned, (!partitioned.inline.isEmpty || !partitioned.overflow.isEmpty) {
+        if let prompt, !prompt.options.isEmpty {
+          let partitioned = IslandActivity.partitionOptions(prompt.options)
           ViewThatFits(in: .horizontal) {
             HStack(spacing: 6) {
               ForEach(partitioned.inline, id: \.option.id) { item in
@@ -613,7 +613,7 @@ struct IslandView: View {
 
   private func composer(_ row: IslandActivity.Row) -> some View {
     let draft = Binding(get: { island.drafts[row.id, default: ""] }, set: { island.drafts[row.id] = $0 })
-    let queue = row.phase == .working || row.phase == .starting
+    let queue = row.phase.isBusy
     let fieldShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
 
     return VStack(alignment: .leading, spacing: 10) {
@@ -704,7 +704,6 @@ private struct IslandStandardRowView: View {
     let detail = (session?.summary ?? TranscriptSummary()).islandDetail(phase: row.phase)
     let queuedCount = session?.queued.count ?? 0
     let isWorking = row.phase == .working
-    let isBusy = row.phase == .working || row.phase == .starting
 
     HStack(spacing: 6) {
       Button { island.open(row) } label: {
@@ -763,7 +762,7 @@ private struct IslandStandardRowView: View {
             .contentShape(Circle())
         }
         .accessibilityLabel("Message \(row.thread.title)")
-        .help(isBusy ? "Queue a follow-up" : "Send a message")
+        .help(row.phase.isBusy ? "Queue a follow-up" : "Send a message")
       }
     }
     .buttonStyle(IslandPressStyle())
@@ -801,13 +800,12 @@ private func islandRowTitle(_ thread: ThreadInfo, project: Project?, size: CGFlo
 
 private struct IslandAgentLogo: View {
   let agent: String
-  var size: CGFloat = 14
-  var monochrome: Color = IslandPalette.ink
+  let size: CGFloat
 
   var body: some View {
     let tint: Color? = switch agent {
     case "claude", "agy": nil
-    default: monochrome
+    default: IslandPalette.ink
     }
     AgentLogo(agent: agent, size: size, color: tint)
   }
@@ -947,7 +945,7 @@ private struct IslandWingLayout: Layout {
   let fraction: CGFloat
 
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+    proposal.replacingUnspecifiedDimensions(by: .zero)
   }
 
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -988,8 +986,8 @@ private struct IslandOutline: Shape {
   var headerHeight: CGFloat
 
   func path(in rect: CGRect) -> Path {
-    let progress = islandSmoothstep((rect.height - headerHeight) / 36)
     guard notched else {
+      let progress = islandSmoothstep((rect.height - headerHeight) / 36)
       let compactRadius = min(rect.height / 2, 16)
       let radius = min(rect.height / 2, rect.width / 2, compactRadius + (22 - compactRadius) * progress)
       return RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: rect)
@@ -1046,6 +1044,8 @@ private struct IslandPressStyle: ButtonStyle {
 }
 
 private extension IslandActivity.Phase {
+  var isBusy: Bool { self == .working || self == .starting }
+
   var label: String {
     switch self {
     case .needsInput: return "Needs input"

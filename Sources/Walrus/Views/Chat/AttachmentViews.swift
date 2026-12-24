@@ -42,7 +42,7 @@ enum Thumbnails {
 /// it decodes or if the file is gone.
 struct AttachmentThumbnail: View {
   let path: String
-  var maxPixel = 256
+  let maxPixel: Int
   @State private var image: NSImage?
 
   var body: some View {
@@ -337,7 +337,9 @@ private struct AttachmentDropZone: ViewModifier {
 
   func body(content: Content) -> some View {
     content
-      .onGeometryChange(for: CGPoint.self) { $0.frame(in: .named(PaneDropTarget.space)).origin } action: {
+      .onGeometryChange(for: CGPoint.self) { [space = PaneDropTarget.space] proxy in
+        proxy.frame(in: .named(space)).origin
+      } action: {
         if origin != $0 { origin = $0 }
       }
       .onDrop(

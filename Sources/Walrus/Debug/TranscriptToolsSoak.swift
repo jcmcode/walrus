@@ -29,7 +29,7 @@ enum TranscriptToolsSoak {
       scrolling.visibleOffset(
         ofRow: rows[index].id, in: TranscriptNavigation.location(of: index, rowCount: rows.count).page)
     }
-    func top() -> Int? { scrolling.topRow(in: rows.map(\.id))?.index }
+    func top() -> Int? { scrolling.topRow(in: rows)?.index }
 
     // Previous prompt, from the latest output back across several pages.
     scrolling.jumpToLatest()

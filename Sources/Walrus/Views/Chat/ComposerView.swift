@@ -6,7 +6,7 @@ import WalrusCore
 struct ComposerView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.workspaceCovered) private var covered
-  @Bindable var session: ThreadSession
+  let session: ThreadSession
   @State private var text = ""
   @State private var popupIndex = 0
   @State private var searchResults = FileSearch.Results()
@@ -90,8 +90,6 @@ struct ComposerView: View {
     return searchResults.matches(for: fileSearch).map(\.path)
   }
 
-  private var hasPopup: Bool { !slashMatches.isEmpty || !fileMatches.isEmpty }
-
   private var awaitingMention: Bool {
     guard mentionQuery != nil else { return false }
     // A failed listing leaves the index nil for good; waiting on it would swallow Enter and Tab.
@@ -104,7 +102,6 @@ struct ComposerView: View {
     guard mentionQuery != nil, model.fileIndex[session.thread.cwd] == nil else { return nil }
     return model.fileIndexErrors[session.thread.cwd]
   }
-  private var popupCount: Int { !slashMatches.isEmpty ? min(slashMatches.count, 8) : fileMatches.count }
 
   var body: some View {
     let unifiedGroups = unified ? model.unifiedModelGroups(live: session) : []
@@ -484,23 +481,14 @@ struct ComposerView: View {
     case tiny  // model inline; mode + the rest in overflow
   }
 
-  private func isPrimary(_ s: SessionSetting) -> Bool { s.category == "thought_level" }
-
-  private func inlineSettings(_ d: Density) -> [SessionSetting] {
+  private func settings(_ d: Density) -> (inline: [SessionSetting], overflow: [SessionSetting]) {
+    let items = session.settings
     switch d {
-    case .full: return session.settings
-    case .toggles: return session.settings.filter { isPrimary($0) || $0.isToggle }
-    case .compact: return session.settings.filter(isPrimary)
-    case .minimal, .iconMode, .tiny: return []
-    }
-  }
-
-  private func overflowSettings(_ d: Density) -> [SessionSetting] {
-    switch d {
-    case .full: return []
-    case .toggles: return session.settings.filter { !isPrimary($0) && !$0.isToggle }
-    case .compact: return session.settings.filter { !isPrimary($0) }
-    case .minimal, .iconMode, .tiny: return session.settings
+    case .full: return (items, [])
+    case .minimal, .iconMode, .tiny: return ([], items)
+    case .toggles, .compact:
+      func inline(_ s: SessionSetting) -> Bool { s.category == "thought_level" || (d == .toggles && s.isToggle) }
+      return (items.filter(inline), items.filter { !inline($0) })
     }
   }
 
@@ -522,8 +510,8 @@ struct ComposerView: View {
       if !session.modes.isEmpty && d != .tiny {
         modePill(iconOnly: d == .iconMode)
       }
-      ForEach(inlineSettings(d)) { s in settingControl(s) }
-      let extra = overflowSettings(d)
+      let (inline, extra) = settings(d)
+      ForEach(inline) { s in settingControl(s) }
       let modeInOverflow = d == .tiny && !session.modes.isEmpty
       if !extra.isEmpty || modeInOverflow {
         overflowMenu(extra, includeMode: modeInOverflow)
@@ -610,7 +598,7 @@ struct ComposerView: View {
             choiceButtons(s.choices, s.current) { session.setSetting(s.id, value: $0) }
           } label: {
             Label(
-              "\(Self.settingPrefix(s) ?? s.name): \(s.choices.first { $0.id == s.current }?.name ?? "—")",
+              "\(Self.settingPrefix(s)): \(s.choices.first { $0.id == s.current }?.name ?? "—")",
               systemImage: Self.categoryIcon(s))
           }
         }
@@ -694,8 +682,8 @@ struct ComposerView: View {
     .help((detail.map { $0 + "\n" } ?? "") + (iconOnly ? "\(title): \(value)" : title))
   }
 
-  /// "Effort" for thought-level options, else nil (the value alone is clear, e.g. model).
-  static func settingPrefix(_ s: SessionSetting) -> String? {
+  /// Use the short effort label for thought-level options, and the setting name for the rest.
+  private static func settingPrefix(_ s: SessionSetting) -> String {
     if s.category == "thought_level" {
       let n = s.name.lowercased()
       return n.contains("effort") ? "Effort" : (n.contains("thought") ? "Thinking" : s.name)
@@ -802,26 +790,15 @@ struct ComposerView: View {
         return true
       }
       return false
-    case .up:
+    case .up, .down:
       if modifiers == .command {
-        stepHistory(older: true)
+        stepHistory(older: key == .up)
         return true
       }
-      if plain, hasPopup {
-        popupIndex = max(0, popupIndex - 1)
-        return true
-      }
-      return false
-    case .down:
-      if modifiers == .command {
-        stepHistory(older: false)
-        return true
-      }
-      if plain, hasPopup {
-        popupIndex = min(max(0, popupCount - 1), popupIndex + 1)
-        return true
-      }
-      return false
+      let count = slashes.isEmpty ? files.count : min(slashes.count, 8)
+      guard plain, count > 0 else { return false }
+      popupIndex = key == .up ? max(0, popupIndex - 1) : min(count - 1, popupIndex + 1)
+      return true
     case .backtab:
       return false
     case .deleteBackward:
@@ -890,16 +867,10 @@ private struct PillChrome: ViewModifier {
   }
 }
 
-extension String {
-  fileprivate func trimmingPrefix(_ p: String) -> String {
-    hasPrefix(p) ? String(dropFirst(p.count)) : self
-  }
-}
-
 struct ContextRing: View {
   let percent: Double
-  var used: Int? = nil
-  var size: Int? = nil
+  let used: Int?
+  let size: Int?
 
   private var ringColor: Color {
     if percent >= 90 { return Theme.red }

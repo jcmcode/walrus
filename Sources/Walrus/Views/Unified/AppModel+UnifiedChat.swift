@@ -74,14 +74,14 @@ extension AppModel {
     text: String, attachments: [Attachment], existing: [String], fallbackID: String
   ) -> String {
     if let firstLine = text
-      .split(whereSeparator: \.isNewline)
+      .split(whereSeparator: \.isNewline).lazy
       .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
       .first(where: { !$0.isEmpty }),
       let derived = NewThreadBranch.derived(from: firstLine, existing: existing)
     {
       return derived
     }
-    if let firstAttachment = attachments
+    if let firstAttachment = attachments.lazy
       .map({ $0.name.trimmingCharacters(in: .whitespacesAndNewlines) })
       .first(where: { !$0.isEmpty }),
       let derived = NewThreadBranch.derived(from: firstAttachment, existing: existing)
@@ -93,7 +93,7 @@ extension AppModel {
 
   /// Every available agent with its known models; `live` contributes its session's own
   /// list (the freshest) for its agent.
-  func unifiedModelGroups(live: ThreadSession? = nil) -> [UnifiedModelCatalog.Group] {
+  func unifiedModelGroups(live: ThreadSession?) -> [UnifiedModelCatalog.Group] {
     // The live session's name, connection and current model: a thread whose agent was
     // turned off still lists itself, a session that hasn't connected yet shows the agent's
     // last advertised models, and an unlisted current model still gets a checked row.
@@ -153,12 +153,14 @@ extension AppModel {
     newChatDrafts[projectID] = nil
     let taken = takeNewChatAttachments(for: projectID)
     let ownedPaths = Set(attachments.map(\.path))
-    let leftover = taken.filter { !ownedPaths.contains($0.path) }
-    if !leftover.isEmpty {
+    discardUnreferenced(taken.filter { !ownedPaths.contains($0.path) })
+
+    func discardUnreferenced(_ files: [Attachment]) {
+      guard !files.isEmpty else { return }
       let referenced = Set(
         newChatAttachments.values.flatMap { $0.map(\.path) }
           + draftAttachments.values.flatMap { $0.map(\.path) })
-      let toDiscard = leftover.filter { !referenced.contains($0.path) }
+      let toDiscard = files.filter { !referenced.contains($0.path) }
       if !toDiscard.isEmpty {
         Task.detached(priority: .utility) { for a in toDiscard { AttachmentStaging.discard(a) } }
       }
@@ -171,14 +173,8 @@ extension AppModel {
       if stillExists && !hasNewerDraft {
         if !text.isEmpty { newChatDrafts[projectID] = text }
         if !attachments.isEmpty { newChatAttachments[projectID] = attachments }
-      } else if !attachments.isEmpty {
-        let referenced = Set(
-          newChatAttachments.values.flatMap { $0.map(\.path) }
-            + draftAttachments.values.flatMap { $0.map(\.path) })
-        let toDiscard = attachments.filter { !referenced.contains($0.path) }
-        if !toDiscard.isEmpty {
-          Task.detached(priority: .utility) { for a in toDiscard { AttachmentStaging.discard(a) } }
-        }
+      } else {
+        discardUnreferenced(attachments)
       }
       if !isShowingNewChat(for: projectID) {
         postNotification(AppNotification(
@@ -246,7 +242,13 @@ extension AppModel {
     // The agent can be turned off (or the session host lost) while files were checked or the
     // worktree cut. Its thread is still made, with the message left in its composer under
     // the "agent unavailable" banner: sent now, a disabled session would drop it.
-    if !resolvedSpec(agent).enabled {
+    let enabled = resolvedSpec(agent).enabled
+    if enabled && attachments.isEmpty {
+      thread = startThread(
+        in: currentProject, agent: agent, cwd: checkout?.path, branch: checkout?.branch, isWorktree: checkout != nil,
+        firstMessage: text, launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: checkout?.token,
+        select: stillHere)
+    } else {
       thread = createThread(
         in: currentProject, agent: agent, cwd: checkout?.path, branch: checkout?.branch, isWorktree: checkout != nil,
         launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: checkout?.token,
@@ -254,21 +256,8 @@ extension AppModel {
       drafts[thread.id] = text.isEmpty ? nil : text
       if !attachments.isEmpty { setComposerAttachments(attachments, for: thread.id) }
       draftRestores[thread.id, default: 0] += 1
-    } else if attachments.isEmpty {
-      thread = startThread(
-        in: currentProject, agent: agent, cwd: checkout?.path, branch: checkout?.branch, isWorktree: checkout != nil,
-        firstMessage: text, launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: checkout?.token,
-        select: stillHere)
-    } else {
       // Attachments go through the composer's own send, which records the submission like any other prompt.
-      thread = createThread(
-        in: currentProject, agent: agent, cwd: checkout?.path, branch: checkout?.branch, isWorktree: checkout != nil,
-        launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: checkout?.token,
-        select: stillHere)
-      drafts[thread.id] = text.isEmpty ? nil : text
-      setComposerAttachments(attachments, for: thread.id)
-      draftRestores[thread.id, default: 0] += 1
-      submitComposerDraft(text, in: session(for: thread, cachedItems: []))
+      if enabled { submitComposerDraft(text, in: session(for: thread, cachedItems: [])) }
     }
     // A chat started here is a unified chat from its first frame on: the thread view reads
     // this in the same update that shows it.

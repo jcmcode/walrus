@@ -90,7 +90,7 @@ final class TranscriptCommands {
   /// with Return while it is highlighted, always means GitHub.
   func stepBackIfFinding(_ model: AppModel) -> Bool {
     guard let event = NSApp.currentEvent, Self.isFindPreviousKey(event) else { return false }
-    if Self.noteEditor(findBarOnly: true) != nil { return Self.noteFinder(.previousMatch) }
+    if Self.noteFinder(.previousMatch, findBarOnly: true) { return true }
     guard let controller = active(model), controller.find.open else { return false }
     controller.step(-1)
     return true
@@ -111,7 +111,7 @@ final class TranscriptCommands {
 
   /// A note or scratch editor in the key window has the keyboard, in its text or in the
   /// find bar AppKit put above it (whose field is then the first responder).
-  private static func noteEditor(findBarOnly: Bool = false) -> ScratchTextView? {
+  private static func noteEditor(findBarOnly: Bool) -> ScratchTextView? {
     let responder = NSApp.keyWindow?.firstResponder
     if let editor = responder as? ScratchTextView {
       return !findBarOnly || editor.enclosingScrollView?.isFindBarVisible == true ? editor : nil
@@ -126,8 +126,8 @@ final class TranscriptCommands {
     return nil
   }
 
-  private static func noteFinder(_ action: NSTextFinder.Action) -> Bool {
-    guard let editor = noteEditor() else { return false }
+  private static func noteFinder(_ action: NSTextFinder.Action, findBarOnly: Bool = false) -> Bool {
+    guard let editor = noteEditor(findBarOnly: findBarOnly) else { return false }
     let item = NSMenuItem()
     item.tag = action.rawValue
     editor.performTextFinderAction(item)
@@ -174,7 +174,7 @@ final class TranscriptController {
   /// The row the reader is on. Under an open find bar that is the row below the bar,
   /// which is where `reveal` puts one.
   func topRow() -> (index: Int, aligned: Bool)? {
-    scrolling?.topRow(in: rows.map(\.id), margin: find.open ? Self.findBarHeight : 0)
+    scrolling?.topRow(in: rows, margin: find.open ? Self.findBarHeight : 0)
   }
 
   func jumpToPrompt(_ direction: TranscriptNavigation.Direction) {
@@ -398,7 +398,7 @@ extension View {
   /// Tints a transcript row that matches the find query and opens a collapsed tool row
   /// when the current match is inside it. A background, so the row's own body and its
   /// text views are left alone.
-  func transcriptFindMark(_ find: TranscriptFind?, row id: String, disclosures: TranscriptDisclosures?) -> some View {
+  func transcriptFindMark(_ find: TranscriptFind?, row id: String, disclosures: TranscriptDisclosures) -> some View {
     background { if let find { RowFindTint(find: find, mark: find.mark(for: id), id: id, disclosures: disclosures) } }
   }
 }
@@ -407,7 +407,7 @@ private struct RowFindTint: View {
   let find: TranscriptFind
   let mark: RowFindMark
   let id: String
-  let disclosures: TranscriptDisclosures?
+  let disclosures: TranscriptDisclosures
 
   var body: some View {
     let state = mark.state
@@ -424,7 +424,7 @@ private struct RowFindTint: View {
     .padding(.horizontal, -10).padding(.vertical, -4)
     .allowsHitTesting(false)
     .onChange(of: state == .current(expand: true), initial: true) { _, expand in
-      if let disclosures { find.disclose(id, disclosures[id], expand: expand) }
+      find.disclose(id, disclosures[id], expand: expand)
     }
   }
 }
@@ -514,11 +514,11 @@ struct TranscriptFindBar: View {
         .foregroundStyle(Theme.textMuted)
         .monospacedDigit()
         .fixedSize()
-      button("chevron.up", help: "Previous match (⇧⏎)") { controller.step(-1) }
+      transcriptButton("chevron.up", help: "Previous match (⇧⏎)") { controller.step(-1) }
         .disabled(find.matches.isEmpty)
-      button("chevron.down", help: "Next match (⏎)") { controller.step(1) }
+      transcriptButton("chevron.down", help: "Next match (⏎)") { controller.step(1) }
         .disabled(find.matches.isEmpty)
-      button("xmark", help: "Close (⎋)", action: close)
+      transcriptButton("xmark", help: "Close (⎋)", action: close)
     }
     .padding(.horizontal, 9)
     .frame(width: 330, height: 30)
@@ -543,18 +543,6 @@ struct TranscriptFindBar: View {
     if find.matches.isEmpty { return find.searching ? "…" : "No matches" }
     guard let current = find.current else { return "\(find.matches.count) found" }
     return "\(current + 1) of \(find.matches.count)"
-  }
-
-  private func button(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 9.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 18, height: 18)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .help(help)
   }
 }
 
