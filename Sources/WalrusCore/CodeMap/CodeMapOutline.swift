@@ -11,6 +11,10 @@ package struct CodeMapOutline: Sendable {
       case type(Int)
       /// A function with those only it uses.
       case helpers(Int)
+      /// Constants and variables of a crowded screen.
+      case values
+      /// A function with some that stand by it in the file (`CodeMapCrowd`).
+      case together(Int)
     }
 
     var kind: Kind
@@ -43,6 +47,9 @@ package struct CodeMapOutline: Sendable {
 
   /// By file. Only the ones that need it.
   private(set) var files: [Int: Part] = [:]
+  /// The boxes of the screens that had too many, by file and path, and the parts made for them.
+  private var crowds: [Int: [[String]: [Content]]] = [:]
+  private var made: [Int: [[String]: Part]] = [:]
 
   package init() {}
 
@@ -51,7 +58,22 @@ package struct CodeMapOutline: Sendable {
   package init(_ map: CodeMap, text: (String) -> String?) {
     for f in map.files.indices where map.boxed(in: f).count > CodeMapScope.mostTogether {
       var builder = Builder(map: map, marks: text(map.files[f].path).map(Self.marks) ?? [])
-      files[f] = builder.file(f)
+      let whole = builder.file(f)
+      files[f] = whole
+      var open = [whole]
+      while let part = open.popLast() {
+        var boxes = boxes(in: part, of: f)
+        if boxes.count > CodeMapScope.mostTogether, part.symbols.count > CodeMapScope.mostTogether {
+          boxes = CodeMapCrowd(map, boxes).boxes(part.path)
+          crowds[f, default: [:]][part.path] = boxes
+        }
+        for case .part(let inner) in boxes {
+          switch inner.kind {
+          case .values, .together: made[f, default: [:]][inner.path] = inner
+          default: open.append(inner)
+          }
+        }
+      }
     }
   }
 
@@ -73,6 +95,7 @@ package struct CodeMapOutline: Sendable {
   /// The part at a path, or nil when the file no longer has it.
   func part(_ path: [String], in file: Int) -> Part? {
     guard let whole = files[file] else { return nil }
+    if let part = made[file]?[path] { return part }
     func find(_ part: Part) -> Part? {
       if part.path == path { return part }
       for case .part(let inner) in part.contents where path.starts(with: inner.path) {
@@ -85,7 +108,8 @@ package struct CodeMapOutline: Sendable {
 
   /// The boxes to show for a part. One that fits on a screen shows its functions, like a small
   /// file; a bigger one its parts.
-  func boxes(in part: Part) -> [Content] {
+  func boxes(in part: Part, of file: Int) -> [Content] {
+    if let boxes = crowds[file]?[part.path] { return boxes }
     guard part.symbols.count > CodeMapScope.mostTogether else { return part.symbols.map { .symbol($0) } }
     var out = part.contents
     // A file that is one class says nothing as one box, and a section of one or two is no part.
