@@ -17,6 +17,8 @@ struct CodeToken: Sendable {
   var startsLine: Bool
   /// Whitespace before it: tells `a ? .b` from `a?.b`.
   var spaced: Bool
+  /// How many tokens of the same string follow a Swift string: what it interpolates.
+  var inside: Int32 = 0
 
   func `is`(_ mark: String) -> Bool { kind == .mark && text == mark }
   func isWord(_ word: String) -> Bool { kind == .word && text == word }
@@ -212,6 +214,8 @@ struct CodeLexer {
     guard at(hashes) == 34 else { return false }
     let long = at(hashes + 1) == 34 && at(hashes + 2) == 34
     let quotes = long ? 3 : 1
+    let first = out.count
+    var last: Int?
     emit(.string, "")
     skip(hashes + quotes)
     while i < source.count {
@@ -224,6 +228,7 @@ struct CodeLexer {
           skip(2 + hashes)
           run(until: 41)
           skip(1)
+          last = out.count
           emit(.string, "")
         } else {
           skip(2 + hashes)
@@ -233,6 +238,7 @@ struct CodeLexer {
       if at() == 10, !long { break }
       step()
     }
+    if let last { out[first].inside = Int32(clamping: last - first) }
     return true
   }
 

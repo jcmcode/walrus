@@ -26,6 +26,8 @@ struct ScannedFile: Sendable {
   var lines = 0
   /// How many locals its symbols have between them.
   var locals = 0
+  /// The generic functions declared inside others.
+  var generic: [String] = []
   /// Has `#Preview { … }`: code outside any declaration that doesn't make the file a program.
   var previews = false
 }
@@ -56,6 +58,11 @@ struct ScannedSymbol: Sendable {
   var isStatic = false
   /// Has an `init` where it is declared, so none is made from its properties.
   var hasInit = false
+  /// `override`: whoever is asked for it can be any of what the superclass is.
+  var overrides = false
+  /// `throws`, and `throws(Foo)`.
+  var canThrow = false
+  var error: TypeName?
 }
 
 struct ScannedParameter: Sendable {
@@ -84,6 +91,8 @@ struct ScannedLocal: Sendable {
   var symbol: Int?
   /// What a function declared inside another takes.
   var parameters: [ScannedParameter]?
+  /// `T` of a function declared inside another.
+  var generics: [String] = []
   /// `guard let name else`: what had the name before, so using it is using that.
   var same = false
   /// The one of the same name around it, by its place in the list. Looking outward hops along
@@ -99,6 +108,8 @@ indirect enum TypeName: Sendable, Equatable {
   }
   /// `Outer.Inner` has both.
   case named(String, outer: String?)
+  /// `Preview<Zone>`, a type of the repository's or somebody else's.
+  case generic(TypeName, [TypeName?])
   case list(TypeName?)
   case map(TypeName?, TypeName?)
   /// A tuple, or an object type's fields.
@@ -114,6 +125,8 @@ struct ChainPart: Sendable {
   /// Empty when it isn't a name: a literal, `(a + b)`.
   var name: String
   var call = false
+  /// Which token it is, to find what it is called with. Negative when that isn't one.
+  var at: Int32 = -1
   var value: ChainValue?
   /// The labels it is called with, where overloads can return different things.
   var labels: [String]?
@@ -126,6 +139,9 @@ struct ChainPart: Sendable {
   }
   /// One of them, by a `for` loop. A dictionary's are pairs.
   static let each = ChainPart(name: "[for]")
+  /// The same of what a list written out stands for, which can be a type of its own.
+  static let written = ChainPart(name: "[list]")
+  static let pairing = ChainPart(name: "[map]")
   static func typed(_ type: TypeName) -> ChainPart { ChainPart(name: "", value: .type(type)) }
 }
 
@@ -137,6 +153,8 @@ indirect enum ChainValue: Sendable {
   case of(ScannedValue)
   /// A list written out, by its first.
   case items(ScannedValue)
+  /// A dictionary written out, by its first key and value.
+  case pairs(ScannedValue, ScannedValue)
   /// An object written out: `{ store, save: disk.save }`.
   case object([(name: String, value: ScannedValue)])
   /// What the closure given to this call returns.
@@ -158,6 +176,16 @@ indirect enum ChainValue: Sendable {
   /// The same for what it is set to or compared with, and for what the function returns.
   case like(ScannedValue)
   case returned
+  /// What a closure given there has to return.
+  case yields(ClosureParameter)
+  /// The same for `list.map { … }`, where the whole call is known to be something.
+  case mapped(ScannedValue, of: ScannedValue, flat: Bool)
+  /// `a ?? b` is what `a` is, or `b` where nothing says that.
+  case either(ScannedValue, ScannedValue)
+  /// A closure given to a call, by what it returns.
+  case closure(ScannedValue)
+  /// What a `catch` is given, by everything its `do` tries.
+  case thrown([ScannedValue])
 }
 
 struct ClosureParameter: Sendable {
@@ -193,7 +221,8 @@ struct ScannedReference: Sendable {
   var at: Int
   /// The labels it is called with.
   var labels: [String]?
-  /// What it is called with first, which tells overloads with the same labels apart.
+  /// What it is called with first, which tells overloads with the same labels apart. With no
+  /// labels, what a function given by its name will be.
   var first: ScannedValue?
   /// And with after that, where it has a label. For `change { … }` what the closure returns.
   var others: [(label: String, value: ScannedValue)] = []
@@ -201,6 +230,17 @@ struct ScannedReference: Sendable {
   var sets = false
   /// `rows.count == 3`: compared or asked for more, which a function that isn't called can't be.
   var isValue = false
+
+  /// Where the call whose name is the token `at` is among a file's mentions, which are in the
+  /// order they are read.
+  static func index(at: Int, in all: [ScannedReference]) -> Int? {
+    var low = 0, high = all.count
+    while low < high {
+      let middle = (low + high) / 2
+      if all[middle].at < at { low = middle + 1 } else { high = middle }
+    }
+    return low < all.count && all[low].at == at && (all[low].labels != nil || all[low].first != nil) ? low : nil
+  }
 }
 
 struct ScriptImport: Sendable {
@@ -251,8 +291,15 @@ struct ScanState {
     var chain: [ChainPart]?
     /// Where its `{` is.
     var open = -1
+    /// Where the first statement starts, past the names a closure is given.
+    var body = -1
     /// What a `switch` is on.
     var subject: ScannedValue?
+    /// Where the `case` being read ends, and what is declared in it with it.
+    var caseEnd: Int?
+    var isSwitch = false
+    /// What the `.name` a closure returns is a member of.
+    var expects: ChainValue?
     /// A closure that hasn't named what it is given: what `$0` is, but for its number.
     var given: ClosureParameter?
     /// Set for a function's body.
@@ -300,9 +347,11 @@ struct ScanState {
     scopes = [Scope(symbol: 0, declares: true)]
   }
 
-  var owner: Int { initializing?.symbol ?? scopes.last?.symbol ?? 0 }
+  var owner: Int { initializing?.symbol ?? (scopes.isEmpty ? 0 : scopes[scopes.count - 1].symbol) }
+  /// Where the innermost scope opens. By its place, as `scopes.last` copies all there is of it.
+  var opened: Int { scopes.isEmpty ? -1 : scopes[scopes.count - 1].open }
   /// Declarations read now belong to a type or the file.
-  var declares: Bool { initializing == nil && chains.isEmpty && (scopes.last?.declares ?? true) }
+  var declares: Bool { initializing == nil && chains.isEmpty && (scopes.isEmpty || scopes[scopes.count - 1].declares) }
 
   static let end = CodeToken(kind: .end, text: "", line: 0, startsLine: true, spaced: true)
 
@@ -320,6 +369,9 @@ struct ScanState {
   /// Stands among a call's labels for each closure that comes after its brackets.
   static let trailing = "{"
 
+  /// The labels of a function that is called by whom it is given to: `rows.map(Row.title)`.
+  static let byName = ["("]
+
   /// The chain as a call.
   static func called(_ chain: [ChainPart], _ value: ChainValue? = nil, labels: [String]? = nil) -> [ChainPart] {
     var chain = chain
@@ -336,7 +388,10 @@ struct ScanState {
   ]
 
   /// The end of the innermost block, where what is declared in it stops being visible.
-  var blockEnd: Int { scopes.last.map { $0.open < 0 ? Int.max : closing($0.open) } ?? .max }
+  var blockEnd: Int {
+    if !scopes.isEmpty, let end = scopes[scopes.count - 1].caseEnd { return end }
+    return opened < 0 ? .max : closing(opened)
+  }
 
   /// The index after `<…>` at `i`, or `i` when it isn't a list of types.
   func closingAngle(_ i: Int) -> Int {
