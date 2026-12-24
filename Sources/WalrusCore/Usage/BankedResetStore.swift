@@ -63,10 +63,6 @@ public final class BankedResetStore {
 
   public func state(for agent: String) -> State { states[agent] ?? .idle }
 
-  public var loaded: [String: BankedResets] {
-    states.compactMapValues { if case .loaded(let r) = $0 { return r } else { return nil } }
-  }
-
   /// Read `agent`'s resets unless a read or a spend is in flight, or the last read is
   /// recent enough.
   public func refresh(_ agent: String, force: Bool = false) async {
