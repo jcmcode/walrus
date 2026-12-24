@@ -333,6 +333,7 @@ runSuites([
   ("codemap.broken", codeMapBrokenTests),
   ("codemap.files", codeMapFilesTests),
   ("codemap.tuple", codeMapTupleTests),
+  ("codemap.system", codeMapSystemTests),
   ("codemap.live", codeMapLiveTests),
   ("subagent-branch-cleanup", subagentBranchCleanupTests),
 ])

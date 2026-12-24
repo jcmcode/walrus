@@ -220,6 +220,137 @@ func codeMapTupleTests(_ t: T) throws {
   }
 }
 
+/// Values that went through one of the system's functions or types on the way.
+func codeMapSystemTests(_ t: T) throws {
+  let all = CodeMap.read(sources: [
+    "Kit.swift": """
+    struct Job { var id = 0; var rank = 0; func halt() {} }
+    struct Decoy { func halt() {}
+      func sync() {} }
+    struct Drawer { struct Key { var a = 0 } }
+    struct Plan { var jobs: [Job]; var lead: Job; static let blank = Plan(jobs: [], lead: Job()) }
+    enum Shade { case dark, light
+      func paint() {} }
+    enum Kinds: CaseIterable { case one
+      func label() {} }
+    struct Marks: PreferenceKey { static let defaultValue: Plan = Plan(jobs: [], lead: Job()); static func reduce() {} }
+    extension EnvironmentValues { var plan: Plan { get { .blank } set {} } }
+    extension UTType { static let job = UTType(exportedAs: "a") }
+    extension NSAttributedString.Key { static let quoted = NSAttributedString.Key("q") }
+    extension NSView { func tidy() {} }
+    """,
+    "Use.swift": """
+    func dictionaries(jobs: [Job]) {
+      let one = Dictionary(uniqueKeysWithValues: jobs.map { ($0.rank, $0) })
+      one[1]?.halt()
+      for (n, all) in Dictionary(grouping: jobs, by: { $0.rank }) { all.first?.halt(); n.halt() }
+    }
+    func uniqued(jobs: [Job], shades: [Shade]) {
+      _ = Dictionary(zip(shades, jobs), uniquingKeysWith: { a, b in a.halt(); a.paint(); return b })
+    }
+    func pairs(jobs: [Job], plans: [Plan]) {
+      for (job, plan) in zip(jobs, plans) { job.halt(); _ = plan.lead }
+    }
+    func nested(all: [[Job]]) { all.joined().forEach { $0.halt() } }
+    func decoded(data: Data) throws { for job in try JSONDecoder().decode([Job].self, from: data) { job.halt() } }
+    func caught() { let made = Result { Job() }; if case .success(let job) = made { job.halt() } }
+    func waited(task: Task<Job, Never>) async { await task.value.halt() }
+    func kinds() { Kinds.allCases.forEach { $0.label() } }
+    func bound(plan: Binding<Plan>) { plan.wrappedValue.lead.halt() }
+    final class Memo {
+      static let kept = NSCache<NSString, Job>()
+      func recall() { Memo.kept.object(forKey: "a")?.halt() }
+    }
+    struct Screen: View {
+      @State private var picked: Job?
+      @State private var ask: Plan?
+      @Environment(\\.plan) private var plan
+      var other = 0
+      init(_ job: Job) { _picked = State(initialValue: job) }
+      func missing() { _nothing = 1; _picked(1) }
+      func surroundings() { plan.lead.halt() }
+      func sheets() -> some View {
+        Text("a").sheet(item: $picked) { job in Text("\\(job.halt())") }
+          .alert("b", isPresented: x, presenting: ask) { plan in Text("\\(plan.lead)") } message: { plan in Text("\\(plan.jobs)") }
+      }
+      func moves() { Text("a").onChange(of: picked) { old, new in new?.halt() } }
+      func marks() { Text("a").onPreferenceChange(Marks.self) { found in found.lead.halt() } }
+      func drops(info: DropInfo) { _ = info.hasItemsConforming(to: [.job]) }
+    }
+    func styled(text: NSMutableAttributedString) {
+      text.addAttribute(.quoted, value: 1, range: r)
+      _ = NSAttributedString(string: "a", attributes: [.quoted: 1])
+    }
+    struct Field: NSViewRepresentable {
+      final class Coordinator { var last: Job?; func sync() {} }
+      func makeCoordinator() -> Coordinator { Coordinator() }
+      func updateNSView(_ view: NSView, context: Context) { context.coordinator.sync(); _ = context.environment.plan }
+    }
+    final class Page: NSTextView { func fix() { tidy() } }
+    private extension Optional where Wrapped == Job { func orStop() {} }
+    func optional(job: Job?, shade: Shade?) { job.orStop(); shade.orStop() }
+    extension View { fileprivate func boxed() -> some View { self } }
+    func boxes() { _ = Text("a").boxed() }
+    """,
+    "Far.swift": "func far(job: Job?) { _ = Text(\"a\").boxed() }",
+  ])
+  let own = CodeMap.read(sources: [
+    "Own.swift": """
+    // The same names, but the repository's own.
+    struct Job { func halt() {} }
+    struct Decoy { func halt() {}
+      func sync() {} }
+    enum Shade { case dark
+      func paint() {} }
+    extension NSAttributedString.Key { static let quoted = NSAttributedString.Key("q") }
+    struct Bench {
+      func zip(_ a: [Job], _ b: [Job]) -> Shade { .dark }
+      func use(jobs: [Job]) { for (a, _) in zip(jobs, jobs) { a.halt() } }
+      func sheet(item: Job, _ then: (Shade) -> Void) {}
+      func show(job: Job) { sheet(item: job) { x in x.halt(); x.paint() } }
+      func other(context: Context, loose: Set<Int>) { context.coordinator.sync(); loose.first?.halt() }
+      func text(names: [String]) { names.joined().halt(); _ = attribute([.quoted].count) }
+      func attribute(_ n: Int) {}
+    }
+    """
+  ])
+  func has(_ from: String, in map: CodeMap? = nil, _ wanted: String...) {
+    let found = links(map ?? all, from: from)
+    for one in wanted { t.expect(found.contains(one), "\(from): \(one) not in \(found)") }
+  }
+  func hasNot(_ from: String, in map: CodeMap? = nil, _ unwanted: String...) {
+    let found = links(map ?? all, from: from)
+    for one in unwanted { t.expect(!found.contains { $0.contains(one) }, "\(from): \(one) in \(found)") }
+  }
+  for name in ["dictionaries", "pairs", "nested", "decoded", "caught", "uniqued", "waited", "bound", "Memo.recall", "Screen.moves", "Screen.sheets"] {
+    has(name, "calls Job.halt")
+  }
+  has("pairs", "uses Plan.lead")
+  has("kinds", "calls Kinds.label")
+  has("Screen.init", "uses Screen.picked")
+  has("Screen.surroundings", "uses Plan.lead", "calls Job.halt")
+  has("Screen.sheets", "uses Plan.lead", "uses Plan.jobs")
+  has("Screen.marks", "uses Plan.lead", "calls Job.halt")
+  has("Screen.drops", "uses UTType.job")
+  has("styled", "uses Key.quoted")
+  has("Field.updateNSView", "calls Coordinator.sync", "uses EnvironmentValues.plan")
+  has("Page.fix", "calls NSView.tidy")
+  has("boxes", "calls View.boxed?")
+  // An optional's own, of that type only.
+  has("optional", "calls Optional.orStop")
+  t.eq(all.links.filter { all.title($0.to) == "Optional.orStop" }.flatMap(\.lines).count, 1)
+  // `_name` is only ever around a property there is, and isn't called.
+  hasNot("uniqued", "paint")
+  hasNot("Screen.missing", "picked", "other")
+  // What the repository declares itself isn't the system's.
+  hasNot("Bench.use", in: own, "halt")
+  has("Bench.show", in: own, "calls Shade.paint")
+  hasNot("Bench.show", in: own, "halt")
+  hasNot("Bench.other", in: own, "sync", "halt")
+  hasNot("far", "boxed")
+  hasNot("Bench.text", in: own, "halt", "quoted")
+}
+
 func codeMapScopeTests(_ t: T) throws {
   let map = CodeMap.read(sources: [
     "Sources/App/main.swift": "let shared = Page()\nshared.show()\nfunc usage() {}",
@@ -427,6 +558,10 @@ func codeMapBrokenTests(_ t: T) throws {
       guard let x, let y = x as? Z, case .success(let a1) = y.get() else { return }
       let b1 = c1 ? nil : (d1, e: f1), g1 = [h1, i1].map { $0.j1 + $1 }, k1 = (0..<9).map { l1 in m1; return n1(l1) }
       Button { o1 } label: { p1 in $q1.r1 }.s1(t1, u1: v1...) { $0 = .w1 } }
+    struct V: W { @Environment(\\.x1) var y1; @State var z1: A?; init() { _z1 = State(initialValue: nil) }
+      func u(context: Context) { context.coordinator.a(); for (a, b) in zip(c, [.d, .e: [.f]]) { a.b() } }
+      let t = NSCache<A, [B]>().object(forKey: Dictionary(uniqueKeysWithValues: zip(a, b)) { a, _ in a }), r = Result { try a() }
+      var body: some W { a.sheet(item: $z1) { b in b.c }.alert("", presenting: d) { e in e.f } message: { g in g.h }.onPreferenceChange(A.self) { $0.b } } }
     extension A.B: C { case d(E), f; static func == (a: Self, b: Self) -> Bool { for (a, b) in c { a.d { $0 } } } }
     """
   // Cut off anywhere, and with any piece of it missing.
@@ -451,6 +586,8 @@ func codeMapBrokenTests(_ t: T) throws {
   let done = DispatchSemaphore(value: 0)
   let small = Thread {
     _ = CodeMap.read(sources: ["A.swift": "func z() {\n\(nested)\na0.b.c()\n}", "B.swift": many("f(a: { x in ", 400), "C.swift": many("func f(a: A = { ", 200),
+      "E.swift": "let a: [A] = " + many("[", 20000) + ".b", "F.swift": "let a: [A: B] = " + many("[.b: ", 5000) + ".c",
+      "G.swift": "let a = " + many("zip(a, ", 2000) + "b", "H.swift": many("a.sheet(item: b) { c in ", 400),
       "D.swift": "enum T {\n\(statics)\nstatic func f<X>(_ x: X) -> X { x }\n}\nfunc y() { T.a0.b.c() }"])
     _ = CodeMap.read(sources: ["a.ts": "function z() {\n\(script2)\na0.b.c()\n}", "b.ts": many("f((x: { a: ", 400), "c.ts": many("function f(a = (", 200), "d.ts": consts])
     done.signal()

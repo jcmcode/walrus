@@ -137,6 +137,8 @@ indirect enum ChainValue: Sendable {
   case object([(name: String, value: ScannedValue)])
   /// What the closure given to this call returns.
   case returns(ScannedValue)
+  /// What a function of the system's that puts it together is called with: `zip(a, b)`.
+  case given([ScannedValue])
   /// `import("./x")`, whose parts are what the file exports.
   case module(String)
   /// `\.name`: what this call is given, of each.
@@ -163,6 +165,9 @@ struct ClosureParameter: Sendable {
   var assigned = false
   /// The call's own first argument: `ForEach(rows) { row in`.
   var first: ScannedValue?
+  /// What a system function hands on just as it is: `.sheet(item: $review) { review in`. With the
+  /// label it has there, which says it is the system's function.
+  var passed: (value: ScannedValue, label: String)?
 }
 
 struct ScannedReference: Sendable {
@@ -234,6 +239,8 @@ struct ScanState {
     var given: ClosureParameter?
     /// Set for a function's body.
     var result: Result?
+    /// Where the `(` of the call a closure follows is, for the next closure of the same call.
+    var call = -1
   }
 
   let tokens: [CodeToken]
@@ -301,7 +308,9 @@ struct ScanState {
   }
 
   /// Calls whose result is what their closure returns, so it is worth reading.
-  static let mapping: Set<String> = ["map", "flatMap", "compactMap", "mapValues", "withLock", "sync", "assumeIsolated", "Task", "detached"]
+  static let mapping: Set<String> = [
+    "map", "flatMap", "compactMap", "mapValues", "withLock", "sync", "assumeIsolated", "Task", "detached", "Result", "withTaskCancellationHandler",
+  ]
 
   /// The end of the innermost block, where what is declared in it stops being visible.
   var blockEnd: Int { scopes.last.map { $0.open < 0 ? Int.max : closing($0.open) } ?? .max }
