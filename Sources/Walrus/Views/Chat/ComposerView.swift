@@ -541,7 +541,7 @@ struct ComposerView: View {
       if let pct = session.contextPercent, !(unified && d == .tiny) {
         ContextRing(percent: pct, used: session.contextUsed, size: session.contextSize).fixedSize()
       }
-      if unified { unifiedPicker(groups: unifiedGroups, showsAgentName: d == .full || d == .toggles || d == .compact) }
+      if unified { unifiedPicker(groups: unifiedGroups, showsAgentName: d == .full || d == .compact) }
       actionButtons
     }
   }
@@ -617,14 +617,15 @@ struct ComposerView: View {
     } label: {
       Image(systemName: "ellipsis")
         .font(.system(size: 10, weight: .bold))
-        .foregroundStyle(Theme.textMuted)
+        // Tinted while a toggle inside is on, as in a new chat.
+        .foregroundStyle(items.contains(where: \.isOn) ? Theme.accent : Theme.textMuted)
     }
     .menuStyle(.borderlessButton)
     .menuIndicator(.hidden)
     .fixedSize()
     .padding(.horizontal, 8).padding(.vertical, 3.5)
     .modifier(PillChrome(quiet: unified))
-    .help("More settings")
+    .help((["More settings"] + items.filter(\.isOn).map { "On: " + $0.name }).joined(separator: "\n"))
   }
 
   @ViewBuilder

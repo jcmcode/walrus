@@ -64,10 +64,20 @@ public struct AgentOffer: Codable, Hashable, Sendable {
   /// Whether that is known for every model offered, not only the ones used so far.
   public var knowsEveryModel: Bool { knowsSettings && models.allSatisfy { settingsByModel[$0.id] != nil } }
 
-  /// Efforts for `model`, falling back to every level seen on any model.
+  /// Efforts for `model` (nil: the one a session starts on), falling back to every level seen
+  /// on any model while this one hasn't been used. A model known to have none has none.
   public func efforts(for model: String?) -> [String] {
     if models.isEmpty, let effortsWithoutModel { return effortsWithoutModel }
-    if let model, let list = effortsByModel[model], !list.isEmpty { return list }
+    if let id = model ?? startModel {
+      if let list = effortsByModel[id], !list.isEmpty { return list }
+      if settingsByModel[id] != nil { return [] }
+    }
+    return allEfforts
+  }
+
+  /// Every level seen on any model.
+  public var allEfforts: [String] {
+    if models.isEmpty, let effortsWithoutModel { return effortsWithoutModel }
     var seen: [String] = []
     for list in effortsByModel.values.sorted(by: { $0.count > $1.count }) {
       for e in list where !seen.contains(e) { seen.append(e) }
@@ -286,7 +296,7 @@ public enum RamblePlanner {
       } else {
         line += ": models " + a.models.map(\.id).joined(separator: ", ")
       }
-      let efforts = a.efforts(for: nil)
+      let efforts = a.allEfforts
       line += efforts.isEmpty ? "; effort unknown, omit effort" : "; effort " + efforts.joined(separator: ", ")
       return line
     }.joined(separator: "\n")

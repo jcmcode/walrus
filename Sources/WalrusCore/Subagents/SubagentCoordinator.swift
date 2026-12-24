@@ -329,12 +329,21 @@ public final class SubagentCoordinator {
     // A restored thread can't say what that is, so this model's own entry stands; another
     // model's may be out of date.
     let known = o.settingsByModel ?? [:]
-    let earlier = (session.currentModel.flatMap { known[$0] } ?? []) + (o.settingsWithoutModel ?? [])
+    let own = session.currentModel.flatMap { known[$0] } ?? []
+    let earlier = own + (o.settingsWithoutModel ?? [])
       + known.sorted { $0.key < $1.key }.flatMap(\.value)
     let others = session.settings.filter { $0.id != effort?.id }.map { s in
       var s = s
-      s.current = session.newSessionSettings[s.id]
-        ?? earlier.first { $0.id == s.id && $0.current != nil }?.current
+      func value(in list: [SessionSetting]) -> String? { list.first { $0.id == s.id }?.current }
+      if session.currentModel == session.newSessionModel, let start = session.newSessionSettings[s.id] {
+        s.current = start
+      } else if let recorded = value(in: own) {
+        s.current = recorded
+      } else if session.newSessionModel != nil, session.thread.settings?[s.id] == nil {
+        // A new session moved to this model, and nobody picked a value: it is the model's own.
+      } else {
+        s.current = earlier.first { $0.id == s.id && $0.current != nil }?.current
+      }
       return s
     }
     o.settingsWithoutModel = offeredModels.isEmpty ? others : nil
@@ -343,6 +352,22 @@ public final class SubagentCoordinator {
     o.settingsByModel = byModel
     if let start = session.newSessionModel { o.startModel = start }
     if let start = o.startModel, !offeredModels.contains(start) { o.startModel = nil }
+    guard catalog[agent] != o else { return }
+    catalog[agent] = o
+    saveCatalog()
+  }
+
+  /// Record what an agent said about its models all at once (`listModelSettings`).
+  private func noteModelSettings(_ listed: [String: [SessionSetting]], agent: String) {
+    guard var o = catalog[agent] else { return }
+    for m in o.models {
+      guard let settings = listed[m.id] else { continue }
+      // The session itself said what its start model is set to; that beats the listing.
+      if m.id == o.startModel, o.settingsByModel?[m.id] != nil { continue }
+      let effort = ThreadSession.matchSetting("effort", in: settings)
+      o.effortsByModel[m.id] = effort?.choices.map(\.id)
+      o.settingsByModel = (o.settingsByModel ?? [:]).merging([m.id: settings.filter { $0.id != effort?.id }]) { $1 }
+    }
     guard catalog[agent] != o else { return }
     catalog[agent] = o
     saveCatalog()
@@ -381,7 +406,8 @@ public final class SubagentCoordinator {
   /// Learn what `spec` offers before any chat has used it, so a new chat can show its
   /// settings as soon as it is picked: start it once in Walrus' own empty folder, read what
   /// the new session advertises, and stop it. No prompt is sent. Where that is harmless
-  /// (`canVisitModels`) it also selects each model, since they differ in what they have.
+  /// (`canVisitModels`) it also selects each model, since they differ in what they have;
+  /// Cursor lists that itself.
   /// Returns at once when the settings are known, were already asked for, or the adapter
   /// would have to be installed first.
   public func lookUpOptions(for spec: AgentSpec, timeout: TimeInterval = lookupTimeout) async {
@@ -408,6 +434,9 @@ public final class SubagentCoordinator {
         }
         await session.waitForConnection()
         if Self.canVisitModels(spec) { await session.visitModels() }
+        else if let listed = await session.listModelSettings(), self?.lookups[spec.id]?.session === session {
+          self?.noteModelSettings(listed, agent: spec.id)
+        }
         deadline.cancel()
         await session.terminate()
       } else if !ready {
@@ -428,7 +457,7 @@ public final class SubagentCoordinator {
 
   /// Whether a lookup could add to what `offer` says about `spec`.
   public nonisolated static func needsLookup(_ offer: AgentOffer, of spec: AgentSpec) -> Bool {
-    !(canVisitModels(spec) && !offer.models.isEmpty ? offer.knowsEveryModel : offer.knowsSettings)
+    !((canVisitModels(spec) || ACPAgent.isCursor(spec)) && !offer.models.isEmpty ? offer.knowsEveryModel : offer.knowsSettings)
   }
 
   /// Stop lookups still running (quitting).

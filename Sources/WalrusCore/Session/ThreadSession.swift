@@ -1200,9 +1200,17 @@ public class ThreadSession {
     model: String? = nil, mode: String? = nil, settings requested: [String: String] = [:]
   ) async throws {
     await waitForConnection()
+    var requested = requested
     guard let a = agent, let sid = sessionID, isConnected else {
       // Validated by reapplyPreferences once the agent is running.
       if let model {
+        // An old Cursor id brings its own values: they replace the ones saved before it.
+        for (key, value) in Self.modelParameters(model) {
+          for (old, saved) in thread.settings ?? [:]
+          where old == key || (Self.namesEffort(key, value: value) && Self.namesEffort(old, value: saved)) {
+            rememberSetting(old, nil)
+          }
+        }
         currentModel = model
         updateThread { $0.model = model }
       }
@@ -1216,6 +1224,14 @@ public class ThreadSession {
 
     var problems: [String] = []
     let modelID = model.flatMap { Self.matchModel($0, in: models) }
+    if let model, let modelID, modelID != model {
+      for (key, value) in Self.modelParameters(model)
+      where !requested.contains(where: {
+        $0.key == key || (Self.namesEffort($0.key, value: $0.value) && Self.namesEffort(key, value: value))
+      }) {
+        requested[key] = value
+      }
+    }
     if let model, modelID == nil { problems.append(Self.unavailable("model", model, offered: models)) }
     // Applied after validation, so a refused request elsewhere changes nothing.
     let defaultAuto = mode.map { Self.isDefaultAutoRequest($0, modes: options.modes) } ?? false
@@ -1313,7 +1329,7 @@ public class ThreadSession {
     // Cursor's on/off Thinking sits beside its effort option; it isn't another name for it.
     func namesEffort(_ key: String, _ option: SessionSetting?, _ value: String?) -> Bool {
       if let option { return option.category == "thought_level" && !option.isToggle }
-      return Self.isEffortKey(key) && !["true", "false", "on", "off"].contains(value?.lowercased())
+      return Self.namesEffort(key, value: value)
     }
     let isEffort = namesEffort(key, target, value)
     for old in (thread.settings ?? [:]).keys where old != (target?.id ?? key) {
@@ -1709,9 +1725,9 @@ public class ThreadSession {
         updateThread { $0.acpSessionID = setup.sessionID }
       }
       options = SessionOptions(modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
-      newSessionModel = isNew ? options.currentModel : nil
-      newSessionSettings =
-        isNew ? Dictionary(options.settings.compactMap { s in s.current.map { (s.id, $0) } }) { a, _ in a } : [:]
+      newSessionModel = nil
+      newSessionSettings = [:]
+      if isNew { noteStartValues() }
       publishOptions(refreshCatalog: true)
       isConnected = true
       let statusRequest = thread.isStatusAgent == true ? thread : nil
@@ -1781,9 +1797,10 @@ public class ThreadSession {
     // Subagents ask by name ("opus", "high"); nobody is watching to notice a
     // fallback to the defaults, so a value the agent doesn't offer fails the task.
     var problems: [String] = []
-    let savedModel = thread.model
+    var savedParameters: [String: String] = [:]
     if let m = thread.model {
       if let hit = Self.matchModel(m, in: models) {
+        if hit != m { savedParameters = Self.modelParameters(m) }
         if hit != m { updateThread { $0.model = hit } }
         if hit != options.currentModel,
           !(await applyModel(hit, agent: a, session: sid, gen: gen)), thread.isSubagent
@@ -1803,7 +1820,7 @@ public class ThreadSession {
     }
     guard isLive(gen, a) else { return }
     // A Cursor model saved with its settings in its id keeps them, unless they were picked since.
-    for (key, value) in Self.modelParameters(savedModel ?? "") {
+    for (key, value) in savedParameters {
       guard let s = Self.matchSetting(key, in: options.settings), Self.matchChoice(value, in: s.choices) != nil,
         !(thread.settings ?? [:]).keys.contains(where: { Self.matchSetting($0, in: options.settings)?.id == s.id })
       else { continue }
@@ -1955,6 +1972,20 @@ public class ThreadSession {
       reportSetterError("model", error)
       return false
     }
+  }
+
+  /// The current model and settings are what a new session of this agent starts with.
+  private func noteStartValues() {
+    newSessionModel = options.currentModel
+    newSessionSettings = Dictionary(options.settings.compactMap { s in s.current.map { (s.id, $0) } }) { a, _ in a }
+  }
+
+  /// What each offered model has, from an agent that can say so without selecting them.
+  func listModelSettings() async -> [String: [SessionSetting]]? {
+    guard let a = agent, isConnected else { return nil }
+    let gen = generation
+    let listed = await a.cursorModelSettings()
+    return isLive(gen, a) ? listed : nil
   }
 
   /// Select each offered model in turn so `onOptionsChange` reports what each one has. Only for
@@ -2547,7 +2578,10 @@ public class ThreadSession {
     let previousModel = options.currentModel
     if let fallbackModel { options.currentModel = fallbackModel }
     options.apply(configOptions: o)
-    publishOptions(refreshCatalog: options.modes != previousModes || options.currentModel != previousModel)
+    // Cursor saves each change as the user's default, so the next session starts with it.
+    if ACPAgent.isCursor(spec) { noteStartValues() }
+    publishOptions(refreshCatalog: options.modes != previousModes || options.currentModel != previousModel
+      || ACPAgent.isCursor(spec))
   }
 
   /// Every mode the agent advertises, before any subagent narrowing.
@@ -2761,10 +2795,11 @@ public class ThreadSession {
     matchChoice(requested, in: models) ?? modelWithoutParameters(requested).flatMap { matchChoice($0, in: models) }
   }
 
-  /// `id` without a trailing `[key=value,…]`; nil when it has none. Claude's `opus[1m]` is a
+  /// `id` without a trailing `[key=value,…]` or `[]`; nil when it has none. Claude's `opus[1m]` is a
   /// different model, not a parameter, so it is left alone.
   nonisolated static func modelWithoutParameters(_ id: String) -> String? {
-    guard id.hasSuffix("]"), let open = id.lastIndex(of: "["), open != id.startIndex, id[open...].contains("=")
+    guard id.hasSuffix("]"), let open = id.lastIndex(of: "["), open != id.startIndex,
+      id[open...].contains("=") || id[open...] == "[]"
     else { return nil }
     return String(id[..<open])
   }
@@ -2795,6 +2830,11 @@ public class ThreadSession {
   /// Names callers use for the reasoning-effort option across agents.
   nonisolated static func isEffortKey(_ key: String) -> Bool {
     ["effort", "reasoningeffort", "reasoning", "thinking", "thoughtlevel"].contains(norm(key))
+  }
+
+  /// The same, given the value too: an on/off "thinking" is Cursor's Thinking, not a level.
+  nonisolated static func namesEffort(_ key: String, value: String?) -> Bool {
+    isEffortKey(key) && !["true", "false", "on", "off"].contains(value?.lowercased())
   }
 
   nonisolated static func unavailable(_ what: String, _ requested: String, offered: [SessionChoice]) -> String {

@@ -62,7 +62,7 @@ final class AppModel {
         statusOffersGeneration = UUID()
         statusOffersTask?.cancel()
         statusOffersTask = nil
-        statusOffers = nil
+        refreshOffersAfterEdit(from: oldValue.agents)
       }
       if oldValue.status != config.status { statusConfigChanged(from: oldValue.status) }
       if oldValue.island != config.island { configureIsland() }
@@ -505,6 +505,8 @@ final class AppModel {
   @ObservationIgnored var statusOffersTask: Task<Void, Never>?
   /// Agents being started to learn what they offer (`lookUpAgentOptions`).
   var agentOptionLookups: Set<String> = []
+  /// Counts offer lists fetched after the agents were edited; an open new chat asks again.
+  var agentOffersRevision = 0
   /// A relaunch in progress gives existing Status runs a short grace period and prevents new runs.
   @ObservationIgnored var statusUpdatePending = false
   var preparingThreadWorkspaces = 0

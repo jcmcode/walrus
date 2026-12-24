@@ -170,10 +170,28 @@ public final class ACPAgent {
       "fs": ["readTextFile": true, "writeTextFile": .bool(allowWrites)],
       "terminal": false,
     ]
-    if spec.command.contains(where: { ($0 as NSString).lastPathComponent == "cursor-agent" }) {
+    if isCursor(spec) {
       caps["_meta"] = ["parameterizedModelPicker": true]
     }
     return .object(caps)
+  }
+
+  nonisolated static func isCursor(_ spec: AgentSpec) -> Bool {
+    spec.command.contains { ($0 as NSString).lastPathComponent == "cursor-agent" }
+  }
+
+  /// What each of Cursor's models has, by model id, without selecting any (Cursor saves a
+  /// selected model as the user's default). Its own extension: nil when it isn't there.
+  func cursorModelSettings() async -> [String: [SessionSetting]]? {
+    guard Self.isCursor(spec), let r = try? await call("cursor/list_available_models", [:]),
+      let models = r["models"]?.array
+    else { return nil }
+    var out: [String: [SessionSetting]] = [:]
+    for m in models {
+      guard let id = m["value"]?.string, let list = m["configOptions"], list.array != nil else { continue }
+      out[id] = SessionOptions(modes: nil, models: nil, configOptions: list).settings
+    }
+    return out
   }
 
   /// Spawn the process and run `initialize`.

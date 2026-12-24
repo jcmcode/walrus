@@ -821,7 +821,7 @@ struct StatusSettingsFields: View {
     if let modelID = settings.model, let levels = offer?.effortsByModel[modelID] {
       choices = levels
     } else {
-      let known = offer?.efforts(for: nil) ?? []
+      let known = offer?.allEfforts ?? []
       choices = known.isEmpty ? ["low", "medium", "high"] : known
     }
     return settings.effort.map { Self.withCurrent(choices, $0) } ?? choices

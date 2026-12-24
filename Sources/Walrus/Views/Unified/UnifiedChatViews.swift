@@ -84,6 +84,11 @@ struct UnifiedModelPicker: View {
   /// the agent default after picking a model. Ignored for an agent that already advertises
   /// a model whose id is "default" (or has no models).
   var showsDefaultChoice = false
+  /// The model "Default model" stands for, when known: effort and settings shown beside the
+  /// menu are that model's.
+  var defaultModel: String? = nil
+  /// Room for it in the label; otherwise it is only in the help.
+  var showsDefaultModel = false
   let onPick: (UnifiedModelCatalog.Entry) -> Void
   @Environment(\.isEnabled) private var isEnabled
   @State private var hover = false
@@ -102,7 +107,9 @@ struct UnifiedModelPicker: View {
   }
 
   var body: some View {
+    let standsFor = model == nil ? defaultModel : nil
     let modelName = displayModelName
+    let fullName = standsFor.map { "\(modelName) (\($0))" } ?? modelName
     Menu {
       ForEach(groups) { group in
         let other = group.agent != agent
@@ -143,6 +150,12 @@ struct UnifiedModelPicker: View {
             .font(Theme.ui(12, .medium))
             .foregroundStyle(active ? Theme.text : Theme.textMuted)
             .lineLimit(1)
+          if let standsFor, showsDefaultModel {
+            Text(standsFor)
+              .font(Theme.ui(12))
+              .foregroundStyle(Theme.textMuted)
+              .lineLimit(1)
+          }
           if showsAgentName {
             Text(agentName)
               .font(Theme.ui(12))
@@ -166,9 +179,9 @@ struct UnifiedModelPicker: View {
     .disabled(unavailable)
     .opacity(active ? 1 : 0.55)
     .onHover { hover = $0 && active }
-    .help(unavailable ? "No agent is enabled or installed" : "Agent and model: \(agentName) · \(modelName)")
+    .help(unavailable ? "No agent is enabled or installed" : "Agent and model: \(agentName) · \(fullName)")
     .accessibilityLabel("Agent and model")
-    .accessibilityValue(unavailable ? "No agent available" : "\(agentName), \(modelName)")
+    .accessibilityValue(unavailable ? "No agent available" : "\(agentName), \(fullName)")
   }
 }
 
@@ -429,6 +442,10 @@ struct NewChatView: View {
     .onChange(of: agent, initial: true) { _, agent in
       if previewOffers == nil { model.lookUpAgentOptions(agent) }
     }
+    // Agents edited in Settings meanwhile: this one may have to be asked again.
+    .onChange(of: model.agentOffersRevision) {
+      if previewOffers == nil { model.lookUpAgentOptions(agent) }
+    }
     // ⌘N or the sidebar's + while this new chat is already up asks for its editor.
     .onChange(of: model.composerFocus) { _, request in
       if request?.thread == project.id, !covered { focused = true }
@@ -523,7 +540,12 @@ struct NewChatView: View {
       UnifiedModelPicker(
         groups: groups, agent: agent, agentName: agentName, model: launch.model,
         showsAgentName: density == .full,
-        showsDefaultChoice: true
+        showsDefaultChoice: true,
+        // An advertised "default" already has a name of its own to show.
+        defaultModel: offer?.startModel.flatMap { id in
+          id == "default" ? nil : offer?.models.first { $0.id == id }?.name
+        },
+        showsDefaultModel: density == .full || density == .compact
       ) { entry in
         // Start from the target agent's own picks rather than carrying over the previous agent's mode/effort.
         let base = launches[entry.agent] ?? model.rememberedLaunch(agent: entry.agent, in: project.id) ?? .init()
@@ -794,7 +816,7 @@ struct NewChatView: View {
     let target = project
     let worktree = inWorktree
     // Only remember picks the user could see (the agent advertised something).
-    let remember = offer != nil
+    let remember = offer.map { !$0.models.isEmpty || !$0.modes.isEmpty || $0.knowsSettings } ?? false
     sending = true
     model.newChatErrors[target.id] = nil
     Task {

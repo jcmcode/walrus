@@ -169,18 +169,32 @@ extension AppModel {
     }
   }
 
+  /// Agents were edited in Settings. Untouched ones keep what is known about them, which an
+  /// open new chat is showing; the rest is fetched once the session host has the new config
+  /// (it is sent after a short delay).
+  func refreshOffersAfterEdit(from old: [AgentSpec]) {
+    if let offers = statusOffers {
+      statusOffers = config.agents.filter(\.enabled).map { spec in
+        (old.contains(spec) ? offers.first { $0.id == spec.id } : nil) ?? subagentCoordinator.offer(for: spec)
+      }
+    }
+    guard !Snapshots.isIsolatedRun else { return }
+    let generation = statusOffersGeneration
+    Task { [weak self] in
+      try? await Task.sleep(nanoseconds: 1_000_000_000)
+      guard let self, statusOffersGeneration == generation else { return }
+      refreshStatusOffers()
+      await statusOffersTask?.value
+      agentOffersRevision += 1
+    }
+  }
+
   /// An agent was picked in a new chat: when none of its sessions has said what it offers yet,
   /// have it start once to find out, so its settings show before the first message.
   func lookUpAgentOptions(_ agent: String) {
-    guard !Snapshots.isIsolatedRun, !agentOptionLookups.contains(agent),
-      let spec = availableAgents.first(where: { $0.id == agent })
-    else { return }
-    if let offer = cachedAgentOffers.first(where: { $0.id == agent }),
-      !SubagentCoordinator.needsLookup(offer, of: spec) { return }
-    let host = sessionHost
-    if let host, !host.supports(.optionsLookup) { return }
+    guard !Snapshots.isIsolatedRun, !agentOptionLookups.contains(agent), needsOptionsLookup(agent) != nil else { return }
+    if let sessionHost, !sessionHost.supports(.optionsLookup) { return }
     agentOptionLookups.insert(agent)
-    let generation = statusOffersGeneration
     Task { [weak self] in
       // The model it starts on is known seconds before the last one is: show that meanwhile.
       let early = Task { [weak self] in
@@ -189,21 +203,46 @@ extension AppModel {
           self?.refreshStatusOffers()
         }
       }
-      defer { early.cancel() }
-      var offers: [AgentOffer]?
-      if let host { offers = try? await host.lookUpOptions(agent: agent) }
-      else { await self?.subagentCoordinator.lookUpOptions(for: spec) }
-      guard let self else { return }
-      agentOptionLookups.remove(agent)
-      // Another agent's lookup finished meanwhile, or the agents were edited: ask for the
-      // current list rather than show one of the two.
-      guard let offers, statusOffersGeneration == generation else { return refreshStatusOffers() }
-      // A plain refresh asked for earlier would bring back the older list.
-      statusOffersTask?.cancel()
-      statusOffersTask = nil
-      statusOffersGeneration = UUID()
-      statusOffers = offers
+      // While its adapter is being installed nothing can start: keep asking for two minutes.
+      for _ in 0..<24 {
+        guard let self, let spec = needsOptionsLookup(agent) else { break }
+        let installing = await Task.detached(priority: .utility) { AdapterInstaller.needsInstall(spec) }.value
+        await askForOptions(spec)
+        guard installing, needsOptionsLookup(agent) != nil else { break }
+        try? await Task.sleep(nanoseconds: 5_000_000_000)
+      }
+      early.cancel()
+      self?.agentOptionLookups.remove(agent)
     }
+  }
+
+  /// `agent`'s spec when a lookup could add to what is known about it.
+  private func needsOptionsLookup(_ agent: String) -> AgentSpec? {
+    guard let spec = availableAgents.first(where: { $0.id == agent }) else { return nil }
+    guard let offer = cachedAgentOffers.first(where: { $0.id == agent }) else { return spec }
+    return SubagentCoordinator.needsLookup(offer, of: spec) ? spec : nil
+  }
+
+  private func askForOptions(_ spec: AgentSpec) async {
+    let generation = statusOffersGeneration
+    guard let host = sessionHost else {
+      await subagentCoordinator.lookUpOptions(for: spec)
+      return refreshStatusOffers()
+    }
+    // Another agent's lookup finished meanwhile, the agents were edited, or the host doesn't
+    // have this one yet (just turned on): ask for the current list rather than show this one.
+    guard let offers = try? await host.lookUpOptions(agent: spec.id), statusOffersGeneration == generation,
+      offers.contains(where: { $0.id == spec.id })
+    else {
+      refreshStatusOffers()
+      await statusOffersTask?.value
+      return
+    }
+    // A plain refresh asked for earlier would bring back the older list.
+    statusOffersTask?.cancel()
+    statusOffersTask = nil
+    statusOffersGeneration = UUID()
+    statusOffers = offers
   }
 
   /// A project's own switch. Turning it off cancels its run; the saved report stays.

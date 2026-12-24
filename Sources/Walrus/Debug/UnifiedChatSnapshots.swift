@@ -36,7 +36,7 @@ enum UnifiedChatSnapshots: SnapshotArea {
         effortsByModel: ["opus": ["low", "medium", "high", "max"], "sonnet": ["low", "high"]],
         modes: [SessionChoice(id: "default", name: "Ask"), SessionChoice(id: "auto", name: "Auto"),
                 SessionChoice(id: "plan", name: "Plan")],
-        settingsByModel: ["opus": claudeSettings, "sonnet": []]),
+        settingsByModel: ["opus": claudeSettings, "sonnet": []], startModel: "opus"),
       AgentOffer(
         id: "codex", name: "Codex",
         models: [SessionChoice(id: "gpt-5.5", name: "GPT-5.5")], effortsByModel: ["gpt-5.5": ["low", "medium", "high"]],
@@ -95,6 +95,14 @@ enum UnifiedChatSnapshots: SnapshotArea {
       }
     }
     model.agentOptionLookups = []
+    // The same agent on each model: Opus has both chips, Sonnet none.
+    for id in ["opus", "sonnet"] {
+      model.rememberLaunch(ThreadLaunchOptions(model: id), agent: "claude", in: project.id)
+      pr.shot("unified-new-chat-model-\(id)", CGSize(width: 900, height: 420), settle: 0.3) {
+        NewChatView(project: model.projects[0], previewOffers: offers, previewAgent: "claude", previewIsRepository: true)
+      }
+    }
+    model.rememberLaunch(.init(), agent: "claude", in: project.id)
     // Clear the preview draft NewChatView wrote to `newChatDrafts` so later shots start clean.
     model.newChatDrafts.removeAll()
     model.newChatAttachments.removeAll()

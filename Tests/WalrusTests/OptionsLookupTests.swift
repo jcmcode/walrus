@@ -14,6 +14,8 @@ func cursorModelSettingsTests(_ t: T) throws {
   t.eq(ThreadSession.matchModel("grok-4.7[effort=high,fast=true]", in: models), "grok-4.7")
   t.eq(ThreadSession.matchModel("default[]", in: models), "default")
   t.eq(ThreadSession.matchModel("gone[fast=true]", in: models), nil)
+  t.eq(ThreadLaunchOptions(model: "grok-4.7[]").normalized(
+    for: AgentOffer(id: "cursor", name: "Cursor", models: models)).model, "grok-4.7")
   // Another model, not a parameter.
   t.eq(ThreadSession.matchModel("opus[1m]", in: models), nil)
   let offer = AgentOffer(id: "cursor", name: "Cursor", models: models)
@@ -111,11 +113,29 @@ func optionsLookupTests(_ t: T) throws {
     t.expect(rig.wait { saved.isConnected && saved.status == .idle }, "the saved chat connects")
     t.eq(saved.thread.model, "big")
     t.eq(saved.thread.settings, ["reasoning_effort": "max"])
+    // A retired model's values don't land on the one the agent falls back to.
+    let (retired, _) = rig.session()
+    defer { retired.terminateNow() }
+    retired.updateThread { $0.model = "gone[effort=high]" }
+    retired.connect()
+    t.expect(rig.wait { retired.isConnected && retired.status == .idle }, "the retired model's chat connects")
+    t.eq(retired.thread.settings, nil)
+    t.eq(retired.effortSetting?.current, "low")
+    // An old id requested on a running chat brings its values too.
+    var applied = false
+    Task { try? await retired.applyRequestedOptions(model: "big[effort=max]"); applied = true }
+    t.expect(rig.wait { applied })
+    t.eq(retired.currentModel, "big")
+    t.eq(retired.effortSetting?.current, "max")
     let (idle, _) = rig.session()
     var stored = false
     Task { try? await idle.applyRequestedOptions(settings: ["effort": "high", "thinking": "true"]); stored = true }
     t.expect(rig.wait { stored })
     t.eq(idle.thread.settings, ["effort": "high", "thinking": "true"])
+    stored = false
+    Task { try? await idle.applyRequestedOptions(model: "big[reasoning_effort=max]"); stored = true }
+    t.expect(rig.wait { stored })
+    t.eq(idle.thread.settings, ["thinking": "true"])
 
     // A changed command is asked again; one that can't answer is stopped, and asked once.
     c.forgetOptions(agent: "fake")
@@ -184,6 +204,152 @@ func optionsLookupHostTests(_ t: T) throws {
       } else {
         t.expect(ask("fake") == nil, "an older host is not asked")
       }
+    }
+  }
+}
+
+/// Before a chat starts, what is offered follows both the agent and the model picked.
+func settingsFollowPickTests(_ t: T) throws {
+  let onOff = ["off", "on"].map { SessionChoice(id: $0, name: $0) }
+  func setting(_ id: String) -> SessionSetting { SessionSetting(id: id, name: id, current: "off", choices: onOff) }
+  let claude = AgentOffer(
+    id: "claude", name: "Claude", models: ["opus", "fable", "haiku"].map { SessionChoice(id: $0, name: $0) },
+    effortsByModel: ["opus": ["low", "max"], "fable": ["low", "high"]],
+    settingsByModel: ["opus": [setting("ultracode")], "fable": [setting("fast"), setting("ultracode")], "haiku": []],
+    startModel: "opus")
+  let codex = AgentOffer(
+    id: "codex", name: "Codex", models: [SessionChoice(id: "gpt", name: "gpt")], effortsByModel: ["gpt": ["low"]],
+    settingsByModel: ["gpt": [setting("fast-mode")]], startModel: "gpt")
+  let groups = UnifiedModelCatalog.groups(
+    agents: [(id: "claude", name: "Claude"), (id: "codex", name: "Codex")], offers: [claude, codex], includeDefault: true)
+  var agent = "claude"
+  var launch = ThreadLaunchOptions()
+  func pick(_ a: String, _ model: String?) {
+    let entry = groups.first { $0.agent == a }!.entries.first { $0.model == model }!
+    launch = UnifiedModelCatalog.launch(choosing: entry, from: launch, fromAgent: agent, offer: a == "claude" ? claude : codex)
+    agent = a
+  }
+  func shown() -> [String] {
+    let offer = agent == "claude" ? claude : codex
+    return offer.efforts(for: launch.model) + offer.settings(for: launch).map { $0.id + ($0.isOn ? "=on" : "") }
+  }
+  // Nothing picked: the model the agent starts on.
+  t.eq(shown(), ["low", "max", "ultracode"])
+  launch.setSetting("ultracode", "on")
+  launch.effort = "max"
+  // Another model: its own list; a pick it has stays, one it lacks goes.
+  pick("claude", "fable")
+  t.eq(shown(), ["low", "high", "fast", "ultracode=on"])
+  t.eq(launch.effort, nil)
+  // A model with neither shows neither.
+  pick("claude", "haiku")
+  t.eq(shown(), [])
+  t.eq(launch, ThreadLaunchOptions(model: "haiku"))
+  pick("codex", nil)
+  t.eq(shown(), ["low", "fast-mode"])
+  pick("claude", nil)
+  t.eq(shown(), ["low", "max", "ultracode"])
+  t.eq(claude.allEfforts.sorted(), ["high", "low", "max"])
+}
+
+/// Cursor's models are listed, never selected: it would save the choice as the user's default.
+func cursorLookupTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
+    defer { rig.cleanup() }
+    let script = rig.dir.appendingPathComponent("cursor-agent")
+    let log = rig.dir.appendingPathComponent("methods.log")
+    try #"""
+    import json, sys
+    def opt(i, cat, cur, vals):
+        return {"id": i, "name": i, "category": cat, "type": "select", "currentValue": cur, "options": [{"value": v, "name": v} for v in vals]}
+    model = opt("model", "model", "a", ["a", "b", "c"])
+    a = [opt("effort", "thought_level", "low", ["low", "high"]), opt("fast", "model_config", "false", ["false", "true"])]
+    b = [opt("thinking", "thought_level", "true", ["false", "true"])]
+    for line in sys.stdin:
+        m = json.loads(line)
+        open(sys.argv[1], "a").write(m["method"] + "\n")
+        r = {"jsonrpc": "2.0", "id": m.get("id")}
+        if m["method"] == "initialize": r["result"] = {"protocolVersion": 1, "agentCapabilities": {}}
+        elif m["method"] == "session/new": r["result"] = {"sessionId": "s", "configOptions": [model] + a}
+        elif m["method"] == "cursor/list_available_models" and "--old" not in sys.argv:
+            r["result"] = {"models": [{"value": "a", "configOptions": a}, {"value": "b", "configOptions": b}, {"value": "c", "configOptions": []}]}
+        else: r["error"] = {"code": -32601, "message": "no"}
+        print(json.dumps(r), flush=True)
+    """#.write(to: script, atomically: true, encoding: .utf8)
+    for old in [false, true] {
+      try? FileManager.default.removeItem(at: log)
+      let spec = AgentSpec(
+        id: "cursor", name: "Cursor", command: [rig.python, script.path, log.path] + (old ? ["--old"] : []))
+      let c = SubagentCoordinator(
+        bridge: SubagentBridgeServer(
+          socketPath: rig.dir.appendingPathComponent("unused.sock").path, secretKey: Data("test".utf8)),
+        catalogURL: rig.dir.appendingPathComponent("catalog-\(old).json"),
+        stagingBaseDir: rig.dir.appendingPathComponent("bridge-sessions"))
+      var done = false
+      Task { await c.lookUpOptions(for: spec); done = true }
+      t.expect(rig.wait(15) { done }, "the lookup returns")
+      let offer = c.offer(for: spec)
+      let sent = (try? String(contentsOf: log, encoding: .utf8))?.split(separator: "\n").map(String.init)
+      t.eq(sent, ["initialize", "session/new", "cursor/list_available_models"])
+      t.eq(offer.settings(for: "a").map(\.id), ["fast"])
+      t.eq(offer.efforts(for: "a"), ["low", "high"])
+      t.eq(offer.knowsEveryModel, !old)
+      // An older cursor-agent can't list them: other models show what was seen.
+      t.eq(offer.settings(for: "b").map(\.id), [old ? "fast" : "thinking"])
+      t.eq(offer.efforts(for: "b"), old ? ["low", "high"] : [])
+      t.eq(offer.settings(for: "c").map(\.id), old ? ["fast"] : [])
+    }
+  }
+}
+
+/// The value shown for a setting nobody picked is the one that model starts with.
+func modelDefaultsTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
+    defer { rig.cleanup() }
+    // Fast is on by default on "a" and off on "b".
+    let source = #"""
+    import json, sys
+    model = "a"; fast = {"a": "on", "b": "off"}
+    def opt(i, cat, cur, vals):
+        return {"id": i, "name": i, "category": cat, "type": "select", "currentValue": cur, "options": [{"value": v, "name": v} for v in vals]}
+    def options(): return [opt("model", "model", model, ["a", "b"]), opt("fast", "speed", fast[model], ["off", "on"])]
+    for line in sys.stdin:
+        m = json.loads(line); p = m.get("params") or {}
+        r = {"jsonrpc": "2.0", "id": m.get("id"), "result": {}}
+        if m["method"] == "initialize": r["result"] = {"protocolVersion": 1, "agentCapabilities": {}}
+        elif m["method"] == "session/new": r["result"] = {"sessionId": "s", "configOptions": options()}
+        elif m["method"] == "session/set_config_option":
+            if p["configId"] == "model": model = p["value"]
+            else: fast[model] = p["value"]
+            r["result"] = {"configOptions": options()}
+        print(json.dumps(r), flush=True)
+    """#
+    for name in ["plain-agent", "cursor-agent"] {
+      let script = rig.dir.appendingPathComponent(name)
+      try source.write(to: script, atomically: true, encoding: .utf8)
+      let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, script.path])
+      let c = SubagentCoordinator(
+        bridge: SubagentBridgeServer(
+          socketPath: rig.dir.appendingPathComponent("unused.sock").path, secretKey: Data("test".utf8)),
+        catalogURL: rig.dir.appendingPathComponent(name + ".json"),
+        stagingBaseDir: rig.dir.appendingPathComponent("bridge-sessions"))
+      let s = ThreadSession(thread: ThreadInfo(projectID: UUID(), agent: "fake", cwd: rig.dir.path), spec: spec)
+      defer { s.terminateNow() }
+      s.onOptionsChange = { c.noteOptions(from: $0) }
+      s.updateThread { $0.model = "b" }
+      s.connect()
+      t.expect(rig.wait { s.isConnected && s.status == .idle }, "connects")
+      @MainActor func start(_ model: String) -> String? { c.offer(for: spec).settings(for: model).first?.current }
+      t.eq(start("a"), "on")
+      t.eq(start("b"), "off")
+      s.setSetting("fast", value: "on")
+      t.expect(rig.wait { s.thread.settings?["fast"] == "on" }, "the pick is applied")
+      // Only Cursor keeps a chat's model and picks for its next session.
+      let cursor = name == "cursor-agent"
+      t.eq(start("b"), cursor ? "on" : "off")
+      t.eq(c.offer(for: spec).startModel, cursor ? "b" : "a")
     }
   }
 }
