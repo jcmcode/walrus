@@ -63,6 +63,8 @@ struct ScannedSymbol: Sendable {
   /// `throws`, and `throws(Foo)`.
   var canThrow = false
   var error: TypeName?
+  /// Its type is written with a `?`, which `type` leaves out.
+  var isOptional = false
 }
 
 struct ScannedParameter: Sendable {
@@ -73,6 +75,8 @@ struct ScannedParameter: Sendable {
   var repeats = false
   /// Can be left out of a call.
   var hasDefault = false
+  /// `[Row]?`
+  var isOptional = false
 }
 
 /// A chain, and where in the file it is read: the same name is something else further on.
@@ -95,6 +99,8 @@ struct ScannedLocal: Sendable {
   var generics: [String] = []
   /// `guard let name else`: what had the name before, so using it is using that.
   var same = false
+  /// Its type is written with a `?`.
+  var isOptional = false
   /// The one of the same name around it, by its place in the list. Looking outward hops along
   /// these, past any number of blocks that are over.
   var outer: Int?
@@ -125,6 +131,8 @@ struct ChainPart: Sendable {
   /// Empty when it isn't a name: a literal, `(a + b)`.
   var name: String
   var call = false
+  /// `rows.map` and not `rows?.map`: of an optional list, the first is the optional's own.
+  var isDirect = false
   /// Which token it is, to find what it is called with. Negative when that isn't one.
   var at: Int32 = -1
   var value: ChainValue?
@@ -179,7 +187,7 @@ indirect enum ChainValue: Sendable {
   /// What a closure given there has to return.
   case yields(ClosureParameter)
   /// The same for `list.map { … }`, where the whole call is known to be something.
-  case mapped(ScannedValue, of: ScannedValue, flat: Bool)
+  case mapped(ScannedValue, of: ScannedValue, flat: Bool, direct: Bool)
   /// `a ?? b` is what `a` is, or `b` where nothing says that.
   case either(ScannedValue, ScannedValue)
   /// A closure given to a call, by what it returns.
@@ -438,12 +446,12 @@ struct ScanState {
   @discardableResult
   mutating func local(
     _ name: String, _ visible: Range<Int>, _ value: ScannedValue? = nil, of symbol: Int? = nil, declares: Int? = nil,
-    same: Bool = false
+    same: Bool = false, isOptional: Bool = false
   ) -> Result {
     guard name != "_", !name.isEmpty, !visible.isEmpty else { return .nobody }
     let owner = symbol ?? self.owner
     file.symbols[owner].locals[name, default: []].append(
-      ScannedLocal(id: locals, visible: visible, value: value, symbol: declares, same: same))
+      ScannedLocal(id: locals, visible: visible, value: value, symbol: declares, same: same, isOptional: isOptional))
     locals += 1
     return .local(symbol: owner, name: name, index: file.symbols[owner].locals[name]!.count - 1)
   }
