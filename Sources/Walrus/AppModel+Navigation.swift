@@ -171,11 +171,7 @@ extension AppModel {
     let state = NavigationGate.State(
       mainWindowKey: MainWindowFocus.shared.isKey && mainWindowHasKeyboard,
       sheetAttached: mainWindow?.attachedSheet != nil, paletteOpen: showPalette, focus: focus ?? keyboardFocus)
-    let kind: NavigationGate.Action
-    switch action {
-    case .cycle: kind = .cycleThreads
-    case .attention: kind = .attention
-    }
+    let kind: NavigationGate.Action = action == .attention ? .attention : .cycleThreads
     // `possible` walks every thread (twice for attention), so it runs only once the window
     // state alone would allow the action.
     return NavigationGate.allows(kind, from: source, state: state) {

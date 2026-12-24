@@ -2,12 +2,6 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Subtle per-agent identity: glyph + tint (delegates to Theme tokens).
-enum AgentStyle {
-  static func color(_ agent: String) -> Color { Theme.agentColor(agent) }
-  static func symbol(_ agent: String) -> String { Theme.agentSymbol(agent) }
-}
-
 struct SidebarView: View {
   @Environment(AppModel.self) private var model
   @State private var filter = ""
@@ -668,7 +662,7 @@ struct SidebarView: View {
 
   private func commitRename(_ thread: ThreadInfo) {
     let t = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !t.isEmpty, t != thread.title { model.renameThread(thread, to: t) }
+    if !t.isEmpty, t != thread.title { model.updateThread(thread.id) { $0.title = t } }
     renaming = nil
   }
 }
@@ -961,60 +955,31 @@ struct SidebarPointerObserver: NSViewRepresentable {
     view.onPressEnd = onPressEnd
   }
 
-  final class ObserverView: NSView {
+  final class ObserverView: EventMonitorView {
     var onPressStart: (() -> Void)?
     var onPressEnd: (() -> Void)?
-    private var monitor: Any?
     private var downPoint: NSPoint?
+    override var observed: NSEvent.EventTypeMask { [.leftMouseDown, .leftMouseUp, .leftMouseDragged] }
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      removeMonitor()
-      guard window != nil else { return }
-      monitor = NSEvent.addLocalMonitorForEvents(
-        matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged]
-      ) { [weak self] event in
-        guard let self else { return event }
-        switch event.type {
-        case .leftMouseDown:
-          guard event.window === self.window, !self.isHiddenOrHasHiddenAncestor,
-            self.visibleBounds.contains(self.convert(event.locationInWindow, from: nil))
-          else { return event }
-          self.downPoint = event.locationInWindow
-          self.onPressStart?()
-        case .leftMouseDragged:
-          guard let start = self.downPoint else { return event }
-          let dx = event.locationInWindow.x - start.x
-          let dy = event.locationInWindow.y - start.y
-          if dx * dx + dy * dy > 36 {
-            self.downPoint = nil
-            self.onPressEnd?()
-          }
-        case .leftMouseUp:
-          if self.downPoint != nil {
-            self.downPoint = nil
-            self.onPressEnd?()
-          }
-        default:
-          break
-        }
-        return event
-      }
-    }
-
-    private func removeMonitor() {
-      if let monitor {
-        NSEvent.removeMonitor(monitor)
-        self.monitor = nil
-      }
       downPoint = nil
     }
 
-    deinit {
-      if let monitor { NSEvent.removeMonitor(monitor) }
+    override func observe(_ event: NSEvent) -> NSEvent? {
+      if event.type == .leftMouseDown {
+        guard isUnder(event) else { return event }
+        downPoint = event.locationInWindow
+        onPressStart?()
+      } else if let start = downPoint {
+        let dx = event.locationInWindow.x - start.x, dy = event.locationInWindow.y - start.y
+        if event.type == .leftMouseUp || dx * dx + dy * dy > 36 {
+          downPoint = nil
+          onPressEnd?()
+        }
+      }
+      return event
     }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
   }
 }
 

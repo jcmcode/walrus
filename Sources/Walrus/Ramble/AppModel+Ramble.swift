@@ -8,10 +8,7 @@ import WalrusCore
 extension AppModel {
   // MARK: - Queries
 
-  func ramble(_ id: UUID?) -> Ramble? {
-    guard let id else { return nil }
-    return rambles.first { $0.id == id }
-  }
+  func ramble(_ id: UUID?) -> Ramble? { rambles.first { $0.id == id } }
 
   /// A project's rambles, newest first.
   func rambles(in projectID: UUID) -> [Ramble] {
@@ -40,14 +37,8 @@ extension AppModel {
   }
 
   /// Agents that can run tasks, with whatever models/efforts their sessions advertised.
-  /// Asks the session host synchronously (up to a second): never read it from a view's
-  /// `body`, which re-runs on every redraw. Views read `cachedAgentOffers`.
-  var rambleAgentOffers: [AgentOffer] {
-    if let host = sessionHost, let offers = try? host.offers() { return offers }
-    return localAgentOffers
-  }
-
-  private var localAgentOffers: [AgentOffer] {
+  /// The session host, when there is one, knows more (`fetchOffers`).
+  var localAgentOffers: [AgentOffer] {
     availableAgents.map { subagentCoordinator.offer(for: $0) }
   }
 
@@ -87,10 +78,9 @@ extension AppModel {
   /// Retargets in place (same id, so an unsent draft survives). The ramble lives in its project's
   /// workspace, so the view follows it there, keeping each layout to its own project's panes.
   func retargetRamble(_ id: UUID, to projectID: UUID) {
-    guard var d = ramble(id), d.projectID != projectID,
-      localProjects.contains(where: { $0.id == projectID })
+    guard var d = ramble(id), d.projectID != projectID, localProjects.contains(where: { $0.id == projectID }),
+      d.retarget(to: projectID)
     else { return }
-    guard d.retarget(to: projectID) else { return }
     updateRamble(id) { $0 = d }
     switchProject(projectID)  // closes a ramble that isn't the new project's...
     openRambleID = id  // ...so reopen it
@@ -148,10 +138,9 @@ extension AppModel {
     guard let d = ramble(id) else { return }
     if let pid = d.plannerThreadID, let t = threadInfo(for: pid) { deleteThread(t) }
     for t in threads where t.rambleID == id {
-      existingSession(t.id)?.updateThread { $0.rambleID = nil; $0.rambleTaskKey = nil }
-      if let i = threads.firstIndex(where: { $0.id == t.id }) {
-        threads[i].rambleID = nil
-        threads[i].rambleTaskKey = nil
+      updateThread(t.id) {
+        $0.rambleID = nil
+        $0.rambleTaskKey = nil
       }
     }
     discardRambleReceipts(in: d)
@@ -215,7 +204,7 @@ extension AppModel {
       let plannerID = t.id
       ramblePreparing.insert(id)
       Task {
-        // Asked in the background (as `rambleAgentOffers` would, without blocking the submit).
+        // Asked in the background, without blocking the submit.
         let agents = (try? await host?.fetchOffers()) ?? localAgents
         let brief = await Task.detached(priority: .userInitiated) {
           let files = FileIndex.list(cwd: path, limit: 20000)
@@ -285,7 +274,7 @@ extension AppModel {
     }
     rambleNotices[id] = nil
     let agents = availableAgents.map(\.id)
-    let defaultAgent = projects.first { $0.id == d.projectID }.map { preferredAgent(for: $0) }
+    let defaultAgent = project(d.projectID).map { preferredAgent(for: $0) }
       ?? config.defaultAgent
     updateRamble(id) {
       RamblePlanner.apply(proposal, to: &$0, agents: agents, defaultAgent: defaultAgent)
@@ -453,10 +442,6 @@ extension AppModel {
     let s = session(for: info)
     guard !s.isBusy, s.queued.isEmpty else { return }
     s.send(RambleScheduler.launchPlan(for: t).prompt)
-  }
-
-  func reconcileRambles() {
-    for r in rambles { reconcileRamble(r.id) }
   }
 
   /// Status of a started task's thread, for the board.

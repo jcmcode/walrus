@@ -27,17 +27,9 @@ enum WalrusLogo {
   /// muzzle cut out.
   enum GlyphStyle: Sendable { case outline, solid }
 
-  /// Cached 16×18pt template icons for `MenuBarExtra` so AppKit renders them crisply at any
-  /// display scale and adapts automatically to light and dark menu bars.
-  private static let outlineMenuBarIcon = templateImage(size: NSSize(width: 16, height: 18), style: .outline)
-  private static let solidMenuBarIcon = templateImage(size: NSSize(width: 16, height: 18), style: .solid)
-
-  static func menuBarIcon(_ style: GlyphStyle) -> NSImage {
-    style == .solid ? solidMenuBarIcon : outlineMenuBarIcon
-  }
-
-  /// Render the Walrus glyph as a crisp vector-backed template `NSImage`.
-  static func templateImage(size: NSSize, style: GlyphStyle = .outline) -> NSImage {
+  /// Render the Walrus glyph as a vector-backed template `NSImage`, crisp at any display scale
+  /// and right in light and dark menu bars.
+  static func templateImage(size: NSSize, style: GlyphStyle) -> NSImage {
     let image = NSImage(size: size, flipped: true) { rect in
       guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
 
@@ -77,8 +69,7 @@ enum WalrusLogo {
   /// (head over ears, tusks over neck, muzzle over tusks), so whatever is behind the layer, a
   /// menu bar or an icon's background, shows through the glyph's interior and cut-outs.
   static func drawGlyph(
-    in ctx: CGContext, style: GlyphStyle, ink: CGColor, strokeWidth: CGFloat = 24,
-    eyeRadius: CGFloat = 17
+    in ctx: CGContext, style: GlyphStyle, ink: CGColor, strokeWidth: CGFloat, eyeRadius: CGFloat
   ) {
     ctx.saveGState()
     ctx.beginTransparencyLayer(auxiliaryInfo: nil)

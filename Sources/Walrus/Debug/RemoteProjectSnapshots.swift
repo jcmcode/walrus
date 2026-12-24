@@ -504,7 +504,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
       worktreePath: folder.path)
     m.threads.append(damaged)
     check(!m.offersWorktreeRemoval(damaged) && m.worktreeRelease(for: damaged) == nil && !m.isManagedWorktree(damaged)
-      && !m.archiveRemovesWorktree(of: damaged) && !m.canMergeBranch(damaged), "no worktree to remove or merge")
+      && m.archiveWorktreeEffect(of: damaged) == .none && !m.canMergeBranch(damaged), "no worktree to remove or merge")
     m.archiveThread(damaged)
     m.deleteThread(damaged)
     Snapshots.spin(0.3)

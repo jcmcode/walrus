@@ -183,12 +183,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       if request == nil { return confirmQuit(model) }
       // Markdown documents live only in memory until saved; a relaunch would drop them.
       guard model.confirmUnsavedMarkdownBeforeQuit() else {
-        AppUpdater.shared.onSparkleRelaunchAborted = nil
-        model.statusUpdatePending = false
-        ScratchWindows.terminating = false
+        abortTermination(model, sender: sender)
         return .terminateCancel
       }
-      return prepareUpdate(model) ? .terminateNow : .terminateCancel
+      return prepareUpdate(model, sender: sender) ? .terminateNow : .terminateCancel
     }
     // An upgraded wait must answer through `reply`, since AppKit is already waiting on one.
     guard upgradingWait || needsPreparation() else { return decision() }
@@ -277,14 +275,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   }
 
   @MainActor
-  private func prepareUpdate(_ model: AppModel) -> Bool {
+  private func prepareUpdate(_ model: AppModel, sender: NSApplication) -> Bool {
     do {
       try model.prepareForUpdate()
       return true
     } catch {
-      AppUpdater.shared.onSparkleRelaunchAborted = nil
-      ScratchWindows.terminating = false
-      model.statusUpdatePending = false
+      abortTermination(model, sender: sender)
       let alert = NSAlert()
       alert.messageText = "Walrus kept your sessions open"
       alert.informativeText = error.localizedDescription

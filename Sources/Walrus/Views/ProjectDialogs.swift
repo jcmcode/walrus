@@ -27,7 +27,7 @@ struct ProjectDialogs: ViewModifier {
   /// The project prompt first: it is asked from the project switcher, which is in front.
   /// A worktree request only while its removal is still possible.
   private var confirmation: Confirmation? {
-    if let project = model.pendingProjectRemoval { return .projectRemoval(project) }
+    if let project = model.projectPrompts.removal { return .projectRemoval(project) }
     guard let id = model.worktreeRemovalRequest, let thread = model.threadInfo(for: id),
       model.worktreeRelease(for: thread) != nil
     else { return nil }
@@ -50,7 +50,7 @@ struct ProjectDialogs: ViewModifier {
           get: { confirmation != nil },
           set: {
             guard !$0 else { return }
-            model.pendingProjectRemoval = nil
+            model.projectPrompts.removal = nil
             model.worktreeRemovalRequest = nil
           }),
         titleVisibility: .visible,
@@ -59,10 +59,10 @@ struct ProjectDialogs: ViewModifier {
         switch confirmation {
         case .projectRemoval(let project):
           Button("Remove Project", role: .destructive) {
-            model.pendingProjectRemoval = nil
+            model.projectPrompts.removal = nil
             model.removeProject(project)
           }
-          Button("Cancel", role: .cancel) { model.pendingProjectRemoval = nil }
+          Button("Cancel", role: .cancel) { model.projectPrompts.removal = nil }
         case .worktreeRemoval(let thread):
           Button("Remove Worktree", role: .destructive) {
             model.worktreeRemovalRequest = nil

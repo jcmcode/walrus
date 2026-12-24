@@ -76,11 +76,7 @@ struct NewThreadSheet: View {
   private var worktreePreviewPath: String? {
     guard isolates, !worktreeBranch.isEmpty else { return nil }
     let safe = worktreeBranch.replacingOccurrences(of: "/", with: "__")
-    let root = model.config.worktreeRoot
-    let base =
-      (root == "sibling" || root.isEmpty)
-      ? project.path + ".worktrees"
-      : Paths.expand(root) + "/" + URL(fileURLWithPath: project.path).lastPathComponent
+    let base = Git.worktreeFolder(repo: project.path, root: model.config.worktreeRoot)
     return ((base + "/" + safe) as NSString).abbreviatingWithTildeInPath
   }
 
@@ -94,10 +90,8 @@ struct NewThreadSheet: View {
         Spacer()
         // The other kind of session: agent and model picked in the chat, switchable later.
         Button {
-          let p = project
-          let m = model
           dismiss()
-          m.openNewChat(in: p)
+          model.openNewChat(in: project)
         } label: {
           Text("New chat instead")
             .font(Theme.ui(11.5))
@@ -123,7 +117,7 @@ struct NewThreadSheet: View {
       VStack(alignment: .leading, spacing: 14) {
         // Agent selector cards
         VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("Agent")
+          SectionLabel("Agent")
           if enabledAgents.isEmpty {
             // No agent to pick is otherwise a blank row over a dead Create button.
             VStack(alignment: .leading, spacing: 8) {
@@ -155,10 +149,13 @@ struct NewThreadSheet: View {
                   Text(spec.name)
                     .font(Theme.ui(12.5, active ? .semibold : .regular))
                     .foregroundStyle(active ? Theme.text : Theme.textDim)
+                    .lineLimit(1).minimumScaleFactor(0.8)  // five agents leave little room each
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 9)
-                .sheetCard(active ? tint.opacity(0.14) : Theme.panel, border: active ? tint.opacity(0.65) : Theme.border)
+                .outlined(
+                  active ? tint.opacity(0.14) : Theme.panel, stroke: active ? tint.opacity(0.65) : Theme.border,
+                  radius: Theme.radius)
               }
               .buttonStyle(.plain)
             }
@@ -169,7 +166,7 @@ struct NewThreadSheet: View {
 
         // Project selector
         VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("Project")
+          SectionLabel("Project")
           HStack {
             Image(systemName: "folder")
               .font(.system(size: 11.5))
@@ -186,7 +183,7 @@ struct NewThreadSheet: View {
               .lineLimit(1).truncationMode(.head)
           }
           .padding(.horizontal, 10).padding(.vertical, 6)
-          .sheetCard()
+          .outlined(Theme.panel, radius: Theme.radius)
         }
 
         if !model.copies(of: project).isEmpty { placeSection }
@@ -240,7 +237,7 @@ struct NewThreadSheet: View {
 
         // Interface
         if !elsewhere { VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("Open in")
+          SectionLabel("Open in")
           HStack(spacing: 6) {
             interfaceOption("Chat", symbol: "bubble.left", detail: "Walrus chat", selected: !terminalUI) {
               staysChat = false
@@ -255,7 +252,7 @@ struct NewThreadSheet: View {
 
         // First prompt
         VStack(alignment: .leading, spacing: 6) {
-          sectionLabel("First message (optional)")
+          SectionLabel("First message (optional)")
           ZStack(alignment: .topLeading) {
             if firstMessage.isEmpty {
               Text(promptDisabled
@@ -282,7 +279,7 @@ struct NewThreadSheet: View {
                 return .ignored
               }
           }
-          .sheetCard(border: Theme.borderStrong)
+          .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
         }
 
         if let error {
@@ -360,7 +357,7 @@ struct NewThreadSheet: View {
   /// This Mac, or one of the project's copies on devices.
   private var placeSection: some View {
     VStack(alignment: .leading, spacing: 8) {
-      sectionLabel("Run on")
+      SectionLabel("Run on")
       Picker("Run on", selection: Binding(get: { target?.id }, set: { new in
         // As when leaving a remote project: a message written for Chat isn't dropped.
         staysChat = new == nil && copyID != nil && !firstMessage.isEmpty
@@ -399,7 +396,7 @@ struct NewThreadSheet: View {
   /// Everything stays on Default, and can still be changed in chat afterwards.
   @ViewBuilder private var optionsSection: some View {
     VStack(alignment: .leading, spacing: 6) {
-      sectionLabel("Options")
+      SectionLabel("Options")
       let efforts = offer?.efforts(for: launch.model) ?? []
       let settings = offer?.settings(for: launch.model) ?? []
       if let offer, !offer.models.isEmpty || !efforts.isEmpty || !offer.modes.isEmpty || !settings.isEmpty {
@@ -444,10 +441,6 @@ struct NewThreadSheet: View {
     }
   }
 
-  private func sectionLabel(_ title: String) -> some View {
-    SectionLabel(title)
-  }
-
   private func optionMenu(
     _ title: String, value: String?, choices: [SessionChoice],
     defaultLabel customDefault: String? = nil, set: @escaping (String?) -> Void
@@ -468,7 +461,7 @@ struct NewThreadSheet: View {
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(.horizontal, 10).padding(.vertical, 6)
-      .sheetCard()
+      .outlined(Theme.panel, radius: Theme.radius)
     }
     .menuStyle(.button)
     .buttonStyle(.plain)
@@ -482,7 +475,7 @@ struct NewThreadSheet: View {
       guard !Task.isCancelled else { return }
       offers = fetched ?? []
     } else {
-      offers = model.rambleAgentOffers
+      offers = model.localAgentOffers
     }
   }
 
@@ -509,7 +502,9 @@ struct NewThreadSheet: View {
       }
       .padding(.horizontal, 10).padding(.vertical, 7)
       .frame(maxWidth: .infinity)
-      .sheetCard(selected ? Theme.selected : Theme.panel, border: selected ? Theme.accent.opacity(0.6) : Theme.border)
+      .outlined(
+        selected ? Theme.selected : Theme.panel, stroke: selected ? Theme.accent.opacity(0.6) : Theme.border,
+        radius: Theme.radius)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -606,13 +601,5 @@ struct NewThreadSheet: View {
         error = e.message
       }
     }
-  }
-}
-
-extension View {
-  /// Rounded fill with a hairline border: the sheet's pickers, fields and option cards.
-  fileprivate func sheetCard(_ fill: Color = Theme.panel, border: Color = Theme.border) -> some View {
-    background(fill, in: RoundedRectangle(cornerRadius: Theme.corner(7)))
-      .overlay(RoundedRectangle(cornerRadius: Theme.corner(7)).stroke(border, lineWidth: 1))
   }
 }

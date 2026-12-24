@@ -380,7 +380,7 @@ private extension CommandPalette {
           category: "Threads",
           title: t.title,
           subtitle: subtitle(t),
-          symbol: AgentStyle.symbol(t.agent),
+          symbol: Theme.agentSymbol(t.agent),
           agent: t.agent,
           status: model.status(of: t),
           searchText: [t.linkedItem.map { "#\($0.number)" }, device].compactMap { $0 }.joined(separator: " "),

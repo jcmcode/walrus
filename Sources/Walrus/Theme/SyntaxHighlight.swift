@@ -49,19 +49,16 @@ enum SyntaxHighlight {
   static func language(forPath path: String) -> String {
     let ext = (path as NSString).pathExtension.lowercased()
     switch ext {
-    case "swift": return "swift"
     case "ts", "tsx", "mts", "cts": return "ts"
     case "js", "jsx", "mjs", "cjs": return "js"
     case "py": return "python"
     case "rs": return "rust"
-    case "go": return "go"
-    case "json", "jsonl": return "json"
+    case "jsonl": return "json"
     case "sh", "bash", "zsh": return "sh"
     case "yml", "yaml": return "yaml"
     case "c", "h", "cpp", "cc", "hpp", "m", "mm": return "c"
     case "html", "xml", "svg": return "html"
-    case "css", "scss": return "css"
-    case "sql": return "sql"
+    case "scss": return "css"
     case "md", "markdown": return "md"
     default: return ext
     }

@@ -144,8 +144,7 @@ extension AppModel {
     switch plan.operation {
     case .newWorktree:
       if switchingCheckout != nil && !holding { return busy }
-      if let id = gitOperationRequest?.project, let project = projects.first(where: { $0.id == id }),
-        preferredAgent(for: project).isEmpty
+      if let project = project(gitOperationRequest?.project), preferredAgent(for: project).isEmpty
       { return "Set up a chat agent in Settings first. The new folder gets a chat of its own." }
       return nil
     case .removeWorktree(let path):
@@ -312,7 +311,6 @@ extension AppModel {
 
   private func moveReviewStarts(_ edits: [ReviewStartEdit], undo: Bool) {
     for edit in edits {
-      func change(_ thread: inout ThreadInfo) { if undo { edit.revert(&thread) } else { edit.apply(to: &thread) } }
       guard let i = threads.firstIndex(where: { $0.id == edit.thread }) else { continue }
       // An open Changes panel read its start when it appeared.
       let (old, new) = undo ? (edit.after.base, edit.before.base) : (edit.before.base, edit.after.base)
@@ -320,13 +318,7 @@ extension AppModel {
       for (cwd, changes) in changeModels where applies && changes.pinnedBase == old && Git.path(cwd, isInside: threads[i].effectiveWorktreePath) {
         changes.pinnedBase = new
       }
-      // A live session's copy, here or in the session host, is the one that lasts.
-      if let session = existingSession(edit.thread) {
-        session.updateThread(change)
-      } else {
-        change(&threads[i])
-        persist()
-      }
+      updateThread(edit.thread) { if undo { edit.revert(&$0) } else { edit.apply(to: &$0) } }
     }
   }
 

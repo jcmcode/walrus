@@ -73,7 +73,7 @@ enum AppIconGlyph: Identifiable, Hashable {
     if let cached = Self.menuBarCache[id] { return cached }
     let image: NSImage
     switch self {
-    case .classic(let style): image = WalrusLogo.menuBarIcon(style)
+    case .classic(let style): image = WalrusLogo.templateImage(size: NSSize(width: 16, height: 18), style: style)
     case .mascot(let g): image = MascotRenderer.templateImage(g, size: NSSize(width: 18, height: 18))
     }
     Self.menuBarCache[id] = image

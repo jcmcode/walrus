@@ -182,9 +182,7 @@ struct TerminalTabPanes: View {
       ForEach(store.tabs(for: place)) { tab in
         let shown = visible && tab.id == active
         TerminalPane(sessionName: tab.sessionName, cwd: place.cwd, visible: shown)
-          .opacity(shown ? 1 : 0)
-          .allowsHitTesting(shown)
-          .accessibilityHidden(!shown)
+          .shown(shown)
       }
     }
     .task(id: place.owner) { await store.adopt(place) }
@@ -247,14 +245,9 @@ struct TerminalTabButton: View {
     }
     .padding(.horizontal, 8)
     .frame(height: 22)
-    .background(
-      active ? Theme.panel : (hover ? Theme.raised.opacity(0.6) : .clear),
-      in: RoundedRectangle(cornerRadius: Theme.radius)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: Theme.radius)
-        .stroke(active ? Theme.border : .clear, lineWidth: 1)
-    )
+    .outlined(
+      active ? Theme.panel : (hover ? Theme.raised.opacity(0.6) : .clear), stroke: active ? Theme.border : .clear,
+      radius: Theme.radius)
     .contentShape(Rectangle())
     .onHover { hover = $0 }
     .onTapGesture(count: 2, perform: onStartRename)

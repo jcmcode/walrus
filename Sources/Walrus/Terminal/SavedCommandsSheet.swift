@@ -82,7 +82,6 @@ struct SavedCommandsSheet: View {
       .textFieldStyle(.plain)
       .font(font)
       .padding(.horizontal, 8).frame(height: 26)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border))
+      .outlined(Theme.raised, radius: Theme.radius)
   }
 }
