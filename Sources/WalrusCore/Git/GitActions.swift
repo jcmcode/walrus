@@ -1174,7 +1174,9 @@ extension Git {
         save.workingCommit = commit
         save.indexTree = before.index
       }
-      save.extras = try before.extra.save(in: wt.path)
+      var extras = before.extra
+      if dirty { extras.exact = true }
+      save.extras = try extras.save(in: wt.path)
       try job.record()
       removalCheckpoint?(.prepared)
       do throws(GitError) {
@@ -1332,9 +1334,36 @@ extension Git {
     let stagedEntries = g(path, ["-c", "core.quotePath=true", "ls-files", "--stage"])
     guard stagedEntries.ok else { throw fail(stagedEntries) }
     _ = try gi(["update-index", "--index-info"], input: stagedEntries.stdout)
+    /// Where case doesn't count, a file whose rename was staged is here under both names. Keep
+    /// the one it has now. Returns what is left, by its form without case.
+    func oneSpelling(_ spellings: [String: String]) throws(GitError) -> [String: [String]] {
+      let names = try gi(["ls-files", "-z"]).split(separator: "\0").map(String.init)
+      var same = Dictionary(grouping: names) { checkoutKey($0, ignoringCase: true) }
+      guard same.contains(where: { $0.value.count > 1 }) else { return same }
+      let old = Set(try gi(["ls-tree", "-r", "-z", "--name-only", headTree]).split(separator: "\0").map(String.init))
+      var stale = [String]()
+      for (key, both) in same where both.count > 1 {
+        // A commit can have both names, on a disk that can't. That is how it was.
+        if both.allSatisfy(old.contains) { continue }
+        guard let kept = both.first(where: { $0 == spellings[key] }) ?? both.first(where: { !old.contains($0) }) else { continue }
+        stale += both.filter { $0 != kept }
+        same[key] = [kept]
+      }
+      if !stale.isEmpty { _ = try gi(["update-index", "--force-remove", "-z", "--stdin"], input: stale.map { $0 + "\0" }.joined()) }
+      return same
+    }
+    // Git refuses to add a file while it is listed under another spelling.
+    if let spellings = inventory.spellings { _ = try oneSpelling(spellings) }
     _ = try gi(["add", "-A"])
     if !inventory.copies.isEmpty {
       _ = try gi(["rm", "-r", "-q", "-f", "--cached", "--ignore-unmatch", "--"] + inventory.copies.map { ":(top,literal)" + $0 })
+    }
+    if let spellings = inventory.spellings {
+      for (key, names) in try oneSpelling(spellings) {
+        guard names.count == 1, let disk = spellings[key], disk != names[0] else { continue }
+        extra.spellings = extra.spellings ?? [:]
+        extra.spellings?[names[0]] = disk
+      }
     }
     // A gitlink records only a commit ID. Removing a populated submodule or embedded repo
     // could discard its files, index and even its object database.
@@ -1407,9 +1436,10 @@ extension Git {
   }
 
   private static func createDeleteBranch(_ path: String, commit: String, job: inout RemovalJournal) throws(GitError) -> String {
+    // A number can be blocked by a lock Git left behind, so each attempt takes another.
     // An empty expected old value ensures a concurrent cleanup cannot overwrite a branch.
-    for _ in 0..<5 {
-      let name = deleteBranchPrefix + String(try nextDeleteBranchNumber(path))
+    for attempt in 0..<5 {
+      let name = deleteBranchPrefix + String(try nextDeleteBranchNumber(path) + attempt)
       job.branch = name
       try job.record()
       if g(path, ["update-ref", "refs/heads/\(name)", commit, ""]).ok { return name }

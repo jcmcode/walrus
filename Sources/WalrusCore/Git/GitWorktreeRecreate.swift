@@ -22,6 +22,8 @@ public struct RecreatedWorktree: Equatable, Sendable {
 
   /// Where the saved files are when they couldn't be put back and their branch is gone.
   package var savedCommit: String?
+  /// What couldn't be put back, when everything else was. The recovery branch has these.
+  package var unrestored: [String] = []
   /// Folders with files from a checkout that was cut off and that someone changed or added.
   package var keptFolders: [String] = []
   /// Git's lock on the index, left in a checkout Walrus didn't touch because it had changed.
@@ -397,6 +399,7 @@ extension Git {
         }
         // A hook can outlive Git's time limit and still be writing. Recovery finishes this.
         guard added.status != 124 else {
+          try PendingRecreate(path: path, main: main, branch: name, timedOut: true).record()
           throw GitError("The checkout at \(path) took too long. Walrus will try to put your saved changes back later.")
         }
         // Git runs `post-checkout` last and returns its exit code. The checkout itself is whole,
@@ -412,8 +415,9 @@ extension Git {
     }
   }
 
-  package enum RecreateStep: String, CaseIterable { case started, added, restored, forgotten }
+  package enum RecreateStep: String, CaseIterable { case started, added, written, restored, forgotten }
   /// Tests kill an isolated helper between these steps.
+  package static var recreateTimeLimit: TimeInterval = 120
   package static var recreateCheckpoint: ((RecreateStep) -> Void)?
 
   /// Written before Git makes the checkout. Without it, a crash before the saved work is back
@@ -423,6 +427,8 @@ extension Git {
     let branch: String?
     /// Names the folders a cut-off checkout is moved to, so they are still found after a crash.
     var aside: UUID?
+    /// Git or its hook ran into the time limit. Starting again by itself would only repeat that.
+    var timedOut: Bool?
 
     func record() throws(GitError) {
       do { try JSONEncoder().encode(self).write(to: recreateURL(path), options: .atomic) }
@@ -436,9 +442,10 @@ extension Git {
 
   /// Git and every hook it starts keep one file open, so a later Walrus can tell whether any of
   /// them is still at work. A process ID wouldn't cover a hook that outlives Git.
-  private static func tracedGit(_ path: String, cwd: String, _ args: [String]) -> Shell.Result {
-    Shell.run(["/bin/sh", "-c", #"exec 9<"$1" || exit 126; shift; exec "$@""#, "sh", recreateGitURL(path).path,
-      Shell.which("git") ?? "/usr/bin/git", "-c", "core.quotepath=off", "-C", cwd] + args, timeout: 120)
+  private static func tracedGit(_ path: String, cwd: String, _ args: [String], input: URL? = nil, index: String? = nil) -> Shell.Result {
+    Shell.run(["/bin/sh", "-c", #"exec 9<"$1" || exit 126; exec <"$2" || exit 126; shift 2; exec "$@""#, "sh",
+      recreateGitURL(path).path, input?.path ?? "/dev/null", "/usr/bin/env"] + (index.map { ["GIT_INDEX_FILE=" + $0] } ?? [])
+      + [Shell.which("git") ?? "/usr/bin/git", "-c", "core.quotepath=off", "-C", cwd] + args, timeout: recreateTimeLimit)
   }
 
   private static func recreated(_ path: String, main: String, branch: String?) -> GitWorktree? {
@@ -535,6 +542,12 @@ extension Git {
       if checkoutKey(file.standardizedFileURL.deletingLastPathComponent().path) == checkoutKey(path) { return admin }
     }
     return nil
+  }
+
+  package static func unrestoredMessage(_ names: [String], branch: String?, commit: String?) -> String {
+    let shown = names.prefix(5).map { "“\($0)”" }.joined(separator: ", ") + (names.count > 5 ? " and \(names.count - 5) more" : "")
+    return "Your uncommitted changes are back, except for \(shown). Those are still "
+      + (branch.map { "on branch \($0)." } ?? "in commit \(commit ?? "").")
   }
 
   package static func lockMessage(_ lock: String) -> String {
@@ -707,22 +720,29 @@ extension Git {
       var confirmed = work == nil || restored
       if restored { result.restoredChanges = work != nil }
       if let work, !restored {
-        // `git restore` runs `post-checkout` too (as a file checkout): a hook there would
-        // edit the saved work after it was put back. It ran once already, for `worktree add`.
-        func restore(_ source: String, _ which: String, _ paths: [String]) -> Bool {
-          tracedGit(path, cwd: path, caseConfig + ["--literal-pathspecs", "-c", "core.fileMode=true", "-c", "core.hooksPath=/dev/null",
-            "restore", "--source=\(source)", which] + paths).ok
+        // No hooks: `post-checkout` ran once already, for `worktree add`.
+        let config = caseConfig + ["--literal-pathspecs", "-c", "core.fileMode=true", "-c", "core.hooksPath=/dev/null"]
+        var files = WorktreePutBack(path: path, main: main, head: head, work: work, exact: extras.exact == true) { args, input, index in
+          tracedGit(path, cwd: path, config + args, input: input, index: index)
         }
-        // Only the files that had changes. Someone can already have opened another one here, and
-        // naming all of them makes Git write all of them again.
-        let list = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-restore-\(UUID())")
-        defer { try? FileManager.default.removeItem(at: list) }
-        let changed = Shell.runBytes(["git", "-C", path, "diff-tree", "-r", "-z", "--name-only", "--no-renames", head, work],
-          timeout: 60, env: Shell.gitEnvironment())
-        let files = changed.result.ok && (changed.stdout.isEmpty || ((try? changed.stdout.write(to: list)) != nil
-          && restore(work, "--worktree", ["--pathspec-from-file=" + list.path, "--pathspec-file-nul"])))
-        let staged = files && (index.map { restore($0, "--staged", ["--", "."]) } ?? true)
-        if files && staged && extras.restore(at: path, work: work) {
+        var failed = [String]()
+        let began = files.run()
+        recreateCheckpoint?(.written)
+        if began {
+          failed = files.failed + extras.restore(at: path, work: work).filter { !files.failed.contains($0) }
+          // Exactly the saved index, whatever a hook staged. A path can't stop another here.
+          if let index {
+            // From scratch. Git trusts the sizes it noted for a file over what is in it.
+            if !tracedGit(path, cwd: path, config + ["read-tree", index]).ok {
+              failed.append("staged changes")
+              result.leftoverLock = absoluteGitDir(path).map { $0 + "/index.lock" }.flatMap { entryExists($0) ? $0 : nil }
+            }
+            _ = tracedGit(path, cwd: path, config + ["update-index", "-q", "--refresh"])
+          }
+          failed += extras.respell(at: path)
+        }
+        result.unrestored = failed
+        if began && failed.isEmpty {
           result.restoredChanges = true
           // Drop the recovery branch only once the checkout provably holds the same files
           // and the same index. With no `index` note what was staged is unknown, and the
@@ -737,8 +757,9 @@ extension Git {
           } catch { confirmed = false }
         } else {
           result.restoreFailed = true
+          result.savedCommit = work
         }
-      }
+      } else { _ = extras.respell(at: path) }
       // Never a branch someone has since checked out or turned into a symbolic ref.
       if confirmed, !extras.retainsHistory, let recovery, !worktrees(main).contains(where: { $0.branch == recovery }),
         !g(main, ["symbolic-ref", "--quiet", "refs/heads/\(recovery)"]).ok,
@@ -749,8 +770,11 @@ extension Git {
     }
     recreateCheckpoint?(.restored)
     result.earlierBranches = notes.earlier
-    forgetRemovedWorktree(repo: main, refBases: removedWorktreeRefBases(path))
-    forgetEarlierWork(repo: main, path: path)
+    // With something missing they stay, and the next removal links the branch to this path.
+    if !result.restoreFailed {
+      forgetRemovedWorktree(repo: main, refBases: removedWorktreeRefBases(path))
+      forgetEarlierWork(repo: main, path: path)
+    }
     removalSkills?.settle(path, .recreated)
     recreateCheckpoint?(.forgotten)
     try? clearRecreate(path)

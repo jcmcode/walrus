@@ -671,7 +671,9 @@ extension AppModel {
         if let current = threadInfo(for: owner.id) { runWorktreeSetup(for: current, claimedFolder: folder) }
         var notes: [String] = []
         if info.recreatedBranch, let branch { notes.append("Branch “\(branch)” had been deleted and was created again at its last commit.") }
-        if let recovery = info.recoveryBranch {
+        if !info.unrestored.isEmpty {
+          notes.append(Git.unrestoredMessage(info.unrestored, branch: info.recoveryBranch, commit: info.savedCommit))
+        } else if let recovery = info.recoveryBranch {
           if info.restoredChanges {
             notes.append("Your uncommitted changes are back. A copy is also kept on branch \(recovery).")
           } else if info.restoreFailed {
@@ -680,7 +682,7 @@ extension AppModel {
             notes.append("The worktree came back on a different commit than it was removed at, so what was saved then was not applied. It is on branch \(recovery).")
           }
         }
-        if info.restoreFailed, info.recoveryBranch == nil, let commit = info.savedCommit {
+        if info.unrestored.isEmpty, info.restoreFailed, info.recoveryBranch == nil, let commit = info.savedCommit {
           notes.append("Files there changed since, so the saved changes were not put back. They are in commit \(commit).")
         }
         if let lock = info.leftoverLock { notes.append(Git.lockMessage(lock)) }

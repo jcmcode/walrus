@@ -693,6 +693,7 @@ func restoreCutOffTests(_ t: T) throws {
     ("lock only", { _ in }),
     ("restored", { path in write(path, "readme", "edited"); write(path, "new.txt", "untracked") }),
     ("half", { path in write(path, "readme", "edi"); write(path, "new.txt", "untr") }),
+    ("old files gone", { path in try? FileManager.default.removeItem(atPath: path + "/readme") }),
   ] as [(String, (String) -> Void)] {
     for next in ["recover", "recreate"] {
       try removed { repo, path in
@@ -798,5 +799,39 @@ func earlyWriteTests(_ t: T) throws {
     t.eq(rev(path, ["show", ":readme"]), "staged")
     // Not exactly what was saved, so that stays too.
     t.expect(result.restoredChanges && result.recoveryBranch == "walrus-wt-delete-1", "\(result)")
+  }
+}
+
+/// A hook that always takes too long must not be started again and again.
+func slowHookTests(_ t: T) throws {
+  try removed { repo, path in
+    try hook(repo, "echo x >> '\(repo)/.git/hook-runs'; sleep 3")
+    Git.recreateTimeLimit = 1
+    defer { Git.recreateTimeLimit = 120 }
+    guard case .failure(let error) = Git.recreateWorktree(repo: repo, path: path, branch: "topic") else { return t.fail("no timeout") }
+    t.expect(error.message.contains("too long"), error.message)
+    var said = ""
+    t.expect(spin(20) { said += Git.recoverWorktreeRemovals().filter { !$0.contains("still making") }.joined(); return !Git.removalPending(path) }, said)
+    t.expect(said.contains("post-checkout") && said.contains("walrus-wt-delete-1"), said)
+    for _ in 0..<3 { t.expect(Git.recoverWorktreeRemovals().isEmpty) }
+    t.eq(text(repo + "/.git/hook-runs"), "x\n")
+    t.expect(!FileManager.default.fileExists(atPath: path))
+    // Once the hook is quicker, everything is still there to put back.
+    try hook(repo, nil)
+    _ = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
+    isBack(t, repo, path)
+  }
+}
+
+func recoveryBranchLockTests(_ t: T) throws {
+  try withRemoval { repo, path, _ in
+    write(path, "readme", "edited")
+    let lock = repo + "/.git/refs/heads/walrus-wt-delete-1.lock"
+    write(repo + "/.git/refs/heads", "walrus-wt-delete-1.lock", "")
+    let result = Git.removeWorktreeKeepingThreads(path: path)
+    t.eq(try? result.get(), "walrus-wt-delete-2")
+    t.expect(FileManager.default.fileExists(atPath: lock))
+    t.eq(rev(repo, ["show", "walrus-wt-delete-2:readme"]), "edited")
+    try FileManager.default.removeItem(atPath: lock)
   }
 }

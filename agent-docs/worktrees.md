@@ -51,19 +51,19 @@ Remove All Merged requires a reachable tip with a commit in the branch reflog. T
 
 ## Recreating it
 
-`AppModel.recreateWorktree` → `Git.recreateWorktree`: `git worktree add` of the branch at the old path, then the saved work is put back (`git restore --source` from `work` for the files and from `index` for the index). It refuses rather than guesses:
+`AppModel.recreateWorktree` → `Git.recreateWorktree`: `git worktree add` of the branch at the old path, then the saved work is put back (`WorktreePutBack` from `work` for the files, then `git read-tree` of `index`). It refuses rather than guesses:
 
 - an existing folder at the path, or a missing parent folder (a disk that isn't mounted), fails with nothing changed;
 - a locked registration or a branch checked out elsewhere fails with no checkout made (a stale registration of the missing folder may already have been cleared);
 - a branch deleted meanwhile is created again at the noted commit; with no note it fails;
 - if the checkout comes back on a different commit than it was removed at, the saved work is not laid over it: it stays on its recovery branch and the notification names it;
-- a failing `post-checkout` hook doesn’t stop it: Git keeps that checkout, so the work goes back and the hook’s error is reported;
+- a failing `post-checkout` hook doesn’t stop it: Git keeps that checkout, so the work goes back and the hook’s error is reported. After a hook that ran into the time limit, recovery clears the checkout once and doesn’t start it again;
 - a `.recreating` file beside the journal marks a recreate until the notes are gone. While it exists the path counts as pending. Recovery, another recreate or a removal finishes it, but only if every file is still the committed or the saved version. Otherwise nothing is touched and the recovery branch or commit is named. Git and its hooks hold a `.git` file beside the marker open, and recovery waits for them. A checkout nobody used is moved to `<path>-unfinished-…` with its registration and made again, never written into. `UnchangedFiles` deletes only files that are the very ones checked. Anything else stays there, and the user is told where;
 - a removal never overwrites notes whose work wasn’t put back without keeping the branch under `earlier/`, which the next recreate reports;
 - a stale registration of the missing folder is cleared only when it is on a branch with nothing staged; one holding staged work or a detached commit (a folder that was moved, not deleted) is refused with what to run;
 - the recovery branch is deleted only after the checkout provably holds the same files and the same index, and it is the branch the notes name (one step, never through a symbolic branch, never one checked out somewhere). With the `index` note missing it is kept.
 
-The recovery tree uses raw regular-file bytes, including filtered output and line endings. Recreate restores these and private `0600` permissions. Git keeps the executable bit. Extended attributes, ACLs, other permission details and index flags are outside this backup. A `post-checkout` hook's edits to a tracked file are replaced by the saved version.
+The recovery tree uses raw regular-file bytes, including filtered output and line endings. Recreate restores these and private `0600` permissions. Git keeps the executable bit. Extended attributes, ACLs, other permission details and index flags are outside this backup. Names keep their case. `WorktreePutBack` writes only paths that had changes, each by itself. One that can't be written, because a hook or the user put something else there, is named, and then the notes and recovery branch stay. A `post-checkout` hook's edits are replaced in files that had changes and stay in others, and then the recovery branch is kept.
 
 A worktree removed by an older session host, or deleted by hand, has no notes: it comes back clean, and any `walrus-wt-delete-<n>` branch made at the time still holds its work.
 
@@ -92,6 +92,6 @@ Unmerged work is named, by the same rule: the delete confirmation lists it befor
 
 `swift run walrus-tests worktree-recreate` (the git round trip), `subagent-branch-cleanup` (which branches go) and `thread-lifecycle` (which checkouts a removal or an archive frees). `WALRUS_WORKTREE_LIVE=1 WALRUS_SNAPSHOT=/tmp/snaps WALRUS_SNAPSHOT_ONLY=TerminalMode swift run Walrus` drives remove, recreate and `archiveThread` (a worktree Walrus made goes, one the user made stays) through a real `AppModel` in a throwaway repo and prints `ok worktree live`; the same area renders the banner (`worktree-removed-chat.png`).
 
-Run `walrus-tests removal-` for interrupted removal and loss cases. Opt in to the hidden APFS test image with `WALRUS_REMOVAL_VOLUMES=1`, the 120,000-file slow cleanup with `WALRUS_REMOVAL_STRESS=1` and the 32-clone timing test with `WALRUS_REMOVAL_PACKAGES=1`. Use disposable repositories only.
+Run `walrus-tests removal-` for interrupted removal and loss cases. Opt in to the hidden APFS test image with `WALRUS_REMOVAL_VOLUMES=1`, the 120,000-file slow cleanup and every combination of saved changes with `WALRUS_REMOVAL_STRESS=1` and the 32-clone timing test with `WALRUS_REMOVAL_PACKAGES=1`. Use disposable repositories only.
 
 For a local layout test, set `WALRUS_REMOVAL_FIXTURE` to a temporary copy under `/tmp` containing SwiftPM’s `repositories` and `checkouts` directories, including Sparkle. The test copies it again and redirects the checkouts’ absolute object paths and origins before exercising removal. Set `WALRUS_REMOVAL_VENV` to a disposable Python environment under `/tmp` to include its installed files. Run `walrus-tests removal-layout`.

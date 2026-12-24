@@ -55,9 +55,10 @@ func worktreeRecreateTests(_ t: T) throws {
   let saved = try Git.removeWorktreeKeepingThreads(path: dirty).get()
   t.expect(saved?.hasPrefix("walrus-wt-delete-") == true)
   t.expect(!fm.fileExists(atPath: dirty))
-  // All four notes, written together: the commit, the saved files, the index and the branch's name.
+  // All five notes, written together: the commit, the saved files, the index, the branch's name
+  // and that the files are byte for byte.
   let dirtyNotes = refs("refs/walrus/removed/")
-  t.eq(dirtyNotes.map { String($0.split(separator: "/").last ?? "") }.sorted(), ["head", "index", "recovery", "work"])
+  t.eq(dirtyNotes.map { String($0.split(separator: "/").last ?? "") }.sorted(), ["extras", "head", "index", "recovery", "work"])
   func dirtyNote(_ name: String) -> String { dirtyNotes.first { $0.hasSuffix("/" + name) } ?? "missing" }
   t.eq(rev(dir, ["rev-parse", "--verify", dirtyNote("head")]), dirtyHead)
   t.eq(rev(dir, ["rev-parse", "--verify", dirtyNote("index")]), dirtyIndex)
@@ -256,7 +257,7 @@ func worktreeRecreateTests(_ t: T) throws {
   let deleted = try add("feat/deleted")
   write(deleted, "wip.txt", "wip\n")
   let deletedSaved = try Git.removeWorktreeKeepingThreads(path: deleted).get()
-  t.eq(refs("refs/walrus/removed/").count, 4)  // head, work, index and the recovery branch's name
+  t.eq(refs("refs/walrus/removed/").count, 5)  // head, work, index, extras and the recovery branch's name
   Git.forgetRemovedWorktree(repo: dir, path: deleted)
   t.eq(refs("refs/walrus/removed/"), [])
   t.eq(rev(dir, ["show", "\(deletedSaved ?? "missing"):wip.txt"]), "wip")  // forgetting never deletes the branch
@@ -461,7 +462,7 @@ private func worktreeRecreatePathFormTests(_ t: T, dir: String, wtRoot: String) 
     t.eq(rev(dir, ["for-each-ref", "refs/heads/\(caseSaved ?? "missing")"]), "")
     // Forgetting under a third spelling drops them too, and keeps the recovery branch.
     let again = try Git.removeWorktreeKeepingThreads(path: wtRoot + "/CASEWT").get()
-    t.eq(removedNotes(dir).count, 4)
+    t.eq(removedNotes(dir).count, 5)
     Git.forgetRemovedWorktree(repo: dir, path: wtRoot + "/CaseWt")
     t.eq(removedNotes(dir), [])
     t.eq(rev(dir, ["show", "\(again ?? "missing"):wip.txt"]), "w")
@@ -497,7 +498,7 @@ private func worktreeRecreatePathFormTests(_ t: T, dir: String, wtRoot: String) 
   t.eq(read(nfc + "/wip.txt"), "u\n")
   t.eq(removedNotes(dir), [])
   let unicodeSaved = try Git.removeWorktreeKeepingThreads(path: nfc).get()
-  t.eq(removedNotes(dir).count, 4)
+  t.eq(removedNotes(dir).count, 5)
   Git.forgetRemovedWorktree(repo: dir, path: nfd)
   t.eq(removedNotes(dir), [])
   sh(dir, ["branch", "-D", unicodeSaved ?? "missing"])
@@ -517,7 +518,7 @@ private func worktreeRecreatePathFormTests(_ t: T, dir: String, wtRoot: String) 
   let digest = SHA256.hash(data: Data(legacyKey.utf8)).prefix(10).map { String(format: "%02x", $0) }.joined()
   let oldBase = "refs/walrus/removed/\(digest)"
   let written = removedNotes(dir)
-  t.eq(written.count, 4)
+  t.eq(written.count, 5)
   let newBase = String(written[0].prefix(upTo: written[0].lastIndex(of: "/") ?? written[0].endIndex))
   if newBase != oldBase {
     for name in ["head", "work", "index"] {
@@ -593,8 +594,8 @@ private func worktreeRecreateRestoreTests(_ t: T, dir: String, wtRoot: String) t
   t.eq(removedNotes(dir), [])
   sh(dir, ["branch", "-D", hookedSaved ?? "missing"])
 
-  // Putting the work back fails (a hook leaves the index locked): reported as a failed
-  // restore, not as a branch that moved on, and the recovery branch keeps everything.
+  // Part of it fails (a hook leaves the index locked): the files are back, what isn't is named,
+  // and the notes and recovery branch keep everything.
   let locked = try add("feat/locked")
   write(locked, "base.txt", "locked edit\n")
   write(locked, "untracked.txt", "u\n")
@@ -604,11 +605,13 @@ private func worktreeRecreateRestoreTests(_ t: T, dir: String, wtRoot: String) t
   try hook(nil)
   try? fm.removeItem(atPath: adminDir(locked) + "/index.lock")
   t.expect(lockedBack.restoreFailed)
-  t.expect(!lockedBack.restoredChanges)
+  t.expect(!lockedBack.restoredChanges && lockedBack.unrestored == ["staged changes"])
+  t.expect(lockedBack.leftoverLock?.hasSuffix("/index.lock") == true)
+  t.expect(removedNotes(dir).contains { $0.hasSuffix("/work") })
   t.expect(!lockedBack.recreatedBranch)
   t.eq(lockedBack.recoveryBranch, lockedSaved)
-  t.eq(read(locked + "/base.txt"), "base\n")
-  t.expect(!fm.fileExists(atPath: locked + "/untracked.txt"))
+  t.eq(read(locked + "/base.txt"), "locked edit\n")
+  t.eq(read(locked + "/untracked.txt"), "u\n")
   t.eq(rev(dir, ["show", "\(lockedSaved ?? "missing"):base.txt"]), "locked edit")
   t.eq(rev(dir, ["show", "\(lockedSaved ?? "missing"):untracked.txt"]), "u")
   sh(dir, ["branch", "-D", lockedSaved ?? "missing"])
