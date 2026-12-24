@@ -518,7 +518,7 @@ extension SkillStore {
         guard let info = try? folder.info(name) else { continue }
         if owned.contains(where: { receipt in
           guard receipt.path == SkillFolder.absolute(path), receipt.name == name else { return false }
-          return receipt.copy?.owns(info) == true || receipt.link?.owns(info) == true
+          return receipt.match(info) != .other || receipt.link.map { $0.match(info) != .other } == true
         }) { continue }
         if info.st_mode & S_IFMT == S_IFLNK {
           guard FileManager.default.fileExists(atPath: base + "/" + name + "/SKILL.md") else { continue }

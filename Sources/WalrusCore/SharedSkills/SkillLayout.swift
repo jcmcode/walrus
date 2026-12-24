@@ -85,6 +85,14 @@ extension SkillStore {
   func finishLayout(_ checkout: SkillCheckout, project: UUID, main: String?, active: Bool,
     known: Set<String>) throws -> String? {
     let path = checkout.path
+    // Forgetting a folder or link here would also drop its rule.
+    if let known = try locked({ $0.layouts[path] }) {
+      let places = known.folders.map { ($0.key, $0.value) } + known.links.map { (".claude/skills/" + $0.key, $0.value) }
+      for (relative, stamp) in places {
+        guard let (parent, leaf) = try? checkout.root.parent(of: relative), let info = try? parent.info(leaf) else { continue }
+        if stamp.match(info) == .unsure { throw SkillUnsure() }
+      }
+    }
     let copies = try locked { $0.copies.filter { $0.path == path && $0.copy != nil } }
     let shared = try checkout.shared()
     let isolate = main != nil && active && !known.isEmpty

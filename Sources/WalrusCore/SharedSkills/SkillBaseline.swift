@@ -85,7 +85,9 @@ extension SkillStore {
     func owner(_ base: String, _ name: String, _ info: stat) -> Owner {
       let records = state.copies.filter { $0.name == name }, here = records.filter { $0.path == base }
       if here.contains(where: { $0.owns(info) }) { return .walrus }
-      if let checkout = try? SkillFolder(base), records.contains(where: { $0.moved(info, name: name, to: checkout) }) { return .walrus }
+      let moves = (try? SkillFolder(base)).map { checkout in records.map { $0.moved(info, name: name, to: checkout) } } ?? []
+      if moves.contains(.same) { return .walrus }
+      if moves.contains(.unsure) || here.contains(where: { $0.match(info) == .unsure }) { return .unclear }
       guard info.st_mode & S_IFMT == S_IFDIR,
         let folder = try? SkillFolder(base + "/.agents/skills/" + name) else { return .user }
       func matches(_ stamp: SkillStamp) -> Bool { (try? SkillFiles.placed(in: folder, stamp: stamp).hash) == stamp.hash }
@@ -102,8 +104,9 @@ extension SkillStore {
           || state.layouts[root.base]?.history.map({ ".walrus-" + $0.uuidString }) == root.name ? .walrus : .unclear
       }
       if root.provider == ".agents" { return owner(root.base, root.name, root.info) }
-      if state.copies.contains(where: { $0.link?.owns(root.info) == true })
-        || state.layouts.values.contains(where: { $0.links.values.contains { $0.owns(root.info) } }) { return .walrus }
+      let links = (state.copies.compactMap(\.link) + state.layouts.values.flatMap(\.links.values)).map { $0.match(root.info) }
+      if links.contains(.same) { return .walrus }
+      if links.contains(.unsure) { return .unclear }
       guard root.info.st_mode & S_IFMT == S_IFLNK,
         (try? FileManager.default.destinationOfSymbolicLink(atPath: top + "/" + root.path)) == "../../.agents/skills/" + root.name,
         let agents = try? SkillFolder(root.base + "/.agents/skills"), let copy = try? agents.info(root.name) else { return .user }

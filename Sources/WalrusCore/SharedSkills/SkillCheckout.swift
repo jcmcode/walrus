@@ -1,25 +1,5 @@
 import Foundation
 
-struct SkillStamp: Codable, Equatable {
-  let device: Int32
-  let inode: UInt64
-  let seconds: Int
-  let nanos: Int
-  let hash: String
-
-  let files: [String: String]?
-
-  init(_ info: stat, hash: String, files: [String: String]? = nil) {
-    self.files = files
-    device = info.st_dev
-    inode = info.st_ino
-    seconds = info.st_birthtimespec.tv_sec
-    nanos = info.st_birthtimespec.tv_nsec
-    self.hash = hash
-  }
-  func owns(_ info: stat) -> Bool { self == Self(info, hash: hash, files: files) }
-}
-
 struct SkillCopy: Codable, Equatable {
   var project: UUID
   var path: String
@@ -118,6 +98,7 @@ struct SkillCheckout {
 
   func verified(_ item: SkillCopy, filesOnly: Bool) throws -> [String] {
     let shared = try shared()
+    if let info = try parent(".agents", create: false)?.info(item.name), item.match(info) == .unsure { throw SkillUnsure() }
     guard let agents = try parent(".agents", create: false), let info = try agents.info(item.name),
       let copy = item.copy, copy.owns(info), try git?.tracked(item.name, shared: shared) != true,
       try SkillFiles.placed(in: SkillFolder(item.name, in: agents.fd), stamp: copy).hash == copy.hash else { return [] }
@@ -139,12 +120,16 @@ struct SkillCheckout {
 
   /// Whether Walrus placed what is at this path (`SkillOwnership`). Nothing there counts too.
   /// `previous` has the records of this skill elsewhere, in case the whole checkout moved.
+  /// Throws when the disk can't be confirmed. That is no user's folder to make way for either.
   func recognize(_ item: inout SkillCopy, previous: [SkillCopy] = []) throws -> Bool {
     let name = item.name
     var known = false
     if let agents = try parent(".agents", create: false), let current = try agents.info(name) {
       if !item.owns(current) {
-        guard let old = previous.first(where: { $0.moved(current, name: name, to: root) }) else { return false }
+        guard let old = previous.first(where: { $0.moved(current, name: name, to: root) == .same }) else {
+          if item.match(current) == .unsure || previous.contains(where: { $0.moved(current, name: name, to: root) == .unsure }) { throw SkillUnsure() }
+          return false
+        }
         item.copy = old.pending?.owns(current) == true ? old.pending : old.copy
       }
       known = true

@@ -546,3 +546,194 @@ func skillChoiceTests(_ t: T) throws {
     }
   }
 }
+
+/// What a copy goes through in its life, right after `change` did something to its disk or to
+/// what the records say about it. `known`: it is still proven to be Walrus's.
+private func skillLife(_ t: T, _ label: String, known: Bool, in make: (_ body: (URL) throws -> Void) throws -> Void,
+  change: @escaping (SkillFixture) throws -> Void) throws {
+  for step in ["enabled", "update", "off", "remove", "launch", "stage", "commit", "baseline", "worktree", "own"] {
+    try make { base in
+      let f = try SkillFixture(base)
+      let note = label + " " + step
+      try f.add()
+      let tree = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get().path
+      _ = try f.refresh()
+      let row = try f.refresh()
+      for (key, value) in [("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgSign", "false")] { try git(f.repo, "config", key, value) }
+      Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
+      defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      func says(_ row: SkillRow) -> Bool { row.issues.contains { $0.message.contains("can’t confirm") } }
+      func show() throws {
+        try skillWrite(f.repo.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
+        try skillWrite(f.repo.appendingPathComponent("notes.txt"), "notes")
+      }
+      if step == "own" {
+        // The user's own folder in the copy's place is theirs, however little is known.
+        try f.fm.removeItem(at: f.copy)
+        try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo"))
+      }
+      try change(f)
+      let before = contents(f.repo)
+      func untouched(_ line: UInt = #line) { t.eq(contents(f.repo), before, line: line) }
+      switch step {
+      case "enabled", "launch":
+        for _ in 0..<2 {
+          if step == "launch" {
+            try f.store.beforeLaunch(chat(f.project, f.repo.path), project: f.project)
+            t.eq(f.store.warning(for: f.project.id) == nil, known)
+          } else { t.eq(try says(f.refresh()), !known) }
+        }
+        untouched()
+        f.clean(t, f.repo)
+        t.expect(f.rules(f.repo).contains(copyPath), note)
+        t.eq(f.store.verifiedPaths(in: f.repo.path).count, known ? 2 : 0)
+      case "update":
+        try skillWrite(f.original, skillMarkdown("demo", "New"))
+        t.eq(try says(f.refresh()), !known)
+        if known { t.eq(try String(contentsOf: f.copy.appendingPathComponent("SKILL.md"), encoding: .utf8), skillMarkdown("demo", "New")) } else { untouched() }
+        f.clean(t, f.repo)
+      case "off", "remove":
+        try f.store.choose(row, scope: step == "off" ? SkillScope() : nil)
+        for _ in 0..<2 {
+          let rows = try f.store.refresh(projects: [f.project], threads: [])
+          t.eq(rows[f.project.id]?.contains(where: says) == true, !known)
+        }
+        f.clean(t, f.repo)
+        if known { t.expect(!f.has(f.repo, copyPath) && !f.has(f.repo, linkPath) && !f.rules(f.repo).contains("Walrus"), note) } else {
+          untouched()
+          // Doing what the row says ends it.
+          for dir in [f.repo.path, tree] {
+            try f.fm.removeItem(atPath: dir + "/" + copyPath)
+            try f.fm.removeItem(atPath: dir + "/" + linkPath)
+          }
+          t.expect(try f.store.refresh(projects: [f.project], threads: [])[f.project.id]?.contains(where: says) != true, note)
+          t.expect(!f.rules(f.repo).contains("Walrus"), note)
+        }
+      case "stage", "commit":
+        try skillWrite(f.original, skillMarkdown("demo", "New"))
+        try show()
+        guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
+        var said: String?
+        let result = step == "stage" ? Git.stageAll(f.repo.path) : Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true).map { _ in }
+        if case .failure(let error) = result { said = error.message }
+        t.expect(known ? said == nil : said?.contains(copyPath) == true, note + ": " + (said ?? "silent"))
+        let paths = Shell.run(["git", "ls-files"], cwd: f.repo.path).stdout
+        t.eq(paths, ".gitignore\nnotes.txt\n")
+        untouched()
+      case "baseline":
+        try skillWrite(f.original, skillMarkdown("demo", "New"))
+        try show()
+        let made = Git.createSubagentWorktree(parentCWD: f.repo.path, branch: "child", root: "sibling", changes: .all, skills: f.store)
+        switch made {
+        case .success(let made): t.expect(known && !f.has(URL(fileURLWithPath: made.cwd), copyPath), note)
+        case .failure(let error): t.expect(!known && error.message.contains(copyPath), note + ": " + error.message)
+        }
+      case "worktree":
+        try skillWrite(URL(fileURLWithPath: tree + "/" + copyPath + "/output/a.txt"), "a")
+        t.expect(Git.removeWorktreeKeepingThreads(path: tree).isOK, note)
+        let saved = try f.refresh().issues.filter(\.output)
+        t.eq(saved.compactMap { try? String(contentsOfFile: $0.path + "/output/a.txt", encoding: .utf8) }, ["a"])
+      default:
+        for scope in [SkillScope(projects: [f.project.id]), SkillScope(), nil] {
+          if let now = try f.store.refresh(projects: [f.project], threads: [])[f.project.id]?.first(where: { $0.source == nil }) { try f.store.choose(now, scope: scope) }
+          _ = try f.store.refresh(projects: [f.project], threads: [])
+          t.eq(contents(f.repo).filter { $0.key.hasPrefix(copyPath) }, before.filter { $0.key.hasPrefix(copyPath) })
+        }
+      }
+    }
+  }
+}
+
+/// Every record that names a disk, as another mount, an older build or another disk leaves it.
+private func editStamps(_ value: Any, _ edit: (inout JSON) -> Void) -> Any {
+  if let list = value as? [Any] { return list.map { editStamps($0, edit) } }
+  guard var object = value as? JSON else { return value }
+  for (key, item) in object { object[key] = editStamps(item, edit) }
+  if object["inode"] != nil { edit(&object) }
+  return object
+}
+
+func skillDiskTests(_ t: T) throws {
+  let cases: [(String, Bool, (inout JSON) -> Void)] = [
+    ("another number", true, { $0["device"] = 7 }),
+    ("older build", true, { $0["volume"] = nil }),
+    ("older build, another number", true, { $0["device"] = 7; $0["volume"] = nil }),
+    ("another disk", false, { $0["volume"] = "00112233445566778899AABBCCDDEEFF" }),
+    ("disk without an ID", false, { $0["volume"] = "" }),
+  ]
+  for (label, known, edit) in cases {
+    try skillLife(t, label, known: known, in: { try withDirectory("disk", $0) }) { f in
+      let state = try JSONSerialization.jsonObject(with: Data(contentsOf: f.settings))
+      try JSONSerialization.data(withJSONObject: editStamps(state, edit)).write(to: f.settings)
+    }
+  }
+  // A record with only a number proves nothing about a folder that moved, unless the number fits.
+  for number in [true, false] {
+    try withDirectory("disk-moved") { base in
+      let f = try SkillFixture(base)
+      try f.add()
+      _ = try f.refresh()
+      let state = try JSONSerialization.jsonObject(with: Data(contentsOf: f.settings))
+      try JSONSerialization.data(withJSONObject: editStamps(state) { stamp in
+        stamp["volume"] = nil
+        if !number { stamp["device"] = 7 }
+      }).write(to: f.settings)
+      let moved = base.appendingPathComponent("moved")
+      try f.fm.moveItem(at: f.repo, to: moved)
+      let project = Project(name: "Again", path: moved.path), before = contents(moved)
+      try f.store.choose(f.row([project], project.id), scope: SkillScope())
+      _ = try f.store.refresh(projects: [project], threads: [])
+      t.eq(f.has(moved, copyPath), !number)
+      if !number { t.eq(contents(moved), before) }
+    }
+  }
+}
+
+/// Opt in where a disposable, hidden disk image may be attached. It comes back under another
+/// device number, as disks do after a restart.
+func skillImageTests(_ t: T) throws {
+  guard ProcessInfo.processInfo.environment["WALRUS_SKILLS_IMAGE"] == "1" else { return }
+  func disk(_ args: String...) throws {
+    let result = Shell.run(["/usr/bin/hdiutil"] + args, timeout: 90)
+    guard result.ok else { throw GitError(result.stderr) }
+  }
+  func attach(_ image: String, _ dir: String) throws {
+    try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try disk("attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", dir, image)
+  }
+  func device(_ path: String) -> dev_t {
+    var info = stat()
+    return stat(path, &info) == 0 ? info.st_dev : -1
+  }
+  try withDirectory("image") { temp in
+    let image = temp.path + "/skills.dmg", other = temp.path + "/other.dmg", dir = temp.path + "/disk", spare = temp.path + "/spare"
+    for file in [image, other] { try disk("create", "-quiet", "-size", "64m", "-fs", "APFS", "-volname", "WalrusTest", file) }
+    for storeInside in [true, false] {
+      var numbers = Set<dev_t>()
+      try skillLife(t, "image, store \(storeInside ? "inside" : "outside")", known: true, in: { body in
+        try attach(image, dir)
+        defer {
+          for place in [dir, spare] where device(place) != device(temp.path) {
+            do { try disk("detach", "-quiet", "-force", place) } catch { print("FAIL test image detach \(place) \(error)"); exit(1) }
+          }
+        }
+        let base = URL(fileURLWithPath: dir + "/" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
+        if !storeInside {
+          let support = temp.appendingPathComponent(UUID().uuidString)
+          try FileManager.default.createDirectory(at: support, withIntermediateDirectories: false)
+          try FileManager.default.createSymbolicLink(at: base.appendingPathComponent("support"), withDestinationURL: support)
+        }
+        try body(base)
+      }) { _ in
+        let before = device(dir)
+        try disk("detach", "-quiet", "-force", dir)
+        try attach(other, spare)
+        try attach(image, dir)
+        numbers.formUnion([before, device(dir)])
+        t.expect(device(dir) != before, "the number didn't change")
+      }
+      print("  device numbers", numbers.sorted())
+    }
+  }
+}

@@ -257,6 +257,8 @@ package struct SkillStore: Sendable {
             state = try SkillState(bytes)
             cache.last = (bytes, state)
           }
+          // Every time, because a disk that was away can be back.
+          if state.lacksDisks { state.identifyDisks() }
         } catch {
           guard original.st_mode & S_IFMT == S_IFREG,
             try root.info(name)?.st_ino == original.st_ino else { throw error }

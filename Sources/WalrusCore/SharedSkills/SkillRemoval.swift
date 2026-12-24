@@ -203,7 +203,7 @@ final class SkillRemoval {
             // The user's own can hold the same files. Nothing would be saved or reported if it
             // passed for a copy that can be placed again, so this takes proof.
             let record = receipt?.owns(info) == true ? receipt
-              : try folder(prefix).flatMap { root in state.copies.first { $0.moved(info, name: name, to: root) } }
+              : try folder(prefix).flatMap { root in state.copies.first { $0.moved(info, name: name, to: root) == .same } }
             let known = record.flatMap { manifest(live, info, [$0.copy, $0.pending].compactMap { $0 }) }
             let found = try SkillFiles.leftovers(live, placed: known ?? [:])
             let edited = known == nil || found.changed
