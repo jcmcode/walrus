@@ -6,7 +6,7 @@ Read this before changing `scripts/install.sh` or what Walrus checks for on a ne
 
 Without an administrator account there is no Homebrew: the script takes Node.js from nodejs.org into `~/.local` and puts Walrus in `~/Applications`.
 
-The installer helper and app both call `SubagentSkill.syncGlobalSkill`. Link the bundled folder in `~/.agents/skills` and `~/.claude/skills` so Codex sees a regular file and Claude sees its own location. Preserve the opt-out, unrelated links and user files.
+The installer helper and app both call `SubagentSkill.syncGlobalSkill`. Link the bundled folder in `~/.agents/skills` and `~/.claude/skills` so Codex sees a regular file and Claude sees its own location. Preflight both destinations. Preserve the opt-out and unrelated files. Legacy bundled installs with extra files keep those extras in `walrus-skill-backups` beside the skills folder.
 
 ## Checks
 

@@ -37,9 +37,11 @@ final class SkillEvents {
   let store: SkillStore?
   var rows = [UUID: [SkillRow]]()
   var error: String?
+  var warnings = [UUID: String]()
   var previewOpen = false
   var busy = false
   @ObservationIgnored private var events: SkillEvents?
+  @ObservationIgnored private var notices: SkillEvents?
   @ObservationIgnored private weak var model: AppModel?
   @ObservationIgnored private var complete = false
   @ObservationIgnored private var removed = Set<UUID>()
@@ -55,9 +57,21 @@ final class SkillEvents {
     queue.async { [weak self] in
       try? store.prepare()
       DispatchQueue.main.async { [weak self] in
+        self?.notices = SkillEvents(store.notices) { [weak self] in self?.readWarnings() }
+        self?.readWarnings()
         self?.events = SkillEvents(store.library) { [weak self] in self?.refresh() }
         self?.refresh()
       }
+    }
+  }
+
+  private func readWarnings() {
+    guard let store, let model else { return }
+    let ids = model.projects.map(\.id)
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      var warnings = [UUID: String]()
+      for id in ids { warnings[id] = store.warning(for: id) }
+      DispatchQueue.main.async { [weak self, warnings] in self?.warnings = warnings }
     }
   }
 

@@ -38,6 +38,12 @@ import WalrusCore
       shots.shot("skills-review", CGSize(width: 464, height: 305)) {
         SkillReview(project: project, item: item)
       }
+      let loose = dir.appendingPathComponent("instructions.md")
+      try Data("---\nname: Check Layout\ndescription: Quick check\n---\nInspect".utf8).write(to: loose)
+      let fix = try SkillImport(url: loose)
+      shots.shot("skills-suggestion", CGSize(width: 464, height: 344)) {
+        SkillReview(project: project, item: fix)
+      }
       var row = SkillRow(item.name, url: url, summary: info, hash: "a", scope: SkillScope(projects: [project.id]))
       row.issues = [SkillIssue("/tmp/atlas", "Edited copy", edit: "b")]
       model.projectSkills.rows[project.id] = [
@@ -50,10 +56,19 @@ import WalrusCore
       shots.shot("skills-list", CGSize(width: Theme.sidebarDefaultWidth, height: 608)) {
         SidebarView(allProjectsOverride: false)
       }
+      shots.shot("skills-list-full", CGSize(width: Theme.sidebarDefaultWidth, height: 710)) {
+        SidebarView(allProjectsOverride: false)
+      }
       shots.shot("skills-narrow", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 708)) {
         SidebarView(allProjectsOverride: false)
       }
-      shots.shot("skills-projects", CGSize(width: 400, height: 254)) { SkillChooser(row: row).fixedSize() }
+      let chosen = row
+      row.issues = [SkillIssue("/tmp/atlas", "Saved files from this skill", output: true)]
+      model.projectSkills.rows[project.id] = [row]
+      shots.shot("skills-output", CGSize(width: Theme.sidebarDefaultWidth, height: 450)) {
+        SidebarView(allProjectsOverride: false)
+      }
+      shots.shot("skills-projects", CGSize(width: 400, height: 254)) { SkillChooser(row: chosen).fixedSize() }
       if model.projectSkills.store == nil && model.subagentCoordinator.skillStore == nil {
         print("PASS Skills snapshot isolation")
       } else { Snapshots.record("FAIL Skills snapshot isolation") }

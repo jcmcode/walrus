@@ -195,13 +195,42 @@ func skillOutputTests(_ t: T) throws {
 }
 
 func skillLayoutTests(_ t: T) throws {
-  for kind in ["module", "separate", "bare", "case", "alias", "claude", "later", "removed", "negate", "file", "reverse", "outside"] {
+  try withDirectory("remove-project") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    try skillWrite(f.copy.appendingPathComponent("output/result.json"), "mine")
+    let setup = WorktreeSetup(copy: [".agents", ".claude"])
+    let report = setup.apply(from: f.repo.path, to: f.other.path, excluding: try f.store.checkedPaths(in: f.repo.path))
+    t.expect(report.copied.isEmpty)
+    t.expect(!f.fm.fileExists(atPath: f.other.path + "/.agents/skills/demo"))
+    let rows = try f.store.refresh(projects: [f.second], threads: [])
+    t.expect(!f.fm.fileExists(atPath: f.copy.path))
+    t.expect((try? f.fm.destinationOfSymbolicLink(atPath: f.link.path)) == nil)
+    let outputs = rows[f.second.id]?.flatMap(\.issues).filter(\.output) ?? []
+    t.expect(outputs.contains { (try? String(contentsOfFile: $0.path + "/output/result.json", encoding: .utf8)) == "mine" })
+    t.expect(!(try String(contentsOf: f.exclude, encoding: .utf8)).contains("Walrus"))
+  }
+  try withDirectory("bad-original") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    try f.fm.createSymbolicLink(atPath: f.original.deletingLastPathComponent().path + "/bad", withDestinationPath: "../outside")
+    let invalid = try f.refresh()
+    let replacement = base.appendingPathComponent("replacement.md")
+    try skillWrite(replacement, skillMarkdown("demo", "replacement"))
+    try f.store.add(SkillImport(url: replacement), to: f.second.id, replacing: invalid.hash)
+    let row = try f.refresh()
+    t.eq(row.scope?.projects, [f.project.id, f.second.id])
+    t.eq(try Data(contentsOf: f.copy.appendingPathComponent("SKILL.md")), try Data(contentsOf: replacement))
+  }
+  for kind in ["module", "separate", "bare", "case", "alias", "claude", "later", "removed", "negate", "file", "agents-file", "reverse", "outside", "agents-outside"] {
     try withDirectory("layouts") { base in
       let f = try SkillFixture(base)
       try f.add()
       var path = f.repo.path
       let alias = base.appendingPathComponent("alias")
-      let skills = f.repo.appendingPathComponent(".claude/skills")
+      let skills = f.repo.appendingPathComponent(kind.hasPrefix("agents-") ? ".agents/skills" : ".claude/skills")
       switch kind {
       case "module":
         try git(f.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", f.other.path, "sub")
@@ -218,14 +247,14 @@ func skillLayoutTests(_ t: T) throws {
         try f.fm.createSymbolicLink(at: alias, withDestinationURL: base)
         path = alias.path + "/main"
       case "negate": try skillWrite(f.repo.appendingPathComponent(".gitignore"), "!.claude/skills/**\n")
-      case "file": try skillWrite(skills, "mine")
-      case "reverse", "outside", "claude":
+      case "file", "agents-file": try skillWrite(skills, "mine")
+      case "reverse", "outside", "agents-outside", "claude":
         let dst = kind == "reverse" ? f.repo.appendingPathComponent(".agents/skills") : skills
         try f.fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try f.fm.createSymbolicLink(atPath: dst.path, withDestinationPath: kind == "reverse" ? "../.claude/skills" : (kind == "outside" ? base.path : "../.agents/skills"))
+        try f.fm.createSymbolicLink(atPath: dst.path, withDestinationPath: kind == "reverse" ? "../.claude/skills" : (kind.hasSuffix("outside") ? base.path : "../.agents/skills"))
       default: break
       }
-      if ["file", "reverse", "outside", "claude"].contains(kind) {
+      if ["file", "agents-file", "reverse", "outside", "agents-outside", "claude"].contains(kind) {
         try git(f.repo, "add", "-A")
         try git(f.repo, "commit", "-qm", "layout")
       }
@@ -236,7 +265,7 @@ func skillLayoutTests(_ t: T) throws {
         return row
       }
       let row = try refresh()
-      if ["file", "reverse", "outside"].contains(kind) {
+      if ["file", "agents-file", "reverse", "outside", "agents-outside"].contains(kind) {
         t.expect(row.issues.contains { $0.message.contains("link") || $0.message.contains("file") }, kind)
         return
       }
@@ -363,6 +392,9 @@ func skillGitReviewTests(_ t: T) throws {
         try skillWrite(dir.appendingPathComponent(".DS_Store"), "extra")
         try SubagentSkill.installGlobalSkill(root: root, bundledFile: bundle)
         t.eq(try String(contentsOf: dir.appendingPathComponent("SKILL.md"), encoding: .utf8), "bundled")
+        let backups = root.deletingLastPathComponent().appendingPathComponent("walrus-skill-backups")
+        let kept = try f.fm.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil)
+        t.expect(kept.contains { (try? Data(contentsOf: $0.appendingPathComponent(".DS_Store"))) == Data("extra".utf8) })
         try f.fm.removeItem(at: dir)
         try skillWrite(dir, "mine")
         t.expect(try SubagentSkill.installGlobalSkill(root: root, bundledFile: bundle) == ())
