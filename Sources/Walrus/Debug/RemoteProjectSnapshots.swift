@@ -88,6 +88,22 @@ enum RemoteProjectSnapshots: SnapshotArea {
     pr.shot("remote-no-agents", CGSize(width: 530, height: 480)) {
       NewThreadSheet(project: model.projects.first { $0.id == remote.id } ?? remote, previewOffers: []).padding(16)
     }
+    let row = SkillRow("check-layout", url: tmp.appendingPathComponent("check-layout"), summary: "Check layout changes.", hash: "a",
+      scope: SkillScope(projects: [local.id]))
+    pr.shot("remote-skill-projects", CGSize(width: 400, height: 254)) { SkillChooser(row: row).fixedSize() }
+
+    // One bad entry in the servers file, which a project on a device has nothing in.
+    model.sharedMCP.loadError = "Server 2 is damaged."
+    for (name, thread) in [("remote", chat), ("local", localChat)] {
+      pr.shot("remote-mcp-damaged-\(name)", CGSize(width: 800, height: 420), settle: 0.3) {
+        ThreadView(session: model.session(for: thread, cachedItems: []))
+      }
+    }
+    model.removeProject(remote)
+    check(!model.projects.contains { $0.id == remote.id } && model.projectPrompts.removalError == nil,
+      "damaged MCP settings don't keep a remote project")
+    model.removeProject(local)
+    check(model.projects.contains { $0.id == local.id } && model.projectPrompts.removalError != nil, "they still keep a local one")
   }
 
   /// One local project with chats here and on a copy of it: every answer is about the thread.

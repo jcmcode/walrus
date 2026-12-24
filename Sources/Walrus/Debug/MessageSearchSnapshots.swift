@@ -15,7 +15,7 @@ enum MessageSearchSnapshots: SnapshotArea {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-messages-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmp) }
     var here = Project(name: "walrus", path: tmp.appendingPathComponent("walrus").path)
-    let there = Project(name: "agent-sdk", path: tmp.appendingPathComponent("agent-sdk").path)
+    var there = Project(name: "agent-sdk", path: tmp.appendingPathComponent("agent-sdk").path)
     func thread(_ project: Project, _ agent: String, _ title: String, days: Double, parent: UUID? = nil) -> ThreadInfo {
       var t = ThreadInfo(projectID: project.id, agent: agent, title: title, cwd: project.path, parentThreadID: parent)
       t.updated = Date().addingTimeInterval(-days * 86_400)
@@ -27,6 +27,12 @@ enum MessageSearchSnapshots: SnapshotArea {
     var archived = thread(here, "claude", "Old networking notes with a title long enough to be cut off by its details", days: 40)
     archived.archived = true
     let other = thread(there, "agy", "Add streaming diff benchmarks", days: 3)
+    // The same title in the same project, on a device.
+    let device = RemoteDevice(name: "Build box", destination: "dev@build.example.com")
+    let copy = RemoteCopy(location: RemoteLocation(deviceID: device.id, path: "/home/dev/agent-sdk"))
+    there.setCopies([copy])
+    var away = thread(there, "agy", other.title, days: 4)
+    away.cwd = (try? RemoteAnchor.prepare(copy, in: tmp)) ?? ""
     let unified = thread(here, "claude", "One chat, any agent", days: 2)
     here.setUnified(unified, true)
     // Enough titles to push the messages out of view.
@@ -36,7 +42,9 @@ enum MessageSearchSnapshots: SnapshotArea {
 
     let model = Snapshots.scratchModel(in: tmp)
     model.projects = [here, there, removed]
-    model.threads = [front, long, child, archived, other, unified, doomed] + titled
+    model.config.devices = [device]
+    model.config.remoteDevicesEnabled = true
+    model.threads = [front, long, child, archived, other, away, unified, doomed] + titled
     model.selection = front.id
 
     func items(_ count: Int, for t: ThreadInfo, with found: [Int: String]) -> [ChatItem] {
@@ -57,7 +65,8 @@ enum MessageSearchSnapshots: SnapshotArea {
       archived.id: items(90, for: archived, with: [7: "Écrit en 2024 : exponential backoff « à la main », voir la note."]),
       unified.id: items(80, for: unified, with: [5: "A second backoff, and no more than that.", 60: "The backoff is final."]),
       doomed.id: items(2, for: doomed, with: [1: "Forget the periwinkle."]),
-      other.id: items(4, for: other, with: [3: "Benchmarks retry\n\n- with exponential backoff\n- three times"]),
+      other.id: items(4, for: other, with: [3: "Benchmarks retry\n\n- with exponential backoff\n- three times", 1: "The numbers settled after a warm-up lap."]),
+      away.id: items(4, for: away, with: [3: "The numbers settled after a warm-up lap."]),
     ]
     for (id, rows) in saved { model.store.saveTranscript(id, rows) }
     model.store.flush()
@@ -74,8 +83,13 @@ enum MessageSearchSnapshots: SnapshotArea {
     check("this project first, then the latest", backoff.map(\.chat.id).last == other.id && backoff.count == 4,
       "\(backoff.map(\.snippet))")
 
+    let twins = hits("warm-up lap").compactMap { model.paletteItem(for: $0, query: "")?.message?.detail }
+    check("only a device chat names its machine",
+      twins.count == 2 && twins.contains { $0.hasPrefix("agent-sdk on Build box ·") } && twins.contains { $0.hasPrefix("agent-sdk ·") },
+      "\(twins)")
+
     let shots = Snapshots.Renderer(dir: r.dir, model: model)
-    for (name, query) in [("mixed", "backoff"), ("only", "exponential backoff"), ("none", "zzqx nothing says this")] {
+    for (name, query) in [("mixed", "backoff"), ("only", "exponential backoff"), ("none", "zzqx nothing says this"), ("device", "warm-up lap")] {
       CommandPalette.previewQuery = query
       shots.shot("palette-messages-\(name)", CGSize(width: 720, height: 520), settle: 0.8) { CommandPalette() }
     }

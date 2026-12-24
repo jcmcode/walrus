@@ -2192,6 +2192,8 @@ final class AppModel {
     // Let the user finish saving documents first. Keep the dock, chats and
     // project intact if we can't remove its private settings.
     guard discardMarkdownDock(for: project.id, beforeClose: {
+      // No servers are kept for a project on a device, so a damaged file must not hold it here.
+      if project.isRemote { return true }
       do {
         try sharedMCP.forget([project.id])
         return true
