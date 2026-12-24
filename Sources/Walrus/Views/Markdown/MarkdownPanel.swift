@@ -101,6 +101,8 @@ struct MarkdownPanel: View {
 /// A pane with no file open.
 struct EditorEmptyState: View {
   @Environment(AppModel.self) private var model
+  /// Whether its pane is the one in use.
+  let inUse: Bool
 
   var body: some View {
     VStack(spacing: 12) {
@@ -121,9 +123,14 @@ struct EditorEmptyState: View {
     // The palette and the side panel list a chat's checkout; without a chat there is none.
     if model.workPlace != nil {
       Button("Go to File…") { model.paletteScope = .files }.help("⌘P")
-      // The rail has the button for them, except when the editor covers it.
-      if model.editorMaximized { Button("Browse Files") { model.showFiles() }.help("⇧⌘E") }
       if model.offersInspector { Button("Review Changes") { model.openChanges() }.help("⇧⌘D") }
+      // The rail has the button for them, except when the editor covers it. Only the pane in use
+      // shows it, so there are never two. The others keep its place: pressing the mouse in a pane
+      // puts it in use, and the button being clicked must not move away.
+      if model.editorMaximized {
+        Button("Browse Files") { model.showFiles() }.help("⇧⌘E")
+          .opacity(inUse ? 1 : 0).disabled(!inUse).accessibilityHidden(!inUse)
+      }
     } else {
       Button("Open File…") { model.choosePanelDocuments(contentTypes: [.item]) }
       Button("New Markdown File") { model.newMarkdown() }
@@ -137,13 +144,13 @@ struct EditorEmptyState: View {
 /// the bar at the top right only.
 struct MarkdownTabBar: View {
   @Environment(AppModel.self) private var model
+  @Environment(\.editorDropTarget) private var dropTarget
   @Environment(ChromeGitMonitor.self) private var git: ChromeGitMonitor?
   let dock: MarkdownDock
   let pane: EditorPanes.Pane
   let width: CGFloat
   /// The one pane there is room for: the others are a click away at the start of the bar.
   let alone: Bool
-  let drop: DragPreview<PaneDropZone>
   @State private var tabsWidth: CGFloat = 0
 
   static let height: CGFloat = 29
@@ -176,7 +183,7 @@ struct MarkdownTabBar: View {
               ForEach(docs) { doc in
                 MarkdownTab(
                   doc: doc, dock: dock, pane: pane.id, title: names[doc.id] ?? doc.title,
-                  selected: !showsChanges && doc.id == pane.selected, inUse: inUse, drop: drop).id(doc.id)
+                  selected: !showsChanges && doc.id == pane.selected, inUse: inUse).id(doc.id)
               }
               // What the tabs leave free, as wide as the bar has room for.
               Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -189,6 +196,9 @@ struct MarkdownTabBar: View {
           }
           .scrollIndicators(.never)
           .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { tabsWidth = $0 }
+          .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(EditorDropTarget.space)) } action: { frame in
+            dropTarget?.setBarFrame(frame, for: pane.id)
+          }
           // The tab you are in is never the one cut off.
           .onChange(of: pane.selected, initial: true) { _, id in
             if let id { DispatchQueue.main.async { scroller.scrollTo(id) } }
@@ -320,6 +330,7 @@ private struct ChangesTab: View {
 
 private struct MarkdownTab: View {
   @Environment(AppModel.self) private var model
+  @Environment(\.editorDropTarget) private var dropTarget
   let doc: MarkdownDocument
   let dock: MarkdownDock
   let pane: UUID
@@ -328,7 +339,6 @@ private struct MarkdownTab: View {
   let selected: Bool
   /// In the pane that has the user's attention; the colors of the others are quieter.
   let inUse: Bool
-  let drop: DragPreview<PaneDropZone>
   @State private var hovered = false
   @State private var closeHovered = false
 
@@ -382,8 +392,11 @@ private struct MarkdownTab: View {
       RoundedRectangle(cornerRadius: Theme.radius)
         .stroke(selected ? Theme.border : .clear, lineWidth: 1))
     .contentShape(Rectangle())
+    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(EditorDropTarget.space)) } action: { frame in
+      dropTarget?.setTabFrame(frame, for: doc.id, in: pane)
+    }
     .onTapGesture { dock.select(doc.id, in: pane) }
-    .modifier(EditorTabDragSource(tab: doc.id, pane: pane, title: title, drop: drop))
+    .modifier(EditorTabDragSource(tab: doc.id, pane: pane, title: title))
     .onHover { hovered = $0 }
     .help(doc.url.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "Not saved yet")
     .contextMenu {

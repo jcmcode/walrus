@@ -192,6 +192,519 @@ private func codeMapSwiftValuesTests(_ t: T) throws {
   t.expect(links(map, from: "Box.make").contains("uses Box.item"))
 }
 
+/// `$0.1.isBusy`: the values of a tuple by their numbers.
+func codeMapTupleTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "a.swift": """
+    struct Job { func stop() {}
+      func start() {} }
+    struct Other { func stop() {} }
+    struct Board {
+      let rows: [(Int, Job)]
+      let deep: [(Int, (Other, Job))]
+      func plain() { rows.forEach { $0.1.stop() } }
+      func named() { for row in rows { row.1.stop() } }
+      func nested() { deep.forEach { $0.1.0.stop() } }
+      func number() { rows.forEach { $0.0.stop() } }
+      func unknown() { elsewhere().1.stop() }
+      func literal() { let x = 1.5; x.stop() }
+    }
+    """
+  ])
+  t.expect(links(map, from: "Board.plain").contains("calls Job.stop"), "\(links(map, from: "Board.plain"))")
+  t.expect(links(map, from: "Board.named").contains("calls Job.stop"), "\(links(map, from: "Board.named"))")
+  t.expect(links(map, from: "Board.nested").contains("calls Other.stop"), "\(links(map, from: "Board.nested"))")
+  // What isn't one of ours, or isn't known, is left out.
+  for name in ["number", "unknown", "literal"] {
+    t.expect(!links(map, from: "Board.\(name)").contains { $0.hasSuffix(".stop") }, "\(name): \(links(map, from: "Board.\(name)"))")
+  }
+}
+
+/// Values that went through one of the system's functions or types on the way.
+func codeMapSystemTests(_ t: T) throws {
+  let all = CodeMap.read(sources: [
+    "Kit.swift": """
+    struct Job { var id = 0; var rank = 0; func halt() {} }
+    struct Decoy { func halt() {}
+      func sync() {} }
+    struct Drawer { struct Key { var a = 0 } }
+    struct Plan { var jobs: [Job]; var lead: Job; static let blank = Plan(jobs: [], lead: Job()) }
+    enum Shade { case dark, light
+      func paint() {} }
+    enum Kinds: CaseIterable { case one
+      func label() {} }
+    struct Marks: PreferenceKey { static let defaultValue: Plan = Plan(jobs: [], lead: Job()); static func reduce() {} }
+    extension EnvironmentValues { var plan: Plan { get { .blank } set {} } }
+    extension UTType { static let job = UTType(exportedAs: "a") }
+    extension NSAttributedString.Key { static let quoted = NSAttributedString.Key("q") }
+    extension NSView { func tidy() {}
+      func parts<T: NSView>(of type: T.Type) -> [T] { [] } }
+    """,
+    "Use.swift": """
+    func dictionaries(jobs: [Job]) {
+      let one = Dictionary(uniqueKeysWithValues: jobs.map { ($0.rank, $0) })
+      one[1]?.halt()
+      for (n, all) in Dictionary(grouping: jobs, by: { $0.rank }) { all.first?.halt(); n.halt() }
+    }
+    func uniqued(jobs: [Job], shades: [Shade]) {
+      _ = Dictionary(zip(shades, jobs), uniquingKeysWith: { a, b in a.halt(); a.paint(); return b })
+    }
+    func pairs(jobs: [Job], plans: [Plan]) {
+      for (job, plan) in zip(jobs, plans) { job.halt(); _ = plan.lead }
+    }
+    func nested(all: [[Job]]) { all.joined().forEach { $0.halt() } }
+    func decoded(data: Data) throws { for job in try JSONDecoder().decode([Job].self, from: data) { job.halt() } }
+    func caught() { let made = Result { Job() }; if case .success(let job) = made { job.halt() } }
+    func waited(task: Task<Job, Never>) async { await task.value.halt() }
+    func kinds() { Kinds.allCases.forEach { $0.label() } }
+    func bound(plan: Binding<Plan>) { plan.wrappedValue.lead.halt() }
+    final class Memo {
+      static let kept = NSCache<NSString, Job>()
+      func recall() { Memo.kept.object(forKey: "a")?.halt() }
+    }
+    struct Screen: View {
+      @State private var picked: Job?
+      @State private var ask: Plan?
+      @Environment(\\.plan) private var plan
+      var other = 0
+      init(_ job: Job) { _picked = State(initialValue: job) }
+      func missing() { _nothing = 1; _picked(1) }
+      func surroundings() { plan.lead.halt() }
+      func sheets() -> some View {
+        Text("a").sheet(item: $picked) { job in Text("\\(job.halt())") }
+          .alert("b", isPresented: x, presenting: ask) { plan in Text("\\(plan.lead)") } message: { plan in Text("\\(plan.jobs)") }
+      }
+      func moves() { Text("a").onChange(of: picked) { old, new in new?.halt() } }
+      func marks() { Text("a").onPreferenceChange(Marks.self) { found in found.lead.halt() } }
+      func drops(info: DropInfo) { _ = info.hasItemsConforming(to: [.job]) }
+    }
+    func styled(text: NSMutableAttributedString) {
+      text.addAttribute(.quoted, value: 1, range: r)
+      _ = NSAttributedString(string: "a", attributes: [.quoted: 1])
+    }
+    struct Field: NSViewRepresentable {
+      final class Coordinator { var last: Job?; func sync() {} }
+      func makeCoordinator() -> Coordinator { Coordinator() }
+      func updateNSView(_ view: NSView, context: Context) { context.coordinator.sync(); _ = context.environment.plan }
+    }
+    final class Page: NSTextView { var shownText = ""
+      func fix() { tidy() } }
+    func pages() { _ = NSHostingView(rootView: Text("a")).parts(of: Page.self).map(\\.shownText) }
+    func labels() { _ = NSTextFieldCell().parts(of: Page.self).map(\\.shownText) }
+    private extension Optional where Wrapped == Job { func orStop() {} }
+    func optional(job: Job?, shade: Shade?) { job.orStop(); shade.orStop() }
+    extension View { fileprivate func boxed() -> some View { self } }
+    func boxes() { _ = Text("a").boxed() }
+    """,
+    "Far.swift": "func far(job: Job?) { _ = Text(\"a\").boxed() }",
+  ])
+  let own = CodeMap.read(sources: [
+    "Own.swift": """
+    // The same names, but the repository's own.
+    struct Job { func halt() {} }
+    struct Decoy { func halt() {}
+      func sync() {} }
+    enum Shade { case dark
+      func paint() {} }
+    extension NSAttributedString.Key { static let quoted = NSAttributedString.Key("q") }
+    struct Bench {
+      func zip(_ a: [Job], _ b: [Job]) -> Shade { .dark }
+      func use(jobs: [Job]) { for (a, _) in zip(jobs, jobs) { a.halt() } }
+      func sheet(item: Job, _ then: (Shade) -> Void) {}
+      func show(job: Job) { sheet(item: job) { x in x.halt(); x.paint() } }
+      func other(context: Context, loose: Set<Int>) { context.coordinator.sync(); loose.first?.halt() }
+      func text(names: [String]) { names.joined().halt(); _ = attribute([.quoted].count) }
+      func attribute(_ n: Int) {}
+    }
+    """
+  ])
+  func has(_ from: String, in map: CodeMap? = nil, _ wanted: String...) {
+    let found = links(map ?? all, from: from)
+    for one in wanted { t.expect(found.contains(one), "\(from): \(one) not in \(found)") }
+  }
+  func hasNot(_ from: String, in map: CodeMap? = nil, _ unwanted: String...) {
+    let found = links(map ?? all, from: from)
+    for one in unwanted { t.expect(!found.contains { $0.contains(one) }, "\(from): \(one) in \(found)") }
+  }
+  for name in ["dictionaries", "pairs", "nested", "decoded", "caught", "uniqued", "waited", "bound", "Memo.recall", "Screen.moves", "Screen.sheets"] {
+    has(name, "calls Job.halt")
+  }
+  has("pairs", "uses Plan.lead")
+  has("kinds", "calls Kinds.label")
+  has("Screen.init", "uses Screen.picked")
+  has("Screen.surroundings", "uses Plan.lead", "calls Job.halt")
+  has("Screen.sheets", "uses Plan.lead", "uses Plan.jobs")
+  has("Screen.marks", "uses Plan.lead", "calls Job.halt")
+  has("Screen.drops", "uses UTType.job")
+  has("styled", "uses Key.quoted")
+  has("Field.updateNSView", "calls Coordinator.sync", "uses EnvironmentValues.plan")
+  has("Page.fix", "calls NSView.tidy")
+  has("pages", "calls NSView.parts", "uses Page.shownText")
+  hasNot("labels", "shownText")
+  has("boxes", "calls View.boxed?")
+  // An optional's own, of that type only.
+  has("optional", "calls Optional.orStop")
+  t.eq(all.links.filter { all.title($0.to) == "Optional.orStop" }.flatMap(\.lines).count, 1)
+  // `_name` is only ever around a property there is, and isn't called.
+  hasNot("uniqued", "paint")
+  hasNot("Screen.missing", "picked", "other")
+  // What the repository declares itself isn't the system's.
+  hasNot("Bench.use", in: own, "halt")
+  has("Bench.show", in: own, "calls Shade.paint")
+  hasNot("Bench.show", in: own, "halt")
+  hasNot("Bench.other", in: own, "sync", "halt")
+  hasNot("far", "boxed")
+  hasNot("Bench.text", in: own, "halt", "quoted")
+}
+
+/// What a `catch` is given, and which of several of one name a call is of.
+func codeMapCallsTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "Kit.swift": """
+    struct Fail: Error { var why = ""; func tell() {} }
+    struct Other: Error { var why = ""; func tell() {} }
+    struct Place { var path = "" }
+    struct Disk { var path = "" }
+    struct Home {
+      var remote: Disk?
+      static func remote(on device: Int, folder: String = "") -> Place { Place() }
+      var types: Set<Int> = []
+      func types(_ all: Int) {}
+      var result: Result<Int, Error>?
+      func result() -> Place { Place() }
+      var act: (Int) -> Void
+      func act(_ n: Int, twice: Bool) {}
+      func find(_ name: String) -> Disk { Disk() }
+      func find(_ name: String, path: String) -> Place { Place() }
+      func ask(_ name: String, wait: Int = 1, all: [Int] = []) -> Disk { Disk() }
+      func ask(_ name: String, wait: Int = 1, all: [Int] = [], then: (Int) -> Int) -> Place { Place() }
+      func open(_ name: String, from: Int) -> Disk { Disk() }
+      func open(_ name: String, sized: Int = 1, tall: Int = 2) -> Place { Place() }
+      func same(_ name: String, in cwd: String) {}
+      func same(_ name: String, in id: Int) {}
+    }
+    """,
+    "Use.swift": """
+    func caught() { do { try a() } catch let e as Fail where e.why == "" { e.tell() } }
+    func nested() { do { try a() } catch let error as Outer.Fail { error.tell() } }
+    func after() { do { try a() } catch let e as Fail { print(1) }
+      e.tell() }
+    func both() { do { try a() } catch let e as Fail { print(1) } catch let e as Other { e.tell() } }
+    func bare() { do { try a() } catch let e { e.tell() } }
+    func untyped() { do { try a() } catch { error.tell() } }
+    func typed() { do throws(Fail) { try a() } catch { error.tell() } }
+    func named() { do throws(Fail) { try a() } catch let e { e.tell() } }
+    func beside() { do throws(Fail) { try a() } catch { print(1) }
+      do { try a() } catch { error.tell() } }
+    func inside() { do throws(Fail) { do { try a() } catch { error.tell() } } catch { print(1) } }
+    func labels() { _ = Home.remote(on: 1).path }
+    func property(home: Home) { _ = home.remote?.path }
+    func bracketed(home: Home) { home.types(1) }
+    func empty(home: Home) { _ = home.result().path }
+    func closure(home: Home) { home.act(1) }
+    func told(home: Home) { home.act(1, twice: true) }
+    func full(home: Home) { let f = home.find(_:path:) }
+    func trailing(home: Home) { _ = home.ask("a", wait: 2) { $0 }.path }
+    func without(home: Home) { _ = home.ask("a", wait: 2).path }
+    func condition(home: Home) { if home.ask("a").path == "" { print(1) } }
+    func needed(home: Home) { _ = home.open("a").path }
+    """,
+  ])
+  func to(_ from: String, _ name: String) -> [Int] {
+    let from = map.symbols.firstIndex { $0.name == from }!
+    return map.outgoing[from].map { map.links[$0] }.filter { map.symbols[$0.to].name == name }.map { map.symbols[$0.to].line }
+  }
+  func has(_ from: String, _ wanted: String) { t.expect(links(map, from: from).contains(wanted), "\(from): \(links(map, from: from))") }
+  for name in ["caught", "typed", "named"] { has(name, "calls Fail.tell") }
+  has("caught", "uses Fail.why")
+  has("both", "calls Other.tell")
+  // Only in its own body, and only where the type is said.
+  for name in ["after", "bare", "untyped", "beside", "inside", "nested"] { t.expect(to(name, "tell").isEmpty, name) }
+  t.expect(!links(map, from: "both").contains("calls Fail.tell"))
+  has("labels", "uses Place.path")
+  t.eq(to("labels", "remote"), [7])
+  t.eq(to("property", "remote"), [6])
+  has("property", "uses Disk.path")
+  t.eq(to("bracketed", "types"), [9])
+  t.eq(to("empty", "result"), [11])
+  // A property that holds a closure can be called, but without labels.
+  t.eq(to("closure", "act"), [12])
+  t.eq(to("told", "act"), [13])
+  t.eq(to("full", "find"), [15])
+  t.eq(to("trailing", "ask"), [17])
+  has("trailing", "uses Place.path")
+  for name in ["without", "condition"] {
+    t.expect(to(name, "ask") == [16], "\(name): \(to(name, "ask"))")
+    has(name, "uses Disk.path")
+  }
+  t.eq(to("needed", "open"), [19])
+}
+
+/// Whose property a key path names, by what it is given to.
+func codeMapKeyPathTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "a.swift": codeMapKeyPathSource,
+    "b.swift": """
+    struct Other { struct Entry { var digest = 1 } }
+    struct Files { struct Entry { var data = 1 }
+      var entries = [String: Entry]()
+      func summed() { entries.mapValues(\\.digest) } }
+    extension Files.Entry { var digest: Int { 1 } }
+    """,
+  ])
+  func uses(_ name: String, _ wanted: Set<String>, line: UInt = #line) {
+    let found = links(map, from: name)
+    t.expect(wanted.isSubset(of: found), "\(name): \(found)", line: line)
+  }
+  func usesNone(_ name: String, line: UInt = #line) {
+    let found = links(map, from: name).filter { $0.hasSuffix(".name") || $0.hasSuffix(".size") || $0.hasSuffix(".first") }
+    t.expect(found.isEmpty, "\(name): \(found)", line: line)
+  }
+  for name in [
+    "sum", "sums", "joined", "grouped", "paired", "decoded", "every", "generic", "genericLater", "genericElement", "local", "localLabel",
+    "comparator", "comparators", "asked", "typed", "typedList", "returned", "standard", "handed", "observed", "registrar",
+  ] { uses("Board.\(name)", ["uses Row.name"]) }
+  uses("Board.changed", ["uses Board.rows"])
+  uses("Board.apart", ["uses Row.name", "uses Tag.size"])
+  // The other `Entry` has no `digest` of its own to be mistaken for.
+  uses("Files.summed", ["uses Entry.digest"])
+  for name in [
+    "foreign", "foreignSum", "notOurs", "wrongLabel", "overloaded", "unbound", "plainType", "ownObserve", "elsewhereComparator", "text", "notHanded", "shadowed",
+  ] { usesNone("Board.\(name)") }
+}
+
+private let codeMapKeyPathSource = """
+struct Row { var name = ""; var size = 1 }
+struct Tag { var name = ""; var size = 1 }
+enum Side: CaseIterable { case left, right
+  var name: String { "" } }
+class State { var rows: [Row] = [] }
+func best<T>(_ list: [T], by: KeyPath<T, String>) {}
+func later<T>(by: (T) -> String, in list: [T]) {}
+func each<S: Sequence>(_ list: S, by: KeyPath<S.Element, String>) {}
+func nothing<T>(_ n: Int, by: KeyPath<T, String>) {}
+func shadow<Tag>(_ n: Int, by: KeyPath<Tag, String>) {}
+func plain(_ view: SystemView, by: KeyPath<SystemView, String>) {}
+func locked<T>(_ body: (State) throws -> T) rethrows -> T { fatalError() }
+func busy<T>(_ value: T, _ body: (State) -> Void) -> T { value }
+class Watcher { func observe(_ path: KeyPath<Tag, Int>) {} }
+class Board {
+  var rows: [Row] = []
+  var more: [Row] = []
+  var tags: [Tag] = []
+  var byID: [String: [Row]] = [:]
+  let registrarOf = ObservationRegistrar()
+  let row = Row()
+  func sum() { (rows + more).map(\\.name) }
+  func sums() { let all = (elsewhere() ?? []) + rows + more; all.map(\\.name) }
+  func joined() { byID.values.joined().map(\\.name) }
+  func grouped() { let g = Dictionary(grouping: rows, by: { $0 }); g["a"]?.map(\\.name) }
+  func paired() { let p = Dictionary(uniqueKeysWithValues: rows.map { ("", $0) }); p.values.map(\\.name) }
+  func decoded() { let c = system(); ((try? c.decode([Row].self, forKey: .rows)) ?? []).map(\\.name) }
+  func every() { rows.allSatisfy(\\.name.isEmpty) }
+  func generic() { best(rows, by: \\.name) }
+  func genericLater() { later(by: \\.name, in: rows) }
+  func genericElement() { each(rows, by: \\.name) }
+  func local() { func pick(_ n: Int, _ of: (Row) -> String) {}; pick(1, \\.name) }
+  func localLabel() { func pick(of: (Row) -> String, or: (Tag) -> Int) {}; pick(of: \\.name, or: { _ in 1 }) }
+  func apart() { func pick(of: (Row) -> String, or: (Tag) -> Int) {}; pick(of: \\.name, or: \\.size) }
+  func comparator() { rows.sorted(using: KeyPathComparator(\\.name)) }
+  func comparators() { rows.sorted(using: [KeyPathComparator(\\.name), KeyPathComparator(\\.size)]) }
+  func asked() { row[keyPath: \\.name] }
+  func typed() { let path: KeyPath<Row, String> = \\.name }
+  func typedList() { let paths: [KeyPath<Row, String>] = [\\.name, \\.name] }
+  func returned() -> KeyPath<Row, String> { return \\.name }
+  func standard(_ of: (Row) -> String = \\.name) {}
+  func handed() { let s = locked { state in state.rows.isEmpty; return state }; s.rows.map(\\.name) }
+  func observed() { let one = Seen(); one.observe(\\.row.name) }
+  func registrar() { registrarOf.access(row, keyPath: \\.name) }
+  func changed() { withMutation(keyPath: \\.rows) {} }
+
+  func foreign() { elsewhere().map(\\.name) }
+  func foreignSum() { (elsewhere() + somewhere()).map(\\.name) }
+  func notOurs() { 5.map(\\.name) }
+  func wrongLabel() { func pick(of: (Row) -> String) {}; pick(or: \\.name) }
+  func overloaded() { func pick(_ of: (Row) -> String) {}; func pick(_ of: (Tag) -> String) {}; pick(\\.name) }
+  func unbound() { nothing(1, by: \\.name) }
+  func shadowed() { shadow(1, by: \\.name) }
+  func plainType() { plain(elsewhere(), by: \\.name) }
+  func ownObserve() { Watcher().observe(\\.first) }
+  func elsewhereComparator() { store(rows, KeyPathComparator(\\.name)) }
+  func text() { (rows.count + more.count).map(\\.name) }
+  func notHanded() { let s = busy(1) { state in return state }; s.rows.map(\\.name) }
+}
+class Seen { var row = Row(); var first = 1 }
+"""
+
+/// A property read as a value is never the function of the same name.
+func codeMapValueOrCallTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "a.swift": """
+    class Grid: SystemGrid { func numberOfRows(in view: Int) -> Int { 1 }
+      func total(_ n: Int) -> Int { n }
+      var total: Int { 2 } }
+    struct Page { let grid: Grid
+      func compares() { grid.numberOfRows == 3 }
+      func both() { grid.total == 3 }
+      func hands() { use(grid.numberOfRows) }
+      func calls() { grid.numberOfRows(in: 1) == 3 } }
+    """
+  ])
+  t.expect(!links(map, from: "Page.compares").contains("uses Grid.numberOfRows"))
+  t.expect(links(map, from: "Page.both").contains("uses Grid.total"), "\(links(map, from: "Page.both"))")
+  t.expect(links(map, from: "Page.hands").contains("uses Grid.numberOfRows"), "\(links(map, from: "Page.hands"))")
+  t.expect(links(map, from: "Page.calls").contains("calls Grid.numberOfRows"), "\(links(map, from: "Page.calls"))")
+}
+
+/// What the source settles by itself, one step further away than where the name is.
+func codeMapSettledTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "Kit.swift": """
+    struct Reply { var sent = 0; func isSent() -> Bool { true }; static func error(_ s: String) -> Reply { Reply() }; static let none = Reply() }
+    struct Wrong { var sent = 0; static func error(_ s: String) -> Wrong { Wrong() }; static let none = Wrong() }
+    enum Outer {
+      struct Middle { struct Inner { var deep = 0 } }
+      enum Fault: Error { case lost }
+    }
+    struct Inner { var deep = 0 }
+    struct Options { var chats = 0; var name = "" }
+    enum Fix { case go(to: Reply, Wrong), plain }
+    enum Value {
+      case text(String), list([Value])
+      var text: String? { nil }
+      var short: Int { 0 }
+    }
+    struct Mark { static let frame = 1; var isWide = false }
+    struct Store {
+      func key(_ url: String) -> Wrong { Wrong() }
+      static func key(_ url: String) -> Reply { Reply() }
+      func open(_ path: String, in cwd: String) {}
+      func open(_ path: String, in id: UUID) {}
+      func change<T>(_ body: (Reply) -> (Bool, T)) -> Wrong? { nil }
+      func change(_ body: (Reply) -> Bool) -> Reply? { nil }
+      func run(_ body: (Reply) -> Void, done: ((Wrong) -> Void)? = nil) {}
+      var note: Reply?
+      func note(in place: String) -> Reply? { note }
+      let first, second: Reply
+      private var one = Reply(), two = Wrong()
+      func pair() { one.sent = 1; two.sent = 2 }
+      static let most = 1
+      func cut(most: Int = most) {}
+      func inner() { key("a").sent = 1 }
+      static func outer() { key("a").sent = 1 }
+    }
+    extension Store { func node(_ a: String) {} }
+    extension NSView { func fill(with other: Int) {} }
+    """,
+    "Use.swift": """
+    func deep(_ a: Outer.Middle.Inner) { _ = a.deep }
+    func fault(_ e: Error) { switch e { case let e as Outer.Fault: print(e)
+      default: break } }
+    func tried() throws -> Reply { return try .error("a") }
+    func either(_ a: Int) -> Reply { return a == 1 && a != 2 ? .none : .error("a") }
+    func set(_ a: Int) { let b: Reply = a == 1 ? .none : .error("a") }
+    func given(_ a: Int) { take(1, a == 1 ? .none : .error("a")) }
+    func take(_ a: Int, _ b: Reply) {}
+    func instead(_ a: Reply?) { let b = a ?? .none }
+    func boxed(_ a: Reply) { if a == (.none) { } }
+    func guarded(_ a: Int) -> Reply { guard a == 1 else { return .error("a") }; do { return .none } }
+    func said() { let a = { () -> Reply in return .none } }
+    func local() -> Wrong { func b() -> Reply { return .none }; return .error("a") }
+    func choice(_ a: Int) { let b = (a == 1 ? Reply() : nil) ?? Reply(); b.sent = 1 }
+    func filled() { func shot(_ a: String, height: Int, width: Int = 1, _ o: Options) {}
+      shot("a", height: 1, .init(chats: 1)) }
+    func carried() { let a = Fix.go(to: .none, .error("a")) }
+    func made() { _ = Value.text("a").short }
+    func asked(_ v: Value) { _ = v.text }
+    func mark() { Mark().frame(width: 1) }
+    func typeKey() { Store.key("a").sent = 1 }
+    func valueKey(_ s: Store) { s.key("a").sent = 1 }
+    func opened(_ s: Store, _ u: URL) { s.open("a", in: u.appendingPathComponent("b").path) }
+    func ident(_ s: Store, _ u: UUID) { s.open("a", in: u) }
+    func plainly(_ s: Store) { s.change { $0.isSent() }?.sent = 1 }
+    func paired(_ s: Store) { s.change { ($0.sent == 1, 1) }?.sent = 1 }
+    func ran(_ s: Store) { s.run { $0.sent = 1 } }
+    func noted(_ s: Store) { _ = s.note }
+    func notedIn(_ s: Store) { _ = s.note(in: "a") }
+    func listed(_ s: Store) { s.first.sent = 1; s.second.sent = 2 }
+    func closed(_ s: [Store]) { s.forEach { mark in mark.pair() } }
+    func keyed() { let mark = 1; let a = [mark: 2] }
+    func entry() { let a = [mark: 2] }
+    func mine(_ s: Store) { s.node("a") }
+    private extension Store { func node(_ a: String) {} }
+    """,
+    "Not.swift": """
+    func unknown(_ a: Int) { let b = a == 1 ? .none : .error("a") }
+    func shadow(_ a: Int) { let b: Int = who(a == 1 ? .none : .none) }
+    func apart(_ a: Int) -> Reply { let b = if a == 1 { .none } else { .none }
+      return Reply() }
+    func tuple(_ a: Int) { let b: Reply = who((.none, 1)) }
+    func before(_ a: Int) -> Reply { let c = 1
+      a == 1 ? .none : .none
+      return Reply() }
+    func guess(_ a: Foo) { a.fill() }
+    func theirs(_ s: Store) { s.node("a") }
+    """,
+  ])
+  func to(_ from: String, _ name: String, file: String = "Use.swift") -> [Int] {
+    let from = map.symbols.firstIndex { $0.name == from && map.files[$0.file].path == file && $0.parent != nil }!
+    return map.outgoing[from].map { map.links[$0] }.filter { map.symbols[$0.to].name == name }.map { map.symbols[$0.to].line }.sorted()
+  }
+  func has(_ from: String, _ wanted: String...) {
+    for one in wanted { t.expect(links(map, from: from).contains(one), "\(from) \(one): \(links(map, from: from))") }
+  }
+  // `A.B.C` is the last, and each of the others.
+  t.eq(to("deep", "Inner"), [4])
+  t.eq(to("deep", "deep"), [4])
+  has("deep", "uses Outer", "uses Outer.Middle")
+  has("fault", "uses Outer.Fault")
+  // `.x` behind `try`, in a ternary, after `??`, in brackets, and in blocks that are no closures.
+  for name in ["either", "set", "given", "guarded"] { t.expect(to(name, "none") + to(name, "error") == [1, 1], name) }
+  for name in ["instead", "boxed", "said"] { t.expect(to(name, "none") == [1], name) }
+  t.eq(to("tried", "error"), [1])
+  t.eq(to("local", "none") + to("local", "error"), [1, 2])
+  t.eq(to("choice", "sent"), [1])
+  // `.init(…)`, and what a case carries.
+  has("filled", "uses Options.chats")
+  t.eq(to("carried", "none") + to("carried", "error"), [1, 2])
+  // A case, not the property of its name. A constant of the type is nothing a value has.
+  t.expect(to("made", "text").isEmpty)
+  t.eq(to("made", "short"), [13])
+  t.eq(to("asked", "text"), [12])
+  t.expect(to("mark", "frame").isEmpty)
+  // Of the type or of a value.
+  t.eq(to("typeKey", "key") + to("typeKey", "sent"), [18, 1])
+  t.eq(to("valueKey", "key") + to("valueKey", "sent"), [17, 2])
+  t.eq(to("inner", "key", file: "Kit.swift") + to("inner", "sent", file: "Kit.swift"), [17, 2])
+  t.eq(to("outer", "key", file: "Kit.swift") + to("outer", "sent", file: "Kit.swift"), [18, 1])
+  // By a later argument, or by what the closure returns.
+  t.eq(to("opened", "open"), [19])
+  t.eq(to("ident", "open"), [20])
+  t.eq(to("plainly", "change"), [22])
+  t.eq(to("paired", "change"), [21])
+  t.eq(to("paired", "sent"), [1, 2])
+  t.eq(to("ran", "sent"), [1])
+  t.eq(to("noted", "note"), [24])
+  t.eq(to("notedIn", "note"), [25])
+  // Every name of one `let`, and a default, which is outside the parameters.
+  t.eq(to("listed", "first") + to("listed", "second") + to("listed", "sent"), [26, 26, 1])
+  t.eq(to("pair", "one", file: "Kit.swift") + to("pair", "two", file: "Kit.swift") + to("pair", "sent", file: "Kit.swift"), [27, 27, 1, 2])
+  t.eq(to("cut", "most", file: "Kit.swift"), [29])
+  // What a closure is given is its own name. A dictionary's key is a value.
+  t.expect(to("closed", "mark").isEmpty)
+  t.eq(to("closed", "pair"), [28])
+  t.expect(to("keyed", "mark").isEmpty)
+  t.eq(to("entry", "mark"), [20])
+  // What a file keeps to itself comes first there, and is nobody else's.
+  t.eq(to("mine", "node"), [35])
+  t.eq(to("theirs", "node", file: "Not.swift"), [34])
+  // Nothing says what these are.
+  for name in ["unknown", "shadow", "apart", "tuple", "before"] {
+    t.expect(to(name, "none", file: "Not.swift").isEmpty && to(name, "error", file: "Not.swift").isEmpty, name)
+  }
+  t.expect(to("guess", "fill", file: "Not.swift").isEmpty)
+}
+
 func codeMapScopeTests(_ t: T) throws {
   let map = CodeMap.read(sources: [
     "Sources/App/main.swift": "let shared = Page()\nshared.show()\nfunc usage() {}",
@@ -399,10 +912,26 @@ func codeMapBrokenTests(_ t: T) throws {
       guard let x, let y = x as? Z, case .success(let a1) = y.get() else { return }
       let b1 = c1 ? nil : (d1, e: f1), g1 = [h1, i1].map { $0.j1 + $1 }, k1 = (0..<9).map { l1 in m1; return n1(l1) }
       Button { o1 } label: { p1 in $q1.r1 }.s1(t1, u1: v1...) { $0 = .w1 } }
+    struct V: W { @Environment(\\.x1) var y1; @State var z1: A?; init() { _z1 = State(initialValue: nil) }
+      func u(context: Context) { context.coordinator.a(); for (a, b) in zip(c, [.d, .e: [.f]]) { a.b() } }
+      let t = NSCache<A, [B]>().object(forKey: Dictionary(uniqueKeysWithValues: zip(a, b)) { a, _ in a }), r = Result { try a() }
+      var body: some W { a.sheet(item: $z1) { b in b.c }.alert("", presenting: d) { e in e.f } message: { g in g.h }.onPreferenceChange(A.self) { $0.b } } }
+    func w1() { do throws(A) { try b { c } d: { e } } catch let e as F.G where e.h { e.i(_:j:) } catch let k { k.l } catch { error.m(n:) { o } } }
     extension A.B: C { case d(E), f; static func == (a: Self, b: Self) -> Bool { for (a, b) in c { a.d { $0 } } } }
     """
+  let paths = """
+    func f<T, U: V>(_ a: [T], by: KeyPath<T, U> = \\.b) -> T { ((a + b) + [c]).map(\\.d.e) }
+    extension A.B { func g() -> KeyPath<A, B> { func h(i: (A) -> B) {}; h(i: \\.j); f(&k, by: \\.l); return \\.m }
+      let n: [KeyPath<A, B>] = [\\.o, \\A.p, \\.[0].q], r = s.sorted(using: [KeyPathComparator(\\.t)])
+      func u() { let v = Dictionary(grouping: w, by: \\.x), y = z { a in return a }; b[keyPath: \\.c]; withMutation(keyPath: \\.d) {} } }
+    """
+  let settled = """
+    private extension A.B.C { let a, b: D.E.F, c = 1, d: G = .h; static func e(f: Int = f, _ g: H...) -> X<Y>.Z { return try .i(a == 1 && !b ? .j : k ?? .l, m: (.n)) }
+      func o() { let p, q: R; let s: T = if a { .u } else if b { .v } else { .w }; x.y { @MainActor [z] a -> B? in guard c else { return .d }; do { return .e } } f: { $0 }
+        g(1, .init(h: [i: .j, k: .l ? .m : .n]), o: Self.p(q)) } }
+    """
   // Cut off anywhere, and with any piece of it missing.
-  for (name, text) in [("a.tsx", script), ("a.ts", script), ("a.svelte", "<script>\n\(script)\n</script>\n<A b={c}/>"), ("A.swift", swift)] {
+  for (name, text) in [("a.tsx", script), ("a.ts", script), ("a.svelte", "<script>\n\(script)\n</script>\n<A b={c}/>"), ("A.swift", swift), ("A.swift", paths), ("A.swift", settled)] {
     let bytes = Array(text.utf8)
     for n in 0...bytes.count {
       let cut = String(decoding: bytes[..<n], as: UTF8.self)
@@ -423,6 +952,8 @@ func codeMapBrokenTests(_ t: T) throws {
   let done = DispatchSemaphore(value: 0)
   let small = Thread {
     _ = CodeMap.read(sources: ["A.swift": "func z() {\n\(nested)\na0.b.c()\n}", "B.swift": many("f(a: { x in ", 400), "C.swift": many("func f(a: A = { ", 200),
+      "E.swift": "let a: [A] = " + many("[", 20000) + ".b", "F.swift": "let a: [A: B] = " + many("[.b: ", 5000) + ".c",
+      "G.swift": "let a = " + many("zip(a, ", 2000) + "b", "H.swift": many("a.sheet(item: b) { c in ", 400),
       "D.swift": "enum T {\n\(statics)\nstatic func f<X>(_ x: X) -> X { x }\n}\nfunc y() { T.a0.b.c() }"])
     _ = CodeMap.read(sources: ["a.ts": "function z() {\n\(script2)\na0.b.c()\n}", "b.ts": many("f((x: { a: ", 400), "c.ts": many("function f(a = (", 200), "d.ts": consts])
     done.signal()
@@ -431,22 +962,43 @@ func codeMapBrokenTests(_ t: T) throws {
   small.start()
   t.expect(done.wait(timeout: .now() + 20) == .success, "a small stack is enough")
 
-  // Deep and long enough to have overflowed the stack or taken minutes.
-  let start = Date()
-  for (name, text) in [
-    ("A.swift", "let x: " + many("[", 30_000)), ("A.swift", many("(", 60_000)), ("A.swift", "let a = b" + many(".c()", 20_000)),
-    ("a.ts", "function f(" + many("{a:", 20_000)), ("a.ts", many("(", 60_000)), ("a.ts", "const a = b" + many(".c()", 20_000)),
-    ("A.swift", many("a.map { $0.b { ", 20_000)), ("A.swift", many("case let a: ", 40_000)), ("A.swift", many("let a = ", 40_000)),
-    ("A.swift", "func f() { let s = 1\n" + many("{ s in s }\n", 15_000) + many("s.a\n", 15_000)), ("A.swift", many("if let a = b, ", 20_000)),
-    ("a.ts", many("(a) => ", 20_000)), ("a.ts", many("for (const a of (", 20_000)), ("a.ts", many("interface A { b: { ", 20_000)), ("a.ts", many("a = {b: ", 20_000)),
-    ("a.ts", "function f() { const s = 1\n" + many("{ const s = 2 }\n", 15_000) + many("s.a\n", 15_000)),
-    ("a.tsx", "const a = " + many("<a>", 5_000)), ("a.tsx", many("const a = <b>{", 300)),
-  ] { _ = CodeMap.read(sources: [name: text]) }
+  // Deep and long enough to have overflowed the stack or taken minutes. Twice as much may take about
+  // twice as long, and not four times. The processor's time and not the clock's, and no limit in
+  // seconds: a slow or busy machine is no fault of the map's.
+  func deep(_ part: Int) -> [(name: String, text: String)] {
+    [
+    ("A.swift", "let x: " + many("[", 30_000 / part)), ("A.swift", many("(", 60_000 / part)), ("A.swift", "let a = b" + many(".c()", 20_000 / part)),
+    ("a.ts", "function f(" + many("{a:", 20_000 / part)), ("a.ts", many("(", 60_000 / part)), ("a.ts", "const a = b" + many(".c()", 20_000 / part)),
+    ("A.swift", many("a.map { $0.b { ", 20_000 / part)), ("A.swift", many("case let a: ", 40_000 / part)), ("A.swift", many("let a = ", 40_000 / part)),
+    ("A.swift", "func f() { let s = 1\n" + many("{ s in s }\n", 15_000 / part) + many("s.a\n", 15_000 / part)), ("A.swift", many("if let a = b, ", 20_000 / part)),
+    ("A.swift", "let a = b" + many(" + b", 20_000 / part)), ("A.swift", many("(a + ", 20_000 / part)), ("A.swift", "f(" + many("a: \\.b, ", 20_000 / part)),
+    ("A.swift", "let a = " + many("b == c ? .d : ", 20_000 / part)), ("A.swift", "let " + many("a, ", 20_000 / part)), ("A.swift", "struct A { let a = 1" + many(", b = 1", 20_000 / part)),
+    ("A.swift", many("(.a, ", 10_000 / part)), ("A.swift", many("a = if b { .c } else ", 10_000 / part)), ("A.swift", "let a: " + many("A.", 20_000 / part)),
+    ("A.swift", many("a.locked { b in return a.locked { ", 10_000 / part)), ("A.swift", (0..<300 / part).map { "let a\($0) = a\($0 + 1) + a\($0 + 1)" }.joined(separator: "\n")),
+    ("a.ts", many("(a) => ", 20_000 / part)), ("a.ts", many("for (const a of (", 20_000 / part)), ("a.ts", many("interface A { b: { ", 20_000 / part)), ("a.ts", many("a = {b: ", 20_000 / part)),
+    ("a.ts", "function f() { const s = 1\n" + many("{ const s = 2 }\n", 15_000 / part) + many("s.a\n", 15_000 / part)),
+    ("a.tsx", "const a = " + many("<a>", 5_000 / part)), ("a.tsx", many("const a = <b>{", 300 / part)),
+    ]
+  }
+  func cost(_ one: (name: String, text: String)) -> Double {
+    let start = clock()
+    _ = CodeMap.read(sources: [one.name: one.text])
+    return Double(clock() - start) / Double(CLOCKS_PER_SEC)
+  }
+  for (half, whole) in zip(deep(2), deep(1)) {
+    var growth = 0.0
+    // Again when it looks slow, because something else can have had the processor's caches.
+    for _ in 0..<3 {
+      let one = cost(half), two = cost(whole)
+      growth = two < 0.05 ? 0 : two / max(one, 0.001)
+      if growth < 3 { break }
+    }
+    t.expect(growth < 3, "\(whole.name) \(whole.text.prefix(40)): twice as much took \(growth) times as long")
+  }
   // Files that pass on everything from each other.
   var ring: [String: String] = ["use.ts": "import { gone, there } from './r0'\nexport const x = () => gone() + there()", "end.ts": "export const there = () => 1"]
   for n in 0..<30 { ring["r\(n).ts"] = (0..<30).map { "export * from './r\($0)'" }.joined(separator: "\n") + "\nexport * from './end'" }
   t.eq(links(CodeMap.read(sources: ring), from: "x"), ["calls there"])
-  t.expect(Date().timeIntervalSince(start) < 30, "took \(Date().timeIntervalSince(start)) s")
 
   // Things that once hid every declaration after them.
   let after = CodeMap.read(sources: [

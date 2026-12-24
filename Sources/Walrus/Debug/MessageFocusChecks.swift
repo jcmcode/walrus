@@ -44,7 +44,8 @@ struct MessageFocusChecks {
     model.drafts[hit.chat.id] = Self.draft
     model.drafts[hit.chat.root] = Self.draft
     model.showPalette = true
-    Snapshots.wait(upTo: 3, step: 0.02) { (main.firstResponder as? NSTextView)?.isFieldEditor == true }
+    let searching = Snapshots.wait(upTo: 3, step: 0.02) { (main.firstResponder as? NSTextView)?.isFieldEditor == true }
+    check("the palette takes the keyboard: \(name)", searching, "held by \(holder(main))")
     model.showPalette = false
     model.openMessage(hit, query: query)
     var strays = 0

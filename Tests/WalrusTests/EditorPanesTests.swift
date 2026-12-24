@@ -102,6 +102,7 @@ func editorPanesTests(_ t: T) throws {
   t.eq(q.changesPane, first)
 
   editorPaneSizeTests(t)
+  editorPaneDropTests(t)
   try editorPaneSavingTests(t)
 }
 
@@ -152,6 +153,21 @@ private func editorPaneSavingTests(_ t: T) throws {
   let again = EditorPanes(back.split, all: paths.map { ids[$0]! }, selected: ids["/c"]) { ids[$0] }
   t.eq(again.panes.map(\.tabs), [[ids["/a"]!, ids["/b"]!], [ids["/b"]!, ids["/c"]!]])
   t.eq(again.panes.map(\.selected), [ids["/b"], ids["/c"]])
+
+  // One pane reorder saves the new order in the plain list of tabs.
+  var singleOrder = EditorPanes()
+  singleOrder.open(ids["/a"]!)
+  singleOrder.open(ids["/b"]!)
+  singleOrder.open(ids["/c"]!)
+  t.expect(singleOrder.move(ids["/c"]!, from: singleOrder.focused, to: singleOrder.focused, index: 0))
+  let orderedPaths = singleOrder.tabs.compactMap { names[$0] }
+  t.eq(orderedPaths, ["/c", "/a", "/b"])
+  t.expect(singleOrder.saved { names[$0] } == nil)
+  let savedSingle = EditorTabs(tabs: orderedPaths.map { .init(path: $0) }, selected: "/c")
+  let decodedSingle = EditorTabs.decode(EditorTabs.encode([key: savedSingle])!)[key]!
+  let restoredSingle = EditorPanes(decodedSingle.split, all: decodedSingle.tabs.compactMap { ids[$0.path] }, selected: decodedSingle.selected.flatMap { ids[$0] }) { ids[$0] }
+  t.eq(restoredSingle.current.tabs, [ids["/c"]!, ids["/a"]!, ids["/b"]!])
+  t.eq(restoredSingle.current.selected, ids["/c"])
 
   // An older build's tabs, read and written by one without panes.
   let old = "{\"\(key)\":{\"tabs\":[{\"path\":\"/a\"},{\"path\":\"/b\"}],\"selected\":\"/b\",\"visible\":true,\"expanded\":false}}"
@@ -229,4 +245,154 @@ func editorSettingsTests(_ t: T) throws {
   t.eq(tidy("é 👋🏽  \n|x"), "é 👋🏽\n|x\n")
   t.expect(tidy("a\nb\n|") == nil && tidy("|") == nil && tidy("a |\n", trim: false) == nil, "nothing to do")
   t.eq(tidy("  |"), "|")
+}
+
+/// Dragging a tab or a file over the panes: where it lands is what the preview shows.
+private func editorPaneDropTests(_ t: T) {
+  let a = UUID(), b = UUID(), c = UUID(), file = UUID()
+  let size = CGSize(width: 1200, height: 800)
+  func land(_ p: EditorPanes, _ x: CGFloat, _ y: CGFloat, tab: UUID? = nil, from: UUID? = nil, in size: CGSize = size) -> EditorPanes.Landing? {
+    p.landing(at: CGPoint(x: x, y: y), in: size, header: 29, tab: tab, from: from)
+  }
+  var p = EditorPanes()
+  let left = p.focused
+  // An empty editor has nothing to split.
+  t.eq(land(p, 1190, 400)?.zone, .center)
+  p.open(a)
+  p.open(b)
+  t.eq(land(p, 1190, 400)?.zone, .edge(.trailing))
+  t.eq(land(p, 600, 790)?.zone, .edge(.bottom))
+  t.eq(land(p, 600, 400)?.zone, .center)
+  t.eq(land(p, 1190, 10)?.zone, .center)  // the tab bar
+  let half = land(p, 1190, 400)!.frame
+  t.expect(abs(half.width - 600) < 5 && half.maxX == 1200 && half.height == 800, "\(half)")
+  t.eq(land(p, 1190, 400, in: CGSize(width: 480, height: 800))?.zone, .center)  // no room beside: a tab
+
+  // A file opens there; the tabs it already has stay.
+  p = p.dropping(a, at: .edge(.trailing), of: left)!
+  let right = p.focused
+  t.eq(p.pane(left)?.tabs, [a, b])
+  t.eq(p.pane(right)?.tabs, [a])
+  // Quarters, and the whole side at the very edge.
+  let quarter = land(p, 1100, 700)!
+  t.eq(quarter.zone, .edge(.bottom))
+  t.expect(quarter.frame.minX > 590 && quarter.frame.minY > 390, "\(quarter)")
+  let row = land(p, 900, 795)!
+  t.eq(row.zone, .outer(.bottom))
+  t.expect(row.frame.width == 1200 && row.frame.minY > 390, "\(row)")
+  let below = p.dropping(file, at: row.zone, of: row.pane)!
+  if case .split(_, .vertical, _, let top, .pane(let id)) = below.root {
+    t.eq(top.threadIDs, [left, right])
+    t.eq(id, below.focused)
+  } else { t.expect(false, "not a full-width row") }
+  t.expect(land(p, 601, 400) != nil, "the edge between panes is no dead spot")
+
+  // A tab leaves its pane. The only tab of one takes it along, even with four panes there.
+  t.expect(land(p, 1190, 400, tab: a, from: right) == nil, "already on that side")
+  t.expect(land(p, 900, 400, tab: a, from: right) == nil, "already there")
+  t.eq(p.dropping(a, from: right, at: .outer(.bottom), of: right)?.count, 2)
+  t.expect(p.dropping(a, from: right, at: .edge(.trailing), of: left) == nil, "looks the same")
+  t.eq(p.dropping(a, from: right, at: .edge(.leading), of: left)?.panes.map(\.tabs), [[a], [a, b]])
+  var four = below
+  four.split(four.focused, .trailing, showing: c)
+  t.eq(four.count, 4)
+  t.expect(four.dropping(UUID(), at: .edge(.top), of: left) == nil, "four at most")
+  t.eq(land(four, 20, 200)?.zone, .center)
+  let moved = four.dropping(c, from: four.focused, at: .edge(.top), of: left)
+  t.eq(moved?.count, 4)
+  t.eq(moved?.current.tabs, [c])
+  // Back into one.
+  t.eq(p.dropping(a, from: right, at: .center, of: left)?.ids, [left])
+
+  // Tab insertion index and line X from tab frames.
+  let fA = CGRect(x: 10, y: 3, width: 100, height: 22)
+  let fB = CGRect(x: 112, y: 3, width: 100, height: 22)
+  let fC = CGRect(x: 214, y: 3, width: 100, height: 22)
+  let barFrames = [a: fA, b: fB, c: fC]
+  t.eq(EditorPanes.tabInsertionIndex(at: 0, in: [a, b, c], frames: barFrames), 0)
+  t.eq(EditorPanes.tabInsertionIndex(at: 59, in: [a, b, c], frames: barFrames), 0)  // left of a's midpoint (60)
+  t.eq(EditorPanes.tabInsertionIndex(at: 60, in: [a, b, c], frames: barFrames), 1)  // at midpoint -> after
+  t.eq(EditorPanes.tabInsertionIndex(at: 161, in: [a, b, c], frames: barFrames), 1)
+  t.eq(EditorPanes.tabInsertionIndex(at: 162, in: [a, b, c], frames: barFrames), 2)
+  t.eq(EditorPanes.tabInsertionIndex(at: 264, in: [a, b, c], frames: barFrames), 3)
+  t.eq(EditorPanes.tabInsertionIndex(at: 500, in: [a, b, c], frames: barFrames), 3)
+  t.eq(EditorPanes.tabInsertionIndex(at: 50, in: [], frames: barFrames), nil)
+  t.eq(EditorPanes.tabInsertionIndex(at: 50, in: [a, b], frames: [:]), nil)
+  t.eq(EditorPanes.tabInsertionIndex(at: 120, in: [a, b, c], frames: [b: fB]), 1)
+  t.eq(EditorPanes.tabInsertionIndex(at: 180, in: [a, b, c], frames: [b: fB]), 2)
+  // Negative (scrolled left) tab frames still order properly.
+  t.eq(EditorPanes.tabInsertionIndex(at: 10, in: [a, b], frames: [a: CGRect(x: -120, y: 3, width: 100, height: 22), b: CGRect(x: -18, y: 3, width: 100, height: 22)]), 1)
+  t.eq(EditorPanes.tabInsertionX(for: 0, in: [a, b, c], frames: barFrames), 9)
+  t.eq(EditorPanes.tabInsertionX(for: 1, in: [a, b, c], frames: barFrames), 111)
+  t.eq(EditorPanes.tabInsertionX(for: 2, in: [a, b, c], frames: barFrames), 213)
+  t.eq(EditorPanes.tabInsertionX(for: 3, in: [a, b, c], frames: barFrames), 315)
+  t.eq(EditorPanes.tabInsertionX(for: 1, in: [a, b], frames: [:]), nil)
+
+  // Reordering within the same pane.
+  var rowPanes = EditorPanes()
+  let only = rowPanes.focused
+  rowPanes.open(a)
+  rowPanes.open(b)
+  rowPanes.open(c)
+  // Either side of itself is nil, even when unselected.
+  rowPanes.select(a)
+  t.expect(rowPanes.dropping(b, from: only, at: .center, of: only, index: 1) == nil, "left of itself")
+  t.expect(rowPanes.dropping(b, from: only, at: .center, of: only, index: 2) == nil, "right of itself")
+  t.expect(rowPanes.dropping(a, from: only, at: .center, of: only, index: -5) == nil, "clamped before self")
+  t.expect(rowPanes.dropping(c, from: only, at: .center, of: only, index: 99) == nil, "clamped after self")
+  let movedFirst = rowPanes.dropping(c, from: only, at: .center, of: only, index: 0)!
+  t.eq(movedFirst.pane(only)?.tabs, [c, a, b])
+  t.eq(movedFirst.pane(only)?.selected, c)
+  let movedLast = rowPanes.dropping(a, from: only, at: .center, of: only, index: 99)!
+  t.eq(movedLast.pane(only)?.tabs, [b, c, a])
+  t.eq(movedLast.pane(only)?.selected, a)
+  let movedMid = rowPanes.dropping(a, from: only, at: .center, of: only, index: 2)!
+  t.eq(movedMid.pane(only)?.tabs, [b, a, c])
+  let movedBack = movedMid.dropping(c, from: only, at: .center, of: only, index: 1)!
+  t.eq(movedBack.pane(only)?.tabs, [b, c, a])
+  // Without an index, center on own pane keeps its existing behavior (nil when already selected, selects otherwise).
+  t.expect(rowPanes.dropping(a, from: only, at: .center, of: only) == nil)
+  t.eq(rowPanes.dropping(b, from: only, at: .center, of: only)?.pane(only)?.selected, b)
+  // Landing over the tab bar picks an insertion index; over its own slot returns nil; below the bar returns nil index.
+  t.eq(rowPanes.landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: c, from: only, tabFrames: { _ in barFrames })?.index, 0)
+  t.expect(rowPanes.landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: a, from: only, tabFrames: { _ in barFrames }) == nil)
+  t.expect(rowPanes.landing(at: CGPoint(x: 130, y: 12), in: size, header: 29, tab: a, from: only, tabFrames: { _ in barFrames }) == nil)
+  t.eq(rowPanes.landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: a, from: only, tabFrames: { _ in barFrames }), nil)
+  t.eq(rowPanes.landing(at: CGPoint(x: 600, y: 400), in: size, header: 29, tab: file, from: nil, tabFrames: { _ in barFrames })?.index, nil)
+  t.eq(EditorPanes().landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: file, from: nil)?.index, nil)
+
+  // Moving from another pane inserts at index and closes an emptied source.
+  var twoPanes = rowPanes
+  let second = twoPanes.split(only, .trailing, showing: file)!
+  let inserted = twoPanes.dropping(file, from: second, at: .center, of: only, index: 1)!
+  t.eq(inserted.ids, [only])
+  t.eq(inserted.pane(only)?.tabs, [a, file, b, c])
+  t.eq(inserted.pane(only)?.selected, file)
+  // Moving a tab from another pane when the target already has it moves it there and removes the source copy.
+  let dup = twoPanes.dropping(c, at: .edge(.trailing), of: only)!
+  let dupSource = dup.focused
+  let dedupMoved = dup.dropping(c, from: dupSource, at: .center, of: only, index: 0)!
+  t.eq(dedupMoved.pane(only)?.tabs, [c, a, b])
+  t.expect(dedupMoved.pane(dupSource) == nil)
+  // A file from elsewhere (from == nil) inserts at index, or moves if already present; already selected in place is nil.
+  let fileInserted = rowPanes.dropping(file, from: nil, at: .center, of: only, index: 1)!
+  t.eq(fileInserted.pane(only)?.tabs, [a, file, b, c])
+  t.eq(fileInserted.pane(only)?.selected, file)
+  let fileMoved = rowPanes.dropping(c, from: nil, at: .center, of: only, index: 0)!
+  t.eq(fileMoved.pane(only)?.tabs, [c, a, b])
+  t.eq(fileMoved.pane(only)?.selected, c)
+  t.expect(rowPanes.dropping(a, from: nil, at: .center, of: only, index: 0) == nil, "already selected in place")
+  t.expect(rowPanes.dropping(a, from: nil, at: .center, of: only, index: 1) == nil, "already selected, right side")
+  // Without an index, from == nil keeps its existing non-nil behavior.
+  t.expect(rowPanes.dropping(a, from: nil, at: .center, of: only) != nil)
+
+  // A file already shown in a pane that isn't in use brings that pane into use.
+  var side = EditorPanes()
+  let shown = UUID()
+  side.open(shown)
+  let first = side.focused
+  side.split(first, .trailing, showing: UUID())
+  t.eq(side.dropping(shown, at: .center, of: first, index: 0)?.focused, first)
+  side.focus(first)
+  t.expect(side.dropping(shown, at: .center, of: first, index: 0) == nil, "nothing to change")
 }

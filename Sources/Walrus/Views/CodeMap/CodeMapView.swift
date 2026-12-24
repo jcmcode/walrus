@@ -233,9 +233,10 @@ struct CodeMapView: View {
         let others = map.unread.prefix(3).map { "\($0.files) \($0.language.title)" } + (map.skipped > 0 ? ["\(map.skipped) too big or generated"] : [])
         Text("Not read: " + others.joined(separator: ", ")).help(Self.languages)
       }
+      CodeMapZoom(model: model).fixedSize()
     }
     .font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted).lineLimit(1)
-    .padding(.horizontal, 14)
+    .padding(.leading, 14).padding(.trailing, 6)
     .frame(height: 28)
   }
 
@@ -249,7 +250,10 @@ private struct CodeMapKey: View {
 
   var body: some View {
     if model.selected == nil, model.hovered == nil {
-      Text("Click a box to see its connections, double-click to go inside")
+      ViewThatFits(in: .horizontal) {
+        Text("Click a box to see its connections, double-click to go inside")
+        Text("Double-click a box to go inside")
+      }
     } else {
       key(Theme.green, "Uses it")
       key(Theme.blue, "It uses")
@@ -260,6 +264,29 @@ private struct CodeMapKey: View {
     HStack(spacing: 5) {
       Capsule().fill(color).frame(width: 14, height: 3)
       Text(text)
+    }
+  }
+}
+
+/// Down here and not over the map, where it hid whichever box was in the corner. A view of its
+/// own, so that resizing the window doesn't draw the whole screen again for the percentage.
+private struct CodeMapZoom: View {
+  let model: CodeMapModel
+
+  var body: some View {
+    let scale = model.zoom ?? model.fit
+    let percent = Int((scale * 100).rounded())
+    HStack(spacing: 0) {
+      ChromeIconButton(symbol: "minus", help: "Zoom out", size: 24, iconSize: 10.5) { model.zoom = max(0.4, scale - 0.15) }
+        .accessibilityLabel("Zoom out")
+      Button { model.zoom = nil } label: {
+        Text("\(percent)%").font(Theme.ui(11)).monospacedDigit().foregroundStyle(Theme.textDim)
+          .frame(width: 40, height: 24).contentShape(Rectangle())
+      }
+      .buttonStyle(.plain).help("Fit the window's width")
+      .accessibilityLabel("Zoom to fit").accessibilityValue("\(percent) percent")
+      ChromeIconButton(symbol: "plus", help: "Zoom in", size: 24, iconSize: 10.5) { model.zoom = min(1.6, scale + 0.15) }
+        .accessibilityLabel("Zoom in")
     }
   }
 }
