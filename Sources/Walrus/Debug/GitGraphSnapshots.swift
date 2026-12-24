@@ -55,7 +55,23 @@ enum GitGraphSnapshots: SnapshotArea {
       graphView(GitGraphData(state: .error("fatal: bad object HEAD")))
     }
     r.shot("git-graph-loading", CGSize(width: 900, height: 360), settle: 0.2) { graphView(nil) }
-    r.shot("git-graph-key", CGSize(width: 330, height: 280)) { GitGraphKey(graph: graph) }
+    r.shot("git-graph-key", CGSize(width: 330, height: 350)) { GitGraphKey(graph: graph) }
+
+    // The pointer on the purple line, two rows below its last commit.
+    if let line = graph.line(atRow: 6, lane: 1) {
+      r.shot("git-graph-hover", CGSize(width: 260, height: 430), settle: 0.2) {
+        ZStack(alignment: .topLeading) {
+          GitGraphCanvas(graph: graph, selectedHash: authTip)
+          GitGraphRailHover(
+            graph: graph, selected: graph.node(authTip), spot: .init(line: line, row: 6, lane: 1), onSelect: { _ in }, onFollow: { _ in })
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      }
+    }
+    GitGraphChecks.run()
+    r.shot("git-graph-branches", CGSize(width: 376, height: 200), settle: 0.2) {
+      GitBranchList(branches: graph.allBranches, graph: graph, onGo: { _ in }, onScope: { _ in })
+    }
 
     // Long names, a crowded commit, many files and a worktree, at both ends of the width range.
     let crowded = crowdedFixture()
@@ -64,6 +80,24 @@ enum GitGraphSnapshots: SnapshotArea {
         graphView(
           crowded.graph, crowded.details, selecting: crowded.graph.headHash,
           cwd: "/Users/dev/Projects/walrus.worktrees/rework-session-restore-after-unexpected-shutdown")
+      }
+    }
+
+    // Opt-in: a real repository, because tidy fixtures hide what many branches do to the graph.
+    if let live = ProcessInfo.processInfo.environment["WALRUS_GRAPH_LIVE"], !live.isEmpty {
+      let data = GitGraph.load(cwd: live)
+      for (name, width) in [("wide", 1240.0), ("medium", 820)] {
+        r.shot("git-graph-live-\(name)", CGSize(width: width, height: 1000), settle: 0.3) {
+          graphView(data, selecting: data.headHash, cwd: live)
+        }
+      }
+      let branch = data.currentBranch ?? data.mainBranch ?? "main"
+      let scoped = GitGraph.load(cwd: live, scope: .branch(name: branch, isRemote: false))
+      r.shot("git-graph-live-scoped", CGSize(width: 1240, height: 1000), settle: 0.3) {
+        graphView(scoped, selecting: scoped.headHash, cwd: live)
+      }
+      r.shot("git-graph-live-branches", CGSize(width: 376, height: 440), settle: 0.2) {
+        GitBranchList(branches: data.allBranches, graph: data, onGo: { _ in }, onScope: { _ in })
       }
     }
 

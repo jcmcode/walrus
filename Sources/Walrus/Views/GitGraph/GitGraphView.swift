@@ -16,6 +16,10 @@ final class GitGraphModel {
   var loadingDetailHash: String?
   var query = ""
   var showRemotes = true
+  /// What to load next. `graph.scope` is what is on screen.
+  private(set) var scope = GitGraphScope.all
+  /// Selected once the load that shows it is done; until then the old graph is on screen.
+  @ObservationIgnored private var selectAfterLoad: String?
   var copiedCommandID: String?
   var copiedHash = false
   /// Bumped after each initial/manual load so the view scrolls HEAD into view and grabs focus.
@@ -83,6 +87,26 @@ final class GitGraphModel {
     copyHashTask?.cancel()
   }
 
+  /// Reload with other branches, landing on the scoped branch's latest commit.
+  func show(_ scope: GitGraphScope) {
+    guard !isStaticPreview else { return }
+    self.scope = scope
+    query = ""
+    if case .branch(let name, let isRemote) = scope,
+      let tip = graph?.allBranches.first(where: { $0.name == name && $0.isRemote == isRemote }) {
+      selectAfterLoad = tip.tipHash
+    } else {
+      selectAfterLoad = nil
+    }
+    refresh()
+  }
+
+  func toggleRemotes() {
+    showRemotes.toggle()
+    // The graph was drawn from remote branches too, so hiding only their names isn't enough.
+    refresh()
+  }
+
   func refresh() {
     guard !isStaticPreview else { return }
     loadTask?.cancel()
@@ -91,12 +115,17 @@ final class GitGraphModel {
     loadingDetailHash = nil
     loading = true
     let dir = cwd
+    let (scope, remotes) = (scope, showRemotes)
     loadTask = Task {
       let data = await Task.detached(priority: .userInitiated) {
-        GitGraph.load(cwd: dir, commitCap: GitGraph.defaultCommitCap)
+        GitGraph.load(cwd: dir, scope: scope, includeRemotes: remotes)
       }.value
       guard !Task.isCancelled else { return }
       self.graph = data
+      // A failed load keeps the asked-for branch for Try Again.
+      if data.state == .loaded { self.scope = data.scope }
+      if let target = self.selectAfterLoad, data.node(target) != nil { self.selectedHash = target }
+      self.selectAfterLoad = nil
       self.loading = false
       // Preserve selection if it still exists, otherwise focus HEAD (or newest commit).
       if let cur = self.selectedHash, data.nodes.contains(where: { $0.commit.hash == cur }) {
@@ -134,6 +163,14 @@ final class GitGraphModel {
     let target = list[nextIndex].commit.hash
     select(target)
     return target
+  }
+
+  /// The next commit of the same branch line, past everything drawn between them.
+  func moveAlongLine(newer: Bool) -> String? {
+    guard let graph, let node = selectedNode,
+      let next = graph.neighborOnLine(of: node, newer: newer)?.commit.hash else { return nil }
+    select(next)
+    return next
   }
 
   func loadDetailIfNeeded(for hash: String, immediate: Bool = false) {
@@ -197,6 +234,7 @@ struct GitGraphView: View {
 
   /// Below this the panel goes under the graph: side by side, neither would be readable.
   private static let stackedBelow: CGFloat = 640
+  private static let quickBranches = 6
 
   init(project: Project, cwd: String) {
     self.project = project
@@ -213,13 +251,14 @@ struct GitGraphView: View {
     previewDetails: [String: GitCommitDetail] = [:],
     initialSelection: String? = nil,
     query: String = "",
-    tab: GitGraphInspectorTab = .commit
+    tab: GitGraphInspectorTab = .commit,
+    previewModel: GitGraphModel? = nil
   ) {
     self.project = project
     self.cwd = cwd
     _tab = State(initialValue: tab)
     _model = State(
-      initialValue: GitGraphModel(
+      initialValue: previewModel ?? GitGraphModel(
         cwd: cwd,
         previewGraph: previewGraph,
         previewDetails: previewDetails,
@@ -437,9 +476,25 @@ struct GitGraphView: View {
   // MARK: Branches
 
   private func branchBar(_ graph: GitGraphData, scrollProxy: ScrollViewProxy) -> some View {
-    let shownBranches = graph.branches.filter { model.showRemotes || !$0.isRemote }
+    // A few to click on. The rest are in the list, where they can be searched.
+    let shownBranches = graph.branches.filter { model.showRemotes || !$0.isRemote }.prefix(Self.quickBranches)
     let selectedHash = model.selectedNode?.commit.hash
     return HStack(spacing: 6) {
+      GitBranchPickerButton(
+        graph: graph, showRemotes: model.showRemotes,
+        onGo: { branch in
+          if graph.node(branch.tipHash) != nil {
+            jumpToCommit(branch.tipHash, scrollProxy: scrollProxy)
+          } else {
+            model.show(.branch(name: branch.name, isRemote: branch.isRemote))
+          }
+        },
+        onScope: { model.show($0) })
+        .layoutPriority(1)
+      if graph.scope != .all {
+        ChromeIconButton(symbol: "xmark", help: "Show all branches", size: 24, iconSize: 10) { model.show(.all) }
+          .accessibilityLabel("Show all branches")
+      }
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 2) {
           ForEach(shownBranches) { b in
@@ -448,9 +503,8 @@ struct GitGraphView: View {
             }
           }
         }
-        .padding(.leading, 8)
       }
-      Button { model.showRemotes.toggle() } label: {
+      Button { model.toggleRemotes() } label: {
         HStack(spacing: 5) {
           Image(systemName: model.showRemotes ? "checkmark.square.fill" : "square")
             .font(.system(size: 11))
@@ -470,7 +524,7 @@ struct GitGraphView: View {
       .accessibilityLabel("Graph key")
       .popover(isPresented: $keyShown, arrowEdge: .bottom) { GitGraphKey(graph: graph) }
     }
-    .padding(.trailing, 9)
+    .padding(.leading, 12).padding(.trailing, 9)
     .frame(height: 34)
   }
 
@@ -517,13 +571,22 @@ struct GitGraphView: View {
             VStack(spacing: 0) {
               ForEach(graph.nodes) { row($0, selected: activeSelectedHash, railWidth: railW, inlineDot: false) }
             }
-            GitGraphCanvas(graph: graph, selectedHash: activeSelectedHash)
+            GitGraphCanvas(graph: graph, selectedHash: activeSelectedHash, showRemotes: model.showRemotes)
+            GitGraphRailHover(
+              graph: graph, selected: model.selectedNode,
+              onSelect: { node in
+                model.select(node.commit.hash)
+                listFocused = true
+              },
+              onFollow: { jumpToCommit($0.commit.hash, scrollProxy: scrollProxy) })
           }
           .padding(.top, 4).padding(.bottom, 12)
         }
 
         if graph.wasTruncated && !filtering {
-          Text("Showing the latest \(graph.commitCap) commits")
+          Text(graph.scope == .all
+            ? "Showing the latest \(graph.commitCap) commits. Show only one branch to see further back."
+            : "Showing the latest \(graph.commitCap) commits")
             .font(Theme.ui(11))
             .foregroundStyle(Theme.textMuted)
             .padding(.bottom, 14)
@@ -534,8 +597,12 @@ struct GitGraphView: View {
       .focusable()
       .focusEffectDisabled()
       .focused($listFocused)
-      .onKeyPress(.downArrow) { step(1, scrollProxy) }
-      .onKeyPress(.upArrow) { step(-1, scrollProxy) }
+      .onKeyPress(keys: [.downArrow, .upArrow]) { press in
+        let down = press.key == .downArrow
+        guard press.modifiers.contains(.option), !filtering else { return step(down ? 1 : -1, scrollProxy) }
+        if let target = model.moveAlongLine(newer: !down) { scrollProxy.scrollTo(target) }
+        return .handled
+      }
     }
   }
 
@@ -765,6 +832,11 @@ private struct GitGraphRow: View {
           .fixedSize()
           .help(hidden.joined(separator: "\n"))
           .accessibilityLabel("and " + hidden.joined(separator: ", "))
+      }
+      // Filtered rows have no rail to follow, so each says which branch it is on.
+      if drawInlineDot, labels.isEmpty, let line = node.lineName {
+        Text(line.middleTruncated(to: 28)).font(Theme.mono(10.5)).foregroundStyle(laneColor)
+          .lineLimit(1).fixedSize()
       }
       // A small ideal width: the author gives way before a name is dropped.
       Text(c.isMerge ? (c.author.isEmpty ? "Merge" : "\(c.author) · merge") : c.author)

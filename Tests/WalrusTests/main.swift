@@ -114,6 +114,8 @@ runSuites([
   ("git-graph.layout", gitGraphLayoutTests),
   ("git-graph.commands", gitGraphCommandTests),
   ("git-graph.repo", gitGraphRepoTests),
+  ("git-graph.lines", gitGraphLineTests),
+  ("git-graph.scope", gitGraphScopeTests),
   ("git-hunk-patch", gitHunkPatchTests),
   ("diff-comment", diffCommentTests),
   ("git-branch-changes", gitBranchChangesTests),
