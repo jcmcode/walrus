@@ -53,10 +53,17 @@ public final class BrowserPage {
   public var takeOverPending: Bool { userInControl && busy && !busyObserving }
   /// A blocked navigation or failed load, shown in the pane until the next one starts.
   public private(set) var notice: String?
-  public private(set) var console: [BrowserConsoleEntry] = []
+  /// What the page logged and requested. Messages are collected for a moment and added together
+  /// (`flushLog`), so a page that logs in a loop redraws the pane ten times a second at most.
+  public private(set) var logBook = BrowserLogBook()
+  public var console: [BrowserConsoleEntry] { logBook.messages }
+  @ObservationIgnored private var unflushed: [BrowserLogBook.Item] = []
+  @ObservationIgnored private var flushTimer: Task<Void, Never>?
+  /// Known only to this page's hooks (see `BrowserScripts.consoleHook`).
+  @ObservationIgnored private let hookKey: String
   /// Finished `fetch` and `XMLHttpRequest` calls, newest last. Kept apart from the console, so an
   /// app that polls can't push its messages out.
-  public private(set) var requests: [BrowserRequestRecord] = []
+  public var requests: [BrowserRequestRecord] { logBook.requests }
   public internal(set) var allowExternal = false
 
   /// The size the page is laid out at, set by the user or the agent. The pane that shows the
@@ -70,6 +77,10 @@ public final class BrowserPage {
   public private(set) var pickTarget: (rect: CGRect, description: String)?
   @ObservationIgnored private var pickPoint: CGPoint?
   @ObservationIgnored private var pickLookup: Task<Void, Never>?
+  /// Bumped whenever picking starts or stops, so a lookup from before can't answer after.
+  @ObservationIgnored private var pickRound = 0
+  /// The event only `BrowserScripts.closedHook` answers. New for every page.
+  @ObservationIgnored private let closedQuery: String
 
   @ObservationIgnored private var delegate: BrowserWebDelegate?
   @ObservationIgnored private var observations: [NSKeyValueObservation] = []
@@ -103,8 +114,6 @@ public final class BrowserPage {
 
   /// The viewport a page gets before a pane gives it one.
   public static let defaultSize = CGSize(width: 1280, height: 800)
-  static let maxConsoleEntries = 500
-  static let maxRequests = 200
   /// Our helpers' world: invisible to the page, unaffected by its CSP.
   static let world = WKContentWorld.world(name: "walrus-browser")
 
@@ -112,23 +121,29 @@ public final class BrowserPage {
     self.thread = thread
     self.allowExternal = allowExternal
     // A fresh in-memory profile: no cookies, storage or cache from the user's browsers, none kept.
-    webView = Self.makeWebView(dataStore: .nonPersistent(), frame: CGRect(origin: .zero, size: Self.defaultSize))
+    // Letters only: one is an event name, and both are written into scripts.
+    let secrets = (0..<2).map { _ in "w" + UUID().uuidString.filter { $0 != "-" }.lowercased() }
+    hookKey = secrets[0]
+    closedQuery = secrets[1]
+    webView = Self.makeWebView(hookKey: secrets[0], closedQuery: secrets[1], dataStore: .nonPersistent(), frame: CGRect(origin: .zero, size: Self.defaultSize))
     let delegate = BrowserWebDelegate(page: self)
     self.delegate = delegate
     install(webView)
   }
 
-  private static func makeWebView(dataStore: WKWebsiteDataStore, frame: CGRect) -> WKWebView {
+  private static func makeWebView(hookKey: String, closedQuery: String, dataStore: WKWebsiteDataStore, frame: CGRect) -> WKWebView {
     let config = WKWebViewConfiguration()
     config.websiteDataStore = dataStore
     // Keep timers and rendering running while the pane is hidden or the window is in the background.
     config.preferences.inactiveSchedulingPolicy = .none
     config.preferences.javaScriptCanOpenWindowsAutomatically = false
     config.applicationNameForUserAgent = "Walrus"
-    config.userContentController.addUserScript(
-      WKUserScript(source: BrowserScripts.consoleHook, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
-    config.userContentController.addUserScript(
-      WKUserScript(source: BrowserScripts.networkHook, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+    for source in [
+      BrowserScripts.consoleHook(key: hookKey), BrowserScripts.networkHook(key: hookKey), BrowserScripts.closedHook(query: closedQuery),
+    ] {
+      config.userContentController.addUserScript(
+        WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+    }
     let web = WKWebView(frame: frame, configuration: config)
     web.isInspectable = true
     web.allowsBackForwardNavigationGestures = true
@@ -176,7 +191,7 @@ public final class BrowserPage {
     pendingCalls.removeAll()
     let old = webView
     let host = old.superview
-    let web = Self.makeWebView(dataStore: old.configuration.websiteDataStore, frame: old.frame)
+    let web = Self.makeWebView(hookKey: hookKey, closedQuery: closedQuery, dataStore: old.configuration.websiteDataStore, frame: old.frame)
     observations.removeAll()
     Self.retire(old)
     evaluatedSinceCommit = false
@@ -194,6 +209,7 @@ public final class BrowserPage {
 
   /// Stop everything; the page can't be used afterwards.
   func teardown() {
+    flushTimer?.cancel()
     closed = true
     setPicking(false)
     userDialog?()
@@ -230,11 +246,19 @@ public final class BrowserPage {
     do {
       let url = try BrowserURLPolicy.resolve(text, allowExternal: allowExternal)
       notice = nil
+      lastOpened = url.absoluteString
       webView.load(URLRequest(url: url))
     } catch {
       notice = error.localizedDescription
     }
   }
+
+  /// The last address the user opened, for checks that have no server to load it from.
+  package private(set) var lastOpened: String?
+  package static var networkHookSource: String { BrowserScripts.networkHook(key: "check") }
+
+  /// The page's address if another browser could open it.
+  public var browserURL: URL? { url.flatMap { $0.scheme == "http" || $0.scheme == "https" ? $0 : nil } }
 
   public func userBack() { webView.goBack() }
   public func userForward() { webView.goForward() }
@@ -257,6 +281,8 @@ public final class BrowserPage {
     isPicking = on
     pickTarget = nil
     pickPoint = nil
+    pickRound += 1
+    pickLookup = nil
   }
 
   /// The pointer moved to `point` (page coordinates; nil: it left). One lookup runs at a time and
@@ -266,21 +292,22 @@ public final class BrowserPage {
     pickPoint = point
     if point == nil { pickTarget = nil }
     guard pickLookup == nil else { return }
+    let round = pickRound
     pickLookup = Task { [weak self] in
-      while let self, self.isPicking, let point = self.pickPoint {
+      while let self, self.pickRound == round, let point = self.pickPoint {
         self.pickPoint = nil
         let args: [String: Any] = ["x": point.x, "y": point.y]
         // The library is only sent when this document doesn't have it yet.
         var found = try? await self.callAsync(
           "return window.__walrus ? window.__walrus.pickAt(x, y) || 0 : null;", args, world: Self.world, limit: 5)
         if found == nil || found is NSNull { found = try? await self.helper("return window.__walrus.pickAt(x, y);", args) }
-        guard self.isPicking else { break }
+        guard self.pickRound == round else { return }
         let result = found as? [String: Any]
         self.pickTarget = Self.viewportRect(result?["rect"] as? [String: Any]).map {
           ($0, result?["description"] as? String ?? "")
         }
       }
-      self?.pickLookup = nil
+      if let self, self.pickRound == round { self.pickLookup = nil }
     }
   }
 
@@ -290,19 +317,30 @@ public final class BrowserPage {
     guard isPicking else { return nil }
     setPicking(false)
     let document = commitCount
-    let args: [String: Any] = ["x": point.x, "y": point.y]
-    guard let details = try? await helper("return window.__walrus.pickDetails(x, y);", args) as? [String: Any],
-      let element = BrowserPickedElement(message: details), commitCount == document, !closed
-    else { return nil }
-    let visible = element.frame.intersection(CGRect(origin: .zero, size: webView.bounds.size))
-    guard !visible.isNull, visible.width >= 1, visible.height >= 1 else { return (element, nil) }
-    let covered = (details["covered"] as? [[String: Any]] ?? []).compactMap(Self.viewportRect)
-      .map { $0.offsetBy(dx: -visible.minX, dy: -visible.minY) }
-    let rect = webView.isFlipped ? visible : CGRect(
-      x: visible.minX, y: webView.bounds.height - visible.maxY, width: visible.width, height: visible.height)
-    let png = try? await capture(rect, covering: covered)
-    guard commitCount == document, !closed else { return nil }
-    return (element, png.flatMap { try? saveScreenshot($0) })
+    let args: [String: Any] = ["x": point.x, "y": point.y, "query": closedQuery]
+    // What to paint over is measured before the picture and checked again after it, so a page
+    // that moves or is typed into meanwhile can't show what the measurements missed.
+    for attempt in 0..<2 {
+      guard let details = try? await helper("return window.__walrus.pickDetails(x, y, query);", args) as? [String: Any],
+        var element = BrowserPickedElement(message: details), commitCount == document, !closed
+      else { return nil }
+      let visible = element.frame.intersection(CGRect(origin: .zero, size: webView.bounds.size))
+      guard element.noPicture == nil, !visible.isNull, visible.width >= 1, visible.height >= 1 else { return (element, nil) }
+      let covered = (details["covered"] as? [[String: Any]] ?? []).compactMap(Self.viewportRect)
+        .map { $0.offsetBy(dx: -visible.minX, dy: -visible.minY) }
+      let rect = webView.isFlipped ? visible : CGRect(
+        x: visible.minX, y: webView.bounds.height - visible.maxY, width: visible.width, height: visible.height)
+      let png = try? await capture(rect, covering: covered)
+      let same = try? await helper(
+        "return window.__walrus.pickUnchanged(print);", ["print": details["print"] as? String ?? ""]) as? Bool
+      guard commitCount == document, !closed else { return nil }
+      if same == true { return (element, png.flatMap { try? saveScreenshot($0) }) }
+      if attempt == 1 {
+        element.noPicture = "the page kept changing"
+        return (element, nil)
+      }
+    }
+    return nil
   }
 
   // MARK: - Agent commands
@@ -495,9 +533,10 @@ public final class BrowserPage {
       return BrowserReply(text: result + consoleHint(since: mark))
 
     case .console(let clear):
+      flushLog()
       let (reply, shown) = BrowserReply.console(
-        console.map { (Self.format($0), $0.level == "error") }, clearing: clear)
-      if clear { console.removeLast(shown) }
+        console.map { (Self.format($0), $0.isError) }, clearing: clear, incomplete: logBook.isIncomplete)
+      if clear { logBook.removeNewestMessages(shown) }
       return reply
 
     case .scroll(let target, let dx, let dy):
@@ -526,7 +565,8 @@ public final class BrowserPage {
       return BrowserReply(text: "The page is now \(seen)\(name).\n" + summary() + consoleHint(since: mark))
 
     case .requests(let failedOnly):
-      return BrowserReply.requests(requests, failedOnly: failedOnly)
+      flushLog()
+      return BrowserReply.requests(requests, failedOnly: failedOnly, incomplete: logBook.isIncomplete)
 
     case .close:
       return BrowserReply(text: "Closed.")
@@ -701,32 +741,55 @@ public final class BrowserPage {
   /// Capped like the page's own messages: Walrus's entries quote URLs and errors the page
   /// controls, and a loop of huge `data:` navigations must not hold 500 copies of megabytes.
   package func log(_ level: String, _ text: String, notable: Bool = false) {
+    collect(level, text, notable: notable)
+    flushLog()
+  }
+
+  /// A message from the page's hooks, to be added with the next batch.
+  func hooked(_ message: [String: Any], network: Bool) {
+    guard message["key"] as? String == hookKey else { return }  // the page posting to the handler itself
+    if message["excess"] as? Bool == true {
+      if !logBook.isIncomplete { logBook.isIncomplete = true }
+    } else if network {
+      // It shares the console's numbering, so an action's reply can tell which requests it caused.
+      guard let record = BrowserRequestRecord(id: nextConsoleID + 1, message: message) else { return }
+      nextConsoleID += 1
+      unflushed.append(.request(record))
+    } else if let text = message["text"] as? String {
+      let level = message["level"] as? String ?? ""
+      collect(["log", "info", "warn", "error", "debug"].contains(level) ? level : "log", text)
+    }
+    guard !unflushed.isEmpty, flushTimer == nil else { return }
+    flushTimer = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(100))
+      if !Task.isCancelled { self?.flushLog() }
+    }
+  }
+
+  private func collect(_ level: String, _ text: String, notable: Bool = false) {
     nextConsoleID += 1
-    let capped = Self.clipped(text, to: Self.maxConsoleText)
-    console.append(BrowserConsoleEntry(id: nextConsoleID, date: Date(), level: level, text: capped, notable: notable))
-    if console.count > Self.maxConsoleEntries { console.removeFirst(console.count - Self.maxConsoleEntries) }
+    unflushed.append(.message(BrowserConsoleEntry(
+      id: nextConsoleID, date: Date(), level: level, text: Self.clipped(text, to: Self.maxConsoleText), notable: notable)))
   }
 
-  public func logLines(_ filter: BrowserLogFilter) -> [BrowserLogLine] {
-    BrowserLogLine.lines(console: console, requests: requests, filter: filter)
+  /// Add what has been collected. Anything that reads the log for a reply or the composer calls
+  /// it first, so nothing that already happened is missing.
+  public func flushLog() {
+    flushTimer?.cancel()
+    flushTimer = nil
+    guard !unflushed.isEmpty else { return }
+    let items = unflushed
+    unflushed.removeAll()
+    logBook.append(items)
   }
 
-  /// The user cleared the pane's list; the agent's tools read the same one.
-  public func clearLog() {
-    console.removeAll()
-    requests.removeAll()
+  /// The user cleared what the pane's list shows; the agent's tools read the same log.
+  public func clearLog(_ filter: BrowserLogFilter) {
+    flushLog()
+    logBook.clear(filter)
   }
 
   static let maxConsoleText = 4_000
-
-  /// A finished request, from the page's network hook. It shares the console's numbering, so
-  /// an action's reply can tell which requests it caused.
-  func requestFinished(_ message: [String: Any]) {
-    guard let record = BrowserRequestRecord(id: nextConsoleID + 1, message: message) else { return }
-    nextConsoleID += 1
-    requests.append(record)
-    if requests.count > Self.maxRequests { requests.removeFirst(requests.count - Self.maxRequests) }
-  }
 
   /// A URL as Walrus quotes it in notices, replies and log lines: page-chosen URLs can be
   /// megabytes long (`data:`), and the start says enough to recognize one.
@@ -757,6 +820,7 @@ public final class BrowserPage {
   /// Point the agent at what happened after `mark` (by its action, or by the current page):
   /// notable events such as dialogs, then console errors.
   private func consoleHint(since mark: Int, events: Bool = true) -> String {
+    flushLog()
     let recent = console.filter { $0.id > mark }
     return BrowserEvents.summary(
       events: events ? recent.filter(\.notable).map(\.text) : [],
@@ -1236,13 +1300,8 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
   }
 
   func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-    // The page can post here directly, so cap it on this side too.
     guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any] else { return }
-    if message.name == "walrusNetwork" { page?.requestFinished(body); return }
-    guard let text = (body["text"] as? String).map({ String($0.prefix(4_000)) })
-    else { return }
-    let level = (body["level"] as? String).flatMap { ["log", "info", "warn", "error", "debug"].contains($0) ? $0 : nil }
-    page?.log(level ?? "log", text)
+    page?.hooked(body, network: message.name == "walrusNetwork")
   }
 }
 

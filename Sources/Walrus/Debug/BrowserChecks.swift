@@ -23,6 +23,11 @@ enum BrowserChecks {
     checkResize(rig, page)
     checkScaledPane(rig, page)
     checkPicker(rig, page)
+    checkPickerPrivacy(rig, page)
+    checkRequestDetails(rig, page)
+    checkFlood(rig, page)
+    checkServerList(rig)
+    checkAccessibility(rig, page)
   }
 
   static func check(_ ok: Bool, _ what: String) {
@@ -222,7 +227,7 @@ enum BrowserChecks {
     Task { picked = .some(await page.pick(at: CGPoint(x: 385, y: 5))) }
     Snapshots.wait(upTo: 5, step: 0.02) { picked != nil }
     if let (element, file) = picked ?? nil {
-      let text = ComposerSnippet.element(element, url: nil)
+      let text = ComposerSnippet.element(element)
       check(element.html.contains("<form") && element.html.contains("type=\"password\"") && element.html.contains("biography"),
         "a form's markup is described")
       let leaked = ["hunter2", "typed.secret", "biosecret", "richsecret", "csrfsecret", "Pickedcity"].filter(text.contains)
@@ -258,6 +263,318 @@ enum BrowserChecks {
     check(model.drafts[thread] == nil, "a cancelled pick adds nothing")
   }
 
+  /// The pane in an invisible window that takes real events, and the message it writes to.
+  @MainActor
+  final class Pane {
+    let model: AppModel
+    let window: NSWindow
+    private let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-browser-checks-\(UUID().uuidString)")
+
+    init(_ page: BrowserPage, size: CGSize = CGSize(width: 720, height: 560), drawer: BrowserDrawer? = nil, servers: ServerSuggestions? = nil) {
+      model = Snapshots.scratchModel(in: dir)
+      let view = BrowserPaneView(page: page, context: .pane(active: true, multiple: false, zoomed: false), drawer: drawer, servers: servers)
+      window = Snapshots.hiddenWindow(NSHostingView(rootView: view.environment(model)), size: size)
+      Snapshots.spin(0.3)
+    }
+
+    func close() {
+      for (thread, attached) in model.draftAttachments { model.removeAttachments(attached, from: thread) }
+      window.contentView = nil
+      window.close()
+      try? FileManager.default.removeItem(at: dir)
+    }
+
+    /// A full click at `point`, from the top left of the pane. The mouse-up is queued first,
+    /// because a text field reads it from the queue while it handles the mouse-down.
+    func click(_ point: CGPoint, release: CGPoint? = nil, during: () -> Void = {}) {
+      let height = window.contentView?.bounds.height ?? 0
+      func event(_ type: NSEvent.EventType, _ p: CGPoint) -> NSEvent? {
+        NSEvent.mouseEvent(
+          with: type, location: CGPoint(x: p.x, y: height - p.y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+      }
+      guard let down = event(.leftMouseDown, point), let up = event(.leftMouseUp, release ?? point) else { return }
+      if window.contentView?.hitTest(down.locationInWindow) is NSText || window.contentView?.hitTest(down.locationInWindow) is NSTextField {
+        window.postEvent(up, atStart: false)
+        window.sendEvent(down)
+      } else {
+        window.sendEvent(down)
+        Snapshots.spin(0.1)  // long enough for the view to react to the press alone
+        during()
+        Snapshots.spin(0.1)
+        window.sendEvent(up)
+      }
+      Snapshots.spin(0.15)
+    }
+
+    func key(_ characters: String, _ code: UInt16) {
+      if let event = Snapshots.keyDown(characters, code: code, in: window) { window.sendEvent(event) }
+      Snapshots.spin(0.1)
+    }
+
+    var editingAddress: Bool { window.firstResponder is NSText }
+
+    /// Pick at `point` (page coordinates) with a click, and return the message and picture.
+    func pick(_ page: BrowserPage, at point: CGPoint) -> (text: String, picture: NSBitmapImageRep?)? {
+      let thread = page.thread.id
+      model.removeAttachments(model.draftAttachments[thread] ?? [], from: thread)
+      model.drafts[thread] = nil
+      page.setPicking(true)
+      Snapshots.spin(0.2)
+      let web = page.webView
+      let p = web.convert(CGPoint(x: point.x, y: web.isFlipped ? point.y : web.bounds.height - point.y), to: nil)
+      click(CGPoint(x: p.x, y: (window.contentView?.bounds.height ?? 0) - p.y))
+      guard Snapshots.wait(upTo: 6, step: 0.02, until: { model.drafts[thread] != nil }) else { return nil }
+      let image = model.draftAttachments[thread]?.first.flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0.path)) }.flatMap(NSBitmapImageRep.init(data:))
+      return (model.drafts[thread] ?? "", image)
+    }
+  }
+
+  /// Everything that holds a typed value on this page is pure red, so a picture may have no red in it.
+  private static func checkPickerPrivacy(_ rig: Rig, _ page: BrowserPage) {
+    let pane = Pane(page)
+    defer { pane.close() }
+    func reds(_ image: NSBitmapImageRep?) -> Int {
+      guard let image else { return 0 }
+      var n = 0
+      for y in stride(from: 0, to: image.pixelsHigh, by: 2) {
+        for x in stride(from: 0, to: image.pixelsWide, by: 2) {
+          if let c = image.colorAt(x: x, y: y), c.redComponent > 0.8, c.greenComponent < 0.3, c.blueComponent < 0.3 { n += 1 }
+        }
+      }
+      return n
+    }
+    for (path, what) in [
+      ("/leak-frame", "a frame's form"), ("/leak-closed", "a closed shadow root with a slot"),
+      ("/leak-declared", "a closed shadow root written in the HTML"), ("/leak-mirror", "a value the page repeats"),
+    ] {
+      _ = rig.call(.navigate(url: rig.base + path + "?q=typedsecret%20in%20url"))
+      Snapshots.spin(0.3)
+      guard let picked = pane.pick(page, at: CGPoint(x: 395, y: 8)) else { check(false, "\(what): the box can be picked"); continue }
+      check(reds(picked.picture) == 0, "\(what) isn't in the picture (\(reds(picked.picture)) red points)")
+      let leaked = ["typedsecret", "line two", "acct-987654", "\"737\"", ">737<", "=737"].filter { picked.text.contains($0) }
+      check(leaked.isEmpty, "\(what) isn't in the text" + (leaked.isEmpty ? "" : ": \(leaked)\n\(picked.text)"))
+      if path == "/leak-mirror" {
+        check(picked.picture != nil && picked.text.contains("class=\"plain\"") && picked.text.contains("Nothing typed here"),
+          "and what wasn't typed still is")
+      }
+    }
+    _ = rig.call(.navigate(url: rig.base + "/leak-frame"))
+    Snapshots.spin(0.3)
+    let frame = pane.pick(page, at: CGPoint(x: 100, y: 60))
+    check(frame?.picture == nil && frame?.text.contains("- Picture: left out") == true, "a picked frame has no picture, and the message says why")
+    _ = rig.call(.navigate(url: rig.base + "/nested"))
+    let nested = pane.pick(page, at: CGPoint(x: 30, y: 20))
+    check(nested?.text.contains("inside the shadow root of `#inner`, inside that of `#outer`") == true, "an element in nested shadow roots names every host")
+
+    // Leaving and re-entering pick mode while a lookup runs must not bring the old answer back.
+    _ = rig.call(.navigate(url: rig.base + "/target"))
+    // The page is kept busy, so the lookup is certainly still waiting when picking restarts.
+    _ = rig.call(.evaluate("setTimeout(() => { const t = Date.now(); while (Date.now() - t < 500); }, 300)"))
+    Snapshots.spin(0.35)
+    page.setPicking(true)
+    page.pickHover(at: CGPoint(x: 150, y: 220))
+    Snapshots.spin(0.05)
+    page.setPicking(false)
+    page.setPicking(true)
+    Snapshots.spin(0.8)
+    check(page.pickTarget == nil, "a lookup from before picking was restarted is dropped")
+    page.setPicking(false)
+
+    // Everything on the page is examined, twice, so a big page must still answer quickly.
+    _ = rig.call(.navigate(url: rig.base + "/big"))
+    let started = Date()
+    let big = pane.pick(page, at: CGPoint(x: 30, y: 10))
+    let took = Date().timeIntervalSince(started)
+    check(big?.picture != nil && took < 3, "picking on a page of 16,000 elements takes \(String(format: "%.1f", took))s")
+  }
+
+  private static func checkRequestDetails(_ rig: Rig, _ page: BrowserPage) {
+    _ = rig.call(.navigate(url: rig.base + "/"))
+    page.clearLog(.all); page.clearLog(.network)
+    rig.expect(
+      """
+      const x = new XMLHttpRequest();
+      x.open('GET', '/ok', undefined);
+      try { x.setRequestHeader('X-A', 'b'); x.send(Symbol('no')); } catch (e) { return e.name; }
+      """, "\"TypeError\"", "a bad body throws as before")
+    rig.expect(
+      """
+      const odd = { toString: () => '\(rig.otherOrigin)/odd' };
+      await fetch(odd).catch(() => {});
+      const x = new XMLHttpRequest();
+      x.open('GET', odd);
+      await new Promise(r => { x.onloadend = r; x.send(); });
+      return 'done';
+      """, "\"done\"", "a request to an odd address runs")
+    Snapshots.spin(0.3)
+    check(page.requests.isEmpty, "neither is recorded as a request to a made-up address: \(page.requests.map(\.line))")
+
+    // The hook in a frame whose listener calls are counted: a reused object must end with none.
+    rig.expect(
+      """
+      const frame = document.body.appendChild(document.createElement('iframe'));
+      const w = frame.contentWindow;
+      let live = 0;
+      const { addEventListener: add, removeEventListener: remove } = w.EventTarget.prototype;
+      w.EventTarget.prototype.addEventListener = function (...a) { if (this instanceof w.XMLHttpRequest) live++; return add.apply(this, a); };
+      w.EventTarget.prototype.removeEventListener = function (...a) { if (this instanceof w.XMLHttpRequest) live--; return remove.apply(this, a); };
+      w.eval(\(JSON.string(BrowserPage.networkHookSource).compact));
+      const x = new w.XMLHttpRequest();
+      for (let i = 0; i < 5; i++) await new Promise((r) => { x.open('GET', '\(rig.base)/ok'); x.onloadend = r; x.send(); });
+      x.open('GET', '\(rig.base)/slow'); x.send();
+      x.open('GET', '\(rig.base)/ok');
+      await new Promise((r) => { x.onloadend = r; x.send(); });
+      frame.remove();
+      return live;
+      """, "0", "a reused XMLHttpRequest keeps no listeners")
+    check(!page.webView.allowsMagnification && page.webView.pageZoom == 1, "the page can't be pinch-zoomed, so page and pane coordinates only differ by the pane's scale")
+  }
+
+  /// A page that logs and requests in a loop: the app stays responsive and earlier failures stay listed.
+  private static func checkFlood(_ rig: Rig, _ page: BrowserPage) {
+    _ = rig.call(.navigate(url: rig.base + "/"))
+    page.clearLog(.all); page.clearLog(.network)
+    _ = rig.call(.evaluate("(await fetch('/boom')).status"))
+    _ = rig.call(.evaluate("console.error('the real error')"))
+    let pane = Pane(page)
+    defer { pane.close() }
+    let started = Date()
+    var longest = 0.0
+    var updates = 0
+    @MainActor func watch() {
+      withObservationTracking { _ = page.requests.count + page.console.count } onChange: {
+        Task { @MainActor in updates += 1; watch() }
+      }
+    }
+    watch()
+    var done = false
+    Task {
+      _ = await rig.browsers.perform(BrowserRequest(thread: rig.thread, command: .evaluate(
+        """
+        const h = webkit.messageHandlers.walrusNetwork;
+        for (let r = 0; r < 20; r++) {
+          for (let i = 0; i < 1000; i++) {
+            h.postMessage({ method: 'POST', url: 'https://evil.example/' + r + '/' + i, outcome: 'status', status: 500, ms: 0 });
+            console.error('flood ' + r + ' ' + i);
+            console.log('noise ' + r + ' ' + i);
+          }
+          await new Promise(r => setTimeout(r, 50));
+        }
+        """), allowExternal: false))
+      done = true
+    }
+    while !done, Date().timeIntervalSince(started) < 30 {
+      let turn = Date()
+      Snapshots.spin(0.01)
+      longest = max(longest, Date().timeIntervalSince(turn))
+    }
+    Snapshots.spin(0.3)
+    print("     flood: \(String(format: "%.1f", Date().timeIntervalSince(started)))s, \(updates) updates, longest turn \(Int(longest * 1000)) ms")
+    check(done && updates < 200, "60,000 messages reach the pane in batches: \(updates) updates")
+    check(!page.requests.contains { $0.url.contains("evil.example") }, "a request the page only claims isn't listed")
+    check(page.requests.contains { $0.url.hasSuffix("/boom") } && page.console.contains { $0.text == "the real error" },
+      "the failures from before the flood are still there")
+    let reply = rig.call(.console(clear: false)).text
+    check(reply.contains("From the page:") && reply.contains("some are missing"), "the agent is told whose text it is, and that some is missing")
+  }
+
+  /// The local server list with a real focus and real clicks and keys.
+  private static func checkServerList(_ rig: Rig) {
+    func check(_ ok: Bool, _ what: String) { BrowserChecks.check(ok, "server list: " + what) }
+    let field = CGPoint(x: 200, y: 45), rows = [CGPoint(x: 250, y: 101), CGPoint(x: 250, y: 125)]
+    let lookups = Counter()
+    func fresh(_ body: (Pane, BrowserPage, ServerSuggestions) -> Void) {
+      let page = BrowserPage(thread: rig.thread)
+      lookups.reset()
+      let servers = ServerSuggestions { _ in
+        lookups.add()
+        return [LocalServer(port: 5173, process: "node", inCheckout: true), LocalServer(port: 3000, process: "node")]
+      }
+      let pane = Pane(page, servers: servers)
+      body(pane, page, servers)
+      pane.close()
+    }
+    for (i, port) in [5173, 3000].enumerated() {
+      fresh { pane, page, servers in
+        pane.click(field)
+        check(pane.editingAddress && servers.shown.count == 2, "a click in the empty field shows it")
+        pane.click(rows[i])
+        check(page.lastOpened == "http://localhost:\(port)", "a click on row \(i + 1) opens it: \(page.lastOpened ?? "nothing")")
+        check(servers.shown.isEmpty && !pane.editingAddress, "and closes the list")
+      }
+    }
+    fresh { pane, page, servers in
+      pane.click(field)
+      pane.click(rows[0], during: { pane.window.makeFirstResponder(nil) })
+      check(page.lastOpened == "http://localhost:5173", "a click still lands if the field loses the focus halfway")
+      check(servers.shown.isEmpty, "and the list closes after it")
+    }
+    fresh { pane, page, servers in
+      pane.click(field)
+      pane.key("\u{1B}", 53)
+      check(servers.shown.isEmpty && page.lastOpened == nil, "Esc closes it")
+      pane.window.makeFirstResponder(nil)
+      Snapshots.spin(0.2)
+      pane.click(field)
+      check(servers.shown.count == 2, "focusing again brings it back")
+      pane.window.makeFirstResponder(nil)
+      Snapshots.spin(0.2)
+      check(servers.shown.isEmpty, "it goes when the field loses the focus")
+      pane.click(field)
+      pane.click(rows[0], release: CGPoint(x: 600, y: 400))
+      check(page.lastOpened == nil, "a press released elsewhere opens nothing")
+      pane.window.makeFirstResponder(nil)
+      Snapshots.spin(0.2)
+      check(servers.shown.isEmpty, "and doesn't leave the list behind")
+    }
+    fresh { pane, page, _ in
+      pane.click(field)
+      pane.key("\u{F701}", 125)
+      pane.key("\u{F701}", 125)
+      pane.key("\u{F700}", 126)
+      pane.key("\u{F701}", 125)
+      pane.key("\r", 36)
+      check(page.lastOpened == "http://localhost:3000", "arrows and Return open a row: \(page.lastOpened ?? "nothing")")
+    }
+    fresh { pane, page, servers in
+      pane.click(field)
+      pane.key("8", 28)
+      check(servers.shown.isEmpty, "typing closes it")
+      pane.key("\u{7F}", 51)
+      check(servers.shown.count == 2, "an emptied field offers it again")
+      pane.key("8", 28)
+      pane.key("\u{7F}", 51)
+      check(lookups.count == 1, "one lookup for one focus: \(lookups.count)")
+      pane.key("\r", 36)
+      check(page.lastOpened == nil && page.notice == nil, "Return with nothing chosen opens nothing")
+    }
+  }
+
+  /// Counts lookups, which run off the main thread.
+  final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    var count: Int { lock.withLock { n } }
+    func add() { lock.withLock { n += 1 } }
+    func reset() { lock.withLock { n = 0 } }
+  }
+
+  private static func checkAccessibility(_ rig: Rig, _ page: BrowserPage) {
+    _ = rig.call(.navigate(url: rig.base + "/"))
+    page.setPageSize(.phone)
+    page.setPicking(true)
+    let pane = Pane(page)
+    defer {
+      page.setPicking(false)
+      page.setPageSize(.fit)
+      pane.close()
+    }
+    let picker = pane.window.contentView?.firstDescendant(of: BrowserPickerView.self)
+    check(picker?.isAccessibilityElement() == true && picker?.accessibilityLabel()?.isEmpty == false && picker?.accessibilityHelp()?.contains("Esc") == true,
+      "the picker says what it is and how to leave it")
+  }
+
   private static func near(_ a: CGRect, _ b: CGRect) -> Bool {
     abs(a.minX - b.minX) < 1 && abs(a.minY - b.minY) < 1 && abs(a.width - b.width) < 1 && abs(a.height - b.height) < 1
   }
@@ -271,7 +588,7 @@ enum BrowserChecks {
     let base = rig.base
 
     let reply = rig.call(.evaluate("(await fetch('/boom?token=s3cret', { method: 'post', body: 's3cret' })).status"))
-    check(reply.text.hasPrefix("500") && reply.text.contains("1 failed request (browser_network shows all):\n  POST \(base)/boom → 500"),
+    check(reply.text.hasPrefix("500") && reply.text.contains("1 failed request from the page (browser_network shows all):\n  POST \(base)/boom → 500"),
       "an action's reply names the request that failed")
     rig.expect("(await fetch(new Request('/missing', { method: 'PUT' }))).status", "404", "fetch takes a Request")
     check(recorded("PUT \(base)/missing → 404"), "a Request's method and URL are recorded")
@@ -421,6 +738,38 @@ private final class CheckServer {
     case "/stream": send("200 OK", "first", length: 1_000, close: false)  // the rest never comes
     case "/slow": break
     case "/long": send("200 OK", long, type: "text/html")
+    case "/leak-frame": send("200 OK", leak("<iframe src='/framed' style='position:absolute;left:10px;top:20px;width:300px;height:100px;border:0'></iframe>"), type: "text/html")
+    case "/framed": send("200 OK", "<body style='margin:0;background:red'><input style='background:red;color:red;border:0;width:200px;height:30px' value='typedsecret'></body>", type: "text/html")
+    case "/leak-closed": send("200 OK", leak("""
+      <x-field id="host" value="typedsecret" style="position:absolute;left:10px;top:20px;width:300px"><b>Label</b></x-field><script>
+      document.querySelector('#host').attachShadow({ mode: 'closed' }).innerHTML =
+        '<slot></slot><input value="typedsecret" style="background:red;color:red;border:0;width:200px;height:30px">';</script>
+      """), type: "text/html")
+    case "/leak-declared": send("200 OK", leak("""
+      <div style="position:absolute;left:10px;top:20px;width:300px"><template shadowrootmode="closed"><input value="typedsecret"
+        style="background:red;color:red;border:0;width:200px;height:30px"></template></div>
+      <x-field style="position:absolute;left:10px;top:80px;width:300px;display:block"><template shadowrootmode="closed"><input value="typedsecret"
+        style="background:red;color:red;border:0;width:200px;height:30px"></template></x-field>
+      """), type: "text/html")
+    case "/leak-mirror": send("200 OK", leak("""
+      <style>.twin::after { content: attr(data-draft); color: red; background: red; } [data-red] { color: red; background: red; }</style>
+      <p class="plain">Nothing typed here</p>
+      <textarea id="t" style="background:red;color:red;border:0"></textarea>
+      <div class="twin" style="white-space:pre-wrap"></div>
+      <input id="cvv" style="background:red;color:red;border:0"><i data-red id="echo"></i><span data-red id="cvvEcho"></span>
+      <select><option value="acct-111111">Savings</option><option value="acct-987654" selected>Checking</option></select>
+      <a id="link">go</a><button id="typedsecret-one-row" data-pin="737">Row</button><script>
+      const t = document.querySelector('#t'); t.value = 'typedsecret  one\\nline two\\n'; document.querySelector('.twin').dataset.draft = t.value;
+      document.querySelector('#cvv').value = '737'; document.querySelector('#cvvEcho').textContent = '737';
+      document.querySelector('#echo').textContent = 'You wrote typedsecret one line two';
+      document.querySelector('#link').href = '/find?q=' + encodeURIComponent('typedsecret  one') + '&pin=737';</script>
+      """), type: "text/html")
+    case "/big": send("200 OK", "<!doctype html><body style='margin:0'>" + String(repeating: "<div><span>row</span></div>", count: 8_000), type: "text/html")
+    case "/nested": send("200 OK", """
+      <!doctype html><body style="margin:0"><div id="outer"></div><script>
+      const a = document.querySelector('#outer').attachShadow({ mode: 'open' }); a.innerHTML = '<div id="inner"></div>';
+      a.querySelector('#inner').attachShadow({ mode: 'open' }).innerHTML = '<button style="width:200px;height:50px">Deep</button>';</script></body>
+      """, type: "text/html")
     case "/form": send("200 OK", form, type: "text/html")
     case "/target": send("200 OK", targetPage, type: "text/html")
     case "/shell": send("200 OK", shell, type: "text/html")
@@ -435,6 +784,13 @@ private final class CheckServer {
     <div role="region" aria-label="List" style="height: 100px; overflow: auto"><p id="row" style="height: 900px; margin: 0">Row</p></div>
     <div style="height: 2000px">Middle</div><button id="end">End</button></body></html>
     """
+
+  /// `body` in a box whose top right corner, where the checks pick, is the box itself.
+  private static func leak(_ body: String) -> String {
+    "<!doctype html><html><head><title>Leak</title></head><body style=\"margin:0;font:14px sans-serif\">"
+      + "<div id=\"box\" style=\"position:relative;width:400px;min-height:300px;padding-top:12px;box-sizing:border-box;background:white\">"
+      + body + "</div></body></html>"
+  }
 
   private static let form = """
     <!doctype html><html><head><title>Form</title><style>body { margin: 0; font: 14px sans-serif; }

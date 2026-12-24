@@ -245,7 +245,8 @@ extension AppModel {
   /// Put the page's console errors and failed requests (or whatever `filter` shows), with its
   /// address, into its thread's composer.
   func sendConsole(of page: BrowserPage, filter: BrowserLogFilter = .errors) {
-    guard let text = ComposerSnippet.browserLog(page.logLines(filter), filter: filter, url: page.url?.absoluteString)
+    page.flushLog()
+    guard let text = ComposerSnippet.browserLog(page.logBook.lines(filter), filter: filter, url: page.url?.absoluteString)
     else { return }
     insertSnippet(text, thread: page.thread.id)
   }
@@ -254,13 +255,12 @@ extension AppModel {
   /// thread's composer.
   func insertElement(of page: BrowserPage, at point: CGPoint) {
     let thread = page.thread.id
-    let url = page.url?.absoluteString
     Task {
       guard let picked = await page.pick(at: point) else { return NSSound.beep() }
       if let file = picked.screenshot {
         attach(await Task.detached(priority: .userInitiated) { AttachmentStaging.attachments(for: [file]) }.value, to: thread)
       }
-      insertSnippet(ComposerSnippet.element(picked.element, url: url), thread: thread)
+      insertSnippet(ComposerSnippet.element(picked.element), thread: thread)
     }
   }
 

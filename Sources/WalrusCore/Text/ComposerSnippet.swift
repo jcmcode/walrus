@@ -124,6 +124,19 @@ public enum ComposerSnippet {
     return out
   }
 
+  /// Text from a web page, for a message or a list: no escape sequences or control characters,
+  /// and none of the invisible ones that reorder or hide text, so it reads as what it is.
+  package static func plain(_ s: String) -> String {
+    var out = stripANSI(s)
+    out.unicodeScalars.removeAll { c in
+      switch c.value {
+      case 0x80...0x9F, 0x061C, 0x200B, 0x200E, 0x200F, 0x2028...0x202E, 0x2060...0x206F, 0xFEFF, 0xE0000...0xE007F: return true
+      default: return false
+      }
+    }
+    return out
+  }
+
   // MARK: Browser console
 
   /// The composer text for a page's console errors (oldest first), or nil when there are none.
@@ -143,7 +156,7 @@ public enum ComposerSnippet {
   }
 
   private static func pageLog(_ errors: [String], noun: String, short: String, url: String?) -> String? {
-    let cleaned = errors.map { stripANSI($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    let cleaned = errors.map { plain($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     guard !cleaned.isEmpty else { return nil }
     let shown = cleaned.suffix(consoleErrors).map { text -> String in
       guard text.utf8.count > consoleErrorBytes else { return text }
@@ -152,8 +165,8 @@ public enum ComposerSnippet {
     var body = shown.joined(separator: "\n")
     let dropped = cleaned.count - shown.count
     if dropped > 0 { body = "… (\(dropped) earlier \(short)\(dropped == 1 ? "" : "s") not shown)\n" + body }
-    let page = url.flatMap { $0.isEmpty ? nil : " on \($0)" } ?? ""
+    let page = url.map { BrowserPickedElement.line($0, 2_000) }.flatMap { $0.isEmpty ? nil : " at \($0)" } ?? ""
     let n = cleaned.count
-    return fenced(body, title: "\(n) \(noun)\(n == 1 ? "" : "s")\(page):")
+    return fenced(body, title: "\(n) \(noun)\(n == 1 ? "" : "s") from the page\(page):")
   }
 }

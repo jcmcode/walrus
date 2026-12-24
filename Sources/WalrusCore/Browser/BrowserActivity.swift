@@ -29,10 +29,10 @@ public struct BrowserActivityLog: Equatable, Sendable {
 
   public init() {}
 
-  /// Returns the id to finish it with.
+  /// Returns the id to finish it with. Cut, because an address or a selector can be any length.
   public mutating func start(_ text: String, date: Date = Date()) -> Int {
     nextID += 1
-    entries.append(BrowserActivity(id: nextID, text: text, date: date))
+    entries.append(BrowserActivity(id: nextID, text: BrowserEvents.clip(text, 300), date: date))
     if entries.count > Self.limit { entries.removeFirst(entries.count - Self.limit) }
     return nextID
   }

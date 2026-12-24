@@ -616,27 +616,85 @@ enum BrowserScripts {
     const inputType = (el) => el.tagName === 'INPUT' ? (el.type || 'text').toLowerCase() : '';
     // A button's `value` is its label; every other field's is what someone entered.
     const labelled = (el) => ['button', 'submit', 'reset', 'image'].includes(inputType(el));
+    const ENTRY_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton']);
     const isEntry = (el) => el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || (el.tagName === 'INPUT' && !labelled(el))
-      || (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable));
-    const entries = (root, out = []) => {
+      || (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable))
+      || ENTRY_ROLES.has(el.getAttribute('role'));
+    // Every element the page lets us see, open shadow roots included.
+    const everything = (root, out = []) => {
       for (const el of root.querySelectorAll('*')) {
-        if (isEntry(el)) out.push(el);
-        if (el.shadowRoot) entries(el.shadowRoot, out);
+        out.push(el);
+        if (el.shadowRoot) everything(el.shadowRoot, out);
       }
       return out;
     };
-    const entered = (el) => el.tagName === 'SELECT' ? Array.from(el.selectedOptions).map(o => clean(o.label || o.textContent)).join(', ')
-      : el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? el.value : el.innerText || '';
+    const entered = (el) => {
+      const type = inputType(el);
+      if (type === 'checkbox' || type === 'radio') return [];  // chosen, not typed: the value is the page's
+      if (el.tagName === 'SELECT') return Array.from(el.selectedOptions).flatMap(o => [o.value, o.label || o.textContent]);
+      if (type === 'file') return Array.from(el.files || []).map(f => f.name);
+      return [el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? el.value : el.innerText || ''];
+    };
 
-    const selectorOf = (el) => {
+    // Takes entered values out of any text the page repeats them in: whole or line by line, with
+    // any whitespace, any case, as a slug, or URL-encoded. One under 4 characters is only taken out where it
+    // is the whole text, or it would eat half the markup.
+    const scrubber = (all) => {
+      const long = new Set(), short = new Set();
+      for (const value of all) {
+        for (const part of [value, ...String(value).split(/\r?\n/)]) {
+          const v = clean(part);
+          if (v) (v.length >= 4 ? long : short).add(v.toLowerCase());
+        }
+      }
+      const literal = (s) => s.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&');
+      const encoded = (s) => { try { return encodeURIComponent(s); } catch (e) { return s; } };
+      const forms = new Set();
+      for (const v of long) {
+        forms.add(v.split(' ').map(literal).join('[\\s_-]+'));  // also as a slug
+        forms.add(v.split(' ').map(w => literal(encoded(w))).join('(?:%20|%0D|%0A|%09|\\+)+'));
+      }
+      const pattern = forms.size ? new RegExp(Array.from(forms).sort((a, b) => b.length - a.length).join('|'), 'gi') : null;
+      return (s) => {
+        const text = pattern ? s.replace(pattern, '…') : s;
+        return short.has(clean(text).toLowerCase()) ? '…' : text;
+      };
+    };
+    // Every query value on its own, so a short one is caught too.
+    const scrubURL = (url, scrub, blind) => scrub(url.replace(/([?&#;][^=&#;]*=)([^&#;]*)/g, (all, key, value) => {
+      let plain = value;
+      try { plain = decodeURIComponent(value.replace(/\+/g, ' ')); } catch (e) {}
+      return value && (blind || scrub(plain) !== plain) ? key + '…' : all;
+    }));
+
+    // Places whose contents can't be read, so nobody can tell whether something was entered there.
+    const FRAMES = new Set(['IFRAME', 'FRAME', 'OBJECT', 'EMBED', 'FENCEDFRAME']);
+    const HOSTS = new Set(['ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'DIV', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER',
+      'MAIN', 'NAV', 'P', 'SECTION', 'SPAN']);
+    // `closedHook` answers this event for a host whose closed root it saw being attached.
+    const closed = (el) => !el.dispatchEvent(new Event(W.closedQuery, { cancelable: true, composed: true }));
+    // A closed root written in the HTML is seen by nobody, and from outside it looks like an empty
+    // box with a size. So any box that size and shape is treated as one.
+    const blank = (el) => {
+      if (!HOSTS.has(el.tagName) && !el.localName.includes('-')) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 12 || r.height < 12) return false;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return !Array.from(range.getClientRects()).some(b => b.width > 0 && b.height > 0);
+    };
+    const opaque = (el) => FRAMES.has(el.tagName) || (!el.shadowRoot && (HOSTS.has(el.tagName) || el.localName.includes('-')) && (closed(el) || blank(el)));
+
+    const selectorOf = (el, scrub) => {
       const root = el.getRootNode();
       const unique = (s) => { try { const m = root.querySelectorAll(s); return m.length === 1 && m[0] === el; } catch (e) { return false; } };
-      const only = (n) => n.id && root.querySelectorAll('#' + CSS.escape(n.id)).length === 1 ? '#' + CSS.escape(n.id) : '';
+      const plain = (v) => scrub(v) === v;  // pages build ids and labels from what was entered
+      const only = (n) => n.id && plain(n.id) && root.querySelectorAll('#' + CSS.escape(n.id)).length === 1 ? '#' + CSS.escape(n.id) : '';
       if (only(el)) return only(el);
       const tag = (n) => CSS.escape(n.localName);
       for (const a of ['data-testid', 'data-test', 'data-cy', 'name', 'aria-label']) {
         const v = el.getAttribute(a);
-        const s = v && v.length <= 80 ? tag(el) + '[' + a + '="' + CSS.escape(v) + '"]' : '';
+        const s = v && v.length <= 80 && plain(v) ? tag(el) + '[' + a + '="' + CSS.escape(v) + '"]' : '';
         if (s && unique(s)) return s;
       }
       const path = [];
@@ -650,6 +708,7 @@ enum BrowserScripts {
     };
 
     const VOID = new Set(['AREA', 'BR', 'COL', 'EMBED', 'HR', 'IMG', 'INPUT', 'SOURCE', 'TRACK', 'WBR']);
+    const PRIVATE = new Set(['checked', 'selected', 'nonce', 'srcdoc', 'aria-valuenow', 'aria-valuetext', 'aria-checked', 'aria-selected']);
     const escapeHTML = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
     // Written from the live tree rather than cloned: a clone would run custom elements' code and
     // load images again, and would carry the values that `scrub` and this leave out.
@@ -664,53 +723,107 @@ enum BrowserScripts {
           return;
         }
         if (n.nodeType !== Node.ELEMENT_NODE || SKIP.has(n.tagName)) return;
-        const tag = n.localName;
+        const tag = n.localName, hidden = opaque(n);
         let open = '<' + tag;
         for (const a of n.attributes) {
-          const keepsValue = labelled(n) || ['BUTTON', 'OPTION', 'LI', 'DATA', 'PARAM'].includes(n.tagName);
-          if (a.name === 'value' && !keepsValue) continue;
-          if (['checked', 'selected', 'nonce', 'srcdoc', 'aria-valuenow', 'aria-valuetext', 'aria-checked'].includes(a.name)) continue;
-          open += ' ' + a.name + (a.value === '' ? '' : '="' + escapeHTML(clip(scrub(a.value), 120)).replace(/"/g, '&quot;') + '"');
+          if (a.name === 'value' && !labelled(n) && !['BUTTON', 'LI', 'PARAM'].includes(n.tagName)) continue;
+          if (PRIVATE.has(a.name)) continue;
+          // What a component holds can't be compared with its attributes, so only naming ones stay.
+          if (hidden && !['id', 'class', 'style', 'name', 'type', 'role', 'slot', 'title'].includes(a.name)) continue;
+          const value = /^(href|src|action|formaction|poster|cite|data)$/.test(a.name) ? scrubURL(a.value, scrub, false) : scrub(a.value);
+          open += ' ' + a.name + (value === '' ? '' : '="' + escapeHTML(clip(value, 120)).replace(/"/g, '&quot;') + '"');
         }
         if (!add(open + '>')) return;
         if (VOID.has(n.tagName)) return;
         if (n.tagName === 'TEXTAREA') { /* its content is the value */ }
-        else if (n.isContentEditable || n.localName === 'svg') { if (n.childNodes.length) add('…'); }
-        else for (const child of n.childNodes) write(child);
+        else if (hidden) add('<!-- contents not readable -->');
+        else if (n.tagName === 'SELECT' || n.isContentEditable || ENTRY_ROLES.has(n.getAttribute('role')) || tag === 'svg') {
+          if (n.childNodes.length) add('…');
+        } else for (const child of n.childNodes) write(child);
         out += '</' + tag + '>';
       };
       write(root);
       return out + (full ? '\n<!-- cut -->' : '');
     };
 
-    W.pickDetails = (x, y) => {
+    // What the picture of `area` must not show, as rectangles to paint over, or why there can be no
+    // picture. Passwords are dots already, but their length is still theirs.
+    const covers = (area, nodes, fields, scrub) => {
+      const out = [];
+      const meets = (b) => b.width > 0 && b.height > 0 && b.left < area.right && b.right > area.left && b.top < area.bottom && b.bottom > area.top;
+      const cover = (b) => { if (meets(b)) out.push([Math.floor(b.left) - 1, Math.floor(b.top) - 1, Math.ceil(b.right) + 1, Math.ceil(b.bottom) + 1]); };
+      // Content that spills out of its box is drawn there all the same.
+      const coverAll = (el) => {
+        const r = el.getBoundingClientRect();
+        cover({ left: r.left, top: r.top, right: Math.max(r.right, r.left + el.scrollWidth), bottom: Math.max(r.bottom, r.top + el.scrollHeight),
+          width: Math.max(r.width, el.scrollWidth), height: Math.max(r.height, el.scrollHeight) });
+      };
+      for (const f of fields) if (f.values.some(v => v) && !['checkbox', 'radio', 'range', 'color', 'hidden'].includes(inputType(f.el))) coverAll(f.el);
+      let reason = '';
+      const show = (n) => { const range = document.createRange(); range.selectNodeContents(n); for (const b of range.getClientRects()) cover(b); };
+      for (const el of nodes) {
+        if (W.hidden(el)) continue;
+        if (opaque(el)) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) { if (!FRAMES.has(el.tagName)) reason = 'part of the page can\'t be checked for typed values'; }
+          coverAll(el);
+          continue;
+        }
+        if (isEntry(el)) continue;
+        for (const n of el.childNodes) if (n.nodeType === Node.TEXT_NODE && n.data.trim() && scrub(n.data) !== n.data) show(n);
+        for (const pseudo of ['::before', '::after']) {
+          const content = getComputedStyle(el, pseudo).content;
+          if (!content || content === 'none' || content === 'normal' || !/attr\(|["']/.test(content)) continue;
+          if (Array.from(el.attributes).some(a => scrub(a.value) !== a.value) || scrub(content) !== content) coverAll(el);
+        }
+      }
+      if (out.some(([l, t, r, b]) => l <= area.left && t <= area.top && r >= area.right && b >= area.bottom)) {
+        reason = 'its contents can\'t be checked for typed values';
+      }
+      return { rects: out.map(([l, t, r, b]) => ({ x: l, y: t, width: r - l, height: b - t })), reason };
+    };
+
+    // The picked element, what to paint over in its picture, and the scrubber for its text.
+    const examine = (el) => {
+      const nodes = everything(document);
+      const fields = nodes.filter(isEntry).map(f => ({ el: f, values: entered(f) }));
+      const scrub = scrubber(fields.flatMap(f => f.values));
+      const b = el.getBoundingClientRect();
+      const area = { left: Math.max(0, b.left), top: Math.max(0, b.top), right: Math.min(innerWidth, b.right), bottom: Math.min(innerHeight, b.bottom) };
+      const covered = covers(area, nodes, fields, scrub);
+      return { nodes, scrub, covered, print: JSON.stringify([b.x, b.y, b.width, b.height, scrollX, scrollY, covered]) };
+    };
+
+    W.pickDetails = (x, y, closedQuery) => {
+      W.closedQuery = closedQuery;
       const el = hitAt(x, y);
       if (!el) return null;
+      W.picked = el;
       const r = viewportRect(el);
-      const fields = entries(document).map(field => ({ field, value: entered(field) })).filter(f => f.value);
-      // Pages repeat a field's value elsewhere (an auto-growing textarea's twin, a custom select's text).
-      const values = fields.map(f => clean(f.value)).filter(v => v.length >= 4).sort((a, b) => b.length - a.length);
-      const scrub = (s) => values.reduce((text, v) => text.split(v).join('…'), s);
+      const { nodes, scrub, covered, print } = examine(el);
       const role = W.role(el) || '';
       const style = getComputedStyle(el);
       const wanted = ['display', 'position', 'z-index', 'overflow', 'margin', 'padding', 'font-size', 'font-weight', 'line-height'];
       if (/flex|grid/.test(style.display)) wanted.splice(1, 0, 'flex-direction', 'align-items', 'justify-content', 'gap', 'grid-template-columns');
       const dull = new Set(['', 'normal', 'none', 'auto', 'static', 'visible', '0px', 'row']);
-      const root = el.getRootNode();
-      const area = { left: r.x, top: r.y, right: r.x + r.width, bottom: r.y + r.height };
-      // What someone entered is painted over in the picture too. Passwords are dots already, but
-      // their length is still theirs.
-      const covered = fields.filter(f => !['checkbox', 'radio', 'range', 'color', 'hidden'].includes(inputType(f.field)))
-        .map(f => viewportRect(f.field))
-        .filter(b => b.width > 0 && b.height > 0 && b.x < area.right && b.x + b.width > area.left && b.y < area.bottom && b.y + b.height > area.top);
+      // Every shadow host from the document down, since a selector only works inside its own root.
+      const hosts = [];
+      for (let root = el.getRootNode(); root.host; root = root.host.getRootNode()) hosts.unshift(selectorOf(root.host, scrub));
+      const entry = el.isContentEditable || ENTRY_ROLES.has(el.getAttribute('role'));
+      const name = !role || opaque(el) ? clean(el.getAttribute('aria-label')) : entry ? labelledBy(el) || clean(el.getAttribute('aria-label')) : W.name(el, role);
       return {
         x: r.x, y: r.y, width: r.width, height: r.height, viewWidth: innerWidth, viewHeight: innerHeight,
-        selector: selectorOf(el), host: root.host ? selectorOf(root.host) : '',
-        role, name: el.isContentEditable || !role ? '' : scrub(W.name(el, role)),
+        // Something typed where we can't look may be in the address, so then no query value is kept.
+        url: scrubURL(location.href, scrub, nodes.some(n => !W.hidden(n) && opaque(n))),
+        selector: selectorOf(el, scrub), hosts, role: scrub(role), name: scrub(name),
         styles: wanted.map(p => [p, style.getPropertyValue(p)]).filter(([, v]) => !dull.has(v)).map(([p, v]) => p + ': ' + v),
-        html: trimmedHTML(el, 1500, scrub), covered,
+        html: trimmedHTML(el, 1500, scrub), covered: covered.rects, noPicture: covered.reason, print,
       };
     };
+
+    // Whether what was measured still holds once the picture is taken: the page may have moved, or
+    // someone may have typed, in between.
+    W.pickUnchanged = (print) => !!W.picked && W.picked.isConnected && examine(W.picked).print === print;
 
     const setNative = (el, value) => {
       const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
@@ -939,12 +1052,36 @@ enum BrowserScripts {
 
   /// Installed in the page world at document start of every main-frame document: forwards
   /// console output, uncaught errors and failed resource loads to the `walrusConsole` handler.
-  static let consoleHook = #"""
-    (() => {
+  ///
+  /// `key` is a secret of this page's hooks: the page can reach the message handler too, and
+  /// without it could write whatever it liked into Walrus's own records. What it logs through
+  /// `console` is still its own word.
+  static func consoleHook(key: String) -> String { "(() => {\n'use strict';\nconst key = \"\(key)\";\n" + limiter + consoleBody }
+
+  /// `allow(kind)` is false once more than `perSecond[kind]` were let through in the current
+  /// second, and reports the first one it turns away. Counted in the page, so a loop that logs
+  /// a hundred thousand lines doesn't send each one to the app's main thread. Errors have an
+  /// allowance of their own, so noise can't use it up.
+  private static let limiter = #"""
+      const clock = performance.now.bind(performance);
+      const limiter = (perSecond, excess) => {
+        const used = {}; let since = -Infinity;
+        return (kind) => {
+          if (clock() - since >= 1000) { since = clock(); for (const k in perSecond) used[k] = 0; }
+          if (++used[kind] === perSecond[kind] + 1) excess();
+          return used[kind] <= perSecond[kind];
+        };
+      };
+
+    """#
+
+  private static let consoleBody = #"""
       if (window.__walrusConsoleHooked) return;
       window.__walrusConsoleHooked = true;
       const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.walrusConsole;
       if (!handler) return;
+      const send = handler.postMessage, { apply } = Reflect;
+      const allow = limiter({ error: 50, other: 300 }, () => apply(send, handler, [{ key, excess: true }]));
       // An error thrown by a page handler that one of our actions triggered (browser_click
       // dispatching a click) carries the helper's frames at the bottom of its stack: location-less
       // `name@` lines right under the native `dispatchEvent`. They are Walrus's, not the page's, so
@@ -966,23 +1103,53 @@ enum BrowserScripts {
         }
         try { return String(a); } catch (e) { return '[value]'; }
       };
-      const post = (level, text) => { try { handler.postMessage({ level, text: String(text).slice(0, 4000) }); } catch (e) {} };
+      const post = (level, text) => { try { apply(send, handler, [{ key, level, text: String(text).slice(0, 4000) }]); } catch (e) {} };
+      const kind = (level) => level === 'error' ? 'error' : 'other';
       for (const level of ['log', 'info', 'warn', 'error', 'debug']) {
         const original = console[level];
         console[level] = function (...args) {
           // Formatting must never break the page's own logging.
-          try { post(level, args.map(fmt).join(' ')); } catch (e) {}
+          try { if (allow(kind(level))) post(level, args.map(fmt).join(' ')); } catch (e) {}
           return original.apply(this, args);
         };
       }
       addEventListener('error', (e) => {
+        if (!allow('error')) return;
         const t = e.target;
         if (t && t !== window && (t.src || t.href)) { post('error', 'Failed to load ' + (t.src || t.href)); return; }
         post('error', 'Uncaught ' + (e.error ? fmt(e.error) : e.message) + (e.filename ? ' (' + e.filename + ':' + e.lineno + ')' : ''));
       }, true);
-      addEventListener('unhandledrejection', (e) => post('error', 'Unhandled promise rejection: ' + fmt(e.reason)));
+      addEventListener('unhandledrejection', (e) => allow('error') && post('error', 'Unhandled promise rejection: ' + fmt(e.reason)));
     })();
     """#
+
+  /// Installed at document start: remembers which elements were given a closed shadow root, whose
+  /// contents nothing outside can read, so the element picker can cover them. It answers one
+  /// event, whose name the page doesn't know, and changes nothing else about `attachShadow`.
+  static func closedHook(query: String) -> String {
+    #"""
+      (() => {
+        'use strict';
+        const { apply, getOwnPropertyDescriptor } = Reflect;
+        const attach = Element.prototype.attachShadow;
+        if (typeof attach !== 'function') return;
+        const mode = getOwnPropertyDescriptor(ShadowRoot.prototype, 'mode').get;
+        const { composedPath, preventDefault } = Event.prototype;
+        const { add, has } = WeakSet.prototype;
+        const closed = new WeakSet();
+        Element.prototype.attachShadow = new Proxy(attach, {
+          apply(target, self, args) {
+            const root = apply(target, self, args);
+            try { if (apply(mode, root, []) === 'closed') apply(add, closed, [self]); } catch (e) {}
+            return root;
+          },
+        });
+        addEventListener("\#(query)", (e) => {
+          if (apply(has, closed, [apply(composedPath, e, [])[0]])) apply(preventDefault, e, []);
+        }, true);
+      })();
+      """#
+  }
 
   /// Installed beside `consoleHook`: reports each finished `fetch` and `XMLHttpRequest` (method,
   /// origin and path, outcome, duration) to the `walrusNetwork` handler. Workers and frames
@@ -995,13 +1162,14 @@ enum BrowserScripts {
   /// one with the same response or error, rather than a side branch: a branch would mark a
   /// rejection as handled and hide it from `unhandledrejection`. The response is never read or
   /// cloned, so it still streams.
-  static let networkHook = #"""
-    (() => {
-      'use strict';
+  static func networkHook(key: String) -> String { "(() => {\n'use strict';\nconst key = \"\(key)\";\n" + limiter + networkBody }
+
+  private static let networkBody = #"""
       const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.walrusNetwork;
       if (!handler) return;
       const { apply, getOwnPropertyDescriptor, getPrototypeOf } = Reflect;
-      const now = performance.now.bind(performance);
+      const now = clock, send = handler.postMessage;
+      const allow = limiter({ failed: 50, other: 100 }, () => apply(send, handler, [{ key, excess: true }]));
       const NativeURL = URL, NativeRequest = Request, then = Promise.prototype.then;
       const getter = (proto, name) => getOwnPropertyDescriptor(proto, name).get;
       const requestURL = getter(Request.prototype, 'url'), requestMethod = getter(Request.prototype, 'method');
@@ -1010,12 +1178,15 @@ enum BrowserScripts {
       const responseURL = getter(Response.prototype, 'url');
       const report = (seen, outcome, code, finalURL) => {
         try {
+          // An address we could only learn by running the page's own `toString` is left unknown.
+          if (!(seen.url || finalURL)) return;
+          if (!allow(outcome === 'error' || outcome === 'timeout' || code >= 400 ? 'failed' : 'other')) return;
           const u = new NativeURL(seen.url || finalURL, document.baseURI);
           const web = u.protocol === 'http:' || u.protocol === 'https:';
-          handler.postMessage({
-            method: seen.method, url: web ? u.origin + u.pathname : u.protocol, outcome, status: code || 0,
+          apply(send, handler, [{
+            key, method: seen.method, url: web ? u.origin + u.pathname : u.protocol, outcome, status: code || 0,
             ms: Math.round(now() - seen.start),
-          });
+          }]);
         } catch (e) {}
       };
       // An option's value if it is plain data: reading a getter would run page code a second time.
@@ -1065,15 +1236,17 @@ enum BrowserScripts {
       }
 
       const xhr = XMLHttpRequest.prototype;
-      const listen = EventTarget.prototype.addEventListener;
+      const listen = EventTarget.prototype.addEventListener, unlisten = EventTarget.prototype.removeEventListener;
       const xhrStatus = getter(xhr, 'status'), xhrURL = getter(xhr, 'responseURL');
       const requests = new WeakMap();
       xhr.open = new Proxy(xhr.open, {
         apply(target, self, args) {
           const result = apply(target, self, args);  // throws for a bad method or URL: nothing was opened
+          const before = requests.get(self);
+          if (before && before.stop) before.stop();  // opening it again drops that request without an event
           requests.set(self, {
             method: typeof args[0] === 'string' ? args[0] : '?', url: address(args[1]),
-            sync: args.length > 2 && !args[2], sent: false, start: 0,
+            sync: args.length > 2 && args[2] !== undefined && !args[2], sent: false, start: 0,
           });
           return result;
         },
@@ -1085,20 +1258,20 @@ enum BrowserScripts {
           seen.sent = true;
           seen.start = now();
           const done = (kind) => {
-            // Opening the object again drops this request without an event; its listeners stay behind.
-            if (requests.get(self) !== seen || seen.done) return;
-            seen.done = true;
+            if (!seen.stop) return;
+            seen.stop();
             const code = kind === 'load' ? apply(xhrStatus, self, []) : 0;
             report(seen, kind === 'load' ? (code ? 'status' : 'opaque') : kind, code, apply(xhrURL, self, []));
           };
-          for (const kind of ['load', 'error', 'timeout', 'abort']) {
-            apply(listen, self, [kind, () => { try { done(kind); } catch (e) {} }, { once: true }]);
-          }
+          const ends = ['load', 'error', 'timeout', 'abort'].map(kind => [kind, () => { try { done(kind); } catch (e) {} }]);
+          seen.stop = () => { seen.stop = null; for (const end of ends) apply(unlisten, self, end); };
+          for (const end of ends) apply(listen, self, end);
           try {
             return apply(target, self, args);
           } catch (error) {
             // A synchronous request reports its network error by throwing, with no event.
             if (seen.sync) try { done('error'); } catch (e) {}
+            else if (seen.stop) seen.stop();  // nothing was sent
             throw error;
           }
         },

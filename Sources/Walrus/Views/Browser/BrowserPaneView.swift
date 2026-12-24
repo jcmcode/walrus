@@ -15,25 +15,24 @@ struct BrowserPaneView: View {
   /// Images for panes the snapshot workspace builds itself, by page id.
   static var snapshotPreviews: [UUID: NSImage] = [:]
   @State private var drawer: BrowserDrawer?
-  /// Local servers to offer while the address field is focused and empty; nil when it isn't.
-  @State private var servers: [LocalServer]?
+  @State private var servers: ServerSuggestions
   @FocusState private var editingAddress: Bool
 
   init(
     page: BrowserPage, context: ScratchContext, preview: NSImage? = nil, drawer: BrowserDrawer? = nil,
-    servers: [LocalServer]? = nil
+    servers: ServerSuggestions? = nil
   ) {
     self.page = page
     self.context = context
     self.preview = preview
     _drawer = State(initialValue: drawer)
-    _servers = State(initialValue: servers)
+    _servers = State(initialValue: servers ?? ServerSuggestions())
   }
 
   var body: some View {
     VStack(spacing: 0) {
       BrowserBar(page: page, context: context)
-      BrowserToolbar(page: page, servers: $servers, editing: $editingAddress)
+      BrowserToolbar(page: page, servers: servers, open: openServer, editing: $editingAddress)
         .onChange(of: page.takeOverPending) { _, pending in
           // Keys must not reach the page while the agent's last action finishes.
           guard pending, let window = page.webView.window, let responder = window.firstResponder as? NSView,
@@ -75,13 +74,7 @@ struct BrowserPaneView: View {
         if let notice = page.notice {
           NoticeStrip(text: notice)
         }
-        if let servers, !servers.isEmpty {
-          LocalServerList(servers: servers) {
-            page.userOpen($0.address)
-            editingAddress = false
-            self.servers = nil
-          }
-        }
+        if !servers.shown.isEmpty { LocalServerList(servers: servers, open: openServer) }
       }
       .overlay {
         // While the user drives, an accent frame marks the page as theirs. Until the agent's
@@ -101,13 +94,113 @@ struct BrowserPaneView: View {
       BrowserStatusLine(page: page, drawer: $drawer)
     }
     .background(Theme.bg)
-    .onDisappear { page.setPicking(false) }
+    .onDisappear {
+      page.setPicking(false)
+      servers.leave()
+    }
+  }
+
+  private func openServer(_ server: LocalServer) {
+    page.userOpen(server.address)
+    editingAddress = false
+    servers.leave()
+  }
+}
+
+/// The local servers offered while the address field is focused and empty. They are looked up
+/// once each time the field gets the focus, never on a timer.
+@MainActor
+@Observable
+final class ServerSuggestions {
+  private(set) var shown: [LocalServer] = []
+  /// The row the arrow keys are on.
+  private(set) var selected: LocalServer?
+  /// A row is being pressed. Losing the focus then mustn't take the row away before the click ends.
+  @ObservationIgnored private var pressing = false
+  @ObservationIgnored private var focused = false
+  @ObservationIgnored private var offering = false
+  @ObservationIgnored private var dismissed = false
+  @ObservationIgnored private var found: [LocalServer]?
+  @ObservationIgnored private var lookup: Task<Void, Never>?
+  /// Isolated runs never read this Mac's real servers: a check says what is listening instead.
+  @ObservationIgnored private let find: (@Sendable (String) -> [LocalServer])?
+
+  init() {
+    if Snapshots.isIsolatedRun { find = nil } else { find = { LocalServers.find(for: $0) } }
+  }
+
+  init(find: @escaping @Sendable (String) -> [LocalServer]) { self.find = find }
+
+  /// Design snapshots show a list without a focused field.
+  init(showing servers: [LocalServer]) {
+    find = nil
+    shown = servers
+    selected = servers.first
+  }
+
+  func field(focused: Bool, empty: Bool, folder: String) {
+    if focused, !self.focused { dismissed = false }
+    if !focused { forget() }
+    self.focused = focused
+    offering = focused && empty
+    guard offering, !dismissed else {
+      if !pressing { hide() }
+      return
+    }
+    if let found { shown = found } else if lookup == nil, let find {
+      lookup = Task { [weak self] in
+        let search = Task.detached(priority: .userInitiated) { find(folder) }
+        let found = await withTaskCancellationHandler { await search.value } onCancel: { search.cancel() }
+        guard let self, !Task.isCancelled else { return }
+        self.lookup = nil
+        self.found = found
+        if self.offering, !self.dismissed { self.shown = found }
+      }
+    }
+  }
+
+  func press(_ down: Bool) {
+    pressing = down
+    if !down, !focused { hide() }
+  }
+
+  /// Arrow keys. False when there is no list, so the field keeps the key.
+  func move(_ step: Int) -> Bool {
+    guard !shown.isEmpty else { return false }
+    let at = selected.flatMap(shown.firstIndex(of:))
+    selected = shown[at.map { min(max($0 + step, 0), shown.count - 1) } ?? (step > 0 ? 0 : shown.count - 1)]
+    return true
+  }
+
+  /// Esc: stays closed until the field is focused again.
+  func dismiss() -> Bool {
+    guard !shown.isEmpty else { return false }
+    dismissed = true
+    hide()
+    return true
+  }
+
+  func leave() {
+    pressing = false
+    forget()
+    hide()
+  }
+
+  private func forget() {
+    lookup?.cancel()
+    lookup = nil
+    found = nil
+  }
+
+  private func hide() {
+    if !shown.isEmpty { shown = [] }
+    if selected != nil { selected = nil }
   }
 }
 
 /// Local ports that are listening, under the empty address field. The chat's own come first.
 private struct LocalServerList: View {
-  let servers: [LocalServer]
+  let servers: ServerSuggestions
   let open: (LocalServer) -> Void
 
   var body: some View {
@@ -115,7 +208,7 @@ private struct LocalServerList: View {
       Text("Listening on this Mac")
         .font(Theme.ui(10.5)).foregroundStyle(Theme.textFaint)
         .padding(.horizontal, 10).padding(.top, 7).padding(.bottom, 3)
-      ForEach(servers) { server in
+      ForEach(servers.shown) { server in
         Button { open(server) } label: {
           HStack(spacing: 8) {
             Text(server.address).font(Theme.mono(11)).foregroundStyle(Theme.text)
@@ -127,9 +220,15 @@ private struct LocalServerList: View {
           }
           .padding(.horizontal, 10)
           .frame(height: 24)
+          .background(server == servers.selected ? Theme.accent.opacity(0.18) : .clear)
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .simultaneousGesture(DragGesture(minimumDistance: 0)
+          .onChanged { _ in servers.press(true) }
+          .onEnded { _ in servers.press(false) })
+        .accessibilityLabel("Open \(server.address), \(server.process)" + (server.inCheckout ? ", started in this checkout" : ""))
+        .accessibilityAddTraits(server == servers.selected ? .isSelected : [])
         .help(server.directory.map { "Started in \(($0 as NSString).abbreviatingWithTildeInPath)" } ?? "")
       }
     }
@@ -175,8 +274,18 @@ final class BrowserPickerView: NSView {
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    window?.makeFirstResponder(self)  // the user just pressed the toolbar's button: Esc is for this
+    guard let window else { return }
+    window.makeFirstResponder(self)  // the user just pressed the toolbar's button: Esc is for this
+    NSAccessibility.post(element: window, notification: .announcementRequested, userInfo: [
+      .announcement: Self.instructions, .priority: NSAccessibilityPriorityLevel.high.rawValue,
+    ])
   }
+
+  static let instructions = "Click an element to add it to the message. Esc cancels."
+  override func isAccessibilityElement() -> Bool { true }
+  override func accessibilityRole() -> NSAccessibility.Role? { .group }
+  override func accessibilityLabel() -> String? { "Element picker" }
+  override func accessibilityHelp() -> String? { Self.instructions }
 
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
@@ -291,10 +400,13 @@ private struct BrowserBar: View {
 private struct BrowserToolbar: View {
   @Environment(AppModel.self) private var model
   let page: BrowserPage
-  @Binding var servers: [LocalServer]?
+  let servers: ServerSuggestions
+  let open: (LocalServer) -> Void
   var editing: FocusState<Bool>.Binding
   @State private var address = ""
-  @State private var lookup: Task<Void, Never>?
+  /// Too narrow for everything: Take over loses its words and the default-browser button moves
+  /// into the size menu, so the address keeps some room.
+  @State private var compact = false
 
   var body: some View {
     HStack(spacing: 4) {
@@ -312,9 +424,17 @@ private struct BrowserToolbar: View {
           .foregroundStyle(Theme.text)
           .focused(editing)
           .disabled(held)
-          .onSubmit { page.userOpen(address); editing.wrappedValue = false }
+          .onSubmit {
+            if let server = servers.selected { return open(server) }
+            guard !address.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+            page.userOpen(address)
+            editing.wrappedValue = false
+          }
+          .onKeyPress(.downArrow) { servers.move(1) ? .handled : .ignored }
+          .onKeyPress(.upArrow) { servers.move(-1) ? .handled : .ignored }
+          .onKeyPress(.escape) { servers.dismiss() ? .handled : .ignored }
         if page.isLoading { ProgressView().controlSize(.mini).scaleEffect(0.8) }
-        if let url = page.url, url.scheme == "http" || url.scheme == "https" {
+        if let url = page.browserURL, !compact {
           Button { NSWorkspace.shared.open(url) } label: {
             Image(systemName: "arrow.up.forward.square").font(.system(size: 10.5)).foregroundStyle(Theme.textMuted)
               .frame(width: 16, height: 20).contentShape(Rectangle())
@@ -330,22 +450,24 @@ private struct BrowserToolbar: View {
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
       .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(editing.wrappedValue ? Theme.accent.opacity(0.7) : Theme.border))
 
-      PageSizeMenu(page: page)
+      PageSizeMenu(page: page, openInBrowser: compact)
       navButton("cursorarrow.rays", help: page.isPicking ? "Stop picking (Esc)" : "Pick an element to add to the thread's message",
                 enabled: page.url != nil && !held, on: page.isPicking) { page.setPicking(!page.isPicking) }
       navButton("camera", help: "Attach a screenshot of this page to the thread's message", enabled: page.url != nil) {
         model.attachScreenshot(of: page)
       }
-      TakeOverButton(page: page)
+      TakeOverButton(page: page, compact: compact)
     }
     .padding(.horizontal, 6)
     .frame(height: 30)
     .background(Theme.sidebar)
+    .onGeometryChange(for: Bool.self) { $0.size.width < 460 } action: { compact = $0 }
     .onAppear {
       address = page.url?.absoluteString ?? ""
       focusIfAsked()
     }
-    .onChange(of: editing.wrappedValue && address.isEmpty) { _, offering in offerServers(offering) }
+    .onChange(of: editing.wrappedValue) { _, _ in updateServers() }
+    .onChange(of: address.isEmpty) { _, _ in updateServers() }
     .onChange(of: model.browserAddressFocus) { _, _ in focusIfAsked() }
     .onChange(of: page.url) { _, url in if !editing.wrappedValue { address = url?.absoluteString ?? "" } }
   }
@@ -358,20 +480,8 @@ private struct BrowserToolbar: View {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { editing.wrappedValue = true }
   }
 
-  /// Looked up once when the empty field gets the focus, never on a timer, and dropped as soon
-  /// as the user types or leaves.
-  private func offerServers(_ offering: Bool) {
-    lookup?.cancel()
-    lookup = nil
-    guard offering, !Snapshots.isIsolatedRun else {
-      servers = nil
-      return
-    }
-    let folder = page.thread.cwd
-    lookup = Task {
-      let found = await Task.detached(priority: .userInitiated) { LocalServers.find(for: folder) }.value
-      if !Task.isCancelled { servers = found }
-    }
+  private func updateServers() {
+    servers.field(focused: editing.wrappedValue, empty: address.isEmpty, folder: page.thread.cwd)
   }
 
   private func navButton(_ symbol: String, help: String, enabled: Bool, on: Bool = false, action: @escaping () -> Void) -> some View {
@@ -393,6 +503,8 @@ private struct BrowserToolbar: View {
 /// that isn't a preset is listed while it applies.
 private struct PageSizeMenu: View {
   let page: BrowserPage
+  /// Also offer the page in the default browser, when the toolbar has no room for its button.
+  let openInBrowser: Bool
 
   var body: some View {
     let current = page.pageSize
@@ -403,6 +515,9 @@ private struct PageSizeMenu: View {
         }
       }
       .pickerStyle(.inline)
+      if openInBrowser, let url = page.browserURL {
+        Button("Open in Default Browser") { NSWorkspace.shared.open(url) }
+      }
     } label: {
       Image(systemName: Self.symbol(current))
         .font(.system(size: 10.5, weight: .semibold))
@@ -417,6 +532,7 @@ private struct PageSizeMenu: View {
     .disabled(page.takeOverPending)
     .help("Page size: " + current.name.capitalized + (current.dimensions.map { ", \($0)" } ?? ""))
     .accessibilityLabel("Page size")
+    .accessibilityValue(current.name.capitalized + (current.dimensions.map { ", \($0)" } ?? ""))
   }
 
   private static func symbol(_ size: BrowserPageSize) -> String {
@@ -432,6 +548,7 @@ private struct PageSizeMenu: View {
 
 private struct TakeOverButton: View {
   let page: BrowserPage
+  var compact = false
 
   var body: some View {
     Button {
@@ -440,7 +557,7 @@ private struct TakeOverButton: View {
       HStack(spacing: 4) {
         Image(systemName: page.userInControl ? "hand.raised.slash" : "hand.raised")
           .font(.system(size: 9.5, weight: .semibold))
-        Text(page.userInControl ? "Hand back" : "Take over").font(Theme.ui(11, .medium))
+        if !compact { Text(title).font(Theme.ui(11, .medium)).fixedSize() }
       }
       .foregroundStyle(page.userInControl ? Theme.bg : Theme.textDim)
       .padding(.horizontal, 8)
@@ -453,7 +570,10 @@ private struct TakeOverButton: View {
     .help(page.userInControl
       ? "Let the agent drive the browser again"
       : "Pause the agent's actions in this browser so you can use it yourself")
+    .accessibilityLabel(title)
   }
+
+  private var title: String { page.userInControl ? "Hand back" : "Take over" }
 }
 
 /// The list the status line opens at the bottom of the pane.
@@ -485,10 +605,11 @@ private struct BrowserDrawerHeader<Leading: View, Actions: View>: View {
   @ViewBuilder let actions: Actions
 
   var body: some View {
-    HStack(spacing: 10) {
+    HStack(spacing: 8) {
       leading
       Spacer(minLength: 6)
       actions
+        .lineLimit(1).fixedSize()
         .buttonStyle(.plain)
         .font(Theme.ui(11))
         .foregroundStyle(Theme.textDim)
@@ -513,9 +634,10 @@ private struct BrowserConsoleList: View {
   let page: BrowserPage
   let close: () -> Void
   @State private var filter = BrowserLogFilter.all
+  @State private var compact = false
 
   var body: some View {
-    let lines = page.logLines(filter)
+    let lines = page.logBook.lines(filter)
     VStack(spacing: 0) {
       BrowserDrawerHeader(close: close) {
         Picker("Show", selection: $filter) {
@@ -523,13 +645,19 @@ private struct BrowserConsoleList: View {
         }
         .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
       } actions: {
-        Button("Insert into Chat") { model.sendConsole(of: page, filter: filter) }
+        if page.logBook.isIncomplete {
+          Image(systemName: "ellipsis.circle").foregroundStyle(Theme.amber)
+            .help("The page sent too many messages at once, so some are missing")
+            .accessibilityLabel("Some messages are missing")
+        }
+        Button(compact ? "Insert" : "Insert into Chat") { model.sendConsole(of: page, filter: filter) }
           .disabled(lines.isEmpty)
           .help("Insert what is listed into the thread's message")
-        Button("Clear") { page.clearLog() }
-          .disabled(page.console.isEmpty && page.requests.isEmpty)
-          .help("Clear the console and requests, for the agent too")
+        Button("Clear") { page.clearLog(filter) }
+          .disabled(lines.isEmpty)
+          .help("Clear what is listed, for the agent too")
       }
+      .onGeometryChange(for: Bool.self) { $0.size.width < 430 } action: { compact = $0 }
       if lines.isEmpty {
         Text(filter == .network ? "No requests" : filter == .errors ? "No errors" : "No messages")
           .font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted)
@@ -630,8 +758,7 @@ private struct BrowserStatusLine: View {
   @Binding var drawer: BrowserDrawer?
 
   var body: some View {
-    let errors = page.logLines(.errors)
-    let messages = errors.isEmpty ? page.logLines(.all).count : 0
+    let errors = page.logBook.errorCount, messages = page.logBook.lineCount
     HStack(spacing: 6) {
       if page.activityLog.entries.isEmpty || page.isPicking {
         doing
@@ -639,32 +766,36 @@ private struct BrowserStatusLine: View {
         Button { drawer = drawer == .activity ? nil : .activity } label: { doing.contentShape(Rectangle()) }
           .buttonStyle(.plain)
           .help(drawer == .activity ? "Hide recent actions" : "Show recent actions")
+          .accessibilityValue(drawer == .activity ? "Expanded" : "Collapsed")
+          .accessibilityHint("Lists the agent's recent actions")
       }
       Spacer(minLength: 6)
-      if !errors.isEmpty {
+      if errors > 0 {
         Button { model.sendConsole(of: page) } label: {
           Image(systemName: "text.insert").font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.textDim)
             .frame(width: 18, height: 20).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Insert into the thread's message:\n" + errors.suffix(5).map(\.text).joined(separator: "\n"))
-        .accessibilityLabel("Insert \(errors.count) console error\(errors.count == 1 ? "" : "s") into the thread's message")
+        .help("Insert the errors into the thread's message")
+        .accessibilityLabel("Insert \(errors) console error\(errors == 1 ? "" : "s") into the thread's message")
       }
-      if !errors.isEmpty || messages > 0 || !page.requests.isEmpty {
+      if !page.logBook.isEmpty {
         Button { drawer = drawer == .console ? nil : .console } label: {
           HStack(spacing: 3) {
-            if errors.isEmpty {
+            if errors == 0 {
               Text(messages > 0 ? "\(messages) message\(messages == 1 ? "" : "s")" : "Console").font(Theme.ui(10.5))
             } else {
               Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9))
-              Text("\(errors.count) console error\(errors.count == 1 ? "" : "s")").font(Theme.ui(10.5))
+              Text("\(errors) console error\(errors == 1 ? "" : "s")").font(Theme.ui(10.5))
             }
           }
-          .foregroundStyle(errors.isEmpty ? Theme.textMuted : Theme.amber)
+          .foregroundStyle(errors == 0 ? Theme.textMuted : Theme.amber)
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(drawer == .console ? "Hide the console" : "Show the console")
+        .accessibilityValue(drawer == .console ? "Expanded" : "Collapsed")
+        .accessibilityHint("Lists the page's console messages and requests")
       }
     }
     .padding(.horizontal, 10)
@@ -680,7 +811,7 @@ private struct BrowserStatusLine: View {
           .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.tail)
       } else if page.isPicking {
         Image(systemName: "cursorarrow.rays").font(.system(size: 9)).foregroundStyle(Theme.accent)
-        Text(page.pickTarget?.description ?? "Click an element to add it to the message. Esc cancels.")
+        Text(page.pickTarget?.description ?? BrowserPickerView.instructions)
           .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.tail)
       } else if page.userInControl {
         Image(systemName: "hand.raised.fill").font(.system(size: 9)).foregroundStyle(Theme.accent)

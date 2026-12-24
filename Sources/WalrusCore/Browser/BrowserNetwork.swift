@@ -83,7 +83,7 @@ public struct BrowserRequestRecord: Identifiable, Equatable, Sendable {
     parts.fragment = nil
     parts.user = nil
     parts.password = nil
-    guard let url = parts.string else { return nil }
+    guard let url = parts.string.map(ComposerSnippet.plain) else { return nil }
     return url.count > maxURLCharacters ? String(url.prefix(maxURLCharacters - 1)) + "…" : url
   }
 

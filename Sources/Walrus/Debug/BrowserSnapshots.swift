@@ -108,10 +108,17 @@ enum BrowserSnapshots: SnapshotArea {
     renderer.shot("browser-pane-servers", CGSize(width: 760, height: 400), settle: 0.3) {
       BrowserPaneView(
         page: blank, context: .pane(active: true, multiple: true, zoomed: false),
-        servers: [
+        servers: ServerSuggestions(showing: [
           LocalServer(port: 5173, process: "node", inCheckout: true), LocalServer(port: 3000, process: "node"),
           LocalServer(port: 8000, process: "python3.12"),
-        ])
+        ]))
+    }
+
+    // As narrow as a pane gets beside a chat.
+    for width in [340, 400] {
+      renderer.shot("browser-pane-\(width)", CGSize(width: width, height: 480), settle: 0.3) {
+        BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false), drawer: .console)
+      }
     }
 
     // Picking an element: outlined under the pointer, named in the status line.

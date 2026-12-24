@@ -71,6 +71,7 @@ public enum LocalServers {
   /// Nil for the home folder and above, which would claim every server on the Mac.
   package static func checkout(of folder: String) -> String? {
     let home = resolved(NSHomeDirectory())
+    guard !folder.isEmpty else { return nil }  // an empty path means Walrus's own folder
     var url = URL(fileURLWithPath: resolved(folder))
     let start = url.path
     while url.path != "/", url.path != home {
@@ -95,6 +96,7 @@ public enum LocalServers {
     guard bytes > 0 else { return [] }
     var out: [Listener] = []
     for pid in pids.prefix(Int(bytes) / MemoryLayout<pid_t>.stride) where pid > 0 && pid != getpid() {
+      if Task.isCancelled { return [] }
       let sockets = listeningSockets(of: pid)
       guard !sockets.isEmpty else { continue }
       var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
@@ -121,6 +123,7 @@ public enum LocalServers {
       let socket = info.psi.soi_proto.pri_tcp.tcpsi_ini
       let port = Int(UInt16(truncatingIfNeeded: socket.insi_lport).byteSwapped)
       let local: Bool
+      // An IPv6 socket bound to a mapped address (::ffff:127.0.0.1) is reported as IPv4 too.
       if socket.insi_vflag & UInt8(INI_IPV4) != 0 {
         let address = UInt32(bigEndian: socket.insi_laddr.ina_46.i46a_addr4.s_addr)
         local = address == 0 || address >> 24 == 127
