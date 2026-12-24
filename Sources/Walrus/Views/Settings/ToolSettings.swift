@@ -34,7 +34,7 @@ struct UsageSettings: View {
     SettingsPage {
       TokenUsageSections(store: model.tokenUsage)
       SettingsSection("Plan limits") {
-        Picker(selection: $model.config.usageRefresh) {
+        SettingPicker(.usageRefresh, selection: $model.config.usageRefresh) {
           Text("Every 15 seconds").tag(15.0)
           Text("Every 30 seconds").tag(30.0)
           Text("Every minute").tag(60.0)
@@ -43,10 +43,7 @@ struct UsageSettings: View {
           if ![15, 30, 60, 120, 300].contains(model.config.usageRefresh) {
             Text("Every \(model.config.usageRefreshDisplaySeconds) seconds").tag(model.config.usageRefresh)
           }
-        } label: {
-          SettingLabel(.usageRefresh)
         }
-        .setting(.usageRefresh)
       }
       if !agents.isEmpty {
         SettingsSection(
@@ -86,7 +83,7 @@ struct GitHubSettings: View {
         SettingToggle(
           .githubPolling, "Reads each project's open issues and pull requests through the gh command line tool.",
           isOn: $model.config.githubPolling)
-        Picker(selection: $model.config.githubPollInterval) {
+        SettingPicker(.githubInterval, selection: $model.config.githubPollInterval) {
           Text("1 minute").tag(60.0)
           Text("2 minutes").tag(120.0)
           Text("5 minutes").tag(300.0)
@@ -94,10 +91,7 @@ struct GitHubSettings: View {
           if ![60, 120, 300, 900].contains(model.config.githubPollInterval) {
             Text("\(Int(model.config.githubPollInterval)) seconds").tag(model.config.githubPollInterval)
           }
-        } label: {
-          SettingLabel(.githubInterval)
         }
-        .setting(.githubInterval)
         .disabled(!model.config.githubPolling)
       }
     }
@@ -113,17 +107,16 @@ struct TerminalSettings: View {
     let ghostty = model.config.terminalUsesGhosttyConfig
     SettingsPage {
       SettingsSection {
-        Picker(selection: $model.config.terminalUsesGhosttyConfig) {
+        SettingPicker(
+          .terminalStyle,
+          ghostty
+            ? "Fonts, colors and themes come from ~/.config/ghostty/config.ghostty (or config)."
+            : "Colors follow the theme and accent, and the font is the code font in Appearance. Ghostty.app isn't needed.",
+          selection: $model.config.terminalUsesGhosttyConfig
+        ) {
           Text("Match Walrus").tag(false)
           Text("Use my Ghostty config").tag(true)
-        } label: {
-          SettingLabel(
-            .terminalStyle,
-            ghostty
-              ? "Fonts, colors and themes come from ~/.config/ghostty/config.ghostty (or config)."
-              : "Colors follow the theme and accent, and the font is the code font in Appearance. Ghostty.app isn't needed.")
         }
-        .setting(.terminalStyle)
         if !ghostty {
           SettingSizeSlider(id: .terminalFontSize, value: $model.config.terminalFontSize, range: 9...22)
         }

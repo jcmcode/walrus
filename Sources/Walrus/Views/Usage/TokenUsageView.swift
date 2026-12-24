@@ -265,11 +265,6 @@ private struct TokenUsageColumns<Label: View>: View {
   @ViewBuilder let label: Label
   let values: () -> [(String, Color)]
 
-  init(@ViewBuilder label: () -> Label, values: @escaping () -> [(String, Color)]) {
-    self.label = label()
-    self.values = values
-  }
-
   var body: some View {
     HStack(spacing: 8) {
       label.frame(maxWidth: .infinity, alignment: .leading)
