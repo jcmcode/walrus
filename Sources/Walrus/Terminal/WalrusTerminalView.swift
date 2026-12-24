@@ -17,7 +17,7 @@ final class WalrusTerminalView: TerminalView {
 
   override func becomeFirstResponder() -> Bool {
     let taken = super.becomeFirstResponder()
-    if taken { TerminalCache.shared.noteFocused(sessionName) }
+    if taken { TerminalCache.shared.lastFocused = sessionName }
     return taken
   }
 

@@ -25,14 +25,7 @@ extension ChromeGitMonitor {
     }.value
     busy = nil
     guard self.cwd == cwd else { return result }
-    if case .created = result {
-      let shown = Message(text: draft ? "Draft pull request created" : "Pull request created", isError: false)
-      message = shown
-      Task {
-        try? await Task.sleep(for: .seconds(6))
-        if message == shown { message = nil }
-      }
-    }
+    if case .created = result { show(draft ? "Draft pull request created" : "Pull request created", isError: false) }
     // Nothing ran. Otherwise even a failed create may have pushed, and the forced refresh
     // also looks the PR up again.
     if case .changed = result { return result }
@@ -204,16 +197,13 @@ struct CreatePullRequestSheet: View {
 
   private func create() {
     guard let confirmed = defaults else { return }
-    let cwd = request.cwd
     let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
     let b = base.trimmingCharacters(in: .whitespaces)
-    let text = prBody
-    let asDraft = draft
     working = true
     error = nil
     Task {
       let result = await git.createPullRequest(
-        cwd: cwd, confirmed: confirmed, title: t, body: text, base: b, draft: asDraft)
+        cwd: request.cwd, confirmed: confirmed, title: t, body: prBody, base: b, draft: draft)
       working = false
       switch result {
       case .created: dismiss()

@@ -127,10 +127,7 @@ enum Theme {
   static var diffHunkBg: Color { palette.blue.opacity(palette.isLight ? 0.10 : 0.09) }
 
   /// User-configurable accent (config.accentHex). Reactive via ThemeState.
-  @MainActor static var accent: Color {
-    get { ThemeState.shared.accent }
-    set { ThemeState.shared.accent = newValue }
-  }
+  @MainActor static var accent: Color { ThemeState.shared.accent }
 
   /// Preset accent swatches offered in Appearance settings.
   static let accentPresets: [(name: String, hex: String)] = [
@@ -203,11 +200,6 @@ enum Theme {
     return .system(size: size, weight: weight, design: .monospaced)
   }
 
-  @MainActor static var monoFamily: String? {
-    get { ThemeState.shared.monoFamily }
-    set { ThemeState.shared.monoFamily = newValue }
-  }
-
   @MainActor static var compact: Bool { ThemeState.shared.compact }
 
   // MARK: Metrics
@@ -215,7 +207,6 @@ enum Theme {
   static var radiusSmall: CGFloat { 5 * palette.radiusScale }  // chips, icon buttons
   static var radius: CGFloat { 7 * palette.radiusScale }  // rows, inputs, buttons
   static var radiusLarge: CGFloat { 10 * palette.radiusScale }  // cards, popovers
-  @MainActor static var rowHeight: CGFloat { ThemeState.shared.compact ? 22 : 26 }
   static let hairline: CGFloat = 1
 
   // MARK: Chrome

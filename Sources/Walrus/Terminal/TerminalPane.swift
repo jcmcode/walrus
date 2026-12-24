@@ -46,7 +46,7 @@ final class TerminalCache {
   @ObservationIgnored private(set) var emptyPrompts: [String: Tmux.InputLine] = [:]
   /// The terminal that last had the keyboard. Asking for its output from the palette or a menu
   /// means that one, though the keyboard has just moved on.
-  @ObservationIgnored private(set) var lastFocused: String?
+  @ObservationIgnored var lastFocused: String?
 
   /// A snapshot run draws the panel's terminals blank: it must not start real shells.
   static var startsShells: Bool { Snapshots.requested == nil || TerminalModeSnapshots.liveTerminals }
@@ -200,9 +200,6 @@ final class TerminalCache {
     forgetPrompt(of: name)
   }
 
-  /// The terminal view of session `name` took the keyboard.
-  func noteFocused(_ name: String) { lastFocused = name }
-
   private func configOffMain() async -> String {
     if currentConfig == nil { refresh(AppModel.shared.config) }
     await refreshTask?.value
@@ -215,9 +212,8 @@ final class TerminalCache {
     .appendingPathComponent("walrus-tmux-isolated-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
 
   nonisolated private static func options(
-    name: String, cwd: String, command: String?, environment: [String: String] = [:], confDir: URL
-  ) -> TerminalSurfaceOptions
-  {
+    name: String, cwd: String, command: String?, environment: [String: String], confDir: URL
+  ) -> TerminalSurfaceOptions {
     let cmd: String
     if Tmux.available {
       cmd = Tmux.attachCommand(name: name, cwd: cwd, command: command, environment: environment, confDir: confDir)

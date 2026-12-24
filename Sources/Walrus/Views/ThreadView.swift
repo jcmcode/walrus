@@ -69,21 +69,17 @@ struct ThreadView: View {
     .task(id: thread.id) {
       // Connect so the pickers populate (idle sessions are reaped by AppModel). A brief
       // settle avoids spawning agent processes for threads the user only clicks past.
-      guard Snapshots.requested == nil, !thread.archived, unavailable == nil, !session.handedOff,
-        !session.isConnected
-      else { return }
+      guard connectsOnShow, !session.isConnected else { return }
       try? await Task.sleep(for: .milliseconds(120))
-      guard !Task.isCancelled, !session.thread.archived,
-        model.unavailableAgentMessage(for: session.thread) == nil, !session.handedOff
-      else { return }
-      session.connect()
+      if !Task.isCancelled, connectsOnShow { session.connect() }
     }
-    .onChange(of: thread.archived) { _, isArchived in
-      if Snapshots.requested == nil && !isArchived && unavailable == nil && !session.handedOff { session.connect() }
-    }
-    .onChange(of: unavailable == nil) { _, available in
-      if Snapshots.requested == nil && available && !thread.archived && !session.handedOff { session.connect() }  // agent enabled in Settings
-    }
+    // Restored, or its agent enabled in Settings.
+    .onChange(of: [thread.archived, unavailable == nil]) { if connectsOnShow { session.connect() } }
+  }
+
+  private var connectsOnShow: Bool {
+    Snapshots.requested == nil && !session.thread.archived && !session.handedOff
+      && model.unavailableAgentMessage(for: session.thread) == nil
   }
 }
 

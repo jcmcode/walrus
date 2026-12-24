@@ -56,8 +56,7 @@ struct SetupSheet: View {
             .frame(maxWidth: .infinity, minHeight: 120)
         }
       }
-      .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.panel, radius: Theme.radiusLarge)
       .padding(20)
 
       if launched {
@@ -82,8 +81,7 @@ struct SetupSheet: View {
           .font(Theme.ui(12, .medium))
           .foregroundStyle(Theme.textDim)
           .padding(.horizontal, 12).padding(.vertical, 6)
-          .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+          .outlined(Theme.raised, radius: Theme.radius)
           .keyboardShortcut(problems.isEmpty ? .defaultAction : .cancelAction)
         if !problems.isEmpty {
           Button {
@@ -145,8 +143,7 @@ struct SetupSheet: View {
           .fixedSize(horizontal: false, vertical: true)
         if let command = item.fixCommand {
           Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(command, forType: .string)
+            NSPasteboard.copyText(command)
             copied = item.tool
           } label: {
             HStack(spacing: 6) {
@@ -159,8 +156,7 @@ struct SetupSheet: View {
                 .foregroundStyle(Theme.textFaint)
             }
             .padding(.horizontal, 7).padding(.vertical, 3)
-            .background(Theme.bg, in: RoundedRectangle(cornerRadius: Theme.corner(5)))
-            .overlay(RoundedRectangle(cornerRadius: Theme.corner(5)).stroke(Theme.border, lineWidth: 1))
+            .outlined(Theme.bg)
           }
           .buttonStyle(.plain)
           .help("Copy this command to run it in Terminal yourself")
@@ -207,8 +203,7 @@ struct SetupNotice: View {
             .foregroundStyle(Theme.accent)
         }
         .padding(.horizontal, 11).padding(.vertical, 6)
-        .background(tint.opacity(0.1), in: RoundedRectangle(cornerRadius: Theme.radius))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(tint.opacity(0.35), lineWidth: 1))
+        .outlined(tint.opacity(0.1), stroke: tint.opacity(0.35), radius: Theme.radius)
       }
       .buttonStyle(.plain)
     }
@@ -223,9 +218,7 @@ enum SetupInstaller {
   /// The shell line Terminal runs: the script shipped in the app bundle, so it matches this
   /// build, or the published one for an unbundled build.
   static func command(bundledScript: String?) -> String {
-    if let bundledScript {
-      return "/bin/bash \(Shell.quote(bundledScript)) --deps-only"
-    }
+    if let bundledScript { return "/bin/bash \(Shell.quote(bundledScript)) --deps-only" }
     return "/usr/bin/curl -fsSL \(onlineScript) | /bin/bash -s -- --deps-only"
   }
 
