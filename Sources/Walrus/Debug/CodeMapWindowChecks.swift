@@ -51,6 +51,23 @@ enum CodeMapWindowChecks {
     func settle() { Snapshots.spin(0.4) }
     func right() { press(String(UnicodeScalar(NSRightArrowFunctionKey)!), 124) }
 
+    /// The middle of the button or checkbox with this accessibility label, from the window's top
+    /// left. SwiftUI's own elements answer the calls but don't adopt `NSAccessibilityProtocol`.
+    func button(_ label: String, in view: NSView) -> CGPoint? {
+      var left: [NSObject] = [view]
+      while let next = left.popLast() {
+        if next.value(forKey: "accessibilityLabel") as? String == label,
+          let role = next.value(forKey: "accessibilityRole") as? String, [NSAccessibility.Role.button, .checkBox].contains(.init(rawValue: role)),
+          let frame = (next.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue
+        {
+          let place = window.convertFromScreen(frame)
+          return CGPoint(x: place.midX, y: size.height - place.midY)
+        }
+        left += next.value(forKey: "accessibilityChildren") as? [NSObject] ?? []
+      }
+      return nil
+    }
+
     /// Where a point of a scroll view's content is in the window, from its top left.
     func point(_ p: CGPoint, in scroll: NSScrollView) -> CGPoint? {
       guard let content = scroll.documentView else { return nil }
@@ -106,6 +123,11 @@ enum CodeMapWindowChecks {
       window.close()
     }
     let hand = Hand(window, size: size)
+    // SwiftUI only says what is on screen once something asks as VoiceOver does. Only for this
+    // check: keeping that up to date costs time, which the soak after it measures.
+    let assisted = "accessibilityEnhancedUserInterface"
+    NSApp.setValue(true, forKey: assisted)
+    defer { NSApp.setValue(false, forKey: assisted) }
     Snapshots.spin(0.6)
     func ready() -> Bool { m.codeMapShown && m.codeMap?.map != nil && m.codeMap?.loading == false }
     func shot(_ name: String) {
@@ -140,10 +162,16 @@ enum CodeMapWindowChecks {
       return hand.point(CGPoint(x: 16 + numbers + 14 + (CGFloat(column) + 1.5) * w, y: 16 + (CGFloat(row) + 0.5) * h - 1), in: scroll)
     }
 
+    /// By its accessibility label, because the buttons around one come and go.
+    func click(_ label: String) {
+      guard let p = hand.button(label, in: host) else { return expect(false, "no button \(label)") }
+      hand.click(p)
+    }
+
     // From the rail, for the chat's checkout. The keyboard works once the code is read, with no
     // click first, although the message box had it.
     shot("chat")
-    hand.click(railMap(size))
+    click("Map")
     wait("the rail button didn't open the map", ready)
     expect(m.codeMap?.cwd == shop.path, "the rail opened another folder")
     hand.settle()
@@ -177,17 +205,36 @@ enum CodeMapWindowChecks {
       expect(false, "no code to click")
     }
 
-    // Into the editor on its line, and back to the same place.
+    // From Agents the file opens beside the chats, to read, on its line. From Code, in the
+    // editor. Either way the map comes back to the same place.
     let line = m.codeMap?.map.flatMap { map in map.symbol(at: m.codeMap!.place).map { map.symbols[$0].line } }
-    hand.click(CGPoint(x: 1023, y: 110))
-    Snapshots.wait(upTo: 5, step: 0.05) { m.markdownDock?.selected?.caret.lines.lowerBound == line }
-    expect(!m.codeMapShown, "Open in Editor left the map over the editor")
-    expect(m.markdownDock?.selected?.url?.lastPathComponent == "Till.swift", "Open in Editor opened another file")
-    expect(line != nil && m.markdownDock?.selected?.caret.lines.lowerBound == line, "the editor isn't on line \(line ?? 0)")
+    expect(line != nil, "the function has no line")
+    click("Open File")
+    wait("Open File in Agents isn't on line \(line ?? 0)") { m.reader?.lineBeingRead == line }
+    expect(!m.codeMapShown && !m.showingCode, "Open File in Agents didn't go back to the chats")
+    expect(m.reader?.url?.lastPathComponent == "Till.swift", "Open File in Agents opened another file")
+    expect(m.markdownDock?.docs.isEmpty != false, "Open File in Agents left a tab open in Code")
+    shot("reader")
+    click("Map")
+    wait("the map didn't reopen over the file being read", ready)
+    expect(place() == "Till.add", "reopened from Agents somewhere else: \(place())")
+    m.closeGitGraph()
+    m.closeReader()
+
+    m.showCode()
+    wait("Code didn't show") { m.showingCode }
+    click("Map")
+    wait("the rail button didn't open the map from Code", ready)
+    expect(place() == "Till.add", "opened from Code somewhere else: \(place())")
+    hand.settle()
+    click("Open File")
+    wait("Open File in Code isn't on line \(line ?? 0)") { m.markdownDock?.selected?.caret.lines.lowerBound == line }
+    expect(!m.codeMapShown && m.showingCode && m.reader == nil, "Open File in Code left the editor covered")
+    expect(m.markdownDock?.selected?.url?.lastPathComponent == "Till.swift", "Open File in Code opened another file")
     shot("editor")
     m.toggleCodeMap(m.gitGraphTargetProject)
     wait("the map didn't reopen", ready)
-    expect(place() == "Till.add", "reopened somewhere else: \(place())")
+    expect(place() == "Till.add", "reopened from Code somewhere else: \(place())")
 
     // An agent moves the function while the map is open: its new lines show, not what is there now.
     m.codeMap?.up()
@@ -221,7 +268,7 @@ enum CodeMapWindowChecks {
       model.go(to: .root)
       Snapshots.spin(0.2)
       let without = model.scope.nodes.count
-      hand.click(CGPoint(x: 1262, y: 61))
+      click("Tests")
       expect(model.tests && model.scope.nodes.count == without + 1, "the Tests box didn't add the tests")
       model.tests = false
       model.zoom = 1.6
@@ -285,7 +332,7 @@ enum CodeMapWindowChecks {
     m.select(elsewhere.id)
     Snapshots.spin(0.3)
     let before = Set(NSApp.windows.map(ObjectIdentifier.init))
-    hand.click(toolsButton)
+    click("Tools")
     if Snapshots.wait(upTo: 3, step: 0.05, until: { NSApp.windows.contains { !before.contains(ObjectIdentifier($0)) && $0.isVisible } }),
       let popover = NSApp.windows.first(where: { !before.contains(ObjectIdentifier($0)) && $0.isVisible }), let content = popover.contentView
     {
@@ -314,10 +361,6 @@ enum CodeMapWindowChecks {
       Snapshots.record("code map window: \(f)")
     }
   }
-
-  /// The rail's Map button.
-  private static func railMap(_ size: CGSize) -> CGPoint { CGPoint(x: size.width - 30, y: 253) }
-  private static let toolsButton = CGPoint(x: 1379, y: 20)
 
   private static func field(in view: NSView, _ placeholder: String) -> NSTextField? {
     view.descendants(of: NSTextField.self).first { $0.isEditable && ($0.placeholderString ?? $0.placeholderAttributedString?.string ?? "").hasPrefix(placeholder) }

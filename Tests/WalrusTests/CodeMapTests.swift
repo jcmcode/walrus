@@ -192,6 +192,34 @@ private func codeMapSwiftValuesTests(_ t: T) throws {
   t.expect(links(map, from: "Box.make").contains("uses Box.item"))
 }
 
+/// `$0.1.isBusy`: the values of a tuple by their numbers.
+func codeMapTupleTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "a.swift": """
+    struct Job { func stop() {}
+      func start() {} }
+    struct Other { func stop() {} }
+    struct Board {
+      let rows: [(Int, Job)]
+      let deep: [(Int, (Other, Job))]
+      func plain() { rows.forEach { $0.1.stop() } }
+      func named() { for row in rows { row.1.stop() } }
+      func nested() { deep.forEach { $0.1.0.stop() } }
+      func number() { rows.forEach { $0.0.stop() } }
+      func unknown() { elsewhere().1.stop() }
+      func literal() { let x = 1.5; x.stop() }
+    }
+    """
+  ])
+  t.expect(links(map, from: "Board.plain").contains("calls Job.stop"), "\(links(map, from: "Board.plain"))")
+  t.expect(links(map, from: "Board.named").contains("calls Job.stop"), "\(links(map, from: "Board.named"))")
+  t.expect(links(map, from: "Board.nested").contains("calls Other.stop"), "\(links(map, from: "Board.nested"))")
+  // What isn't one of ours, or isn't known, is left out.
+  for name in ["number", "unknown", "literal"] {
+    t.expect(!links(map, from: "Board.\(name)").contains { $0.hasSuffix(".stop") }, "\(name): \(links(map, from: "Board.\(name)"))")
+  }
+}
+
 func codeMapScopeTests(_ t: T) throws {
   let map = CodeMap.read(sources: [
     "Sources/App/main.swift": "let shared = Page()\nshared.show()\nfunc usage() {}",
