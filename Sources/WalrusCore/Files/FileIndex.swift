@@ -94,8 +94,9 @@ public enum FileIndex {
 
   /// Keep only the best requested hits and one batch of candidates. Stable sorting
   /// preserves index order for ties, including when later batches score equally.
-  package static func matches(_ paths: [String], query: String, limit: Int) -> [Match] {
-    guard limit > 0, !query.isEmpty else { return [] }
+  package static func matches(_ paths: [String], query: String, limit: Int, showInitial: Bool = false) -> [Match] {
+    guard limit > 0 else { return [] }
+    if query.isEmpty { return showInitial ? paths.prefix(limit).map { Match(path: $0, score: 0) } : [] }
     let lowercase = query.lowercased()
     var best: [Match] = []
     var cutoff: Int?

@@ -304,6 +304,7 @@ struct NewChatView: View {
   @State private var text = ""
   @State private var attachments: [Attachment] = []
   @State private var focused = false
+  @State private var editor = ComposerEditorSync()
   @State private var editorHeight: CGFloat = 18
   @State private var dropTargeted = false
   @State private var selectedAgent: String?
@@ -376,7 +377,10 @@ struct NewChatView: View {
       .padding(.bottom, 26)
 
       VStack(spacing: 8) {
-        composer
+        VStack(spacing: 0) {
+          suggestions
+          composer
+        }
         HStack(spacing: 4) {
           projectMenu
           checkoutMenu
@@ -486,7 +490,7 @@ struct NewChatView: View {
         }
         ComposerTextView(
           text: $text, focused: $focused, height: $editorHeight, dropTargeted: $dropTargeted,
-          onKey: { handleKey($0, $1) },
+          sync: editor, onKey: { handleKey($0, $1) },
           onAttach: { add($0) }
         )
         .frame(height: max(editorHeight, 36), alignment: .top)
@@ -766,8 +770,24 @@ struct NewChatView: View {
     .disabled(working)
   }
 
+  /// Commands are session-specific. Only borrow a list already advertised by
+  /// this agent in the same project folder, without connecting a session.
+  private var knownCommands: [SessionChoice] {
+    guard text.hasPrefix("/") else { return [] }
+    for thread in model.threads(in: project) where thread.agent == agent && thread.cwd == project.path {
+      if let commands = model.existingSession(thread.id)?.commands, !commands.isEmpty { return commands }
+    }
+    return []
+  }
+
+  private var suggestions: ComposerSuggestions {
+    ComposerSuggestions(model: model, cwd: project.path, text: text, commands: knownCommands,
+      editor: editor, focused: focused, apply: { text = $0 }, resumeKey: { handleKey($0, []) })
+  }
+
   private func handleKey(_ key: ComposerKey, _ modifiers: NSEvent.ModifierFlags) -> Bool {
     guard !working else { return false }
+    if modifiers.isEmpty, suggestions.handle(key) { return true }
     switch key {
     case .enter:
       guard modifiers.isEmpty else { return false }

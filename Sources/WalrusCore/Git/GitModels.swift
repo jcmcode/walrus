@@ -12,6 +12,8 @@ public struct GitFileChange: Equatable, Hashable, Sendable, Identifiable {
   public var area: Area
   /// Status letter: M A D R C T U ? (untracked is "?").
   public var status: Character
+  /// An unmerged path has no single index version to restore.
+  package var canDiscard: Bool { area != .staged && status != "U" }
   public var id: String { "\(area.rawValue):\(path)" }
   public init(path: String, origPath: String? = nil, area: Area, status: Character) {
     self.path = path

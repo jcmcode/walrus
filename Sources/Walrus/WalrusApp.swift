@@ -375,11 +375,8 @@ struct WalrusCommands: Commands {
         .keyboardShortcut("t")
       Button("New Note") { model.newNote() }
         .keyboardShortcut("n", modifiers: [.command, .option])
-      Button("Go to File…") {
-        if !model.showPalette { model.showMainWindow() }
-        model.showPalette.toggle()
-      }
-      .keyboardShortcut("p")
+      Button("Go to File…") { model.togglePalette(.files) }
+        .keyboardShortcut("p")
       Button("Open File in Editor…") { model.openInEditor() }
         .keyboardShortcut("o", modifiers: [.command, .option])
       Button("Open Note…") { model.openNote() }
@@ -446,10 +443,7 @@ struct WalrusCommands: Commands {
       Button("Add Project…") { ProjectPicker.present(model) }
     }
     CommandMenu("Thread") {
-      Button("Command Palette") {
-        if !model.showPalette { model.showMainWindow() }
-        model.showPalette.toggle()
-      }
+      Button("Command Palette") { model.togglePalette(.all) }
         .keyboardShortcut("k")
       Button("Hand Off to Agent…") {
         if let thread = model.selectedThread {

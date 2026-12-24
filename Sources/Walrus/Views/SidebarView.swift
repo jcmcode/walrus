@@ -1310,7 +1310,9 @@ struct StatusDot: View {
         .opacity(status == .idle ? 0.35 : 1)
     }
     .frame(width: 12 * scale, height: 12 * scale)
-    .help(status.rawValue)
+    .help(threadStatusLabel(status))
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(threadStatusLabel(status))
   }
 
   static func color(for status: ThreadStatus) -> Color {
@@ -1329,6 +1331,7 @@ struct StatusDot: View {
 /// dots pulse a few times and then hold the wide halo, since a row can wait on the user for
 /// hours. In the background (and in snapshots) the halo holds still.
 private struct StatusHalo: NSViewRepresentable {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   /// Passed in rather than read in `updateNSView`, so a theme switch changes this value and
   /// SwiftUI updates the view, without relying on Observation tracking the update.
   let color: Color
@@ -1338,7 +1341,7 @@ private struct StatusHalo: NSViewRepresentable {
   func makeNSView(context: Context) -> HaloView { HaloView() }
 
   func updateNSView(_ view: HaloView, context: Context) {
-    view.show(color: NSColor(color), repeats: repeats, animate: foreground)
+    view.show(color: NSColor(color), repeats: repeats, animate: foreground && !reduceMotion)
   }
 
   final class HaloView: NSView {

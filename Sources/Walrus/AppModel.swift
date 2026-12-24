@@ -369,22 +369,39 @@ final class AppModel {
     var symbol: String { "plusminus" }
   }
   private(set) var terminalThreads = Set<UUID>()
-  func closeTerminalDrawer(_ thread: UUID) { terminalThreads.remove(thread) }
+  func closeTerminalDrawer(_ thread: UUID) {
+    terminalThreads.remove(thread)
+    TerminalTabStore.shared.cancelRestore(thread)
+  }
   var showTerminal: Bool {
     get { selection.map(terminalThreads.contains) ?? false }
     set {
       guard let selection else { return }
       // No shell in a folder that isn't there: tmux would start it in the home folder.
       if newValue, missingWorktrees.contains(selection) || worktreeWork.contains(selection) { return NSSound.beep() }
-      if newValue { revealPanes() }
-      if newValue { terminalThreads.insert(selection) } else { terminalThreads.remove(selection) }
+      if newValue {
+        revealPanes()
+        if terminalThreads.insert(selection).inserted { TerminalTabStore.shared.requestRestore(selection) }
+      } else {
+        closeTerminalDrawer(selection)
+      }
     }
   }
   var showDiff = false
   var inspectorTab: InspectorTab = .diff
   /// Wide viewer mode: the inspector claims much more width (for reading rendered documents).
   var inspectorWide = false
-  var showPalette = false
+  enum PaletteScope { case all, files }
+  var paletteScope: PaletteScope?
+  var showPalette: Bool {
+    get { paletteScope != nil }
+    set { paletteScope = newValue ? .all : nil }
+  }
+
+  func togglePalette(_ scope: PaletteScope) {
+    if !showPalette { showMainWindow() }
+    paletteScope = paletteScope == scope ? nil : scope
+  }
   /// Presents the Cross-Agent Subagents setup flow (first-run or reopened from Settings / ⌘K).
   var showSubagentSetup = false
   /// The "Set Up Walrus" checklist of tools the app needs on this Mac (`SetupSheet`).
@@ -1583,7 +1600,7 @@ final class AppModel {
     }
     if closeInEditor() { return }
     if let thread = DrawerFocusMarker.focusedDrawer(in: main), terminalThreads.contains(thread) {
-      terminalThreads.remove(thread)
+      closeTerminalDrawer(thread)
       return
     }
     guard showingWorkspace, workspace.threadIDs.count > 1 else {
@@ -1608,7 +1625,7 @@ final class AppModel {
     spaces.remove(thread: thread) {
       project(for: thread).flatMap { mostRecentThread(in: $0)?.id }
     }
-    terminalThreads.remove(thread.id)
+    closeTerminalDrawer(thread.id)
     if let index = projects.firstIndex(where: { $0.id == thread.projectID }) {
       projects[index].threadOrder?.removeAll { $0 == thread.id }
     }
@@ -1818,6 +1835,11 @@ final class AppModel {
   /// first probe finishes, every enabled agent counts so pickers never start empty.
   var availableAgents: [AgentSpec] {
     config.availableAgents { installedAgentIDs?.contains($0.id) ?? true }
+  }
+
+  func previewFiles(_ files: [String], in cwd: String) {
+    guard Snapshots.isIsolatedRun else { return }
+    fileIndex[cwd] = files
   }
 
   /// Snapshot-only: pretend these agents are installed.
@@ -2532,13 +2554,13 @@ final class AppModel {
     githubCache.flush()
     subagentCoordinator.flushCatalog()
     ScratchStore.shared.flush()
+    TerminalTabStore.shared.flush()
   }
 
   // MARK: - Terminals
 
-  func terminalSessionName(_ thread: ThreadInfo, tabIndex: Int = 0) -> String {
-    let base = Tmux.threadSessionName(thread.id)
-    return tabIndex == 0 ? base : "\(base)-\(tabIndex)"
+  func terminalSessionName(_ thread: ThreadInfo) -> String {
+    Tmux.threadSessionName(thread.id)
   }
 
   // MARK: In-app notification feed
@@ -2568,7 +2590,7 @@ final class AppModel {
   func open(_ n: AppNotification) {
     markNotificationRead(n.id)
     if let t = n.threadID, isAvailable(t) {
-      select(t)
+      openNotification(thread: t, session: n.sessionID)
     } else if let u = n.url, let url = URL(string: u) {
       NSWorkspace.shared.open(url)
     } else {

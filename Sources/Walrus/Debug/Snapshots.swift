@@ -343,9 +343,16 @@ enum ShellSnapshots: SnapshotArea {
       }
     }
 
+    previewModel.previewFiles(["README.md", "Sources/App.swift", "Tests/AppTests.swift"], in: t1.cwd)
     pr.shot("palette", CGSize(width: 720, height: 520)) {
       CommandPalette()
     }
+
+    previewModel.paletteScope = .files
+    pr.shot("palette-files", CGSize(width: 720, height: 520)) {
+      CommandPalette()
+    }
+    previewModel.showPalette = false
 
     pr.shot("new-thread", CGSize(width: 530, height: 580)) {
       NewThreadSheet(
