@@ -17,6 +17,8 @@ struct ComposerSuggestions: View {
   let cwd: String
   let text: String
   let commands: [SessionChoice]
+  /// The agent will work on another device, where the files of `cwd` may be missing or different.
+  var elsewhere = false
   let editor: ComposerEditorSync
   let focused: Bool
   let apply: (String) -> Void
@@ -40,7 +42,7 @@ struct ComposerSuggestions: View {
 
   private var mentionQuery: (range: NSRange, query: String)? {
     // The files of a chat on a device are there, and none here are its project's.
-    RemoteAnchor.isAnchor(cwd) ? nil : Mentions.active(in: text, cursor: cursor)
+    elsewhere || RemoteAnchor.isAnchor(cwd) ? nil : Mentions.active(in: text, cursor: cursor)
   }
 
   private var fileSearch: FileSearch? {

@@ -186,6 +186,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
         fingerprint: "SHA256:" + String(repeating: "k3Fq", count: 10) + "abc",
         prompt: "The authenticity of host 'build.example.com (203.0.113.7)' can't be established.")).padding(15)
     }
+    checkSuggestions(m, project: project, copy: copy, here: here)
     renderMachines(m, pr, git: git, project: project, copy: copy, device: device, there: there, here: here)
 
     m.config.remoteDevicesEnabled = false
@@ -197,6 +198,37 @@ enum RemoteProjectSnapshots: SnapshotArea {
     m.removeCopy(copy, from: project)
     check(m.unavailableAgentMessage(for: there) != nil && m.deviceName(there) == "a removed device", "an unlinked copy's chats don't start")
     m.config.unifiedByDefault = false
+  }
+
+  /// Tab in a new chat completes this Mac's files and a local chat's commands, unless the chat
+  /// will run on a device.
+  private static func checkSuggestions(_ m: AppModel, project: Project, copy: RemoteCopy, here: ThreadInfo) {
+    m.previewFiles(["Notes/private.txt"], in: project.path)
+    m.session(for: here, cachedItems: []).commands = [SessionChoice(id: "mac", name: "mac-only")]
+    for target in [nil, copy.id] {
+      for (typed, completed) in [("@priv", "@Notes/private.txt "), ("/mac", "/mac-only ")] {
+        m.newChatDrafts[project.id] = nil
+        let size = CGSize(width: 800, height: 500)
+        let window = Snapshots.hiddenWindow(
+          NSHostingView(rootView: NewChatView(project: project, previewOffers: [], previewAgent: "claude", previewIsRepository: true, previewCopy: target)
+            .environment(m).frame(width: size.width, height: size.height)), size: size)
+        Snapshots.spin(0.4)
+        if let tv = window.contentView?.firstDescendant(of: ComposerNSTextView.self) {
+          tv.insertText(typed, replacementRange: tv.selectedRange())
+          Snapshots.spin(0.4)
+          if let tab = Snapshots.keyDown("\t", code: 48, [], in: window) { tv.keyDown(with: tab) }
+          Snapshots.spin(0.3)
+          let text = m.newChatDrafts[project.id] ?? ""
+          check(target == nil ? text == completed : text.trimmingCharacters(in: .whitespaces) == typed,
+            "\(typed) in a new chat \(target == nil ? "here is completed" : "on a device isn't"): \(text)")
+        } else {
+          check(false, "a new chat has a text box")
+        }
+        window.contentView = nil
+        window.close()
+      }
+    }
+    m.newChatDrafts.removeAll()
   }
 
   /// Every surface that shows a task says which machine it is on, and says nothing for this Mac.

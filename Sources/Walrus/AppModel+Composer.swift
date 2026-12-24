@@ -88,6 +88,7 @@ extension AppModel {
     drafts[id] = nil
     setComposerAttachments(nil, for: id)
     draftRestores[id, default: 0] += 1
+    session.submissionNotice = nil
     if let submission {
       session.send(text, attachments: attachments, submission: submission)
     } else {
