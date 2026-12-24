@@ -68,7 +68,7 @@ struct CodeMapView: View {
       mapFocused = true
     } else if model.shown.focus == nil, model.selected != nil {
       model.selected = nil
-    } else if model.trail.count > 1 {
+    } else if model.place != .root {
       model.up()
     } else {
       appModel.closeGitGraph()

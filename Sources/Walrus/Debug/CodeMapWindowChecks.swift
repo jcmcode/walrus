@@ -316,7 +316,7 @@ enum CodeMapWindowChecks {
   }
 
   /// The rail's Map button.
-  private static func railMap(_ size: CGSize) -> CGPoint { CGPoint(x: size.width - 30, y: 207) }
+  private static func railMap(_ size: CGSize) -> CGPoint { CGPoint(x: size.width - 30, y: 253) }
   private static let toolsButton = CGPoint(x: 1379, y: 20)
 
   private static func field(in view: NSView, _ placeholder: String) -> NSTextField? {

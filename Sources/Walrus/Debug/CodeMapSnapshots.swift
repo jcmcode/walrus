@@ -101,6 +101,16 @@ enum CodeMapSnapshots: SnapshotArea {
     check("out to the project", walk.place == .root && walk.selected != nil)
     walk.back()
     check("back to the area", walk.trail.count == 2)
+    // A big map's screens are worked out in the background. The user can be a step ahead of them.
+    let slow = CodeMapModel(cwd: cwd, map: map)
+    slow.mostAtOnce = 0
+    slow.go(to: .file("Sources/WalrusCore/Git/GitSync.swift"))
+    slow.up()
+    let area = slow.place
+    let deadline = Date().addingTimeInterval(20)
+    while slow.trail.last != area, Date() < deadline { Snapshots.spin(0.05) }
+    check("in and straight out again before the screen is ready", area == .area("Sources/WalrusCore/Git", loose: false)
+      && slow.trail.last == area && slow.selectedNode?.title == "GitSync.swift")
     walk.selected = nil
     walk.move(.right)
     walk.move(.right)

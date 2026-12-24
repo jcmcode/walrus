@@ -90,7 +90,7 @@ final class CodeMapModel {
 
   nonisolated static let mostSource = 400
   /// Past this many links, working out a screen can take long enough to feel.
-  private static let mostAtOnce = 60_000
+  var mostAtOnce = 200_000
 
   init(cwd: String) { self.cwd = cwd }
 
@@ -166,10 +166,11 @@ final class CodeMapModel {
 
   /// Out one level, with the box just left selected, so going in and out keeps its bearings.
   func up() {
-    guard trail.count > 1 else { return }
-    let from = place
+    guard let map, place != .root else { return }
+    // Not from `trail`, which is the last screen's while a big map's next one is worked out.
+    let from = place, trail = trail.last == place ? trail : map.trail(to: place, outline, tests: tests)
     history.append(from)
-    move(to: trail[trail.count - 2], selecting: from)
+    move(to: trail.count > 1 ? trail[trail.count - 2] : .root, selecting: from)
   }
 
   func toggleAll() {
@@ -190,7 +191,7 @@ final class CodeMapModel {
   private func arrange(selecting: CodeMapPlace? = nil) {
     arranging?.cancel()
     guard let map else { return }
-    guard map.links.count > Self.mostAtOnce else {
+    guard map.links.count > mostAtOnce else {
       return arrived(Shown(map, outline, place, cwd: cwd, readAt: readAt, tests: tests, all: showsAll), selecting: selecting)
     }
     let place = place, cwd = cwd, tests = tests, all = showsAll, outline = outline, readAt = readAt
@@ -236,7 +237,7 @@ final class CodeMapModel {
       matches = []
       return
     }
-    guard map.symbols.count > Self.mostAtOnce / 4 else {
+    guard map.symbols.count > mostAtOnce / 4 else {
       matches = map.matches(query)
       return
     }
