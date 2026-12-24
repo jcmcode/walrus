@@ -304,15 +304,10 @@ extension AppModel {
     return dock
   }
 
-  /// The workspace (not GitHub, a graph or a board) shows the panel.
-  private func revealWorkspace() {
-    leaveBoards()
-  }
-
   private func present(_ dock: MarkdownDock, focus: Bool = true) {
     columnPeek = false
     terminalFilled = false
-    revealWorkspace()
+    leaveBoards()
     if focus { dock.takeKeyboard() }
     guard !dock.visible else { return }
     withAnimation(Self.markdownAnimation) { dock.visible = true }
@@ -589,9 +584,6 @@ extension AppModel {
   /// Drop what is remembered for checkouts no thread or project has any more, and for `removed`,
   /// a worktree that was just taken off disk. One still on screen goes with its next cleanup.
   func forgetCheckouts(removed: String? = nil) {
-    if let removed {
-      for dock in markdownDocks.values where dock.checkout == removed { dock.checkout = nil }
-    }
     let known = Set(threads.map(\.cwd) + projects.map(\.path) + markdownDocks.values.flatMap(\.visitedCheckouts))
     func gone(_ cwd: String) -> Bool {
       !known.contains(cwd) || removed.map { cwd == $0 || cwd.hasPrefix($0 + "/") } == true
@@ -757,22 +749,27 @@ extension AppModel {
     discard.hasDestructiveAction = true
     switch alert.runModal() {
     case .alertFirstButtonReturn:
-      for doc in dirty {
-        var saved = false
-        // No window: the panel runs modally, so `done` is called before this returns.
-        MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
-        if !saved {
-          reveal(doc)
-          return false
-        }
-      }
-      return true
+      return saveDirty(dirty)
     case .alertThirdButtonReturn:
       return true
     default:
       if let first = dirty.first { reveal(first) }
       return false
     }
+  }
+
+  /// Saves `dirty` synchronously with no window (the panel runs modally). Reveals the first
+  /// document that fails or is cancelled and returns false.
+  private func saveDirty(_ dirty: [MarkdownDocument]) -> Bool {
+    for doc in dirty {
+      var saved = false
+      MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
+      if !saved {
+        reveal(doc)
+        return false
+      }
+    }
+    return true
   }
 
   /// Show the panel (and project) holding `doc`.
@@ -799,16 +796,7 @@ extension AppModel {
       alert.addButton(withTitle: "Save")
       let discard = alert.addButton(withTitle: "Don't Save")
       discard.hasDestructiveAction = true
-      if alert.runModal() == .alertFirstButtonReturn {
-        for doc in dirty {
-          var saved = false
-          MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
-          if !saved {
-            reveal(doc)
-            return false
-          }
-        }
-      }
+      if alert.runModal() == .alertFirstButtonReturn, !saveDirty(dirty) { return false }
     }
     markdownDocks[project] = nil
     for doc in dock.docs { doc.close() }

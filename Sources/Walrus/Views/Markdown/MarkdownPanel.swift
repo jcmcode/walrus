@@ -73,7 +73,6 @@ private struct WorkspaceCoveredKey: EnvironmentKey {
 /// The editor panel: its panes, or in too small an area the one in use, and the edge it shares
 /// with the chat.
 struct MarkdownPanel: View {
-  @Environment(AppModel.self) private var model
   let dock: MarkdownDock
   let mode: MarkdownDockGeometry.Mode
   let width: CGFloat
@@ -251,11 +250,7 @@ struct MarkdownTabBar: View {
         EditorPaneCommands(dock: dock, pane: pane.id)
       }
     } label: {
-      Image(systemName: "plus")
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      markdownBarIcon("plus")
     }
     .menuStyle(.button).buttonStyle(.plain)
     .menuIndicator(.hidden)
@@ -266,11 +261,7 @@ struct MarkdownTabBar: View {
 
   private var splitMenu: some View {
     Menu { EditorPaneCommands(dock: dock, pane: pane.id) } label: {
-      Image(systemName: "rectangle.split.2x1")
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      markdownBarIcon("rectangle.split.2x1")
     }
     .menuStyle(.button).buttonStyle(.plain)
     .menuIndicator(.hidden)
@@ -283,11 +274,7 @@ struct MarkdownTabBar: View {
     _ symbol: String, help: String, keys: String? = nil, action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      markdownBarIcon(symbol)
     }
     .buttonStyle(.plain)
     .help(keys.map { "\(help) (\($0))" } ?? help)
@@ -753,17 +740,21 @@ private struct MarkdownToolbar: View {
         Button("Reload from Disk", action: reload)
       }
     } label: {
-      Image(systemName: "ellipsis")
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      markdownBarIcon("ellipsis")
     }
     .menuStyle(.borderlessButton)
     .menuIndicator(.hidden)
     .fixedSize()
     .help("More")
   }
+}
+
+private func markdownBarIcon(_ symbol: String) -> some View {
+  Image(systemName: symbol)
+    .font(.system(size: 10.5, weight: .semibold))
+    .foregroundStyle(Theme.textMuted)
+    .frame(width: 22, height: 20)
+    .contentShape(Rectangle())
 }
 
 extension MarkdownDocument {

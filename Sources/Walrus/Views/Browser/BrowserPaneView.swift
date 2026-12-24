@@ -7,7 +7,6 @@ import WebKit
 /// An agent's Walrus browser docked in the workspace: the live page, what the agent is doing
 /// to it, and controls to navigate, take over (pausing the agent's actions) or close it.
 struct BrowserPaneView: View {
-  @Environment(AppModel.self) private var model
   let page: BrowserPage
   let context: ScratchContext
   /// Design snapshots can't capture a live WKWebView, so they show a rendered image instead.
@@ -27,15 +26,16 @@ struct BrowserPaneView: View {
         }
       Hairline()
       ZStack(alignment: .top) {
-        if let preview = preview ?? Self.snapshotPreviews[page.id] {
+        let shownPreview = preview ?? Self.snapshotPreviews[page.id]
+        if let shownPreview {
           // An overlay so the image can never size the pane; an empty web view is white too.
-          Color.white.overlay(alignment: .top) { Image(nsImage: preview).resizable().aspectRatio(contentMode: .fit) }
+          Color.white.overlay(alignment: .top) { Image(nsImage: shownPreview).resizable().aspectRatio(contentMode: .fit) }
             .clipped()
         } else {
           WebViewHost(webView: page.webView)
         }
         BrowserActionOverlay(highlight: page.actionHighlight)
-        if page.url == nil && !page.isLoading && preview == nil && Self.snapshotPreviews[page.id] == nil {
+        if page.url == nil && !page.isLoading && shownPreview == nil {
           VStack(spacing: 6) {
             Image(systemName: "globe").font(.system(size: 22, weight: .light)).foregroundStyle(Theme.textFaint)
             Text("Type an address above, or ask the agent to open a page")
