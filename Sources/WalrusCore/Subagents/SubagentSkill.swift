@@ -142,8 +142,8 @@ public enum SubagentSkill {
   /// Stage a Claude Code plugin dir (`--plugin-dir <url>`) containing `.claude-plugin/plugin.json`,
   /// `.mcp.json`, and `skills/walrus-subagents/SKILL.md`.
   public static func stageClaudePlugin(
-    threadID: UUID, socketPath: String, token: String, helperExecutable: String,
-    baseDir: URL
+    threadID: UUID, socketPath: String, token: String?, helperExecutable: String,
+    baseDir: URL, entries: [String: JSON] = [:]
   ) throws -> URL {
     let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
     let pluginDir = sessionDir.appendingPathComponent("claude-plugin")
@@ -161,17 +161,21 @@ public enum SubagentSkill {
     ]
     try writeSecretFile(manifest.pretty, to: manifestDir.appendingPathComponent("plugin.json"), secret: false)
 
-    let mcpConfig = mcpServersFile(socketPath: socketPath, token: token, helperExecutable: helperExecutable)
+    let mcpConfig = mcpServersFile(socketPath: socketPath, token: token, helperExecutable: helperExecutable, entries: entries)
     try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent(".mcp.json"), secret: true)
-    try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
+    if token != nil {
+      try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
+    } else {
+      try? fm.removeItem(at: skillDir.appendingPathComponent("SKILL.md"))
+    }
     return pluginDir
   }
 
   /// Stage an Antigravity (`agy --add-dir <url>`) workspace overlay containing
   /// `.agents/plugins/walrus/{plugin.json, mcp_config.json, skills/walrus-subagents/SKILL.md}`.
   public static func stageAgyPlugin(
-    threadID: UUID, socketPath: String, token: String, helperExecutable: String,
-    baseDir: URL
+    threadID: UUID, socketPath: String, token: String?, helperExecutable: String,
+    baseDir: URL, entries: [String: JSON] = [:]
   ) throws -> URL {
     let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
     let rootDir = sessionDir.appendingPathComponent("agy-workspace")
@@ -184,38 +188,52 @@ public enum SubagentSkill {
     let manifest: JSON = ["name": "walrus"]
     try writeSecretFile(manifest.pretty, to: pluginDir.appendingPathComponent("plugin.json"), secret: false)
 
-    let mcpConfig = mcpServersFile(socketPath: socketPath, token: token, helperExecutable: helperExecutable)
+    let mcpConfig = mcpServersFile(socketPath: socketPath, token: token, helperExecutable: helperExecutable, entries: entries)
     try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent("mcp_config.json"), secret: true)
-    try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
+    if token != nil {
+      try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
+    } else {
+      try? fm.removeItem(at: skillDir.appendingPathComponent("SKILL.md"))
+    }
     return rootDir
   }
 
   /// The `mcpServers` file both plugin layouts use; it carries the token, so it's written `0600`.
-  private static func mcpServersFile(socketPath: String, token: String, helperExecutable: String) -> JSON {
-    [
-      "mcpServers": [
-        "walrus": [
-          "command": .string(helperExecutable),
-          "args": [],
-          "env": [
-            "WALRUS_BRIDGE_SOCK": .string(socketPath),
-            "WALRUS_BRIDGE_TOKEN": .string(token),
-          ],
-        ]
+  private static func mcpServersFile(
+    socketPath: String, token: String?, helperExecutable: String, entries: [String: JSON]
+  ) -> JSON {
+    var servers = entries
+    if let token {
+      servers["walrus"] = [
+        "command": .string(helperExecutable), "args": [],
+        "env": ["WALRUS_BRIDGE_SOCK": .string(socketPath), "WALRUS_BRIDGE_TOKEN": .string(token)],
       ]
-    ]
+    }
+    return ["mcpServers": .object(servers)]
   }
 
-  /// Codex `-c` TOML override pairs injecting the `walrus` stdio MCP server per session.
-  public static func codexConfigFlags(
-    socketPath: String, token: String, helperExecutable: String
-  ) -> [String] {
-    [
-      "-c", "mcp_servers.walrus.command=\(tomlString(helperExecutable))",
-      "-c", "mcp_servers.walrus.args=[]",
-      "-c",
-      "mcp_servers.walrus.env={WALRUS_BRIDGE_SOCK=\(tomlString(socketPath)),WALRUS_BRIDGE_TOKEN=\(tomlString(token))}",
-    ]
+  /// Codex exposes every -c override in ps. Give it only paths and IDs,
+  /// including for Walrus's own per-thread bridge credential.
+  package static func codexConfigFlags(
+    threadID: UUID, socketPath: String, token: String?, helperExecutable: String,
+    baseDir: URL, servers: [SharedMCPServer]
+  ) throws -> [String] {
+    var flags: [String] = []
+    func add(_ name: String, _ args: [String]) {
+      let prefix = "mcp_servers.\(name)."
+      flags += ["-c", prefix + "command=" + tomlString(helperExecutable),
+        "-c", prefix + "args=[" + args.map(tomlString).joined(separator: ",") + "]"]
+    }
+    if let token {
+      let dir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
+      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      let file = dir.appendingPathComponent("codex-bridge.json")
+      let env: JSON = ["WALRUS_BRIDGE_SOCK": .string(socketPath), "WALRUS_BRIDGE_TOKEN": .string(token)]
+      try writeSecretFile(env.compact, to: file, secret: true)
+      add("walrus", ["--codex-bridge", file.path])
+    }
+    for server in servers { add(server.name, server.helperArgs()) }
+    return flags
   }
 
   public static func cleanupStagedSession(threadID: UUID, baseDir: URL) {

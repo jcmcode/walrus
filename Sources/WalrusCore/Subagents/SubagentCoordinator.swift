@@ -210,12 +210,45 @@ public final class SubagentCoordinator {
     return candidates.first(where: FileManager.default.isExecutableFile(atPath:)) ?? Shell.which("walrus-mcp")
   }
 
-  /// Build ACP `mcpServers` entries for `thread`, or `[]` when it gets no walrus tools or the bridge is stopped.
+  /// Explicitly opt in only the app and a compatible session host. Smoke tests,
+  /// catalog lookups and isolated runs have no access to the user's servers.
+  package var sharedMCP: SharedMCPStore?
+
+  package func attachMCP(to session: ThreadSession) {
+    session.mcpServersProvider = { [weak self, weak session] in
+      guard let self, let session else { return [] }
+      return self.mcpServers(for: session.thread, capabilities: session.mcpCapabilities) {
+        session.mcpLaunch = $0
+      }
+    }
+  }
+
+  /// Walrus tools are optional, including when the bridge failed to start.
   public func mcpServers(for thread: ThreadInfo) -> [JSON] {
-    guard let host, bridge.isRunning, offersTools(to: thread, config: host.config),
-      let helper = resolvedHelperPath
-    else { return [] }
-    return [bridge.mcpServerConfig(for: thread.id, depth: thread.subagentDepth ?? 0, helperExecutable: helper)]
+    mcpServers(for: thread, capabilities: nil) { _ in }
+  }
+
+  package func mcpServers(for thread: ThreadInfo, capabilities: JSON?, report: (MCPLaunch) -> Void) -> [JSON] {
+    guard !thread.isHidden else { return [] }
+    let servers = try? sharedMCP?.load().filter { $0.applies(to: thread) }
+    let helper = resolvedHelperPath
+    var result: [JSON] = []
+    if let host, bridge.isRunning, offersTools(to: thread, config: host.config), let helper {
+      result.append(bridge.mcpServerConfig(for: thread.id, depth: thread.subagentDepth ?? 0, helperExecutable: helper))
+    }
+    var launch = MCPLaunch(ids: [], unsupported: [], unavailable: sharedMCP != nil && servers == nil)
+    for server in servers ?? [] {
+      launch.ids.append(server.id)
+      if server.isHTTP && capabilities?["http"]?.bool != true {
+        launch.unsupported.append(server.name)
+      } else if let helper {
+        result.append(server.entry(helper: helper, acp: true))
+      } else {
+        launch.unavailable = true
+      }
+    }
+    report(launch)
+    return result
   }
 
   /// The subagent tools: on in Settings, allowed for this agent, and below the nesting limit.
@@ -247,34 +280,40 @@ public final class SubagentCoordinator {
   /// Augment a Terminal UI launch command (`claude`, `codex`, `agy`) with per-session
   /// Walrus MCP + `walrus-subagents` skill injection without touching global agent configs.
   public func tuiLaunchCommand(baseCommand: String, spec: AgentSpec, thread: ThreadInfo) -> String {
-    guard let host, bridge.isRunning, offersTools(to: thread, config: host.config),
-      let helper = resolvedHelperPath, let cliKind = Self.detectCLIKind(baseCommand: baseCommand, spec: spec)
-    else { return baseCommand }
-
-    let token = bridge.register(threadID: thread.id, depth: thread.subagentDepth ?? 0)
+    guard !thread.isHidden, let helper = resolvedHelperPath,
+      let cliKind = Self.detectCLIKind(baseCommand: baseCommand, spec: spec) else { return baseCommand }
+    let servers = (try? sharedMCP?.load().filter { $0.applies(to: thread) }) ?? []
+    let tools = bridge.isRunning && host.map { offersTools(to: thread, config: $0.config) } == true
+    guard tools || !servers.isEmpty else { return baseCommand }
+    let token = tools ? bridge.register(threadID: thread.id, depth: thread.subagentDepth ?? 0) : nil
+    let entries = Dictionary(uniqueKeysWithValues: servers.map { ($0.name, $0.entry(helper: helper, acp: false)) })
     switch cliKind {
     case .claude:
       guard
         let pluginDir = try? SubagentSkill.stageClaudePlugin(
           threadID: thread.id, socketPath: bridge.socketPath, token: token,
-          helperExecutable: helper, baseDir: stagingBaseDir)
+          helperExecutable: helper, baseDir: stagingBaseDir, entries: entries)
       else { return baseCommand }
       return Self.insertAfterFirstToken("--plugin-dir " + Shell.quote(pluginDir.path), in: baseCommand)
 
     case .codex:
-      let flags = SubagentSkill.codexConfigFlags(
-        socketPath: bridge.socketPath, token: token, helperExecutable: helper
-      ).map(Shell.quote).joined(separator: " ")
-      return Self.insertAfterFirstToken(flags, in: baseCommand)
+      guard let flags = try? SubagentSkill.codexConfigFlags(
+        threadID: thread.id, socketPath: bridge.socketPath, token: token, helperExecutable: helper,
+        baseDir: stagingBaseDir, servers: servers) else { return baseCommand }
+      return Self.insertAfterFirstToken(flags.map(Shell.quote).joined(separator: " "), in: baseCommand)
 
     case .agy:
       guard
         let rootDir = try? SubagentSkill.stageAgyPlugin(
           threadID: thread.id, socketPath: bridge.socketPath, token: token,
-          helperExecutable: helper, baseDir: stagingBaseDir)
+          helperExecutable: helper, baseDir: stagingBaseDir, entries: entries)
       else { return baseCommand }
       return Self.insertAfterFirstToken("--add-dir " + Shell.quote(rootDir.path), in: baseCommand)
     }
+  }
+
+  package nonisolated static func supportsTerminalMCP(_ spec: AgentSpec) -> Bool {
+    detectCLIKind(baseCommand: spec.tuiCommand ?? spec.id, spec: spec) != nil
   }
 
   private enum CLIKind: String { case claude, codex, agy }

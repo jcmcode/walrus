@@ -112,6 +112,8 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   case worktreeControl
   /// Host: understands `host/lookUpOptions`.
   case optionsLookup
+  /// Host reads mcp-servers.json locally on each Chat and Terminal UI launch.
+  case sharedMCP
 
   package static let all = allCases.map(\.rawValue)
 }

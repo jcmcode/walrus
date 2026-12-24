@@ -175,6 +175,20 @@ signal(SIGPIPE, SIG_IGN)
 // Bundle creation and installation run before an agent session or its bridge exists.
 do {
   let args = Array(CommandLine.arguments.dropFirst())
+  if args.count == 2, args[0] == "--shared-mcp" {
+    guard let id = UUID(uuidString: args[1]),
+      let servers = try? SharedMCPStore(directory: Paths.supportDir).load(),
+      let server = servers.first(where: { $0.id == id }) else { exit(1) }
+    if !server.isHTTP { try server.execute() }
+    runHTTPServer(server)
+  }
+  if args.count == 2, args[0] == "--codex-bridge" {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: args[1])),
+      let env = try? JSON.parse(data), let socket = env["WALRUS_BRIDGE_SOCK"]?.string,
+      let token = env["WALRUS_BRIDGE_TOKEN"]?.string else { exit(1) }
+    setenv("WALRUS_BRIDGE_SOCK", socket, 1)
+    setenv("WALRUS_BRIDGE_TOKEN", token, 1)
+  }
   if args.count == 2, args[0] == "--prepare-update" {
     try prepareInstalledAppForUpdate(at: args[1])
     exit(0)
@@ -363,3 +377,32 @@ while true {
 
 _ = inFlight.wait(timeout: .now() + 2)
 client.close()
+
+/// Keep private headers inside this process even for adapters that put their
+/// entire MCP configuration in argv. EOF from the agent ends outstanding calls.
+private func runHTTPServer(_ server: SharedMCPServer) -> Never {
+  let http = MCPHTTP(server)
+  DispatchQueue.global().async {
+    while let line = readLine() {
+      guard let message = try? JSON.parse(line) else { continue }
+      let ready = DispatchSemaphore(value: 0)
+      Task {
+        defer { ready.signal() }
+        do {
+          let response = try await http.post(message) { event in
+            if let parsed = RPCMessage.parse(event) { writeMessage(parsed) }
+          }
+          if let response, let parsed = RPCMessage.parse(response) { writeMessage(parsed) }
+        } catch {
+          if let id = RPCID(message["id"]) {
+            writeMessage(.response(id: id, result: nil, error: RPCError(code: -32603, message: "MCP HTTP request failed.")))
+          }
+        }
+      }
+      if message["method"] == "notifications/initialized" { ready.wait() }
+    }
+    http.close()
+    exit(0)
+  }
+  dispatchMain()
+}
