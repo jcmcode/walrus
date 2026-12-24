@@ -124,6 +124,7 @@ runSuites([
   ("acp.rpc", acpRPCTests),
   ("acp.connection", acpConnectionTests),
   ("acp.fs", acpClientFSTests),
+  ("acp.cursor-trust", cursorTrustTests),
   ("acp.reducer", acpReducerTests),
   ("acp.streaming", acpStreamingTests),
   ("acp.streaming.subagents", acpStreamingSubagentTests),
