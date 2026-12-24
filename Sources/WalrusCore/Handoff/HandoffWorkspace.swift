@@ -45,9 +45,9 @@ public struct HandoffWorkspace: Sendable {
 
   /// Drop a worktree this prepare created, using git's pristine-checkout check.
   /// An inherited folder has nothing to undo.
-  public func rollback() throws {
+  package func rollback(skills: SkillStore? = nil) throws {
     guard let created else { return }
-    if case .failure(let error) = Git.discardUnusedWorktree(created) { throw error }
+    if case .failure(let error) = Git.discardUnusedWorktree(created, skills: skills) { throw error }
   }
 
   /// The files already on disk. The branch is the one checked out there.

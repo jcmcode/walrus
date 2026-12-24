@@ -117,6 +117,9 @@ final class SessionHost: SubagentHost {
     if features.contains(SessionHostFeature.sharedMCP.rawValue) {
       coordinator.sharedMCP = SharedMCPStore(directory: dir)
     }
+    if features.contains(SessionHostFeature.projectSkills.rawValue) {
+      coordinator.skillStore = SkillStore(directory: dir)
+    }
     control = boot.endpoint.server()
     control.register(threadID: boot.endpoint.id, depth: 0)
     control.register(threadID: SessionHostEndpoint.installer, depth: 0)
@@ -274,6 +277,7 @@ final class SessionHost: SubagentHost {
   private func configure(_ s: ThreadSession) {
     let t = s.thread
     s.updateSpec(resolvedSpec(t.agent))
+    s.projectSkills = coordinator.skillStore.flatMap { store in projects[t.projectID].map { (store, $0) } }
     s.configurePermissions(config: config, projectPath: projects[t.projectID]?.path)
   }
 

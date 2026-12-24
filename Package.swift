@@ -11,12 +11,13 @@ let package = Package(
     .executable(name: "walrus-tests", targets: ["WalrusTests"]),
   ],
   dependencies: [
+    .package(url: "https://github.com/jpsim/Yams.git", from: "6.4.1"),
     .package(url: "https://github.com/Lakr233/libghostty-spm", from: "2.2.2026113001"),
     .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.6.0"),
   ],
   targets: [
     // UI-free logic: ACP client, store, config, git, tmux, usage. Unit-tested.
-    .target(name: "WalrusCore", swiftSettings: [.swiftLanguageMode(.v5)]),
+    .target(name: "WalrusCore", dependencies: ["Yams"], swiftSettings: [.swiftLanguageMode(.v5)]),
     // The built-in browser's WebKit engine (`browser_*` tools), shared by the app and acp-smoke.
     .target(name: "WalrusBrowser", dependencies: ["WalrusCore"], swiftSettings: [.swiftLanguageMode(.v5)]),
     // The SwiftUI app.

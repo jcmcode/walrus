@@ -133,7 +133,8 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   /// is checked against the folder actually opened: a worktree moved since, its old path now
   /// a link or a new folder, gets nothing (`Report.folderReplaced`).
   public func apply(
-    from source: String, to destination: String, folder: FreshWorktrees.Folder? = nil, cancelled: () -> Bool = { false }
+    from source: String, to destination: String, folder: FreshWorktrees.Folder? = nil,
+    excluding: [String] = [], cancelled: () -> Bool = { false }
   ) -> Report {
     var report = Report()
     let entries = normalized.copy
@@ -145,7 +146,7 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     guard src != dst else { return report }
     let trees = Trees(
       src: open(src, O_RDONLY | O_DIRECTORY | O_CLOEXEC), srcPath: src,
-      dst: open(dst, O_RDONLY | O_DIRECTORY | O_CLOEXEC), dstPath: dst)
+      dst: open(dst, O_RDONLY | O_DIRECTORY | O_CLOEXEC), dstPath: dst, excluding: excluding)
     defer {
       if trees.src >= 0 { close(trees.src) }
       if trees.dst >= 0 { close(trees.dst) }
@@ -239,6 +240,11 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     let srcPath: String
     let dst: Int32
     let dstPath: String
+    let excluding: [String]
+
+    func skip(_ rel: String) -> Bool {
+      excluding.contains { rel == $0 || rel.hasPrefix($0 + "/") }
+    }
   }
 
   private enum WalkError: Error {
@@ -348,6 +354,7 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   private static func copy(
     relative rel: String, trees: Trees, budget: inout Int, cancelled: () -> Bool, into report: inout Report
   ) {
+    if trees.skip(rel) { return }
     let place: Place
     switch walk(root: trees.src, rootPath: trees.srcPath, rel, create: false, followLast: true) {
     case .success(let found): place = found
@@ -410,6 +417,7 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
     for name in names.sorted() {
       guard budget > 0, !cancelled() else { return }
       let childRel = rel + "/" + name
+      if trees.skip(childRel) { continue }
       var st = stat()
       guard fstatat(folder, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
       switch st.st_mode & S_IFMT {
@@ -749,9 +757,9 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
   /// `folder` is the claimed worktree's identity; both the copy and the command check it.
   public func run(
     from source: String, to worktree: String, folder: FreshWorktrees.Folder? = nil, session: String,
-    socket: String = Tmux.socket, confDir: URL? = nil, cancelled: () -> Bool = { false }
+    socket: String = Tmux.socket, confDir: URL? = nil, excluding: [String] = [], cancelled: () -> Bool = { false }
   ) -> (report: Report, command: CommandStart) {
-    var report = apply(from: source, to: worktree, folder: folder, cancelled: cancelled)
+    var report = apply(from: source, to: worktree, folder: folder, excluding: excluding, cancelled: cancelled)
     guard !cancelled(), !report.folderReplaced else { return (report, .none) }
     // With nothing to copy, the folder hasn't been looked at yet: a moved worktree gets no command.
     if let folder, normalized.copy.isEmpty, !Self.opens(worktree, as: folder) {
@@ -802,7 +810,7 @@ public enum WorktreeSetupRuns {
   public static func start(
     thread: UUID, setup: WorktreeSetup, from source: String, to worktree: String, folder: FreshWorktrees.Folder,
     session: String, socket: String = Tmux.socket, confDir: URL? = nil,
-    report: @escaping @Sendable (Update) async -> Void
+    skillDirectory: URL? = nil, report: @escaping @Sendable (Update) async -> Void
   ) {
     let run = Run()
     lock.lock()
@@ -811,10 +819,19 @@ public enum WorktreeSetupRuns {
     run.task = Task.detached(priority: .userInitiated) {
       defer { finished(thread, run) }
       let cancelled = { run.isCancelled }
+      var paths = [String]()
+      var notices = [String]()
+      if let skillDirectory, !setup.copy.isEmpty {
+        do { paths = try SkillStore(directory: skillDirectory).checkedPaths(in: source) }
+        catch {
+          paths = [".agents/skills", ".claude/skills"]
+          notices.append("Skipped skill folders because Walrus couldn’t verify its copies. " + error.localizedDescription)
+        }
+      }
       let done = setup.run(
         from: source, to: worktree, folder: folder, session: session, socket: socket, confDir: confDir,
-        cancelled: cancelled)
-      var failures = done.report.problems
+        excluding: paths, cancelled: cancelled)
+      var failures = notices + done.report.problems
       switch done.command {
       case .none: break
       case .failed(let why): failures.append(why)

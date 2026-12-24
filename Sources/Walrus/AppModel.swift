@@ -352,6 +352,7 @@ final class AppModel {
   /// Isolated runs get no providers so they never start a real agent.
   @ObservationIgnored let bankedResets = BankedResetStore(
     providers: Snapshots.isIsolatedRun ? [] : nil, hub: UsageHub.shared)
+  let projectSkills: ProjectSkills
   let sharedMCP: MCPSettings
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
   /// Isolated runs get an ephemeral bridge key, private socket path and temp staging dir:
@@ -910,6 +911,7 @@ final class AppModel {
     self.store = store
     messageSearch = MessageSearchStore(url: MessageIndex.url(beside: store.stateURL, isolated: Snapshots.isIsolatedRun))
     let stateDir = store.stateURL.deletingLastPathComponent()
+    projectSkills = ProjectSkills(directory: Snapshots.isIsolatedRun ? nil : stateDir)
     sharedMCP = MCPSettings(directory: Snapshots.isIsolatedRun ? nil : stateDir)
     if Snapshots.isIsolatedRun {
       usageMonitor = UsageMonitor(cacheDir: stateDir.appendingPathComponent("usage"), isolated: true)
@@ -951,6 +953,7 @@ final class AppModel {
     notifications = NotificationFeed.load(from: Self.notificationsURL(store))
     refreshStashedTerminals()  // `spaces`' didSet doesn't run in init
     subagentCoordinator.host = self
+    subagentCoordinator.skillStore = projectSkills.store
     subagentCoordinator.sharedMCP = sharedMCP.store
     subagentCoordinator.browser = browsers
     browsers.allowExternal = config.browserAllowExternal
@@ -975,6 +978,7 @@ final class AppModel {
           NSLog("walrus: could not install the global subagent skill: %@", error.localizedDescription)
         }
       }
+      projectSkills.start(self, complete: loaded.isComplete)
       startSessionHost()
       resolveSubmissions()
       syncSubagentBridge()
@@ -2027,6 +2031,7 @@ final class AppModel {
       self[session: thread.id] = s
       return s
     }
+    if let store = projectSkills.store, let project = project(for: thread) { s.projectSkills = (store, project) }
     subagentCoordinator.attachMCP(to: s)
     s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
@@ -2089,6 +2094,7 @@ final class AppModel {
     var p = Project(name: url.lastPathComponent, path: url.path)
     p.color = ProjectColors.next(for: projects)
     projects.append(p)
+    projectSkills.refresh()
     switchProject(p.id)
     persist()
     if githubPollingEnabled { refreshGitHub(p) }
@@ -2106,6 +2112,7 @@ final class AppModel {
     sharedMCP.forget(project.id)
     spaces.removeProject(project.id, order: projects.map(\.id))
     projects.removeAll { $0.id == project.id }
+    projectSkills.forget(project.id)
     if let next = activeProject, workspace.root == nil {
       spaces.activate(next.id, fallback: mostRecentThread(in: next)?.id)
     }
@@ -2507,6 +2514,7 @@ final class AppModel {
         if threadInfo(for: info.id) == nil {
           guard info.isSubagent, projects.contains(where: { $0.id == info.projectID }) else { return nil }
           threads.append(info)
+          if info.isWorktree { projectSkills.refresh() }
           persist()
         }
         // The host supplies every row on a first delivery.

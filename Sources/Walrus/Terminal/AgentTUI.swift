@@ -59,6 +59,9 @@ enum OpenInTerminal {
   /// Resolve the displayed command and its private bridge flags once, when a terminal launches.
   static func launchCommand(for session: ThreadSession, model: AppModel) async -> TerminalLaunch {
     let thread = session.thread, spec = session.spec
+    if let store = model.projectSkills.store, let project = model.project(for: thread) {
+      await store.prepareLaunch(thread, project: project)
+    }
     let prompt = AgentTUIState.shared.initialPrompt[thread.id]
     let base = await Task.detached(priority: .userInitiated) {
       command(for: thread, spec: spec, initialPrompt: prompt) { ClaudeSessions.exists(id: $0, cwd: $1) }
