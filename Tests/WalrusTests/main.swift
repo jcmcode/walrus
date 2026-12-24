@@ -382,6 +382,7 @@ runSuites([
   ("codemap.script", codeMapScriptTests),
   ("codemap.scope", codeMapScopeTests),
   ("codemap.outline", codeMapOutlineTests),
+  ("codemap.crowd", codeMapCrowdTests),
   ("codemap.widths", codeMapWidthsTests),
   ("codemap.broken", codeMapBrokenTests),
   ("codemap.files", codeMapFilesTests),
@@ -391,6 +392,7 @@ runSuites([
   ("codemap.keypaths", codeMapKeyPathTests),
   ("codemap.values", codeMapValueOrCallTests),
   ("codemap.settled", codeMapSettledTests),
+  ("codemap.inferred", codeMapInferredTests),
   ("codemap.live", codeMapLiveTests),
   ("subagent-branch-cleanup", subagentBranchCleanupTests),
 ])

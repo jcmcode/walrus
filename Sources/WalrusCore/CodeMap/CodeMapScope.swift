@@ -279,9 +279,9 @@ extension CodeMap {
 
   /// The boxes of a file or a part of one.
   func boxes(in place: CodeMapPlace, _ outline: CodeMapOutline) -> [CodeMapOutline.Content] {
-    if let part = part(at: place, outline) { return outline.boxes(in: part) }
+    if let part = part(at: place, outline), let file = files(at: place, tests: true).first { return outline.boxes(in: part, of: file) }
     guard case .file(let path) = place, let file = file(at: path) else { return [] }
-    return outline.files[file].map(outline.boxes(in:)) ?? boxed(in: file).map { .symbol($0) }
+    return outline.files[file].map { outline.boxes(in: $0, of: file) } ?? boxed(in: file).map { .symbol($0) }
   }
 
   private func item(_ content: CodeMapOutline.Content, in file: Int) -> Item {
@@ -304,9 +304,19 @@ extension CodeMap {
       case .section: ("section", nil, count)
       case .type(let n): (symbols[n].word, symbols[n].kind, "\(symbols[n].word) · \(count)")
       case .helpers: ("helpers", nil, "and \(part.symbols.count - 1) only it uses")
+      case .values: ("values", .value, "\(part.symbols.count) values")
+      case .together(let n): ("together", nil, others(than: n, in: part))
       }
       return Item(place: .part(file: files[file].path, path: part.path), title: part.name, subtitle: subtitle, kind: kind, word: word, size: part.symbols.count)
     }
+  }
+
+  /// The names it doesn't go by, which say best what else is in it.
+  private func others(than n: Int, in part: CodeMapOutline.Part) -> String {
+    // Each name once: overloads would only push the rest out of sight.
+    var seen: Set<String> = [symbols[n].name]
+    let names = part.symbols.map { symbols[$0].name }.filter { seen.insert($0).inserted }
+    return names.isEmpty ? "\(part.symbols.count) of this name" : "and " + names.joined(separator: ", ")
   }
 
   private func fileScope(_ file: Int, _ place: CodeMapPlace, _ outline: CodeMapOutline, tests: Bool, all: Bool) -> CodeMapScope {

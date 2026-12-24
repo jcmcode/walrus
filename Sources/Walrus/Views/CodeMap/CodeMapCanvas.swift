@@ -283,7 +283,8 @@ struct CodeMapBox: View {
         Text(node.subtitle[..<dot.lowerBound]).truncationMode(.middle)
       }
     } else {
-      Text(node.subtitle).truncationMode(.head)
+      // A place is told by its end, a list of names by its start.
+      Text(node.subtitle).truncationMode(node.word == "together" ? .tail : .head)
     }
   }
 
@@ -311,7 +312,7 @@ struct CodeMapIcon: View {
     case nil:
       switch word {
       case "loose": "doc.on.doc"
-      case "section", "helpers": "square.stack"
+      case "section", "helpers", "together": "square.stack"
       default: "folder"
       }
     case .file: "doc.text"

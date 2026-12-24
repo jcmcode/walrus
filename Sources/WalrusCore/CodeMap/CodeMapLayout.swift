@@ -31,7 +31,9 @@ package struct CodeMapLayout: Sendable {
     // A type's own members only guide the layout, less than any real use.
     let edges = scope.edges.filter { isInside.contains($0.from) && isInside.contains($0.to) }
       .map { (from: $0.from, to: $0.to, weight: Double($0.weight) + ($0.links.isEmpty ? 0.5 : 0)) }
-    let layers = Self.layers(placed, edges, most: 5 - (before.isEmpty ? 0 : 1) - (after.isEmpty ? 0 : 1) + (placed.count > 24 ? 1 : 0))
+    // What everything here uses needs a column to itself, or it stands among its users.
+    let isGrouped = scope.nodes.contains { $0.side == .inside && ($0.word == "together" || $0.word == "values") }
+    let layers = Self.layers(placed, edges, most: 5 - (before.isEmpty ? 0 : 1) - (after.isEmpty ? 0 : 1) + (placed.count > 24 || isGrouped ? 1 : 0))
     let order = Self.untangle(layers, scope.edges.map { ($0.from, $0.to, Double(max(1, $0.weight))) }, before: before, after: after)
 
     var columns: [[Int]] = []

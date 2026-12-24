@@ -91,6 +91,72 @@ func codeMapOutlineTests(_ t: T) throws {
   t.eq(Set(boxes.flatMap { jobs.symbols(at: $0.place, grouped) + [jobs.symbol(at: $0.place)].compactMap { $0 } }).count, 36)
 }
 
+/// A screen with too many boxes and no sections: constants in one, neighbors that belong
+/// together in another (`CodeMapCrowd`).
+func codeMapCrowdTests(_ t: T) throws {
+  let topics = ["Queue", "Setting", "Branch", "Window", "Draft", "Token", "Image", "Shell", "Theme"]
+  /// Four about each, the second the longest, and all but the last three topics' used elsewhere.
+  func file(_ topics: [String], constants: Int) -> String {
+    (0..<constants).map { "let limit\($0) = \($0)\n" }.joined()
+      + topics.map { "func add\($0)() { tell() }\nfunc drop\($0)() {\n  add\($0)()\n  tell()\n}\nfunc find\($0)() { tell() }\nfunc keep\($0)() { tell() }\n" }.joined()
+      + "func tell() { print(limit0) }\n"
+  }
+  func use(_ topics: [String]) -> String { "func use() {\n" + topics.map { "  add\($0)()\n  find\($0)()\n  keep\($0)()\n" }.joined() + "  drop\(topics[0])()\n}\n" }
+  func read(_ topics: [String], constants: Int) -> (map: CodeMap, outline: CodeMapOutline) {
+    let sources = ["App/Big.swift": file(topics, constants: constants), "Use/Use.swift": use(topics)]
+    let map = CodeMap.read(sources: sources)
+    return (map, CodeMapOutline(map) { sources[$0] })
+  }
+  let place = CodeMapPlace.file("App/Big.swift")
+  func inside(_ of: (map: CodeMap, outline: CodeMapOutline), _ place: CodeMapPlace) -> [CodeMapScope.Node] {
+    of.map.scope(place, of.outline, tests: false).nodes.filter { $0.side == .inside }
+  }
+
+  // 30 is still drawn as it is.
+  let few = read(Array(topics.prefix(6)), constants: 5)
+  t.eq(inside(few, place).count, 30)
+  t.expect(inside(few, place).allSatisfy { $0.word != "together" && $0.word != "values" })
+
+  // With the constants away it is few enough, so the functions stay on their own.
+  let constants = read(Array(topics.prefix(6)), constants: 20)
+  t.eq(inside(constants, place).count, 26)
+  t.eq(inside(constants, place).first.map { [$0.title, $0.subtitle] }, ["Constants and variables", "20 values"])
+  t.expect(inside(constants, place).allSatisfy { $0.word != "together" })
+
+  let big = read(topics, constants: 4)
+  let boxes = inside(big, place)
+  t.eq(boxes.filter { $0.word == "together" }.prefix(topics.count).map(\.title), topics.map { "drop\($0)" })
+  t.eq(boxes.first { $0.title == "dropQueue" }?.subtitle, "and addQueue, findQueue, keepQueue")
+  let scope = big.map.scope(place, big.outline, tests: false)
+  t.expect(scope.edges.contains { scope.nodes[$0.to].word == "values" && $0.isMain }, "what reads the constants leads to them")
+
+  // Every function and constant is in exactly one box, and the way up from it goes through that box.
+  let all = big.map.files[big.map.file(at: "App/Big.swift")!].symbols.filter { big.map.symbols[$0].kind != .file }
+  t.eq(boxes.flatMap { node in big.map.symbol(at: node.place).map { [$0] } ?? big.map.symbols(at: node.place, big.outline) }.sorted(), Array(all))
+  for n in all {
+    let trail = big.map.trail(to: big.map.place(of: n), big.outline, tests: false)
+    for (outer, inner) in zip(trail, trail.dropFirst()) {
+      t.expect(big.map.scope(outer, big.outline, tests: false, all: true).nodes.contains { $0.side == .inside && $0.place == inner }, "\(inner) is a box in \(outer)")
+    }
+  }
+  // Inside one: its functions, with the others around them.
+  let queue = big.map.scope(boxes.first { $0.title == "dropQueue" }!.place, big.outline, tests: false)
+  t.eq(queue.nodes.filter { $0.side == .inside }.map(\.title), ["addQueue", "dropQueue", "findQueue", "keepQueue"])
+
+  // An edit elsewhere in the file leaves the other boxes where they were, and the same code
+  // gives the same ones.
+  let edited = read(["Panel"] + topics, constants: 7)
+  t.expect(boxes.filter { $0.word == "together" }.prefix(topics.count).allSatisfy { edited.map.has($0.place, edited.outline) })
+  t.eq(inside(read(topics, constants: 4), place).map(\.place), boxes.map(\.place))
+
+  // Functions of one name say how many, and a box can be named like a section.
+  let same = (0..<16).map { "func same\($0)() {}\nfunc same\($0)(_ n: Int) {}\n" }.joined()
+  let twice = CodeMap.read(sources: ["App/Big.swift": same]), pairs = CodeMapOutline(twice) { _ in same }
+  let names = inside((twice, pairs), place)
+  t.eq(names.count, 16)
+  t.expect(names.allSatisfy { $0.subtitle == "2 of this name" }, "\(names.map(\.subtitle))")
+}
+
 /// Little room narrows the columns before it zooms out, and plenty changes nothing.
 func codeMapWidthsTests(_ t: T) throws {
   for columns in 1...8 {

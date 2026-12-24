@@ -1,7 +1,9 @@
 import Foundation
 
 /// Puts the scanned files together: works out which declaration each mentioned name is.
-struct CodeMapBuilder {
+/// A class, because every closure here that asks something holds on to it, and a copy of all these
+/// tables for each took a third of the time.
+final class CodeMapBuilder {
   private let scanned: [(path: String, file: ScannedFile)]
   private let modules: ScriptModules
   /// Whether each file is Swift, which is asked all the time.
@@ -33,6 +35,14 @@ struct CodeMapBuilder {
   private var imported: [[String: (file: Int, name: String)]] = []
   /// Most repositories have none, and most code is full of `[…]`.
   private var hasSubscripts = false
+  /// The generic names of each type and function that has any, with those of the types around it.
+  private var generic: [Int: [String]] = [:]
+  /// The names of functions that return something generic, asked first of every call.
+  private var makers: Set<String> = []
+  /// Generic names that types of the repository's have too.
+  private var shadowing: Set<String> = []
+  /// Types that inherit from a class of the system's, which has names of its own.
+  private var fromSystem: Set<Int> = []
   /// Where each file's locals start among everybody's.
   private var localBase: [Int] = []
   private var known = StepCache()
@@ -43,9 +53,20 @@ struct CodeMapBuilder {
     self.modules = modules
   }
 
+  /// What this one knows, to look up links in with caches of its own.
+  private init(sharing other: CodeMapBuilder) {
+    (scanned, swift, modules) = (other.scanned, other.swift, other.modules)
+    (base, symbols, fileOf, localBase, hasSubscripts) = (other.base, other.symbols, other.fileOf, other.localBase, other.hasSubscripts)
+    (types, globals, members, extended, parents) = (other.types, other.globals, other.members, other.extended, other.parents)
+    (foreign, hiddenHere, anywhere) = (other.foreign, other.hiddenHere, other.anywhere)
+    (generic, makers, shadowing, fromSystem) = (other.generic, other.makers, other.shadowing, other.fromSystem)
+    (fileByPath, program, own, imported) = (other.fileByPath, other.program, other.own, other.imported)
+    known = StepCache(symbols: other.known.symbols.count, locals: other.known.locals.count)
+  }
+
   private func isSwift(_ file: Int) -> Bool { swift[file] }
 
-  mutating func build(into map: inout CodeMap) {
+  func build(into map: inout CodeMap) {
     for (f, entry) in scanned.enumerated() {
       base.append(symbols.count)
       localBase.append(known.locals.count)
@@ -72,15 +93,20 @@ struct CodeMapBuilder {
       }
     }
 
+    for n in symbols.indices where isType(n) && symbols[n].word == "class" {
+      var next = parents[n] ?? [], seen: Set<Int> = []
+      while let one = next.popLast(), seen.insert(one).inserted {
+        if symbols[one].kind == .extension { fromSystem.insert(n) }
+        next += parents[one] ?? []
+      }
+    }
+
     // Where the time goes, so it is shared out. How is fixed, not up to the machine: the order
     // things are first asked in can decide what is found, and the same code has to give one map.
     let parts = shares(12)
     let found = LinkParts(count: parts.count)
     DispatchQueue.concurrentPerform(iterations: parts.count) { n in
-      var one = self
-      one.known = StepCache(symbols: known.symbols.count, locals: known.locals.count)
-      one.exports = ExportCache()
-      found.set(n, one.links(of: parts[n]))
+      found.set(n, CodeMapBuilder(sharing: self).links(of: parts[n]))
     }
     map.links = found.all.flatMap { $0 }
 
@@ -129,7 +155,9 @@ struct CodeMapBuilder {
       var reached: Set<Int> = []
       for r in scanned[f].file.references {
         let from = r.from + base[f]
+        known.guessed = false
         guard var hit = resolve(r, in: f) else { continue }
+        hit.certain = hit.certain && !known.guessed
         if r.isValue, symbols[hit.symbol].word == "func" {
           // `grid.numberOfRows == 3` is the superclass's property, not our `numberOfRows(in:)`.
           guard let type = symbols[hit.symbol].parent.map(owning), let value = members[type]?[r.name]?.first(where: { symbols[$0].word != "func" })
@@ -197,7 +225,7 @@ struct CodeMapBuilder {
 
   /// `main.swift` and what is beside it, or a script on its own: files that run code outside any
   /// declaration. Their names can't be meant anywhere else.
-  private mutating func findPrograms() {
+  private func findPrograms() {
     let folders = scanned.map(\.path).filter { ($0 as NSString).lastPathComponent == "main.swift" }.map { ($0 as NSString).deletingLastPathComponent }
     program = scanned.map { path, file in
       guard path.hasSuffix(".swift") else { return nil }
@@ -211,7 +239,7 @@ struct CodeMapBuilder {
     return own == program[file]
   }
 
-  private mutating func declareSwift() {
+  private func declareSwift() {
     for n in symbols.indices where symbols[n].kind == .type { types[symbols[n].name, default: []].append(n) }
     for n in symbols.indices where symbols[n].kind == .extension {
       let named = (types[symbols[n].name] ?? []).filter { isSwift(fileOf[$0]) }
@@ -229,6 +257,14 @@ struct CodeMapBuilder {
         foreign[symbols[n].name] = n
         types[symbols[n].name, default: []].append(n)
       }
+    }
+    for one in scanned { makers.formUnion(one.file.generic) }
+    for n in symbols.indices where symbols[n].kind != .file && symbols[n].kind != .value && isSwift(fileOf[n]) {
+      let names = (symbols[n].parent.flatMap { generic[$0] } ?? []) + (symbols[n].kind == .extension ? extended[n].map(generics) ?? [] : generics(n))
+      guard !names.isEmpty else { continue }
+      generic[n] = names
+      if let type = symbols[n].type, symbols[n].word == "func", mentions(type, names) { makers.insert(symbols[n].name) }
+      for name in names where types[name] != nil { shadowing.insert(name) }
     }
     for n in symbols.indices {
       guard let parent = symbols[n].parent, symbols[n].kind != .extension else { continue }
@@ -262,7 +298,7 @@ struct CodeMapBuilder {
     return symbols[parent].kind == .file
   }
 
-  private mutating func declareScripts() {
+  private func declareScripts() {
     own = scanned.indices.map { f in
       guard !isSwift(f) else { return [:] }
       var names: [String: Int] = [:]
@@ -342,6 +378,11 @@ struct CodeMapBuilder {
     /// The ones after it that have a label.
     var others: [(label: String, value: ScannedValue)] = []
     var from: Int
+    /// Which token it is, to follow what it is given only once. Negative when it isn't one.
+    var at = -1
+    var depth = 0
+    /// Not a call: a function given by its name to `map`, whose labels don't matter.
+    var isName = false
   }
 
   /// Who asks for a member. Whether that is the type itself is worked out only where two have the
@@ -378,6 +419,7 @@ struct CodeMapBuilder {
 
   /// What a few properties and functions of the system's own types are, which overloads can depend on.
   private static let gives: [String: [String: String]] = [
+    "": ["readLine": "String"], "Decoder": ["container": "KeyedDecodingContainer"], "JSONEncoder": ["encode": "Data"],
     "URL": ["path": "String", "lastPathComponent": "String", "appendingPathComponent": "URL", "deletingLastPathComponent": "URL"],
   ]
 
@@ -395,7 +437,8 @@ struct CodeMapBuilder {
 
   private func resolve(_ r: ScannedReference, in file: Int) -> Hit? {
     let from = r.from + base[file]
-    let call = r.labels.map { Call(labels: $0, first: r.first, others: r.others, from: from) }
+    var call = r.labels.map { Call(labels: $0, first: r.first, others: r.others, from: from, at: r.at) }
+    if call == nil, let first = r.first { call = Call(labels: ["_"], first: first, from: from, isName: true) }
     if r.receiver.isEmpty {
       return named(r.name, from: from, at: r.at, call: call).map { Hit(symbol: $0) }
     }
@@ -403,7 +446,7 @@ struct CodeMapBuilder {
     let isSubscript = r.name == "subscript"
     if isSubscript, !hasSubscripts { return nil }
     switch value(ScannedValue(chain: r.receiver, at: r.at), from: from) {
-    case .type(let type):
+    case .type(let type, _):
       if r.sets {
         guard symbols[type].word == "struct", !symbols[type].hasInit else { return nil }
         return members[type]?[r.name]?.first { symbols[$0].kind == .value && !symbols[$0].isStatic }.map { Hit(symbol: $0) }
@@ -411,7 +454,7 @@ struct CodeMapBuilder {
       guard let hit = member(r.name, of: type, call: call, asking) ?? (call == nil ? backing(r.name, of: type) : optional(r.name, of: type, call: call, from: file))
       else { return nil }
       // What the repository adds to `String` can share a name with what `String` has.
-      if symbols[type].kind == .extension, let labels = r.labels, spare(hit, labels) == nil { return nil }
+      if symbols[type].kind == .extension, let call, !call.isName, spare(hit, call.labels) == nil || isRefused(hit, call) { return nil }
       // `.tool` is a case, not the property of the same name.
       if implicit(r.receiver[...]), !symbols[hit].isStatic { return nil }
       if isCase(r.name, not: hit, of: type, asking) { return nil }
@@ -426,19 +469,12 @@ struct CodeMapBuilder {
       return foreign["Result"].flatMap { member(r.name, of: $0, call: call) }.map { Hit(symbol: $0) }
     case .outside(let name):
       if let hit = onView(r.name, of: name, call: call) { return Hit(symbol: hit) }
-      // `Text("a").card()`: what the repository adds to a type of the system's.
-      guard isSwift(file), !isSubscript, r.role == .calls, !implicit(r.receiver[...]), name.map({ !Self.plain.contains($0) }) ?? true,
-        !Self.common.contains(r.name)
-      else { return nil }
-      let candidates = ((anywhere[true]?[r.name] ?? []) + hidden(r.name, in: file)).filter {
-        reaches($0, from: file) && callable($0, call: call) && guessable($0, asking)
-      }
-      guard let parent = candidates.first.flatMap({ symbols[$0].parent }), symbols[parent].kind == .extension,
-        symbols[owning(parent)].kind == .extension, candidates.allSatisfy({ symbols[$0].parent.map(owning) == owning(parent) })
-      else { return nil }
-      return pick(candidates, call: call, near: file).map { Hit(symbol: $0, certain: false) }
+      guard isSwift(file), !isSubscript, r.role == .calls, !implicit(r.receiver[...]) else { return nil }
+      return added(r.name, to: name, call: call, asking).map { Hit(symbol: $0, certain: false) }
+    case .map where isSwift(file):
+      return Self.maps.lazy.compactMap { self.foreign[$0].flatMap { self.member(r.name, of: $0, call: call) } }.first.map { Hit(symbol: $0) }
     case .list where isSwift(file):
-      return Self.lists.lazy.compactMap { foreign[$0].flatMap { member(r.name, of: $0, call: call) } }.first.map { Hit(symbol: $0) }
+      return Self.lists.lazy.compactMap { self.foreign[$0].flatMap { self.member(r.name, of: $0, call: call) } }.first.map { Hit(symbol: $0) }
     case .unknown:
       guard !isSubscript, !r.sets, r.role == .calls, !implicit(r.receiver[...]), !Self.common.contains(r.name), !Self.elementNames.contains(r.name),
         !Self.sameNames.contains(r.name)
@@ -452,6 +488,24 @@ struct CodeMapBuilder {
       return pick(candidates, call: call, near: file).map { Hit(symbol: $0, certain: false) }
     default: return nil
     }
+  }
+
+  /// `Text("a").card()`: what the repository adds to a type of the system's, by its name alone.
+  private func added(_ name: String, to type: String?, call: Call?, _ asking: Asking) -> Int? {
+    guard type.map({ !Self.plain.contains($0) }) ?? true, !Self.common.contains(name), anywhere[true]?[name] != nil || hiddenHere[name] != nil else { return nil }
+    let file = fileOf[asking.from]
+    let candidates = ((anywhere[true]?[name] ?? []) + hidden(name, in: file)).filter {
+      reaches($0, from: file) && callable($0, call: call) && guessable($0, asking)
+    }
+    guard let parent = candidates.first.flatMap({ symbols[$0].parent }), symbols[parent].kind == .extension,
+      symbols[owning(parent)].kind == .extension, candidates.allSatisfy({ symbols[$0].parent.map(owning) == owning(parent) })
+    else { return nil }
+    return pick(candidates, call: call, near: file)
+  }
+
+  /// Whether the first argument is known to be something it doesn't take.
+  private func isRefused(_ n: Int, _ call: Call) -> Bool {
+    call.first.map { takes(n, value($0, from: call.from), label: call.labels.first) == false } ?? false
   }
 
   /// Whether a call by name alone can be of this: not a property of the same name as somebody
@@ -473,6 +527,8 @@ struct CodeMapBuilder {
   /// another file keeps to itself is nobody else's.
   private func guessable(_ n: Int, _ asking: Asking) -> Bool {
     if symbols[n].isStatic, symbols[n].name != "init", isType(asking) == false { return false }
+    // Whatever has the superclass it overrides this of can be asked for it.
+    if symbols[n].overrides { return false }
     guard let parent = symbols[n].parent, symbols[parent].hidden else { return true }
     return fileOf[n] == fileOf[asking.from]
   }
@@ -515,6 +571,10 @@ struct CodeMapBuilder {
   /// Types nothing is a view, or anything else a repository extends by its protocol.
   private static let plain: Set<String> = [
     "String", "Substring", "Character", "Int", "Double", "Float", "CGFloat", "Bool", "Data", "Date", "URL", "UUID", "TimeInterval",
+  ]
+
+  private static let numbers: Set<String> = [
+    "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Double", "Float", "CGFloat", "TimeInterval", "Decimal",
   ]
 
   /// What `name` is inside a function at that place, if it is one of the function's own.
@@ -561,10 +621,14 @@ struct CodeMapBuilder {
     }
     // Outward through the types it is in, then the repository's own functions.
     var scope: Int? = from
-    var asking = Asking(from: from)
+    var asking = Asking(from: from), inSystem = false
     while let n = scope {
       if isType(n) {
-        if let hit = member(name, of: owning(n), call: call, asking), !asking.around || symbols[hit].isStatic || isType(hit) { return hit }
+        if let hit = member(name, of: owning(n), call: call, asking), !asking.around || symbols[hit].isStatic || isType(hit) {
+          // `window` in a view inside a type with a `static var window` is the view's.
+          return isType(hit) || !inSystem ? hit : nil
+        }
+        inSystem = inSystem || fromSystem.contains(owning(n))
         asking.around = true
       }
       scope = symbols[n].parent
@@ -600,9 +664,11 @@ struct CodeMapBuilder {
   private func swiftType(_ name: String, from: Int) -> Int? {
     guard let all = types[name] else { return nil }
     let file = fileOf[from]
+    let shadows = shadowing.contains(name)
     // Nested in what it is mentioned in, or beside it.
     var scope: Int? = from
     while let n = scope {
+      if shadows, generic[n]?.contains(name) == true { return nil }
       if isType(n), let inner = members[owning(n)]?[name]?.first(where: isType) { return inner }
       if symbols[n].kind == .function {
         for one in all where symbols[one].parent == n { return one }
@@ -654,13 +720,20 @@ struct CodeMapBuilder {
         seen.append(n)
         if let ofType, symbols[n].isStatic != ofType, !isType(n) { continue }
         asked.append(n)
-        if call == nil, symbols[n].word != "func" { values.append(n) }
+        if call == nil || call!.isName, symbols[n].word != "func", symbols[n].word != "init" { values.append(n) }
       }
       for left in [values, asked, seen] where !left.isEmpty {
         candidates = left
         break
       }
       guard candidates.count > 1 else { return candidates.first }
+    }
+    if let call, call.isName {
+      let one = candidates.filter { symbols[$0].parameters?.count == 1 }
+      let given = call.first.map { self.given(0, $0, to: call.at, from: call.from, depth: call.depth) } ?? .unknown
+      let fitting = one.filter { takes($0, given, label: nil) == true }
+      candidates = !fitting.isEmpty ? fitting : one.isEmpty ? candidates : one
+      return candidates.first { fileOf[$0] == file } ?? candidates.first
     }
     var fitting = call.map { call in candidates.compactMap { n in spare(n, call.labels).map { (symbol: n, spare: $0) } } } ?? []
     if fitting.count > 1, let call, isSwift(file) {
@@ -669,11 +742,13 @@ struct CodeMapBuilder {
       let whole = fitting.filter { isWhole($0.symbol, call.labels) }
       if !whole.isEmpty { fitting = whole }
     }
-    if fitting.count > 1, let call {
-      var given = call.others.map { (label: Optional($0.label), value: $0.value) }
-      if let first = call.first { given.insert((call.labels.first, first), at: 0) }
-      for (label, one) in given where fitting.count > 1 {
-        let given = value(one, from: call.from)
+    if fitting.count > 1, var call {
+      if call.first == nil, call.others.isEmpty, let all = self.call(at: call.at, in: fileOf[call.from]) { (call.first, call.others) = (all.first, all.others) }
+      for n in 0...call.others.count where fitting.count > 1 {
+        guard let one = n == 0 ? call.first : call.others[n - 1].value, n == 0 || call.others[n - 1].label != "_" else { continue }
+        if case .closure? = one.chain[0].value { continue }
+        let label = n == 0 ? call.labels.first : call.others[n - 1].label
+        let given = given(n, one, to: call.at, from: call.from, depth: call.depth)
         let same = fitting.filter { takes($0.symbol, given, label: label) == true }
         let rest = fitting.filter { takes($0.symbol, given, label: label) != false }
         if !same.isEmpty { fitting = same } else if !rest.isEmpty { fitting = rest }
@@ -692,7 +767,7 @@ struct CodeMapBuilder {
     guard ["var", "let"].contains(symbols[n].word) else { return false }
     let labeled = labels.contains { $0 != "_" && $0 != ScanState.trailing }
     switch symbols[n].type.map({ step($0, from: n, at: 0, depth: 1) }) {
-    case .type(let type): return member("callAsFunction", of: type) == nil
+    case .type(let type, _): return member("callAsFunction", of: type) == nil
     case .list, .map, .parts, .result: return true
     case .outside(let name?) where Self.plain.contains(name): return true
     default: return labeled
@@ -724,6 +799,7 @@ struct CodeMapBuilder {
   private func takes(_ n: Int, _ given: Step, label: String?) -> Bool? {
     guard let parameters = symbols[n].parameters else { return nil }
     var wanted = Step.unknown
+    func isOpen(_ type: TypeName) -> Bool { generic[n].map { mentions(type, $0) } ?? false }
     if label == ScanState.trailing {
       // What a closure returns, against what the function says it has to.
       for one in parameters {
@@ -732,28 +808,40 @@ struct CodeMapBuilder {
         break
       }
     } else {
-      guard let first = parameters.first(where: { $0.label == label }) ?? parameters.first, let type = first.type else { return nil }
+      guard let first = parameters.first(where: { $0.label == label }) ?? parameters.first, let type = first.type, !isOpen(type) else { return nil }
       wanted = step(type, from: n, at: 0, depth: 1)
       if first.repeats, case .list(let one) = wanted { wanted = one }
     }
+    func number(_ step: Step) -> String? {
+      switch step {
+      case .outside(let name?): return Self.numbers.contains(name) ? name : nil
+      case .type(let type, _): return symbols[type].kind == .extension && Self.numbers.contains(symbols[type].name) ? symbols[type].name : nil
+      default: return nil
+      }
+    }
+    // `5` is written as an `Int`, and can be any of them.
+    if let a = number(given), let b = number(wanted) { return a == b || (a == "Int" && ["Double", "CGFloat", "TimeInterval"].contains(b)) ? true : nil }
     switch (given, wanted) {
     case (.unknown, _), (_, .unknown), (.outside(nil), _), (_, .outside(nil)): return nil
     case (_, .outside(let name?)) where name.count == 1: return nil  // `T`
     case (.object, .parts): return true
-    case (.type(let a), .type(let b)):
-      if a == b { return true }
-      var next = parents[a] ?? [], seen: Set<Int> = []
-      while let one = next.popLast() {
-        guard seen.insert(one).inserted else { continue }
-        if one == b { return true }
-        next += parents[one] ?? []
-      }
-      return false
-    case (.outside(let a), .outside(let b)): return a == b || (a == "Int" && ["Double", "CGFloat", "TimeInterval"].contains(b)) ? true : nil
+    case (.type(let a, _), .type(let b, _)):
+      return a == b || inherits(a, b)
+    case (.outside(let a), .outside(let b)): return a == b ? true : nil
     case (.list, .list), (.map, .map), (.function, .function), (.parts, .parts), (.result, .result): return true
-    case (.type(let a), .outside(let b)): return symbols[a].name == b ? true : b.map { $0.count > 1 } == true ? false : nil
+    case (.type(let a, _), .outside(let b)): return symbols[a].name == b ? true : b.map { $0.count > 1 } == true ? false : nil
     default: return false
     }
+  }
+
+  private func inherits(_ a: Int, _ b: Int) -> Bool {
+    var next = parents[a] ?? [], seen: Set<Int> = []
+    while let one = next.popLast() {
+      guard seen.insert(one).inserted else { continue }
+      if one == b { return true }
+      next += parents[one] ?? []
+    }
+    return false
   }
 
   private func member(_ name: String, of type: Int, call: Call? = nil, _ asking: Asking? = nil) -> Int? {
@@ -770,7 +858,8 @@ struct CodeMapBuilder {
 
   /// What an expression is, as far as the source says.
   private indirect enum Step {
-    case type(Int)
+    /// With what its generic names stand for, where that is said.
+    case type(Int, Bound? = nil)
     case list(Step)
     case map(Step, Step)
     /// A tuple, or an object type written in place.
@@ -787,14 +876,23 @@ struct CodeMapBuilder {
     case unknown
   }
 
+  private final class Bound {
+    let types: [String: Step]
+    init(_ types: [String: Step]) { self.types = types }
+  }
+
   /// Each value is followed once, however often it is mentioned.
   private final class StepCache {
     enum Entry {
       case new, busy
-      case done(Step)
+      /// And whether that took a function matched by its name.
+      case done(Step, guessed: Bool)
     }
+    /// Whether what is being followed took one so far.
+    var guessed = false
     var symbols: [Entry] = []
     var locals: [Entry] = []
+    var given: [Given: Entry] = [:]
     init(symbols: Int = 0, locals: Int = 0) {
       self.symbols = Array(repeating: .new, count: symbols)
       self.locals = Array(repeating: .new, count: locals)
@@ -810,6 +908,7 @@ struct CodeMapBuilder {
   ]
   /// The system's types whose extensions a list has.
   private static let lists = ["Array", "Collection", "Sequence"]
+  private static let maps = ["Dictionary", "Collection", "Sequence"]
   private static let deepest = 40
 
   /// Follows `a.b.c` a step at a time.
@@ -824,9 +923,11 @@ struct CodeMapBuilder {
       guard let type = enclosingType(from) else { return .unknown }
       step = parents[type]?.first.map { .type($0) } ?? .outside(nil)
     } else {
-      step = name(head.name, from: from, at: value.at, call: head.labels.map { Call(labels: $0, from: from) }, depth: depth + 1)
+      step = name(head.name, from: from, at: value.at, call: call(head, from: from, depth: depth), depth: depth + 1)
     }
     if head.call {
+      let known = generic(head, .unknown, from: from, at: value.at, depth: depth)
+      if let known { step = known }
       step = called(step, depth: depth)
       // `useState(() => new Store())`
       if case .returns(let one) = head.value {
@@ -836,29 +937,49 @@ struct CodeMapBuilder {
         case "Task": step = .result(made, .unknown)
         case "Result":
           // A type of the repository's can have the name, and be made with a closure too.
-          if case .outside = step { step = .result(made, .outside(nil)) }
+          switch step {
+          case .outside: step = .result(made, .outside(nil))
+          case .type(let type, _) where symbols[type].kind == .extension: step = .result(made, .outside(nil))
+          default: break
+          }
         default: step = made
         }
       } else if case .given(let given) = head.value {
         step = put(together: given, by: head, step, from: from, at: value.at, depth: depth + 1)
       }
-      if case .handed(let one) = head.value, let function = named(head.name, from: from, at: value.at), returnsHanded(function) {
+      if known == nil, case .handed(let one) = head.value, let function = named(head.name, from: from, at: value.at), returnsHanded(function) {
         step = self.value(one, from: from, depth: depth + 1)
       }
     }
+    var previous = Step.unknown, isKnown = false
     for n in value.chain.indices.dropFirst() {
-      let part = value.chain[n], before = step
-      if case .type = step {
+      let part = value.chain[n], earlier = previous, before = step
+      previous = before
+      if part.name == "[for]", n > 1, value.chain[n - 1].name == "[]", case .list(let one) = earlier, isSlice(step) {
+        // `for row in rows[page]`: only a list has more than one, so that was a part of it.
+        step = one
+      } else if case .type = step {
         step = self.step(step, part, from: from, depth: depth + 1, after: value.chain[..<n])
       } else {
         step = self.step(step, part, from: from, depth: depth + 1)
       }
-      if part.call { step = called(step, depth: depth) }
-      if case .handed(let one) = part.value, case .type(let type) = before, let function = member(part.name, of: type), returnsHanded(function) {
+      if part.call {
+        isKnown = false
+        if let known = generic(part, before, from: from, at: value.at, depth: depth) { (step, isKnown) = (known, true) }
+        step = called(step, depth: depth)
+      }
+      if !isKnown, case .handed(let one) = part.value, case .type(let type, _) = before, let function = member(part.name, of: type), returnsHanded(function) {
         step = self.value(one, from: from, depth: depth + 1)
       }
     }
     return step
+  }
+
+  /// Whether one of a list that is gone over like a list was several of them: it is nothing that
+  /// can be gone over itself.
+  private func isSlice(_ step: Step) -> Bool {
+    guard case .type(let type, _) = step, symbols[type].kind == .type else { return false }
+    return ["makeIterator", "startIndex", "next"].allSatisfy { member($0, of: type) == nil }
   }
 
   /// What `zip` and `Dictionary` make of what they are given, when they are the system's.
@@ -892,12 +1013,36 @@ struct CodeMapBuilder {
     case .type(let type): return step(type, from: from, at: at, depth: depth)
     case .of(let one): return self.value(one, from: from, depth: depth)
     case .items(let one): return .list(self.value(one, from: from, depth: depth))
+    case .pairs(let key, let one): return .map(self.value(key, from: from, depth: depth), self.value(one, from: from, depth: depth))
     case .object(let entries): return .object(entries, from: from)
     case .module(let path): return module(path, from: fileOf[from]).map { .module($0) } ?? .outside(nil)
     case .parameter(let one): return parameter(one, from: from, depth: depth)
     case .argument(let one): return argument(one, from: from, depth: depth)
     case .like(let one): return self.value(one, from: from, depth: depth)
     case .returned: return into(from, depth: depth)
+    case .either(let one, let other):
+      let first = self.value(one, from: from, depth: depth)
+      return isVague(first) ? self.value(other, from: from, depth: depth) : first
+    case .yields(let one):
+      guard case .function(_, let result?, let owner, let at) = argument(one, from: from, depth: depth) else { return .unknown }
+      return step(result, from: owner, at: at, depth: depth)
+    case .mapped(let whole, let list, let flat):
+      let wanted = self.value(whole, from: from, depth: depth)
+      switch self.value(list, from: from, depth: depth) {
+      case .unknown: return .unknown
+      case .list, .map:
+        guard case .list(let one) = wanted else { return .unknown }
+        return flat ? wanted : one
+      case .result:
+        guard case .result(let one, _) = wanted else { return .unknown }
+        return flat ? wanted : one
+      case .type(let type, _) where member("map", of: type) != nil: return .unknown
+      case .outside:
+        if case .list = wanted { return .unknown }
+        return wanted
+      default: return wanted  // An optional's own.
+      }
+    case .thrown(let all): return thrown(all, from: from, depth: depth)
     case .sum(let one, let other):
       let first = self.value(one, from: from, depth: depth)
       if case .list(let each) = first {
@@ -906,8 +1051,58 @@ struct CodeMapBuilder {
       let second = self.value(other, from: from, depth: depth)
       if case .list = second { return second }
       return .unknown
-    case .returns, .path, .given, .handed, nil: return .unknown
+    case .returns, .path, .given, .handed, .closure, nil: return .unknown
     }
+  }
+
+  private func isVague(_ step: Step) -> Bool {
+    switch step {
+    case .unknown, .outside(nil): return true
+    case .list(let one): return isVague(one)
+    default: return false
+    }
+  }
+
+  /// What everything a `do` tries throws, when that is one type.
+  private func thrown(_ all: [ScannedValue], from: Int, depth: Int) -> Step {
+    var found: Step?
+    for one in all {
+      if case .of(let error)? = one.chain[0].value {
+        guard case .type(let type, _) = value(error, from: from, depth: depth + 1) else { return .unknown }
+        if case .type(let other, _)? = found, other != type { return .unknown }
+        found = .type(type)
+        continue
+      }
+      var throwing = false
+      for n in one.chain.indices where one.chain[n].call {
+        let part = one.chain[n], call = Call(labels: part.labels ?? [], from: from)
+        let before = n == 0 ? Step.unknown : value(ScannedValue(chain: Array(one.chain[..<n]), at: one.at), from: from, depth: depth + 1)
+        var error: Step
+        if case .result(_, let failure) = before, part.name == "get" { error = failure } else {
+          var function: Int?
+          if n == 0 {
+            guard local(part.name, from: from, at: one.at) == nil else { return .unknown }
+            function = named(part.name, from: from, at: one.at, call: call)
+          } else if case .type(let type, _) = before {
+            function = member(part.name, of: type, call: call, Asking(from: from, receiver: one.chain[..<n]))
+          }
+          if let type = function, isType(type) {
+            guard symbols[type].kind == .type else { return .unknown }
+            function = member("init", of: type, call: call)
+            if function == nil { continue }
+          }
+          guard let function, symbols[function].kind == .function else { return .unknown }
+          guard symbols[function].canThrow else { continue }
+          guard let type = symbols[function].error else { return .unknown }
+          error = step(type, from: function, at: 0, depth: depth + 1)
+        }
+        guard case .type(let type, _) = error else { return .unknown }
+        if case .type(let other, _)? = found, other != type { return .unknown }
+        (found, throwing) = (error, true)
+      }
+      guard throwing else { return .unknown }
+    }
+    return found ?? .unknown
   }
 
   private func name(_ name: String, from: Int, at: Int, call: Call? = nil, depth: Int) -> Step {
@@ -920,17 +1115,24 @@ struct CodeMapBuilder {
     }
     if !isSwift(file), own[file][name] == nil, let (to, name) = imported[file][name], name == "*" { return .module(to) }
     if let symbol = named(name, from: from, at: at, call: call) { return into(symbol, depth: depth) }
+    if name == "allCases", isSwift(file), let type = enclosingType(from), symbols[type].word == "enum" { return .list(.type(type)) }
+    if let type = Self.gives[""]?[name], call != nil { return step(.named(type, outer: nil), from: from, at: at, depth: depth + 1) }
     return name.isCapitalized ? .outside(name) : .unknown
   }
 
   private func once(_ cache: ReferenceWritableKeyPath<StepCache, [StepCache.Entry]>, _ n: Int, _ find: () -> Step) -> Step {
     switch known[keyPath: cache][n] {
-    case .done(let step): return step
+    case .done(let step, let guessed):
+      known.guessed = known.guessed || guessed
+      return step
     case .busy: return .unknown  // Said in terms of itself.
     case .new:
       known[keyPath: cache][n] = .busy
+      let before = known.guessed
+      known.guessed = false
       let step = find()
-      known[keyPath: cache][n] = .done(step)
+      known[keyPath: cache][n] = .done(step, guessed: known.guessed)
+      known.guessed = known.guessed || before
       return step
     }
   }
@@ -950,17 +1152,17 @@ struct CodeMapBuilder {
 
   /// `func locked<T>(_ body: (State) -> T) -> T`: returns what its closure does.
   private func returnsHanded(_ function: Int) -> Bool {
-    guard case .named(let name, nil) = symbols[function].type, generics(function).contains(name),
+    guard case .named(let name, nil) = symbols[function].type, generic[function]?.contains(name) == true,
       case .function(_, .named(name, nil)) = symbols[function].parameters?.last?.type
     else { return false }
     return true
   }
 
   /// The names in `<…>` after a declaration's own.
-  private func generics(_ n: Int) -> Set<String> {
+  private func generics(_ n: Int) -> [String] {
     let signature = symbols[n].signature
-    guard let open = signature.firstIndex(where: { "<(:".contains($0) }), signature[open] == "<" else { return [] }
-    var out: Set<String> = []
+    guard let open = signature.firstIndex(where: { "<(:=".contains($0) }), signature[open] == "<" else { return [] }
+    var out: [String] = []
     var level = 0, name = "", reading = true
     for c in signature[open...] {
       switch c {
@@ -969,15 +1171,168 @@ struct CodeMapBuilder {
       case ",", ":", " ":
         if !name.isEmpty { reading = false }
         if c == ",", level == 1 {
-          out.insert(name)
+          out.append(name)
           (name, reading) = ("", true)
         }
       default: if reading, level == 1 { name.append(c) }
       }
       if level == 0 { break }
     }
-    if !name.isEmpty { out.insert(name) }
+    if !name.isEmpty { out.append(name) }
     return out
+  }
+
+  /// What a call of a generic function returns, by what it is given. Nil when it isn't one.
+  private func generic(_ part: ChainPart, _ receiver: Step, from: Int, at: Int, depth: Int) -> Step? {
+    guard part.at >= 0, makers.contains(part.name), isSwift(fileOf[from]) else { return nil }
+    let call = call(part, from: from, depth: depth)
+    if case .type(let type, let known) = receiver {
+      guard let function = member(part.name, of: type, call: call) else { return nil }
+      return generic(function, part, known?.types ?? [:], from: from, depth: depth)
+    }
+    guard case .unknown = receiver, !part.name.isEmpty, !part.name.isCapitalized else { return nil }
+    if let (local, owner) = local(part.name, from: from, at: at) {
+      guard !local.generics.isEmpty, let parameters = local.parameters, case .type(let type)? = local.value?.chain.first?.value, mentions(type, local.generics) else { return nil }
+      return fill(type, bound(parameters, local.generics, part, from: from, depth: depth), local.generics, from: owner, depth: depth + 1)
+    }
+    return named(part.name, from: from, at: at, call: call).flatMap { generic($0, part, from: from, depth: depth) }
+  }
+
+  private func generic(_ function: Int, _ part: ChainPart, _ known: [String: Step] = [:], from: Int, depth: Int) -> Step? {
+    guard symbols[function].word == "func", let names = generic[function], let type = symbols[function].type, let parameters = symbols[function].parameters,
+      mentions(type, names)
+    else { return nil }
+    let said = bound(parameters, names, part, from: from, depth: depth).merging(known) { $1 }
+    return fill(type, said, names, from: function, depth: depth + 1)
+  }
+
+  private func mentions(_ type: TypeName, _ names: [String]) -> Bool {
+    switch type {
+    case .named(let name, let outer): return names.contains(outer ?? name)
+    case .generic(let type, let given): return mentions(type, names) || given.contains { $0.map { mentions($0, names) } ?? false }
+    case .list(let one): return one.map { mentions($0, names) } ?? false
+    case .map(let one, let other), .result(let one, let other): return [one, other].contains { $0.map { mentions($0, names) } ?? false }
+    case .parts(let parts): return parts.contains { $0.type.map { mentions($0, names) } ?? false }
+    case .function, .value: return false
+    }
+  }
+
+  /// A written type with its generic names replaced. One nobody says is known not to be a type of
+  /// the repository's that has the same name.
+  private func fill(_ type: TypeName, _ bound: [String: Step], _ names: [String], from: Int, depth: Int) -> Step {
+    guard depth < Self.deepest else { return .unknown }
+    func inner(_ type: TypeName?) -> Step { type.map { fill($0, bound, names, from: from, depth: depth + 1) } ?? .unknown }
+    switch type {
+    case .named(let name, nil) where names.contains(name): return bound[name] ?? .outside("T")
+    case .list(let one): return .list(inner(one))
+    case .map(let key, let value): return .map(inner(key), inner(value))
+    case .parts(let parts): return .parts(parts.map { ($0.name, inner($0.type)) })
+    case .result(let one, let failure): return .result(inner(one), inner(failure))
+    case .generic(let type, let given):
+      let whole = inner(type)
+      guard case .type(let symbol, _) = whole, let own = generic[symbol], own.count == given.count else { return whole }
+      return .type(symbol, Bound(Dictionary(zip(own, given.map(inner)), uniquingKeysWith: { a, _ in a })))
+    default:
+      let step = step(type, from: from, at: 0, depth: depth + 1)
+      // A type inside a generic one shares its names.
+      if case .type(let symbol, nil) = step, let own = generic[symbol], own.contains(where: { bound[$0] != nil }) { return .type(symbol, Bound(bound)) }
+      return step
+    }
+  }
+
+  /// What a call says its function's generic names are. `asking` is the closure that wants to know,
+  /// which can't say it itself, nor can any after it.
+  private func bound(
+    _ parameters: [ScannedParameter], _ names: [String], _ part: ChainPart, asking: Int? = nil, from: Int, depth: Int
+  ) -> [String: Step] {
+    guard let call = call(at: Int(part.at), in: fileOf[from]) else { return [:] }
+    var out: [String: Step] = [:]
+    func bind(_ type: TypeName?, _ step: Step) {
+      switch (type, step) {
+      case (_, .unknown), (_, .outside(nil)): break
+      case (.named(let name, nil), _):
+        guard names.contains(name) else { break }
+        // Of two that differ, what both are: `pick(cat, animal)` is an animal.
+        if case .type(let one, _)? = out[name], case .type(let other, _) = step, one != other, !inherits(other, one) {
+          out[name] = inherits(one, other) ? step : .unknown
+        } else if out[name] == nil {
+          out[name] = step
+        }
+      case (.list(let type), .list(let one)): bind(type, one)
+      case (.map(let a, let b), .map(let one, let other)), (.result(let a, let b), .result(let one, let other)):
+        bind(a, one)
+        bind(b, other)
+      case (.parts(let types), .parts(let steps)) where types.count == steps.count: for (a, b) in zip(types, steps) { bind(a.type, b.step) }
+      case (.parts(let types), .object(let entries, let owner)) where types.count == entries.count:
+        for (a, b) in zip(types, entries) { bind(a.type, value(b.value, from: owner, depth: depth + 1)) }
+      default: break
+      }
+    }
+    var n = 0
+    for k in 0...call.others.count {
+      guard let label = k == 0 ? call.labels?.first : call.others[k - 1].label else { continue }
+      // A closure right after the name is among the others.
+      if k == 0, call.first == nil, label != "_" { continue }
+      let isTrailing = label == ScanState.trailing
+      guard let at = parameters.indices.dropFirst(n).first(where: { n in
+        guard isTrailing else { return parameters[n].label == label }
+        if case .function = parameters[n].type { return true } else { return false }
+      }) else { break }
+      n = at + (parameters[at].repeats ? 0 : 1)
+      if at == asking { break }
+      guard let one = k == 0 ? call.first : call.others[k - 1].value, var type = parameters[at].type else { continue }
+      var isClosure = isTrailing
+      if case .closure? = one.chain[0].value { isClosure = true }
+      if isClosure {
+        guard case .function(_, let wanted?) = type else { continue }
+        type = wanted
+      } else if parameters[at].repeats, case .list(let each?) = type { type = each }
+      guard mentions(type, names) else { continue }
+      bind(type, given(k, one, to: Int(part.at), from: from, depth: depth + 1))
+    }
+    return out
+  }
+
+  private struct Given: Hashable {
+    var file: Int
+    var at: Int
+    var number: Int
+  }
+
+  /// What a call is given, or for a closure what that returns. Followed once: calls inside calls
+  /// ask for theirs, more than once each.
+  private func given(_ n: Int, _ one: ScannedValue, to at: Int, from: Int, depth: Int) -> Step {
+    var one = one
+    if case .closure(let result)? = one.chain[0].value { one = result }
+    guard at >= 0 else { return value(one, from: from, depth: depth + 1) }
+    let key = Given(file: fileOf[from], at: at, number: n)
+    switch known.given[key] {
+    case .done(let step, let guessed)?:
+      known.guessed = known.guessed || guessed
+      return step
+    case .busy?: return .unknown
+    default:
+      known.given[key] = .busy
+      let before = known.guessed
+      known.guessed = false
+      let step = value(one, from: from, depth: depth + 1)
+      known.given[key] = .done(step, guessed: known.guessed)
+      known.guessed = known.guessed || before
+      return step
+    }
+  }
+
+  /// A step as a call, which looks up what it is given when that matters.
+  private func call(_ part: ChainPart, from: Int, depth: Int) -> Call? {
+    guard let labels = part.labels else { return nil }
+    guard labels == ScanState.byName else { return Call(labels: labels, from: from, at: Int(part.at), depth: depth + 1) }
+    let first = call(at: Int(part.at), in: fileOf[from])?.first
+    return Call(labels: ["_"], first: first, from: from, at: Int(part.at), depth: depth + 1, isName: true)
+  }
+
+  /// The mention of the function a step calls, which has what it is given.
+  private func call(at: Int, in file: Int) -> ScannedReference? {
+    ScannedReference.index(at: at, in: scanned[file].file.references).map { scanned[file].file.references[$0] }
   }
 
   private func called(_ step: Step, depth: Int) -> Step {
@@ -996,6 +1351,10 @@ struct CodeMapBuilder {
     case .function(let given, let result): return .function(given, result, from: from, at: at)
     case .value(let name): return self.name(name, from: from, at: at, depth: depth + 1)
     case .result(let one, let failure): return .result(inner(one), inner(failure))
+    case .generic(let type, let given):
+      let whole = step(type, from: from, at: at, depth: depth + 1)
+      guard case .type(let symbol, _) = whole, let names = generic[symbol], names.count == given.count else { return whole }
+      return .type(symbol, Bound(Dictionary(zip(names, given.map(inner)), uniquingKeysWith: { a, _ in a })))
     case .named("Self", _), .named("this", _): return enclosingType(from).map { .type($0) } ?? .unknown
     case .named(let name, let outer):
       var found: Int?
@@ -1021,7 +1380,7 @@ struct CodeMapBuilder {
     var found: Int?
     for name in path.split(separator: ".") {
       let next = found.map { members[$0]?[String(name)]?.first(where: isType) } ?? named(String(name), from: from, at: at)
-      guard let next, isType(next), case .type(let type) = into(next, depth: depth + 1) else { return nil }
+      guard let next, isType(next), case .type(let type, _) = into(next, depth: depth + 1) else { return nil }
       found = type
     }
     return found
@@ -1053,9 +1412,10 @@ struct CodeMapBuilder {
     if name == "init" { return step }
     if name == "wrappedValue", isSwift(fileOf[from]) {
       // `Binding<Foo>` is read as a `Foo`.
-      if case .type(let type) = step, member(name, of: type) != nil {} else { return step }
+      if case .type(let type, _) = step, member(name, of: type) != nil {} else { return step }
     }
     if case .type(let type) = part.value, part.call {
+      if name.hasPrefix("decode") { return self.step(type, from: from, at: 0, depth: depth + 1) }
       // A generic function given `Foo.self` returns one, or a list of them.
       var plain = part
       plain.value = nil
@@ -1063,15 +1423,27 @@ struct CodeMapBuilder {
       switch called(self.step(step, plain, from: from, depth: depth + 1), depth: depth) {
       case .outside(let name?) where name.count == 1: return given()
       case .list(.outside(let name?)) where name.count == 1: return .list(given())
-      case .outside(nil), .unknown: return name.hasPrefix("decode") ? given() : .unknown
+      case .outside(nil), .unknown: return .unknown
       case let other: return other
       }
     }
     if name.hasPrefix("[") {
       switch step {
       case .list(let one): return one
-      case .map(let key, let value): return name != "[for]" ? value : .parts([("key", key), ("value", value)])
-      case .type(let type) where name != "[for]":
+      case .map(let key, let value): return name != "[for]" && name != "[map]" ? value : .parts([("key", key), ("value", value)])
+      case .type(let type, _) where name == "[list]" || name == "[map]":
+        // `JSON` written as a list or dictionary: by the `init` that is for.
+        let taken = members[type]?["init"]?.lazy.compactMap { n in
+          self.symbols[n].parameters?.first { $0.label == (name == "[map]" ? "dictionaryLiteral" : "arrayLiteral") }?.type.map { (type: $0, from: n) }
+        }
+        guard let all = taken.map(Array.init), all.count == 1, case .list(let one?) = all[0].type else { return .unknown }
+        let step = self.step(one, from: all[0].from, at: 0, depth: depth + 1)
+        if case .parts(let pair) = step, pair.count == 2 { return .parts([("key", pair[0].step), ("value", pair[1].step)]) }
+        return step
+      case .type(let type, _) where name == "[for]":
+        // A sequence of the repository's own says what it is of, if anything does.
+        return members[type]?["Element"]?.first(where: isType).map { into($0, depth: depth + 1) } ?? .unknown
+      case .type(let type, _):
         let labels = name == "[]" ? ["_"] : name.dropFirst().dropLast().split(separator: ":").map(String.init)
         return member("subscript", of: type, call: Call(labels: labels, from: from)).map { into($0, depth: depth + 1) } ?? .unknown
       case .outside: return .outside(nil)
@@ -1082,16 +1454,20 @@ struct CodeMapBuilder {
       let choice = String(name.dropFirst())
       if choice == "some" { return .parts([("", step)]) }
       if case .result(let one, let failure) = step { return .parts([("", choice == "failure" ? failure : one)]) }
-      guard case .type(let type) = step, let carried = symbols[type].cases[choice] else { return .unknown }
+      guard case .type(let type, _) = step, let carried = symbols[type].cases[choice] else { return .unknown }
       return self.step(carried, from: type, at: 0, depth: depth + 1)
     }
 
-    let call = part.labels.map { Call(labels: $0, from: from) }
+    let call = call(part, from: from, depth: depth)
     switch step {
-    case .type(let type):
+    case .type(let type, _):
       let asking = Asking(from: from, receiver: chain)
       if let symbol = member(name, of: type, call: call, asking) {
-        return isCase(name, not: symbol, of: type, asking) ? step : into(symbol, depth: depth + 1)
+        if isCase(name, not: symbol, of: type, asking) { return step }
+        if case .type(_, let bound) = step, let names = generic[type], !isType(symbol), let written = symbols[symbol].type, bound != nil || mentions(written, names) {
+          return fill(written, bound?.types ?? [:], names, from: symbol, depth: depth + 1)
+        }
+        return into(symbol, depth: depth + 1)
       }
       if let field = field(name, of: type) { return self.step(field.type, from: field.owner, at: 0, depth: depth + 1) }
       if maps || name == "then" { return result(of: step) }
@@ -1121,6 +1497,7 @@ struct CodeMapBuilder {
     case .list(let one):
       if Self.elementNames.contains(name) || Int(name) != nil { return one }
       if Self.sameNames.contains(name) { return step }
+      if name == "indices" { return .list(.outside("Int")) }
       if maps { return flat(result(of: one)) }
       if name == "joined", part.call, part.labels?.isEmpty != false, isSwift(fileOf[from]) {
         switch one {
@@ -1145,6 +1522,12 @@ struct CodeMapBuilder {
     case .outside, .unknown, .function:
       // Only a list has `compactMap`, whatever the list is of.
       if name == "compactMap", case .returns = part.value { return .list(result(of: .unknown)) }
+      // Only where nothing says what it is asked of: a type with a name can be told to be another.
+      if case .outside(nil) = step, part.call, part.at >= 0, isSwift(fileOf[from]), let added = added(name, to: nil, call: call, Asking(from: from, receiver: chain)) {
+        // What follows is matched by name too.
+        self.known.guessed = true
+        return generic(added, part, from: from, depth: depth) ?? into(added, depth: depth + 1)
+      }
       // `lock.withLock { … }` is whatever the closure returns.
       if !maps, case .returns = part.value {
         return name == "detached" ? .result(result(of: .unknown), .unknown) : result(of: .unknown)
@@ -1179,6 +1562,9 @@ struct CodeMapBuilder {
     if p.label == "[keyPath]" { return value(p.callee, from: from, depth: depth + 1) }
     if let first = p.first {
       let list = value(first, from: from, depth: depth + 1)
+      if last.name != "Dictionary", case .type = list {
+        return one(of: value(ScannedValue(chain: first.chain + [.each], at: first.at), from: from, depth: depth + 1), p, last.name, from: from, depth: depth)
+      }
       if last.name == "Dictionary", p.count == 2 {
         // Two values of one key, not a key and its value.
         if p.label == "uniquingKeysWith" { return step(step(list, .each, from: from, depth: depth + 1), ChainPart(name: "1"), from: from, depth: depth + 1) }
@@ -1200,7 +1586,7 @@ struct CodeMapBuilder {
       }
       if ["map", "flatMap", "then"].contains(last.name), p.index == 0 {
         // An optional's own, or a promise's.
-        if case .type(let type) = receiver, member(last.name, of: type) != nil {} else {
+        if case .type(let type, _) = receiver, member(last.name, of: type) != nil {} else {
           return p.count > 1 ? step(receiver, ChainPart(name: "0"), from: from, depth: depth + 1) : receiver
         }
       }
@@ -1208,17 +1594,26 @@ struct CodeMapBuilder {
     guard case .function(let given, _, let owner, let at) = argument(p, from: from, depth: depth) else { return observing(p, from: from, depth: depth) }
     guard given.indices.contains(p.index), let type = given[p.index] else { return .unknown }
     if let known = generic(type, p, of: owner, from: from, depth: depth) { return known }
+    if p.others.isEmpty, !p.assigned, let names = generic[owner], mentions(type, names), let parameters = symbols[owner].parameters, symbols[owner].name == last.name {
+      return fill(type, bound(parameters, names, last, asking: place(parameters, p), from: from, depth: depth), names, from: owner, depth: depth + 1)
+    }
     return step(type, from: owner, at: at, depth: depth + 1)
   }
 
   /// Whether a call with this label can't be of a function of the repository's.
   private func isSystems(_ callee: ScannedValue, label: String, from: Int, depth: Int) -> Bool {
     guard isSwift(fileOf[from]), let last = callee.chain.last, local(last.name, from: from, at: callee.at) == nil || callee.chain.count > 1 else { return false }
-    func has(_ n: Int) -> Bool { symbols[n].parameters?.contains { $0.label == label } ?? true }
+    func has(_ n: Int) -> Bool {
+      if ["var", "let"].contains(symbols[n].word) { if case .function = symbols[n].type { return true } else { return false } }
+      return symbols[n].parameters?.contains { $0.label == label } ?? true
+    }
     let own = ((anywhere[true]?[last.name] ?? []) + (globals[last.name] ?? []) + (hiddenHere[last.name] ?? [])).contains(where: has)
     if own { return false }
     if callee.chain.count == 1 { return named(last.name, from: from, at: callee.at) == nil }
-    if case .type(let type) = value(ScannedValue(chain: Array(callee.chain.dropLast()), at: callee.at), from: from, depth: depth + 1) {
+    // What it is asked of isn't what it hands on.
+    let guessed = known.guessed
+    defer { known.guessed = guessed }
+    if case .type(let type, _) = value(ScannedValue(chain: Array(callee.chain.dropLast()), at: callee.at), from: from, depth: depth + 1) {
       return member(last.name, of: type) == nil
     }
     return true
@@ -1236,7 +1631,7 @@ struct CodeMapBuilder {
     }
     let receiver = value(ScannedValue(chain: Array(p.callee.chain.dropLast()), at: p.callee.at), from: from, depth: depth + 1)
     switch receiver {
-    case .type(let type): return member(last.name, of: type) == nil ? receiver : .unknown
+    case .type(let type, _): return member(last.name, of: type) == nil ? receiver : .unknown
     case .outside("ObservationRegistrar") where isObservable:
       return p.others.first.map { value($0.value, from: from, depth: depth + 1) } ?? .unknown
     default: return .unknown
@@ -1253,8 +1648,7 @@ struct CodeMapBuilder {
       guard name == "Element" else { return nil }
       name = outer
     }
-    let around = symbols[function].name == "init" ? enclosingType(function).map(generics) ?? [] : []
-    guard generics(function).union(around).contains(name) else { return nil }
+    guard generic[function]?.contains(name) == true else { return nil }
     func bound(_ type: TypeName?, _ step: Step) -> Step? {
       switch (type, step) {
       case (_, .unknown), (_, .outside): return nil
@@ -1288,7 +1682,7 @@ struct CodeMapBuilder {
     var function: Int?
     var written: Step?
     if last.name == "init" || p.callee.chain.count == 1, last.name.isEmpty || last.name == "init" {
-      if case .type(let type) = value(ScannedValue(chain: last.name == "init" ? Array(p.callee.chain.dropLast()) : p.callee.chain, at: p.callee.at), from: from, depth: depth + 1) { function = type }
+      if case .type(let type, _) = value(ScannedValue(chain: last.name == "init" ? Array(p.callee.chain.dropLast()) : p.callee.chain, at: p.callee.at), from: from, depth: depth + 1) { function = type }
     } else if p.callee.chain.count == 1 {
       if let (one, owner) = local(last.name, from: from, at: p.callee.at), let taken = one.parameters {
         // Overloads in one block can't be told apart here.
@@ -1298,9 +1692,11 @@ struct CodeMapBuilder {
       function = named(last.name, from: from, at: p.callee.at, call: call)
       if function == nil { written = name(last.name, from: from, at: p.callee.at, depth: depth + 1) }
     } else {
-      switch value(ScannedValue(chain: Array(p.callee.chain.dropLast()), at: p.callee.at), from: from, depth: depth + 1) {
+      let receiver = value(ScannedValue(chain: Array(p.callee.chain.dropLast()), at: p.callee.at), from: from, depth: depth + 1)
+      switch receiver {
+      case .result(let one, let failure): return last.name == "success" ? one : last.name == "failure" ? failure : .unknown
       case .list(let element): return ["append", "insert", "contains", "firstIndex", "lastIndex", "push", "includes"].contains(last.name) ? element : .unknown
-      case .type(let type):
+      case .type(let type, _):
         let asking = Asking(from: from, receiver: p.callee.chain.dropLast())
         function = member(last.name, of: type, call: call, asking)
         if function.map({ isCase(last.name, not: $0, of: type, asking) }) ?? true, case .parts(let carried) = symbols[type].cases[last.name] {
@@ -1310,6 +1706,13 @@ struct CodeMapBuilder {
         }
         if function == nil, let field = field(last.name, of: type) { written = step(field.type, from: field.owner, at: 0, depth: depth + 1) }
       case .module(let file): function = exported(last.name, from: file)
+      case .outside, .unknown:
+        // A view's type has a name of its own, and has what is added to `View`.
+        guard isSwift(fileOf[from]), let added = added(last.name, to: nil, call: call, Asking(from: from, receiver: p.callee.chain.dropLast())),
+          symbols[added].parent.map({ symbols[$0].name }) == "View" || isVague(receiver)
+        else { return .unknown }
+        self.known.guessed = true
+        function = added
       default: return .unknown
       }
     }
@@ -1320,17 +1723,20 @@ struct CodeMapBuilder {
     }
     guard var function else { return .unknown }
     if isType(function) {
-      guard case .type(let type) = into(function, depth: depth + 1) else { return .unknown }
+      guard case .type(let type, _) = into(function, depth: depth + 1) else { return .unknown }
       guard let made = members[type]?["init"]?.first(where: { handing(symbols[$0].parameters, p) != nil }) else {
         // Made from its properties: the one with the label, or the last that is a closure.
         guard symbols[type].word == "struct", !symbols[type].hasInit, let own = members[type] else { return .unknown }
         if let label = p.label { return own[label]?.first { symbols[$0].kind == .value }.map { into($0, depth: depth + 1) } ?? .unknown }
         guard p.argument == nil else { return .unknown }
+        let given = last.labels ?? []
         let closures = own.values.joined().filter { n in
-          if case .function = symbols[n].type { return symbols[n].kind == .value }
+          if case .function = symbols[n].type { return symbols[n].kind == .value && !given.contains(symbols[n].name) }
           return false
         }
-        return closures.max().map { into($0, depth: depth + 1) } ?? .unknown
+        // As many closures as there are left to give: this is the first.
+        let isFirst = given.filter { $0 == ScanState.trailing }.count == closures.count
+        return (isFirst ? closures.min() : closures.max()).map { into($0, depth: depth + 1) } ?? .unknown
       }
       function = made
     }
@@ -1338,13 +1744,24 @@ struct CodeMapBuilder {
       guard let n = p.argument ?? given.indices.last, given.indices.contains(n), let type = given[n] else { return .unknown }
       return step(type, from: owner, at: at, depth: depth + 1)
     }
-    return handing(symbols[function].parameters, p).map { step($0, from: function, at: 0, depth: depth + 1) } ?? .unknown
+    guard let parameters = symbols[function].parameters, let type = handing(parameters, p) else { return .unknown }
+    if let names = generic[function], mentions(type, names) {
+      // `t.eq(place, .root)`: by what is given before it.
+      return fill(type, bound(parameters, names, last, asking: place(parameters, p), from: from, depth: depth), names, from: function, depth: depth + 1)
+    }
+    return step(type, from: function, at: 0, depth: depth + 1)
   }
 
-  /// The parameter of a function that the closure is given as.
+  /// The type of the parameter of a function that the closure is given as.
   private func handing(_ parameters: [ScannedParameter]?, _ p: ClosureParameter) -> TypeName? {
-    guard let all = parameters else { return nil }
-    if let label = p.label { return all.first { $0.label == label }?.type }
+    guard let all = parameters, let n = place(all, p) else { return nil }
+    if p.label == nil, p.argument != nil, all[n].repeats, case .list(let one) = all[n].type { return one }
+    return all[n].type
+  }
+
+  /// Which parameter that is.
+  private func place(_ all: [ScannedParameter], _ p: ClosureParameter) -> Int? {
+    if let label = p.label { return all.firstIndex { $0.label == label } }
     if let argument = p.argument, let labels = p.labels {
       // Counted by the labels before it, because the ones with a default can be left out.
       var at = 0
@@ -1353,18 +1770,16 @@ struct CodeMapBuilder {
         guard let next = all[at...].firstIndex(where: { $0.label == label }) else { return nil }
         at = next + 1
       }
-      guard argument < labels.count, at > 0 else { return nil }
-      if all[at - 1].repeats, case .list(let one) = all[at - 1].type { return one }
-      return all[at - 1].type
+      return argument < labels.count && at > 0 ? at - 1 : nil
     }
-    if let argument = p.argument { return all.indices.contains(argument) && all[argument].label == "_" ? all[argument].type : nil }
+    if let argument = p.argument { return all.indices.contains(argument) && all[argument].label == "_" ? argument : nil }
     // The first closure after the brackets goes to the first function left that has to be given.
-    var left = all
+    var left = Array(all.indices)
     for label in p.callee.chain.last?.labels ?? [] where label != ScanState.trailing {
-      if let at = left.firstIndex(where: { $0.label == label }), !left[at].repeats { left.remove(at: at) }
+      if let at = left.firstIndex(where: { all[$0].label == label }), !all[left[at]].repeats { left.remove(at: at) }
     }
-    let closures = left.filter { if case .function = $0.type { return true } else { return false } }
-    return (closures.first { !$0.hasDefault } ?? closures.last ?? all.last)?.type
+    let closures = left.filter { if case .function = all[$0].type { return true } else { return false } }
+    return closures.first { !all[$0].hasDefault } ?? closures.last ?? all.indices.last
   }
 
   /// What a function over a list gives its closure of `element`.
@@ -1372,8 +1787,10 @@ struct CodeMapBuilder {
     if name == "reduce" { return p.index == 1 ? element : .unknown }
     if ["sorted", "sort", "min", "max", "toSorted"].contains(name) { return element }
     guard p.count > 1, isSwift(fileOf[from]) else { return p.index == 0 ? element : .unknown }
-    guard case .parts = element else { return .unknown }
-    return step(element, ChainPart(name: String(p.index)), from: from, depth: depth + 1)
+    switch element {
+    case .parts, .object: return step(element, ChainPart(name: String(p.index)), from: from, depth: depth + 1)
+    default: return .unknown
+    }
   }
 }
 
