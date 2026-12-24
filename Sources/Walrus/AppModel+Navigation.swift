@@ -72,9 +72,11 @@ extension AppModel {
 
   /// Where ⇧⌘J walks from: the active pane, or the chat it belongs to when it is that chat's
   /// own terminal or browser beside it (as `WorkspaceLayout.watchedPane` reads it), so
-  /// focusing the chat's terminal after a jump doesn't restart the walk.
+  /// focusing the chat's terminal after a jump doesn't restart the walk. Nil while the active
+  /// pane is out of sight (behind the editor, a board or a new chat): the user isn't at it, so
+  /// it is somewhere to go like any other.
   private var attentionCursor: UUID? {
-    guard let active = selection else { return nil }
+    guard let active = selection, showingWorkspace, !markdownCoveredPanes.contains(active) else { return nil }
     // Only an owner actually in view: behind its zoomed terminal (or under the markdown
     // panel) the chat isn't in front, so jumping to it is not "already there".
     guard let owner = workspace.owner(of: active), owner != active,
@@ -104,6 +106,14 @@ extension AppModel {
     return nextAttention(in: attentionCandidates(waiting: waiting), waiting: waiting)
   }
 
+  /// The chat in front waits on the user, whose keyboard is in the code beside it: the jump is
+  /// then into its message box. Read from `focused`, which a menu item can observe.
+  private var waitsBesideCode: Bool {
+    guard showingCode, markdownPanelFocused, let here = attentionCursor, let thread = threadInfo(for: here) else { return false }
+    return waitingSubagents[here] != nil
+      || ThreadNavigation.Candidate(id: here, status: status(of: thread), unread: false).attention != nil
+  }
+
   /// ⇧⌘J: the next thread waiting on a permission (its own or a subagent's), then errored
   /// ones, then unread ones, in any project. Always looks across projects: what needs you
   /// is rarely in the one on screen.
@@ -111,7 +121,12 @@ extension AppModel {
     let waiting = waitingSubagents
     let candidates = attentionCandidates(waiting: waiting)
     guard let next = nextAttention(in: candidates, waiting: waiting) else {
-      NSSound.beep()
+      // The one that waits is on screen already: put the keyboard there to answer it.
+      if let here = attentionCursor, candidates.contains(where: { $0.id == here && $0.attention != nil }) {
+        focusPaneContent(here)
+      } else {
+        NSSound.beep()
+      }
       return
     }
     let reason = candidates.first { $0.id == next }?.attention
@@ -127,12 +142,16 @@ extension AppModel {
     }
   }
 
-  /// The sidebar's Threads tab; again to go back to the project's chats. `RootView` opens a
-  /// collapsed sidebar on the change.
+  /// Files keeps the navigation order of the last chat list, but isn't itself that list.
+  var threadsTabSelected: Bool { showsThreadList && !showsFiles }
+
+  /// ⇧⌘K always reaches Threads from Files, even when Threads was the last chat list.
   func toggleThreadList() {
     guard !projects.isEmpty else { return }
     showMainWindow()
-    showsThreadList.toggle()
+    showsThreadList = !threadsTabSelected
+    showsFiles = false
+    showColumn()
   }
 
   /// Whether a thread navigation action may run right now: the one rule behind the menu
@@ -164,7 +183,7 @@ extension AppModel {
       case .cycle(let offset):
         return ThreadNavigation.step(from: selection, in: navigationThreads.map(\.id), by: offset) != nil
       case .attention:
-        return nextAttentionThread != nil
+        return waitsBesideCode || nextAttentionThread != nil
       }
     }
   }
@@ -249,7 +268,7 @@ struct ThreadNavigationCommands: View {
 
   var body: some View {
     let _ = allProjects
-    Button(model.showsThreadList ? "Project Chats" : "All Threads") { model.toggleThreadList() }
+    Button(model.threadsTabSelected ? "Project Chats" : "All Threads") { model.toggleThreadList() }
       .keyboardShortcut("k", modifiers: [.command, .shift])
       .disabled(model.projects.isEmpty)
     Divider()

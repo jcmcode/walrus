@@ -52,7 +52,6 @@ struct CommandPalette: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openSettings) private var openSettings
   @State private var notes: [ScratchNotes.Note] = []
-  @AppStorage("sidebarVisible") private var sidebarVisible = true
 
   var body: some View {
     PaletteSearch(base: baseItems())
@@ -420,15 +419,17 @@ private extension CommandPalette {
     out.append(
       PaletteItem(
         id: "diff", category: "Actions",
-        title: (model.showDiff && model.inspectorTab == .diff) ? "Hide Changes & Diff" : "Show Changes & Diff",
+        title: model.changesShown ? "Hide Changes & Diff" : "Show Changes & Diff",
         symbol: "plusminus", tint: Theme.green, shortcut: "⇧⌘D",
         action: { [model] in model.toggleInspector(.diff) }))
-    out.append(
-      PaletteItem(
-        id: "files", category: "Actions",
-        title: (model.showDiff && model.inspectorTab == .files) ? "Hide Files" : "Show Files",
-        symbol: "folder", tint: Theme.blue, shortcut: "⇧⌘E",
-        action: { [model] in model.toggleInspector(.files) }))
+    if !model.projects.isEmpty {
+      out.append(
+        PaletteItem(
+          id: "files", category: "Actions",
+          title: (model.columnShown && model.showsFiles) ? "Hide Files" : "Show Files",
+          symbol: "folder", tint: Theme.blue, shortcut: "⇧⌘E",
+          action: { [model] in model.toggleFiles() }))
+    }
     if let p = model.gitGraphTargetProject {
       out.append(
         PaletteItem(
@@ -634,8 +635,8 @@ private extension CommandPalette {
         symbol: "gearshape", shortcut: "⌘,",
         action: { openSettings() }))
 
-    out += NavigationPalette.items(model: model, sidebarVisible: sidebarVisible) { visible in
-      withAnimation(Theme.snappy) { sidebarVisible = visible }
+    out += NavigationPalette.items(model: model, sidebarVisible: model.columnShown) { [model] visible in
+      withAnimation(Theme.snappy) { if visible != model.columnShown { model.toggleColumn() } }
     }
 
     for p in model.projects {

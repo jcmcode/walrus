@@ -2,6 +2,20 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
+/// Where a file in the editor lives: its folder from the checkout down, and that checkout.
+struct EditorFilePlace {
+  var path: String
+  /// Set when the checkout is a worktree.
+  var branch: String?
+  var root: String
+
+  /// `chat` works in another checkout, so it doesn't see this file. By checkout rather than
+  /// folder: a chat may run in a subfolder of the one the file is in.
+  func isOutside(_ chat: ThreadInfo) -> Bool {
+    chat.isWorktree ? chat.effectiveWorktreePath != root : branch != nil
+  }
+}
+
 /// Handing what is open in the editor to an agent.
 extension AppModel {
   /// `url` as an agent working in `cwd` would name it, or nil when it is outside that folder.
@@ -12,9 +26,8 @@ extension AppModel {
       ?? FileReference.relativePath(of: file.resolvingSymlinksInPath(), inside: folder.resolvingSymlinksInPath())
   }
 
-  /// `url`'s folder as the editor's header shows it: from its checkout down, with the branch
-  /// when that is a worktree. Nil outside the project.
-  func editorPlace(_ url: URL) -> (path: String, branch: String?)? {
+  /// `url`'s folder as the editor's header shows it. Nil outside the project.
+  func editorPlace(_ url: URL) -> EditorFilePlace? {
     guard let project = activeProject else { return nil }
     let trees = threads.filter { $0.projectID == project.id && $0.isWorktree }
     func folder(_ root: String) -> String? {
@@ -22,9 +35,11 @@ extension AppModel {
     }
     let name = (project.path as NSString).lastPathComponent
     for tree in trees {
-      if let path = folder(tree.effectiveWorktreePath) { return (path.isEmpty ? name : path, tree.branch ?? "worktree") }
+      if let path = folder(tree.effectiveWorktreePath) {
+        return EditorFilePlace(path: path.isEmpty ? name : path, branch: tree.branch ?? "worktree", root: tree.effectiveWorktreePath)
+      }
     }
-    return folder(project.path).map { ($0.isEmpty ? name : $0, nil) }
+    return folder(project.path).map { EditorFilePlace(path: $0.isEmpty ? name : $0, branch: nil, root: project.path) }
   }
 
   /// What is selected in `doc`, named for a chat in `cwd` (absolute from another checkout).
@@ -42,8 +57,8 @@ extension AppModel {
 
   /// The file on screen in the editor, when it belongs to `thread`'s checkout.
   func editorDocument(for thread: ThreadInfo) -> MarkdownDocument? {
-    guard showingWorkspace, let dock = markdownDocks[thread.projectID], dock.isShown, let doc = dock.selected,
-      let url = doc.url, doc.loaded, doc.loadError == nil, editorPath(url, in: thread.cwd) != nil
+    guard showingWorkspace, let dock = markdownDocks[thread.projectID], dock.isShown, changesThread(in: dock) == nil,
+      let doc = dock.selected, let url = doc.url, doc.loaded, doc.loadError == nil, editorPath(url, in: thread.cwd) != nil
     else { return nil }
     return doc
   }

@@ -496,9 +496,13 @@ struct WalrusCommands: Commands {
       Button("Focus Previous Pane") { if !model.showPalette { model.cyclePane(by: -1) } }
         .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
         .disabled(model.showPalette || model.workspace.threadIDs.count < 2)
+      // The one ⇧⌘↩: the editor in Code view, the active pane of a split in Agents.
+      Button(model.enlargeTitle ?? "Zoom Pane") { if model.canEnlarge { model.toggleEnlarged() } }
+        .keyboardShortcut(.return, modifiers: [.command, .shift])
+        .disabled(!model.canEnlarge)
       Button("Toggle Diff") { model.toggleInspector(.diff) }
         .keyboardShortcut("d", modifiers: [.command, .shift])
-      Button("Toggle Files") { model.toggleInspector(.files) }
+      Button("Toggle Files") { model.toggleFiles() }
         .keyboardShortcut("e", modifiers: [.command, .shift])
       Button(model.showingCode ? "Show Agents" : "Show Code") {
         model.showMainWindow()

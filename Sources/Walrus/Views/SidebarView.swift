@@ -53,27 +53,18 @@ struct SidebarView: View {
   var body: some View {
     VStack(spacing: 0) {
       if !model.projects.isEmpty { SidebarModeSwitch() }
-      chats
+      if model.showsFiles, let place = model.filesPlace {
+        FilesPanel(cwd: place.cwd, threadID: place.thread, state: model.filePanelState(for: place.cwd))
+          .id(place.cwd)
+      } else {
+        chats
+      }
       Hairline()
       // A design snapshot may include the whole sidebar. Keep account usage out of the PNG.
       UsagePanel(overrideSnapshots: Snapshots.requested == nil ? nil : [])
     }
     .themedSurface(.sidebar)
     .onDisappear { drag.clear() }
-    .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
-      if requested {
-        openFilter()
-        model.sidebarFilterRequested = false
-      }
-    }
-    // The command palette's Rename and Delete use this sidebar's editor and confirmation.
-    .onChange(of: model.threadRenameRequest, initial: true) { _, id in
-      guard let id else { return }
-      model.threadRenameRequest = nil
-      guard let thread = model.threadInfo(for: id), !thread.archived else { return }
-      revealForRename(thread)
-      beginRename(thread)
-    }
     .onChange(of: model.threadDeleteRequest, initial: true) { _, id in
       guard let id else { return }
       model.threadDeleteRequest = nil
@@ -176,6 +167,20 @@ struct SidebarView: View {
         .frame(maxHeight: 190)
         .fixedSize(horizontal: false, vertical: true)
       }
+    }
+    .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
+      if requested {
+        openFilter()
+        model.sidebarFilterRequested = false
+      }
+    }
+    // Wait for the list to mount before handing the keyboard to its inline editor.
+    .onChange(of: model.threadRenameRequest, initial: true) { _, id in
+      guard let id else { return }
+      model.threadRenameRequest = nil
+      guard let thread = model.threadInfo(for: id), !thread.archived else { return }
+      revealForRename(thread)
+      beginRename(thread)
     }
   }
 
@@ -696,35 +701,52 @@ private struct ThreadRowMenu: View {
   }
 }
 
-/// The sidebar's two lists: the open project's chats, or every project's open threads.
+/// Keep the waiting count in the switch so changes to a session don't redraw the file tree.
 struct SidebarModeSwitch: View {
   static let threadsSymbol = "list.bullet"
   @Environment(AppModel.self) private var model
 
   var body: some View {
-    let threads = model.showsThreadList
-    HStack(spacing: 1) {
-      SidebarModeButton(title: "Project", symbol: "folder", active: !threads) { model.showsThreadList = false }
-        .help("One project and its chats")
-      // The project's list can't show what waits in other projects, so the way there does.
-      let waiting = model.sessionsWaitingOnSubagents
-      let needsYou = threads ? 0 : ThreadList.needingYou(model.threads, projects: model.projects) {
-        waiting.contains($0.id) ? .needsInput : model.status(of: $0)
-      }
-      SidebarModeButton(title: "Threads", symbol: Self.threadsSymbol, active: threads, badge: needsYou) {
-        model.showsThreadList = true
-      }
-      .help("Every project's open threads, newest first (⇧⌘K)")
+    let threads = model.threadsTabSelected
+    let files = model.showsFiles
+    let badge = threads ? 0 : needsYou
+    ViewThatFits(in: .horizontal) {
+      buttons(threads: threads, files: files, badge: badge, icons: true)
+      buttons(threads: threads, files: files, badge: badge, icons: false)
     }
     .padding(2)
     .outlined(Theme.bg.opacity(0.5), radius: Theme.radius)
     .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 2)
   }
+
+  private var needsYou: Int {
+    let waiting = model.sessionsWaitingOnSubagents
+    return ThreadList.needingYou(model.threads, projects: model.projects) {
+      waiting.contains($0.id) ? .needsInput : model.status(of: $0)
+    }
+  }
+
+  private func buttons(threads: Bool, files: Bool, badge: Int, icons: Bool) -> some View {
+    HStack(spacing: 1) {
+      SidebarModeButton(title: "Project", symbol: icons ? "bubble.left.and.bubble.right" : nil, active: !threads && !files) {
+        model.showsFiles = false
+        model.showsThreadList = false
+      }
+      .help("One project and its chats")
+      SidebarModeButton(title: "Threads", symbol: icons ? Self.threadsSymbol : nil, active: threads, badge: badge) {
+        model.showsFiles = false
+        model.showsThreadList = true
+      }
+      .help("Every project's open threads, newest first (⇧⌘K)")
+      SidebarModeButton(title: "Files", symbol: icons ? "folder" : nil, active: files) { model.showFiles() }
+        .help("Files in this checkout (⇧⌘E)")
+    }
+  }
 }
 
 private struct SidebarModeButton: View {
   let title: String
-  let symbol: String
+  let symbol: String?
   let active: Bool
   var badge = 0
   let action: () -> Void
@@ -732,13 +754,14 @@ private struct SidebarModeButton: View {
 
   var body: some View {
     Button(action: action) {
-      HStack(spacing: 5) {
-        Image(systemName: symbol).font(.system(size: 10.5))
-        Text(title).font(Theme.ui(12, .medium)).lineLimit(1)
+      HStack(spacing: 4) {
+        if let symbol { Image(systemName: symbol).font(.system(size: 10.5)) }
+        Text(title).font(Theme.ui(11, .medium)).lineLimit(1)
         if badge > 0 { ChromeBadge(text: "\(min(badge, 99))", color: Theme.amber) }
       }
       .foregroundStyle(active ? Theme.text : (hover ? Theme.textDim : Theme.textMuted))
-      .padding(.horizontal, 9).frame(maxWidth: .infinity).frame(height: 24)
+      .fixedSize()
+      .padding(.horizontal, 4).frame(maxWidth: .infinity).frame(height: 24)
       .background(active ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
       .contentShape(Rectangle())
     }

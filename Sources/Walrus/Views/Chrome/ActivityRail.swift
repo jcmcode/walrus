@@ -3,8 +3,8 @@ import SwiftUI
 import WalrusCore
 
 /// The rail on the window's right edge: the one place for the open chat's code and git. Every
-/// button has its name under its icon. Panels first (Changes with a changed-file count, Files,
-/// GitHub, the branch graph), then the branch's pull request and checks, then sync. Push
+/// button has its name under its icon. Panels first (Changes with a changed-file count, except in
+/// Code view, GitHub, the branch graph), then the branch's pull request and checks, then sync. Push
 /// (Publish on a branch with no upstream) and Pull appear only when they apply. Panel buttons toggle the
 /// InspectorPanel to that tab.
 struct ActivityRail: View {
@@ -17,17 +17,15 @@ struct ActivityRail: View {
 
   var body: some View {
     let s = git.summary
-    let inspector = model.showDiff && model.githubProject == nil
-      && model.gitGraphProject == nil && model.openRambleID == nil && !model.showingNewChat
     // Nothing writes to a checkout that is missing or on its way out.
     let locked = model.worktreeUnavailable(thread.id)
     VStack(spacing: 2) {
-      RailButton(
-        "Changes", symbol: "plusminus", help: changesHelp(s), active: inspector && model.inspectorTab == .diff,
-        badge: GitSyncSummary.badge(s?.changed ?? 0), badgeColor: Theme.amber
-      ) { model.toggleInspector(.diff) }
-      RailButton("Files", symbol: "folder", help: "Files (⇧⌘E)", active: inspector && model.inspectorTab == .files) {
-        model.toggleInspector(.files)
+      // In Code view they are the editor's first tab.
+      if !model.showingCode {
+        RailButton(
+          "Changes", symbol: "plusminus", help: changesHelp(s), active: model.changesShown,
+          badge: GitSyncSummary.badge(s?.changed ?? 0), badgeColor: Theme.amber
+        ) { model.toggleInspector(.diff) }
       }
       RailButton(
         "GitHub", symbol: "tray.full", help: githubHelp, active: model.githubProject != nil,

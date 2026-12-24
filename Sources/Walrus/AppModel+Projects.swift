@@ -87,7 +87,9 @@ extension AppModel {
       inspectorTab = tab
     }
     inspectorWide = defaults.bool(forKey: Self.inspectorWideKey)
-    showDiff = defaults.bool(forKey: Self.inspectorOpenKey)
+    // Files used to be a tab here; it is in the left column now.
+    let wasFiles = defaults.string(forKey: Self.inspectorTabKey) == "files"
+    showDiff = !wasFiles && defaults.bool(forKey: Self.inspectorOpenKey)
   }
 
   func saveInspectorState() {

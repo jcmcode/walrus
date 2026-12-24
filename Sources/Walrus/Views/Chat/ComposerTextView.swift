@@ -93,6 +93,7 @@ struct ComposerTextView: NSViewRepresentable {
     let coordinator = context.coordinator
     var needsLayout = coordinator.parent.maxLines != maxLines
     coordinator.parent = self
+    coordinator.covered = context.environment.workspaceCovered
     guard let tv = scroll.documentView as? ComposerNSTextView else { return }
     if coordinator.applyStyleIfNeeded(tv) { needsLayout = true }
     if tv.isEditable != isEnabled {
@@ -114,9 +115,14 @@ struct ComposerTextView: NSViewRepresentable {
       sync.buffer = text
     }
     if needsLayout { coordinator.recomputeHeight(tv) }
-    if !isEnabled, let window = tv.window, window.firstResponder === tv {
-      // Archived / handed off while focused: don't keep taking keys.
-      DispatchQueue.main.async { if window.firstResponder === tv { window.makeFirstResponder(nil) } }
+    if !isEnabled || coordinator.covered {
+      // Archived / handed off while focused, or behind the editor: don't keep taking keys. Any
+      // composer may be put there, so it is seen to here and not left to each owner.
+      if let window = tv.window, window.firstResponder === tv {
+        DispatchQueue.main.async {
+          if !coordinator.parent.isEnabled || coordinator.covered, window.firstResponder === tv { window.makeFirstResponder(nil) }
+        }
+      }
     } else if focused, tv.window?.firstResponder !== tv {
       // Only ever *take* focus here; losing it happens when something else becomes first
       // responder (see `Coordinator.syncFocus`).
@@ -140,6 +146,8 @@ struct ComposerTextView: NSViewRepresentable {
 
   final class Coordinator: NSObject, NSTextViewDelegate {
     var parent: ComposerTextView
+    /// `workspaceCovered`, for requests that land later.
+    var covered = false
     /// Per-editor undo. The window's shared manager would let ⌘Z in one split pane
     /// walk back into (and wipe) another pane's draft.
     let undo = UndoManager()
@@ -206,7 +214,7 @@ struct ComposerTextView: NSViewRepresentable {
     /// (focus moved elsewhere, or the composer was disabled) by the time this runs.
     func requestFocus(_ tv: NSTextView) {
       DispatchQueue.main.async { [weak tv] in
-        guard let tv, self.parent.focused, tv.isEditable, let window = tv.window,
+        guard let tv, self.parent.focused, !self.covered, tv.isEditable, let window = tv.window,
           window.firstResponder !== tv
         else { return }
         window.makeFirstResponder(tv)

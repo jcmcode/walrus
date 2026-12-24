@@ -7,6 +7,11 @@ import WalrusCore
 ///   ┌ TopBar ─────────────────────────────────────────────────────────┐
 ///   │ Sidebar │ detail (workspace ⟷ inspector | GitHub | empty)  │ Rail │
 ///   └ StatusBar ──────────────────────────────────────────────────────┘
+///
+/// The left column is the one place to find things: chats or files. In Code view the detail is
+/// the editor with a chat on its right. A window too small for all three shows the column as an
+/// icon strip and opens it over the code (`LeftColumnGeometry`); a maximized editor
+/// (`MarkdownDock.maximized`) has everything between the two bars.
 struct RootView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openWindow) private var openWindow
@@ -15,7 +20,6 @@ struct RootView: View {
   @State private var git: ChromeGitMonitor
   @State private var fullScreen = false
   @State private var firstRunSheetOffered = false
-  @AppStorage("sidebarVisible") private var sidebarVisible = true
   @AppStorage("sidebarWidth") private var sidebarWidthStored: Double = Theme.sidebarDefaultWidth
 
   @MainActor init(git: ChromeGitMonitor? = nil) {
@@ -33,19 +37,23 @@ struct RootView: View {
     // Glass: the sidebar floats as an inset glass card that also runs under the top bar's
     // leading segment (traffic lights + sidebar buttons), like macOS 26 apps. Hairlines that
     // would cut across the card start after it.
-    let cardLead: CGFloat = glass && sidebarVisible ? sidebarWidth + 1 : 0
+    let maximized = model.editorMaximized
+    let column = LeftColumnGeometry.place(wanted: model.sidebarVisible, fits: model.columnFits, maximized: maximized)
+    let docked = column == .docked
+    let peeked = model.columnPeek && !docked
+    let cardLead: CGFloat = glass && docked ? sidebarWidth + 1 : 0
     VStack(spacing: 0) {
-      TopBar(git: git, sidebarVisible: $sidebarVisible, sidebarWidth: sidebarWidth, fullScreen: fullScreen)
+      TopBar(git: git, sidebarVisible: docked, sidebarWidth: sidebarWidth, fullScreen: fullScreen)
       if glass { Hairline().padding(.leading, cardLead) }
       HStack(spacing: 0) {
-        if sidebarVisible {
+        if docked {
           SidebarView()
             .padding(.leading, glass ? Theme.floatingInset : 0)
             .padding(.trailing, glass ? 2 : 0)
             .frame(width: sidebarWidth)
             .transition(.move(edge: .leading))
           SidebarResizer(width: $sidebarWidthStored)
-        } else {
+        } else if column == .strip {
           SessionRail()
             .modifier(SessionRailHoverOverlay())
             .zIndex(1)
@@ -53,15 +61,20 @@ struct RootView: View {
         detail
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           .modifier(ContentSheet(enabled: !glass))
-        SelectedActivityRail(git: git)
+        if !maximized { SelectedActivityRail(git: git) }
       }
+      .accessibilityHidden(peeked)
+      .overlay(alignment: .leading) {
+        if peeked { ColumnPeek(width: sidebarWidth) }
+      }
+      .environment(git)  // the Files header and the Changes tab read the same poll
       .coordinateSpace(name: SessionRailHoverOverlay.workspace)
       if glass { Hairline().padding(.leading, cardLead) }
       StatusBar(git: git)
     }
     .ignoresSafeArea(.container, edges: .top)
     .background(alignment: .topLeading) {
-      if glass && sidebarVisible {
+      if glass && docked {
         Color.clear
           .themedSurface(.floating, in: RoundedRectangle(cornerRadius: Theme.floatingRadius, style: .continuous))
           .frame(width: sidebarWidth - Theme.floatingInset - 2)
@@ -79,11 +92,19 @@ struct RootView: View {
                    background: Theme.bg)
     }
     .background { ChromeGitWatch(git: git) }
-    .onChange(of: model.sidebarFilterRequested, initial: true) { _, requested in
-      if requested { sidebarVisible = true }
+    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { model.windowWidth = $0 }
+    .onChange(of: sidebarWidth, initial: true) { _, width in model.columnWidth = width }
+    // Back beside the content, it isn't also over it.
+    .onChange(of: docked) { _, docked in if docked { model.columnPeek = false } }
+    // The list consumes these requests once mounted, even from the strip or a maximized editor.
+    .onChange(of: model.sidebarFilterRequested || model.threadRenameRequest != nil, initial: true) { _, requested in
+      guard requested else { return }
+      model.showsFiles = false
+      model.showColumn()
     }
-    // ⇧⌘K changes what the sidebar lists, which says nothing while it is collapsed.
-    .onChange(of: model.showsThreadList) { sidebarVisible = true }
+    .onChange(of: model.threadDeleteRequest, initial: true) { _, id in
+      if id != nil { model.showColumn() }
+    }
     .onAppear {
       ScratchWindows.openWindowAction = openWindow
       // These runs never probe the Mac, so there is no setup report to wait for.
@@ -173,7 +194,6 @@ private struct WorkspaceDetail: View {
   @Environment(AppModel.self) private var model
   /// The width the user dragged the inspector to, 0 until they have.
   @AppStorage("inspectorWidth") private var inspectorWidth: Double = 0
-  @AppStorage("filesPanelWidth") private var filesWidth: Double = 0
   /// Held here until the drag ends, so the defaults aren't written on every frame.
   @State private var liveInspectorWidth: CGFloat?
 
@@ -186,25 +206,23 @@ private struct WorkspaceDetail: View {
           .id(id)
       } else {
         GeometryReader { proxy in
-          let files = model.inspectorTab == .files
           let width = InspectorGeometry.width(
-            stored: liveInspectorWidth ?? CGFloat(files ? filesWidth : inspectorWidth),
-            wide: liveInspectorWidth == nil && model.inspectorWide, viewport: proxy.size.width, files: files)
+            stored: liveInspectorWidth ?? CGFloat(inspectorWidth),
+            wide: liveInspectorWidth == nil && model.inspectorWide, viewport: proxy.size.width)
           HStack(spacing: 0) {
             MarkdownDockHost(root: root) { WorkspaceView(root: root) }
               .frame(maxWidth: .infinity)
-            if model.showDiff, let thread = model.chromeThread {
+            // In Code view the changes are a tab of the editor instead.
+            if model.showDiff, !model.showingCode, let thread = model.chromeThread {
               PanelResizeHandle(label: "Resize inspector", panelWidth: width) { asked in
-                liveInspectorWidth = InspectorGeometry.clamp(
-                  asked, viewport: proxy.size.width,
-                  minimum: files ? InspectorGeometry.filesMinimumWidth : InspectorGeometry.minimumWidth)
+                liveInspectorWidth = InspectorGeometry.clamp(asked, viewport: proxy.size.width)
               } end: {
                 guard let live = liveInspectorWidth else { return }
-                if files { filesWidth = Double(live) } else { inspectorWidth = Double(live) }
+                inspectorWidth = Double(live)
                 model.inspectorWide = false  // the dragged width is the one to keep
                 liveInspectorWidth = nil
               } reset: {
-                if files { filesWidth = 0 } else { inspectorWidth = 0 }
+                inspectorWidth = 0
                 model.inspectorWide = false
               }
               InspectorPanel(cwd: thread.cwd, threadID: thread.id)
@@ -224,6 +242,77 @@ private struct WorkspaceDetail: View {
       MarkdownDockHost(root: nil) { NewChatView(project: project).id(project.id) }
     } else {
       MarkdownDockHost(root: nil) { EmptyStateView() }
+    }
+  }
+}
+
+/// The left column over the content, for a window too small to have it beside (and over a
+/// maximized editor). A click outside it, Esc or picking something puts it away.
+private struct ColumnPeek: View {
+  @Environment(AppModel.self) private var model
+  let width: CGFloat
+
+  var body: some View {
+    ZStack(alignment: .leading) {
+      Color.black.opacity(0.18)
+        .contentShape(Rectangle())
+        .onTapGesture { model.columnPeek = false }
+        .accessibilityHidden(true)
+      SidebarView()
+        .frame(width: width)
+        .background(Theme.sidebar)
+        .background { PeekKeyboard { model.columnPeek = false } }  // spans the column: it tells what is in it
+        .overlay(alignment: .trailing) { Rectangle().fill(Theme.borderStrong).frame(width: 1) }
+        .compositingGroup()
+        .shadow(color: .black.opacity(0.35), radius: 14, x: 4)
+    }
+    .onExitCommand { model.columnPeek = false }
+    .transition(.opacity)
+  }
+}
+
+/// Holds the keyboard for the column while it lies over the code, so keys don't go on into a
+/// file or message behind it, and gives it back to where it was. The Files search field takes it
+/// from here (`FilesPanel`).
+private struct PeekKeyboard: NSViewRepresentable {
+  let close: () -> Void
+
+  func makeNSView(context: Context) -> HolderView { HolderView() }
+  func updateNSView(_ view: HolderView, context: Context) { view.close = close }
+
+  final class HolderView: NSView {
+    var close: (() -> Void)?
+    private weak var previous: NSResponder?
+
+    override var acceptsFirstResponder: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func cancelOperation(_ sender: Any?) { close?() }
+    override func keyDown(with event: NSEvent) {
+      if event.keyCode == 53 { close?() } else { super.keyDown(with: event) }
+    }
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      guard let window else { return }
+      let first = window.firstResponder
+      // A field types through the window's shared editor; the field is what to go back to.
+      if let editor = first as? NSTextView, editor.isFieldEditor {
+        previous = editor.delegate as? NSView
+      } else {
+        previous = first
+      }
+      window.makeFirstResponder(self)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+      super.viewWillMove(toWindow: newWindow)
+      guard newWindow == nil, let window else { return }
+      // Unless what was picked in the column has taken it already.
+      guard window.firstResponder === window || window.firstResponder === self
+        || FocusedRect.of(window).map({ FocusedRect.contains(self, $0) }) == true
+      else { return }
+      let back = previous as? NSView
+      window.makeFirstResponder(back?.window === window ? back : nil)
     }
   }
 }
@@ -258,9 +347,17 @@ private struct ChromeGitWatch: View {
 
 /// The gap between sidebar and content, drawn only under the pointer, with a wider invisible drag handle; double-click resets the width.
 private struct SidebarResizer: View {
+  @Environment(AppModel.self) private var model
   @Binding var width: Double
   @State private var start: Double?
   @State private var hover = false
+
+  /// In Code view a column too wide gives way to the editor, which would take this handle away
+  /// in the middle of the drag: stop at the widest that stays.
+  private func clamped(_ asked: CGFloat) -> Double {
+    let range = Theme.sidebarWidthRange
+    return Double(max(range.lowerBound, min(asked, range.upperBound, model.widestColumn.rounded(.down))))
+  }
 
   var body: some View {
     Rectangle()
@@ -282,12 +379,11 @@ private struct SidebarResizer: View {
               .onChanged { v in
                 let s = start ?? width
                 start = s
-                let r = Theme.sidebarWidthRange
-                width = Double(min(max(CGFloat(s) + v.translation.width, r.lowerBound), r.upperBound))
+                width = clamped(CGFloat(s) + v.translation.width)
               }
               .onEnded { _ in start = nil }
           )
-          .onTapGesture(count: 2) { width = Theme.sidebarDefaultWidth }
+          .onTapGesture(count: 2) { width = clamped(Theme.sidebarDefaultWidth) }
       }
       .zIndex(1)
   }

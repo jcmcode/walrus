@@ -9,10 +9,17 @@ import WalrusCore
 @Observable
 final class MarkdownDock {
   var docs: [MarkdownDocument] = []
-  var selectedID: UUID?
+  /// Picking a file leaves the Changes tab.
+  var selectedID: UUID? { didSet { showsChanges = false } }
   var visible = false
   /// The chat beside the editor is hidden.
   var expanded = false
+  /// The editor has the whole window body: no column, chat or rail (⇧⌘↩). Laid over the layout,
+  /// which it never changes, so leaving finds every width and panel as it was. Not saved:
+  /// starting with the agents out of sight would be a surprise.
+  var maximized = false
+  /// The Changes tab, always first, is the one on show.
+  var showsChanges = false
   /// The user's own width (fraction of the workspace), nil follows the layout.
   var widthFraction: Double?
   /// The user last clicked in the panel: its shortcuts (⌘S) win over a note pane's.
@@ -24,8 +31,16 @@ final class MarkdownDock {
   /// Code view is on. It can be on with nothing open: the user picks a file there.
   var isShown: Bool { visible }
   var hasUnsaved: Bool { docs.contains(where: \.isDirty) }
+  /// No chat is beside the editor.
+  var alone: Bool { expanded || maximized }
   /// Only documents are open, no code.
   var isProse: Bool { !docs.isEmpty && !docs.contains(where: \.isCode) }
+
+  /// Move the keyboard into the panel, whatever it shows.
+  func takeKeyboard() {
+    focused = true
+    focusRequests += 1
+  }
 }
 
 extension AppModel {
@@ -39,7 +54,7 @@ extension AppModel {
   var markdownCoveredPanes: Set<UUID> {
     guard let dock = markdownDock, dock.isShown else { return [] }
     let all = Set(workspace.threadIDs)
-    guard !dock.expanded, !codeIsNarrow, let beside = workspace.active else { return all }
+    guard !dock.alone, let beside = workspace.active else { return all }
     return all.subtracting([beside])
   }
 
@@ -60,7 +75,7 @@ extension AppModel {
   /// The editor fills the window: no pane can be seen, so none may be typed into or closed.
   var codeHidesPanes: Bool {
     guard let dock = markdownDock, showingCode else { return false }
-    return dock.expanded || codeIsNarrow
+    return dock.alone
   }
 
   /// The pane being watched, as the window shows it: in Code view that is the one beside the
@@ -70,18 +85,20 @@ extension AppModel {
   }
 
   /// The user asked for a pane (picked a chat, stepped to one, opened a terminal, handed code
-  /// to a chat): an editor filling the window makes room for it, or gives way when there is
-  /// none. Only for that. What happens by itself (an agent closing its browser, a shell
+  /// to a chat): an editor filling the window makes room for it. Only for that. What happens by itself (an agent closing its browser, a shell
   /// ending, a project switch) must not move the user out of the code; it goes through
   /// `focusComposer` and `focusPaneContent`, which do nothing while the panes are hidden.
   func revealPanes() {
+    columnPeek = false
     guard let dock = markdownDock, dock.isShown else { return }
     if dock.expanded { dock.expanded = false }
-    if codeIsNarrow { leaveCode(dock) }
+    if dock.maximized { dock.maximized = false }
   }
 
   private func leaveCode(_ dock: MarkdownDock) {
+    columnPeek = false
     dock.focused = false
+    dock.maximized = false
     let active = workspace.active
     // Another chat was picked beside the code: the split comes back, not the zoom of the old one.
     if let zoomed = workspace.zoomed, zoomed != active { toggleZoom(zoomed) }
@@ -112,11 +129,9 @@ extension AppModel {
   }
 
   private func present(_ dock: MarkdownDock, focus: Bool = true) {
+    columnPeek = false
     revealWorkspace()
-    if focus {
-      dock.focused = true
-      dock.focusRequests += 1
-    }
+    if focus { dock.takeKeyboard() }
     guard !dock.visible else { return }
     withAnimation(Self.markdownAnimation) { dock.visible = true }
   }
@@ -209,7 +224,158 @@ extension AppModel {
     guard let pid = markdownProjectID else { return }
     let dock = dock(for: pid)
     present(dock)
-    if dock.docs.isEmpty, chromeThread != nil { openInspector(.files) }
+    if dock.docs.isEmpty, chromeThread != nil { showFiles() }
+  }
+
+  /// The editor is on screen and has the whole window body.
+  var editorMaximized: Bool { showingCode && markdownDock?.maximized == true }
+
+  /// ⇧⌘↩ in Code view, and the button on the editor's tab bar.
+  func toggleMaximizedEditor() {
+    guard showingCode, let dock = markdownDock else { return }
+    coverChat(dock) {
+      dock.maximized.toggle()
+      columnPeek = false
+    }
+  }
+
+  /// The tab bar's Hide Chat / Show Chat.
+  func toggleChatBesideEditor() {
+    guard showingCode, let dock = markdownDock else { return }
+    coverChat(dock) { dock.expanded.toggle() }
+  }
+
+  /// `change` may put the chat out of sight. Where the keyboard is has to be read before it
+  /// does: afterwards the chat lies under the editor, in the same place.
+  private func coverChat(_ dock: MarkdownDock, _ change: () -> Void) {
+    let covered = codeHidesPanes, inside = !covered && MarkdownPanelHitArea.keyboardIsInside
+    withAnimation(Self.markdownAnimation, change)
+    guard !covered, codeHidesPanes else { return }
+    // Someone typing a question for an agent keeps their place.
+    if inside { dock.focused = true } else { dock.takeKeyboard() }
+  }
+
+  /// What ⇧⌘↩ does now, as its menu item names it: the editor in Code view, else the active
+  /// pane of a split. Nil with nothing to enlarge.
+  var enlargeTitle: String? {
+    if showingCode { return editorMaximized ? "Restore Editor" : "Maximize Editor" }
+    guard showingWorkspace, selection != nil, workspace.threadIDs.count > 1 else { return nil }
+    return workspace.zoomed != nil ? "Restore Panes" : "Zoom Pane"
+  }
+
+  /// Only from the main window with nothing over it, like the other navigation keys: a sheet,
+  /// the palette and other windows keep the chord.
+  var canEnlarge: Bool {
+    enlargeTitle != nil && MainWindowFocus.shared.isKey && mainWindowHasKeyboard && !showPalette
+      && mainWindow?.attachedSheet == nil
+  }
+
+  func toggleEnlarged() {
+    if showingCode { return toggleMaximizedEditor() }
+    if enlargeTitle != nil, let id = selection { toggleZoom(id) }
+  }
+
+  // MARK: The Changes tab
+
+  /// The chat whose changes the editor shows instead of a file. Without a chat in front there
+  /// is no checkout to show, and no tab.
+  func changesThread(in dock: MarkdownDock) -> ThreadInfo? { dock.showsChanges ? chromeThread : nil }
+
+  /// ⌘W in Code view, unless the chat beside the code has the keyboard (false): from the
+  /// changes back to the files, else close the file, and with nothing open leave the code.
+  /// Never the window, and nothing the editor covers.
+  func closeInEditor() -> Bool {
+    guard showingCode, let dock = markdownDock else { return false }
+    if columnPeek {  // lying over the file, which must not close behind it
+      columnPeek = false
+      return true
+    }
+    if !codeHidesPanes, MarkdownPanelHitArea.chatHoldsKeyboard { return false }
+    if changesThread(in: dock) != nil {
+      dock.showsChanges = false
+    } else if let doc = dock.selected {
+      closeMarkdown(doc, in: dock)
+    } else {
+      hideMarkdownPanel()
+    }
+    return true
+  }
+
+  // MARK: The left column
+
+  /// The column lists files. Agents and Code each remember their own.
+  var showsFiles: Bool {
+    get { showingCode ? codeShowsFiles : agentsShowFiles }
+    set { if showingCode { codeShowsFiles = newValue } else { agentsShowFiles = newValue } }
+  }
+
+  /// The window has room for the column beside the content. Worked out from the two widths
+  /// `RootView` measures: a verdict it reported came a layout late, so ⇧⌘M in a small window
+  /// asked for a column that was about to give way.
+  var columnFits: Bool { windowWidth == 0 || columnWidth <= widestColumn }
+  /// The widest the column can be dragged before it would have to give way.
+  var widestColumn: CGFloat {
+    LeftColumnGeometry.widest(
+      window: windowWidth, rail: Theme.railWidth, code: showingCode, chat: markdownDock?.expanded != true)
+  }
+
+  /// The column is on screen, beside the content or over it.
+  var columnShown: Bool { columnPeek || (sidebarVisible && columnFits && !editorMaximized) }
+
+  /// Bring the column into view: beside the content where it fits, else over it.
+  func showColumn() {
+    guard !columnShown else { return }
+    if columnFits, !editorMaximized { sidebarVisible = true } else { columnPeek = true }
+  }
+
+  /// ⌃⌘S.
+  func toggleColumn() {
+    if columnPeek {
+      columnPeek = false
+    } else if columnShown {
+      sidebarVisible = false
+    } else {
+      showColumn()
+    }
+  }
+
+  // MARK: A checkout's changes
+
+  /// The one `DiffModel` of a checkout, whichever view shows it.
+  func changes(in cwd: String) -> DiffModel {
+    if let model = changeModels[cwd] { return model }
+    let model = DiffModel(cwd: cwd)
+    changeModels[cwd] = model
+    return model
+  }
+
+  /// Drop what is remembered for checkouts no thread or project has any more, and for `removed`,
+  /// a worktree that was just taken off disk. One still on screen goes with its next cleanup.
+  func forgetCheckouts(removed: String? = nil) {
+    let known = Set(threads.map(\.cwd) + projects.map(\.path))
+    func gone(_ cwd: String) -> Bool {
+      !known.contains(cwd) || removed.map { cwd == $0 || cwd.hasPrefix($0 + "/") } == true
+    }
+    changeModels = changeModels.filter { cwd, model in !gone(cwd) || model.isOnScreen }
+    filePanelStates = filePanelStates.filter { cwd, _ in !gone(cwd) }
+  }
+
+  /// The checkout the column lists: that of the chat in front, else the project's folder.
+  var filesPlace: (cwd: String, thread: UUID?)? {
+    if let thread = chromeThread { return (thread.cwd, thread.id) }
+    return newThreadTarget.map { ($0.path, nil) }
+  }
+
+  func showFiles() {
+    guard !projects.isEmpty else { return }
+    showsFiles = true
+    showColumn()
+  }
+
+  /// ⇧⌘E: the files, and again for the chats (or, over the code, to put them away).
+  func toggleFiles() {
+    guard columnShown, showsFiles else { return showFiles() }
+    if columnPeek { columnPeek = false } else { showsFiles = false }
   }
 
   /// The keyboard is being moved into a pane (navigation, a composer focus request): the panel
@@ -259,21 +425,16 @@ extension AppModel {
   func removeMarkdown(_ doc: MarkdownDocument, from dock: MarkdownDock) {
     guard let index = dock.docs.firstIndex(where: { $0.id == doc.id }) else { return }
     doc.close()
-    if dock.docs.count == 1 {
-      // The last tab: slide the panel out first so its content doesn't vanish mid-animation.
-      withAnimation(Self.markdownAnimation) {
-        leaveCode(dock)
-        dock.expanded = false
-      }
-      dock.docs.removeAll()
-      dock.selectedID = nil
-      if let id = selection { focusComposer(id) }
-      return
-    }
+    let changes = dock.showsChanges
     dock.docs.remove(at: index)
-    if dock.selectedID == doc.id {
+    if dock.docs.isEmpty {
+      // Still Code view, as it was, offering what to open next: only the user changes views.
+      dock.selectedID = nil
+      if dock.focused { dock.focusRequests += 1 }
+    } else if dock.selectedID == doc.id {
       dock.selectedID = dock.docs[min(index, dock.docs.count - 1)].id
     }
+    dock.showsChanges = changes  // closing a file behind them doesn't leave the changes
   }
 
   /// "Save changes?" as a sheet on the main window. `done(true)` once saved or discarded.

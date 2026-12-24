@@ -389,6 +389,29 @@ extension Git {
     return .failure(GitError(msg))
   }
 
+  /// Commit what the user was looking at (`reviewed`), staging everything first when nothing was
+  /// staged and they were told so. Agents write while a list is on screen, so it is read again
+  /// here and a checkout that no longer matches is refused: staging all would otherwise take in
+  /// files nobody has seen.
+  public static func commit(
+    _ cwd: String, message: String, reviewed: GitStatus, stageAllIfNone: Bool
+  ) -> Result<String, GitError> {
+    guard let now = status(cwd) else { return .failure(GitError("not a git repository")) }
+    func files(_ s: GitStatus, stagedOnly: Bool) -> Set<String> {
+      Set(s.files.filter { !stagedOnly || $0.area == .staged }.map { "\($0.status) \($0.id)" })
+    }
+    let staged = reviewed.files.contains { $0.area == .staged }
+    let stagesAll = stageAllIfNone && !staged
+    // Staged files are all a plain commit takes; the rest may change as it likes.
+    guard now.branch == reviewed.branch, files(now, stagedOnly: true) == files(reviewed, stagedOnly: true),
+      !stagesAll || files(now, stagedOnly: false) == files(reviewed, stagedOnly: false)
+    else {
+      return .failure(GitError("The changes are not the ones shown any more, so nothing was committed. Look at the updated list and commit again."))
+    }
+    if stagesAll, case .failure(let e) = stageAll(cwd) { return .failure(e) }
+    return commit(cwd, message: message)
+  }
+
   public static func branches(_ cwd: String) -> [String] {
     let r = git(cwd, ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"])
     guard r.ok else { return [] }

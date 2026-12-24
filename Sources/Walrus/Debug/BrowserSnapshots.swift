@@ -151,7 +151,7 @@ enum BrowserSnapshots: SnapshotArea {
     if let root = m.workspace.root {
       renderer.shot("browser-hidden-busy", CGSize(width: 1480, height: 650)) {
         VStack(spacing: 0) {
-          TopBar(git: ChromeGitMonitor(), sidebarVisible: .constant(true), sidebarWidth: Theme.sidebarDefaultWidth)
+          TopBar(git: ChromeGitMonitor(), sidebarVisible: true, sidebarWidth: Theme.sidebarDefaultWidth)
           Hairline()
           HStack(spacing: 0) {
             SidebarView(allProjectsOverride: false).frame(width: Theme.sidebarDefaultWidth)
@@ -178,7 +178,7 @@ enum BrowserSnapshots: SnapshotArea {
     if let root = m.workspace.root {
       renderer.shot("browser-user-opened", CGSize(width: 1480, height: 650), settle: 0.3) {
         VStack(spacing: 0) {
-          TopBar(git: ChromeGitMonitor(), sidebarVisible: .constant(true), sidebarWidth: Theme.sidebarDefaultWidth)
+          TopBar(git: ChromeGitMonitor(), sidebarVisible: true, sidebarWidth: Theme.sidebarDefaultWidth)
           Hairline()
           WorkspaceView(root: root)
         }

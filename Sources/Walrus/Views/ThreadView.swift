@@ -118,8 +118,7 @@ struct ThreadView: View {
   }
 }
 
-/// Right-side inspector switching cleanly between Git Changes (Diff) and Files browser/editor.
-/// Header: flat underline tabs in a 30pt strip, matching the window chrome.
+/// In Agents view changes sit beside the workspace.
 struct InspectorPanel: View {
   let cwd: String
   let threadID: UUID
@@ -128,11 +127,10 @@ struct InspectorPanel: View {
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 0) {
-        ForEach(AppModel.InspectorTab.allCases, id: \.self) { tab in
-          InspectorTabButton(tab: tab, active: model.inspectorTab == tab) {
-            model.inspectorTab = tab
-          }
-        }
+        Label("Changes", systemImage: "plusminus")
+          .font(Theme.ui(11.5, .medium))
+          .foregroundStyle(Theme.text)
+          .padding(.leading, 12)
         Spacer()
         ChromeIconButton(symbol: "xmark", help: "Close inspector", size: 22, iconSize: 10) {
           model.showDiff = false
@@ -144,42 +142,9 @@ struct InspectorPanel: View {
 
       Hairline()
 
-      switch model.inspectorTab {
-      case .diff:
-        DiffPanel(cwd: cwd, threadID: threadID)
-      case .files:
-        FilesPanel(cwd: cwd, threadID: threadID)
-      }
+      DiffPanel(model: model.changes(in: cwd), threadID: threadID)
     }
     .background(Theme.sidebar)
-  }
-}
-
-private struct InspectorTabButton: View {
-  let tab: AppModel.InspectorTab
-  let active: Bool
-  let action: () -> Void
-  @State private var hover = false
-
-  var body: some View {
-    Button(action: action) {
-      HStack(spacing: 5) {
-        Image(systemName: tab.symbol)
-          .font(.system(size: 10.5))
-          .foregroundStyle(active ? Theme.accent : Theme.textMuted)
-        Text(tab.title)
-          .font(Theme.ui(11.5, .medium))
-          .foregroundStyle(active ? Theme.text : (hover ? Theme.textDim : Theme.textMuted))
-      }
-      .padding(.horizontal, 12)
-      .frame(maxHeight: .infinity)
-      .overlay(alignment: .bottom) {
-        Rectangle().fill(active ? Theme.accent : .clear).frame(height: 1.5)
-      }
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .onHover { hover = $0 }
   }
 }
 

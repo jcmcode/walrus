@@ -268,8 +268,20 @@ func gitActionsTests(_ t: T) throws {
   d = Git.diffForCommitMessage(dir)
   t.expect(d.contains("+two") && !d.contains("+bee"), "staged only")
   t.eq(Git.diffForCommitMessage(dir, maxBytes: 20).hasSuffix("[diff truncated]\n"), true)
-  _ = Git.stageAll(dir)
-  _ = Git.commit(dir, message: "second")
+  // A reviewed commit takes what was on screen, or nothing.
+  guard let partly = Git.status(dir) else { t.fail("status"); return }
+  sh(dir, ["add", "b.txt"])
+  t.expect(!Git.commit(dir, message: "x", reviewed: partly, stageAllIfNone: true).isOK, "staged by someone else since")
+  sh(dir, ["reset", "-q"])
+  t.expect(!Git.commit(dir, message: "x", reviewed: partly, stageAllIfNone: true).isOK, "unstaged since: never becomes stage all")
+  guard let unstaged = Git.status(dir) else { t.fail("status"); return }
+  write(dir, "c.txt", "unseen\n")
+  t.expect(!Git.commit(dir, message: "x", reviewed: unstaged, stageAllIfNone: true).isOK, "a file nobody saw")
+  t.expect(Git.changedFiles(dir).allSatisfy { $0.area != .staged }, "a refusal stages nothing")
+  try? FileManager.default.removeItem(atPath: dir + "/c.txt")
+  t.expect(!Git.commit(dir, message: "x", reviewed: unstaged, stageAllIfNone: false).isOK, "nothing staged")
+  t.expect(Git.commit(dir, message: "second", reviewed: unstaged, stageAllIfNone: true).isOK, "as shown")
+  t.eq(Git.changedFiles(dir).count, 0)
 
   // push to local bare remote (sets upstream)
   sh(FileManager.default.temporaryDirectory.path, ["init", "-q", "--bare", remote])

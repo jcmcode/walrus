@@ -4,14 +4,17 @@ import Foundation
 public struct FileNode: Identifiable, Equatable, Sendable {
   public var name: String
   public var path: String  // relative to root, no trailing slash
-  public var isDir: Bool
-  public var children: [FileNode]
+  public let isDir: Bool
+  public let children: [FileNode]
+  /// Count once when building the tree off the main thread, even for collapsed folders.
+  public let fileCount: Int
   public var id: String { path }
   public init(name: String, path: String, isDir: Bool, children: [FileNode] = []) {
     self.name = name
     self.path = path
     self.isDir = isDir
     self.children = children
+    fileCount = isDir ? children.reduce(0) { $0 + $1.fileCount } : 1
   }
 }
 
@@ -25,7 +28,8 @@ public enum FileTree {
   public static func build(_ paths: [String]) -> [FileNode] {
     final class Box {
       var dirs: [String: Box] = [:]
-      var files: [String] = []
+      // Unmerged paths can occur once per git stage. A row needs a unique path.
+      var files = Set<String>()
     }
     let root = Box()
     for p in paths {
@@ -37,7 +41,7 @@ public enum FileTree {
         cur.dirs[d] = n
         cur = n
       }
-      cur.files.append(parts.last!)
+      cur.files.insert(parts.last!)
     }
     func make(_ b: Box, prefix: String) -> [FileNode] {
       let dirs = b.dirs.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
@@ -45,7 +49,7 @@ public enum FileTree {
           let path = prefix + name
           return FileNode(name: name, path: path, isDir: true, children: make(b.dirs[name]!, prefix: path + "/"))
         }
-      let files = b.files.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+      let files = b.files.filter { b.dirs[$0] == nil }.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         .map { FileNode(name: $0, path: prefix + $0, isDir: false) }
       return dirs + files
     }

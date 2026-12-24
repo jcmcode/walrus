@@ -10,23 +10,13 @@ private struct PanelKey: Equatable {
 
 /// Git status, staging, inline commit box, and unified diff viewer for a thread's working tree.
 struct DiffPanel: View {
-  let cwd: String
+  /// The checkout's one model (`AppModel.changes(in:)`), so the panel in Agents and the tab in
+  /// Code share the commit message being written.
+  let model: DiffModel
   var threadID: UUID? = nil
   @Environment(AppModel.self) private var appModel
-  @State private var model: DiffModel
 
-  init(cwd: String, threadID: UUID? = nil) {
-    self.cwd = cwd
-    self.threadID = threadID
-    _model = State(initialValue: DiffModel(cwd: cwd))
-  }
-
-  /// Snapshot / preview initializer with pre-populated state.
-  init(model: DiffModel, threadID: UUID? = nil) {
-    self.cwd = model.cwd
-    self.threadID = threadID
-    _model = State(initialValue: model)
-  }
+  private var cwd: String { model.cwd }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -50,9 +40,7 @@ struct DiffPanel: View {
               "No changes since \(model.branchBase?.label ?? "the base")", systemImage: "checkmark.circle",
               detail: nil)
           } else {
-            FileListView(model: model, threadID: threadID, appModel: appModel)
-            Hairline()
-            DiffViewer(model: model, threadID: threadID, appModel: appModel)
+            DiffFiles(model: model, threadID: threadID, appModel: appModel)
           }
         } else if model.status.files.isEmpty {
           placeholder(
@@ -62,9 +50,7 @@ struct DiffPanel: View {
           CommitBar(model: model, threadID: threadID, appModel: appModel)
             .disabled(model.locked)
           Hairline()
-          FileListView(model: model, threadID: threadID, appModel: appModel)
-          Hairline()
-          DiffViewer(model: model, threadID: threadID, appModel: appModel)
+          DiffFiles(model: model, threadID: threadID, appModel: appModel)
         }
       }
     }
@@ -87,7 +73,8 @@ struct DiffPanel: View {
         await model.refresh()
       }
     }
-    .onDisappear { model.cancelDiffLoad() }
+    .onAppear { model.appeared() }
+    .onDisappear { model.disappeared() }
     .onChange(of: threadID.map(appModel.worktreeUnavailable) ?? false, initial: true) { _, locked in
       if model.locked != locked { model.locked = locked }
     }
@@ -148,6 +135,10 @@ struct DiffPanel: View {
 final class DiffModel {
   let cwd: String
   var isStaticPreview = false
+  /// Views showing this model. Two for a moment while one replaces the other.
+  @ObservationIgnored private var views = 0
+  /// Shown before, and not now.
+  @ObservationIgnored private(set) var offScreen = false
   /// The thread's checkout is missing or being removed or recreated: the panel still shows
   /// what it last read, but nothing stages, discards or commits into it (`DiffPanel` sets it).
   var locked = false
@@ -218,6 +209,40 @@ final class DiffModel {
 
   init(cwd: String) { self.cwd = cwd }
 
+  var isOnScreen: Bool { views > 0 }
+
+  func appeared() {
+    views += 1
+    offScreen = false
+  }
+
+  /// Off screen nothing polls, so what was read is soon wrong: a Commit enabled by it could
+  /// stage more than the user saw. Drop it (diffs are also large) and keep only what is the
+  /// user's: the message, the mode and the picked file. Coming back shows, and allows, nothing
+  /// until Git has been read again.
+  func disappeared() {
+    cancelDiffLoad()
+    views -= 1
+    guard views <= 0, !isStaticPreview else { return }
+    views = 0
+    offScreen = true
+    refreshGeneration += 1  // a read under way is not for the next time either
+    refreshing = false
+    loaded = false
+    notRepo = false
+    token = nil
+    status = GitStatus()
+    stats = [:]
+    diff = nil
+    diffLoading = false
+    pendingDiscard = nil
+    pendingHunkDiscard = nil
+    branchToken = nil
+    branchFiles = []
+    branchStats = [:]
+    branchLoaded = false
+  }
+
   /// 3s while files are changing, easing to 8s after about a minute of no change.
   nonisolated static func pollInterval(unchanged: Int) -> Duration {
     .seconds(min(3 + max(0, unchanged - 20), 8))
@@ -260,7 +285,7 @@ final class DiffModel {
   }
 
   func refresh(force: Bool = false) async {
-    guard force || !refreshing else { return }
+    guard !offScreen, force || !refreshing else { return }
     refreshGeneration += 1
     let gen = refreshGeneration
     let cwd = cwd
@@ -364,7 +389,7 @@ final class DiffModel {
   /// rebuilt only while Branch is showing and the status token (which carries HEAD) or the
   /// base changed.
   private func refreshBranch(force: Bool = false) async {
-    guard !isStaticPreview else { return }
+    guard !isStaticPreview, !offScreen else { return }
     guard !notRepo, let token else {
       branchBaseKey = nil
       branchToken = nil
@@ -460,7 +485,7 @@ final class DiffModel {
 
   /// Runs a git operation on `cwd` off the main actor, then refreshes.
   private func mutate(_ op: @escaping @Sendable (String) -> Result<Void, GitError>) {
-    guard !locked else { return }
+    guard !locked, loaded else { return }
     let cwd = cwd
     Task {
       let r = await Task.detached { op(cwd) }.value
@@ -523,17 +548,12 @@ final class DiffModel {
 
   func commit(stageAllIfNone: Bool = false) {
     let msg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !msg.isEmpty, !committing, !locked else { return }
+    guard !msg.isEmpty, !committing, !locked, loaded else { return }
     let cwd = cwd
-    let shouldStageAll = stageAllIfNone && stagedCount == 0
+    let seen = status
     committing = true
     Task {
-      let res: Result<String, GitError> = await Task.detached {
-        if shouldStageAll {
-          if case .failure(let e) = Git.stageAll(cwd) { return .failure(e) }
-        }
-        return Git.commit(cwd, message: msg)
-      }.value
+      let res = await Task.detached { Git.commit(cwd, message: msg, reviewed: seen, stageAllIfNone: stageAllIfNone) }.value
       committing = false
       switch res {
       case .success:
@@ -544,7 +564,7 @@ final class DiffModel {
         commitSuccess = nil
       case .failure(let e):
         error = e.message
-        if shouldStageAll { await refresh(force: true) }
+        await refresh(force: true)
       }
     }
   }
@@ -889,10 +909,45 @@ private struct CommitBar: View {
 
 // MARK: - File list
 
+/// The changed files over the selected one's diff, or beside it where there is room (the
+/// editor's Changes tab): stacked, the list takes height from lines that have width to spare.
+private struct DiffFiles: View {
+  let model: DiffModel
+  let threadID: UUID?
+  let appModel: AppModel
+
+  var body: some View {
+    GeometryReader { geo in
+      let beside = geo.size.width >= 700
+      // One structure for both, so a resize across the limit keeps scroll positions.
+      let layout = beside ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+      layout {
+        FileListView(model: model, threadID: threadID, appModel: appModel)
+          .frame(width: beside ? 250 : nil)
+          .frame(height: beside ? nil : min(195, FileListView.height(model)))
+        Hairline(vertical: beside)
+        DiffViewer(model: model, threadID: threadID, appModel: appModel)
+      }
+    }
+  }
+}
+
 private struct FileListView: View {
   let model: DiffModel
   let threadID: UUID?
   let appModel: AppModel
+
+  private static let headerHeight: CGFloat = 24, padding: CGFloat = 4
+
+  /// What the rows take, so a short list leaves the rest to the diff. Worked out rather than
+  /// measured: a lazy list only knows the rows it has made.
+  static func height(_ model: DiffModel) -> CGFloat {
+    let sections = model.mode == .branch
+      ? [model.branchFiles.count]
+      : [GitFileChange.Area.staged, .unstaged, .untracked].compactMap { model.sections[$0]?.count }.filter { $0 > 0 }
+    let rows = sections.reduce(0, +)
+    return CGFloat(sections.count) * headerHeight + CGFloat(rows) * FileRow.height + CGFloat(rows + sections.count - 1) + padding * 2
+  }
 
   var body: some View {
     ScrollView {
@@ -905,9 +960,8 @@ private struct FileListView: View {
           section("Untracked", .untracked, bulkTitle: "Stage All", bulkAction: { model.stageAll() })
         }
       }
-      .padding(.vertical, 4)
+      .padding(.vertical, Self.padding)
     }
-    .frame(maxHeight: 195)
     .background(Theme.sidebar)
   }
 
@@ -948,11 +1002,13 @@ private struct FileListView: View {
       Spacer()
       trailing()
     }
-    .padding(.horizontal, 10).padding(.top, 6).padding(.bottom, 2)
+    .padding(.horizontal, 10).padding(.top, 4)
+    .frame(height: Self.headerHeight)
   }
 }
 
 private struct FileRow: View {
+  static let height: CGFloat = 24
   let model: DiffModel
   let change: GitFileChange
   let threadID: UUID?
@@ -993,7 +1049,7 @@ private struct FileRow: View {
       }
     }
     .padding(.horizontal, 8)
-    .frame(height: 24)
+    .frame(height: Self.height)
     .background(
       selected ? Theme.selected : (hover ? Theme.raised.opacity(0.6) : .clear),
       in: RoundedRectangle(cornerRadius: Theme.radiusSmall)

@@ -47,6 +47,7 @@ extension AppModel {
       leaveBoards()
       newChatProject = project.id
     }
+    revealPanes()
     focusComposer(project.id)
     showMainWindow()
   }

@@ -257,6 +257,8 @@ enum EditorSnapshots: SnapshotArea {
     }
     try checkTabs(m, tmp: tmp)
     try checkViews(tmp: tmp, checkout: checkout)
+    try checkMaximized(tmp: tmp, checkout: checkout, shots: r)
+    try checkWindow(tmp: tmp, checkout: checkout)
 
     // Typing in a long file: the main thread's share of one key, with the panel mounted.
     let long = checkout.appendingPathComponent("Long.swift")
@@ -339,7 +341,8 @@ enum EditorSnapshots: SnapshotArea {
     let field = NSTextField(frame: NSRect(x: 600, y: 300, width: 100, height: 20))
     host.addSubview(field)
     dock.expanded = true
-    try expect(Snapshots.wait(upTo: 3, step: 0.03) { !(window.firstResponder is ComposerNSTextView) } && m.codeHidesPanes,
+    // In the code itself, not merely out of the chat: the hand-over has landed when the next check starts.
+    try expect(Snapshots.wait(upTo: 3, step: 0.03) { window.firstResponder === dock.selected?.editorIfCode?.text } && m.codeHidesPanes,
       "a hidden chat loses the keyboard: \(String(describing: window.firstResponder)), hides \(m.codeHidesPanes), focused \(dock.focused), requests \(dock.focusRequests) seen \(dock.selected?.editorIfCode?.focusRequests ?? -1), window \(dock.selected?.editorIfCode?.text.window === window)")
     // Only a chat's keyboard is moved: someone typing a question for an agent keeps their place.
     dock.expanded = false
@@ -363,17 +366,18 @@ enum EditorSnapshots: SnapshotArea {
     m.showTerminal = true
     try expect(!dock.expanded, "and a terminal drawer")
     m.showTerminal = false
-    // Too narrow for both: the pane wins and the window goes back to the agents.
-    _ = settle([])
-    m.codeIsNarrow = true
+    // The smallest window the app has: the column gives way, never the chat or the view.
+    m.windowWidth = 880
+    dock.expanded = true
     m.focusPane(chats[0].id)
-    m.codeIsNarrow = false
-    try expect(!m.showingCode && dock.docs.count == 1, "no room: back to the agents")
+    try expect(m.showingCode && !dock.expanded && !m.columnShown && dock.docs.count == 1, "a hidden chat picked in a small window is beside the code")
+    m.windowWidth = 0
+    m.hideMarkdownPanel()
     window.makeFirstResponder(nil)
     Snapshots.spin(0.3)
     m.toggleZoom(chats[0].id)
     m.showCode()
-    try expect(settle([chats[1].id, chats[2].id]), "code beside the zoomed chat: beside \(chats.firstIndex { $0.id == m.codeViewPane }.map(String.init) ?? "none"), covered \(m.markdownCoveredPanes.compactMap { id in chats.firstIndex { $0.id == id } }.sorted()), code \(m.showingCode), alone \(dock.expanded) \(m.codeIsNarrow), zoomed \(chats.firstIndex { $0.id == m.workspace.zoomed } ?? -1)")
+    try expect(settle([chats[1].id, chats[2].id]), "code beside the zoomed chat: beside \(chats.firstIndex { $0.id == m.codeViewPane }.map(String.init) ?? "none"), covered \(m.markdownCoveredPanes.compactMap { id in chats.firstIndex { $0.id == id } }.sorted()), code \(m.showingCode), alone \(dock.expanded), zoomed \(chats.firstIndex { $0.id == m.workspace.zoomed } ?? -1)")
     // Let the focus asked for above land first: a composer that takes the keyboard selects its chat.
     window.makeFirstResponder(nil)
     Snapshots.spin(0.3)
@@ -407,6 +411,335 @@ enum EditorSnapshots: SnapshotArea {
     try expect(!m.showingCode && settle([]) && m.workspace.root == rearranged && m.workspace.zoomed == nil, "back to the same split")
     try expect(m.markdownDock?.docs.count == 1, "the file is still open")
     print("editor views: ok")
+  }
+
+  /// The chat on the editor's right, a maximized editor, the Changes tab, and what ⌘W and
+  /// "next chat that needs you" do in each: nothing acts on what can't be seen, nothing is
+  /// remounted, and leaving finds the layout as it was.
+  private static func checkMaximized(tmp: URL, checkout: URL, shots: Snapshots.Renderer) throws {
+    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "maximized: " + what) } }
+    let project = Project(name: "app", path: checkout.path)
+    let chats = ["claude", "codex"].map { ThreadInfo(projectID: project.id, agent: $0, title: $0, cwd: checkout.path) }
+    let away = ThreadInfo(
+      projectID: project.id, agent: "agy", title: "away", cwd: checkout.path + "-tree", branch: "fix/away", isWorktree: true)
+    let m = Snapshots.scratchModel(in: tmp, prefix: "maximized-")
+    m.projects = [project]
+    m.threads = chats + [away]
+    m.selection = chats[0].id
+    for chat in chats { _ = m.session(for: chat, cachedItems: []) }
+    m.placeThread(chats[1].id, beside: chats[0].id, edge: .trailing)
+    m.activatePane(chats[0].id)
+    let size = CGSize(width: 1100, height: 700)
+    let host = NSHostingView(rootView: MarkdownDockHost(root: m.workspace.root) { WorkspaceView(root: m.workspace.root!) }
+      .environment(m).frame(width: size.width, height: size.height))
+    let window = Snapshots.hiddenWindow(host, size: size)
+    defer {
+      window.contentView = nil
+      window.close()
+      for doc in m.markdownDock?.docs ?? [] { doc.close() }
+    }
+    func settles(_ done: () -> Bool) -> Bool {
+      // Off screen, nothing reliably drives an animated update: ask for each layout pass.
+      Snapshots.wait(upTo: 4, step: 0.03) {
+        host.needsLayout = true
+        host.layoutSubtreeIfNeeded()
+        return done()
+      }
+    }
+    func composers() -> [ComposerNSTextView] { host.descendants(of: ComposerNSTextView.self) }
+    func rect(_ view: NSView) -> CGRect { view.convert(view.bounds, to: nil) }
+    var chatHasKeyboard: Bool { window.firstResponder is ComposerNSTextView }
+    try expect(settles { composers().count == 2 }, "two chats mounted")
+    let mounted = Set(composers().map(ObjectIdentifier.init))
+    try expect(m.enlargeTitle == "Zoom Pane", "⇧⌘↩ is the pane's in Agents")
+
+    m.openFile("package.json", in: chats[0].id)
+    m.openFile("Sources/Measure.swift", in: chats[0].id)
+    guard let dock = m.markdownDock, let doc = dock.selected else { throw MarkdownSnapshots.Failure(description: "no dock") }
+    let code = doc.editor.text
+    // Code, then its chat; each where a click finds it.
+    let editorWidth = size.width - MarkdownDockGeometry.chatWidth
+    try expect(settles { code.window === window && abs(rect(doc.editor.scroll).maxX - (editorWidth - PanelResizeHandle.width)) < 1 },
+      "the editor starts at the left: \(rect(doc.editor.scroll))")
+    try expect(rect(doc.editor.scroll).minX < 1, "from the very edge")
+    func shownComposer() -> ComposerNSTextView? { composers().first { rect($0).minX >= editorWidth && rect($0).maxX <= size.width } }
+    try expect(settles { shownComposer() != nil }, "the chat is on its right: \(composers().map(rect))")
+    func hit(_ view: NSView) -> NSView? {
+      let r = rect(view)
+      return host.hitTest(host.superview!.convert(CGPoint(x: r.midX, y: r.midY), from: nil))
+    }
+    try expect(hit(shownComposer()!) is ComposerNSTextView, "a click in the message box reaches it")
+    try expect(hit(doc.editor.scroll)?.isDescendant(of: doc.editor.scroll) == true, "a click in the code reaches it")
+
+    // Dragging the chat's edge right makes the chat narrower, and the editor keeps its share.
+    func mouse(_ type: NSEvent.EventType, _ x: CGFloat, y: CGFloat? = nil, clicks: Int = 1) {
+      guard let event = NSEvent.mouseEvent(
+        with: type, location: CGPoint(x: x, y: y ?? size.height / 2), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1) else { return }
+      window.sendEvent(event)
+    }
+    let edge = editorWidth - PanelResizeHandle.width / 2
+    mouse(.leftMouseDown, edge)
+    mouse(.leftMouseDragged, edge + 50)
+    mouse(.leftMouseUp, edge + 50)
+    try expect(settles { dock.widthFraction.map { abs($0 * size.width - editorWidth - 50) < 1 } == true },
+      "dragged: \(dock.widthFraction.map { $0 * size.width } ?? -1) of \(editorWidth + 50)")
+    let layout = (dock.expanded, dock.widthFraction, m.sidebarVisible, m.codeShowsFiles, m.workspace.root)
+    func intact() -> Bool {
+      layout == (dock.expanded, dock.widthFraction, m.sidebarVisible, m.codeShowsFiles, m.workspace.root)
+    }
+
+    // A double click where the bar has no tab maximizes, and again restores.
+    for on in [true, false] {
+      for (clicks, type) in [(1, NSEvent.EventType.leftMouseDown), (1, .leftMouseUp), (2, .leftMouseDown), (2, .leftMouseUp)] {
+        mouse(type, 500, y: size.height - 14, clicks: clicks)
+      }
+      try expect(settles { m.editorMaximized == on }, "double-clicking the tab bar: \(on)")
+    }
+
+    // Maximizing takes the keyboard from the chat, and gives everything back on the way out.
+    m.focusPane(chats[0].id)
+    try expect(settles { chatHasKeyboard }, "the chat has the keyboard")
+    try expect(!m.closeInEditor() && dock.docs.count == 2, "⌘W in the chat isn't the editor's")
+    try expect(m.enlargeTitle == "Maximize Editor", "⇧⌘↩ is the editor's in Code")
+    m.toggleEnlarged()
+    try expect(m.editorMaximized && m.enlargeTitle == "Restore Editor" && m.markdownCoveredPanes == Set(chats.map(\.id)), "maximized")
+    try expect(settles { window.firstResponder === code }, "the keyboard goes to the code: \(String(describing: window.firstResponder))")
+    try expect(settles { rect(doc.editor.scroll).width > size.width - 1 }, "it has the whole width: \(rect(doc.editor.scroll))")
+    try expect(!m.columnShown, "no column over it")
+    m.toggleFiles()
+    try expect(m.columnShown && m.columnPeek && m.editorMaximized, "⇧⌘E opens the files over it")
+    m.openFile("package.json", in: chats[0].id)
+    try expect(!m.columnPeek && m.editorMaximized, "picking one puts them away")
+    dock.selectedID = doc.id
+    m.toggleEnlarged()
+    try expect(!m.editorMaximized && intact(), "the layout is as it was")
+    try expect(settles { shownComposer() != nil || dock.widthFraction != nil } && Set(composers().map(ObjectIdentifier.init)) == mounted,
+      "no chat was remounted")
+
+    // Hidden by its button, from a chat with the keyboard.
+    m.focusPane(chats[0].id)
+    try expect(settles { chatHasKeyboard }, "back in the chat")
+    m.toggleChatBesideEditor()
+    try expect(dock.expanded && settles { window.firstResponder === code }, "Hide Chat moves the keyboard too")
+    m.toggleChatBesideEditor()
+
+    // The Changes tab: in place of the file, left by picking any file, the open one included.
+    window.makeFirstResponder(code)
+    dock.focused = true
+    m.openInspector(.diff)
+    try expect(m.changesShown && !m.showDiff && settles { code.window == nil }, "the changes replace the file")
+    try expect(settles { window.firstResponder !== window && !chatHasKeyboard }, "the keyboard stays in the panel")
+    try expect(m.editorDocument(for: chats[0]) == nil, "a file that isn't on screen isn't mentioned to the chat")
+    try expect(settles { m.changes(in: checkout.path).loaded }, "they are read")
+    m.changes(in: checkout.path).commitMessage = "half a message"
+    dock.selectedID = doc.id
+    try expect(!m.changesShown && settles { code.window === window }, "its own tab brings the file back")
+    try expect(m.changes(in: checkout.path).commitMessage == "half a message", "a commit message survives the trip")
+    m.toggleInspector(.diff)
+    m.toggleMaximizedEditor()
+    m.focusComposer(chats[0].id)
+    dock.focusRequests += 1
+    try expect(settles { window.firstResponder !== window && !chatHasKeyboard }, "no hidden chat gets the keyboard")
+    try expect(m.closeInEditor() && !m.changesShown && dock.docs.count == 2 && m.editorMaximized, "⌘W leaves the changes, not a file")
+
+    // The one chat that needs you is the one behind the editor.
+    m.existingSession(chats[0].id)?.status = .needsInput
+    try expect(m.nextAttentionThread == chats[0].id, "it is offered: \(String(describing: m.nextAttentionThread))")
+    m.jumpToNextAttention()
+    try expect(!m.editorMaximized && m.showingCode && m.watchedPane == chats[0].id && intact(), "and shown")
+    try expect(settles { chatHasKeyboard }, "with the keyboard")
+    try expect(m.nextAttentionThread == nil, "then there is nowhere else to go")
+    m.existingSession(chats[0].id)?.status = .idle
+    m.toggleChatBesideEditor()
+    m.selection = chats[0].id
+    try expect(!dock.expanded, "picking the chat already in front shows it")
+
+    // Whose checkout the file is in.
+    let place = m.editorPlace(doc.url!)
+    try expect(place?.isOutside(chats[0]) == false && place?.isOutside(away) == true, "other checkout: \(String(describing: place))")
+    let theirs = m.editorPlace(URL(fileURLWithPath: away.cwd + "/Sources/Measure.swift"))
+    try expect(theirs?.isOutside(chats[0]) == true && theirs?.isOutside(away) == false && theirs?.branch == "fix/away", "and the other way")
+
+    // ⌘W closes the files, stays in Code (maximized) with none, and only then goes back.
+    m.toggleMaximizedEditor()
+    try expect(m.closeInEditor() && m.closeInEditor() && dock.docs.isEmpty, "both files close")
+    try expect(m.editorMaximized && m.showingCode, "the last tab doesn't change the view")
+    try expect(settles { window.firstResponder !== window && !chatHasKeyboard }, "nor hand the keyboard to a hidden chat: \(String(describing: window.firstResponder))")
+    try expect(m.closeInEditor() && !m.showingCode && !m.editorMaximized && !m.closeInEditor(), "with nothing open, back to the agents")
+    try expect(settles { Set(composers().map(ObjectIdentifier.init)) == mounted }, "the same chats, still mounted")
+
+    m.openFile("package.json", in: chats[0].id)
+    m.selection = away.id
+    Snapshots.Renderer(dir: shots.dir, model: m).shot("editor-other-checkout", CGSize(width: 620, height: 200), settle: 0.6) {
+      MarkdownPanel(dock: dock, mode: .push, width: 620, viewport: 1280, liveFraction: .constant(nil))
+    }
+    print("editor maximized: ok")
+  }
+
+  /// The whole window, small enough that the column lies over the code: where the keyboard goes,
+  /// what puts the column away, new chats behind a maximized editor, and one set of changes for
+  /// both views.
+  private static func checkWindow(tmp: URL, checkout: URL) throws {
+    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "window: " + what) } }
+    let project = Project(name: "app", path: checkout.path)
+    let bare = Project(name: "bare", path: tmp.appendingPathComponent("bare").path)
+    try FileManager.default.createDirectory(atPath: bare.path, withIntermediateDirectories: true)
+    let chats = ["claude", "codex"].map { ThreadInfo(projectID: project.id, agent: $0, title: $0, cwd: checkout.path) }
+    let m = Snapshots.scratchModel(in: tmp, prefix: "window-")
+    m.config.unifiedByDefault = true
+    m.projects = [project, bare]
+    m.threads = chats
+    m.selection = chats[0].id
+    for chat in chats { _ = m.session(for: chat, cachedItems: []) }
+    let size = CGSize(width: 1000, height: 640)
+    let host = NSHostingView(rootView: RootView(git: ChromeGitMonitor()).environment(m).environment(\.surfacePreview, .bitmap)
+      .frame(width: size.width, height: size.height))
+    let window = Snapshots.hiddenWindow(host, size: size)
+    defer {
+      window.contentView = nil
+      window.close()
+      for doc in m.markdownDocks.values.flatMap(\.docs) { doc.close() }
+    }
+    func settles(_ done: () -> Bool) -> Bool {
+      Snapshots.wait(upTo: 4, step: 0.03) {
+        host.needsLayout = true
+        host.layoutSubtreeIfNeeded()
+        return done()
+      }
+    }
+    var responder: String { window.firstResponder.map { String(reflecting: type(of: $0)) } ?? "none" }
+    var chatHasKeyboard: Bool { window.firstResponder is ComposerNSTextView }
+    var searching: Bool { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+    /// As a person presses it: after what the last step set off (a message box learning that the
+    /// keyboard has left it) has run its course.
+    func escape() {
+      Snapshots.spin(0.1)
+      if let e = Snapshots.keyDown("\u{1b}", code: 53, [], in: window) { window.sendEvent(e) }
+    }
+
+    // One message for a checkout, in either view, and nothing to act on until Git is read again.
+    try expect(settles { m.windowWidth == size.width && !host.descendants(of: ComposerNSTextView.self).isEmpty }, "the window is up")
+    m.openInspector(.diff)
+    let changes = m.changes(in: checkout.path)
+    try expect(settles { changes.isOnScreen && changes.loaded && !changes.status.files.isEmpty }, "the panel reads the changes")
+    changes.commitMessage = "half a message"
+    m.openFile("package.json", in: chats[0].id)
+    try expect(settles { !changes.isOnScreen } && !changes.loaded && changes.status.files.isEmpty && changes.diff == nil,
+      "away, only the message is kept")
+    let head = Git.status(checkout.path)?.head
+    changes.commit(stageAllIfNone: true)
+    changes.stageAll()
+    Snapshots.spin(0.3)
+    try expect(!changes.committing && Git.status(checkout.path)?.head == head && !Git.changedFiles(checkout.path).contains { $0.area == .staged },
+      "nothing acts on a list that isn't fresh")
+    m.openInspector(.diff)
+    try expect(m.changes(in: checkout.path) === changes && settles { changes.loaded && !changes.status.files.isEmpty }
+      && changes.commitMessage == "half a message", "the tab has the same message, over a new read")
+    guard let dock = m.markdownDock, let doc = dock.selected else { throw MarkdownSnapshots.Failure(description: "no dock") }
+
+    // ⇧⌘M in a small window with nothing open: the files, over the code.
+    m.removeMarkdown(doc, from: dock)
+    dock.showsChanges = false
+    m.hideMarkdownPanel()
+    try expect(settles { m.sidebarVisible && m.columnShown && !m.columnPeek }, "the column is beside the agents")
+    m.showCode()
+    try expect(m.columnPeek && m.showsFiles && m.columnShown, "⇧⌘M shows the files at once")
+    try expect(settles { searching }, "with the keyboard in their search field: \(responder)")
+    escape()
+    try expect(!m.columnPeek, "Esc puts them away")
+    m.focusPane(chats[0].id)
+    try expect(settles { chatHasKeyboard }, "in the chat: \(responder)")
+    m.toggleFiles()
+    try expect(settles { searching }, "⇧⌘E moves the keyboard into the column: \(responder)")
+    escape()
+    try expect(!m.columnPeek && settles { chatHasKeyboard }, "and Esc gives it back to the message box: \(responder)")
+    m.showsFiles = false
+    m.showColumn()
+    try expect(settles { m.columnPeek && !chatHasKeyboard && window.firstResponder !== window }, "the chats hold it too: \(responder)")
+    escape()
+    try expect(!m.columnPeek && settles { chatHasKeyboard }, "and give it back: \(responder)")
+
+    // A picture stays open through the column going away and coming back.
+    m.openFile("shot.png", in: checkout.path)
+    let files = m.filePanelState(for: checkout.path)
+    try expect(m.columnPeek && settles { files.imagePath == "shot.png" }, "a picture opens in the column")
+    escape()
+    _ = settles { !searching }
+    m.showFiles()
+    try expect(settles { searching } && files.imagePath == "shot.png", "and is still there next time")
+    escape()
+    files.imagePath = nil
+
+    // Whatever was found, or asked for elsewhere, puts the column away.
+    func puts(_ what: String, _ act: () -> Void) throws {
+      m.showCode()
+      m.showFiles()
+      try expect(m.columnPeek, "open before \(what)")
+      act()
+      try expect(!m.columnPeek, what + " puts the column away")
+      m.leaveBoards()
+      m.columnPeek = false
+    }
+    try puts("the chat already in front") { m.selection = chats[0].id }
+    try puts("the branch graph") { m.openGitGraph(project) }
+    try puts("a new chat") { m.openNewChat(in: project) }
+    try puts("another project") { m.switchProject(bare.id) }
+    m.switchProject(project.id)
+    try puts("going back to the agents") { m.hideMarkdownPanel() }
+
+    // A file with no editor to show can't be what takes the keyboard from a chat.
+    m.showCode()
+    let blob = checkout.appendingPathComponent("blob.bin")
+    try Data([0xff, 0xfe, 0x00, 0xd8]).write(to: blob)
+    defer { try? FileManager.default.removeItem(at: blob) }
+    m.openFile("blob.bin", in: chats[0].id)
+    try expect(settles { dock.selected?.loadError != nil }, "unreadable")
+    m.focusPane(chats[0].id)
+    try expect(settles { chatHasKeyboard }, "in the chat again: \(responder)")
+    m.toggleMaximizedEditor()
+    try expect(settles { !chatHasKeyboard && window.firstResponder !== window }, "over an unreadable file: \(responder)")
+    // A board closed over a maximized editor mounts the chat hidden.
+    m.openGitGraph(project)
+    try expect(settles { !m.showingCode && host.descendants(of: ComposerNSTextView.self).isEmpty }, "the graph is up")
+    m.closeGitGraph()
+    try expect(settles { m.editorMaximized && !host.descendants(of: ComposerNSTextView.self).isEmpty }, "back in the code")
+    Snapshots.spin(0.3)
+    try expect(settles { !chatHasKeyboard && window.firstResponder !== window }, "the chat behind it stays quiet: \(responder)")
+
+    // The only chat that waits, beside the code that has the keyboard, is somewhere to go.
+    m.toggleMaximizedEditor()
+    dock.takeKeyboard()
+    m.existingSession(chats[0].id)?.status = .needsInput
+    try expect(m.nextAttentionThread == nil && m.canNavigate(.attention, from: .palette), "⇧⌘J is on")
+    m.jumpToNextAttention()
+    try expect(settles { chatHasKeyboard } && !m.canNavigate(.attention, from: .palette), "to its message box, and then off: \(responder)")
+    m.existingSession(chats[0].id)?.status = .idle
+
+    // Chats started from a maximized editor come into view.
+    m.toggleMaximizedEditor()
+    let started = m.createThread(in: project, agent: "claude")
+    try expect(!m.editorMaximized && m.showingCode && m.watchedPane == started.id, "a chat just started is shown")
+    m.switchProject(bare.id)
+    m.newMarkdown()
+    try expect(m.showingCode && m.chromeThread == nil, "code with no chat")
+    m.openInspector(.diff)
+    try expect(m.markdownDock?.showsChanges == false, "no checkout, no changes")
+    m.markdownDock?.expanded = true
+    try expect(settles { !host.descendants(of: ComposerNSTextView.self).isEmpty }, "the new chat is mounted")
+    m.openGitGraph(bare)
+    _ = settles { host.descendants(of: ComposerNSTextView.self).isEmpty }
+    m.closeGitGraph()
+    try expect(settles { !host.descendants(of: ComposerNSTextView.self).isEmpty }, "and again, behind the editor")
+    Snapshots.spin(0.3)
+    try expect(settles { !chatHasKeyboard && window.firstResponder !== window }, "a hidden new chat takes no keys: \(responder)")
+    m.openNewChat(in: bare)
+    try expect(m.markdownDock?.expanded == false && settles { chatHasKeyboard }, "⌘N shows it, ready to type: \(responder)")
+
+    // Remembered per checkout only while something works there.
+    m.removeProject(project)
+    try expect(m.changeModels[checkout.path] == nil && m.filePanelStates[checkout.path] == nil, "a project that is gone is forgotten")
+    print("editor window: ok")
   }
 
   /// Marks "wrong" as an error, offers two names, and defines everything on line 2 of Defs.swift.
@@ -654,7 +987,18 @@ enum EditorSnapshots: SnapshotArea {
       try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       try? committed.write(to: url, atomically: true, encoding: .utf8)
     }
-    _ = Shell.run(["git", "-C", checkout.path, "init", "-q"])
+    for args in [["init", "-q"], ["add", "."], ["-c", "user.name=T", "-c", "user.email=t@example.com",
+      "-c", "commit.gpgSign=false", "commit", "-qm", "one"]]
+    { _ = Shell.run(["git", "-C", checkout.path] + args) }
+    // Work in progress, for the Changes tab.
+    try? committed.replacingOccurrences(of: "    var best = 0\n", with: "    var best = 0  // columns\n    var seen = 0\n")
+      .replacingOccurrences(of: "// One per window.\n", with: "")
+      .write(to: checkout.appendingPathComponent(files[0]), atomically: true, encoding: .utf8)
+    try? "# Store\n\nWhat it keeps, and for how long.\n".write(
+      to: checkout.appendingPathComponent("Docs.md"), atomically: true, encoding: .utf8)
+    let git = ChromeGitMonitor()
+    git.preview(
+      cwd: checkout.path, summary: Git.statusRaw(checkout.path).map { GitSyncSummary(Git.parseStatus($0)) }, pr: nil)
     let project = Project(name: "walrus", path: checkout.path)
     let titles = [("claude", "Tidy the table layout"), ("codex", "Migration tests"), ("agy", "Release notes"), ("claude", "Audit file watchers")]
     let chats = titles.map { ThreadInfo(projectID: project.id, agent: $0.0, title: $0.1, cwd: checkout.path, branch: "main") }
@@ -672,30 +1016,57 @@ enum EditorSnapshots: SnapshotArea {
         }
         m.activatePane(chats[0].id)
         for file in files.prefix(3) { m.openFile(file, in: chats[0].id) }
-        if withFiles { m.openInspector(.files) }
+        m.codeShowsFiles = withFiles
         Snapshots.Renderer(dir: r.dir, model: m).shot(
-          "layout-\(panes)\(withFiles ? "-files" : "")", CGSize(width: 1440, height: 860), settle: 0.7) { RootView() }
+          "layout-\(panes)\(withFiles ? "-files" : "")", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
+        if panes == 1, withFiles { glass(r, m, git) }
         if panes == 4, !withFiles {
           let shots = Snapshots.Renderer(dir: r.dir, model: m)
           // One of the others wants an answer while you are in the code.
           m.existingSession(chats[1].id)?.status = .needsInput
           m.existingSession(chats[2].id)?.status = .working
-          shots.shot("layout-small", CGSize(width: 1000, height: 640), settle: 0.7) { RootView() }
+          m.attention = 1
+          m.running = 1
+          shots.shot("layout-small", CGSize(width: 1000, height: 640), settle: 0.7) { RootView(git: git) }
+          m.codeShowsFiles = true
+          m.columnPeek = true
+          shots.shot("layout-small-peek", CGSize(width: 1000, height: 640), settle: 0.7) { RootView(git: git) }
+          m.columnPeek = false
+          m.openInspector(.diff)
+          shots.shot("layout-changes-small", CGSize(width: 1000, height: 640), settle: 1.2) { RootView(git: git) }
+          shots.shot("layout-changes", CGSize(width: 1440, height: 860), settle: 1.2) { RootView(git: git) }
+          m.toggleMaximizedEditor()
+          shots.shot("layout-changes-maximized", CGSize(width: 1440, height: 860), settle: 1.2) { RootView(git: git) }
+          m.toggleInspector(.diff)
+          shots.shot("layout-maximized", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
+          m.toggleMaximizedEditor()
+          m.codeShowsFiles = false
           m.markdownDock?.selected?.text += "// edited\n"
           m.toggleMarkdownPanel()
-          shots.shot("layout-agents", CGSize(width: 1440, height: 860), settle: 0.7) { RootView() }
+          shots.shot("layout-agents", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
           for doc in m.markdownDock?.docs ?? [] {
             if let dock = m.markdownDock { m.removeMarkdown(doc, from: dock) }
           }
           m.showCode()
-          shots.shot("layout-empty", CGSize(width: 1440, height: 860), settle: 0.7) { RootView() }
+          shots.shot("layout-empty", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
           m.openFile("README.md", in: chats[0].id)
           m.showDiff = false
-          shots.shot("layout-document", CGSize(width: 1440, height: 860), settle: 0.7) { RootView() }
+          shots.shot("layout-document", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
         }
         for doc in m.markdownDock?.docs ?? [] { doc.close() }
       }
     }
+  }
+
+  /// Code view with its files in a glass theme, where the column is a floating card.
+  private static func glass(_ r: Snapshots.Renderer, _ m: AppModel, _ git: ChromeGitMonitor) {
+    let before = m.config
+    defer { m.config = before }
+    guard let theme = ThemePalette.all.first(where: \.isGlass) else { return }
+    m.config.appearance = theme.id
+    m.config.accentHex = theme.accentHex
+    Snapshots.Renderer(dir: r.dir, model: m).shot(
+      "layout-glass", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
   }
 }
 

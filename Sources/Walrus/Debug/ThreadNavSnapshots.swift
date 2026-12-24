@@ -428,6 +428,37 @@ enum ThreadNavSnapshots: SnapshotArea {
     check("palette items", missing.isEmpty && titles.contains { $0 == "All Threads" }, "missing \(missing) in \(titles)")
     check("palette ids unique", Set(NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.id)).count == titles.count)
 
+    // Bring the column back before asking the list for a field, even over a maximized editor.
+    model.showFiles()
+    model.sidebarVisible = false
+    model.sidebarFilterRequested = true
+    shots.shot("threadnav-filter-from-files", CGSize(width: 1120, height: 580), settle: 0.5) { RootView() }
+    check("filter leaves Files and opens a collapsed column",
+      model.columnShown && !model.showsFiles && !model.sidebarFilterRequested)
+    model.newMarkdown()
+    model.showFiles()
+    func maximizeItem() -> PaletteItem? {
+      NavigationPalette.items(model: model, sidebarVisible: model.columnShown) { _ in }
+        .first { $0.id == "nav-maximize-editor" }
+    }
+    check("maximize offered only in Code", !titles.contains("Maximize Editor")
+      && maximizeItem()?.title == "Maximize Editor" && maximizeItem()?.shortcut == "⇧⌘↩")
+    maximizeItem()?.action()
+    check("maximize hides the column", model.editorMaximized && !model.columnShown && maximizeItem()?.title == "Restore Editor")
+    model.threadRenameRequest = model.selection
+    shots.shot("threadnav-rename-from-files", CGSize(width: 1120, height: 580), settle: 0.5) { RootView() }
+    check("rename leaves Files and opens the column over the editor",
+      model.threadRenameRequest == nil && model.columnPeek && !model.showsFiles && model.editorMaximized)
+    maximizeItem()?.action()
+    check("restore closes the overlay", !model.columnPeek && !model.editorMaximized)
+    model.hideMarkdownPanel()
+    model.showFiles()
+    model.sidebarVisible = false
+    // A thread gone by presentation time exercises the request without putting up an AppKit alert.
+    model.threadDeleteRequest = UUID()
+    shots.shot("threadnav-delete-from-files", CGSize(width: 1120, height: 580), settle: 0.5) { RootView() }
+    check("delete opens the column and keeps Files", model.threadDeleteRequest == nil && model.columnShown && model.showsFiles)
+
     // The menu shortcuts, when AppKit has built the menu this early.
     if let menu = NSApp.mainMenu {
       func item(_ title: String, in menu: NSMenu) -> NSMenuItem? {
@@ -443,7 +474,9 @@ enum ThreadNavSnapshots: SnapshotArea {
         ("Close", "w", [.command]),
         ("Focus Next Pane", String(UnicodeScalar(NSRightArrowFunctionKey)!), [.command, .option]),
         ("Focus Previous Pane", String(UnicodeScalar(NSLeftArrowFunctionKey)!), [.command, .option]),
-        ("Toggle Markdown Panel", "m", [.command, .shift]),
+        ("Show Code", "m", [.command, .shift]),
+        ("Toggle Files", "e", [.command, .shift]),
+        ("All Threads", "k", [.command, .shift]),
         ("Toggle Terminal Drawer", "j", [.command]),
         ("Previous Prompt", String(UnicodeScalar(NSUpArrowFunctionKey)!), [.command, .control]),
         ("Filter Threads", "f", [.command, .shift]),

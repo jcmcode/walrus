@@ -124,6 +124,8 @@ final class MarkdownDocument: Identifiable {
   /// Shown in the code editor: any saved file without a preview of its own. A document that
   /// has no file yet is markdown until it is saved under another name.
   var isCode: Bool { url.map { !CSVTable.isCSV($0.path) && !FileReference.isMarkdown($0.path) } ?? false }
+  /// The code editor is what its tab shows: not while it is read, or when it can't be.
+  var showsCodeEditor: Bool { isCode && loaded && loadError == nil }
   /// Compared byte for byte. Two spellings of an accent are the same prose, but in code and
   /// data they are an edit that has to be saved.
   private var isExact: Bool { isCSV || isCode }

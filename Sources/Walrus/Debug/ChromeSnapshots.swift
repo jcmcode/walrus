@@ -98,13 +98,13 @@ enum ChromeSnapshots: SnapshotArea {
     }
 
     pr.shot("chrome-topbar", CGSize(width: 1280, height: Theme.topBarHeight)) {
-      TopBar(git: git, sidebarVisible: .constant(true), sidebarWidth: Theme.sidebarDefaultWidth)
+      TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarDefaultWidth)
     }
     pr.shot("chrome-topbar-medium", CGSize(width: 1020, height: Theme.topBarHeight)) {
-      TopBar(git: git, sidebarVisible: .constant(true), sidebarWidth: Theme.sidebarDefaultWidth)
+      TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarDefaultWidth)
     }
     pr.shot("chrome-topbar-nosidebar", CGSize(width: 1020, height: Theme.topBarHeight)) {
-      TopBar(git: git, sidebarVisible: .constant(false), sidebarWidth: Theme.sidebarDefaultWidth)
+      TopBar(git: git, sidebarVisible: false, sidebarWidth: Theme.sidebarDefaultWidth)
     }
     pr.shot("chrome-statusbar", CGSize(width: 1280, height: Theme.statusBarHeight)) {
       StatusBar(git: git)
@@ -120,8 +120,46 @@ enum ChromeSnapshots: SnapshotArea {
     }
     git.message = nil
 
+    m.windowWidth = 0  // not the narrow window just drawn, where the column would only peek
+    m.newMarkdown()
+    precondition(m.showingCode && m.showsFiles)
+    m.toggleFiles()
+    m.hideMarkdownPanel()
+    m.showFiles()
+    m.showCode()
+    precondition(m.showingCode && !m.showsFiles)
+    m.hideMarkdownPanel()
+    precondition(!m.showingCode && m.showsFiles)
+    print("PASS Agents and Code remember Files independently")
+
+    // The project switcher is hidden. The project name must still appear above the chat.
+    let checkout = tmp.appendingPathComponent("walrus")
+    for file in ["Sources/Chrome.swift", "Sources/Sidebar.swift", "Tests/Files.swift", "README.md"] {
+      let url = checkout.appendingPathComponent(file)
+      try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try? Data().write(to: url)
+    }
+    m.threads[0].cwd = checkout.path
+    git.preview(cwd: checkout.path, summary: GitSyncSummary(st), pr: nil)
+    // A two-digit badge has to fit even inside the inset glass card.
+    for i in 1...9 {
+      let chat = ThreadInfo(projectID: p2.id, agent: "codex", title: "Review \(i)", cwd: p2.path)
+      m.threads.append(chat)
+      m.session(for: chat, cachedItems: []).status = .needsInput
+    }
+    let suite = "walrus-files-\(UUID())"
+    if let defaults = UserDefaults(suiteName: suite) {
+      defaults.set(Theme.sidebarWidthRange.lowerBound, forKey: "sidebarWidth")
+      pr.shot("chrome-files-minimum", CGSize(width: 1280, height: 640), settle: 0.5) {
+        window(git).defaultAppStorage(defaults)
+      }
+      defaults.removePersistentDomain(forName: suite)
+    }
+
     // Empty state (no selection).
     let empty = Snapshots.scratchModel(in: tmp, prefix: "e/")
+    empty.toggleFiles()
+    precondition(!empty.showsFiles)
     empty.projects = [p1, p2]
     Snapshots.Renderer(dir: r.dir, model: empty).shot(
       "chrome-window-empty", CGSize(width: 1100, height: 640), settle: 0.3

@@ -13,6 +13,14 @@ struct SessionRail: View {
       return sections.isEmpty ? nil : (project: project, sections: sections)
     }
     VStack(spacing: 0) {
+      // With the column away this is the only thing to see that leads to the files.
+      if model.showingCode {
+        ChromeIconButton(symbol: "folder", help: "Files (⇧⌘E)") { model.showFiles() }
+          .accessibilityLabel("Files")
+          .padding(.top, 6)
+        Rectangle().fill(Theme.borderStrong).frame(width: 28, height: 1).padding(.top, 6)
+          .accessibilityHidden(true)
+      }
       ScrollViewReader { proxy in
         ScrollView {
           VStack(spacing: 4) {

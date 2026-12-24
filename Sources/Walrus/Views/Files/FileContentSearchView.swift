@@ -60,17 +60,17 @@ extension View {
   }
 }
 
-/// One match: `path:line  matched text`. Fixed height, so the list can stay lazy.
+/// A narrow column leaves no room for the match beside its path. Keep both lines at a fixed height.
 struct ContentHitRow: View {
   let hit: FileContentSearch.Hit
   let selected: Bool
   let onSelect: () -> Void
   @State private var hover = false
 
-  static let height: CGFloat = 22
+  static let height: CGFloat = 39
 
   var body: some View {
-    HStack(spacing: 8) {
+    VStack(alignment: .leading, spacing: 2) {
       HStack(spacing: 0) {
         Text(hit.path)
           .foregroundStyle(selected ? Theme.text : Theme.textDim)
@@ -81,13 +81,12 @@ struct ContentHitRow: View {
           .layoutPriority(1)
       }
       .font(Theme.mono(10.5))
-      .frame(width: 150, alignment: .leading)
       Text(hit.text)
         .font(Theme.mono(11))
         .foregroundStyle(Theme.text)
         .lineLimit(1).truncationMode(.tail)
-      Spacer(minLength: 0)
     }
+    .frame(maxWidth: .infinity, alignment: .leading)
     .padding(.horizontal, 10)
     .frame(height: Self.height)
     .background(
@@ -98,7 +97,10 @@ struct ContentHitRow: View {
     .contentShape(Rectangle())
     .onHover { hover = $0 }
     .onTapGesture(perform: onSelect)
-    .help("\(hit.path):\(hit.line)")
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(.isButton)
+    .accessibilityAction { onSelect() }
+    .help("\(hit.path):\(hit.line)\n\(hit.text)")
   }
 }
 

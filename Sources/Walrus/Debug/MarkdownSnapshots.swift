@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// The markdown panel over the workspace: covering the right column of a quartet, beside a
+/// Code view with documents: beside one chat of a quartet, beside a
 /// single session, a new document in Code and Split views, the changed-on-disk banner,
 /// and the top bar button. Also checks the open → live reload → edit → save path and
 /// exits non-zero if it breaks.
@@ -94,7 +94,7 @@ enum MarkdownSnapshots: SnapshotArea {
       m.selection = a
     }
 
-    // An agent's plan, clicked in the top-left session of a quartet: covers the right column.
+    // An agent's plan, clicked in the top-left session of a quartet: on that session's left.
     shot("markdown-quartet", model(1) { m in
       quartet(m)
       m.openFile("docs/plan.md", in: a)
@@ -261,14 +261,16 @@ enum MarkdownSnapshots: SnapshotArea {
     try expect(dock.docs.count == tabs && dock.selected === doc, "symlink reuses the tab")
     m.closeMarkdown(pending, in: dock)
 
-    // Closing tabs: clean ones close at once, the last one hides the panel.
+    // Closing tabs: clean ones close at once, and the last one leaves Code view as it was.
     m.closeMarkdown(fresh, in: dock)
     m.closeMarkdown(doc, in: dock)
-    try expect(dock.docs.isEmpty && !dock.isShown, "panel gone with its last tab")
+    try expect(dock.docs.isEmpty && dock.selected == nil && m.showingCode, "still in Code with its last tab closed")
 
     // With nothing open Code view lists the files to pick from; the toggle goes back again.
     m.toggleMarkdownPanel()
-    try expect(dock.isShown && dock.docs.isEmpty && m.showDiff && m.inspectorTab == .files, "code view offers the files")
+    try expect(!m.showingCode, "the toggle goes back to the agents")
+    m.toggleMarkdownPanel()
+    try expect(dock.isShown && dock.docs.isEmpty && m.showsFiles && m.columnShown, "code view offers the files")
     m.newMarkdown()
     try expect(dock.isShown && dock.selected?.isUntitled == true, "a new document")
     m.toggleMarkdownPanel()

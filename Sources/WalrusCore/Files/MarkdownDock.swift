@@ -41,19 +41,57 @@ public enum MarkdownDockGeometry {
   ///   - prose: only documents are open. They read best at half the window at most.
   public static func placement(viewport: CGFloat, alone: Bool, widthFraction: Double?, prose: Bool) -> Placement {
     let full = max(0, viewport)
-    guard !alone, full >= minimumWidth + minimumWorkspace else { return Placement(mode: .cover, width: full) }
+    guard !alone else { return Placement(mode: .cover, width: full) }
     let wanted: CGFloat = if let widthFraction, widthFraction.isFinite, widthFraction > 0 {
       full * CGFloat(widthFraction)
     } else {
       prose ? full * 0.5 : max(full - chatWidth, full * 0.5)
     }
-    return Placement(mode: .push, width: min(full - minimumWorkspace, max(minimumWidth, wanted.rounded())))
+    // With no room for both minimums (the window's own keeps it from happening) the editor
+    // yields: a chat the user has not hidden is never dropped.
+    return Placement(mode: .push, width: max(0, min(full - minimumWorkspace, max(minimumWidth, wanted.rounded()))))
   }
 
   /// The width fraction for an editor dragged to `width` points.
   public static func fraction(width: CGFloat, viewport: CGFloat) -> Double {
     guard viewport > 0 else { return 0.5 }
     return Double(min(viewport, max(minimumWidth, width)) / viewport)
+  }
+}
+
+/// Whether the left column (chats or files) stands beside the content or gives way to it.
+///
+/// Code view needs room for the files, the code and a chat. When a window can't hold all three
+/// the column gives way, never the chat: it becomes the icon strip, and opens over the code
+/// when asked for (`AppModel.columnPeek`).
+public enum LeftColumnGeometry {
+  public enum Place: Equatable, Sendable {
+    /// Full width, beside the content.
+    case docked
+    /// The strip of chat icons.
+    case strip
+    /// Nothing: the editor is maximized.
+    case hidden
+  }
+
+  /// The least the editor gets before the column gives way to it.
+  public static let comfortableEditor: CGFloat = 440
+
+  /// Whether a column `width` wide leaves the content enough of the window.
+  /// - Parameter rail: the width of the rail on the right edge.
+  public static func fits(window: CGFloat, width: CGFloat, rail: CGFloat, code: Bool, chat: Bool) -> Bool {
+    width <= widest(window: window, rail: rail, code: code, chat: chat)
+  }
+
+  /// The widest a column can be and still leave that. No limit outside Code view.
+  public static func widest(window: CGFloat, rail: CGFloat, code: Bool, chat: Bool) -> CGFloat {
+    guard code else { return .greatestFiniteMagnitude }
+    return window - rail - comfortableEditor - (chat ? MarkdownDockGeometry.minimumWorkspace : 0)
+  }
+
+  /// - Parameter wanted: the user has the column open.
+  public static func place(wanted: Bool, fits: Bool, maximized: Bool) -> Place {
+    maximized ? .hidden : wanted && fits ? .docked : .strip
   }
 }
 

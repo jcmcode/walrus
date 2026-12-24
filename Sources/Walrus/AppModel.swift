@@ -267,9 +267,16 @@ final class AppModel {
     set {
       if newValue != nil { leaveBoards() }  // Picking a session returns to the workspace.
       guard let id = newValue, let projectID = paneProject(id),
-        projects.contains(where: { $0.id == projectID }),
-        id != workspace.active || projectID != spaces.active
+        projects.contains(where: { $0.id == projectID })
       else { return }
+      guard id != workspace.active || projectID != spaces.active else {
+        // Already the one in front, but behind the editor: picking it means seeing it.
+        if codeHidesPanes {
+          revealPanes()
+          focusPaneContent(id)
+        }
+        return
+      }
       spaces.open(id, in: projectID, replacing: navigationTarget(in: projectID))
       revealPanes()
       focusPaneContent(id)
@@ -339,9 +346,9 @@ final class AppModel {
 
   // Panels
   enum InspectorTab: String, CaseIterable {
-    case diff, files
-    var title: String { self == .diff ? "Changes" : "Files" }
-    var symbol: String { self == .diff ? "plusminus" : "folder" }
+    case diff
+    var title: String { "Changes" }
+    var symbol: String { "plusminus" }
   }
   private(set) var terminalThreads = Set<UUID>()
   func closeTerminalDrawer(_ thread: UUID) { terminalThreads.remove(thread) }
@@ -557,9 +564,27 @@ final class AppModel {
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
   /// Each project's markdown panel (open documents), see `AppModel+Markdown`.
   var markdownDocks: [UUID: MarkdownDock] = [:]
-  /// The window has no room for a chat beside the editor. The one thing about Code view that
-  /// has to be measured (`MarkdownDockHost`); which panes it hides follows from the model.
-  var codeIsNarrow = false
+  /// The left column is open. Where the window has no room for it, it shows on request only.
+  var sidebarVisible = Snapshots.isIsolatedRun || UserDefaults.standard.object(forKey: "sidebarVisible") as? Bool ?? true {
+    didSet { if !Snapshots.isIsolatedRun { UserDefaults.standard.set(sidebarVisible, forKey: "sidebarVisible") } }
+  }
+  /// The window's width and the column's own, kept by `RootView` (0 before the first layout).
+  /// What fits follows from them (`columnFits`).
+  var windowWidth: CGFloat = 0
+  var columnWidth: CGFloat = Theme.sidebarDefaultWidth
+  /// The column is open over the content, until a file is picked or it is dismissed.
+  var columnPeek = false
+  /// What the column lists in each view: files, or the chats (`showsThreadList` says which).
+  var agentsShowFiles = !Snapshots.isIsolatedRun && UserDefaults.standard.bool(forKey: "agentsShowFiles") {
+    didSet { if !Snapshots.isIsolatedRun { UserDefaults.standard.set(agentsShowFiles, forKey: "agentsShowFiles") } }
+  }
+  var codeShowsFiles = Snapshots.isIsolatedRun || UserDefaults.standard.object(forKey: "codeShowsFiles") as? Bool ?? true {
+    didSet { if !Snapshots.isIsolatedRun { UserDefaults.standard.set(codeShowsFiles, forKey: "codeShowsFiles") } }
+  }
+  /// Only the mounted tree observes its checkout's searches and expanded folders.
+  @ObservationIgnored var filePanelStates: [String: FilePanelState] = [:]
+  /// Each checkout's changes (`changes(in:)`).
+  @ObservationIgnored var changeModels: [String: DiffModel] = [:]
   /// Cached file list per working directory (for @file mentions, CommandPalette, FilesPanel).
   private(set) var fileIndex: [String: [String]] = [:]
   /// Why a checkout's file list is empty when `git ls-files` failed (nil entry: no failure).
@@ -569,22 +594,35 @@ final class AppModel {
   @ObservationIgnored private var fileIndexFailedAt: [String: Date] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
 
+  /// The changes are on screen: a tab of the editor in Code view, else the panel on the right.
+  var changesShown: Bool {
+    if showingCode { return markdownDock.flatMap(changesThread) != nil }
+    return githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
+      && showDiff && inspectorTab == .diff
+  }
+
   func openInspector(_ tab: InspectorTab) {
+    // Without a chat in front there is no checkout, and no tab: it would turn up later, unasked.
+    if showingCode, chromeThread == nil { return }
     openRambleID = nil
     newChatProject = nil  // the inspector sits beside the workspace a new chat covers
-    inspectorTab = tab
-    showDiff = true
     closeGitGraph()
+    inspectorTab = tab
+    // Beside the code it would be a fifth column: there the changes get the editor's width.
+    if showingCode, let dock = markdownDock {
+      dock.showsChanges = true
+      columnPeek = false
+    } else {
+      showDiff = true
+    }
   }
 
   func toggleInspector(_ tab: InspectorTab) {
-    if githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
-      && showDiff && inspectorTab == tab
-    {
-      showDiff = false
+    if changesShown {
+      if showingCode { markdownDock?.showsChanges = false } else { showDiff = false }
     } else {
+      githubProject = nil  // first: a board over Code view hides which of the two is showing
       openInspector(tab)
-      githubProject = nil
     }
   }
 
@@ -599,7 +637,7 @@ final class AppModel {
     if PromptBuilder.isImage(path: file) {
       if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
       openFileRequest = FileOpenRequest(cwd: cwd, path: path, line: nil)
-      return openInspector(.files)
+      return showFiles()
     }
     // The chat in front when it shares the checkout, so "Ask Agent" goes to it.
     let here = [chromeThread].compactMap { $0 }.first { $0.cwd == cwd } ?? threads.first { $0.cwd == cwd && !$0.archived }
@@ -1140,6 +1178,7 @@ final class AppModel {
 
   /// The boards that temporarily replace the workspace give way to it.
   func leaveBoards() {
+    columnPeek = false  // it was open to find something, and this is it
     githubProject = nil
     openRambleID = nil
     newChatProject = nil
@@ -1357,6 +1396,7 @@ final class AppModel {
   /// running; an empty workspace opens the project's most recent thread.
   func switchProject(_ id: UUID) {
     guard let project = projects.first(where: { $0.id == id }) else { return }
+    columnPeek = false
     githubProject = nil
     if newChatProject != id { newChatProject = nil }
     closeGitGraph()
@@ -1501,8 +1541,9 @@ final class AppModel {
   /// drawer (its shells keep running, as with ⌘J), otherwise it closes the active pane (a
   /// terminal through the same confirmation as its ✕, a browser is hidden, a chat closes with
   /// its companions, and a chat whose companions are all that's left beeps, as it has no ✕).
-  /// A single pane or a board over the workspace closes the window as usual; the palette just
-  /// closes itself, and a focused markdown panel closes its selected tab. A popped-out terminal asks before ending a running process, like its pane's
+  /// In Code view it is the editor's (`closeInEditor`) unless the chat has the keyboard, and
+  /// the window stays. In Agents a single pane, or a board over the workspace, closes the window
+  /// as usual; the palette just closes itself. A popped-out terminal asks before ending a running process, like its pane's
   /// ✕. A popover or other window without a close button (a settings popover's field has the
   /// keyboard) is left alone: `performClose` would only beep, and nothing behind it may close.
   func performCloseCommand() {
@@ -1520,22 +1561,14 @@ final class AppModel {
       showPalette = false
       return
     }
-    // The markdown panel floats over the panes: ⌘W there is its tab's close (asking about
-    // unsaved edits; the last tab hides the panel), never the pane or window underneath.
-    if markdownPanelFocused, let dock = markdownDock, MarkdownPanelHitArea.holdsKeyboard(in: main) {
-      if let doc = dock.selected { closeMarkdown(doc, in: dock) } else { hideMarkdownPanel() }
-      return
-    }
-    // Nothing behind the editor closes unseen: with no pane in sight ⌘W is the editor's.
-    if codeHidesPanes, let dock = markdownDock {
-      if let doc = dock.selected { closeMarkdown(doc, in: dock) } else { hideMarkdownPanel() }
-      return
-    }
+    if closeInEditor() { return }
     if let thread = DrawerFocusMarker.focusedDrawer(in: main), terminalThreads.contains(thread) {
       terminalThreads.remove(thread)
       return
     }
     guard showingWorkspace, workspace.threadIDs.count > 1 else {
+      // The only chat, beside the code: it can't be closed, and the window has files open.
+      if showingCode { return NSSound.beep() }
       main.performClose(nil)
       return
     }
@@ -1994,6 +2027,7 @@ final class AppModel {
     newChatDrafts[project.id] = nil
     newChatAttachments[project.id] = nil
     newChatErrors[project.id] = nil
+    forgetCheckouts()
     persist()
   }
 
@@ -2025,6 +2059,7 @@ final class AppModel {
       newChatProject = nil
       closeGitGraph()
       spaces.open(t.id, in: project.id)
+      revealPanes()  // a chat just started is not left behind the editor
     }
     persist()
     if t.isWorktree {
@@ -2146,6 +2181,7 @@ final class AppModel {
     // Terminals opened beside a deleted chat go with it, whether shown or stashed with it.
     // (Archiving keeps them stashed so restoring the chat brings them back.)
     for thread in exclusive { spaces.forget(thread.id) }
+    forgetCheckouts()
     for entry in ScratchStore.shared.entries where entry.ownerThread.map(deleted.contains) == true {
       // Stopped with the chat's other terminals below, before its worktree is removed: a shell
       // still sitting in the checkout would keep files open there.

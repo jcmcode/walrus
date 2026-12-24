@@ -36,8 +36,11 @@ A lightweight native macOS app for working with all your coding agents in one pl
   failing logs to the agent (PR + CI badge via `gh`), or merge a worktree branch into its base from
   the thread's context menu. Every step shows what it will do first. A merge never pushes, and a
   conflict is refused before your main checkout is touched (needs Git 2.38+).
-- **Files panel.** ⇧⌘E browses the checkout and searches file names or contents. File links in chat
-  open at the line they name (markdown files in the markdown panel), ⌘-click opens a
+- **Code view.** ⇧⌘M puts the editor beside one of your chats: files on the left, code in the
+  middle, the agent on the right, with **Changes** as the editor's first tab. ⇧⌘⏎ gives the editor the
+  whole window, and the status bar still says which agents are waiting for you.
+- **Files.** ⇧⌘E lists the checkout in the left column and searches file names or contents. File links in chat
+  open at the line they name, ⌘-click opens a
   link in your editor, and **Open in Editor** uses the editor set in Settings › General.
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
   errors into the thread's message, or attach a screenshot of the page. Nothing is sent until you send it.
@@ -189,18 +192,18 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⌘T | New terminal beside the current chat (a project terminal without one) |
 | ⌘J | Toggle terminal drawer |
 | ⇧⌘T | Switch thread between Chat and the agent's Terminal UI |
-| ⇧⌘D | Toggle diff |
+| ⇧⌘D | Toggle changes (a tab of the editor in Code view) |
 | ⌘. | Stop |
-| ⇧⌘E | Toggle files |
-| ⇧⌘M | Toggle markdown panel |
+| ⇧⌘E | Files in the left column / back to the chats |
+| ⇧⌘M | Switch between Agents and Code |
 | ⌘1–9 | Jump to thread, in sidebar order |
 | ⌃Tab / ⌃⇧Tab | Next / previous thread (a text field other than the composer keeps the key) |
 | ⇧⌘J | Next thread needing attention (permission prompts, then errors, then unread), opening a waiting subagent |
 | ⌃1–9 | Switch to project N |
 | ⇧⌘] / ⇧⌘[ | Next / previous project |
 | ⌥⌘→ / ⌥⌘← | Focus next / previous pane |
-| ⇧⌘⏎ | Zoom the active pane |
-| ⌘W | Close the active pane of a split (asks before ending a running process; a chat keeps running), else the window |
+| ⇧⌘⏎ | Zoom the active pane, or maximize the editor in Code view |
+| ⌘W | Close the active pane of a split (asks before ending a running process; a chat keeps running), the editor's tab in Code view, else the window |
 | ⌘F | Find in the transcript (⌘G next, ⇧⌘G previous while the find bar is open) |
 | ⇧⌘F | Filter threads |
 | ⌃⌘↑ / ⌃⌘↓ | Previous / next prompt in the transcript |

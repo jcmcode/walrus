@@ -57,6 +57,19 @@ enum ThreadListSnapshots: SnapshotArea {
     renderer.shot("threadlist-window-long-project", CGSize(width: 1280, height: 560), settle: 0.4) { RootView() }
     model.toggleThreadList()
     check("⇧⌘K goes back to the project", !model.showsThreadList)
+    model.showFiles()
+    check("Files replaces Project", model.showsFiles && !model.threadsTabSelected)
+    model.toggleThreadList()
+    check("⇧⌘K from Files opens Threads", model.threadsTabSelected && !model.showsFiles)
+    model.showFiles()
+    model.sidebarVisible = false
+    model.newMarkdown()  // Code view in a window with no room for the column
+    model.showFiles()
+    model.columnPeek = false
+    model.windowWidth = 900
+    check("Files replaces Threads without losing its order", !model.threadsTabSelected && model.showsThreadList)
+    model.toggleThreadList()
+    check("⇧⌘K reveals Threads over the strip even when already selected", model.threadsTabSelected && model.columnPeek)
     model.store.flush()
   }
 }

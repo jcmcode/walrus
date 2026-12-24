@@ -281,6 +281,7 @@ struct UnifiedSendButton: View {
 /// until the first message is sent (`AppModel.startNewChat`).
 struct NewChatView: View {
   @Environment(AppModel.self) private var model
+  @Environment(\.workspaceCovered) private var covered
   let project: Project
   /// Snapshots pass offers and a starting draft directly.
   var previewOffers: [AgentOffer]?
@@ -422,7 +423,7 @@ struct NewChatView: View {
     .onAppear {
       text = previewText ?? model.newChatDrafts[project.id] ?? ""
       attachments = model.newChatAttachments[project.id] ?? []
-      focused = true
+      focused = !covered
       if previewOffers == nil { model.refreshStatusOffers() }
     }
     .onChange(of: agent, initial: true) { _, agent in
@@ -430,8 +431,10 @@ struct NewChatView: View {
     }
     // ⌘N or the sidebar's + while this new chat is already up asks for its editor.
     .onChange(of: model.composerFocus) { _, request in
-      if request?.thread == project.id { focused = true }
+      if request?.thread == project.id, !covered { focused = true }
     }
+    // Set again only when asked: coming back into view is not a reason to take the keyboard.
+    .onChange(of: covered) { _, covered in if covered { focused = false } }
     // A send that failed while this view was remounted put its text and attachments back
     // in the model; show them rather than let the next keystroke overwrite them.
     .onChange(of: model.newChatStarting.contains(project.id)) { _, inFlight in
@@ -779,7 +782,7 @@ struct NewChatView: View {
       return
     }
     attachments = AttachmentStaging.merge(attachments, new)
-    focused = true
+    focused = !covered
   }
 
   private func send() {
@@ -801,7 +804,7 @@ struct NewChatView: View {
       sending = false
       if let failure {
         model.newChatErrors[target.id] = failure
-        focused = true  // the editor gave up the keyboard while it was disabled
+        focused = !covered  // the editor gave up the keyboard while it was disabled
       }
     }
   }

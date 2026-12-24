@@ -26,8 +26,8 @@ enum NavigationPalette {
     // App-wide.
     if !model.projects.isEmpty {
       add(
-        "threads", model.showsThreadList ? "Project Chats" : "All Threads",
-        subtitle: model.showsThreadList ? "" : "Every project's open threads in the sidebar, newest first",
+        "threads", model.threadsTabSelected ? "Project Chats" : "All Threads",
+        subtitle: model.threadsTabSelected ? "" : "Every project's open threads in the sidebar, newest first",
         symbol: SidebarModeSwitch.threadsSymbol, tint: Theme.accent, shortcut: "⇧⌘K", search: "sessions threads recent all projects"
       ) { model.toggleThreadList() }
     }
@@ -42,6 +42,14 @@ enum NavigationPalette {
         "markdown", model.showingCode ? "Show Agents" : "Show Code",
         symbol: "curlybraces", shortcut: "⇧⌘M", search: "toggle editor view split code markdown md document plan file"
       ) { model.toggleMarkdownPanel() }
+    }
+    if model.showingCode {
+      let maximized = model.editorMaximized
+      add(
+        "maximize-editor", maximized ? "Restore Editor" : "Maximize Editor",
+        symbol: maximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+        shortcut: "⇧⌘↩", search: "toggle expand code"
+      ) { model.toggleMaximizedEditor() }
     }
     add(
       "sidebar", sidebarVisible ? "Collapse Sidebar" : "Expand Sidebar", symbol: "sidebar.left",
@@ -100,14 +108,14 @@ enum NavigationPalette {
     }
     // Zoom and close only while the panes are what the window shows, not behind a
     // board, where ⌘W closes the window and the layout would change unseen.
-    if model.showingWorkspace, !model.codeHidesPanes, let active = model.workspace.active, panes > 1 {
-      // Code view shows one pane already; zooming would only change the split behind it.
-      if !model.showingCode { add(
+    // Nor in Code view, which shows one pane already and where ⌘W may mean a file's tab.
+    if model.showingWorkspace, !model.showingCode, let active = model.workspace.active, panes > 1 {
+      add(
         "zoom", model.workspace.zoomed != nil ? "Restore Panes" : "Zoom Pane", in: "Navigation",
         symbol: model.workspace.zoomed != nil
           ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
         shortcut: "⇧⌘↩", search: "maximize split fullscreen"
-      ) { model.toggleZoom(active) } }
+      ) { model.toggleZoom(active) }
       // ⌘W's own rule decides what closing means for the pane (a terminal asks before ending
       // a running process, a browser is hidden, a chat leaves with its companions).
       add("pane-close", "Close Pane", in: "Navigation", symbol: "xmark.square", shortcut: "⌘W",

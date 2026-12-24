@@ -29,10 +29,11 @@ enum FilesSnapshots {
     }
 
     // Live: a real folder and a real search process.
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-files-\(UUID().uuidString)")
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-files-\(UUID().uuidString)")
+    let dir = tmp.appendingPathComponent("Notes")
     try? FileManager.default.createDirectory(
       at: dir.appendingPathComponent("docs"), withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
+    defer { try? FileManager.default.removeItem(at: tmp) }
     let notes = (1...200).map { "Line \($0) of the notes" + ($0 % 50 == 0 ? " with a marker" : "") }
       .joined(separator: "\n")
     try? notes.write(to: dir.appendingPathComponent("docs/notes.md"), atomically: true, encoding: .utf8)
@@ -41,6 +42,7 @@ enum FilesSnapshots {
     r.shot("files-live-search", CGSize(width: 520, height: 360), settle: 2.0) {
       FilesPanel(cwd: dir.path, threadID: UUID(), previewQuery: "marker", searchMode: .contents)
     }
+    checkoutMemory(in: dir, renderer: r)
     imagePreviews(in: dir, renderer: r)
 
     func editorSettings(_ name: String) {
@@ -55,6 +57,40 @@ enum FilesSnapshots {
     r.model.config.externalEditor = "zed '{path}:{line}"
     editorSettings("settings-editor-invalid")
     r.model.config.externalEditor = saved
+  }
+
+  private static func checkoutMemory(in dir: URL, renderer: Snapshots.Renderer) {
+    let model = Snapshots.scratchModel(in: dir.deletingLastPathComponent())
+    let project = Project(name: "Notes", path: dir.path)
+    let main = ThreadInfo(projectID: project.id, agent: "codex", title: "Review notes", cwd: dir.path, branch: "main")
+    let work = ThreadInfo(
+      projectID: project.id, agent: "claude", title: "Update docs", cwd: dir.appendingPathComponent("docs").path,
+      branch: "docs/reorganize-notes", isWorktree: true)
+    model.projects = [project]
+    model.threads = [main, work]
+    model.selection = main.id
+    model.session(for: main, cachedItems: []).status = .needsInput
+    model.showFiles()
+    let shots = Snapshots.Renderer(dir: renderer.dir, model: model)
+    let size = CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 480)
+    shots.shot("files-column", size, settle: 0.6) { SidebarView() }
+    let state = model.filePanelState(for: main.cwd)
+    precondition(state.expandedDirs.contains("docs"))
+    state.expandedDirs.removeAll()
+    state.query = "marker"
+    state.searchMode = .contents
+    model.toggleFiles()
+    model.selection = work.id
+    model.showFiles()
+    shots.shot("files-worktree", size, settle: 0.6) { SidebarView() }
+    let other = model.filePanelState(for: work.cwd)
+    precondition(model.filesPlace?.cwd == work.cwd && other.query.isEmpty && other.searchMode == .names)
+    model.selection = main.id
+    shots.shot("files-restored", size, settle: 1.0) { SidebarView() }
+    let restored = model.filePanelState(for: main.cwd)
+    precondition(restored.query == "marker" && restored.searchMode == .contents && restored.expandedDirs.isEmpty)
+    print("PASS Files remembers search and collapsed folders per checkout")
+    model.store.flush()
   }
 
   private static func imagePreviews(in dir: URL, renderer: Snapshots.Renderer) {
@@ -99,9 +135,9 @@ enum FilesSnapshots {
     for (name, link, expected) in [("files-image", links[0], inside.lastPathComponent),
                                    ("files-image-outside", links[1], outside.path)] {
       model.openFile(link, in: thread.id)
-      precondition(model.openFileRequest?.path == expected && model.inspectorTab == .files && model.showDiff)
-      shots.shot(name, CGSize(width: 520, height: 550), settle: 0.6) {
-        FilesPanel(cwd: checkout.path, threadID: thread.id)
+      precondition(model.openFileRequest?.path == expected && model.showsFiles && model.columnShown)
+      shots.shot(name, CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 550), settle: 0.6) {
+        SidebarView()
       }
       precondition(model.openFileRequest == nil)
     }

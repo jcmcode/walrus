@@ -300,6 +300,7 @@ extension AppModel {
   func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {
     languageServers.stop(in: notice.thread.effectiveWorktreePath)
     refreshMissingWorktrees()
+    forgetCheckouts(removed: notice.thread.effectiveWorktreePath)
     guard let saved = notice.savedBranch else { return }
     let owner = threadInfo(for: notice.thread.id) ?? notice.thread
     let kept = owner.branch.map { "Branch “\($0)” is kept. " } ?? ""
@@ -333,6 +334,7 @@ extension AppModel {
     case .success(let saved):
       missingWorktrees.formUnion(ids.filter { threadInfo(for: $0) != nil })
       forgetTerminals(of: release)
+      forgetCheckouts(removed: owner.effectiveWorktreePath)
       // Archiving says nothing about a clean (or already missing) checkout, but saved work is
       // always named: this may be the only time its branch is mentioned.
       guard !quiet || saved != nil else { return }

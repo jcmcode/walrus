@@ -102,20 +102,10 @@ struct WorkspaceView: View {
       }
     }
     .background {
-      if multiple, model.codeViewPane == nil {
-        // ⇧⌘↩ zooms the active pane (or restores the split), like iTerm.
-        Button("Zoom Pane") { if let id = model.selection { model.toggleZoom(id) } }
-          .keyboardShortcut(.return, modifiers: [.command, .shift])
-          .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
-      }
-    }
-    .background {
       if model.workspace.zoomed != nil, model.codeViewPane == nil { ZoomEscape { unzoomOnEscape() } }
     }
     .onDisappear { drop.clear() }
   }
-
-  private var multiple: Bool { root.threadIDs.count > 1 }
 
   /// The chat header's ✕ tooltip, or nil for no ✕: closing must leave something on screen, so a
   /// chat whose group (it and its terminals or browser) fills the workspace has none, like a

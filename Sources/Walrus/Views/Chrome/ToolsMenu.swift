@@ -34,7 +34,7 @@ struct ToolsList: View {
         }
       }
       row("All Threads", "Every open thread, newest first", symbol: SidebarModeSwitch.threadsSymbol, key: "⇧⌘K",
-          active: model.showsThreadList) { model.toggleThreadList() }
+          active: model.threadsTabSelected) { model.toggleThreadList() }
       SectionLabel("Repository").padding(.horizontal, 8).padding(.top, 8).padding(.bottom, 2)
       row("GitHub", "Issues and pull requests", symbol: "tray.full", key: "⇧⌘G", active: model.githubProject != nil) {
         if model.githubProject != nil {

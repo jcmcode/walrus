@@ -5,6 +5,7 @@ import WalrusCore
 /// How the editor and a chat share the window, and names for new documents.
 func markdownDockTests(_ t: T) throws {
   placementTests(t)
+  columnTests(t)
   namingTests(t)
   lineLocationTests(t)
 }
@@ -25,10 +26,11 @@ private func placementTests(_ t: T) {
   t.eq(place(fraction: 0.95).width, 1200 - G.minimumWorkspace)
   t.eq(place(fraction: 0.01).width, G.minimumWidth)
   t.eq(place(fraction: .nan), place())
-  // The chat hidden, or a window too narrow for both: the editor alone.
+  // Only the user hides the chat. With no room for both it is the editor that yields.
   t.eq(place(alone: true), G.Placement(mode: .cover, width: 1200))
-  t.eq(place(600), G.Placement(mode: .cover, width: 600))
-  t.eq(place(600).workspaceWidth(in: 600), 600)
+  t.eq(place(600), G.Placement(mode: .push, width: 600 - G.minimumWorkspace))
+  t.eq(place(200), G.Placement(mode: .push, width: 0))
+  t.eq(place(600, alone: true).workspaceWidth(in: 600), 600)
 
   t.eq(G.fraction(width: 720, viewport: 1200), 0.6)
   t.eq(G.fraction(width: -400, viewport: 1200), Double(G.minimumWidth / 1200))
@@ -43,9 +45,29 @@ private func placementTests(_ t: T) {
   t.eq(I.width(stored: 2000, wide: false, viewport: 1200), 1200 - I.minimumWorkspace)
   t.eq(I.width(stored: 100, wide: false, viewport: 1200), I.minimumWidth)
   t.eq(I.width(stored: 500, wide: false, viewport: 400), I.minimumWidth)
-  // Files has a narrower width of its own.
-  t.eq(I.width(stored: 0, wide: false, viewport: 1200, files: true), I.filesWidth)
-  t.eq(I.width(stored: 50, wide: false, viewport: 1200, files: true), I.filesMinimumWidth)
+}
+
+/// The left column gives way to the code and its chat, never the other way round.
+private func columnTests(_ t: T) {
+  typealias C = LeftColumnGeometry
+  func fits(_ window: CGFloat, code: Bool = true, chat: Bool = true) -> Bool {
+    C.fits(window: window, width: 256, rail: 60, code: code, chat: chat)
+  }
+  t.expect(fits(1440), "a laptop's window has room for files, code and chat")
+  t.expect(!fits(1000), "a small one doesn't")
+  t.expect(fits(1000, chat: false), "it does with the chat hidden")
+  t.expect(fits(880, code: false), "the agents never lose it")
+  t.expect(fits(256 + 60 + C.comfortableEditor + MarkdownDockGeometry.minimumWorkspace), "at the limit")
+  let widest = C.widest(window: 1200, rail: 60, code: true, chat: true)
+  t.expect(C.fits(window: 1200, width: widest, rail: 60, code: true, chat: true), "the widest drag still fits")
+  t.expect(!C.fits(window: 1200, width: widest + 1, rail: 60, code: true, chat: true), "a point more doesn't")
+  // The window's own minimum, with the strip: the chat always fits beside the code.
+  t.eq(MarkdownDockGeometry.placement(viewport: 880 - 48 - 60, alone: false, widthFraction: nil, prose: false).mode, .push)
+
+  t.eq(C.place(wanted: true, fits: true, maximized: false), .docked)
+  t.eq(C.place(wanted: true, fits: false, maximized: false), .strip)
+  t.eq(C.place(wanted: false, fits: true, maximized: false), .strip)
+  t.eq(C.place(wanted: true, fits: true, maximized: true), .hidden)
 }
 
 private func namingTests(_ t: T) {

@@ -151,8 +151,15 @@ struct StatusBar: View {
 
   @ViewBuilder private var activity: some View {
     if model.attention > 0 {
-      item("\(model.attention) waiting", symbol: nil, color: Theme.amber)
-        .padding(.trailing, 8)
+      Button { model.jumpToNextAttention() } label: {
+        item("\(model.attention) waiting", symbol: "exclamationmark.bubble", color: Theme.amber)
+          .frame(maxHeight: .infinity)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help("Go to the chat that needs you (⇧⌘J)")
+      .accessibilityLabel("\(model.attention) waiting. Go to the chat that needs you")
+      .padding(.trailing, 8)
     }
     if model.running > 0 {
       item("\(model.running) running", symbol: nil, color: Theme.textDim)

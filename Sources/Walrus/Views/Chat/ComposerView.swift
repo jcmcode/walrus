@@ -212,7 +212,12 @@ struct ComposerView: View {
     .onChange(of: focused) { _, isFocused in
       if !isFocused { pendingMentionKey = nil }
       if isFocused { model.warmPromptRecall(for: session.thread) }
-      if isFocused, model.workspace.threadIDs.contains(session.thread.id) { model.selection = session.thread.id }
+      // Only a chat that isn't in front yet: selecting the one that is brings it out from behind
+      // the editor, and a focus landing just after the user maximized it must not.
+      if isFocused, model.selection != session.thread.id, model.workspace.threadIDs.contains(session.thread.id) {
+        model.selection = session.thread.id
+      }
+      if isFocused, covered { focused = false }
     }
     .onChange(of: covered) { _, covered in
       if covered { focused = false }
@@ -221,7 +226,7 @@ struct ComposerView: View {
       if id != session.thread.id { focused = false }
     }
     .onChange(of: model.composerFocus) { _, request in
-      if request?.thread == session.thread.id { focused = true }
+      if request?.thread == session.thread.id, !covered { focused = true }
     }
     .onChange(of: text) {
       if pendingMentionKey?.text != text { pendingMentionKey = nil }
@@ -336,7 +341,7 @@ struct ComposerView: View {
               steer: session.steerableIDs.contains(ids[idx]) ? { session.steerQueued(ids[idx]) } : nil,
               edit: {
                 session.removeQueued(ids[idx], edit: true)
-                focused = true
+                focused = !covered
               },
               remove: { session.removeQueued(ids[idx], edit: false) })
           }

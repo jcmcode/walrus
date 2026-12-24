@@ -2,6 +2,28 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
+/// The column can unmount between keystrokes. Keep only the user's choices, never a stale index.
+@MainActor @Observable
+final class FilePanelState {
+  var query = ""
+  var searchMode: FileSearchMode = .names
+  var expandedDirs: Set<String> = []
+  /// An empty set after collapsing everything is deliberate.
+  var initialized = false
+  var lastEditorPath: String?
+  /// The picture on show under the tree. Read again when the column comes back.
+  var imagePath: String?
+}
+
+extension AppModel {
+  func filePanelState(for cwd: String) -> FilePanelState {
+    if let state = filePanelStates[cwd] { return state }
+    let state = FilePanelState()
+    filePanelStates[cwd] = state
+    return state
+  }
+}
+
 /// The file tree and search of a thread's working directory. Files open in the editor beside
 /// the chat (`MarkdownPanel`), the one place text is shown and edited; only pictures are
 /// previewed here.
@@ -12,17 +34,18 @@ struct FilesPanel: View {
 
   @Environment(AppModel.self) private var model
   @State private var files: [String]
-  @State private var tree: [FileTreeNode]
+  @State private var tree: [FileNode]
   @State private var loading: Bool
-  @State private var query = ""
+  @State private var state: FilePanelState
   @State private var searchResults = FileSearch.Results()
-  @State private var searchMode: FileSearchMode
   @State private var contentResults: ContentSearch.Results
   /// The content match last opened, marked in the list.
   @State private var opened: LineJump?
-  @State private var expandedDirs: Set<String>
-  /// The picture on show under the tree.
-  @State private var imagePath: String?
+  private var imagePath: String? {
+    get { state.imagePath }
+    nonmutating set { state.imagePath = newValue }
+  }
+  @FocusState private var searchFocused: Bool
   @State private var image: CGImage?
   @State private var loadError: String?
   @State private var fileBytes: Int = 0
@@ -40,7 +63,8 @@ struct FilesPanel: View {
   }
 
   init(
-    cwd: String, threadID: UUID? = nil, previewFiles: [String]? = nil, previewSelected: String? = nil,
+    cwd: String, threadID: UUID? = nil, state: FilePanelState? = nil,
+    previewFiles: [String]? = nil, previewSelected: String? = nil,
     previewQuery: String? = nil, previewHits: FileContentSearch.Results? = nil,
     searchMode: FileSearchMode? = nil
   ) {
@@ -49,22 +73,26 @@ struct FilesPanel: View {
     self.isStaticPreview = previewFiles != nil
     let initialFiles = previewFiles ?? []
     _files = State(initialValue: initialFiles)
-    _tree = State(initialValue: FileTreeNode.build(from: initialFiles))
+    _tree = State(initialValue: FileTree.build(initialFiles))
     _loading = State(initialValue: previewFiles == nil)
-    _expandedDirs = State(initialValue: Set(previewSelected.map(FileTree.ancestors) ?? []))
-    _query = State(initialValue: previewQuery ?? "")
-    _searchMode = State(initialValue: searchMode ?? (previewHits == nil ? .names : .contents))
+    let initial = state ?? FilePanelState()
+    if state == nil {
+      initial.expandedDirs = Set(previewSelected.map(FileTree.ancestors) ?? [])
+      initial.query = previewQuery ?? ""
+      initial.searchMode = searchMode ?? (previewHits == nil ? .names : .contents)
+    }
+    _state = State(initialValue: initial)
     _contentResults = State(initialValue: ContentSearch.Results(
       request: previewQuery.flatMap { ContentSearch(cwd: cwd, query: $0) }, results: previewHits ?? .init()))
   }
 
   private var fileSearch: FileSearch? {
-    guard searchMode == .names else { return nil }
-    return FileSearch(cwd: cwd, paths: files, query: query.trimmingCharacters(in: .whitespaces), limit: 80)
+    guard state.searchMode == .names else { return nil }
+    return FileSearch(cwd: cwd, paths: files, query: state.query.trimmingCharacters(in: .whitespaces), limit: 80)
   }
 
   private var contentSearch: ContentSearch? {
-    searchMode == .contents ? ContentSearch(cwd: cwd, query: query) : nil
+    state.searchMode == .contents ? ContentSearch(cwd: cwd, query: state.query) : nil
   }
 
   /// The file the editor shows, when it is in this checkout: the tree marks it.
@@ -76,7 +104,15 @@ struct FilesPanel: View {
   var body: some View {
     let selected = imagePath ?? editorPath
     VStack(spacing: 0) {
-      headerBar
+      HStack(spacing: 10) {
+        CheckoutLabel(cwd: cwd, threadID: threadID)
+        iconButton("doc.badge.plus", size: 12, help: "New file") { ask(.create(folder: "")) }
+          .disabled(worktreeLocked)
+        iconButton("arrow.clockwise", size: 12, help: "Refresh file list") { Task { await reloadFiles(force: true) } }
+          .disabled(loading)
+      }
+      .padding(.horizontal, 12).padding(.top, 10)
+      searchBar
       Hairline()
       if loading && files.isEmpty && imagePath == nil {
         ProgressView().controlSize(.small)
@@ -97,7 +133,6 @@ struct FilesPanel: View {
         }
       }
     }
-    .background(Theme.sidebar)
     .fileSearch(fileSearch, results: $searchResults)
     .contentSearch(contentSearch, results: $contentResults, live: !isStaticPreview)
     .task(id: cwd) {
@@ -108,8 +143,10 @@ struct FilesPanel: View {
     }
     .onChange(of: model.openFileRequest) { _, _ in applyPendingOpen() }
     .onChange(of: editorPath, initial: true) { _, path in
+      guard state.lastEditorPath != path else { return }
+      state.lastEditorPath = path
       guard let path else { return }
-      expandedDirs.formUnion(FileTree.ancestors(path))
+      state.expandedDirs.formUnion(FileTree.ancestors(path))
       // A file the agent (or Save As) just made may not be in the list yet.
       if !isStaticPreview, !loading, !files.contains(path) { Task { await reloadFiles() } }
     }
@@ -123,44 +160,41 @@ struct FilesPanel: View {
 
   // MARK: - Header
 
-  private var headerBar: some View {
-    HStack(spacing: 6) {
-      HStack(spacing: 5) {
-        Image(systemName: "magnifyingglass")
-          .font(.system(size: 10.5))
-          .foregroundStyle(Theme.textMuted)
-        TextField(searchMode == .contents ? "Search in files…" : "Filter files…", text: $query)
-          .textFieldStyle(.plain)
-          .font(Theme.ui(12))
-          .foregroundStyle(Theme.text)
-        if !query.isEmpty {
-          Button { query = "" } label: {
-            Image(systemName: "xmark.circle.fill")
-              .font(.system(size: 11))
-              .foregroundStyle(Theme.textMuted)
-          }
-          .buttonStyle(.plain)
-        }
-        let contents = searchMode == .contents
-        Button { searchMode = contents ? .names : .contents } label: {
-          Image(systemName: "text.magnifyingglass")
-            .font(.system(size: 11, weight: contents ? .semibold : .regular))
-            .foregroundStyle(contents ? Theme.accent : Theme.textMuted)
+  private var searchBar: some View {
+    HStack(spacing: 5) {
+      Image(systemName: "magnifyingglass")
+        .font(.system(size: 10.5))
+        .foregroundStyle(Theme.textMuted)
+      TextField(state.searchMode == .contents ? "Search in files…" : "Filter files…", text: $state.query)
+        .textFieldStyle(.plain)
+        .font(Theme.ui(12))
+        .foregroundStyle(Theme.text)
+        .focused($searchFocused)
+        // Opened over the code, the column has the keyboard (`ColumnPeek`): typing finds a file.
+        .onAppear { if model.columnPeek { DispatchQueue.main.async { searchFocused = true } } }
+      if !state.query.isEmpty {
+        Button { state.query = "" } label: {
+          Image(systemName: "xmark.circle.fill")
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.textMuted)
         }
         .buttonStyle(.plain)
-        .help(contents ? "Searching the text inside files. Click to search names." : "Search the text inside files")
-        .accessibilityLabel("Search the text inside files")
-        .accessibilityAddTraits(contents ? .isSelected : [])
+        .accessibilityLabel("Clear search")
       }
-      .padding(.horizontal, 7).padding(.vertical, 4)
-      .outlined(Theme.raised, radius: Theme.radius)
-
-      iconButton("doc.badge.plus", size: 11.5, help: "New file") { ask(.create(folder: "")) }
-        .disabled(worktreeLocked)
-      iconButton("arrow.clockwise", help: "Refresh file list") { Task { await reloadFiles(force: true) } }
-        .disabled(loading)
+      let contents = state.searchMode == .contents
+      Button { state.searchMode = contents ? .names : .contents } label: {
+        Image(systemName: "text.magnifyingglass")
+          .font(.system(size: 11, weight: contents ? .semibold : .regular))
+          .foregroundStyle(contents ? Theme.accent : Theme.textMuted)
+      }
+      .buttonStyle(.plain)
+      .help(contents ? "Searching the text inside files. Click to search names." : "Search the text inside files")
+      .accessibilityLabel("Search the text inside files")
+      .accessibilityAddTraits(contents ? .isSelected : [])
     }
-    .padding(.horizontal, 10).padding(.vertical, 7)
+    .padding(.horizontal, 7).padding(.vertical, 4)
+    .outlined(Theme.raised, radius: Theme.radius)
+    .padding(8)
   }
 
   // MARK: - Tree / Search List
@@ -177,7 +211,7 @@ struct FilesPanel: View {
               open($0.path, line: $0.line)
             }
           )
-        } else if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+        } else if !state.query.trimmingCharacters(in: .whitespaces).isEmpty {
           let request = fileSearch
           let matches = searchResults.matches(for: request)
           if matches.isEmpty {
@@ -190,8 +224,22 @@ struct FilesPanel: View {
             }
           }
         } else {
-          ForEach(tree) { node in
-            treeRows(node, depth: 0, selected: selected)
+          let expanded = state.expandedDirs
+          ForEach(FileTree.visibleRows(tree, expanded: expanded), id: \.node.id) { node, depth in
+            HStack(spacing: 0) {
+              if node.isDir {
+                folderRow(node, depth: depth, expanded: expanded.contains(node.path))
+              } else {
+                FileTreeLeafRow(
+                  name: node.name, path: node.path, depth: depth,
+                  selected: selected == node.path,
+                  onSelect: { open(node.path) },
+                  onMention: threadID != nil ? { mention(node.path) } : nil,
+                  menu: { fileMenu(node.path) }
+                )
+              }
+            }
+            .frame(height: 22)
           }
         }
       }
@@ -199,62 +247,43 @@ struct FilesPanel: View {
     }
   }
 
-  private func treeRows(_ node: FileTreeNode, depth: Int, selected: String?) -> AnyView {
-    AnyView(
-      Group {
-        if node.isDir {
-          let open = expandedDirs.contains(node.path)
-          Button {
-            withAnimation(.easeOut(duration: 0.1)) {
-              if open { expandedDirs.remove(node.path) } else { expandedDirs.insert(node.path) }
-            }
-          } label: {
-            HStack(spacing: 5) {
-              Image(systemName: "chevron.right")
-                .font(.system(size: 8.5, weight: .semibold))
-                .foregroundStyle(Theme.textMuted)
-                .rotationEffect(.degrees(open ? 90 : 0))
-                .frame(width: 10)
-              Image(systemName: open ? "folder.fill" : "folder")
-                .font(.system(size: 11))
-                .foregroundStyle(Theme.blue.opacity(0.85))
-              Text(node.name)
-                .font(Theme.ui(12))
-                .foregroundStyle(Theme.textDim)
-                .lineLimit(1)
-              Spacer(minLength: 4)
-              Text("\(node.fileCount)")
-                .font(Theme.mono(10))
-                .foregroundStyle(Theme.textFaint)
-            }
-            .padding(.leading, CGFloat(depth) * 14 + 8)
-            .padding(.trailing, 10)
-            .frame(height: 22)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .contextMenu {
-            Button("New File in “\(node.name)”…") { ask(.create(folder: node.path)) }.disabled(worktreeLocked)
-            Button("Copy Relative Path") { NSPasteboard.copyText(node.path) }
-            Button("Reveal in Finder") { reveal(node.path) }
-          }
-
-          if open {
-            ForEach(node.children) { child in
-              treeRows(child, depth: depth + 1, selected: selected)
-            }
-          }
-        } else {
-          FileTreeLeafRow(
-            name: node.name, path: node.path, depth: depth,
-            selected: selected == node.path,
-            onSelect: { self.open(node.path) },
-            onMention: threadID != nil ? { mention(node.path) } : nil,
-            menu: { AnyView(fileMenu(node.path)) }
-          )
-        }
+  private func folderRow(_ node: FileNode, depth: Int, expanded: Bool) -> some View {
+    Button {
+      withAnimation(.easeOut(duration: 0.1)) {
+        if expanded { state.expandedDirs.remove(node.path) } else { state.expandedDirs.insert(node.path) }
       }
-    )
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: "chevron.right")
+          .font(.system(size: 8.5, weight: .semibold))
+          .foregroundStyle(Theme.textMuted)
+          .rotationEffect(.degrees(expanded ? 90 : 0))
+          .frame(width: 10)
+        Image(systemName: expanded ? "folder.fill" : "folder")
+          .font(.system(size: 11))
+          .foregroundStyle(Theme.blue.opacity(0.85))
+        Text(node.name)
+          .font(Theme.ui(12))
+          .foregroundStyle(Theme.textDim)
+          .lineLimit(1)
+        Spacer(minLength: 4)
+        Text("\(node.fileCount)")
+          .font(Theme.mono(10))
+          .foregroundStyle(Theme.textFaint)
+      }
+      .padding(.leading, CGFloat(depth) * 14 + 8)
+      .padding(.trailing, 10)
+      .frame(height: 22)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .contextMenu {
+      Button("New File in “\(node.name)”…") { ask(.create(folder: node.path)) }.disabled(worktreeLocked)
+      Button("Copy Relative Path") { NSPasteboard.copyText(node.path) }
+      Button("Reveal in Finder") { reveal(node.path) }
+    }
+    .accessibilityLabel("\(node.name), \(node.fileCount) files")
+    .accessibilityValue(expanded ? "Expanded" : "Collapsed")
   }
 
   private func flatFileRow(_ path: String, selected: Bool) -> some View {
@@ -315,25 +344,16 @@ struct FilesPanel: View {
           .font(Theme.mono(11))
           .foregroundStyle(Theme.text)
           .lineLimit(1).truncationMode(.head)
+          .help(path)
         Spacer(minLength: 4)
         if threadID != nil {
           iconButton("at", tint: Theme.accent, help: "Insert @\(path) into the message box") { mention(path) }
         }
         iconButton("arrow.up.forward.square", help: "Open in its app") { openExternal(path) }
         iconButton("folder", help: "Reveal in Finder") { reveal(path) }
-        if !isStaticPreview {
-          let wide = model.inspectorWide
-          iconButton(
-            wide ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-            tint: wide ? Theme.accent : Theme.textMuted, help: wide ? "Narrow viewer" : "Widen viewer"
-          ) {
-            withAnimation(.easeOut(duration: 0.18)) { model.inspectorWide.toggle() }
-          }
-        }
         iconButton("xmark", size: 10, help: "Close picture") { closeImage() }
       }
       .padding(.horizontal, 10).padding(.vertical, 6)
-      .background(Theme.panel)
       Hairline()
       if let err = loadError {
         VStack(spacing: 8) {
@@ -345,7 +365,6 @@ struct FilesPanel: View {
           }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.bg)
       } else if let image {
         FileImageView(image: image, name: (path as NSString).lastPathComponent)
           .id(path)
@@ -365,6 +384,7 @@ struct FilesPanel: View {
     }
     .buttonStyle(.plain)
     .help(help)
+    .accessibilityLabel(help)
   }
 
   private func emptyPlaceholder(_ text: String, symbol: String) -> some View {
@@ -374,7 +394,6 @@ struct FilesPanel: View {
         .multilineTextAlignment(.center).padding(.horizontal, 16)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Theme.bg)
   }
 
   // MARK: - Path Safety
@@ -410,14 +429,16 @@ struct FilesPanel: View {
     let dir = cwd
     let list = await model.loadFileIndex(for: dir, force: force)
     guard !Task.isCancelled else { return }
-    let builtTree = await Task.detached(priority: .userInitiated) { FileTreeNode.build(from: list) }.value
+    let builtTree = await Task.detached(priority: .userInitiated) { FileTree.build(list) }.value
     guard !Task.isCancelled else { return }
     files = list
     tree = builtTree
     loading = false
-    if expandedDirs.isEmpty {
+    if !state.initialized, !builtTree.isEmpty {
+      state.initialized = true
+      guard state.expandedDirs.isEmpty else { return }
       let topDirs = Set(builtTree.filter(\.isDir).map(\.path))
-      if topDirs.count <= 6 { expandedDirs = topDirs }
+      if topDirs.count <= 6 { state.expandedDirs = topDirs }
     }
   }
 
@@ -425,7 +446,7 @@ struct FilesPanel: View {
     guard let req = model.openFileRequest, req.cwd == cwd else { return }
     model.openFileRequest = nil
     let path = resolvedFile(req.path)?.relativePath ?? req.path
-    expandedDirs.formUnion(FileTree.ancestors(path))
+    state.expandedDirs.formUnion(FileTree.ancestors(path))
     showImage(path)
   }
 
@@ -547,6 +568,43 @@ struct FilesPanel: View {
   }
 }
 
+/// The chrome already watches the active chat's branch. Never show its last sample for another checkout.
+private struct CheckoutLabel: View {
+  @Environment(AppModel.self) private var model
+  @Environment(ChromeGitMonitor.self) private var git: ChromeGitMonitor?
+  let cwd: String
+  let threadID: UUID?
+  @State private var projectBranch: String?
+
+  var body: some View {
+    let thread = threadID.flatMap(model.threadInfo(for:))
+    let branch = (git?.cwd == cwd ? git?.summary?.branch : nil) ?? (threadID == nil ? projectBranch : thread?.branch)
+    let worktree = thread?.isWorktree == true
+    let help = [thread?.title, cwd, branch].compactMap { $0 }.joined(separator: "\n")
+    VStack(alignment: .leading, spacing: 3) {
+      Label((cwd as NSString).lastPathComponent, systemImage: worktree ? "square.stack.3d.up" : "folder")
+        .font(Theme.ui(12, .semibold))
+        .foregroundStyle(Theme.text)
+      if let branch, !branch.isEmpty {
+        Label(branch, systemImage: "arrow.triangle.branch")
+          .font(Theme.mono(10.5))
+          .foregroundStyle(Theme.textMuted)
+      }
+    }
+    .lineLimit(1).truncationMode(.middle)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .help(help)
+    .accessibilityElement(children: .combine)
+    .accessibilityHint(help)
+    .task(id: threadID) {
+      // Without a chat there is no chrome poll.
+      guard threadID == nil, !Snapshots.isIsolatedRun else { return }
+      let branch = await Task.detached(priority: .utility) { Git.currentBranch(cwd) }.value
+      if !Task.isCancelled { projectBranch = branch }
+    }
+  }
+}
+
 private struct FilePrompts: ViewModifier {
   @Binding var shown: Bool
   @Binding var text: String
@@ -576,14 +634,14 @@ private struct FilePrompts: ViewModifier {
 
 // MARK: - Tree row & model
 
-private struct FileTreeLeafRow: View {
+private struct FileTreeLeafRow<Menu: View>: View {
   let name: String
   let path: String
   let depth: Int
   let selected: Bool
   let onSelect: () -> Void
   let onMention: (() -> Void)?
-  let menu: () -> AnyView
+  let menu: () -> Menu
   @State private var hover = false
 
   var body: some View {
@@ -620,59 +678,9 @@ private struct FileTreeLeafRow: View {
     .contentShape(Rectangle())
     .onHover { hover = $0 }
     .onTapGesture(perform: onSelect)
+    .accessibilityAddTraits(.isButton)
+    .accessibilityAction { onSelect() }
     .contextMenu { menu() }
-  }
-}
-
-struct FileTreeNode: Identifiable, Sendable {
-  let id: String
-  let name: String
-  let path: String
-  let isDir: Bool
-  var children: [FileTreeNode] = []
-  var fileCount: Int = 0
-
-  static func build(from paths: [String]) -> [FileTreeNode] {
-    final class Builder {
-      let name: String
-      let path: String
-      var isDir: Bool
-      var kids: [String: Builder] = [:]
-      init(name: String, path: String, isDir: Bool) {
-        self.name = name
-        self.path = path
-        self.isDir = isDir
-      }
-      func freeze() -> FileTreeNode {
-        let sorted = kids.values.map { $0.freeze() }.sorted {
-          if $0.isDir != $1.isDir { return $0.isDir }
-          return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-        }
-        let count = isDir ? sorted.reduce(0) { $0 + ($1.isDir ? $1.fileCount : 1) } : 1
-        return FileTreeNode(
-          id: path, name: name, path: path, isDir: isDir, children: sorted, fileCount: count)
-      }
-    }
-
-    let root = Builder(name: "", path: "", isDir: true)
-    for raw in paths {
-      let parts = FileTree.components(raw)
-      guard !parts.isEmpty else { continue }
-      var cur = root
-      var acc = ""
-      for (i, part) in parts.enumerated() {
-        acc = acc.isEmpty ? part : acc + "/" + part
-        let isLast = i == parts.count - 1
-        if let existing = cur.kids[part] {
-          cur = existing
-        } else {
-          let node = Builder(name: part, path: acc, isDir: !isLast)
-          cur.kids[part] = node
-          cur = node
-        }
-      }
-    }
-    return root.freeze().children
   }
 }
 
