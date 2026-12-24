@@ -43,7 +43,7 @@ let package = Package(
     // Plain executable test runner: XCTest/Testing need full Xcode, and we only
     // require the Command Line Tools. Run with `swift run walrus-tests`.
     .executableTarget(
-      name: "WalrusTests", dependencies: ["WalrusCore"], path: "Tests/WalrusTests",
+      name: "WalrusTests", dependencies: ["WalrusCore", "WalrusMCP"], path: "Tests/WalrusTests",
       swiftSettings: [.swiftLanguageMode(.v5)]),
   ]
 )

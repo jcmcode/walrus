@@ -23,6 +23,7 @@ runSuites([
   ("mcp.launch", mcpLaunchTests),
   ("mcp.probe", mcpProbeTests),
   ("mcp.http", mcpHTTPTests),
+  ("mcp.helper", mcpHelperTests),
   ("mcp.host", mcpHostTests),
   ("session.launchOptions", threadLaunchOptionsTests),
   ("session.launch-settings", launchSettingsTests),

@@ -299,6 +299,17 @@ func mcpHostTests(_ t: T) throws {
         if SubagentCoordinator.resolveHelperExecutable() != nil {
           t.eq(message.array?.map { $0["name"]?.string }, servers.map(\.agentKey))
         } else { t.expect(session.mcpLaunch?.unavailable == true) }
+        client.index([thread])
+        for corrupt in [true, false] {
+          chmod(secrets.file.path, corrupt ? 0o644 : 0o600)
+          var revision: MCPLaunch?
+          var prepared: String?
+          Task { prepared = try? await client.tui("codex", thread: thread) { revision = $0 } }
+          t.expect(rig.wait(15) { prepared != nil })
+          t.eq(revision?.unavailable, corrupt)
+          t.eq(revision?.ids, corrupt ? [] : servers.map(\.id))
+          t.eq(prepared?.contains("--shared-mcp"), !corrupt)
+        }
         let wire = try SessionWire.delivery(session, returned: [])
         t.expect(!String(decoding: wire, as: UTF8.self).contains("masked-"))
         try SessionWire.replay(SessionWire.legacyDelivery(wire), to: session)
@@ -318,6 +329,21 @@ func mcpHostTests(_ t: T) throws {
 }
 
 func mcpHTTPTests(_ t: T) throws {
+  for sse in [true, false] {
+    var body = MCPBody(id: .int(1))
+    let chunk = Data(repeating: 65, count: 1024 * 1024)
+    for _ in 0..<16 { _ = try body.append(chunk, sse: sse) { _ in } }
+    do {
+      _ = try body.append(Data([10]), sse: sse) { _ in }
+      t.fail("unbounded response")
+    } catch { t.expect(error.localizedDescription.contains("16 MB")) }
+  }
+  var body = MCPBody(id: .string("1"))
+  var reply: JSON?
+  for byte in "data: {\"id\":\"1\",\r\ndata: \"result\":{}}\r\n\r\n".utf8 {
+    if let value = try body.append(Data([byte]), sse: true, emit: { _ in }) { reply = value }
+  }
+  t.eq(reply?["result"], [:])
   try MainActor.assumeIsolated {
     guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
     defer { rig.cleanup() }
@@ -325,6 +351,9 @@ func mcpHTTPTests(_ t: T) throws {
     import json
     from http.server import BaseHTTPRequestHandler, HTTPServer
     class MCP(BaseHTTPRequestHandler):
+        def do_DELETE(self):
+            self.send_response(204)
+            self.end_headers()
         def do_POST(self):
             assert self.headers["Authorization"]=="masked-header"
             message=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -366,6 +395,20 @@ func mcpHTTPTests(_ t: T) throws {
     guard rig.wait(10, { (try? String(contentsOf: file, encoding: .utf8).isEmpty) == false })
     else { return t.fail("HTTP fixture failed to start") }
     let port = try String(contentsOf: file, encoding: .utf8)
+    var direct = try SharedMCPServer.imported(example, project: UUID())[0]
+    direct.url = "http://127.0.0.1:\(port)/ok"
+    var accepted: Bool?
+    Task { [direct] in
+      let http = MCPHTTP(direct, timeout: 10)
+      defer { http.close() }
+      do {
+        _ = try await http.post(["id": 1, "method": "initialize"])
+        let reply = try await http.post(["id": .null, "method": "notifications/initialized"])
+        accepted = reply == nil
+      } catch { accepted = false }
+    }
+    t.expect(rig.wait(15) { accepted != nil })
+    t.eq(accepted, true)
     for path in ["ok", "redirect"] {
       var server = try SharedMCPServer.imported(example, project: UUID())[0]
       server.url = "http://127.0.0.1:\(port)/\(path)"

@@ -48,7 +48,9 @@ extension SharedMCPServer {
       DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: alarm)
       defer { alarm.cancel(); http.close() }
       return try await withTaskCancellationHandler {
-        try await handshake(deadline: deadline) { try await http.post($0) }
+        let count = try await handshake(deadline: deadline) { try await http.post($0) }
+        await http.endSession()
+        return count
       } onCancel: { http.close() }
     }
     let (exe, environment) = try launch()
@@ -154,71 +156,5 @@ private final class CommandProbe: @unchecked Sendable {
       if lines.pendingCount > 16 * 1024 * 1024 { break }
     }
     throw CocoaError(.fileReadUnknown)
-  }
-}
-
-/// Streamable HTTP for Test and the stdio helper. Never forward custom headers
-/// on redirects, or store responses in the user's URL cache or cookie jar.
-package actor MCPHTTP {
-  private final class NoRedirect: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-      newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-      completionHandler(nil)
-    }
-  }
-
-  private let session: URLSession
-  private let server: SharedMCPServer
-  private var sessionID: String?
-  private var version: String?
-
-  package init(_ server: SharedMCPServer, timeout: TimeInterval = 600) {
-    self.server = server
-    let config = URLSessionConfiguration.ephemeral
-    config.timeoutIntervalForResource = timeout
-    config.urlCache = nil
-    config.urlCredentialStorage = nil
-    session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
-  }
-
-  package nonisolated func close() { session.invalidateAndCancel() }
-
-  package func post(_ message: JSON, emit: (JSON) -> Void = { _ in }) async throws -> JSON? {
-    let invalid = MCPProblem("Invalid MCP response.")
-    guard let url = URL(string: server.url) else { throw invalid }
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"
-    for field in server.fields { request.setValue(field.value, forHTTPHeaderField: field.key) }
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-    if let sessionID { request.setValue(sessionID, forHTTPHeaderField: "Mcp-Session-Id") }
-    if let version { request.setValue(version, forHTTPHeaderField: "MCP-Protocol-Version") }
-    request.httpBody = message.data()
-    let (bytes, response) = try await session.bytes(for: request)
-    guard let http = response as? HTTPURLResponse else { throw invalid }
-    guard (200..<300).contains(http.statusCode) else { throw MCPProblem("Server returned HTTP \(http.statusCode).") }
-    if let id = http.value(forHTTPHeaderField: "Mcp-Session-Id") { sessionID = id }
-    guard let id = message["id"], message["method"] != nil else { return nil }
-    let reply: JSON
-    if http.mimeType == "text/event-stream" {
-      var result: JSON?
-      for try await line in bytes.lines where line.hasPrefix("data:") {
-        guard let event = try? JSON.parse(String(line.dropFirst(5))) else { continue }
-        if event["id"] == id && event["method"] == nil { result = event; break }
-        emit(event)
-      }
-      guard let result else { throw invalid }
-      reply = result
-    } else {
-      var data = Data()
-      for try await byte in bytes {
-        guard data.count < 16 * 1024 * 1024 else { throw invalid }
-        data.append(byte)
-      }
-      guard let json = try? JSON.parse(data), json["id"] == id else { throw invalid }
-      reply = json
-    }
-    if message["method"] == "initialize" { version = reply["result"]?["protocolVersion"]?.string }
-    return reply
   }
 }

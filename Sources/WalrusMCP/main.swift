@@ -177,8 +177,15 @@ private var bridgeEnvironment = ProcessInfo.processInfo.environment
 do {
   let args = Array(CommandLine.arguments.dropFirst())
   if args.first == "--shared-mcp" {
-    var directory = Paths.supportDir
-    if args.count != 2 {
+    let directory: URL
+    if args.count == 2 {
+      // A helper inherits the agent's environment. Never let a redirected
+      // HOME or CFFIXED_USER_HOME select a different set of commands.
+      guard let home = getpwuid(getuid())?.pointee.pw_dir else { exit(1) }
+      directory = Paths.supportDir
+      let trusted = URL(fileURLWithPath: String(cString: home)).appendingPathComponent("Library/Application Support/walrus")
+      guard directory.standardizedFileURL.path == trusted.standardizedFileURL.path else { exit(1) }
+    } else {
       #if DEBUG
       guard args.count == 4, args[2] == "--test-support-dir", args[3].hasPrefix("/") else { exit(1) }
       directory = URL(fileURLWithPath: args[3], isDirectory: true)
@@ -391,24 +398,35 @@ client.close()
 private func runHTTPServer(_ server: SharedMCPServer) -> Never {
   let http = MCPHTTP(server)
   DispatchQueue.global().async {
+    // Allow pipelined stdin without letting later requests overtake either
+    // handshake step. Afterwards a cancellation must be able to pass a slow call.
+    var ready: Task<Void, Never>?
+    let active = DispatchGroup()
     while let line = readLine() {
       guard let message = try? JSON.parse(line) else { continue }
-      let ready = DispatchSemaphore(value: 0)
-      Task {
-        defer { ready.signal() }
+      active.enter()
+      let work = Task { [ready] in
+        defer { active.leave() }
+        await ready?.value
         do {
           let response = try await http.post(message) { event in
             if let parsed = RPCMessage.parse(event) { writeMessage(parsed) }
           }
           if let response, let parsed = RPCMessage.parse(response) { writeMessage(parsed) }
         } catch {
-          if let id = RPCID(message["id"]) {
+          if message["method"] != nil, let id = RPCID(message["id"]) {
             writeMessage(.response(id: id, result: nil, error: RPCError(code: -32603, message: "MCP HTTP request failed.")))
           }
         }
       }
-      if message["method"] == "notifications/initialized" { ready.wait() }
+      if message["method"] == "initialize" || message["method"] == "notifications/initialized" { ready = work }
     }
+    // Drain replies already on the wire and best-effort DELETE the session.
+    // A server that never finishes a tool call cannot keep the helper alive.
+    _ = active.wait(timeout: .now() + 2)
+    let ended = DispatchSemaphore(value: 0)
+    Task { await http.endSession(); ended.signal() }
+    _ = ended.wait(timeout: .now() + 1)
     http.close()
     exit(0)
   }
