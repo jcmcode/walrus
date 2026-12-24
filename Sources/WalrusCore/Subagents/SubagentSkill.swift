@@ -259,36 +259,77 @@ public enum SubagentSkill {
     root.appendingPathComponent(skillName)
   }
 
+  private static func roots(_ root: URL) -> [URL] {
+    // Claude only discovers its own home directory. Derive both paths from the
+    // injected root so tests and nonstandard roots never leak into the real home.
+    let parent = root.deletingLastPathComponent()
+    guard parent.lastPathComponent == ".agents", root.lastPathComponent == "skills" else { return [root] }
+    return [root, parent.deletingLastPathComponent().appendingPathComponent(".claude/skills")]
+  }
+
+  private static func link(_ url: URL) -> String? {
+    try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)
+  }
+
+  private static func bundled(_ path: String) -> Bool {
+    path.hasSuffix(".app/Contents/Resources/\(skillName)")
+  }
+
+  private static func legacyFile(_ file: URL) -> Bool {
+    if let target = link(file) {
+      return target.hasSuffix("/SKILL.md") && bundled(String(target.dropLast(9)))
+    }
+    guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+      let text = try? String(contentsOf: file, encoding: .utf8) else { return false }
+    return text == skillMarkdown || (text.hasPrefix("---\nname: walrus-subagents\n")
+      && text.contains("# Walrus Cross-Agent Subagents"))
+  }
+
   public static func isGlobalSkillInstalled(root: URL = defaultGlobalSkillsRoot) -> Bool {
-    let file = globalSkillDir(root: root).appendingPathComponent("SKILL.md")
-    let fm = FileManager.default
-    // A link left by a moved app still records an installation and can be repaired.
-    return fm.fileExists(atPath: file.path) || (try? fm.destinationOfSymbolicLink(atPath: file.path)) != nil
+    roots(root).contains { root in
+      let dir = globalSkillDir(root: root)
+      if let target = link(dir) { return bundled(target) }
+      return legacyFile(dir.appendingPathComponent("SKILL.md"))
+    }
   }
 
   public static func installGlobalSkill(
     root: URL = defaultGlobalSkillsRoot, bundledFile: URL? = bundledSkillFile
   ) throws {
-    let dir = globalSkillDir(root: root)
-    let file = dir.appendingPathComponent("SKILL.md")
     let fm = FileManager.default
-    // A symlinked skill directory belongs to its external manager.
-    if (try? fm.destinationOfSymbolicLink(atPath: dir.path)) != nil, fm.fileExists(atPath: file.path) { return }
-    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-    guard let bundledFile else {
-      // An unbundled development build can still install the skill explicitly from Settings.
-      try writeSecretFile(skillMarkdown, to: file, secret: false)
-      return
-    }
-    if (try? fm.destinationOfSymbolicLink(atPath: file.path)) == bundledFile.path { return }
-    // Sparkle replaces the app at the same path, including for an update installed on quit.
-    // Rename the link over the old copy atomically so readers always see a complete skill.
-    let link = dir.appendingPathComponent(".SKILL-\(UUID().uuidString)")
-    try fm.createSymbolicLink(at: link, withDestinationURL: bundledFile)
-    if rename(link.path, file.path) != 0 {
-      let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-      try? fm.removeItem(at: link)
-      throw error
+    for base in roots(root) {
+      let dir = globalSkillDir(root: base)
+      let file = dir.appendingPathComponent("SKILL.md")
+      try fm.createDirectory(at: base, withIntermediateDirectories: true)
+      let previous = link(dir)
+      if let previous {
+        guard bundled(previous), let bundledFile,
+          previous != bundledFile.deletingLastPathComponent().path else { continue }
+      }
+      let directory = previous == nil && fm.fileExists(atPath: dir.path)
+      if directory {
+        let names = try fm.contentsOfDirectory(atPath: dir.path)
+        guard names.isEmpty || (names == ["SKILL.md"] && legacyFile(file)) else {
+          // An unrelated skill, or a legacy folder with additional user files.
+          continue
+        }
+      }
+      guard let bundledFile else {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        if link(file) == nil { try writeSecretFile(skillMarkdown, to: file, secret: false) }
+        continue
+      }
+      // Codex requires a regular SKILL.md. Exchange the enclosing folder instead,
+      // so replacing the bundle on quit also updates the skill without a relaunch.
+      let staged = base.appendingPathComponent(".walrus-\(UUID())")
+      try fm.createSymbolicLink(at: staged, withDestinationURL: bundledFile.deletingLastPathComponent())
+      let replacing = directory || previous != nil
+      guard renamex_np(staged.path, dir.path, UInt32(replacing ? RENAME_SWAP : RENAME_EXCL)) == 0 else {
+        let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        unlink(staged.path)
+        throw error
+      }
+      if replacing { try removeOwned(staged) }
     }
   }
 
@@ -302,17 +343,23 @@ public enum SubagentSkill {
   }
 
   public static func uninstallGlobalSkill(root: URL = defaultGlobalSkillsRoot) throws {
-    let dir = globalSkillDir(root: root)
-    if (try? FileManager.default.destinationOfSymbolicLink(atPath: dir.path)) != nil {
-      try FileManager.default.removeItem(at: dir)
-      return
+    for base in roots(root) { try removeOwned(globalSkillDir(root: base)) }
+  }
+
+  private static func removeOwned(_ dir: URL) throws {
+    let path: String
+    if let target = link(dir) {
+      guard bundled(target) else { return }
+      path = dir.path
+    } else {
+      let file = dir.appendingPathComponent("SKILL.md")
+      guard legacyFile(file) else { return }
+      path = file.path
     }
-    let file = dir.appendingPathComponent("SKILL.md")
-    if unlink(file.path) != 0 && errno != ENOENT {
+    if unlink(path) != 0 && errno != ENOENT {
       throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
-    // Remove the directory only if it is empty. Users can keep other files alongside SKILL.md.
-    _ = rmdir(dir.path)
+    if path != dir.path { _ = rmdir(dir.path) }
   }
 
   private static func writeSecretFile(_ content: String, to url: URL, secret: Bool) throws {

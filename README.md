@@ -81,7 +81,8 @@ On first launch Walrus checks for a coding agent, Node.js, git and tmux, and **S
 lists what is missing; **Install Missing Tools…** runs the same installer for those in Terminal.
 Open it again any time from the command palette (⌘K › Set Up Walrus…).
 
-The installer links the global `walrus-subagents` skill in `~/.agents/skills` to the copy inside
+The installer links the global `walrus-subagents` skill folder in `~/.agents/skills` and
+`~/.claude/skills` to the copy inside
 Walrus.app. A disk image install sets up the link on first launch. App updates then update the
 skill even when Walrus is closed. You can turn this off in **Settings › Subagents**.
 

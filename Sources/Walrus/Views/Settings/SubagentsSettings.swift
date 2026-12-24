@@ -114,7 +114,7 @@ struct SubagentsSettings: View {
       SettingsSection {
         SettingToggle(
           .subagentSkill,
-          "In ~/.agents/skills, kept current by app updates. Subagent tools work in Chat and Terminal UI without it.",
+          "In ~/.agents/skills and ~/.claude/skills, kept current by app updates. Subagent tools work in Chat and Terminal UI without it.",
           isOn: Binding(
             get: { model.globalSubagentSkillEnabled },
             set: { setGlobalSkill($0) }
@@ -353,7 +353,7 @@ struct SubagentSetupSheet: View {
               Hairline()
               defaultRow(
                 "Install walrus-subagents skill globally",
-                "App updates keep the skill in ~/.agents/skills/walrus-subagents current."
+                "App updates keep the skill in ~/.agents/skills and ~/.claude/skills current."
               ) {
                 smallSwitch($installGlobalSkill)
               }
