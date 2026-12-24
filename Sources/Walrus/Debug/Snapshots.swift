@@ -57,9 +57,7 @@ enum Snapshots {
       Snapshots.spin(settle)
       host.layoutSubtreeIfNeeded()
 
-      if let hoverAt, let move = NSEvent.mouseEvent(with: .mouseMoved, location: host.convert(hoverAt, to: nil),
-        modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-        context: nil, eventNumber: 0, clickCount: 0, pressure: 0) {
+      if let hoverAt, let move = Snapshots.mouse(.mouseMoved, at: host.convert(hoverAt, to: nil), in: window) {
         window.simulatedPointer = move.locationInWindow
         window.sendEvent(move)
         Snapshots.spin(0.1)
@@ -94,6 +92,25 @@ enum Snapshots {
         Snapshots.record("snapshot \(name): write failed")
       }
     }
+  }
+
+  /// Runs `body` in a new temporary folder (symlinks resolved) and removes it afterwards.
+  static func withDirectory(_ label: String = "snap", _ body: @MainActor (URL) throws -> Void) rethrows {
+    let dir = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+      .appendingPathComponent("walrus-\(label)-\(UUID().uuidString)")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    try body(dir)
+  }
+
+  /// Runs git in `dir` with a fixed fixture identity and disabled hooks/signing.
+  @discardableResult
+  static func git(_ dir: String, _ args: [String]) throws -> String {
+    let r = Shell.run(
+      ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+       "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null"] + args, cwd: dir)
+    guard r.ok else { throw GitError("git \(args.joined(separator: " ")): \(r.stderr)") }
+    return r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   /// A model on a throwaway store in `dir`, for areas that stage their own projects and threads.
@@ -147,14 +164,26 @@ enum Snapshots {
     return window
   }
 
+  /// A mouse event as AppKit would deliver it to `window`.
+  static func mouse(
+    _ type: NSEvent.EventType, at location: NSPoint, in window: NSWindow,
+    modifiers: NSEvent.ModifierFlags = [], clickCount: Int = 1, pressure: Float? = nil
+  ) -> NSEvent? {
+    let defaultPressure: Float = (type == .leftMouseDown || type == .rightMouseDown) ? 1 : 0
+    return NSEvent.mouseEvent(
+      with: type, location: location, modifierFlags: modifiers,
+      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+      context: nil, eventNumber: 0, clickCount: clickCount, pressure: pressure ?? defaultPressure)
+  }
+
   /// A key press as AppKit would deliver it to `window`. It carries its characters: an event
   /// with none matches every menu item that has no shortcut.
   static func keyDown(
-    _ characters: String, code: UInt16, _ flags: NSEvent.ModifierFlags = [], in window: NSWindow
+    _ characters: String, code: UInt16, _ flags: NSEvent.ModifierFlags = [], in window: NSWindow? = nil
   ) -> NSEvent? {
     NSEvent.keyEvent(
       with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
-      windowNumber: window.windowNumber, context: nil, characters: characters,
+      windowNumber: window?.windowNumber ?? 0, context: nil, characters: characters,
       charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)
   }
 

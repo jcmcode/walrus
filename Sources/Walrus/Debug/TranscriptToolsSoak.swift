@@ -18,7 +18,7 @@ enum TranscriptToolsSoak {
       print("layout-soak: \(message)")
       exit(1)
     }
-    func spin(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+    func spin(_ seconds: TimeInterval) { Snapshots.spin(seconds) }
     guard let controller = TranscriptCommands.shared.controller(for: session.thread.id) else {
       fail("the transcript never registered for commands")
     }

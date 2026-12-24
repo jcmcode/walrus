@@ -14,10 +14,7 @@ enum CSVChatChecks {
       let linked = dir.appendingPathComponent("worktree")
       let external = dir.appendingPathComponent("external")
       try fm.createDirectory(at: repo, withIntermediateDirectories: true)
-      func git(_ arguments: [String]) throws {
-        let result = Shell.run(["git", "-c", "core.hooksPath=/dev/null"] + arguments, cwd: repo.path)
-        if !result.ok { throw GitError(result.stderr) }
-      }
+      func git(_ arguments: [String]) throws { try Snapshots.git(repo.path, arguments) }
       try git(["init", "-q", "-b", "main"])
       try git(["worktree", "add", "--orphan", "-b", "inventory", linked.path])
       try git(["worktree", "add", "--orphan", "-b", "unmanaged", external.path])

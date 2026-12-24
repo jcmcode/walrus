@@ -394,16 +394,11 @@ enum ThreadNavSnapshots: SnapshotArea {
     }
 
     // ⇧⌘G steps back in an open find bar only for that key press itself.
-    func key(_ characters: String, code: UInt16, _ flags: NSEvent.ModifierFlags) -> NSEvent? {
-      NSEvent.keyEvent(
-        with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
-        characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)
-    }
     check("find previous key",
-      key("G", code: 5, [.command, .shift]).map(TranscriptCommands.isFindPreviousKey) == true
-        && key("\r", code: 36, []).map(TranscriptCommands.isFindPreviousKey) == false
-        && key("g", code: 5, [.command]).map(TranscriptCommands.isFindPreviousKey) == false
-        && key("G", code: 5, [.command, .shift, .option]).map(TranscriptCommands.isFindPreviousKey) == false)
+      Snapshots.keyDown("G", code: 5, [.command, .shift]).map(TranscriptCommands.isFindPreviousKey) == true
+        && Snapshots.keyDown("\r", code: 36).map(TranscriptCommands.isFindPreviousKey) == false
+        && Snapshots.keyDown("g", code: 5, [.command]).map(TranscriptCommands.isFindPreviousKey) == false
+        && Snapshots.keyDown("G", code: 5, [.command, .shift, .option]).map(TranscriptCommands.isFindPreviousKey) == false)
 
     // The one chord the event monitor still reads (⌃Tab for a text field); the rest are menu keys.
     typealias Keys = NavigationKeys

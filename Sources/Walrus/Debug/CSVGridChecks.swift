@@ -9,8 +9,7 @@ enum CSVGridChecks {
   static func run() {
     let size = CGSize(width: 440, height: 220)
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-csv-grid-\(UUID())")
-    do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
-    catch { fail("could not create a scratch project: \(error)") }
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
     let model = Snapshots.scratchModel(in: dir)
     let project = Project(name: "Market", path: dir.path)
@@ -55,9 +54,7 @@ enum CSVGridChecks {
     {
       let cell = grid.frameOfCell(atColumn: column, row: row)
       let location = grid.convert(NSPoint(x: cell.midX, y: cell.midY), to: nil)
-      guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: shift ? .shift : [],
-        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
-        eventNumber: 0, clickCount: 1, pressure: 1)
+      guard let event = Snapshots.mouse(type, at: location, in: window, modifiers: shift ? .shift : [], pressure: 1)
       else { fail("could not create mouse event") }
       guard let parent = grid.superview, let target = grid.hitTest(parent.convert(location, from: nil))
       else { fail("cell did not receive the mouse hit") }
