@@ -402,8 +402,8 @@ struct SkillCheckout {
       let relative = String(old.path.dropFirst(path.count + 1))
       return git.map { $0.shows([relative]) ?? !$0.ignores(relative) } == true
     } == true
-    let keep = desired == nil || interruptedRemoval || exposed ? 0 : 2
-    let retired = item.retired ?? []
+    var retired = item.retired ?? []
+    let keep = desired == nil || interruptedRemoval || exposed ? 0 : RetiredSkill.keeping(&retired)
     var remaining = [RetiredSkill]()
     for (index, old) in retired.enumerated() {
       if index >= retired.count - keep, let date = old.date, date.timeIntervalSinceNow > -86400 {

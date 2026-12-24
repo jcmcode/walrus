@@ -155,7 +155,8 @@ func skillOutputTests(_ t: T) throws {
     let history = try f.fm.contentsOfDirectory(at: agents, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix(".walrus-") }
     t.eq(history.count, 1)
     if let folder = history.first {
-      t.eq(try f.fm.contentsOfDirectory(atPath: folder.path).count, 2)
+      // Four updates in quick succession, and a script can still be running in any of them.
+      t.eq(try f.fm.contentsOfDirectory(atPath: folder.path).count, 5)
       t.expect(try f.store.checkedPaths(in: f.repo.path).contains(".agents/" + folder.lastPathComponent))
     }
   }

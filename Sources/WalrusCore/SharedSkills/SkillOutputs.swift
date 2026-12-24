@@ -79,8 +79,38 @@ struct RetiredSkill: Codable, Equatable {
   var id: UUID
   var stamp: SkillStamp
   var date: Date? = Date()
+  /// Bytes on disk that no newer copy shares. Measured once, when it was replaced.
+  var size: Int?
   var name: String { "walrus-skill-" + id.uuidString }
   var path: String { parent + "/" + name }
+
+  /// How many of the newest copies to leave for scripts that still run in them. Quick saves
+  /// replace a copy every few seconds, so two weren't enough. The limits are what two of the
+  /// largest skills take, for the disk as well as for the manifests in the settings file.
+  static func keeping(_ retired: inout [RetiredSkill]) -> Int {
+    var count = 0, bytes = 0, files = 0
+    for i in retired.indices.reversed() {
+      let size = retired[i].size ?? retired[i].measured()
+      retired[i].size = size
+      bytes += size
+      files += retired[i].stamp.files?.count ?? SkillFiles.maxCount
+      if count >= 2, count >= 20 || bytes > 2 * SkillFiles.maxSize || files > 2 * SkillFiles.maxCount { break }
+      count += 1
+    }
+    return count
+  }
+
+  private func measured() -> Int {
+    func walk(_ folder: SkillFolder, _ depth: Int) throws -> Int {
+      guard depth <= 32 else { return SkillFiles.maxSize }
+      return try folder.names().reduce(0) { total, name in
+        guard let info = try folder.info(name) else { return total }
+        if info.st_mode & S_IFMT == S_IFDIR { return try total + walk(SkillFolder(name, in: folder.fd), depth + 1) }
+        return total + (info.st_nlink == 1 ? Int(info.st_size) : 0)
+      }
+    }
+    return (try? walk(SkillFolder(path), 0)) ?? SkillFiles.maxSize
+  }
 
   /// A second pass after interruption sees just a subset. Only unlink a
   /// matching placed file or a redundant hard link to a carried output.

@@ -293,7 +293,7 @@ func skillSiblingTests(_ t: T) throws {
 }
 
 func skillSavedTests(_ t: T) throws {
-  for kind in ["A6", "removed", "A7", "O1", "O1b", "O1c", "O2", "O5", "O6", "D8b"] {
+  for kind in ["A6", "removed", "A7", "O1", "O1b", "O1c", "O2", "O5", "O6", "D8b", "D8c"] {
     try withDirectory(kind) { base in
       let f = try SkillFixture(base)
       try f.add()
@@ -352,6 +352,36 @@ func skillSavedTests(_ t: T) throws {
         t.eq(Set(f.store.verifiedPlacedFiles(in: wt.path)), [".agents/skills/demo/data.txt", ".agents/skills/demo/SKILL.md", ".claude/skills/demo"])
         if case .success = Git.discardUnusedWorktree(wt, skills: f.store) { t.fail("deleted script output") }
         t.expect(present(output.path))
+      case "D8c":
+        // A script started before four quick saves, and generations only until a limit.
+        let old = open(f.copy.path, O_RDONLY | O_DIRECTORY)
+        defer { close(old) }
+        func generations() throws -> Int {
+          let agents = f.repo.appendingPathComponent(".agents")
+          return try f.fm.contentsOfDirectory(at: agents, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(".walrus-") }
+            .reduce(0) { try $0 + f.fm.contentsOfDirectory(atPath: $1.path).count }
+        }
+        for i in 0..<4 {
+          try skillWrite(f.original, skillMarkdown("demo", "save \(i)"))
+          _ = try f.refresh()
+        }
+        t.eq(faccessat(old, "data.txt", R_OK, 0), 0)
+        for i in 0..<20 {
+          try skillWrite(f.original, skillMarkdown("demo", "more \(i)"))
+          _ = try f.refresh()
+        }
+        t.eq(try generations(), 20)
+        // Large ones count by size: three of 25 MB are over it, and two always stay.
+        let asset = f.original.deletingLastPathComponent().appendingPathComponent("asset")
+        for i in 0..<4 {
+          try Data(repeating: UInt8(i), count: 25 * 1024 * 1024).write(to: asset)
+          _ = try f.refresh()
+        }
+        t.eq(try generations(), 2)
+        try f.store.choose(f.refresh(), scope: SkillScope())
+        _ = try f.refresh()
+        t.eq(try? generations(), nil)
       default:
         let old = open(f.copy.path, O_RDONLY | O_DIRECTORY)
         defer { close(old) }
