@@ -705,6 +705,168 @@ func codeMapSettledTests(_ t: T) throws {
   t.expect(to("guess", "fill", file: "Not.swift").isEmpty)
 }
 
+/// What a call's own arguments, and the code around a closure, say of types nobody wrote down.
+func codeMapInferredTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "Kit.swift": """
+    struct Row { var name = "", size = 0; func open() -> Bool { true } }
+    struct Decoy { var name = "", size = 0; func open() -> Bool { true } }
+    class Pet { var age = 0 }
+    final class Cat: Pet { var lives = 9 }
+    struct Fault: Error { var why = "" }
+    struct Other: Error { var why = "" }
+    enum Place { case far
+      static let home = Place.far, none = Place.far
+    }
+    struct Box<Item> {
+      struct Lid { var item: Item }
+      var item: Item, lid: Lid?
+      func all() -> [Item] { [] }
+    }
+    func need<V>(_ t: Int, _ value: V?, file: String = "") throws -> V { value! }
+    func same<V>(_ a: @autoclosure () throws -> V, _ b: @autoclosure () throws -> V) {}
+    func either<V>(_ a: V, _ b: V) -> V { a }
+    func best<V>(_ all: [V], limit: Int, by rank: (V) -> Int) -> [V] { all }
+    func run<R>(_ work: () throws -> R) -> Result<R, Error> { fatalError() }
+    func ask<R>(_ name: String, decode: (Row) throws -> R, done: (Result<R, Error>) -> Void) {}
+    func blank<Row>(_ a: Int) -> Row { fatalError() }
+    func hand(_ given: (Row) -> Place) {}
+    func risky() throws(Fault) -> Row { Row() }
+    func risky2() throws(Other) -> Row { Row() }
+    func loose() throws {}
+    struct Store {
+      func change<V>(_ body: (inout Row) -> (Bool, V)) -> (Row, V)? { nil }
+      func change(_ body: (inout Row) -> Bool) -> Decoy? { nil }
+      func run(_ decoy: Decoy) -> Decoy { decoy }
+      func run(_ text: String) -> Row { Row() }
+      func update<V>(_ body: (Row) -> (Bool, V), done: (V) -> Void) {}
+    }
+    enum Paint {
+      static func tint(_ name: String) -> Row { Row() }
+      static func tint(_ row: Row) -> Decoy { Decoy() }
+    }
+    extension JSON: ExpressibleByDictionaryLiteral {
+      init(dictionaryLiteral elements: (String, JSON)...) {}
+      static func pack(_ n: Int) -> JSON { fatalError() }
+    }
+    struct JSON { init(_ n: Int) {} }
+    extension KeyedDecodingContainer { func decode(_ type: Row.Type, forKey key: Key) throws -> Row { Row() } }
+    extension NSView {
+      func firstPart<V: NSView>(of type: V.Type) -> V? { nil }
+    }
+    final class Panel: NSView { static var window: Int { 1 }
+      static var open: Int { 1 }
+      override func layoutAll() {} }
+    extension View { func rowed(_ body: (Row) -> Void) -> some View { self } }
+    """,
+    "Use.swift": """
+    func needed(r: Row?) throws { let a = try need(1, r); a.size = 1 }
+    func picked(r: [Row]) { best(r, limit: 1, by: { $0.size }).first?.open() }
+    func mixed(c: Cat, p: Pet) { either(c, p).age = 1 }
+    func ran() { switch run({ Row() }) { case .success(let a): a.open()
+      default: break } }
+    func asked() { ask("a", decode: { $0.name }) { got in _ = got }
+      ask("a", decode: { $0 }) { got in if case .success(let row) = got { row.open() } } }
+    func compared(p: Place) { same(p, .home) }
+    func inside() throws {
+      func own<V>(_ a: Int, _ type: V.Type) -> V { fatalError() }
+      own(1, Row.self).open() }
+    func updated(s: Store) { s.update { row in (true, row) } done: { got in got.open() } }
+    func boxed(b: Box<Row>) { b.item.open(); b.lid?.item.size = 1; b.all().first?.name = "" }
+    func bare(b: Box<Int>) { b.item.open() }
+    func shadowed() { let a = blank(1); a.open() }
+    func plain(s: Store) { let a = s.change { $0.open() }; a?.size = 1 }
+    func paired(s: Store) { let a = s.change { ($0.open(), 1) }; a?.0.size = 1 }
+    func woven(s: Store, n: Int) { s.run("a \\(n) b").size = 1 }
+    func tinted(r: Row?) { let a = r.map(Paint.tint); a?.name = "" }
+    func written(n: Int) -> JSON { ["a": .pack(n)] }
+    func decoded(c: KeyedDecodingContainer<Keys>) throws { _ = try c.decode(String.self, forKey: .a) }
+    func decodedRow(c: KeyedDecodingContainer<Keys>) throws { _ = try c.decode(Row.self, forKey: .a) }
+    func caught() { do { try risky().open() } catch { print(error.why) } }
+    func caughtTwo() { do { try risky(); try risky2() } catch { print(error.why) } }
+    func caughtAny() { do { try risky(); try loose() } catch { print(error.why) } }
+    func caughtIn() { do { try risky(risky2()) } catch { print(error.why) } }
+    func handed() { hand { row in .home } }
+    func mapped(r: [Row]) { let a: [Place] = r.map { _ in .home } }
+    func optional(r: Row?) { let a: Place? = r.map { _ in .home } }
+    func unknownMap(r: Foo) { let a: [Place] = r.map { _ in .home } }
+    func tuple() -> (Int, Place) { return (1, .home) }
+    func other(a: Int) { let b = a == 1 ? Place.home : .none }
+    func added(a: [Place]) { let b = a + [.home] }
+    func moved(a: Place) { let b = a + .home }
+    func closures() { let a: [(String, (Row) -> Int)] = [("a", { $0.size })] }
+    func loop() { for change: (Row) -> Int in [{ $0.size }] { } }
+    func empty(a: Int, r: [Row]) { let b = a == 1 ? [] : r.filter { $0.open() }; b.first?.size = 1 }
+    func sliced(r: [Row], page: Range<Int>) { for row in r[page] { row.open() } }
+    func indexed(r: [Row]) { r.indices.filter { $0 > 1 }.map { r[$0] }.first?.open() }
+    func entries(r: Row) { let a = ["a": r]; a["a"]?.open() }
+    func instead(a: Foo, r: Row) { let b = a.thing ?? r; b.open() }
+    func chosen(r: [Row]) { r.compactMap { if $0.open() { $0 } else { nil } }.first?.size = 1 }
+    func binds(r: Row) { Binding(get: { r }, set: { $0.open() }) }
+    func words(weak: Row) { let unowned = weak; unowned.size = 1 }
+    func twice(a: Int) { switch a {
+      case 1:
+        let row = Row()
+        row.open()
+      default: row.size = 1
+      } }
+    let row = Row()
+    func seen(v: NSWindow) { v.contentView?.firstPart(of: Panel.self)?.layoutAll() }
+    func theirs(v: Foo) { v.layoutAll() }
+    func viewed() { VStack { }.rowed { $0.open() } }
+    struct Outer {
+      static var window = 1
+      final class Inner: NSView { func look() { _ = window } }
+      final class Free { func look() { _ = window } }
+    }
+    """,
+  ])
+  func to(_ from: String, _ name: String) -> [Int] {
+    let all = map.symbols.indices.filter { map.title($0) == from && map.files[map.symbols[$0].file].path == "Use.swift" }
+    return Set(all.flatMap { map.outgoing[$0] }.map { map.links[$0].to }.filter { map.symbols[$0].name == name }.map { map.symbols[$0].line }).sorted()
+  }
+  // What a generic function returns, by its arguments, what a closure returns, and a type given as itself.
+  t.eq(to("needed", "size"), [1])
+  t.eq(to("picked", "open") + to("picked", "size"), [1, 1])
+  for name in ["ran", "asked", "inside", "updated"] { t.expect(to(name, "open") == [1], "\(name): \(to(name, "open"))") }
+  t.eq(to("compared", "home"), [8])
+  // Of a cat and a pet, both are pets.
+  t.eq(to("mixed", "age"), [3])
+  // A generic type's members, also of a type inside it.
+  t.eq(to("boxed", "open") + to("boxed", "size") + to("boxed", "name"), [1, 1, 1])
+  t.expect(to("bare", "open").isEmpty)
+  // A generic name isn't the type that is called the same.
+  t.expect(to("shadowed", "open").isEmpty)
+  // Overloads by what the closure returns, by a string with something in it, and for `map(name)`.
+  t.eq(to("plain", "size"), [2])
+  t.eq(to("paired", "size"), [1])
+  t.eq(to("woven", "size"), [1])
+  t.eq(to("tinted", "tint") + to("tinted", "name"), [35, 2])
+  t.eq(to("written", "pack"), [39])
+  t.expect(to("decoded", "decode").isEmpty)
+  t.eq(to("decodedRow", "decode"), [42])
+  // `error`, when everything in the `do` throws one type.
+  t.eq(to("caught", "why"), [5])
+  for name in ["caughtTwo", "caughtAny", "caughtIn"] { t.expect(to(name, "why").isEmpty, name) }
+  // `.home` in a closure, a tuple, a ternary and a sum.
+  for name in ["handed", "mapped", "optional", "tuple", "added"] { t.expect(to(name, "home") == [8], name) }
+  t.eq(to("other", "none"), [8])
+  t.expect(to("unknownMap", "home").isEmpty && to("moved", "home").isEmpty)
+  for name in ["closures", "loop", "empty", "chosen"] { t.expect(to(name, "size") == [1], "\(name): \(to(name, "size"))") }
+  for name in ["sliced", "indexed", "entries", "instead", "binds"] { t.expect(to(name, "open") == [1], "\(name): \(to(name, "open"))") }
+  // Words that are only keywords in front of a declaration.
+  t.eq(to("words", "size"), [1])
+  // What a `case` declares ends with it.
+  t.eq(to("twice", "row"), [51])
+  // Known by the type that was asked for, though the function is matched by name. An override can be of anything.
+  t.eq(to("seen", "layoutAll"), [48])
+  t.expect(to("theirs", "layoutAll").isEmpty)
+  t.eq(to("viewed", "open"), [1])
+  // A view has a `window` of its own.
+  t.expect(to("Inner.look", "window").isEmpty)
+  t.eq(to("Free.look", "window"), [56])
+}
+
 func codeMapScopeTests(_ t: T) throws {
   let map = CodeMap.read(sources: [
     "Sources/App/main.swift": "let shared = Page()\nshared.show()\nfunc usage() {}",
@@ -930,8 +1092,14 @@ func codeMapBrokenTests(_ t: T) throws {
       func o() { let p, q: R; let s: T = if a { .u } else if b { .v } else { .w }; x.y { @MainActor [z] a -> B? in guard c else { return .d }; do { return .e } } f: { $0 }
         g(1, .init(h: [i: .j, k: .l ? .m : .n]), o: Self.p(q)) } }
     """
+  let inferred = """
+    struct A<T, U> { struct B { let c: T }; let b: [A<T, A<U, B>>.B] = [], d: (U) throws(E) -> T; override func e<V>(_ v: V..., f: (V) -> U = { $0 }) throws(F) -> (V, [U: A<V, T>]) }
+    func g() { do { try h(i: "\\(j("\\(k)"))l", m).n { o in .p }; throw q } catch { error.r }; for s: (T) -> U in [{ $0.t }, { u in (.v, { $0.w }) }] { x??.y + [.z] }
+      switch a { case .b: let c = d; default: let e = [f: g, h: i] ?? []; final.j = open } ; Task.detached(k: 1, operation: { if l { .m } else { nil } }).value
+      Binding(get: { a.b }, set: { $0.c }); d.map(E.f); let g = Array(h)[i], j = k ? [] : l ?? .m; func n<O, P: Q>(_ o: O) -> P {}; n(n(n(o))) } }
+    """
   // Cut off anywhere, and with any piece of it missing.
-  for (name, text) in [("a.tsx", script), ("a.ts", script), ("a.svelte", "<script>\n\(script)\n</script>\n<A b={c}/>"), ("A.swift", swift), ("A.swift", paths), ("A.swift", settled)] {
+  for (name, text) in [("a.tsx", script), ("a.ts", script), ("a.svelte", "<script>\n\(script)\n</script>\n<A b={c}/>"), ("A.swift", swift), ("A.swift", paths), ("A.swift", settled), ("A.swift", inferred)] {
     let bytes = Array(text.utf8)
     for n in 0...bytes.count {
       let cut = String(decoding: bytes[..<n], as: UTF8.self)
@@ -954,6 +1122,7 @@ func codeMapBrokenTests(_ t: T) throws {
     _ = CodeMap.read(sources: ["A.swift": "func z() {\n\(nested)\na0.b.c()\n}", "B.swift": many("f(a: { x in ", 400), "C.swift": many("func f(a: A = { ", 200),
       "E.swift": "let a: [A] = " + many("[", 20000) + ".b", "F.swift": "let a: [A: B] = " + many("[.b: ", 5000) + ".c",
       "G.swift": "let a = " + many("zip(a, ", 2000) + "b", "H.swift": many("a.sheet(item: b) { c in ", 400),
+      "I.swift": "func same<X>(_ a: X, _ b: X) -> X { a }\nfunc h() { " + many("same(1, ", 2000) + "b", "J.swift": "func lock<X>(_ a: () -> X) -> X { a() }\nfunc i() { " + many("lock { ", 2000),
       "D.swift": "enum T {\n\(statics)\nstatic func f<X>(_ x: X) -> X { x }\n}\nfunc y() { T.a0.b.c() }"])
     _ = CodeMap.read(sources: ["a.ts": "function z() {\n\(script2)\na0.b.c()\n}", "b.ts": many("f((x: { a: ", 400), "c.ts": many("function f(a = (", 200), "d.ts": consts])
     done.signal()
@@ -975,6 +1144,11 @@ func codeMapBrokenTests(_ t: T) throws {
     ("A.swift", "let a = " + many("b == c ? .d : ", 20_000 / part)), ("A.swift", "let " + many("a, ", 20_000 / part)), ("A.swift", "struct A { let a = 1" + many(", b = 1", 20_000 / part)),
     ("A.swift", many("(.a, ", 10_000 / part)), ("A.swift", many("a = if b { .c } else ", 10_000 / part)), ("A.swift", "let a: " + many("A.", 20_000 / part)),
     ("A.swift", many("a.locked { b in return a.locked { ", 10_000 / part)), ("A.swift", (0..<300 / part).map { "let a\($0) = a\($0 + 1) + a\($0 + 1)" }.joined(separator: "\n")),
+    ("A.swift", many("do { try a(", 10_000 / part)), ("A.swift", many("do { try a() } catch { ", 10_000 / part)), ("A.swift", many("a ?? ", 20_000 / part)), ("A.swift", many("(1, { $0.a }, ", 10_000 / part)),
+    ("A.swift", many("a.map { .b } + ", 10_000 / part)), ("A.swift", "let a = " + many("a.map { b in ", 10_000 / part)), ("A.swift", many("\"\\(", 150 / part)), ("A.swift", many("switch a { case .b: ", 10_000 / part)),
+    ("A.swift", "func f<T>(_ a: T, _ b: T) -> T { a }\nfunc g() { " + many("f(1, ", 8_000 / part)), ("A.swift", "func f<T>(_ a: () -> T) -> T { a() }\nfunc g() { " + many("f { ", 8_000 / part)),
+    ("A.swift", "struct A { func f(_ a: A) -> A { a }\nfunc f(_ a: Int) -> Int { a } }\nfunc g(a: A) { " + many("a.f(", 8_000 / part) + "a"), ("A.swift", "let a: " + many("A<", 10_000 / part)),
+    ("A.swift", "func f<T>(_ a: T) -> T { a }\n" + (0..<4_000 / part).map { "let a\($0) = f(a\($0 + 1))" }.joined(separator: "\n")),
     ("a.ts", many("(a) => ", 20_000 / part)), ("a.ts", many("for (const a of (", 20_000 / part)), ("a.ts", many("interface A { b: { ", 20_000 / part)), ("a.ts", many("a = {b: ", 20_000 / part)),
     ("a.ts", "function f() { const s = 1\n" + many("{ const s = 2 }\n", 15_000 / part) + many("s.a\n", 15_000 / part)),
     ("a.tsx", "const a = " + many("<a>", 5_000 / part)), ("a.tsx", many("const a = <b>{", 300 / part)),

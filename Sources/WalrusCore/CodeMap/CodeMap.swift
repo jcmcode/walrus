@@ -146,7 +146,7 @@ package struct CodeMap: Sendable {
     }.count
     map.skipped = code.count - scanned.count - gone
     let modules = ScriptModules(paths: Set(own)) { contents($0, in: cwd) }
-    var builder = CodeMapBuilder(scanned, modules: modules)
+    let builder = CodeMapBuilder(scanned, modules: modules)
     builder.build(into: &map)
     return map
   }
@@ -160,7 +160,7 @@ package struct CodeMap: Sendable {
       return (path: path, file: path.hasSuffix(".swift") ? SwiftCodeScanner.scan(text, name: name) : ScriptCodeScanner.scan(text, name: name))
     }
     let modules = ScriptModules(paths: Set(sources.keys)) { sources[$0].map { Data($0.utf8) } }
-    var builder = CodeMapBuilder(scanned, modules: modules)
+    let builder = CodeMapBuilder(scanned, modules: modules)
     builder.build(into: &map)
     return map
   }
