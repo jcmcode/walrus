@@ -46,15 +46,18 @@ extension SharedMCPServer {
       connection = pipe
       http = nil
     }
-    let alarm = DispatchWorkItem {
+    // A reply may arrive at the deadline before the timer actually runs. Serialize
+    // the two exits and always wait for the child to be reaped before returning.
+    let cleanup = DispatchQueue(label: "walrus.mcp.test")
+    let stop = {
       connection?.terminateNow(grace: 0.2)
       http?.close()
     }
-    DispatchQueue.global().asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow), execute: alarm)
+    let alarm = DispatchWorkItem(block: stop)
+    cleanup.asyncAfter(deadline: .now() + max(0, deadline.timeIntervalSinceNow), execute: alarm)
     defer {
       alarm.cancel()
-      if Date() < deadline { connection?.terminateNow(grace: 0.2) }
-      http?.close()
+      cleanup.sync(execute: stop)
     }
     var step = "initialize"
     var id = 0

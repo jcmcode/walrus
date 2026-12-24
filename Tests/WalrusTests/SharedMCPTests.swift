@@ -52,6 +52,16 @@ func sharedMCPTests(_ t: T) throws {
     try store.save(servers)
     t.expect((try? store.save(servers + [s])) == nil)
     t.eq(try store.load(), servers)
+    let global = try store.replacing(servers[1], with: s, in: servers)
+    t.expect(global[1].id != s.id)
+    t.expect((try? store.replacing(s, with: nil, in: servers)) == nil)
+    var switched = global[1]
+    switched.disabled.insert(project)
+    let list = try store.replacing(global[1], with: switched, in: global)
+    t.eq(list[1].id, global[1].id)
+    let kept = try store.forgetting(project, in: list)
+    t.eq(kept, [global[1]])
+    t.eq(try store.replacing(global[1], with: nil, in: kept), [])
     try store.save([s])
     t.eq(try store.load(), [s])
     t.eq(try FileManager.default.attributesOfItem(atPath: store.file.path)[.posixPermissions] as? Int, 0o600)
@@ -82,10 +92,13 @@ func mcpLaunchTests(_ t: T) throws {
     t.eq(plain.map { $0["name"]?.string }, ["local"])
     t.eq(launch?.unsupported, ["docs"])
     t.eq(launch?.ids, servers.map(\.id))
+    t.expect(launch?.notice(for: thread, agent: "Example", servers: servers)?.contains("Skipped docs") == true)
+    t.eq(launch?.notice(for: thread, agent: "Example", servers: []), MCPLaunch.pending)
     thread.parentThreadID = UUID()
     let all = coordinator.mcpServers(for: thread, capabilities: ["http": true]) { launch = $0 }
     t.eq(all.count, 2)
     t.eq(launch?.unsupported, [])
+    t.eq(launch?.notice(for: thread, agent: "Example", servers: servers), nil)
     t.expect(!JSON.array(all).compact.contains("masked-"))
     t.expect(all.allSatisfy { $0["args"]?[0] == "--shared-mcp" })
     let codex = AgentSpec.defaults.first { $0.id == "codex" }!
@@ -118,7 +131,19 @@ func mcpLaunchTests(_ t: T) throws {
   }
 }
 
+/// Exercise execve in a subprocess. Only this hard-coded command is available.
+func runMCPExecFixture() throws -> Never {
+  var server = try SharedMCPServer.imported(example, project: UUID())[1]
+  server.command = "/bin/sh"
+  server.arguments = ["-c", #"echo "$KEY" >&2; echo "${#KEY} $1 $#""#, "fixture", "a b"]
+  try server.execute()
+}
+
 func mcpProbeTests(_ t: T) throws {
+  let child = Shell.run([Bundle.main.executableURL!.path, "--mcp-exec-fixture"], timeout: 8)
+  t.expect(child.ok)
+  t.eq(child.stdout, "10 a b 1\n")
+  t.expect(child.stderr.isEmpty)
   try MainActor.assumeIsolated {
     guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
     defer { rig.cleanup() }
@@ -218,5 +243,68 @@ func mcpHostTests(_ t: T) throws {
     summary.connect()
     t.expect(rig.wait { summary.isConnected || summary.status == .error })
     t.eq(try JSON.parse(Data(contentsOf: capture)), [])
+  }
+}
+
+func mcpHTTPTests(_ t: T) throws {
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
+    defer { rig.cleanup() }
+    let script = #"""
+    import json
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    class MCP(BaseHTTPRequestHandler):
+        def do_POST(self):
+            assert self.headers["Authorization"]=="masked-header"
+            message=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method=message["method"]
+            if self.path=="/redirect":
+                self.send_response(307)
+                self.send_header("Location","/ok")
+                self.end_headers()
+                return
+            if method!="initialize":
+                assert self.headers["Mcp-Session-Id"]=="test"
+                assert self.headers["MCP-Protocol-Version"]=="2025-06-18"
+            if method=="notifications/initialized":
+                self.server.ready=True
+                self.send_response(202)
+                self.end_headers()
+                return
+            listing=method=="tools/list"
+            if listing: assert self.server.ready
+            result={"tools":[{},{}]} if listing else {"protocolVersion":"2025-06-18"}
+            body=json.dumps(dict(jsonrpc="2.0",id=message["id"],result=result))
+            self.send_response(200)
+            self.send_header("Mcp-Session-Id","test")
+            self.send_header("Content-Type","text/event-stream" if listing else "application/json")
+            self.end_headers()
+            self.wfile.write(("event: message\ndata: "+body+"\n\n" if listing else body).encode())
+    server=HTTPServer(("127.0.0.1",0),MCP)
+    open("port","w").write(str(server.server_port))
+    server.serve_forever()
+    """#
+    let mock = Process()
+    mock.executableURL = URL(fileURLWithPath: rig.python)
+    mock.currentDirectoryURL = rig.dir
+    mock.arguments = ["-c", script]
+    mock.standardError = FileHandle.nullDevice
+    try mock.run()
+    defer { mock.terminate(); mock.waitUntilExit() }
+    let file = rig.dir.appendingPathComponent("port")
+    guard rig.wait(10, { (try? String(contentsOf: file, encoding: .utf8).isEmpty) == false })
+    else { return t.fail("HTTP fixture failed to start") }
+    let port = try String(contentsOf: file, encoding: .utf8)
+    for path in ["ok", "redirect"] {
+      var server = try SharedMCPServer.imported(example, project: UUID())[0]
+      server.url = "http://127.0.0.1:\(port)/\(path)"
+      var output: String?
+      Task { [server] in
+        do { output = String(try await server.test(cwd: rig.dir.path, timeout: 4)) }
+        catch { output = error.localizedDescription }
+      }
+      t.expect(rig.wait { output != nil })
+      t.eq(output, path == "ok" ? "2" : "Server returned HTTP 307.")
+    }
   }
 }

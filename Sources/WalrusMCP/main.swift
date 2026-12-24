@@ -171,6 +171,7 @@ private let idempotentTools: Set<String> = ["list_agents", "agent_status", "wait
 // MARK: - Main loop
 
 signal(SIGPIPE, SIG_IGN)
+private var bridgeEnvironment = ProcessInfo.processInfo.environment
 
 // Bundle creation and installation run before an agent session or its bridge exists.
 do {
@@ -186,8 +187,7 @@ do {
     guard let data = try? Data(contentsOf: URL(fileURLWithPath: args[1])),
       let env = try? JSON.parse(data), let socket = env["WALRUS_BRIDGE_SOCK"]?.string,
       let token = env["WALRUS_BRIDGE_TOKEN"]?.string else { exit(1) }
-    setenv("WALRUS_BRIDGE_SOCK", socket, 1)
-    setenv("WALRUS_BRIDGE_TOKEN", token, 1)
+    bridgeEnvironment = ["WALRUS_BRIDGE_SOCK": socket, "WALRUS_BRIDGE_TOKEN": token]
   }
   if args.count == 2, args[0] == "--prepare-update" {
     try prepareInstalledAppForUpdate(at: args[1])
@@ -220,9 +220,8 @@ do {
   exit(1)
 }
 
-let env = ProcessInfo.processInfo.environment
-guard let sockPath = env["WALRUS_BRIDGE_SOCK"], !sockPath.isEmpty,
-  let token = env["WALRUS_BRIDGE_TOKEN"], !token.isEmpty
+guard let sockPath = bridgeEnvironment["WALRUS_BRIDGE_SOCK"], !sockPath.isEmpty,
+  let token = bridgeEnvironment["WALRUS_BRIDGE_TOKEN"], !token.isEmpty
 else {
   writeLog("missing WALRUS_BRIDGE_SOCK or WALRUS_BRIDGE_TOKEN")
   exit(2)

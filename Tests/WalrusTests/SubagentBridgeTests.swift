@@ -462,6 +462,11 @@ func subagentBridgeTests(_ t: T) throws {
     let rootMCP = coordinator.mcpServers(for: rootThread)
     t.eq(rootMCP.count, 1)
     t.eq(rootMCP[0]["name"]?.string, "walrus")
+    let shared = SharedMCPStore(directory: rig.dir)
+    try shared.save(SharedMCPServer.imported(#"{"docs":{"command":"example"}}"#, project: projectID))
+    coordinator.sharedMCP = shared
+    t.eq(coordinator.mcpServers(for: rootThread).compactMap { $0["name"]?.string }, ["walrus", "docs"])
+    coordinator.sharedMCP = nil
 
     // Register token and connect a client
     let token = coordinator.bridge.register(threadID: rootThread.id, depth: 0)

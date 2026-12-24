@@ -14,7 +14,8 @@ package struct SharedMCPServer: Codable, Equatable, Identifiable, Sendable {
   package var disabled: Set<UUID> = []
   package var agents: Set<String>?
 
-  package struct Field: Codable, Equatable, Sendable {
+  package struct Field: Codable, Equatable, Identifiable, Sendable {
+    package private(set) var id = UUID()
     package var key: String
     package var value: String
 
@@ -151,6 +152,38 @@ package struct SharedMCPStore: Sendable {
     return servers
   }
 
+  /// Changing the command or its secrets invalidates outstanding helper IDs.
+  /// A project switch, on the other hand, shouldn't affect other projects.
+  package func replacing(_ old: SharedMCPServer?, with server: SharedMCPServer?,
+    in current: [SharedMCPServer]) throws -> [SharedMCPServer] {
+    var updated = current
+    if let old {
+      guard let index = current.firstIndex(of: old) else { throw MCPProblem("This server has changed.") }
+      if var server {
+        var toggled = old
+        toggled.disabled = server.disabled
+        if server != toggled { server.id = UUID() }
+        updated[index] = server
+      } else { updated.remove(at: index) }
+    } else if let server { updated.append(server) }
+    try save(updated, replacing: current)
+    return updated
+  }
+
+  package func forgetting(_ project: UUID, in current: [SharedMCPServer]) throws -> [SharedMCPServer] {
+    var updated = current.filter { $0.project != project }
+    for index in updated.indices { updated[index].disabled.remove(project) }
+    if current != updated { try save(updated, replacing: current) }
+    return updated
+  }
+
+  private func save(_ updated: [SharedMCPServer], replacing current: [SharedMCPServer]) throws {
+    guard try load() == current else {
+      throw MCPProblem("Servers changed in another window. Reopen Walrus before saving.")
+    }
+    try save(updated)
+  }
+
   package func save(_ servers: [SharedMCPServer]) throws {
     try SharedMCPServer.validate(servers)
     do {
@@ -173,6 +206,17 @@ package struct MCPLaunch: Codable, Equatable, Sendable {
   package var ids: [UUID]
   package var unsupported: [String]
   package var unavailable: Bool
+
+  package func notice(for thread: ThreadInfo, agent: String, servers: [SharedMCPServer]) -> String? {
+    if unavailable { return "Couldn’t load shared MCP servers. Check MCP Servers in the sidebar." }
+    if ids != servers.filter({ $0.applies(to: thread) }).map(\.id) { return Self.pending }
+    if !unsupported.isEmpty {
+      return "\(agent) doesn’t support HTTP MCP servers. Skipped " + unsupported.joined(separator: ", ") + "."
+    }
+    return nil
+  }
+
+  package static let pending = "MCP Servers · Applies the next time this chat starts"
 }
 
 extension SharedMCPServer {
