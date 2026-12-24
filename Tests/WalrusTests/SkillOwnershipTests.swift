@@ -315,3 +315,25 @@ func skillInterruptedTests(_ t: T) throws {
     }
   }
 }
+
+/// Settings that couldn't be read were set aside. The refusal has to name a way out that works.
+func skillSetAsideTests(_ t: T) throws {
+  try withDirectory("set-aside") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    try skillWrite(f.settings, "{")
+    for _ in 0..<3 { _ = try? f.refresh() }
+    try skillWrite(f.other.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
+    func spawn(_ branch: String) -> Result<SubagentWorktreeResult, GitError> {
+      Git.createSubagentWorktree(parentCWD: f.other.path, branch: branch, root: "sibling", changes: .all, skills: f.store)
+    }
+    guard case .failure(let error) = spawn("a") else { return t.fail("carried a skill it couldn't identify") }
+    t.expect(error.message.contains(".agents/skills/mine") && error.message.contains("stage it") && error.message.contains("hoose projects"), error.message)
+    try git(f.other, "add", ".agents/skills/mine")
+    t.expect(f.has(URL(fileURLWithPath: try spawn("b").get().cwd), ".agents/skills/mine/SKILL.md"))
+    try git(f.other, "rm", "-rq", "--cached", ".agents")
+    try f.store.choose(f.refresh(), scope: SkillScope(projects: [f.project.id]))
+    t.expect(f.has(URL(fileURLWithPath: try spawn("c").get().cwd), ".agents/skills/mine/SKILL.md"))
+  }
+}

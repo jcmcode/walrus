@@ -47,7 +47,7 @@ extension SkillStore {
     }
     let support = try SkillFolder(directory.path)
     if try support.info(stateURL.lastPathComponent) == nil {
-      guard try !support.names().contains(where: { $0.hasPrefix("unreadable-skills-") }) else { throw Self.unsure(roots[0].path) }
+      guard try !support.names().contains(where: { $0.hasPrefix("unreadable-skills-") }) else { throw Self.unsure(roots[0].path, lost: true) }
       return []
     }
     let state = try locked { $0 }
@@ -87,7 +87,10 @@ extension SkillStore {
     }.map(\.path)
   }
 
-  private static func unsure(_ path: String) -> SkillProblem {
-    SkillProblem("Couldn’t tell whether Walrus or you put \(path) there. Check it, then try again.")
+  /// A staged skill counts as the user's, so that always works. Lost settings start again with
+  /// the next choice of projects.
+  private static func unsure(_ path: String, lost: Bool = false) -> SkillProblem {
+    SkillProblem((lost ? "Walrus couldn’t read its skill settings. " : "") + "Couldn’t tell whether Walrus or you put \(path) there. If it’s yours, stage it in Changes, then try again."
+      + (lost ? " Otherwise, choose projects for your skills again." : ""))
   }
 }
