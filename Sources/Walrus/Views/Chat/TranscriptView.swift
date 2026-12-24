@@ -612,7 +612,11 @@ struct ChatItemView: View {
       Text(item.text)
         .font(Theme.mono(10.5))
         .foregroundStyle(Theme.textMuted)
-        .fixedSize()
+        .multilineTextAlignment(.center)
+        // Notices can quote an agent's error of any length. They must wrap: text at its ideal
+        // width would widen the whole transcript and push every message out of view.
+        .fixedSize(horizontal: false, vertical: true)
+        .layoutPriority(1)
       Hairline()
     }
     .padding(.vertical, 2)
