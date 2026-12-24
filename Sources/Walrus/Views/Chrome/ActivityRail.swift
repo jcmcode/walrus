@@ -16,9 +16,10 @@ struct ActivityRail: View {
   @State private var pullRequestSheet: CreatePullRequestRequest?
 
   var body: some View {
-    let s = git.summary
+    let place = model.workPlace
+    let s = git.summary(in: place?.cwd)
     // Nothing writes to a checkout that is missing or on its way out.
-    let locked = model.worktreeUnavailable(thread.id)
+    let locked = place.map { model.checkoutLocked($0.cwd, thread: $0.thread) } ?? true
     VStack(spacing: 2) {
       // In Code view they are the editor's first tab.
       if !model.showingCode {
@@ -26,6 +27,9 @@ struct ActivityRail: View {
           "Changes", symbol: "plusminus", help: changesHelp(s), active: model.changesShown,
           badge: GitSyncSummary.badge(s?.changed ?? 0), badgeColor: Theme.amber
         ) { model.toggleInspector(.diff) }
+        RailButton("Files", symbol: "folder", help: "Files on the right", active: model.rightFilesShown) {
+          model.toggleInspector(.files)
+        }
       }
       RailButton(
         "GitHub", symbol: "tray.full", help: githubHelp, active: model.githubProject != nil,
@@ -44,7 +48,7 @@ struct ActivityRail: View {
         if model.branchGraphShown {
           model.closeGitGraph()
         } else if let p = model.project(for: thread) {
-          model.openGitGraph(p, cwd: thread.cwd)
+          model.openGitGraph(p, cwd: place?.cwd ?? p.path)
         }
       }
       RailButton(
@@ -98,7 +102,8 @@ struct ActivityRail: View {
 
   @ViewBuilder
   private func prStatus(_ s: GitSyncSummary?) -> some View {
-    if let pr = git.pr {
+    let place = model.workPlace
+    if let pr = git.pr, git.cwd == place?.cwd {
       RailButton("#\(pr.number)", symbol: "arrow.triangle.pull", help: prHelp(pr), tint: prColor(pr)) {
         if let u = URL(string: pr.url) { NSWorkspace.shared.open(u) }
       }
@@ -109,7 +114,7 @@ struct ActivityRail: View {
           tint: checksShown ? nil : GitHubCIDot.color(pr.ci)
         ) { checksShown.toggle() }
         .popover(isPresented: $checksShown, arrowEdge: .leading) {
-          PRChecksPopover(repo: cwd, number: pr.number, title: pr.title, thread: thread.id)
+          PRChecksPopover(repo: cwd, number: pr.number, title: pr.title, thread: place?.thread)
         }
       }
     } else {
@@ -123,12 +128,23 @@ struct ActivityRail: View {
         // A detached HEAD has no branch to open a pull request from.
         if s?.detached == false { branchMenu.toggle() } else { model.toggleInspector(.diff) }
       }
-      // The branch menu's only action is Create Pull Request, which pushes from the checkout.
-      .disabled(s == nil || model.worktreeUnavailable(thread.id))
+      // Everything in the branch menu works from the checkout.
+      .disabled(s == nil || (place.map { model.checkoutLocked($0.cwd, thread: $0.thread) } ?? true))
       .popover(isPresented: $branchMenu, arrowEdge: .leading) {
-        BranchLandingMenu(branch: s?.branch ?? "") {
+        BranchLandingMenu(
+          branch: s?.branch ?? "", actions: git.branchActions(in: place?.cwd).filter { $0.id != "git-rebase" },
+          review: { operation in
+            branchMenu = false
+            if let place, let project = model.newThreadTarget {
+              model.reviewGitOperation(operation, project: project.id, cwd: place.cwd)
+            }
+          }
+        ) {
           branchMenu = false
-          if let cwd = git.cwd { pullRequestSheet = CreatePullRequestRequest(cwd: cwd, threadTitle: thread.title) }
+          if let cwd = git.cwd, cwd == place?.cwd {
+            let title = place?.thread.flatMap(model.threadInfo(for:))?.title ?? s?.branch ?? ""
+            pullRequestSheet = CreatePullRequestRequest(cwd: cwd, threadTitle: title)
+          }
         } showChanges: {
           branchMenu = false
           model.toggleInspector(.diff)

@@ -48,6 +48,13 @@ enum Fuzzy {
   }
 }
 
+extension AppModel {
+  func paletteFiles(_ query: String) -> FileSearch? {
+    guard let cwd = workPlace?.cwd else { return nil }
+    return FileSearch(cwd: cwd, paths: fileIndex[cwd] ?? [], query: query, limit: 8)
+  }
+}
+
 struct CommandPalette: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openSettings) private var openSettings
@@ -59,9 +66,9 @@ struct CommandPalette: View {
         guard !Snapshots.isIsolatedRun else { return }
         notes = await ScratchNotes.recent()
       }
-      .onAppear {
-        if let t = model.selectedThread, model.fileIndex[t.cwd] == nil {
-          model.refreshFileIndex(for: t.cwd)
+      .task(id: model.workPlace?.cwd) {
+        if let cwd = model.workPlace?.cwd, model.fileIndex[cwd] == nil {
+          model.refreshFileIndex(for: cwd)
         }
       }
   }
@@ -75,9 +82,7 @@ private struct PaletteSearch: View {
   @State private var searchResults = FileSearch.Results()
 
   private var fileSearch: FileSearch? {
-    let q = query.trimmingCharacters(in: .whitespaces)
-    guard !q.isEmpty, let cwd = model.selectedThread?.cwd else { return nil }
-    return FileSearch(cwd: cwd, paths: model.fileIndex[cwd] ?? [], query: q, limit: 8)
+    model.paletteFiles(query.trimmingCharacters(in: .whitespaces))
   }
 
   private var items: [PaletteItem] {
@@ -94,7 +99,7 @@ private struct PaletteSearch: View {
       if let n = wantNumber, item.number == n { s += 1000 }
       return (item, s)
     }
-    // Also fuzzy-search files in the active thread's working directory
+    // Also fuzzy-search files in the working checkout
     if let request = fileSearch {
       let cwd = request.cwd
       for hit in searchResults.matches(for: request) {
@@ -116,7 +121,7 @@ private struct PaletteSearch: View {
       }
     }
     // An empty file list because git failed is not "no match": say so, last.
-    if scored.isEmpty, let cwd = model.selectedThread?.cwd, let failure = model.fileIndexErrors[cwd] {
+    if scored.isEmpty, let cwd = model.workPlace?.cwd, let failure = model.fileIndexErrors[cwd] {
       scored.append((
         PaletteItem(id: "f-error", category: "Files", title: failure, symbol: "exclamationmark.triangle",
           action: {}),
@@ -214,7 +219,7 @@ private struct PalettePanel: View {
             footerHint("⌘⏎", "split right")
           }
           Spacer()
-          if model.selectedThread != nil {
+          if model.workPlace != nil {
             Text("Type to search files, threads & actions")
               .font(Theme.mono(10))
               .foregroundStyle(Theme.textFaint)
@@ -426,9 +431,44 @@ private extension CommandPalette {
       out.append(
         PaletteItem(
           id: "files", category: "Actions",
-          title: (model.columnShown && model.showsFiles) ? "Hide Files" : "Show Files",
+          title: (model.rightFilesShown || (model.columnShown && model.showsFiles)) ? "Hide Files" : "Show Files",
           symbol: "folder", tint: Theme.blue, shortcut: "⇧⌘E",
           action: { [model] in model.toggleFiles() }))
+    }
+    if let place = model.workPlace {
+      if let p = model.newThreadTarget {
+        for action in ChromeGitMonitor.shown?.branchActions(in: place.cwd) ?? [] {
+          out.append(PaletteItem(
+            id: action.id, category: "Actions", title: action.title,
+            subtitle: "Shows what changes before anything runs", symbol: "arrow.triangle.merge", tint: Theme.green,
+            searchText: "git branch",
+            action: { [model] in model.reviewGitOperation(action.operation, project: p.id, cwd: place.cwd) }))
+        }
+        // A chat's own worktree keeps its branch.
+        if place.thread.flatMap(model.threadInfo(for:))?.isWorktree != true {
+          out.append(PaletteItem(
+            id: "git-new-branch", category: "Actions", title: "New Branch…", symbol: "arrow.triangle.branch",
+            tint: Theme.green, searchText: "git create checkout",
+            action: { [model] in model.reviewNewBranch(worktree: false) }))
+        }
+        out.append(PaletteItem(
+          id: "git-new-worktree", category: "Actions", title: "New Worktree…", symbol: "square.stack.3d.up",
+          tint: Theme.green, searchText: "git create branch folder checkout",
+          action: { [model] in model.reviewNewBranch(worktree: true) }))
+      }
+      out.append(PaletteItem(
+        id: "checkouts", category: "Actions", title: "Switch Checkout or Branch…",
+        symbol: "arrow.triangle.branch", tint: Theme.green, searchText: "git worktree",
+        action: { [model] in model.showCheckouts = true }))
+      if model.showingCode, model.markdownDock?.checkout != nil {
+        out.append(PaletteItem(
+          id: "follow-chat", category: "Actions", title: "Follow the Chat’s Checkout",
+          symbol: "pin.slash", action: { [model] in model.chooseCheckout(nil) }))
+      } else if !model.showingCode && model.workspace.root != nil {
+        out.append(PaletteItem(
+          id: "right-files", category: "Actions", title: "Show Files on the Right",
+          symbol: "sidebar.right", action: { [model] in model.openInspector(.files) }))
+      }
     }
     if let p = model.gitGraphTargetProject {
       out.append(

@@ -86,7 +86,7 @@ enum FilesSnapshots {
     model.showFiles()
     shots.shot("files-worktree", size, settle: 0.6) { SidebarView() }
     let other = model.filePanelState(for: work.cwd)
-    precondition(model.filesPlace?.cwd == work.cwd && other.query.isEmpty && other.searchMode == .names)
+    precondition(model.workPlace?.cwd == work.cwd && other.query.isEmpty && other.searchMode == .names)
     model.selection = main.id
     shots.shot("files-restored", size, settle: 1.0) { SidebarView() }
     let restored = model.filePanelState(for: main.cwd)
@@ -232,5 +232,92 @@ enum FilesSnapshots {
     precondition(drawing.shownViewer != nil, "mended, it does")
     for doc in dock.docs { doc.close() }
     print("PASS pictures, PDFs and SVGs open in the editor")
+  }
+}
+
+extension FilesSnapshots {
+  /// Offscreen bitmaps don't include a separate popover window. Mount its real contents
+  /// over the Files button, using the same checkout and live Git reads.
+  static func checkoutLayouts(_ r: Snapshots.Renderer, _ m: AppModel, project: Project, chats: [ThreadInfo]) {
+    let shots = Snapshots.Renderer(dir: r.dir, model: m)
+    let git = ChromeGitMonitor()
+    func preview(_ cwd: String) {
+      git.preview(cwd: cwd, summary: Git.statusRaw(cwd).map { GitSyncSummary(Git.parseStatus($0)) }, pr: nil)
+    }
+    let repo = project.path
+    preview(repo)
+    m.hideMarkdownPanel()
+    m.showFiles()
+    let state = m.filePanelState(for: repo)
+    m.openInspector(.files)
+    precondition(m.rightFilesShown && !m.showsFiles && m.filePanelState(for: repo) === state)
+    m.toggleFiles()
+    precondition(!m.rightFilesShown && !m.showsFiles)
+    m.toggleFiles()
+    precondition(m.rightFilesShown)
+    for width in [1440, 1000] {
+      shots.shot("layout-agents-files-right-\(width)", CGSize(width: width, height: width == 1440 ? 860 : 640), settle: 0.8) {
+        RootView(git: git)
+      }
+    }
+    m.showFiles()
+    precondition(!m.rightFilesShown && m.showsFiles && m.filePanelState(for: repo) === state)
+    print("PASS Files moves between sides and remembers the last inspector tab")
+    let other = repo + ".worktrees/layout"
+    func run(_ args: [String]) { precondition(Shell.run(["git", "-C", repo] + args).ok) }
+    run(["worktree", "add", "-qb", "feature/layout", other])
+    run(["branch", "fix/sidebar-sizing"])
+    run(["branch", "docs/setup"])
+    run(["update-ref", "refs/remotes/origin/release", "HEAD"])
+    try? "Only here".write(toFile: other + "/Other.swift", atomically: true, encoding: .utf8)
+    m.chooseCheckout(other)
+    guard let dock = m.markdownDock, let original = dock.selected else { preconditionFailure() }
+    precondition(m.showingCode && m.workPlace?.cwd == other && m.workPlace?.thread == nil)
+    m.chooseCheckout(repo)
+    precondition(dock.checkout == nil)
+    original.caret.lines = 3...3
+    original.text += "// unsaved\n"
+    let count = dock.docs.count
+    m.chooseCheckout(other)
+    precondition(dock.docs.count == count + 1 && original.isDirty && dock.selected?.lineJump?.line == 3)
+    precondition(m.checkoutDocuments(repo).contains(where: \.isDirty) && !m.checkoutDocuments(other).contains(where: \.isDirty))
+    m.openInspector(.diff)
+    precondition(m.changesShown && m.changesThread(in: dock)?.cwd == other && m.changesThread(in: dock)?.thread == nil)
+    precondition(git.summary(in: m.workPlace?.cwd) == nil)
+    preview(other)
+    precondition(git.summary(in: m.workPlace?.cwd)?.branch == "feature/layout")
+    m.toggleInspector(.diff)
+    m.existingSession(chats[1].id)?.status = .working
+    shots.shot("layout-code-switcher", CGSize(width: 1440, height: 860), settle: 1.4) {
+      RootView(git: git).overlay(alignment: .topLeading) {
+        CheckoutSwitcher(cwd: other)
+          .clipShape(RoundedRectangle(cornerRadius: 12))
+          .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.borderStrong))
+          .shadow(radius: 14).offset(x: 24, y: 136)
+      }
+    }
+    let files = m.paletteFiles("Other")
+    precondition(files?.cwd == other && files?.paths.contains("Other.swift") == true)
+    print("PASS Code pin agrees across Files, Changes, palette and status with no chat, preserves tabs and line")
+    var child = ThreadInfo(projectID: project.id, agent: "codex", title: "Audit subagent", cwd: other + "/Sources")
+    child.parentThreadID = chats[0].id
+    m.threads.append(child)
+    let session = m.session(for: child, cachedItems: [])
+    session.status = .working
+    func reason() -> String? { m.branchBlocker(other, users: m.checkoutUsers(other)) }
+    precondition(reason()?.contains(child.title) == true)
+    session.status = .idle
+    precondition(reason() == nil)
+    m.worktreeWork.insert(child.id)
+    precondition(reason() != nil)
+    m.worktreeWork.remove(child.id)
+    let owner = ThreadInfo(projectID: project.id, agent: "codex", title: "Layout", cwd: other,
+                           branch: "feature/layout", isWorktree: true)
+    m.threads.append(owner)
+    precondition(reason()?.contains(owner.title) == true, "Unprotected worktree: \(String(describing: reason()))")
+    precondition(m.workPlace?.thread == owner.id, "Wrong chat in \(String(describing: m.workPlace))")
+    m.selection = chats[1].id
+    precondition(dock.checkout == nil && m.workPlace?.cwd == repo)
+    print("PASS checkout guards for subagents, removal, branch ownership and unsaved documents, chat selection resumes following")
   }
 }

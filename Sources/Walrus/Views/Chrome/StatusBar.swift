@@ -13,25 +13,28 @@ struct StatusBar: View {
   let git: ChromeGitMonitor
 
   var body: some View {
+    @Bindable var model = model
     let thread = model.chromeThread
     HStack(spacing: 0) {
       HStack(spacing: 10) {
-        if let msg = git.message {
+        if let msg = git.message, git.cwd == model.workPlace?.cwd {
           item(
             msg.text, symbol: msg.isError ? "exclamationmark.triangle.fill" : "checkmark",
             color: msg.isError ? Theme.red : Theme.green
           )
           .help(msg.detail ?? msg.text)
-        } else if let t = thread {
-          location(t)
-        } else if let p = model.newThreadTarget {
+        } else if let p = model.newThreadTarget, let place = model.workPlace {
           projectItem(p)
+          location(place.cwd, project: p)
         } else {
           item("No projects", symbol: "folder", color: Theme.textMuted)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .clipped()
+      .popover(isPresented: $model.showCheckouts, arrowEdge: .top) {
+        if let cwd = model.workPlace?.cwd { CheckoutSwitcher(cwd: cwd) }
+      }
 
       if let t = thread {
         agentStatus(t)
@@ -69,17 +72,22 @@ struct StatusBar: View {
   // MARK: Left
 
   @ViewBuilder
-  private func location(_ t: ThreadInfo) -> some View {
-    if let p = model.activeProject ?? model.project(for: t) {
-      projectItem(p)
-    }
-    if let s = git.summary {
-      HStack(spacing: 5) {
-        item(s.branch, symbol: t.isWorktree ? "square.stack.3d.up" : "arrow.triangle.branch", color: Theme.textDim)
-        if !s.syncLabel.isEmpty {
-          Text(s.syncLabel).foregroundStyle(s.behind > 0 ? Theme.blue : Theme.textMuted)
+  private func location(_ cwd: String, project: Project) -> some View {
+    let summary = git.summary(in: cwd)
+    let branch = summary?.branch ?? model.workPlace?.thread.flatMap(model.threadInfo(for:))?.branch
+    if let branch {
+      Button { model.showCheckouts = true } label: {
+        HStack(spacing: 5) {
+          item(branch, symbol: cwd == project.path ? "arrow.triangle.branch" : "square.stack.3d.up", color: Theme.textDim)
+          if let s = summary, !s.syncLabel.isEmpty {
+            Text(s.syncLabel).foregroundStyle(s.behind > 0 ? Theme.blue : Theme.textMuted)
+          }
         }
       }
+      .buttonStyle(.plain)
+      .help("Switch checkout or branch · \(cwd)")
+    }
+    if let s = summary {
       if s.changed > 0 {
         Button { model.toggleInspector(.diff) } label: {
           HStack(spacing: 4) {
@@ -90,8 +98,6 @@ struct StatusBar: View {
         .buttonStyle(.plain)
         .help("\(s.staged) staged · \(s.unstaged) modified · \(s.untracked) untracked")
       }
-    } else if let b = t.branch {
-      item(b, symbol: "arrow.triangle.branch", color: Theme.textDim)
     }
   }
 

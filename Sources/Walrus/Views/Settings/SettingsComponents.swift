@@ -8,6 +8,8 @@ final class SettingsNavigator {
   /// The row to scroll to, cleared by the page once it has.
   var target: SettingID?
   var highlighted: SettingID?
+  /// The docs entry a search result opened. It stays marked until another is opened.
+  var doc: DocEntry?
   @ObservationIgnored private var fade: Task<Void, Never>?
 
   func reveal(_ id: SettingID) {

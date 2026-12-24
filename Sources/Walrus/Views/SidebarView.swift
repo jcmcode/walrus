@@ -57,7 +57,7 @@ struct SidebarView: View {
   var body: some View {
     VStack(spacing: 0) {
       if !model.projects.isEmpty { SidebarModeSwitch() }
-      if model.showsFiles, let place = model.filesPlace {
+      if model.showsFiles, let place = model.workPlace {
         FilesPanel(cwd: place.cwd, threadID: place.thread, state: model.filePanelState(for: place.cwd))
           .id(place.cwd)
       } else {
@@ -693,7 +693,7 @@ private struct ThreadRowMenu: View {
         Toggle("Unified Chat", isOn: Binding(get: { model.isUnified(thread) }, set: { model.setUnified(thread, $0) }))
       }
       if thread.isWorktree {
-        Button("Merge Branch into Base…") { model.mergeThreadBranch(thread) }
+        Button("Merge Branch into Base…") { model.reviewMerge(of: thread) }
           .disabled(!model.canMergeBranch(thread))
       }
       WorktreeMenuItems(thread: thread)

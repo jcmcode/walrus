@@ -31,6 +31,14 @@ import WalrusCore
         .frame(maxHeight: .infinity, alignment: .top)
     }
 
+    r.shot("landing-branch-menu-merge", CGSize(width: 250, height: 150)) {
+      BranchLandingMenu(
+        branch: "fix/acp-wake",
+        actions: GitBranchAction.actions(branch: "fix/acp-wake", main: "main").filter { $0.id != "git-rebase" },
+        createPullRequest: {}, showChanges: {})
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
     let run = "https://github.com/example/walrus/actions/runs/1001/job/"
     let checks = [
       PRCheck(name: "test (macos-15)", state: "FAILURE", link: run + "1", workflow: "CI"),

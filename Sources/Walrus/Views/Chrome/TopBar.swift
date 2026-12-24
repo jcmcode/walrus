@@ -146,7 +146,7 @@ struct TopBar: View {
           Text("/").font(Theme.ui(12)).foregroundStyle(Theme.textFaint)
         }
         ThreadTitleCluster(
-          thread: t, session: model.existingSession(t.id), branch: git.summary?.branch,
+          thread: t, session: model.existingSession(t.id), branch: git.summary(in: model.workPlace?.cwd)?.branch,
           room: room - (project != nil ? 120 : 0))
       }
     } else if let p = model.activeProject {
@@ -322,11 +322,13 @@ struct ThreadTitleCluster: View {
   let thread: ThreadInfo
   let session: ThreadSession?
   var branch: String?
+  @State private var switching = false
   var room: CGFloat = .infinity
 
   var body: some View {
     let showModel = room >= 470
-    let branchName = room >= 430 ? (thread.branch ?? branch) : nil
+    let place = model.workPlace
+    let branchName = room >= 430 ? (branch ?? (place?.cwd == thread.cwd ? thread.branch : nil)) : nil
     HStack(spacing: 8) {
       StatusDot(status: session?.status ?? .idle)
       Text(thread.title)
@@ -342,15 +344,18 @@ struct ThreadTitleCluster: View {
       agentBadge(showModel: showModel)
         .fixedSize()
         .layoutPriority(3)
-      if let b = branchName {
-        ChromeChip(
-          text: Self.middleTruncate(b, 22),
-          symbol: thread.isWorktree ? "square.stack.3d.up" : "arrow.triangle.branch",
-          mono: true, color: Theme.textDim
-        )
+      if let b = branchName, let place {
+        Button { switching = true } label: {
+          ChromeChip(
+            text: Self.middleTruncate(b, 22),
+            symbol: place.cwd == model.activeProject?.path ? "arrow.triangle.branch" : "square.stack.3d.up",
+            mono: true, color: Theme.textDim)
+        }
+        .buttonStyle(.plain)
         .fixedSize()
         .layoutPriority(2)
-        .help(thread.isWorktree ? "Worktree · \(thread.cwd)" : "Branch \(b)")
+        .help("Switch checkout or branch · \(place.cwd)")
+        .popover(isPresented: $switching) { CheckoutSwitcher(cwd: place.cwd) }
       }
     }
   }

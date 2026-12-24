@@ -167,6 +167,11 @@ final class AppModel {
     didSet {
       if activeProjectID != spaces.active { activeProjectID = spaces.active }
       let next = spaces.current.active
+      // A different chat takes its checkout with it. A companion terminal or a
+      // project switch leaves the project's pin alone.
+      if oldValue.active == spaces.active, oldValue.current.active != next,
+        let next, threadInfo(for: next) != nil, markdownDock?.checkout != nil
+      { markdownDock?.checkout = nil }
       if let next, recentPanes.first != next {
         recentPanes.removeAll { $0 == next }
         recentPanes.insert(next, at: 0)
@@ -364,9 +369,9 @@ final class AppModel {
 
   // Panels
   enum InspectorTab: String, CaseIterable {
-    case diff
-    var title: String { "Changes" }
-    var symbol: String { "plusminus" }
+    case diff, files
+    var title: String { self == .diff ? "Changes" : "Files" }
+    var symbol: String { self == .diff ? "plusminus" : "folder" }
   }
   private(set) var terminalThreads = Set<UUID>()
   func closeTerminalDrawer(_ thread: UUID) { terminalThreads.remove(thread) }
@@ -385,6 +390,14 @@ final class AppModel {
   /// Wide viewer mode: the inspector claims much more width (for reading rendered documents).
   var inspectorWide = false
   var showPalette = false
+  var showCheckouts = false
+  var switchingCheckout: String?
+  var switchedCheckout: (cwd: String, revision: UUID)?
+  /// The Git operation being reviewed (see `GitOperationSheet`).
+  var gitOperationRequest: GitOperationRequest?
+  var gitOperationOutcome: GitOperationOutcome?
+  /// Changes after every Git operation Walrus ran, so an open branch graph reads again.
+  var gitRevision = UUID()
   /// Presents the Cross-Agent Subagents setup flow (first-run or reopened from Settings / ⌘K).
   var showSubagentSetup = false
   /// The "Set Up Walrus" checklist of tools the app needs on this Mac (`SetupSheet`).
@@ -632,27 +645,25 @@ final class AppModel {
       && showDiff && inspectorTab == .diff
   }
 
+  var rightFilesShown: Bool {
+    showingWorkspace && !showingCode && workspace.root != nil && showDiff && inspectorTab == .files
+  }
+
   func openInspector(_ tab: InspectorTab) {
-    // Without a chat in front there is no checkout, and no tab: it would turn up later, unasked.
-    if showingCode, chromeThread == nil { return }
-    openRambleID = nil
-    newChatProject = nil  // the inspector sits beside the workspace a new chat covers
-    closeGitGraph()
-    inspectorTab = tab
-    // Beside the code it would be a fifth column: there the changes get the editor's width.
+    leaveBoards()
     if showingCode, let dock = markdownDock {
-      dock.showsChanges = true
-      columnPeek = false
+      if tab == .files { showFiles() } else if workPlace != nil { dock.showsChanges = true }
     } else {
+      if tab == .files { agentsShowFiles = false }
+      inspectorTab = tab
       showDiff = true
     }
   }
 
   func toggleInspector(_ tab: InspectorTab) {
-    if changesShown {
+    if tab == .files ? rightFilesShown : changesShown {
       if showingCode { markdownDock?.showsChanges = false } else { showDiff = false }
     } else {
-      githubProject = nil  // first: a board over Code view hides which of the two is showing
       openInspector(tab)
     }
   }
@@ -665,7 +676,8 @@ final class AppModel {
     let exact = FileManager.default.fileExists(atPath: asNamed)
     let file = exact ? asNamed : target.absolutePath
     // The chat in front when it shares the checkout, so "Ask Agent" goes to it.
-    let here = [chromeThread].compactMap { $0 }.first { $0.cwd == cwd } ?? threads.first { $0.cwd == cwd && !$0.archived }
+    let here = workPlace?.cwd == cwd ? workPlace?.thread.flatMap(threadInfo(for:))
+      : threads.first { $0.cwd == cwd && !$0.archived && !$0.isHidden && !$0.isSubagent }
     openDocument(file, project: here?.projectID, line: line ?? (exact ? nil : target.line), from: here?.id)
   }
 
@@ -699,7 +711,11 @@ final class AppModel {
     if !force, let failed = fileIndexFailedAt[cwd], Date().timeIntervalSince(failed) < 10 {
       return fileIndex[cwd] ?? []
     }
-    if let pending = indexingDirectories[cwd] { return await pending.value }
+    if let pending = indexingDirectories[cwd] {
+      let files = await pending.value
+      guard force else { return files }
+      if let newer = indexingDirectories[cwd] { return await newer.value }
+    }
     let pending = Task {
       let listing = await Task.detached(priority: .utility) { FileIndex.listing(cwd: cwd) }.value
       let files = listing.files.sorted()
@@ -1783,6 +1799,7 @@ final class AppModel {
   /// Non-nil when the thread's agent can't be started.
   func unavailableAgentMessage(for thread: ThreadInfo) -> String? {
     if let sessionHostError { return sessionHostError }
+    if let switchingCheckout, Git.path(thread.cwd, isInside: switchingCheckout) { return "Changing checkout…" }
     if missingWorktrees.contains(thread.id) { return "This thread’s worktree is not on disk. Recreate it to continue." }
     if worktreeWork.contains(thread.id) { return "This thread’s worktree is being removed." }
     if let a = config.agent(thread.agent), a.enabled { return nil }
@@ -2745,8 +2762,12 @@ final class AppModel {
     let open = gitGraphProject == project.id ? gitGraphCWD : nil
     leaveBoards()
     if project.id != spaces.active { switchProject(project.id) }
+    // The checkout being worked in, picked in Code or the chat's, as Files and Changes show it.
+    let here = workPlace.flatMap { place in
+      (place.thread.flatMap(threadInfo(for:))?.projectID ?? activeProjectID) == project.id ? place.cwd : nil
+    }
     graphShowsCode = false
-    gitGraphCWD = cwd ?? open ?? (chromeThread?.projectID == project.id ? chromeThread?.cwd : nil) ?? project.path
+    gitGraphCWD = cwd ?? open ?? here ?? project.path
     gitGraphProject = project.id
     showMainWindow()
   }
