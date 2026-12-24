@@ -79,6 +79,14 @@ public final class BrowserPage {
   /// page lays it out and scales it (`BrowserPageSize.placement`).
   public private(set) var pageSize = BrowserPageSize.fit
 
+  /// The user is picking an element: the pane takes the mouse, so the page sees none of it.
+  /// Ends with a pick, Esc, a navigation, or the page or pane going away.
+  public private(set) var isPicking = false
+  /// What a click would pick now.
+  public private(set) var pickTarget: (rect: CGRect, description: String)?
+  @ObservationIgnored private var pickPoint: CGPoint?
+  @ObservationIgnored private var pickLookup: Task<Void, Never>?
+
   @ObservationIgnored private var delegate: BrowserWebDelegate?
   @ObservationIgnored private var observations: [NSKeyValueObservation] = []
   @ObservationIgnored private var queueTail: Task<BrowserReply, Never>?
@@ -178,6 +186,7 @@ public final class BrowserPage {
   /// and with it its scripts and frames; cookies and storage stay, since the new view shares
   /// the same in-memory store. `restoring` reopens a URL that is still allowed.
   private func replaceWebView(restoring target: URL?) {
+    setPicking(false)
     actionHighlight = nil
     for fail in Array(pendingCalls.values) { fail(BrowserArgumentError("The page was reset.")) }
     pendingCalls.removeAll()
@@ -202,6 +211,7 @@ public final class BrowserPage {
   /// Stop everything; the page can't be used afterwards.
   func teardown() {
     closed = true
+    setPicking(false)
     userDialog?()
     highlightExpiry?.cancel()
     actionHighlight = nil
@@ -254,6 +264,61 @@ public final class BrowserPage {
     pageSize = size
     // Without a pane there is nothing to fit, so the page goes back to the size it started at.
     if webView.superview == nil { webView.setFrameSize(size.size ?? Self.defaultSize) }
+  }
+
+  // MARK: - Picking an element
+
+  public func setPicking(_ on: Bool) {
+    guard on != isPicking, !on || (webView.url != nil && !closed) else { return }
+    isPicking = on
+    pickTarget = nil
+    pickPoint = nil
+  }
+
+  /// The pointer moved to `point` (page coordinates; nil: it left). One lookup runs at a time and
+  /// only the latest position is asked about, so a fast pointer can't queue up work.
+  public func pickHover(at point: CGPoint?) {
+    guard isPicking else { return }
+    pickPoint = point
+    if point == nil { pickTarget = nil }
+    guard pickLookup == nil else { return }
+    pickLookup = Task { [weak self] in
+      while let self, self.isPicking, let point = self.pickPoint {
+        self.pickPoint = nil
+        let args: [String: Any] = ["x": point.x, "y": point.y]
+        // The library is only sent when this document doesn't have it yet.
+        var found = try? await self.callAsync(
+          "return window.__walrus ? window.__walrus.pickAt(x, y) || 0 : null;", args, world: Self.world, limit: 5)
+        if found == nil || found is NSNull { found = try? await self.helper("return window.__walrus.pickAt(x, y);", args) }
+        guard self.isPicking else { break }
+        let result = found as? [String: Any]
+        self.pickTarget = Self.viewportRect(result?["rect"] as? [String: Any]).map {
+          ($0, result?["description"] as? String ?? "")
+        }
+      }
+      self?.pickLookup = nil
+    }
+  }
+
+  /// Describe and photograph the element at `point`, and stop picking. Nil if nothing is there
+  /// or the page went away meanwhile. It only reads, so it works whoever is driving.
+  public func pick(at point: CGPoint) async -> (element: BrowserPickedElement, screenshot: URL?)? {
+    guard isPicking else { return nil }
+    setPicking(false)
+    let document = commitCount
+    let args: [String: Any] = ["x": point.x, "y": point.y]
+    guard let details = try? await helper("return window.__walrus.pickDetails(x, y);", args) as? [String: Any],
+      let element = BrowserPickedElement(message: details), commitCount == document, !closed
+    else { return nil }
+    let visible = element.frame.intersection(CGRect(origin: .zero, size: webView.bounds.size))
+    guard !visible.isNull, visible.width >= 1, visible.height >= 1 else { return (element, nil) }
+    let covered = (details["covered"] as? [[String: Any]] ?? []).compactMap(Self.viewportRect)
+      .map { $0.offsetBy(dx: -visible.minX, dy: -visible.minY) }
+    let rect = webView.isFlipped ? visible : CGRect(
+      x: visible.minX, y: webView.bounds.height - visible.maxY, width: visible.width, height: visible.height)
+    let png = try? await capture(rect, covering: covered)
+    guard commitCount == document, !closed else { return nil }
+    return (element, png.flatMap { try? saveScreenshot($0) })
   }
 
   // MARK: - Agent commands
@@ -603,6 +668,7 @@ public final class BrowserPage {
   }
 
   func committed(_ url: URL?) {
+    setPicking(false)
     actionHighlight = nil
     notice = noticeAfterCommit
     noticeAfterCommit = nil
@@ -806,7 +872,8 @@ public final class BrowserPage {
     }
   }
 
-  private func capture(_ rect: CGRect?) async throws -> Data {
+  /// `covering` is painted over (from the top left of `rect`).
+  private func capture(_ rect: CGRect?, covering covered: [CGRect] = []) async throws -> Data {
     let config = WKSnapshotConfiguration()
     if let rect { config.rect = rect }
     config.afterScreenUpdates = true
@@ -818,7 +885,7 @@ public final class BrowserPage {
     // Redrawing and PNG-encoding a Retina snapshot is tens of ms, so it runs off the main
     // actor. The image is handed over whole and not touched here again.
     let handoff = UnsendableImage(image)
-    let png = await Task.detached(priority: .userInitiated) { Self.png(handoff.image, maxWidth: 1600) }.value
+    let png = await Task.detached(priority: .userInitiated) { Self.png(handoff.image, maxWidth: 1600, covering: covered) }.value
     guard let png else { throw BrowserArgumentError("The screenshot couldn't be encoded.") }
     return png
   }
@@ -875,7 +942,7 @@ public final class BrowserPage {
   }
 
   /// One image pixel per CSS pixel: Retina-sized PNGs cost the agent four times the tokens.
-  nonisolated static func png(_ image: NSImage, maxWidth: CGFloat) -> Data? {
+  nonisolated static func png(_ image: NSImage, maxWidth: CGFloat, covering covered: [CGRect] = []) -> Data? {
     var size = image.size
     guard size.width >= 1, size.height >= 1 else { return nil }
     if size.width > maxWidth { size = CGSize(width: maxWidth, height: (size.height * maxWidth / size.width).rounded()) }
@@ -889,6 +956,11 @@ public final class BrowserPage {
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     NSGraphicsContext.current?.imageInterpolation = .high
     image.draw(in: CGRect(origin: .zero, size: size))
+    let scale = size.width / image.size.width
+    NSColor(srgbRed: 0.6, green: 0.6, blue: 0.6, alpha: 1).setFill()
+    for r in covered {
+      CGRect(x: r.minX * scale, y: size.height - r.maxY * scale, width: r.width * scale, height: r.height * scale).fill()
+    }
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])
   }

@@ -22,6 +22,7 @@ enum BrowserChecks {
     checkScroll(rig)
     checkResize(rig, page)
     checkScaledPane(rig, page)
+    checkPicker(rig, page)
   }
 
   static func check(_ ok: Bool, _ what: String) {
@@ -151,6 +152,110 @@ enum BrowserChecks {
       check(element?.pixelsWide == 200 && element?.pixelsHigh == 40 && (middle?.greenComponent ?? 0) > 0.4 && (middle?.redComponent ?? 1) < 0.2,
         "\(name): an element's screenshot is that element")
     }
+  }
+
+  /// Picking with real mouse events in the pane: what the message gets, and what the page doesn't.
+  private static func checkPicker(_ rig: Rig, _ page: BrowserPage) {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-browser-checks-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let model = Snapshots.scratchModel(in: dir)
+    let window = Snapshots.hiddenWindow(
+      NSHostingView(rootView: BrowserPaneView(page: page, context: .pane(active: true, multiple: false, zoomed: false))
+        .environment(model)),
+      size: CGSize(width: 720, height: 560))
+    let thread = rig.thread.id
+    defer {
+      window.contentView = nil
+      window.close()
+      page.setPageSize(.fit)
+      model.removeAttachments(model.draftAttachments[thread] ?? [], from: thread)
+    }
+    var surface: BrowserPickerView? { window.contentView?.firstDescendant(of: BrowserPickerView.self) }
+    func send(_ type: NSEvent.EventType, to selector: String) {
+      let reply = rig.call(.evaluate(
+        "(() => { const r = document.querySelector('\(selector)').getBoundingClientRect(); return (r.x + r.width / 2) + ' ' + (r.y + r.height / 2); })()"))
+      let parts = reply.text.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: " ").compactMap { Double($0) }
+      guard parts.count == 2 else { return check(false, "\(selector) is on the page: \(reply.text)") }
+      let web = page.webView
+      let point = web.convert(CGPoint(x: parts[0], y: web.isFlipped ? parts[1] : web.bounds.height - parts[1]), to: nil)
+      guard let event = NSEvent.mouseEvent(
+        with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return }
+      // Moves reach the picker through its tracking area, which needs a key window.
+      if type == .mouseMoved { surface?.mouseMoved(with: event) } else { window.sendEvent(event) }
+    }
+    func startPicking() -> Bool {
+      page.setPicking(true)
+      return Snapshots.wait(upTo: 2, step: 0.02) { surface.map { window.firstResponder === $0 && $0.bounds.width > 1 } == true }
+    }
+
+    _ = rig.call(.navigate(url: rig.base + "/form"))
+    page.setPageSize(.phone)
+    Snapshots.spin(0.4)
+    _ = rig.call(.type(target: BrowserTarget(selector: "#password"), text: "hunter2secret", clear: true, submit: false))
+    _ = rig.call(.type(target: BrowserTarget(selector: "#email"), text: "ada@typed.secret", clear: true, submit: false))
+    _ = rig.call(.type(target: BrowserTarget(selector: "#bio"), text: "biosecret", clear: true, submit: false))
+    _ = rig.call(.type(target: BrowserTarget(selector: "#rich"), text: "richsecret", clear: true, submit: false))
+    _ = rig.call(.evaluate("(events.length = 0, listeners = 0)"))
+
+    check(startPicking(), "picking takes the pointer and the keyboard")
+    send(.mouseMoved, to: "#save")
+    let found = Snapshots.wait(upTo: 2, step: 0.02) { page.pickTarget != nil }
+    check(found && page.pickTarget?.description == "button \"Save\"" && page.pickTarget?.rect.size == CGSize(width: 120, height: 30),
+      "hovering outlines the element under the pointer")
+    send(.leftMouseDown, to: "#save")
+    send(.leftMouseUp, to: "#save")
+    let inserted = Snapshots.wait(upTo: 5, step: 0.02) { model.drafts[thread] != nil && model.draftAttachments[thread] != nil }
+    let draft = model.drafts[thread] ?? ""
+    check(inserted && draft.contains("Element on \(rig.base)/form:") && draft.contains("Selector: `#save`")
+      && draft.contains("button “Save”") && draft.contains("<button id=\"save\""), "a click puts the element into the message")
+    check(model.draftAttachments[thread]?.map(\.kind) == [.image], "with one picture")
+    Snapshots.spin(0.2)
+    check(!page.isPicking && surface == nil, "and picking ends")
+    rig.expect("JSON.stringify([events, listeners])", "\"[[],0]\"", "the page got no click, and no listener was added to it")
+
+    // The whole form: every kind of entered value stays out of the text and the picture.
+    model.removeAttachments(model.draftAttachments[thread] ?? [], from: thread)
+    model.drafts[thread] = nil
+    page.setPicking(true)
+    var picked: (element: BrowserPickedElement, screenshot: URL?)??
+    Task { picked = .some(await page.pick(at: CGPoint(x: 385, y: 5))) }
+    Snapshots.wait(upTo: 5, step: 0.02) { picked != nil }
+    if let (element, file) = picked ?? nil {
+      let text = ComposerSnippet.element(element, url: nil)
+      check(element.html.contains("<form") && element.html.contains("type=\"password\"") && element.html.contains("biography"),
+        "a form's markup is described")
+      let leaked = ["hunter2", "typed.secret", "biosecret", "richsecret", "csrfsecret", "Pickedcity"].filter(text.contains)
+      check(leaked.isEmpty, "nothing entered in the form is in the text" + (leaked.isEmpty ? "" : ": \(leaked) in \(text)"))
+      let image = file.flatMap { try? Data(contentsOf: $0) }.flatMap(NSBitmapImageRep.init(data:))
+      let covered = [30, 70, 120, 180, 230].map { y in image?.colorAt(x: 100, y: y).map { abs($0.redComponent - 0.6) < 0.05 } ?? false }
+      check(covered == Array(repeating: true, count: 5), "entered values are covered in the picture: \(covered)")
+      let open = image?.colorAt(x: 380, y: 30)?.redComponent ?? 0
+      check(open > 0.95, "the rest of the picture isn't")
+    } else {
+      check(false, "the form can be picked")
+    }
+
+    // The selector is one the agent's own tools find the same element with.
+    page.setPicking(true)
+    picked = nil
+    Task { picked = .some(await page.pick(at: CGPoint(x: 60, y: 325))) }
+    Snapshots.wait(upTo: 5, step: 0.02) { picked != nil }
+    let selector = (picked ?? nil)?.element.selector ?? ""
+    rig.expect("document.querySelector(\(JSON.string(selector).compact)).textContent", "\"Second\"",
+      "a selector for an element with no id finds it (\(selector))")
+
+    // Every way out.
+    _ = startPicking()
+    if let escape = Snapshots.keyDown("\u{1B}", code: 53, in: window) { window.sendEvent(escape) }
+    check(!page.isPicking, "Esc cancels")
+    _ = startPicking()
+    _ = rig.call(.navigate(url: rig.base + "/form"))
+    check(!page.isPicking && page.pickTarget == nil, "a navigation cancels")
+    _ = startPicking()
+    window.contentView = NSView()
+    check(Snapshots.wait(upTo: 2, step: 0.02) { !page.isPicking }, "hiding the pane cancels")
+    check(model.drafts[thread] == nil, "a cancelled pick adds nothing")
   }
 
   private static func near(_ a: CGRect, _ b: CGRect) -> Bool {
@@ -316,6 +421,7 @@ private final class CheckServer {
     case "/stream": send("200 OK", "first", length: 1_000, close: false)  // the rest never comes
     case "/slow": break
     case "/long": send("200 OK", long, type: "text/html")
+    case "/form": send("200 OK", form, type: "text/html")
     case "/target": send("200 OK", targetPage, type: "text/html")
     case "/shell": send("200 OK", shell, type: "text/html")
     case "/": send("200 OK", page, type: "text/html")
@@ -328,6 +434,27 @@ private final class CheckServer {
     <div style="height: 700px">Top</div>
     <div role="region" aria-label="List" style="height: 100px; overflow: auto"><p id="row" style="height: 900px; margin: 0">Row</p></div>
     <div style="height: 2000px">Middle</div><button id="end">End</button></body></html>
+    """
+
+  private static let form = """
+    <!doctype html><html><head><title>Form</title><style>body { margin: 0; font: 14px sans-serif; }
+    form { position: relative; height: 300px; background: white; }
+    form > * { position: absolute; left: 10px; width: 300px; height: 24px; box-sizing: border-box; border: 0; }
+    #save { width: 120px; height: 30px; top: 260px; } #bio, #rich { height: 40px; } ul { margin: 0; padding: 0; } li { height: 20px; }
+    </style><script>
+    let events = [], listeners = 0;
+    const add = EventTarget.prototype.addEventListener;
+    EventTarget.prototype.addEventListener = function (...a) { listeners++; return add.apply(this, a); };
+    for (const k of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'contextmenu']) add.call(window, k, () => events.push(k), true);
+    </script></head><body><form aria-label="Sign up">
+    <input type="hidden" name="csrf" value="csrfsecret">
+    <input id="password" type="password" value="hunter2default" style="top: 20px">
+    <input id="email" name="email" style="top: 60px" oninput="this.setAttribute('value', this.value)">
+    <textarea id="bio" placeholder="biography" style="top: 100px"></textarea>
+    <select style="top: 170px"><option>First</option><option selected>Pickedcity</option></select>
+    <div id="rich" contenteditable style="top: 210px"></div>
+    <button id="save" type="button">Save</button></form>
+    <ul><li>First</li><li>Second</li></ul></body></html>
     """
 
   private static let targetPage = """

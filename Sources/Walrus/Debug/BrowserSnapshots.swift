@@ -81,6 +81,17 @@ enum BrowserSnapshots: SnapshotArea {
       BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
     }
 
+    // Picking an element: outlined under the pointer, named in the status line.
+    if load(page, html: checkoutPage, size: CGSize(width: 760, height: 475)) != nil {
+      page.setPicking(true)
+      page.pickHover(at: CGPoint(x: 688, y: 247))
+      Snapshots.wait(upTo: 3, step: 0.02) { page.pickTarget != nil }
+      renderer.shot("browser-pane-pick", CGSize(width: 760, height: 560), settle: 0.1) {
+        BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
+      }
+      page.setPicking(false)
+    }
+
     // A phone-sized page scaled into the pane, with the agent's highlight on the scaled field.
     page.setPageSize(.phone)
     let coupon = BrowserCommand.type(

@@ -40,6 +40,14 @@ struct BrowserPaneView: View {
           BrowserActionOverlay(highlight: page.actionHighlight?.scaled(by: scale))
         }
         .allowsHitTesting(false)
+        if page.isPicking {
+          PagePlacement(size: page.pageSize) { scale in
+            ZStack {
+              BrowserActionOverlay(highlight: page.pickTarget.map { .element($0.rect).scaled(by: scale) }, fades: false)
+              PickerSurface(page: page, scale: scale) { model.insertElement(of: page, at: $0) }
+            }
+          }
+        }
         if page.url == nil && !page.isLoading && preview == nil && Self.snapshotPreviews[page.id] == nil {
           VStack(spacing: 6) {
             Image(systemName: "globe").font(.system(size: 22, weight: .light)).foregroundStyle(Theme.textFaint)
@@ -67,7 +75,72 @@ struct BrowserPaneView: View {
       BrowserStatusLine(page: page)
     }
     .background(Theme.bg)
+    .onDisappear { page.setPicking(false) }
   }
+}
+
+/// Takes the pointer and Esc while the user picks an element. Nothing goes on to the page but
+/// scrolling, so they can reach what is off screen.
+private struct PickerSurface: NSViewRepresentable {
+  let page: BrowserPage
+  let scale: CGFloat
+  let pick: (CGPoint) -> Void
+
+  func makeNSView(context: Context) -> BrowserPickerView { BrowserPickerView() }
+
+  func updateNSView(_ view: BrowserPickerView, context: Context) {
+    let page = page, pick = pick, scale = scale
+    func inPage(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x / scale, y: p.y / scale) }
+    view.onMove = { page.pickHover(at: $0.map(inPage)) }
+    view.onPick = { pick(inPage($0)) }
+    view.onCancel = { page.setPicking(false) }
+    view.onScroll = { page.webView.scrollWheel(with: $0) }
+  }
+}
+
+final class BrowserPickerView: NSView {
+  var onMove: (CGPoint?) -> Void = { _ in }
+  var onPick: (CGPoint) -> Void = { _ in }
+  var onCancel: () -> Void = {}
+  var onScroll: (NSEvent) -> Void = { _ in }
+
+  override var isFlipped: Bool { true }
+  override var acceptsFirstResponder: Bool { true }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    window?.makeFirstResponder(self)  // the user just pressed the toolbar's button: Esc is for this
+  }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    trackingAreas.forEach(removeTrackingArea)
+    addTrackingArea(NSTrackingArea(
+      rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+  }
+
+  override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
+
+  private func point(_ event: NSEvent) -> CGPoint { convert(event.locationInWindow, from: nil) }
+
+  override func mouseMoved(with event: NSEvent) { onMove(point(event)) }
+  override func mouseDragged(with event: NSEvent) { onMove(point(event)) }
+  override func mouseExited(with event: NSEvent) { onMove(nil) }
+  override func mouseDown(with event: NSEvent) {}
+  override func rightMouseDown(with event: NSEvent) {}
+  override func otherMouseDown(with event: NSEvent) {}
+  override func mouseUp(with event: NSEvent) {
+    let p = point(event)
+    if bounds.contains(p) { onPick(p) }
+  }
+  override func scrollWheel(with event: NSEvent) {
+    onScroll(event)
+    onMove(point(event))
+  }
+  override func keyDown(with event: NSEvent) {
+    if event.keyCode == 53 { onCancel() } else { super.keyDown(with: event) }
+  }
+  override func cancelOperation(_ sender: Any?) { onCancel() }
 }
 
 /// Puts `content` exactly over the page as the pane shows it, telling it the page's scale.
@@ -87,6 +160,8 @@ private struct PagePlacement<Content: View>: View {
 
 private struct BrowserActionOverlay: View {
   let highlight: BrowserActionHighlight?
+  /// The picker's outline follows the pointer, so it doesn't fade out behind it.
+  var fades = true
 
   var body: some View {
     Color.clear.overlay(alignment: .topLeading) {
@@ -109,7 +184,7 @@ private struct BrowserActionOverlay: View {
         EmptyView()
       }
     }
-    .animation(highlight == nil ? .easeOut(duration: 0.35) : nil, value: highlight)
+    .animation(fades && highlight == nil ? .easeOut(duration: 0.35) : nil, value: highlight)
     .clipped()
     .allowsHitTesting(false)
     .accessibilityHidden(true)
@@ -179,6 +254,8 @@ private struct BrowserToolbar: View {
       .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(editing ? Theme.accent.opacity(0.7) : Theme.border))
 
       PageSizeMenu(page: page)
+      navButton("cursorarrow.rays", help: page.isPicking ? "Stop picking (Esc)" : "Pick an element to add to the thread's message",
+                enabled: page.url != nil && !held, on: page.isPicking) { page.setPicking(!page.isPicking) }
       navButton("camera", help: "Attach a screenshot of this page to the thread's message", enabled: page.url != nil) {
         model.attachScreenshot(of: page)
       }
@@ -203,11 +280,11 @@ private struct BrowserToolbar: View {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { editing = true }
   }
 
-  private func navButton(_ symbol: String, help: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+  private func navButton(_ symbol: String, help: String, enabled: Bool, on: Bool = false, action: @escaping () -> Void) -> some View {
     Button(action: action) {
       Image(systemName: symbol)
         .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(enabled ? Theme.textDim : Theme.textFaint)
+        .foregroundStyle(on ? Theme.accent : enabled ? Theme.textDim : Theme.textFaint)
         .frame(width: 22, height: 22)
         .contentShape(Rectangle())
     }
@@ -296,6 +373,10 @@ private struct BrowserStatusLine: View {
       if page.takeOverPending {
         ProgressView().controlSize(.mini).scaleEffect(0.7)
         Text("Taking over once \(agentName) finishes \(page.activity?.text.lowercased() ?? "its current action")…")
+          .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.tail)
+      } else if page.isPicking {
+        Image(systemName: "cursorarrow.rays").font(.system(size: 9)).foregroundStyle(Theme.accent)
+        Text(page.pickTarget?.description ?? "Click an element to add it to the message. Esc cancels.")
           .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.tail)
       } else if page.userInControl {
         Image(systemName: "hand.raised.fill").font(.system(size: 9)).foregroundStyle(Theme.accent)

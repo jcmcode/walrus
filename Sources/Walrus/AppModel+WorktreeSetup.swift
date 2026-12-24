@@ -249,6 +249,20 @@ extension AppModel {
     insertSnippet(text, thread: page.thread.id)
   }
 
+  /// Put a reference to the element the user clicked, and a picture of it, into the page's
+  /// thread's composer.
+  func insertElement(of page: BrowserPage, at point: CGPoint) {
+    let thread = page.thread.id
+    let url = page.url?.absoluteString
+    Task {
+      guard let picked = await page.pick(at: point) else { return NSSound.beep() }
+      if let file = picked.screenshot {
+        attach(await Task.detached(priority: .userInitiated) { AttachmentStaging.attachments(for: [file]) }.value, to: thread)
+      }
+      insertSnippet(ComposerSnippet.element(picked.element, url: url), thread: thread)
+    }
+  }
+
   /// Attach a picture of the page as it looks now to its thread's composer.
   func attachScreenshot(of page: BrowserPage) {
     let thread = page.thread.id

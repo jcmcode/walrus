@@ -606,6 +606,112 @@ enum BrowserScripts {
       };
     };
 
+    // The user's element picker. The pane takes the mouse itself and asks what is under it, so
+    // the page gets no click and nothing is installed in it.
+    W.pickAt = (x, y) => {
+      const el = hitAt(x, y);
+      return el ? { rect: viewportRect(el), description: W.describe(el) } : null;
+    };
+
+    const inputType = (el) => el.tagName === 'INPUT' ? (el.type || 'text').toLowerCase() : '';
+    // A button's `value` is its label; every other field's is what someone entered.
+    const labelled = (el) => ['button', 'submit', 'reset', 'image'].includes(inputType(el));
+    const isEntry = (el) => el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || (el.tagName === 'INPUT' && !labelled(el))
+      || (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable));
+    const entries = (root, out = []) => {
+      for (const el of root.querySelectorAll('*')) {
+        if (isEntry(el)) out.push(el);
+        if (el.shadowRoot) entries(el.shadowRoot, out);
+      }
+      return out;
+    };
+    const entered = (el) => el.tagName === 'SELECT' ? Array.from(el.selectedOptions).map(o => clean(o.label || o.textContent)).join(', ')
+      : el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? el.value : el.innerText || '';
+
+    const selectorOf = (el) => {
+      const root = el.getRootNode();
+      const unique = (s) => { try { const m = root.querySelectorAll(s); return m.length === 1 && m[0] === el; } catch (e) { return false; } };
+      const only = (n) => n.id && root.querySelectorAll('#' + CSS.escape(n.id)).length === 1 ? '#' + CSS.escape(n.id) : '';
+      if (only(el)) return only(el);
+      const tag = (n) => CSS.escape(n.localName);
+      for (const a of ['data-testid', 'data-test', 'data-cy', 'name', 'aria-label']) {
+        const v = el.getAttribute(a);
+        const s = v && v.length <= 80 ? tag(el) + '[' + a + '="' + CSS.escape(v) + '"]' : '';
+        if (s && unique(s)) return s;
+      }
+      const path = [];
+      for (let n = el; n; n = n.parentElement) {
+        if (n !== el && only(n)) { path.unshift(only(n)); break; }
+        const twins = n.parentNode ? Array.from(n.parentNode.children).filter(c => c.localName === n.localName) : [n];
+        path.unshift(tag(n) + (twins.length > 1 ? ':nth-of-type(' + (twins.indexOf(n) + 1) + ')' : ''));
+        if (unique(path.join(' > '))) break;
+      }
+      return path.join(' > ');
+    };
+
+    const VOID = new Set(['AREA', 'BR', 'COL', 'EMBED', 'HR', 'IMG', 'INPUT', 'SOURCE', 'TRACK', 'WBR']);
+    const escapeHTML = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    // Written from the live tree rather than cloned: a clone would run custom elements' code and
+    // load images again, and would carry the values that `scrub` and this leave out.
+    const trimmedHTML = (root, limit, scrub) => {
+      let out = '', full = false;
+      const add = (s) => { if (out.length + s.length > limit) full = true; else out += s; return !full; };
+      const write = (n) => {
+        if (full) return;
+        if (n.nodeType === Node.TEXT_NODE) {
+          const text = n.textContent.replace(/\s+/g, ' ');
+          if (text.trim()) add(escapeHTML(clip(scrub(text), 200)));
+          return;
+        }
+        if (n.nodeType !== Node.ELEMENT_NODE || SKIP.has(n.tagName)) return;
+        const tag = n.localName;
+        let open = '<' + tag;
+        for (const a of n.attributes) {
+          const keepsValue = labelled(n) || ['BUTTON', 'OPTION', 'LI', 'DATA', 'PARAM'].includes(n.tagName);
+          if (a.name === 'value' && !keepsValue) continue;
+          if (['checked', 'selected', 'nonce', 'srcdoc', 'aria-valuenow', 'aria-valuetext', 'aria-checked'].includes(a.name)) continue;
+          open += ' ' + a.name + (a.value === '' ? '' : '="' + escapeHTML(clip(scrub(a.value), 120)).replace(/"/g, '&quot;') + '"');
+        }
+        if (!add(open + '>')) return;
+        if (VOID.has(n.tagName)) return;
+        if (n.tagName === 'TEXTAREA') { /* its content is the value */ }
+        else if (n.isContentEditable || n.localName === 'svg') { if (n.childNodes.length) add('…'); }
+        else for (const child of n.childNodes) write(child);
+        out += '</' + tag + '>';
+      };
+      write(root);
+      return out + (full ? '\n<!-- cut -->' : '');
+    };
+
+    W.pickDetails = (x, y) => {
+      const el = hitAt(x, y);
+      if (!el) return null;
+      const r = viewportRect(el);
+      const fields = entries(document).map(field => ({ field, value: entered(field) })).filter(f => f.value);
+      // Pages repeat a field's value elsewhere (an auto-growing textarea's twin, a custom select's text).
+      const values = fields.map(f => clean(f.value)).filter(v => v.length >= 4).sort((a, b) => b.length - a.length);
+      const scrub = (s) => values.reduce((text, v) => text.split(v).join('…'), s);
+      const role = W.role(el) || '';
+      const style = getComputedStyle(el);
+      const wanted = ['display', 'position', 'z-index', 'overflow', 'margin', 'padding', 'font-size', 'font-weight', 'line-height'];
+      if (/flex|grid/.test(style.display)) wanted.splice(1, 0, 'flex-direction', 'align-items', 'justify-content', 'gap', 'grid-template-columns');
+      const dull = new Set(['', 'normal', 'none', 'auto', 'static', 'visible', '0px', 'row']);
+      const root = el.getRootNode();
+      const area = { left: r.x, top: r.y, right: r.x + r.width, bottom: r.y + r.height };
+      // What someone entered is painted over in the picture too. Passwords are dots already, but
+      // their length is still theirs.
+      const covered = fields.filter(f => !['checkbox', 'radio', 'range', 'color', 'hidden'].includes(inputType(f.field)))
+        .map(f => viewportRect(f.field))
+        .filter(b => b.width > 0 && b.height > 0 && b.x < area.right && b.x + b.width > area.left && b.y < area.bottom && b.y + b.height > area.top);
+      return {
+        x: r.x, y: r.y, width: r.width, height: r.height, viewWidth: innerWidth, viewHeight: innerHeight,
+        selector: selectorOf(el), host: root.host ? selectorOf(root.host) : '',
+        role, name: el.isContentEditable || !role ? '' : scrub(W.name(el, role)),
+        styles: wanted.map(p => [p, style.getPropertyValue(p)]).filter(([, v]) => !dull.has(v)).map(([p, v]) => p + ': ' + v),
+        html: trimmedHTML(el, 1500, scrub), covered,
+      };
+    };
+
     const setNative = (el, value) => {
       const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
         : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
