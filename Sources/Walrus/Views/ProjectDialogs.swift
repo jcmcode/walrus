@@ -74,7 +74,10 @@ struct ProjectDialogs: ViewModifier {
         }
       } message: { confirmation in
         switch confirmation {
-        case .projectRemoval(let project): Text(model.projectRemovalSummary(project).message)
+        case .projectRemoval(let project):
+          let hasServers = model.sharedMCP.servers.contains { $0.project == project.id }
+          Text(model.projectRemovalSummary(project).message
+            + (hasServers ? " MCP servers added only to this project are removed too." : ""))
         case .worktreeRemoval(let thread): Text(model.worktreeRemovalMessage(for: thread))
         }
       }
