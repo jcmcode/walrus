@@ -650,6 +650,71 @@ func browserLogTests(_ t: T) throws {
   t.expect(ComposerSnippet.browserLog([], filter: .all, url: nil) == nil)
 }
 
+func localServerTests(_ t: T) throws {
+  let fm = FileManager.default
+  let dir = fm.temporaryDirectory.appendingPathComponent("walrus-servers-\(UUID().uuidString)")
+  let repo = dir.appendingPathComponent("shop"), app = repo.appendingPathComponent("packages/web")
+  let sibling = dir.appendingPathComponent("shop-two")
+  for folder in [app, repo.appendingPathComponent(".git"), sibling] {
+    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+  }
+  defer { try? fm.removeItem(at: dir) }
+
+  // A chat in a subfolder still owns servers started anywhere in its checkout, and only those.
+  let root = LocalServers.checkout(of: app.path)
+  t.expect(root?.hasSuffix("/shop") == true, root ?? "nil")
+  t.expect(LocalServers.checkout(of: sibling.path)?.hasSuffix("/shop-two") == true)
+  t.expect(LocalServers.checkout(of: NSHomeDirectory()) == nil && LocalServers.checkout(of: "/") == nil, "would claim every server")
+
+  func listener(_ port: Int, _ executable: String, _ folder: URL? = nil, local: Bool = true) -> LocalServers.Listener {
+    LocalServers.Listener(port: port, local: local, executable: executable, directory: folder?.path)
+  }
+  let offered = LocalServers.offered([
+    listener(3000, "/opt/homebrew/bin/node", sibling), listener(5173, "/opt/homebrew/bin/node", app),
+    listener(8000, "/usr/local/bin/python3"), listener(8000, "/usr/local/bin/python3", repo),
+    listener(5432, "/opt/homebrew/bin/postgres", repo), listener(7000, "/System/Library/CoreServices/ControlCenter.app/ControlCenter"),
+    listener(9000, "/opt/homebrew/bin/node", local: false),
+  ], checkout: root)
+  t.eq(offered.map(\.port), [5173, 8000, 3000])
+  t.eq(offered.map(\.inCheckout), [true, true, false])
+  t.eq(offered.first?.address, "localhost:5173")
+  t.eq(offered.first?.process, "node")
+  t.eq(LocalServers.offered((1...30).map { listener(4000 + $0, "/bin/x") }, checkout: nil).count, LocalServers.limit)
+
+  // A real server in the checkout is found from the process table.
+  let python = Process()
+  python.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+  python.currentDirectoryURL = app
+  python.arguments = ["-c", """
+    import socket, sys
+    a = socket.socket(); a.bind(("127.0.0.1", 0)); a.listen()
+    b = socket.socket(socket.AF_INET6); b.bind(("::1", 0)); b.listen()
+    c = socket.socket(); c.bind(("127.0.0.1", 0))
+    print(a.getsockname()[1], b.getsockname()[1], c.getsockname()[1], flush=True)
+    sys.stdin.read()
+    """]
+  let input = Pipe(), output = Pipe()
+  python.standardInput = input
+  python.standardOutput = output
+  try python.run()
+  defer {
+    try? input.fileHandleForWriting.close()
+    python.waitUntilExit()
+  }
+  let ports = String(decoding: output.fileHandleForReading.availableData, as: UTF8.self)
+    .split(whereSeparator: \.isWhitespace).compactMap { Int($0) }
+  guard ports.count == 3 else { return t.fail("python3 didn't start: \(ports)") }
+  let started = Date()
+  let live = LocalServers.listeners()
+  t.expect(Date().timeIntervalSince(started) < 2, "took \(Date().timeIntervalSince(started))s")
+  for port in ports.prefix(2) {
+    let found = live.first { $0.port == port }
+    t.expect(found?.local == true, "port \(port)")
+    t.eq(LocalServers.offered(found.map { [$0] } ?? [], checkout: root).first?.inCheckout, true)
+  }
+  t.expect(!live.contains { $0.port == ports[2] }, "a socket that isn't listening is left out")
+}
+
 /// The app, its session host and walrus-mcp can be different builds: a tool one of them lacks is
 /// not listed, and calling it anyway fails at once with a reason.
 func browserOlderBuildTests(_ t: T) throws {

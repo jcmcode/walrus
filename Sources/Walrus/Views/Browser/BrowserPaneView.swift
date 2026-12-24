@@ -15,18 +15,25 @@ struct BrowserPaneView: View {
   /// Images for panes the snapshot workspace builds itself, by page id.
   static var snapshotPreviews: [UUID: NSImage] = [:]
   @State private var drawer: BrowserDrawer?
+  /// Local servers to offer while the address field is focused and empty; nil when it isn't.
+  @State private var servers: [LocalServer]?
+  @FocusState private var editingAddress: Bool
 
-  init(page: BrowserPage, context: ScratchContext, preview: NSImage? = nil, drawer: BrowserDrawer? = nil) {
+  init(
+    page: BrowserPage, context: ScratchContext, preview: NSImage? = nil, drawer: BrowserDrawer? = nil,
+    servers: [LocalServer]? = nil
+  ) {
     self.page = page
     self.context = context
     self.preview = preview
     _drawer = State(initialValue: drawer)
+    _servers = State(initialValue: servers)
   }
 
   var body: some View {
     VStack(spacing: 0) {
       BrowserBar(page: page, context: context)
-      BrowserToolbar(page: page)
+      BrowserToolbar(page: page, servers: $servers, editing: $editingAddress)
         .onChange(of: page.takeOverPending) { _, pending in
           // Keys must not reach the page while the agent's last action finishes.
           guard pending, let window = page.webView.window, let responder = window.firstResponder as? NSView,
@@ -68,6 +75,13 @@ struct BrowserPaneView: View {
         if let notice = page.notice {
           NoticeStrip(text: notice)
         }
+        if let servers, !servers.isEmpty {
+          LocalServerList(servers: servers) {
+            page.userOpen($0.address)
+            editingAddress = false
+            self.servers = nil
+          }
+        }
       }
       .overlay {
         // While the user drives, an accent frame marks the page as theirs. Until the agent's
@@ -88,6 +102,46 @@ struct BrowserPaneView: View {
     }
     .background(Theme.bg)
     .onDisappear { page.setPicking(false) }
+  }
+}
+
+/// Local ports that are listening, under the empty address field. The chat's own come first.
+private struct LocalServerList: View {
+  let servers: [LocalServer]
+  let open: (LocalServer) -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Text("Listening on this Mac")
+        .font(Theme.ui(10.5)).foregroundStyle(Theme.textFaint)
+        .padding(.horizontal, 10).padding(.top, 7).padding(.bottom, 3)
+      ForEach(servers) { server in
+        Button { open(server) } label: {
+          HStack(spacing: 8) {
+            Text(server.address).font(Theme.mono(11)).foregroundStyle(Theme.text)
+            Text(server.process).font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
+            Spacer(minLength: 8)
+            if server.inCheckout {
+              Text("This checkout").font(Theme.ui(10.5, .medium)).foregroundStyle(Theme.accent)
+            }
+          }
+          .padding(.horizontal, 10)
+          .frame(height: 24)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(server.directory.map { "Started in \(($0 as NSString).abbreviatingWithTildeInPath)" } ?? "")
+      }
+    }
+    .padding(.bottom, 5)
+    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border))
+    .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
+    .frame(maxWidth: 380)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.top, 4)
+    .padding(.leading, 84)  // under the address field
+    .padding(.trailing, 8)
   }
 }
 
@@ -237,8 +291,10 @@ private struct BrowserBar: View {
 private struct BrowserToolbar: View {
   @Environment(AppModel.self) private var model
   let page: BrowserPage
+  @Binding var servers: [LocalServer]?
+  var editing: FocusState<Bool>.Binding
   @State private var address = ""
-  @FocusState private var editing: Bool
+  @State private var lookup: Task<Void, Never>?
 
   var body: some View {
     HStack(spacing: 4) {
@@ -254,16 +310,25 @@ private struct BrowserToolbar: View {
           .textFieldStyle(.plain)
           .font(Theme.mono(11))
           .foregroundStyle(Theme.text)
-          .focused($editing)
+          .focused(editing)
           .disabled(held)
-          .onSubmit { page.userOpen(address); editing = false }
+          .onSubmit { page.userOpen(address); editing.wrappedValue = false }
         if page.isLoading { ProgressView().controlSize(.mini).scaleEffect(0.8) }
+        if let url = page.url, url.scheme == "http" || url.scheme == "https" {
+          Button { NSWorkspace.shared.open(url) } label: {
+            Image(systemName: "arrow.up.forward.square").font(.system(size: 10.5)).foregroundStyle(Theme.textMuted)
+              .frame(width: 16, height: 20).contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help("Open in your default browser")
+          .accessibilityLabel("Open in your default browser")
+        }
       }
       .padding(.horizontal, 8)
       .frame(maxWidth: .infinity)  // an empty field would otherwise shrink to its placeholder
       .frame(height: 22)
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(editing ? Theme.accent.opacity(0.7) : Theme.border))
+      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(editing.wrappedValue ? Theme.accent.opacity(0.7) : Theme.border))
 
       PageSizeMenu(page: page)
       navButton("cursorarrow.rays", help: page.isPicking ? "Stop picking (Esc)" : "Pick an element to add to the thread's message",
@@ -280,8 +345,9 @@ private struct BrowserToolbar: View {
       address = page.url?.absoluteString ?? ""
       focusIfAsked()
     }
+    .onChange(of: editing.wrappedValue && address.isEmpty) { _, offering in offerServers(offering) }
     .onChange(of: model.browserAddressFocus) { _, _ in focusIfAsked() }
-    .onChange(of: page.url) { _, url in if !editing { address = url?.absoluteString ?? "" } }
+    .onChange(of: page.url) { _, url in if !editing.wrappedValue { address = url?.absoluteString ?? "" } }
   }
 
   /// The user opened this browser themselves: put them straight into the address field. The
@@ -289,7 +355,23 @@ private struct BrowserToolbar: View {
   private func focusIfAsked() {
     guard model.browserAddressFocus == page.id else { return }
     model.browserAddressFocus = nil
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { editing = true }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { editing.wrappedValue = true }
+  }
+
+  /// Looked up once when the empty field gets the focus, never on a timer, and dropped as soon
+  /// as the user types or leaves.
+  private func offerServers(_ offering: Bool) {
+    lookup?.cancel()
+    lookup = nil
+    guard offering, !Snapshots.isIsolatedRun else {
+      servers = nil
+      return
+    }
+    let folder = page.thread.cwd
+    lookup = Task {
+      let found = await Task.detached(priority: .userInitiated) { LocalServers.find(for: folder) }.value
+      if !Task.isCancelled { servers = found }
+    }
   }
 
   private func navButton(_ symbol: String, help: String, enabled: Bool, on: Bool = false, action: @escaping () -> Void) -> some View {

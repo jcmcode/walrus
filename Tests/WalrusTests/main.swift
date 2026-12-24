@@ -179,6 +179,7 @@ runSuites([
   ("browser.page-size", browserPageSizeTests),
   ("browser.picked-element", browserPickedElementTests),
   ("browser.log", browserLogTests),
+  ("browser.local-servers", localServerTests),
   ("browser.older-builds", browserOlderBuildTests),
   ("browser.config", browserConfigTests),
   ("browser.relay", browserRelayTests),

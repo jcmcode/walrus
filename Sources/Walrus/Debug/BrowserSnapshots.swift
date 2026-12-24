@@ -87,6 +87,17 @@ enum BrowserSnapshots: SnapshotArea {
       BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false), drawer: .console)
     }
 
+    // The empty address field, with what is listening on this Mac.
+    let blank = BrowserPage(thread: thread)
+    renderer.shot("browser-pane-servers", CGSize(width: 760, height: 400), settle: 0.3) {
+      BrowserPaneView(
+        page: blank, context: .pane(active: true, multiple: true, zoomed: false),
+        servers: [
+          LocalServer(port: 5173, process: "node", inCheckout: true), LocalServer(port: 3000, process: "node"),
+          LocalServer(port: 8000, process: "python3.12"),
+        ])
+    }
+
     // Picking an element: outlined under the pointer, named in the status line.
     if load(page, html: checkoutPage, size: CGSize(width: 760, height: 475)) != nil {
       page.setPicking(true)
