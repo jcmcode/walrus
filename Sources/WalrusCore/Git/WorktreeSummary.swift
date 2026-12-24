@@ -19,6 +19,12 @@ package struct WorktreeSummary: Identifiable, Sendable {
 
   package init(_ checkout: GitWorktree) { self.checkout = checkout }
 
+  /// A partial sum would promise space we couldn't measure.
+  package static func totalBytes(_ rows: [Self]) -> Int64? {
+    guard rows.allSatisfy({ $0.bytes != nil }) else { return nil }
+    return rows.compactMap(\.bytes).reduce(0, +)
+  }
+
   package var id: String { checkout.path }
   package var name: String { checkout.branch ?? (id as NSString).lastPathComponent }
 
@@ -169,6 +175,7 @@ package struct ListedWorktreeRemoval {
   /// Nil only for a single checkout explicitly named by the user.
   package let managedRoot: String?
   package let terminalNames: Set<String>
+  package var processes: (String) -> [CheckoutProcesses.Running]? = { CheckoutProcesses.running(in: $0) }
 
   package init(_ row: WorktreeSummary, repo: String, managedRoot: String?, terminalNames: Set<String> = []) {
     self.row = row
@@ -200,18 +207,28 @@ package struct ListedWorktreeRemoval {
     fresh.managed = true
     try Git.inspectWorktree(&fresh, repo: repo)
     if let reason = fresh.refusal(busy: false, terminal: false) { throw GitError(reason) }
+    if let warning = Git.localFileWarning(path, main: main) { throw GitError(warning) }
+  }
+
+  /// Do the expensive checks before asking any agents or language servers to stop.
+  /// A successful preflight never substitutes for the checks after they exit.
+  package func preflight() throws(GitError) {
+    try checkBeforeRemoval()
+    guard let head = row.checkout.head else { throw GitError("Missing HEAD.") }
+    let clean = try Git.worktreeMatchesHead(row.id, head: head)
+    if managedRoot != nil && !clean { throw GitError("The checkout has unsaved changes.") }
   }
 
   func checkBeforeRemoval() throws(GitError) {
-    try check()
     if managedRoot != nil, !terminalNames.isEmpty {
       guard let running = Tmux.checkedSessions() else { throw GitError("Couldn't check running terminals.") }
       if hasTerminal(running) { throw GitError("A terminal is running.") }
     }
-    guard let processes = CheckoutProcesses.running(in: row.id) else {
+    guard let processes = processes(row.id) else {
       throw GitError("Couldn't check for running processes.")
     }
     if let first = processes.first { throw GitError("\(first.command) is still running in the worktree.") }
+    try check()
   }
 
   package func hasTerminal(_ sessions: [String]) -> Bool {
@@ -240,7 +257,7 @@ package actor WorktreeSizes {
     return bytes
   }
 
-  package static func allocated(_ path: String) -> Int64? {
+  package static func allocated(_ path: String, beforeStat: ((String) -> Void)? = nil) -> Int64? {
     var info = stat()
     guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
     let device = info.st_dev
@@ -249,10 +266,20 @@ package actor WorktreeSizes {
     var failed = false
     guard let entries = FileManager.default.enumerator(
       at: URL(fileURLWithPath: path), includingPropertiesForKeys: [],
-      errorHandler: { _, _ in failed = true; return false }
+      errorHandler: { _, error in
+        if (error as? CocoaError)?.code == .fileReadNoSuchFile || (error as? POSIXError)?.code == .ENOENT { return true }
+        failed = true
+        return false
+      }
     ) else { return nil }
     for case let url as URL in entries {
-      guard !Task.isCancelled, lstat(url.path, &info) == 0 else { return nil }
+      guard !Task.isCancelled else { return nil }
+      beforeStat?(url.path)
+      let failure = url.path.withCString { lstat($0, &info) == 0 ? 0 : errno }
+      if failure != 0 {
+        if failure == ENOENT { continue }
+        return nil
+      }
       let type = info.st_mode & S_IFMT
       if info.st_dev != device { entries.skipDescendants(); continue }
       if type == S_IFLNK { entries.skipDescendants() }

@@ -7,10 +7,12 @@ extension AppModel {
   func removeChatlessWorktree(_ row: WorktreeSummary, project: Project) {
     guard !Snapshots.isIsolatedRun, row.owner == nil else { return }
     Task {
+      let warning = await Task.detached(priority: .utility) { Git.localFileWarning(row.id) }.value
       let alert = NSAlert()
       alert.messageText = "Remove the worktree for “\(row.name)”?"
       alert.informativeText = "The branch stays. Uncommitted changes and detached commits are saved to a recovery branch. "
         + "Ignored files (build output, dependencies, local config) are deleted.\n\n" + row.id
+      if let warning { showWorktreeNames(warning, in: alert) }
       guard await confirmCleanup(alert, button: "Remove Worktree") else { return }
       let item = ListedWorktreeRemoval(row, repo: project.path, managedRoot: nil)
       if let reason = await removeListed(item, project: project) {
@@ -30,7 +32,6 @@ extension AppModel {
       let processes = CheckoutProcesses.snapshot()
       return requests.map { item -> String? in
         if let reason = item.row.refusal(busy: false, terminal: false) { return reason }
-        guard item.row.bytes != nil else { return "Couldn't measure disk use." }
         if !item.terminalNames.isEmpty {
           guard let sessions else { return "Couldn't check terminals." }
           if item.hasTerminal(sessions) { return "A terminal is running." }
@@ -53,7 +54,7 @@ extension AppModel {
       }
     }
     let alert = NSAlert()
-    let bytes = eligible.reduce(Int64(0)) { $0 + ($1.row.bytes ?? 0) }
+    let bytes = WorktreeSummary.totalBytes(eligible.map(\.row))
     let kept = skipped.isEmpty ? "" : "\n\nSkipped\n" + skipped.joined(separator: "\n")
     if eligible.isEmpty {
       alert.messageText = "No merged worktrees to remove"
@@ -62,9 +63,11 @@ extension AppModel {
       return
     }
     alert.messageText = "Remove \(eligible.count) merged worktree\(eligible.count == 1 ? "" : "s")?"
-    alert.informativeText = "Free \(WorktreeSummary.space(bytes)) in \(project.name). APFS clones may share space. "
+    let estimate = bytes.map { "Free \(WorktreeSummary.space($0)) in \(project.name). APFS clones may share space. " }
+    alert.informativeText = (estimate ?? "Space to free in \(project.name) is unknown. ")
       + "Chats and branches stay. Ignored files, including local config, are deleted."
-    showWorktreeNames(eligible.map { $0.row.name }.joined(separator: "\n") + kept, in: alert)
+    let names = eligible.map { $0.row.name + ($0.row.bytes == nil ? " (size unknown)" : "") }
+    showWorktreeNames(names.joined(separator: "\n") + kept, in: alert)
     guard await confirmCleanup(alert, button: "Remove All Merged") else { return }
     var count = 0
     for item in eligible {
@@ -102,7 +105,7 @@ extension AppModel {
   }
 
   /// Include sessions even when their shell has changed directories or has no mounted view.
-  private func terminalNames(in row: WorktreeSummary) -> Set<String> {
+  func terminalNames(in row: WorktreeSummary) -> Set<String> {
     var names = Set<String>()
     for id in row.users {
       guard let thread = threadInfo(for: id) else { continue }
@@ -116,8 +119,9 @@ extension AppModel {
     return names
   }
 
-  private func listedRefusal(_ item: ListedWorktreeRemoval, project: Project, reserved: Bool = false) -> String? {
+  func listedRefusal(_ item: ListedWorktreeRemoval, project: Project, reserved: Bool = false) -> String? {
     let row = item.row
+    if let reason = unsavedWorktreeMessage(row.id) { return reason }
     guard projects.contains(where: { $0.id == project.id && Git.checkoutKey($0.path) == Git.checkoutKey(item.repo) }),
       item.managedRoot == nil || item.managedRoot == config.worktreeRoot,
       !projects.contains(where: { Git.path($0.path, isInside: row.id) }),
@@ -133,17 +137,21 @@ extension AppModel {
         Git.checkoutKey(release.root) == Git.checkoutKey(row.id), Set(release.users.map(\.id)) == Set(row.users),
         row.managed, terminalNames(in: row) == item.terminalNames
       else { return "The checkout, its chats or its terminals changed." }
-    } else if threads.contains(where: { WorktreeRelease.uses($0, root: row.id) }) {
-      return "A chat is using this folder."
+    } else if let user = threads.first(where: { WorktreeRelease.uses($0, root: row.id) }) {
+      return user.isHidden ? "A hidden helper thread is using this folder." : "A chat is using this folder."
     }
     return nil
   }
 
   /// Revalidate each confirmed name separately. The host may know about an agent this
   /// window has never loaded. Unlike single removal, no terminal is killed to make room.
-  private func removeListed(_ item: ListedWorktreeRemoval, project: Project) async -> String? {
+  func removeListed(_ item: ListedWorktreeRemoval, project: Project) async -> String? {
     let row = item.row
     if let reason = listedRefusal(item, project: project) { return reason }
+    let refusal = await Task.detached(priority: .utility) { () -> String? in
+      do throws(GitError) { try item.preflight(); return nil } catch { return error.message }
+    }.value
+    if let reason = refusal ?? listedRefusal(item, project: project) { return reason }
     let ids = Set(row.users)
     let release = row.owner.flatMap(threadInfo(for:)).flatMap(worktreeRelease(for:))
     worktreeWork.formUnion(ids)

@@ -209,6 +209,7 @@ runSuites([
   ("landing.log-fetch", landingLogFetchTests),
   ("landing.checks", landingChecksTests),
   ("cleanup.gitcore", cleanupGitCoreTests),
+  ("worktree-sidebar.preflight", worktreePreflightTests),
   ("worktree-sidebar.identity", worktreeIdentityTests),
   ("worktree-sidebar.rebase", worktreeRebaseTests),
   ("worktree-sidebar.summary", worktreeSummaryTests),

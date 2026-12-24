@@ -10,6 +10,18 @@ import WalrusCore
 // thread is the only thing that removes a transcript.
 
 extension AppModel {
+  /// Hidden tabs in another project can hold the only copy of an edit.
+  func unsavedWorktreeMessage(_ path: String) -> String? {
+    for dock in markdownDocks.values {
+      for doc in dock.docs where doc.isDirty {
+        if let file = doc.url?.path, Git.path(file, isInside: path) {
+          return "An open editor tab has unsaved changes. Save the file or close the tab first."
+        }
+      }
+    }
+    return nil
+  }
+
   /// The worktree thread whose checkout `thread` runs in: itself, or for a subagent that
   /// inherited a folder, the thread that checkout was made for.
   func worktreeOwner(of thread: ThreadInfo) -> ThreadInfo? {
@@ -195,6 +207,11 @@ extension AppModel {
   ) {
     let ids = Set(release.users.map(\.id))
     guard worktreeWork.isDisjoint(with: ids) else { return }
+    if let reason = unsavedWorktreeMessage(release.root) {
+      postNotification(AppNotification(kind: .error, title: "Kept worktree for “\(release.owner.title)”",
+                                       body: reason, threadID: release.owner.id, agent: release.owner.agent))
+      return
+    }
     worktreeWork.formUnion(ids)
     languageServers.stop(in: release.owner.effectiveWorktreePath)
     if let sessionHost {
@@ -289,6 +306,8 @@ extension AppModel {
         // checkout. Nothing was removed, so nothing is said.
         await self?.worktreeRemovalAbandoned(release)
         return
+      } else if let reason = await self?.unsavedWorktreeMessage(root) {
+        result = .failure(GitError(reason))
       } else {
         result = Git.removeWorktreeKeepingThreads(path: root)
       }

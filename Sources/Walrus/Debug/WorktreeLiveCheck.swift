@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import WalrusCore
 
 /// Opt-in (`WALRUS_WORKTREE_LIVE=1` with `WALRUS_SNAPSHOT_ONLY=TerminalMode`): removes and
@@ -87,6 +88,52 @@ enum WorktreeLiveCheck {
     guard let release = model.worktreeRelease(for: thread), release.users.map(\.id) == [thread.id, child.id] else {
       fail("the release didn't list both threads")
     }
+    let doc = MarkdownDocument(url: URL(fileURLWithPath: viaLinkedPath.cwd + "/base.txt"))
+    doc.load()
+    doc.text += "unsaved"
+    let dock = MarkdownDock()
+    dock.docs = [doc]
+    model.markdownDocks[linkedProject.id] = dock
+    var row = WorktreeSummary(GitWorktree(path: wt))
+    let single = ListedWorktreeRemoval(row, repo: repo, managedRoot: nil)
+    row.owner = thread.id
+    row.users = [thread.id, child.id]
+    let bulk = ListedWorktreeRemoval(row, repo: repo, managedRoot: "sibling")
+    for item in [single, bulk] {
+      if model.listedRefusal(item, project: project)?.contains("editor tab") != true {
+        fail("listed removal ignored an unsaved editor tab")
+      }
+    }
+    model.removeWorktree(for: thread)
+    if !doc.isDirty || !model.worktreeWork.isEmpty { fail("single removal started with unsaved edits") }
+    doc.close()
+    model.markdownDocks[linkedProject.id] = nil
+    var helper = thread
+    helper.isStatusAgent = true
+    model.threads = [helper]
+    if model.listedRefusal(single, project: project)?.contains("hidden helper") != true {
+      fail("unclear helper refusal")
+    }
+    model.threads = [thread, child]
+    print("PASS worktrees unsaved editor and hidden helper guards")
+
+    // The reservation comes immediately before agent shutdown. A failed activity
+    // probe must return before either happens, even with no sessions loaded.
+    row.managed = true
+    guard let registration = Git.linkedWorktrees(repo).first(where: { $0.path == wt }) else { fail("missing checkout") }
+    row.checkout = registration
+    var blocked = ListedWorktreeRemoval(row, repo: repo, managedRoot: nil, terminalNames: model.terminalNames(in: row))
+    blocked.processes = { _ in nil }
+    let reserved = DispatchSemaphore(value: 0)
+    withObservationTracking { _ = model.worktreeWork } onChange: { reserved.signal() }
+    var reason: String?
+    Task { reason = await model.removeListed(blocked, project: project) }
+    wait("listed preflight didn't finish") { reason != nil }
+    if reason?.contains("running processes") != true || reserved.wait(timeout: .now()) == .success {
+      fail("failed preflight reached shutdown")
+    }
+    print("PASS worktrees preflight before shutdown")
+
     // Something still running in the checkout: the removal is refused, and nothing it only
     // stopped is forgotten (the drawer's tabs stay registered).
     TerminalTabStore.shared.addTab(for: thread, model: model)

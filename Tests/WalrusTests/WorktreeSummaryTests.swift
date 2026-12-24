@@ -148,6 +148,17 @@ func worktreeSizeTests(_ t: T) throws {
   try fm.linkItem(atPath: dir + "/.hidden", toPath: dir + "/alias")
   let size = WorktreeSizes.allocated(dir) ?? -1
   t.expect(size >= 1_048_576 && size < 2_097_152)
+  write(dir, "transient", "temporary")
+  let after = WorktreeSizes.allocated(dir) { path in
+    if path.hasSuffix("/transient") { try? fm.removeItem(atPath: path) }
+  }
+  t.expect(!fm.fileExists(atPath: dir + "/transient"))
+  t.expect(after != nil)
+  let unknown = WorktreeSummary(GitWorktree(path: dir))
+  var measured = unknown
+  measured.bytes = size
+  t.eq(WorktreeSummary.totalBytes([measured]), size)
+  t.eq(WorktreeSummary.totalBytes([measured, unknown]), nil)
 }
 
 func worktreeIdentityTests(_ t: T) throws {
@@ -208,10 +219,13 @@ func worktreeRebaseTests(_ t: T) throws {
   let fresh = try add("fresh")
   let fast = try add("fast")
   try commit(topic, "own")
+  // A fresh branch inherits a commit but has never made one itself.
+  let inherited = repo + ".worktrees/inherited"
+  try git(repo, ["worktree", "add", "-b", "inherited", inherited, "topic"])
   try commit(vanished, "same")
   try commit(repo, "same")
   try commit(repo, "base")
-  for path in [topic, vanished, fresh] { try git(path, ["rebase", "main"]) }
+  for path in [topic, vanished, fresh, inherited] { try git(path, ["rebase", "main"]) }
   try git(fast, ["merge", "--ff-only", "main"])
   t.expect(rev(topic, ["reflog", "-1", "--format=%gs"]).hasPrefix("rebase (finish):"))
   t.eq(rev(vanished, ["rev-parse", "HEAD"]), rev(repo, ["rev-parse", "HEAD"]))
@@ -222,7 +236,87 @@ func worktreeRebaseTests(_ t: T) throws {
   }
   t.eq(merged(), [])
   try git(repo, ["merge", "--ff-only", "topic"])
+  try git(repo, ["merge", "--no-ff", "-qm", "inherit", "inherited"])
+  t.expect(rev(inherited, ["reflog", "-1", "--format=%gs", "refs/heads/inherited"]).hasPrefix("rebase (finish):"))
   t.eq(merged(), ["topic"])
   try git(topic, ["reflog", "expire", "--expire=now", "refs/heads/topic"])
   t.eq(merged(), [])
+}
+
+func worktreePreflightTests(_ t: T) throws {
+  let repo = Git.canonicalPath(makeRepo())
+  defer { removeCheckout(repo) }
+  let fm = FileManager.default
+  write(repo, ".gitignore", "build/\n.env*\n*.db\n*.key\nlocal\n")
+  try git(repo, ["add", ".gitignore"])
+  try git(repo, ["commit", "-qm", "initial"])
+  let path = try Git.addWorktree(repo: repo, branch: "topic", root: "sibling").get()
+  write(path, "tracked", "original")
+  try git(path, ["add", "tracked"])
+  try git(path, ["commit", "-qm", "topic"])
+  try git(repo, ["merge", "--ff-only", "topic"])
+  var scan = WorktreeScan()
+  let rows = scan.rows(repo: repo, root: "sibling", checkouts: Git.linkedWorktrees(repo), threads: [])
+  guard let row = rows.first, row.merged else { return t.fail("expected a merged checkout") }
+  let item = ListedWorktreeRemoval(row, repo: repo, managedRoot: "sibling")
+  func refusal(_ request: ListedWorktreeRemoval) -> String? {
+    do { try request.preflight(); return nil } catch { return error.message }
+  }
+  t.expect(row.bytes == nil && refusal(item) == nil)
+  var unknown = item
+  unknown.processes = { _ in nil }
+  t.expect(refusal(unknown)?.contains("running processes") == true)
+  try git(repo, ["worktree", "lock", path])
+  t.expect(refusal(item) != nil)
+  try git(repo, ["worktree", "unlock", path])
+  for flag in ["assume-unchanged", "skip-worktree"] {
+    try git(path, ["update-index", "--" + flag, "tracked"])
+    var race = item
+    race.processes = { dir in write(dir, "tracked", "during process check"); return [] }
+    t.expect(!race.remove().isOK && fm.fileExists(atPath: path))
+    t.eq(rev(path, ["status", "--porcelain"]), "")
+    t.expect(refusal(item)?.contains("unsaved") == true)
+    try git(path, ["update-index", "--no-" + flag, "tracked"])
+    try git(path, ["restore", "tracked"])
+  }
+  let build = path + "/build"
+  try fm.createDirectory(atPath: build, withIntermediateDirectories: true)
+  write(build, "object", "build output")
+  write(path, ".env", "same")
+  write(repo, ".env", "same")
+  t.eq(Git.localFileWarning(path), nil)
+  t.expect(refusal(item) == nil)
+  try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: path + "/.env")
+  t.expect(refusal(item)?.contains(".env") == true)
+  try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path + "/.env")
+  write(path, ".env", "diff")
+  write(path, ".env.local", "temporary")
+  write(path, "storage.db", "local data")
+  write(path, "local", "custom")
+  try fm.createDirectory(atPath: path + "/config", withIntermediateDirectories: true)
+  write(path, "config/dev.key", "fixture")
+  let warning = Git.localFileWarning(path)
+  for name in [".env", ".env.local", "storage.db", "local", "config/dev.key"] {
+    t.expect(warning?.contains(name.debugDescription) == true)
+  }
+  t.eq(refusal(item), warning)
+  t.expect(!item.remove().isOK)
+  t.expect(refusal(ListedWorktreeRemoval(row, repo: repo, managedRoot: nil)) == nil)
+  for file in [".env", ".env.local", "storage.db", "local", "config/dev.key"] {
+    try fm.removeItem(atPath: path + "/" + file)
+  }
+  try fm.createSymbolicLink(atPath: path + "/.env", withDestinationPath: repo + "/.env")
+  t.expect(refusal(item)?.contains(".env") == true)
+  try fm.removeItem(atPath: path + "/.env")
+  var nested = item
+  nested.processes = { dir in
+    guard Shell.run(["git", "init", "-q", "build/embedded"], cwd: dir).ok else { return nil }
+    return []
+  }
+  t.expect(!nested.remove().isOK && fm.fileExists(atPath: build + "/embedded/.git"))
+  // Git may report embedded/ in the ignored listing before the physical walk.
+  t.expect(refusal(item)?.contains("embedded") == true)
+  let single = ListedWorktreeRemoval(row, repo: repo, managedRoot: nil)
+  t.expect(refusal(single)?.contains("nested") == true)
+  t.expect(!single.remove().isOK && fm.fileExists(atPath: build + "/embedded/.git"))
 }

@@ -985,6 +985,9 @@ extension Git {
     var savedBranch: String?
     var save = WorktreeSave(main: main.path, head: head)
     do throws(GitError) {
+      // A writer can finish and disappear during the terminal/process checks. Hash
+      // files with a fresh index and walk ignored directories only after those probes.
+      try listed?.checkBeforeRemoval()
       let headTree = try checked(g(path, ["rev-parse", "--verify", "\(head)^{tree}"]))
       let writeStagedTree = ["-c", "core.hooksPath=/dev/null", "write-tree"]
       let staged = try checked(g(path, writeStagedTree))
@@ -993,8 +996,6 @@ extension Git {
       if listed?.managedRoot != nil, dirty || wt.isDetached {
         throw GitError("The checkout has unsaved changes or a detached HEAD.")
       }
-      // Keep the recovery path's last byte-for-byte comparison next to forced removal.
-      try listed?.checkBeforeRemoval()
       if dirty || wt.isDetached {
         var commit = head
         if staged != headTree && staged != working {
@@ -1022,7 +1023,8 @@ extension Git {
       guard worktrees(main.path).contains(where: {
         $0.path == wt.path && $0.head == head && $0.branch == wt.branch && !$0.isLocked
       }) else { throw GitError("The worktree or its HEAD changed. Review it before retrying.") }
-      // Git has no atomic compare-and-remove. Keep the final identity check next to removal.
+      // Git has no atomic compare-and-remove. A writer can still race the final snapshot
+      // and registration check. Never force bulk removal, even after both checks pass.
       let remove = ["-c", "status.showUntrackedFiles=all", "worktree", "remove"]
       _ = try checked(g(main.path, remove + (dirty ? ["--force"] : []) + ["--", wt.path]))
       return .success(save)
@@ -1130,11 +1132,11 @@ extension Git {
   }
 
   /// Both the index and the files on disk must match the commit before unattended cleanup.
-  private static func worktreeMatchesHead(_ path: String, head: String) throws(GitError) -> Bool {
+  static func worktreeMatchesHead(_ path: String, head: String) throws(GitError) -> Bool {
     let headTree = try checked(g(path, ["rev-parse", "--verify", "\(head)^{tree}"]))
     let index = try checked(g(path, ["-c", "core.hooksPath=/dev/null", "write-tree"]))
-    guard index == headTree else { return false }
-    return try workingTreeForRemoval(path, headTree: headTree) == headTree
+    let working = try workingTreeForRemoval(path, headTree: headTree)
+    return index == headTree && working == headTree
   }
 
   /// Undo a checkout acquired for an abandoned spawn. Even a checkout hook can leave
