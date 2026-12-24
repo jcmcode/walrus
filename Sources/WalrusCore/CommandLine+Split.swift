@@ -50,6 +50,28 @@ extension CommandLine {
     return args
   }
 
+  /// Where the first word of a command line ends, by `split`'s quoting rules, so options can
+  /// be inserted after an executable whose quoted path has spaces.
+  static func firstWordEnd(_ s: String) -> String.Index {
+    var quote: Character?
+    var escape = false
+    var started = false
+    for i in s.indices {
+      let c = s[i]
+      if escape {
+        escape = false
+      } else if let q = quote {
+        if c == q { quote = nil } else if c == "\\", q == "\"" { escape = true }
+      } else if c == " " || c == "\t" || c == "\n" {
+        if started { return i }
+      } else {
+        started = true
+        if c == "\\" { escape = true } else if c == "'" || c == "\"" { quote = c }
+      }
+    }
+    return s.endIndex
+  }
+
   /// Join args into a command line, single-quoting any that need it.
   public static func join(_ args: [String]) -> String {
     args.map(quoteArg).joined(separator: " ")

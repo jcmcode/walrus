@@ -266,9 +266,11 @@ func cursorLookupTests(_ t: T) throws {
     model = opt("model", "model", "a", ["a", "b", "c"])
     a = [opt("effort", "thought_level", "low", ["low", "high"]), opt("fast", "model_config", "false", ["false", "true"])]
     b = [opt("thinking", "thought_level", "true", ["false", "true"])]
+    # Cursor opens no session in a new folder unless it is told to trust it.
+    assert sys.argv[1] == "--trust"
     for line in sys.stdin:
         m = json.loads(line)
-        open(sys.argv[1], "a").write(m["method"] + "\n")
+        open(sys.argv[2], "a").write(m["method"] + "\n")
         r = {"jsonrpc": "2.0", "id": m.get("id")}
         if m["method"] == "initialize": r["result"] = {"protocolVersion": 1, "agentCapabilities": {}}
         elif m["method"] == "session/new": r["result"] = {"sessionId": "s", "configOptions": [model] + a}

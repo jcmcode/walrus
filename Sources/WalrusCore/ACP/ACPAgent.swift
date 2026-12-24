@@ -180,6 +180,38 @@ public final class ACPAgent {
     spec.command.contains { ($0 as NSString).lastPathComponent == "cursor-agent" }
   }
 
+  /// Cursor refuses `session/new` in a folder it doesn't trust ("Workspace Trust Required"),
+  /// and every new worktree is such a folder. Its own prompt can't be answered over ACP, so
+  /// starting Cursor somewhere counts as trusting it. Cursor remembers the folder for good.
+  /// `arguments` are the spec's, without the executable. Only for a real launch in the
+  /// thread's folder: `resolve` also serves checks that run elsewhere.
+  nonisolated package static func trustingWorkspace(_ spec: AgentSpec, arguments: [String]) -> [String] {
+    guard let cli = spec.command.firstIndex(where: { ($0 as NSString).lastPathComponent == "cursor-agent" }),
+      cli <= arguments.count, !trustsWorkspace(arguments[cli...])
+    else { return arguments }
+    var out = arguments
+    // `arguments` starts one past the executable, so this is right after `cursor-agent`,
+    // also when it runs through a wrapper such as `env`.
+    out.insert("--trust", at: cli)
+    return out
+  }
+
+  /// The same for Terminal UI's command line, whose executable is its first word.
+  nonisolated package static func trustingWorkspace(tuiCommand: String) -> String {
+    let words = CommandLine.split(tuiCommand)
+    guard let exe = words.first, (exe as NSString).lastPathComponent == "cursor-agent",
+      !trustsWorkspace(words.dropFirst())
+    else { return tuiCommand }
+    let end = CommandLine.firstWordEnd(tuiCommand)
+    return tuiCommand[..<end] + " --trust" + tuiCommand[end...]
+  }
+
+  /// Whether Cursor's own arguments already make it trust the folder. Words after `--` are
+  /// the prompt, and a wrapper's options come before `cursor-agent`, so neither counts.
+  private nonisolated static func trustsWorkspace(_ arguments: ArraySlice<String>) -> Bool {
+    arguments.prefix { $0 != "--" }.contains { ["--trust", "--yolo", "--force", "-f"].contains($0) }
+  }
+
   /// What each of Cursor's models has, by model id, without selecting any (Cursor saves a
   /// selected model as the user's default). Its own extension: nil when it isn't there.
   func cursorModelSettings() async -> [String: [SessionSetting]]? {
@@ -204,7 +236,8 @@ public final class ACPAgent {
       var (env, installedClaude) = Self.launchSetup(for: spec, executable: exe)
       // Whatever the agent `open`s from its commands stays in the background.
       AgentShims.apply(to: &env)
-      return (RPCConnection(executable: exe, arguments: args, environment: env, cwd: cwd), installedClaude)
+      let arguments = Self.trustingWorkspace(spec, arguments: args)
+      return (RPCConnection(executable: exe, arguments: arguments, environment: env, cwd: cwd), installedClaude)
     }.value
     sessionMeta = installed ? Self.claudeStdinDelivery : nil
     guard !stopped, !Task.isCancelled else { throw CancellationError() }
