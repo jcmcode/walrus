@@ -55,9 +55,11 @@ struct WorktreePutBack {
     let same = unchangedOnDisk(changes)
     changes.removeAll { same.contains($0.name) }
 
-    // All old versions first. A folder has to be empty before a file can take its name.
+    // All old versions first. A folder has to be empty before a file can take its name. What
+    // only goes comes before what is replaced: it can be the same file in another case, and
+    // its folder has to go with it.
     let kept = keptSpellings(changes)
-    for change in changes where !(change.old == "160000" && change.isSubmodule) && !kept.contains(change.name) {
+    for change in changes.filter({ $0.new == "000000" }) + changes.filter({ $0.new != "000000" }) where !(change.old == "160000" && change.isSubmodule) && !kept.contains(change.name) {
       clear(change)
     }
     var files = [Change]()

@@ -759,7 +759,7 @@ extension Git {
           result.restoreFailed = true
           result.savedCommit = work
         }
-      } else if !restored { _ = extras.respell(at: path) }
+      } else { _ = extras.respell(at: path) }
       // Never a branch someone has since checked out or turned into a symbolic ref.
       if confirmed, !extras.retainsHistory, let recovery, !worktrees(main).contains(where: { $0.branch == recovery }),
         !g(main, ["symbolic-ref", "--quiet", "refs/heads/\(recovery)"]).ok,

@@ -2,6 +2,7 @@ import Foundation
 import WalrusCore
 
 private let fm = FileManager.default
+private let everyCase = ProcessInfo.processInfo.environment["WALRUS_REMOVAL_STRESS"] == "1"
 
 /// Everything someone can see of a checkout: each file's kind, permissions and bytes, what is
 /// staged, and what `git status` says. Git doesn't keep empty folders, so neither does this.
@@ -129,6 +130,7 @@ private let swaps: [(String, (Tree) throws -> Void)] = [
   ("case of a file", { try fm.moveItem(atPath: $0.path + "/Case.txt", toPath: $0.path + "/case.txt") }),
   ("case of a folder", { try fm.moveItem(atPath: $0.path + "/Folder", toPath: $0.path + "/folder") }),
   ("case with git mv", { try $0.git("mv", "Case.txt", "case.txt"); try $0.git("mv", "Folder/Inner.txt", "Folder/INNER.txt") }),
+  ("case of a folder with git mv", { try $0.git("mv", "Folder", "renaming"); try $0.git("mv", "renaming", "FOLDER"); try $0.put("FOLDER/new", "new\n") }),
   ("case with git mv, then edited", { try $0.git("mv", "Case.txt", "case.txt"); try $0.put("case.txt", "edited\n") }),
   ("submodules", { tree in
     // Removal refuses one with files in it, so these are only the entries Git keeps.
@@ -186,8 +188,10 @@ func recreateMatrixTests(_ t: T) throws {
       try tree.put("untouched", "edited after\n")
     }),
   ]
-  for (name, change) in swaps {
-    for (how, before, after) in stagings {
+  for (i, (name, change)) in swaps.enumerated() {
+    // Each on its own and each among other work is some minutes of Git. By default the second,
+    // and one of the others in turn.
+    for (j, (how, before, after)) in stagings.enumerated() where everyCase || how == "mixed" || j == [0, 1, 3][i % 3] {
       try matrixRepo { repo, tree in
         try before(tree)
         try change(tree)
@@ -205,6 +209,25 @@ func recreateMatrixTests(_ t: T) throws {
   }
 }
 
+/// Cut off before or after the files are back, which recovery then finishes.
+func recreateCutMatrixTests(_ t: T) throws {
+  for name in ["case of a file", "case of a folder", "case of a folder with git mv", "folder to file", "folder to link", "file to folder", "moved into each other", "line endings", "attributes changed too", "submodules"] {
+    for step in ["added", "written", "restored"] {
+      try matrixRepo { repo, tree in
+        try swaps.first { $0.0 == name }!.1(tree)
+        let want = look(tree.path), nonce = UUID().uuidString
+        _ = try Git.removeWorktreeKeepingThreads(path: tree.path).get()
+        write(repo + "/.git", "removal-test", nonce)
+        _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recreate-" + step])
+        let said = Git.recoverWorktreeRemovals()
+        let now = look(tree.path)
+        t.expect(now == want, "\(name), \(step): \(differences(want, now)) \(said)")
+        t.expect(!Git.removalPending(tree.path) && Git.recoverWorktreeRemovals().isEmpty, "\(name), \(step)")
+      }
+    }
+  }
+}
+
 /// Several of the changes above in one checkout, some staged on the way.
 func recreateMixTests(_ t: T) throws {
   var seed: UInt64 = 20261224
@@ -212,7 +235,7 @@ func recreateMixTests(_ t: T) throws {
     seed = seed &* 6364136223846793005 &+ 1442695040888963407
     return Int((seed >> 33) % UInt64(below))
   }
-  for round in 0..<60 {
+  for round in 0..<(everyCase ? 60 : 15) {
     try matrixRepo { repo, tree in
       var done = [String]()
       for _ in 0..<(2 + random(5)) {

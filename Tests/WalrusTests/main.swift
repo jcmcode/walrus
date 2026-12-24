@@ -55,6 +55,7 @@ runSuites([
   ("removal-blocked", blockedRecoveryTests),
   ("removal-recreate.early", earlyWriteTests),
   ("removal-recreate.matrix", recreateMatrixTests),
+  ("removal-recreate.cut-matrix", recreateCutMatrixTests),
   ("removal-recreate.mix", recreateMixTests),
   ("removal-recreate.obstacle", recreateObstacleTests),
   ("removal-recreate.slow", slowHookTests),
