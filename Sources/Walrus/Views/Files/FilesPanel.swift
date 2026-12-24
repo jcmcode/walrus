@@ -188,7 +188,8 @@ struct FilesPanel: View {
               open($0.path, line: $0.line)
             }
           )
-        } else if let request = fileSearch {
+        } else if !state.query.trimmingCharacters(in: .whitespaces).isEmpty {
+          let request = fileSearch
           let matches = searchResults.matches(for: request)
           if matches.isEmpty {
             Text(request == searchResults.request ? "No matching files" : "Searching…")

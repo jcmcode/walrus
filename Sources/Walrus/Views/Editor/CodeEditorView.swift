@@ -228,8 +228,13 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   }
 
   private func configure() {
-    text.configurePlainText(in: scroll)
+    scroll.hasVerticalScroller = true
+    scroll.scrollerStyle = .overlay
+    scroll.autohidesScrollers = true
+    scroll.drawsBackground = true
+    scroll.documentView = text
     scroll.onTile = { [weak self] in self?.ask.placeSoon() }
+    text.configurePlainTextFlags()
     text.textContainerInset = NSSize(width: 4, height: 8)
     text.onZoom = { [weak self] in self?.doc?.editorActions?.zoom($0) }
     text.isAutomaticTextCompletionEnabled = false

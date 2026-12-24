@@ -1572,10 +1572,22 @@ struct ScratchEditorView: View {
 
   @ViewBuilder private var controls: some View {
     if (doc.isMarkdown || doc.isCSV) && doc.loadError == nil {
-      EditorModePicker(
-        modes: EditorMode.allCases, selection: mode, height: 18, iconWidth: 22,
-        symbol: \.symbol, help: { $0.help + " (⇧⌘P)" }
-      ) { mode = $0 }
+      HStack(spacing: 2) {
+        ForEach(EditorMode.allCases, id: \.self) { m in
+          Button { mode = m } label: {
+            Image(systemName: m.symbol)
+              .font(.system(size: 10, weight: .medium))
+              .foregroundStyle(mode == m ? Theme.text : Theme.textMuted)
+              .frame(width: 22, height: 18)
+              .background(mode == m ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help(m.help + " (⇧⌘P)")
+        }
+      }
+      .padding(2)
+      .outlined(Theme.bg, radius: Theme.corner(5))
     }
     Menu {
       Button("Save As…") { saveAs() }
@@ -1596,7 +1608,11 @@ struct ScratchEditorView: View {
 
   @ViewBuilder private var content: some View {
     if let error = doc.loadError {
-      DocumentNotice(error)
+      VStack(spacing: 6) {
+        Image(systemName: "exclamationmark.triangle").font(.system(size: 18)).foregroundStyle(Theme.textMuted)
+        Text(error).font(Theme.ui(12.5)).foregroundStyle(Theme.textMuted)
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else if !doc.loaded {
       // The file is read off the main thread; typing before it arrives would be overwritten.
       Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1786,13 +1802,8 @@ class ScratchTextView: NSTextView {
     return true
   }
 
-  /// Shared scroll and plain-text flags for both the note editor and `CodeEditorHost`.
-  func configurePlainText(in scroll: NSScrollView) {
-    scroll.hasVerticalScroller = true
-    scroll.drawsBackground = true
-    scroll.scrollerStyle = .overlay
-    scroll.autohidesScrollers = true
-    scroll.documentView = self
+  /// Shared plain-text flags for both the note editor and `CodeEditorHost`.
+  func configurePlainTextFlags() {
     minSize = .zero
     maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
     isVerticallyResizable = true
@@ -1820,8 +1831,8 @@ class ScratchTextView: NSTextView {
     return text
   }
 
-  func clearUndo() {
-    if let storage = textStorage { undoManager?.removeAllActions(withTarget: storage) }
+  func clearUndo(storage: Bool = true) {
+    if storage, let textStorage { undoManager?.removeAllActions(withTarget: textStorage) }
     undoManager?.removeAllActions(withTarget: self)
   }
 
@@ -1868,12 +1879,20 @@ struct PlainTextEditor: NSViewRepresentable {
 
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = NSScrollView()
+    scroll.hasVerticalScroller = true
+    scroll.drawsBackground = true
+    scroll.scrollerStyle = .overlay
+    scroll.autohidesScrollers = true
     let tv = ScratchTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
     tv.paneID = paneID
-    tv.configurePlainText(in: scroll)
+    tv.minSize = .zero
+    tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+    tv.isVerticallyResizable = true
     tv.isHorizontallyResizable = false
     tv.autoresizingMask = [.width]
     tv.textContainer?.widthTracksTextView = true
+    scroll.documentView = tv
+    tv.configurePlainTextFlags()
     tv.onZoom = onZoom
     context.coordinator.settings = settings
     context.coordinator.fontName = fontName
@@ -1943,7 +1962,7 @@ struct PlainTextEditor: NSViewRepresentable {
       context.coordinator.restyle(tv)
       let len = (text as NSString).length
       tv.setSelectedRange(NSRange(location: min(selection.location, len), length: 0))
-      if reloaded { tv.clearUndo() }
+      tv.clearUndo(storage: reloaded)
     }
     context.coordinator.apply(jump: lineJump, to: tv, follows: followsJumps)
   }

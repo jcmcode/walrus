@@ -146,7 +146,7 @@ private struct ChatSwitcherTab: View {
   }
 }
 
-struct TabCloseButton: View {
+private struct TabCloseButton: View {
   let label: String
   var help = "Close"
   let action: () -> Void
