@@ -36,7 +36,11 @@ final class SkillEvents {
 @MainActor @Observable final class ProjectSkills {
   let store: SkillStore?
   var rows = [UUID: [SkillRow]]()
-  var error: String?
+  /// From the last thing the user confirmed. No scan can answer for it, so only the next
+  /// change replaces it.
+  private var changeError: String?
+  private var scanError: String?
+  var error: String? { changeError ?? scanError }
   var warnings = [UUID: String]()
   var previewOpen = false
   var busy = false
@@ -107,8 +111,8 @@ final class SkillEvents {
         self.scanning = false
         switch result {
         // Rows read before a change would show the old choice again until the next scan.
-        case .success(let rows): if !self.outdated { self.rows = rows; self.error = nil }
-        case .failure(let error): self.error = error.localizedDescription
+        case .success(let rows): if !self.outdated { self.rows = rows; self.scanError = nil }
+        case .failure(let error): self.scanError = error.localizedDescription
         }
         self.settle()
       }
@@ -119,6 +123,7 @@ final class SkillEvents {
     guard let store, model != nil else { return }
     changing += 1
     busy = true
+    changeError = nil
     work.change { [weak self] in
       let result = Result { try change(store) }
       DispatchQueue.main.async { [weak self] in
@@ -126,7 +131,7 @@ final class SkillEvents {
         self.changing -= 1
         switch result {
         case .success: self.outdated = true; self.pending = true
-        case .failure(let error): self.error = error.localizedDescription
+        case .failure(let error): self.changeError = error.localizedDescription
         }
         self.settle()
       }

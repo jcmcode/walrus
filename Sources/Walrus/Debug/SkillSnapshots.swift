@@ -136,6 +136,10 @@ import WalrusCore
       let result = "Skills removal kept when quitting during a scan"
       if scanning && saved && skills.busy && took < 1 { print("PASS " + result) }
       else { Snapshots.record("FAIL \(result): scanning \(scanning), saved \(saved), \(took)s") }
+      // The scan still held up here knows nothing about a change that fails meanwhile.
+      skills.perform { _ in throw SkillProblem("The copy changed.") }
+      _ = wait(5) { skills.error != nil }
+      let duringScan = skills.busy
       try? fm.removeItem(at: repo.appendingPathComponent(".git/config"))
       _ = wait(20) {
         let fd = open(pipe.path, O_WRONLY | O_NONBLOCK)
@@ -145,6 +149,11 @@ import WalrusCore
       if skills.rows[project.id]?.contains(where: { $0.source == nil }) == true || skills.busy {
         Snapshots.record("FAIL Skills list after the removal")
       } else { print("PASS Skills list after the removal") }
+      let kept = skills.error == "The copy changed."
+      skills.perform { _ in }
+      _ = wait(20) { !skills.busy }
+      if duringScan && kept && skills.error == nil { print("PASS Skills error kept until the next change") }
+      else { Snapshots.record("FAIL Skills error: during a scan \(duringScan), kept \(kept), then \(skills.error ?? "none")") }
     } catch { Snapshots.record("FAIL Skills quit check: \(error.localizedDescription)") }
   }
 }
