@@ -718,6 +718,25 @@ func browserLogTests(_ t: T) throws {
   routine.append((1...700).map { .message(BrowserConsoleEntry(id: $0, date: start, level: "log", text: "")) })
   t.eq([routine.messages.first?.id, routine.messages.last?.id], [201, 700])
 
+  // What is missing is remembered for each list, until that list is cleared or another page opens.
+  var noisy = book
+  noisy.missed(requests: false)
+  t.eq(BrowserLogFilter.allCases.map(noisy.isIncomplete), [true, true, false])
+  var cleared = noisy
+  cleared.clear(.network)
+  t.expect(cleared.missedMessages)
+  cleared.removeNewestMessages(3)
+  t.expect(!cleared.missedMessages, "browser_console with clear emptied the list")
+  noisy.missed(requests: true)
+  noisy.clear(.all)
+  t.eq([noisy.missedMessages, noisy.missedRequests], [false, true])
+  noisy.clear(.network)
+  t.expect(!noisy.missedRequests)
+  noisy.missed(requests: true)
+  noisy.missed(requests: false)
+  noisy.startPage()
+  t.expect(!noisy.isIncomplete(.all))
+
   // The agent is told whose words these are, and when some are missing.
   let partial = BrowserReply.console([("boom", true)], clearing: false, incomplete: true).reply.text
   t.expect(partial.hasPrefix("From the page: 1 message, 1 error:\n(The page sent too many at once"), partial)

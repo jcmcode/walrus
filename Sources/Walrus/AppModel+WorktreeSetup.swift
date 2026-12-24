@@ -256,7 +256,7 @@ extension AppModel {
   func insertElement(of page: BrowserPage, at point: CGPoint) {
     let thread = page.thread.id
     Task {
-      guard let picked = await page.pick(at: point) else { return NSSound.beep() }
+      guard let picked = await page.pick(at: point) else { return page.pickFailed() }
       if let file = picked.screenshot {
         attach(await Task.detached(priority: .userInitiated) { AttachmentStaging.attachments(for: [file]) }.value, to: thread)
       }
