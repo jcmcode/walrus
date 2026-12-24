@@ -28,6 +28,9 @@ package struct SkillImport: Sendable {
       && !name.contains("--") && name.utf8.allSatisfy { $0 == 45 || (48...57).contains($0) || (97...122).contains($0) }
   }
 
+  package private(set) var sourceFolder: String?
+  package private(set) var skipped: [String] = []
+  package var choice: String { sourceFolder.map { name + " — " + $0 } ?? name }
   package private(set) var suggestion: String?
   private var fixName = false
   private var fixSummary = false
@@ -66,23 +69,39 @@ package struct SkillImport: Sendable {
       throw SkillProblem("Choose the folder containing SKILL.md, without unrelated files beside the folder.")
     }
     var total = 0, count = 0
-    return try paths.map { path in
+    var skipped = [String]()
+    var results = [Self]()
+    for path in paths {
       let prefix = String(path.dropLast(8))
-      var nested = SkillFiles()
-      for key in files.entries.keys.sorted() where key.hasPrefix(prefix) {
-        guard let entry = files.entries[key] else { continue }
-        let relative = String(key.dropFirst(prefix.count))
-        if files.links[key] != nil, let data = entry.data { try nested.addLink(relative, data: data) }
-        else { try nested.add(relative, data: entry.data, mode: entry.mode) }
+      let folder = String(prefix.dropLast())
+      let expanded: SkillFiles
+      do {
+        var nested = SkillFiles()
+        for key in files.entries.keys.sorted() where key.hasPrefix(prefix) {
+          guard let entry = files.entries[key] else { continue }
+          let relative = String(key.dropFirst(prefix.count))
+          if files.links[key] != nil, let data = entry.data { try nested.addLink(relative, data: data) }
+          else { try nested.add(relative, data: entry.data, mode: entry.mode) }
+        }
+        expanded = try nested.expanded()
+      } catch {
+        skipped.append(folder + " — " + error.localizedDescription)
+        continue
       }
-      let expanded = try nested.expanded()
       count += expanded.entries.count
       total += expanded.entries.values.reduce(0) { $0 + ($1.data?.count ?? 0) }
       guard count <= SkillFiles.maxCount, total <= SkillFiles.maxSize else {
         throw SkillProblem("These skills are too large to review together. Choose one folder at a time.")
       }
-      return try Self(expanded, suggest: true)
+      do {
+        var candidate = try Self(expanded, suggest: true)
+        candidate.sourceFolder = folder
+        results.append(candidate)
+      } catch { skipped.append(folder + " — " + error.localizedDescription) }
     }
+    guard !results.isEmpty else { throw SkillProblem(skipped.joined(separator: "\n")) }
+    for index in results.indices { results[index].skipped = skipped }
+    return results
   }
 
   init(_ files: SkillFiles, folder: String? = nil, single: Bool = false, suggest: Bool = false) throws {
@@ -102,6 +121,7 @@ package struct SkillImport: Sendable {
     if fixName || fixSummary {
       suggestion = "Review the suggested changes before adding. Names use lowercase letters, numbers and hyphens. Descriptions can have up to 1,024 characters."
     }
+    if !single && name.isEmpty && !fixName { throw SkillProblem("The instructions need a name and description at the top.") }
     guard (single && name.isEmpty || fixName) || (Self.valid(name) && (folder == nil || folder == name)) else {
       throw SkillProblem("Use a name with 1–64 lowercase letters or digits and single hyphens. The library folder must have the same name.")
     }
