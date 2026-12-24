@@ -1698,6 +1698,43 @@ class ScratchTextView: NSTextView {
   /// ⌘+, ⌘- and ⌘0 (nil), where the text's size is the editor's (not a note's).
   var onZoom: ((Double?) -> Void)?
 
+  // MARK: Drop
+
+  /// In the editor, where a file dropped on the text is opened. Left to itself the text view
+  /// types the file's path into the code.
+  weak var fileDrop: EditorDropTarget?
+  /// The drag over the text goes to `fileDrop`. Decided on entry, so AppKit's calls stay paired.
+  private var passesDrag = false
+
+  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    passesDrag = fileDrop?.takes(sender) == true
+    return passesDrag ? fileDrop?.update(sender) ?? [] : super.draggingEntered(sender)
+  }
+
+  override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+    passesDrag ? fileDrop?.update(sender) ?? [] : super.draggingUpdated(sender)
+  }
+
+  override func draggingExited(_ sender: NSDraggingInfo?) {
+    if passesDrag { fileDrop?.exit(from: .text) } else { super.draggingExited(sender) }
+  }
+
+  override func draggingEnded(_ sender: NSDraggingInfo) {
+    if passesDrag { passesDrag = false } else { super.draggingEnded(sender) }
+  }
+
+  override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    passesDrag || super.prepareForDragOperation(sender)
+  }
+
+  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    passesDrag ? fileDrop?.perform(sender) ?? false : super.performDragOperation(sender)
+  }
+
+  override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+    if !passesDrag { super.concludeDragOperation(sender) }
+  }
+
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     if let onZoom, window?.firstResponder === self, event.type == .keyDown {
       let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
@@ -1876,6 +1913,7 @@ struct PlainTextEditor: NSViewRepresentable {
   /// Settings > Editor's font and spacing, for a file in the editor. A note keeps its own.
   var settings: EditorSettings? = nil
   var onZoom: ((Double?) -> Void)? = nil
+  @Environment(\.editorDropTarget) private var dropTarget
 
   func makeCoordinator() -> Coordinator { Coordinator(text: $text, styling: markdownStyling) }
 
@@ -1896,6 +1934,7 @@ struct PlainTextEditor: NSViewRepresentable {
     scroll.documentView = tv
     tv.configurePlainTextFlags()
     tv.onZoom = onZoom
+    tv.fileDrop = dropTarget
     context.coordinator.settings = settings
     context.coordinator.fontName = fontName
     let look = look
@@ -1923,6 +1962,7 @@ struct PlainTextEditor: NSViewRepresentable {
   func updateNSView(_ scroll: NSScrollView, context: Context) {
     context.coordinator.text = $text
     guard let tv = scroll.documentView as? ScratchTextView else { return }
+    tv.fileDrop = dropTarget
     // Runs under Observation tracking, so reading Theme here re-runs this on a theme switch.
     Self.applyTheme(scroll, tv, context.coordinator)
     // Styled text keeps colors from the theme it was styled in.

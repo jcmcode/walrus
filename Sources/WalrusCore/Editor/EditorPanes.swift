@@ -136,10 +136,14 @@ package struct EditorPanes: Equatable, Sendable {
   @discardableResult
   package mutating func split(_ pane: UUID, _ edge: PaneEdge, showing tab: UUID? = nil) -> UUID? {
     guard canSplit, contents[pane] != nil else { return nil }
+    return add(tab) { root, new in root.splitting(pane, with: new, at: edge) }
+  }
+
+  private mutating func add(_ tab: UUID?, _ place: (WorkspaceNode, WorkspaceNode) -> WorkspaceNode) -> UUID {
     let wasEven = isEven
     let new = Pane(id: UUID(), tabs: tab.map { [$0] } ?? [], selected: tab)
     contents[new.id] = new
-    root = root.splitting(pane, with: .pane(new.id), at: edge)
+    root = place(root, .pane(new.id))
     focused = new.id
     if wasEven { even() }
     return new.id
@@ -148,19 +152,94 @@ package struct EditorPanes: Equatable, Sendable {
   /// Move `tab` to another pane, or with an `edge` to a new one there.
   @discardableResult
   package mutating func move(_ tab: UUID, from: UUID, to: UUID, edge: PaneEdge? = nil) -> Bool {
-    guard contents[from]?.tabs.contains(tab) == true, contents[to] != nil else { return false }
-    var to = to
-    if let edge {
-      // Its only tab beside itself would close the pane it splits off from.
-      guard from != to || contents[from]!.tabs.count > 1, let new = split(to, edge) else { return false }
-      to = new
-    }
-    guard from != to else { return false }
-    if contents[to]!.tabs.contains(tab) == false { contents[to]!.tabs.append(tab) }
-    select(tab, in: to)
-    close(tab, in: from)
-    focused = to
+    guard let next = dropping(tab, from: from, at: edge.map { .edge($0) } ?? .center, of: to) else { return false }
+    self = next
     return true
+  }
+
+  // MARK: Dropping
+
+  /// The panes once `tab` is let go at `zone` of `pane`; the one it lands in is in use. It leaves
+  /// `from`, whose last tab takes that pane along; without `from` it is a file from elsewhere,
+  /// and any tab it has stays. Nil when there would be too many panes or nothing would change.
+  package func dropping(_ tab: UUID, from: UUID? = nil, at zone: PaneDropZone, of pane: UUID) -> EditorPanes? {
+    guard let target = contents[pane], from.map({ contents[$0]?.tabs.contains(tab) == true }) ?? true else { return nil }
+    var next = self
+    switch zone {
+    case .center:
+      if !target.tabs.contains(tab) { next.contents[pane]!.tabs.append(tab) }
+      next.select(tab, in: pane)
+    case .edge(let edge):
+      // Nothing to put it beside.
+      guard !target.tabs.isEmpty || changesPane == pane else { return nil }
+      _ = next.add(tab) { root, new in root.splitting(pane, with: new, at: edge) }
+    case .outer(let edge):
+      let leaving = from.flatMap { contents[$0]!.tabs.count == 1 && changesPane != $0 ? $0 : nil }
+      let share = WorkspaceLayout.outerShare(edge, beside: root, moving: leaving)
+      _ = next.add(tab) { root, new in
+        .split(
+          id: UUID(), axis: edge.axis, fraction: edge.insertsFirst ? share : 1 - share,
+          first: edge.insertsFirst ? new : root, second: edge.insertsFirst ? root : new)
+      }
+    }
+    let landed = next.focused
+    if let from, from != landed {
+      next.close(tab, in: from)
+      next.focused = landed
+    }
+    guard next.count <= Self.limit, from == nil || next.arrangement != arrangement else { return nil }
+    return next
+  }
+
+  /// Where a drag over the editor would land.
+  package struct Landing: Equatable, Sendable {
+    package var pane: UUID
+    package var zone: PaneDropZone
+    /// What the pane it lands in will cover, as the drop leaves the panes.
+    package var frame: CGRect
+  }
+
+  /// Where `tab` (nil for a file that isn't a tab yet) lands when let go at `point` of an editor
+  /// of `size`. A split there is no room for becomes a tab of the pane under the pointer. Nil
+  /// where letting go would change nothing.
+  package func landing(at point: CGPoint, in size: CGSize, header: CGFloat, tab: UUID? = nil, from: UUID? = nil) -> Landing? {
+    let whole = CGRect(origin: .zero, size: size), fits = fit(in: size)
+    let frames = fits ? geometry(in: size).panes.map { ($0.id, $0.frame) } : [(focused, whole)]
+    // The nearest one: an edge between two panes belongs to neither.
+    func distance(_ frame: CGRect) -> CGFloat {
+      hypot(max(frame.minX - point.x, 0, point.x - frame.maxX), max(frame.minY - point.y, 0, point.y - frame.maxY))
+    }
+    guard let (pane, frame) = frames.min(by: { distance($0.1) < distance($1.1) }) else { return nil }
+    let inside = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
+    let zones = [
+      PaneDropZone.zone(at: inside, in: frame.size, header: header, frame: frame, workspace: size, panes: frames.count),
+      PaneDropZone.zone(at: inside, in: frame.size, header: header), .center,
+    ].compactMap { $0 }
+    for zone in zones {
+      guard let next = dropping(tab ?? UUID(), from: from, at: zone, of: pane) else { continue }
+      if zone == .center { return Landing(pane: pane, zone: zone, frame: frame) }
+      guard fits, next.fit(in: size), let landed = next.geometry(in: size).panes.first(where: { $0.id == next.focused })
+      else { continue }
+      return Landing(pane: pane, zone: zone, frame: landed.frame)
+    }
+    return nil
+  }
+
+  /// What the user sees, without the ids and sizes: two that are equal look the same.
+  private indirect enum Arrangement: Equatable {
+    case pane(tabs: [UUID], selected: UUID?, changes: Bool)
+    case split(SplitAxis, Arrangement, Arrangement)
+  }
+
+  private var arrangement: Arrangement {
+    func look(_ node: WorkspaceNode) -> Arrangement {
+      switch node {
+      case .pane(let id):
+        return .pane(tabs: contents[id]?.tabs ?? [], selected: contents[id]?.selected, changes: changesPane == id)
+      case .split(_, let axis, _, let first, let second): return .split(axis, look(first), look(second))
+      }
+    }
+    return look(root)
   }
 
   /// Close a pane and keep its files: those not open in the pane beside it move there.

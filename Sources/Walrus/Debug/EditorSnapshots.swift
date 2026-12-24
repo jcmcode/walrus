@@ -259,7 +259,7 @@ enum EditorSnapshots: SnapshotArea {
     try checkMaximized(tmp: tmp, checkout: checkout, shots: r)
     try checkWindow(tmp: tmp, checkout: checkout)
     try checkFilesSide(tmp: tmp, checkout: checkout)
-    try checkPanes(tmp: tmp, checkout: checkout)
+    try checkPanes(tmp: tmp, checkout: checkout, shots: r)
     try checkSettings(tmp: tmp, checkout: checkout)
 
     // Typing in a long file: the main thread's share of one key, with the panel mounted.
@@ -949,7 +949,7 @@ enum EditorSnapshots: SnapshotArea {
 
   /// Split panes: one file in two of them, moving and closing tabs, where the keyboard goes, a
   /// drag to an edge, too little room, and coming back after a launch.
-  private static func checkPanes(tmp: URL, checkout: URL) throws {
+  private static func checkPanes(tmp: URL, checkout: URL, shots: Snapshots.Renderer) throws {
     func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "panes: " + what) } }
     let file = checkout.appendingPathComponent("Panes.swift")
     let text = (1...200).map { "let row\($0) = \($0)  // number" }.joined(separator: "\n") + "\n"
@@ -1149,6 +1149,108 @@ enum EditorSnapshots: SnapshotArea {
       && dock.panes.current.tabs == [other.id] && dock.panes.ids.last == dock.panes.focused, "to the right edge splits: \(dock.panes.count)")
     _ = settles { other.editor.text.window === window && doc.editor.text.window === window }
     try expect(drag(other, from: dock.panes.focused, to: CGPoint(x: 200, y: area.midY)) && dock.panes.ids == [pane], "back onto the first joins them")
+
+    // A file from the Files list or another app, over the code: opened there, never typed in.
+    // A folder is refused.
+    func dragFile(_ url: URL, own: EditorFileDrag?? = nil, to point: CGPoint, through text: NSView? = nil) -> Bool {
+      let board = NSPasteboard(name: .init("walrus-file-\(UUID().uuidString)"))
+      defer { board.releaseGlobally() }
+      board.clearContents()
+      board.writeObjects([url as NSURL])
+      if let own {
+        let marker = NSPasteboard.PasteboardType(UTType.walrusFile.identifier)
+        board.addTypes([marker], owner: nil)
+        board.setData(Data(), forType: marker)
+        EditorFileDrag.source = own
+      }
+      guard let view = text ?? PaneDragChecks.destination(at: point, in: window, types: board.types ?? []) else { return false }
+      let info = PaneDragChecks.FakeDrag(window: window, location: point, pasteboard: board, source: nil)
+      _ = view.draggingEntered(info)
+      Snapshots.spin(0.05)
+      defer { view.draggingEnded(info) }
+      guard !view.draggingUpdated(info).isEmpty else {
+        view.draggingExited(info)
+        return false
+      }
+      let count = dock.panes
+      let done = view.prepareForDragOperation(info) && view.performDragOperation(info)
+      view.concludeDragOperation(info)
+      return done && settles { dock.panes != count }
+    }
+    _ = settles { other.editor.text.window === window }
+    let texts = dock.docs.map(\.text), json2 = checkout.appendingPathComponent("package.json")
+    let over = CGPoint(x: area.midX, y: 60)
+    // The text view registers late here; on screen it takes the drag before the editor around it.
+    let code = other.editor.text
+    code.updateDragTypeRegistration()
+    try expect(PaneDragChecks.destination(at: over, in: window, types: [.fileURL]) === code, "the code takes the drag first")
+    try expect(dragFile(file, own: EditorFileDrag(url: file, line: 7), to: over) && dock.panes.count == 2
+      && dock.panes.current.selected == doc.id && dock.panes.root.threadIDs.last == dock.panes.focused, "a file onto the bottom splits: \(dock.panes.count)")
+    try expect(settles { doc.editor.text.window === window && doc.caret.lines == 7...7 && window.firstResponder === doc.editor.text }, "at its line, with the keyboard")
+    dock.closeTab(doc.id, in: dock.panes.focused)
+    try expect(settles { other.editor.text.window === window && dock.panes.ids == [pane] }, "closed again")
+    try expect(dragFile(json2, to: CGPoint(x: area.maxX - 40, y: area.midY)) && dock.panes.count == 2, "one from another app too")
+    dock.closeTab(other.id, in: dock.panes.focused)
+    try expect(settles { other.editor.text.window === window && dock.panes.ids == [pane] }, "and closed")
+    try expect(dragFile(file, own: EditorFileDrag(url: file), to: over, through: other.editor.text) && dock.panes.count == 2
+      && dock.panes.current.selected == doc.id, "handed on by the code")
+    dock.closeTab(doc.id, in: dock.panes.focused)
+    try expect(settles { other.editor.text.window === window && dock.panes.ids == [pane] }, "closed once more")
+    try expect(dragFile(json2, to: CGPoint(x: area.maxX - 40, y: area.midY), through: other.editor.text) && dock.panes.count == 2, "from another app, by the code")
+    dock.closeTab(other.id, in: dock.panes.focused)
+    try expect(settles { other.editor.text.window === window && dock.panes.ids == [pane] }, "and closed again")
+    let before2 = dock.panes
+    try expect(!dragFile(checkout, own: .some(nil), to: over, through: other.editor.text) && dock.panes == before2, "nor taken by the code")
+    try expect(!dragFile(checkout, own: .some(nil), to: over) && dock.panes == before2, "a folder is refused")
+    _ = dragFile(checkout, to: over)
+    try expect(dock.panes == before2, "one from another app opens nothing")
+    try expect(dock.docs.map(\.text) == texts && !dock.docs.contains(where: \.isDirty), "no path was typed into the code")
+
+    // A chat let go over the code comes beside it, and the code stays.
+    let beside = ThreadInfo(projectID: project.id, agent: "claude", title: "beside", cwd: checkout.path)
+    m.threads.append(beside)
+    _ = m.session(for: beside, cachedItems: [])
+    /// Holds a drag of `type` over `point`; its destination, unless it refuses.
+    func hold(_ type: UTType, at point: CGPoint) -> (NSView, PaneDragChecks.FakeDrag)? {
+      let type = NSPasteboard.PasteboardType(type.identifier)
+      let board = NSPasteboard(name: .init("walrus-editor-drag-check"))
+      board.clearContents()
+      board.declareTypes([type], owner: nil)
+      board.setData(Data("{}".utf8), forType: type)
+      guard let view = PaneDragChecks.destination(at: point, in: window, types: [type, .init(UTType.data.identifier)]) else { return nil }
+      let info = PaneDragChecks.FakeDrag(window: window, location: point, pasteboard: board, source: nil)
+      _ = view.draggingEntered(info)
+      return view.draggingUpdated(info).isEmpty ? nil : (view, info)
+    }
+    func picture(_ name: String) throws {
+      Snapshots.spin(0.1)
+      if let content = window.contentView, let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+        content.cacheDisplay(in: content.bounds, to: rep)
+        try rep.representation(using: .png, properties: [:])?.write(to: shots.dir.appendingPathComponent("\(name).png"))
+      }
+    }
+    SessionDrag.source = chat.id
+    try expect(hold(.walrusSession, at: over) == nil, "the chat there already is refused")
+    SessionDrag.source = beside.id
+    guard let (view, info) = hold(.walrusSession, at: over) else { throw MarkdownSnapshots.Failure(description: "panes: a chat is refused") }
+    try expect(view.prepareForDragOperation(info) && view.performDragOperation(info) && m.workspace.active == beside.id
+      && m.showingCode && dock.panes == before2, "a chat comes beside the code")
+    m.bringForward(chat.id)
+    SessionDrag.source = beside.id
+    _ = hold(.walrusSession, at: over)
+    try picture("editor-drop-chat")
+
+    // How a drop looks before it is let go: a quarter, and a whole side.
+    dock.split(.trailing)
+    dock.takeKeyboard()
+    try expect(settles { other.editors.count == 2 && other.editors.allSatisfy { $0.text.window === window } }, "two for the pictures")
+    EditorTabDrag.source = EditorTabDrag(tab: dock.panes.pane(pane)!.tabs[0], pane: pane)
+    _ = hold(.walrusEditorTab, at: CGPoint(x: area.maxX - 120, y: 90))
+    try picture("editor-drop-quarter")
+    _ = hold(.walrusEditorTab, at: CGPoint(x: area.maxX - 120, y: 6))
+    try picture("editor-drop-side")
+    dock.closeTab(other.id, in: dock.panes.focused)
+    try expect(settles { other.editor.text.window === window && dock.panes.ids == [pane] }, "one again")
 
     // The chat's edge is neither side's: dragging it leaves the keyboard alone.
     dock.takeKeyboard()
@@ -2080,6 +2182,11 @@ enum EditorSnapshots: SnapshotArea {
           m.closeReader()
           m.showCode()
           shots.shot("layout-empty", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
+          m.toggleMaximizedEditor()
+          m.markdownDock?.split(.trailing)
+          shots.shot("layout-empty-split-maximized", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
+          m.markdownDock.map { $0.dissolvePane($0.panes.focused) }
+          m.toggleMaximizedEditor()
           m.openInCode("README.md", in: chats[0].id)
           m.showDiff = false
           shots.shot("layout-document", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }

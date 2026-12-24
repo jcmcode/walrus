@@ -102,6 +102,7 @@ func editorPanesTests(_ t: T) throws {
   t.eq(q.changesPane, first)
 
   editorPaneSizeTests(t)
+  editorPaneDropTests(t)
   try editorPaneSavingTests(t)
 }
 
@@ -229,4 +230,62 @@ func editorSettingsTests(_ t: T) throws {
   t.eq(tidy("é 👋🏽  \n|x"), "é 👋🏽\n|x\n")
   t.expect(tidy("a\nb\n|") == nil && tidy("|") == nil && tidy("a |\n", trim: false) == nil, "nothing to do")
   t.eq(tidy("  |"), "|")
+}
+
+/// Dragging a tab or a file over the panes: where it lands is what the preview shows.
+private func editorPaneDropTests(_ t: T) {
+  let a = UUID(), b = UUID(), c = UUID(), file = UUID()
+  let size = CGSize(width: 1200, height: 800)
+  func land(_ p: EditorPanes, _ x: CGFloat, _ y: CGFloat, tab: UUID? = nil, from: UUID? = nil, in size: CGSize = size) -> EditorPanes.Landing? {
+    p.landing(at: CGPoint(x: x, y: y), in: size, header: 29, tab: tab, from: from)
+  }
+  var p = EditorPanes()
+  let left = p.focused
+  // An empty editor has nothing to split.
+  t.eq(land(p, 1190, 400)?.zone, .center)
+  p.open(a)
+  p.open(b)
+  t.eq(land(p, 1190, 400)?.zone, .edge(.trailing))
+  t.eq(land(p, 600, 790)?.zone, .edge(.bottom))
+  t.eq(land(p, 600, 400)?.zone, .center)
+  t.eq(land(p, 1190, 10)?.zone, .center)  // the tab bar
+  let half = land(p, 1190, 400)!.frame
+  t.expect(abs(half.width - 600) < 5 && half.maxX == 1200 && half.height == 800, "\(half)")
+  t.eq(land(p, 1190, 400, in: CGSize(width: 480, height: 800))?.zone, .center)  // no room beside: a tab
+
+  // A file opens there; the tabs it already has stay.
+  p = p.dropping(a, at: .edge(.trailing), of: left)!
+  let right = p.focused
+  t.eq(p.pane(left)?.tabs, [a, b])
+  t.eq(p.pane(right)?.tabs, [a])
+  // Quarters, and the whole side at the very edge.
+  let quarter = land(p, 1100, 700)!
+  t.eq(quarter.zone, .edge(.bottom))
+  t.expect(quarter.frame.minX > 590 && quarter.frame.minY > 390, "\(quarter)")
+  let row = land(p, 900, 795)!
+  t.eq(row.zone, .outer(.bottom))
+  t.expect(row.frame.width == 1200 && row.frame.minY > 390, "\(row)")
+  let below = p.dropping(file, at: row.zone, of: row.pane)!
+  if case .split(_, .vertical, _, let top, .pane(let id)) = below.root {
+    t.eq(top.threadIDs, [left, right])
+    t.eq(id, below.focused)
+  } else { t.expect(false, "not a full-width row") }
+  t.expect(land(p, 601, 400) != nil, "the edge between panes is no dead spot")
+
+  // A tab leaves its pane. The only tab of one takes it along, even with four panes there.
+  t.expect(land(p, 1190, 400, tab: a, from: right) == nil, "already on that side")
+  t.expect(land(p, 900, 400, tab: a, from: right) == nil, "already there")
+  t.eq(p.dropping(a, from: right, at: .outer(.bottom), of: right)?.count, 2)
+  t.expect(p.dropping(a, from: right, at: .edge(.trailing), of: left) == nil, "looks the same")
+  t.eq(p.dropping(a, from: right, at: .edge(.leading), of: left)?.panes.map(\.tabs), [[a], [a, b]])
+  var four = below
+  four.split(four.focused, .trailing, showing: c)
+  t.eq(four.count, 4)
+  t.expect(four.dropping(UUID(), at: .edge(.top), of: left) == nil, "four at most")
+  t.eq(land(four, 20, 200)?.zone, .center)
+  let moved = four.dropping(c, from: four.focused, at: .edge(.top), of: left)
+  t.eq(moved?.count, 4)
+  t.eq(moved?.current.tabs, [c])
+  // Back into one.
+  t.eq(p.dropping(a, from: right, at: .center, of: left)?.ids, [left])
 }

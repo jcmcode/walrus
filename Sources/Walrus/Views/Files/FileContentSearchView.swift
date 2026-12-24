@@ -102,11 +102,17 @@ struct ContentHitList: View {
   let results: FileContentSearch.Results?
   let isSelected: (FileContentSearch.Hit) -> Bool
   let onSelect: (FileContentSearch.Hit) -> Void
+  /// The file behind a row that is dragged, and what the editor opens for it.
+  let url: (FileContentSearch.Hit) -> URL?
+  let opens: (FileContentSearch.Hit) -> EditorFileDrag
 
   var body: some View {
     if let results {
       ForEach(results.hits, id: \.self) { hit in
         ContentHitRow(hit: hit, selected: isSelected(hit)) { onSelect(hit) }
+          .fileDragSource(
+            name: "\((hit.path as NSString).lastPathComponent):\(hit.line)", symbol: FileIcon.symbol(for: hit.path),
+            opens: opens(hit)) { url(hit) }
       }
       if let note = Self.note(results) {
         Text(note)

@@ -92,6 +92,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>UTTypeIdentifier</key><string>dev.jcmcode.walrus.editor-tab</string>
     <key>UTTypeConformsTo</key><array><string>public.data</string></array>
     <key>UTTypeDescription</key><string>Walrus editor tab</string>
+  </dict><dict>
+    <key>UTTypeIdentifier</key><string>dev.jcmcode.walrus.file</string>
+    <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+    <key>UTTypeDescription</key><string>Walrus file</string>
   </dict></array>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 </dict></plist>
