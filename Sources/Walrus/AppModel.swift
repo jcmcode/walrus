@@ -265,6 +265,7 @@ final class AppModel {
   var selection: UUID? {
     get { workspace.active }
     set {
+      quietPane = nil
       if newValue != nil { leaveBoards() }  // Picking a session returns to the workspace.
       guard let id = newValue, let projectID = paneProject(id),
         projects.contains(where: { $0.id == projectID })
@@ -283,6 +284,22 @@ final class AppModel {
       persist()
     }
   }
+  /// A chat about to be mounted that must not take the keyboard, as its composer otherwise
+  /// does: the user sent it something from the code and is still there.
+  @ObservationIgnored var quietPane: UUID?
+
+  /// Bring a chat in front, like picking it, but leave the keyboard where it is.
+  func showQuietly(_ id: UUID) {
+    guard let project = paneProject(id), projects.contains(where: { $0.id == project }) else { return }
+    if id != workspace.active || project != spaces.active {
+      // Behind a board nothing is mounted now, and by then the user has come to the chat.
+      if showingWorkspace, project != spaces.active || !workspace.threadIDs.contains(id) { quietPane = id }
+      spaces.open(id, in: project, replacing: navigationTarget(in: project))
+      persist()
+    }
+    revealPanes()
+  }
+
   /// The visible pane whose group a newly opened pane replaces in `project`: the active pane
   /// when it is a chat or a chat's companion, else (a standalone terminal, note or browser) the
   /// chat the user was most recently in, so a project terminal stays beside the chats it serves.
@@ -305,6 +322,7 @@ final class AppModel {
   }
   func focusComposer(_ id: UUID) {
     guard !codeHidesPanes else { return }  // see `revealPanes`
+    if quietPane == id { quietPane = nil }
     releaseMarkdownFocus()
     composerFocus = ComposerFocusRequest(thread: id)
   }

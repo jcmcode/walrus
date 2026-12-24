@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// A code file in the editor panel: the text, "Ask Agent" when it is open, and a status bar.
+/// A code file in the editor panel: the text, with "Ask Agent" over it when open, and a status bar.
 struct CodeEditorPane: View {
   let doc: MarkdownDocument
   let dock: MarkdownDock
@@ -13,11 +13,8 @@ struct CodeEditorPane: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      CodeEditorView(doc: doc, focus: dock.focused, focusRequests: dock.focusRequests, wraps: wraps)
+      CodeEditorView(doc: doc, focus: dock.focused, focusRequests: dock.focusRequests, wraps: wraps, closeAsk: close)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-      if doc.asking {
-        EditorAskPanel(doc: doc) { close() }
-      }
       Hairline()
       statusBar
     }
@@ -50,6 +47,7 @@ struct CodeEditorPane: View {
 
   private func close() {
     doc.asking = false
+    doc.askError = nil
     dock.focused = true
     doc.editor.takeKeyboard()
   }
@@ -153,172 +151,6 @@ private struct GoToLine: View {
       .onSubmit { go(Int(line.trimmingCharacters(in: .whitespaces))) }
       .padding(10)
       .onAppear { focused = true }
-  }
-}
-
-/// "What should the agent do with these lines?", docked under the text so the code being
-/// asked about stays in view.
-struct EditorAskPanel: View {
-  @Environment(AppModel.self) private var model
-  @Bindable var doc: MarkdownDocument
-  let close: () -> Void
-  /// Found once per opening and after a chat change: it looks at every chat's folder.
-  @State private var chats: [ThreadInfo] = []
-  /// The user's own pick; without one the first chat, so it follows the pane in front.
-  @State private var picked: AppModel.EditorAskTarget?
-  @State private var outcome: AppModel.EditorAskOutcome?
-  @State private var working = false
-  @FocusState private var focused: Bool
-
-  private var target: AppModel.EditorAskTarget? {
-    if let picked {
-      if case .chat(let id) = picked, !chats.contains(where: { $0.id == id }) {} else { return picked }
-    }
-    return chats.first.map { .chat($0.id) } ?? model.availableAgents.first.map { .newChat(agent: $0.id) }
-  }
-
-  /// That chat's message box already holds something, so this joins it instead of being sent.
-  private var joinsDraft: Bool {
-    guard case .chat(let id)? = target else { return false }
-    return model.drafts[id]?.isEmpty == false || model.draftAttachments[id]?.isEmpty == false
-  }
-
-  private var reference: String {
-    guard doc.caret.selected else { return doc.title }
-    return EditorSelection.reference(doc.title, doc.caret.lines)
-  }
-
-  var body: some View {
-    let ready = !doc.askText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && target != nil && !working
-    VStack(alignment: .leading, spacing: 8) {
-      Hairline()
-      HStack(spacing: 6) {
-        HStack(spacing: 4) {
-          Image(systemName: doc.caret.selected ? "text.line.first.and.arrowtriangle.forward" : "doc.text")
-            .font(.system(size: 9.5))
-          Text(verbatim: reference).font(Theme.mono(10.5, .medium)).lineLimit(1).truncationMode(.head)
-        }
-        .foregroundStyle(Theme.accent)
-        .padding(.horizontal, 7).padding(.vertical, 3)
-        .background(Theme.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: Theme.radius))
-        Image(systemName: "arrow.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textFaint)
-        targetMenu
-        Spacer(minLength: 0)
-        Button(action: close) {
-          Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.textMuted)
-            .frame(width: 18, height: 18).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).help("Close (Esc)").accessibilityLabel("Close")
-      }
-      HStack(alignment: .bottom, spacing: 8) {
-        TextField(
-          doc.caret.selected ? "What should the agent do with these lines?" : "What should the agent do with this file?",
-          text: $doc.askText, axis: .vertical)
-          .textFieldStyle(.plain)
-          .font(Theme.ui(12.5)).foregroundStyle(Theme.text)
-          .lineLimit(1...6)
-          .focused($focused)
-          .onSubmit { if ready { hand(send: !joinsDraft) } }
-          .padding(.horizontal, 9).padding(.vertical, 6)
-          .outlined(Theme.raised, stroke: focused ? Theme.accent : Theme.border, radius: Theme.radius)
-        if !joinsDraft {
-          Button("Add to Chat") { hand(send: false) }
-            .font(Theme.ui(11.5)).foregroundStyle(Theme.textDim)
-            .buttonStyle(.plain).padding(.vertical, 6)
-            .disabled(target == nil || working)
-            .help("Put it in the message box to finish there. Nothing is sent.")
-        }
-        // What the label said when it was pressed: that draft can be sent during the save.
-        Button { hand(send: !joinsDraft) } label: {
-          Text(joinsDraft ? "Add to Chat" : "Send")
-            .font(Theme.ui(11.5, .semibold))
-            .foregroundStyle(ready ? Theme.onAccent : Theme.textMuted)
-            .padding(.horizontal, 11).padding(.vertical, 6)
-            .background(ready ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-        }
-        .buttonStyle(.plain).disabled(!ready).fixedSize()
-      }
-      if let note { Text(note.text).font(Theme.ui(10.5)).foregroundStyle(note.color).lineLimit(2) }
-    }
-    .padding(.horizontal, 10).padding(.bottom, 9)
-    .background(Theme.panel)
-    .onExitCommand(perform: close)
-    .onAppear {
-      chats = model.editorTargets(doc)
-      focused = true
-    }
-    .onChange(of: doc.askRequests) {
-      chats = model.editorTargets(doc)
-      outcome = nil
-      focused = true
-    }
-    .onChange(of: model.selection) { chats = model.editorTargets(doc) }
-    .onChange(of: doc.url) { chats = model.editorTargets(doc) }
-  }
-
-  private var note: (text: String, color: Color)? {
-    switch outcome {
-    case .sent(let id): return ("Sent to “\(model.threadInfo(for: id)?.title ?? "the chat")”.", Theme.green)
-    case .added(let id): return ("Added to the message box of “\(model.threadInfo(for: id)?.title ?? "the chat")”, not sent.", Theme.textMuted)
-    case .failed(let why): return (why, Theme.red)
-    case nil: break
-    }
-    if target == nil { return ("No agent is available. Turn one on in Settings.", Theme.amber) }
-    if joinsDraft { return ("That chat has an unsent message; this is added to it.", Theme.textMuted) }
-    return doc.isDirty ? ("The file is saved first, so the agent sees what you see.", Theme.textMuted) : nil
-  }
-
-  private var targetMenu: some View {
-    Menu {
-      if !chats.isEmpty {
-        Section("Chats in this checkout") {
-          ForEach(chats.prefix(12)) { chat in
-            Button("\(chat.title) · \(model.config.agent(chat.agent)?.name ?? chat.agent)") { picked = .chat(chat.id) }
-          }
-        }
-      }
-      Section("New chat with") {
-        ForEach(model.availableAgents) { agent in
-          Button(agent.name) { picked = .newChat(agent: agent.id) }
-        }
-      }
-    } label: {
-      Text(targetTitle).font(Theme.ui(11.5, .medium)).lineLimit(1)
-    }
-    .menuStyle(.borderlessButton)
-    .frame(maxWidth: 220, alignment: .leading)
-    .fixedSize(horizontal: false, vertical: true)
-    .help("Which agent gets it")
-  }
-
-  private var targetTitle: String {
-    switch target {
-    case .chat(let id): model.threadInfo(for: id)?.title ?? "Chat"
-    case .newChat(let agent): "New \(model.config.agent(agent)?.name ?? agent) chat"
-    case nil: "No agent"
-    }
-  }
-
-  private func hand(send: Bool) {
-    guard let target, !working else { return }
-    working = true
-    outcome = nil
-    let asked = doc.askText
-    model.askAgent(doc, instruction: asked, target: target, send: send) { result in
-      working = false
-      outcome = result
-      if case .failed = result { return }
-      // Kept until it has arrived somewhere; anything typed since stays.
-      if doc.askText == asked { doc.askText = "" }
-      // The next question goes to the same chat, not to another new one.
-      if case .newChat = target {
-        chats = model.editorTargets(doc)
-        switch result {
-        case .sent(let id), .added(let id): picked = .chat(id)
-        case .failed: break
-        }
-      }
-    }
   }
 }
 

@@ -900,6 +900,9 @@ enum MarkdownPanelHitArea {
 
   static func contains(_ event: NSEvent) -> Bool { view?.contains(event) ?? false }
 
+  /// Snapshot checks only: what a click on the panel's own surface does.
+  static func claimForCheck() { view.map { _ = $0.window?.makeFirstResponder($0) } }
+
   /// `view` belongs to a workspace pane: a chat's composer, a terminal, a note or a web page.
   static func isPane(_ view: NSView) -> Bool {
     if view is ComposerNSTextView || view is WalrusTerminalView { return true }

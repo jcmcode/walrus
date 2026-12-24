@@ -72,7 +72,10 @@ final class CodeTextView: ScratchTextView {
   /// Esc (and F5) ask AppKit's own word list to complete. Esc closes ours, or nothing.
   override func complete(_ sender: Any?) { host?.completion.dismiss() }
   override func cancelOperation(_ sender: Any?) {
-    if host?.completion.shown == true { host?.completion.dismiss() } else { super.cancelOperation(sender) }
+    if host?.completion.shown == true { return host?.completion.dismiss() ?? () }
+    // Picking other lines for a question leaves the keyboard here with the card open.
+    if host?.doc?.asking == true { return host?.ask.dismiss() ?? () }
+    super.cancelOperation(sender)
   }
 
   override func resignFirstResponder() -> Bool {
@@ -141,6 +144,8 @@ final class CodeTextView: ScratchTextView {
   }
 
   override func mouseMoved(with event: NSEvent) {
+    // The card over the text has its own cursors.
+    if host?.ask.covers(event) == true { return host?.hover.moved(to: nil) ?? () }
     super.mouseMoved(with: event)
     host?.hover.moved(to: hovered(by: event))
   }
@@ -173,6 +178,7 @@ final class CodeTextView: ScratchTextView {
   override func mouseDown(with event: NSEvent) {
     host?.completion.dismiss()
     host?.hover.close()
+    host?.ask.codeClicked()
     if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command, let at = character(at: event) {
       window?.makeFirstResponder(self)
       setSelectedRange(NSRange(location: at, length: 0))
@@ -234,10 +240,10 @@ final class CodeTextView: ScratchTextView {
     band.fill()
   }
 
-  /// Beside the last selected line, at the right edge of what is showing.
+  /// Just under the selection, after whatever code is on that line.
   func placeAskButton() {
     let range = selectedRange()
-    guard let host, range.length > 0, host.isSettled,
+    guard let host, range.length > 0, host.isSettled, host.doc?.asking != true,
       case let last = host.index.lines(in: range).upperBound,
       let line = lineFragments(host.index.range(ofLines: last...last), index: host.index)
     else {
@@ -247,9 +253,24 @@ final class CodeTextView: ScratchTextView {
     if askButton.superview !== self { addSubview(askButton) }
     let size = askButton.fittingSize, shown = visibleBounds
     // Below the selection, so it covers neither the selected text nor the line being read.
-    var y = line.maxY + 3
-    if y + size.height > shown.maxY { y = line.minY - size.height - 3 }
-    askButton.frame = NSRect(x: max(0, shown.maxX - size.width - 14), y: y, width: size.width, height: size.height)
+    var y = line.maxY + 3, end = textEnd(ofLine: last + 1, lastRow: false)
+    if y + size.height > shown.maxY {
+      y = max(shown.minY, line.minY - size.height - 3)
+      end = textEnd(ofLine: max(1, last - 1), lastRow: true)
+    }
+    // Near the code, where the pointer is, and not at the far side of a wide window.
+    let x = min(end + 18, shown.maxX - size.width - 14)
+    askButton.frame = NSRect(x: max(shown.minX, x), y: y, width: size.width, height: size.height)
+  }
+
+  /// Where the text of 1-based `line` stops, on its first or last row when it is wrapped.
+  private func textEnd(ofLine line: Int, lastRow: Bool) -> CGFloat {
+    guard let host, let layoutManager, line <= host.index.count,
+      case let range = host.index.range(ofLines: line...line), range.location < host.index.length
+    else { return textContainerOrigin.x }
+    let glyph = layoutManager.glyphIndexForCharacter(at: lastRow ? max(range.location, NSMaxRange(range) - 1) : range.location)
+    guard glyph < layoutManager.numberOfGlyphs else { return textContainerOrigin.x }
+    return layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil).maxX + textContainerOrigin.x
   }
 }
 

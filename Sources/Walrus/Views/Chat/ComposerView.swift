@@ -201,7 +201,8 @@ struct ComposerView: View {
     }
     .onAppear {
       reloadDraft()
-      focused = !covered && model.selection == session.thread.id
+      focused = !covered && model.selection == session.thread.id && model.quietPane != session.thread.id
+      if model.quietPane == session.thread.id { model.quietPane = nil }
       // Another composer of this thread edited the draft: show it. Not this one's own edits.
       editor.adopt = { [self] in reloadDraft() }
       model.composerPeers.join(session.thread.id, editor)

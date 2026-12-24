@@ -16,15 +16,20 @@ struct CodeEditorView: NSViewRepresentable {
   let focus: Bool
   let focusRequests: Int
   let wraps: Bool
+  /// Closes "Ask Agent" and gives the code the keyboard again.
+  let closeAsk: () -> Void
+  @Environment(AppModel.self) private var model
 
   func makeNSView(context: Context) -> NSView {
     let host = doc.editor
     // A container per mount: SwiftUI removes the view it was given after the next mount may
     // already have taken the editor, which must not pull it out of its new place.
     let container = NSView()
+    // A question longer than a short editor must not draw over the status bar.
+    container.clipsToBounds = true
     host.move(into: container)
     host.focusRequests = focusRequests
-    if focus { DispatchQueue.main.async { host.takeKeyboard() } }
+    if focus { DispatchQueue.main.async { host.takeKeyboardWhenShown() } }
     return container
   }
 
@@ -35,9 +40,10 @@ struct CodeEditorView: NSViewRepresentable {
     }
     // Runs under Observation tracking, so a theme switch, a reload or a new jump lands here.
     doc.editor.update(wraps: wraps)
+    doc.editor.ask.update(open: doc.asking, model: model, close: closeAsk)
     if doc.editor.focusRequests != focusRequests {
       doc.editor.focusRequests = focusRequests
-      if focus { DispatchQueue.main.async { doc.editor.takeKeyboard() } }
+      if focus { DispatchQueue.main.async { doc.editor.takeKeyboardWhenShown() } }
     }
   }
 }
@@ -46,6 +52,8 @@ struct CodeEditorView: NSViewRepresentable {
 /// the scrolled area, so its left edge is a negative offset, and AppKit goes back to zero when
 /// the view is squeezed or moved to another window: the code then starts under the numbers.
 final class CodeScrollView: NSScrollView {
+  /// Its size changed, or the find bar came or went.
+  var onTile: (() -> Void)?
   /// The offset at which a line's first character is just clear of the line numbers.
   var leftEdge: CGFloat {
     contentView.constrainBoundsRect(NSRect(origin: NSPoint(x: -10_000, y: contentView.bounds.minY), size: contentView.bounds.size)).minX
@@ -62,6 +70,7 @@ final class CodeScrollView: NSScrollView {
     let left = isAtLeft
     super.tile()
     if left { scrollToLeft() }
+    onTile?()
   }
 
   override func setFrameSize(_ size: NSSize) {
@@ -86,6 +95,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   var definitionTask: Task<Void, Never>?
   private(set) lazy var completion = CompletionController(self)
   private(set) lazy var hover = HoverController(self)
+  private(set) lazy var ask = EditorAskController(self)
   /// The worst problem on each line, for the gutter.
   private(set) var problemLines: [Int: LSPDiagnostic.Severity] = [:]
   private var shownProblems: [EditorProblem] = []
@@ -129,6 +139,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     scroll.autohidesScrollers = true
     scroll.drawsBackground = true
     scroll.documentView = text
+    scroll.onTile = { [weak self] in self?.ask.placeSoon() }
     text.minSize = .zero
     text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
     text.isVerticallyResizable = true
@@ -167,6 +178,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     marksTask?.cancel()
     completion.dismiss()
     hover.close()
+    ask.remove()
     onGoToLine = nil  // it holds the pane, which holds the document
     definitionTask?.cancel()
     undo.removeAllActions()
@@ -179,7 +191,15 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     scroll.frame = container.bounds
     scroll.autoresizingMask = [.width, .height]
     container.addSubview(scroll)
+    ask.move(into: container)
     if left { scroll.scrollToLeft() }
+  }
+
+  /// The panel got the keyboard: it goes to an open question, or typing would go into the file
+  /// under it.
+  func takeKeyboardWhenShown() {
+    guard text.window != nil else { return }
+    if doc?.asking == true { doc?.askRequests += 1 } else { takeKeyboard() }
   }
 
   func takeKeyboard() {
@@ -381,6 +401,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
       ruler.needsDisplay = true
     }
     text.placeAskButton()
+    ask.place()
   }
 
   /// The line index describes the text as it is now. In the middle of an edit (an undo moves
@@ -392,7 +413,11 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     (text.string as NSString).substring(with: index.range(ofLines: lines))
   }
 
+  /// Exactly what is selected.
+  var selectedText: String { (text.string as NSString).substring(with: text.selectedRange()) }
+
   @objc private func scrolled() {
+    ask.place()
     completion.place()
     hover.close()
     colorVisible()

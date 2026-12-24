@@ -103,7 +103,8 @@ extension AppModel {
   /// A file from a linked checkout may exist only there. Inherit that checkout and its
   /// cleanup and setup rules when the file is inside it; unrelated files use the project.
   func startCSVChat(
-    _ prompt: String, path: String, in project: Project, agent: String, from threadID: UUID?
+    _ prompt: String, path: String, in project: Project, agent: String, from threadID: UUID?, title: String? = nil,
+    focus: Bool = true
   ) async throws -> ThreadInfo {
     let source = threadID.flatMap(threadInfo(for:)).flatMap { $0.projectID == project.id ? $0 : nil }
     let managed = threads.filter { $0.projectID == project.id && $0.isWorktree }.map(\.effectiveWorktreePath)
@@ -127,7 +128,7 @@ extension AppModel {
     if let message = unavailableAgentMessage(for: ThreadInfo(projectID: project.id, agent: agent, cwd: space?.cwd ?? project.path)) {
       throw GitError(message)
     }
-    let chat = startCSVChat(prompt, path: path, in: project, agent: agent, sharing: space)
+    let chat = startCSVChat(prompt, path: path, in: project, agent: agent, sharing: space, title: title, focus: focus)
     if space != nil, let source, isWorktreeSetupWithheld(source) {
       withholdWorktreeSetup(from: chat, skipped: false, why: .derived)
     }
@@ -136,12 +137,18 @@ extension AppModel {
 
   /// Starting with an empty first message leaves the selected excerpt available for review.
   func startCSVChat(
-    _ prompt: String, path: String, in project: Project, agent: String, sharing space: HandoffWorkspace? = nil
+    _ prompt: String, path: String, in project: Project, agent: String, sharing space: HandoffWorkspace? = nil,
+    title: String? = nil, focus: Bool = true
   ) -> ThreadInfo {
     let chat = startThread(in: project, agent: agent, cwd: space?.cwd, branch: space?.branch,
       isWorktree: space?.isWorktree ?? false, worktreePath: space?.worktreePath,
-      title: URL(fileURLWithPath: path).lastPathComponent)
-    insertCSVSelection(prompt, in: chat.id)
+      title: title ?? URL(fileURLWithPath: path).lastPathComponent)
+    if focus {
+      insertCSVSelection(prompt, in: chat.id)
+    } else {
+      if showingWorkspace { quietPane = chat.id }
+      insertIntoComposer(prompt, thread: chat.id, focus: false)
+    }
     return chat
   }
 
