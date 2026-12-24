@@ -55,8 +55,9 @@ enum CodeMapInputChecks {
       expect(keys.place == .root && keys.selected != nil, "Esc didn't come out to the box it went in by")
       keys.go(to: function)
       Snapshots.spin(0.2)
+      let outside = keys.trail.dropLast().last
       press(esc, in: w)
-      expect(keys.shown.focus == nil && keys.trail.count == 3, "Esc didn't leave a function for its file")
+      expect(keys.shown.focus == nil && keys.place == outside, "Esc didn't leave a function for where it is")
 
       // Typing, picking the second match, and the keyboard back on the map.
       if let field = field(in: w.contentView) {

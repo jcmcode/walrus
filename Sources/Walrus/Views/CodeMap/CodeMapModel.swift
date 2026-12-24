@@ -10,6 +10,10 @@ import WalrusCore
 final class CodeMapModel {
   let cwd: String
   private(set) var map: CodeMap?
+  /// The parts of its biggest files, read with it.
+  private(set) var outline = CodeMapOutline()
+  /// When that was: a file written since isn't the one on the map.
+  @ObservationIgnored private var readAt = Date.distantFuture
   private(set) var loading = false
   private(set) var place = CodeMapPlace.root
   /// What the screen shows. Replaced as a whole, so its parts always belong together.
@@ -22,6 +26,8 @@ final class CodeMapModel {
   private(set) var history: [CodeMapPlace] = []
   /// The box whose connections stay lit.
   var selected: Int?
+  /// The box under the pointer.
+  var hovered: Int?
   var tests = false { didSet { if tests != oldValue { arrange() } } }
   private(set) var showsAll = false
   var query = "" { didSet { if query != oldValue { search() } } }
@@ -47,19 +53,24 @@ final class CodeMapModel {
     var summary = CodeMap.Summary()
     /// The lines of the function or type in focus.
     var source: [String] = []
+    /// Its file was written after the map was read, so its lines may be others now.
+    var isStale = false
 
     init() {}
 
-    init(_ map: CodeMap, _ place: CodeMapPlace, cwd: String, tests: Bool, all: Bool) {
-      trail = map.trail(to: place, tests: tests)
+    init(_ map: CodeMap, _ outline: CodeMapOutline, _ place: CodeMapPlace, cwd: String, readAt: Date, tests: Bool, all: Bool) {
+      trail = map.trail(to: place, outline, tests: tests)
       if let n = map.symbol(at: place) {
         focus = CodeMapFocus(map, n, tests: tests)
         let symbol = map.symbols[n]
-        source = Self.lines(map.files[symbol.file].path, cwd: cwd, from: symbol.line, to: symbol.endLine)
+        let path = map.files[symbol.file].path
+        source = Self.lines(path, cwd: cwd, from: symbol.line, to: symbol.endLine)
+        let written = try? FileManager.default.attributesOfItem(atPath: cwd + "/" + path)[.modificationDate] as? Date
+        isStale = written.map { $0 > readAt } ?? true
       } else {
-        scope = map.scope(place, tests: tests, all: all)
+        scope = map.scope(place, outline, tests: tests, all: all)
         layout = CodeMapLayout(scope)
-        summary = map.summary(place, tests: tests)
+        summary = map.summary(place, outline, tests: tests)
       }
     }
 
@@ -83,7 +94,12 @@ final class CodeMapModel {
     self.cwd = cwd
     self.map = map
     self.place = place
-    shown = Shown(map, place, cwd: cwd, tests: false, all: false)
+    outline = Self.outline(map, cwd: cwd)
+    shown = Shown(map, outline, place, cwd: cwd, readAt: readAt, tests: false, all: false)
+  }
+
+  private nonisolated static func outline(_ map: CodeMap, cwd: String) -> CodeMapOutline {
+    CodeMapOutline(map) { path in CodeMap.contents(path, in: cwd).map { String(decoding: $0, as: UTF8.self) } }
   }
 
   /// Set from the main actor, asked from every core while a checkout is read.
@@ -98,23 +114,25 @@ final class CodeMapModel {
   func refresh() {
     reading?.cancel()
     loading = true
-    let cwd = cwd, stop = Stop()
+    let cwd = cwd, stop = Stop(), begun = Date()
     reading = Task { [weak self] in
-      let map = await withTaskCancellationHandler {
-        await Task.detached(priority: .userInitiated) { CodeMap.read(cwd: cwd) { stop.isSet } }.value
+      let read = await withTaskCancellationHandler {
+        await Task.detached(priority: .userInitiated) { CodeMap.read(cwd: cwd) { stop.isSet }.map { ($0, Self.outline($0, cwd: cwd)) } }.value
       } onCancel: {
         stop.set()
       }
-      guard let self, let map, !Task.isCancelled else { return }
+      guard let self, let (map, outline) = read, !Task.isCancelled else { return }
       var place = place
-      if !map.has(place) { place = trail.last { map.has($0) } ?? .root }
+      if !map.has(place, outline) { place = trail.last { map.has($0, outline) } ?? .root }
       let tests = tests, all = showsAll, target = place
-      let shown = await Task.detached(priority: .userInitiated) { Shown(map, target, cwd: cwd, tests: tests, all: all) }.value
+      let shown = await Task.detached(priority: .userInitiated) { Shown(map, outline, target, cwd: cwd, readAt: begun, tests: tests, all: all) }.value
       guard !Task.isCancelled else { return }
       loading = false
-      let moved = self.map != nil && (self.tests != tests || self.showsAll != all || (self.place != target && map.has(self.place)))
+      let moved = self.map != nil && (self.tests != tests || self.showsAll != all || (self.place != target && map.has(self.place, outline)))
       self.map = map
-      history.removeAll { !map.has($0) }
+      self.outline = outline
+      readAt = begun
+      history.removeAll { !map.has($0, outline) }
       if !query.isEmpty { search() }
       // The user went on while it was read: that place, from the new map.
       if moved { return arrange() }
@@ -131,7 +149,7 @@ final class CodeMapModel {
   }
 
   func go(to place: CodeMapPlace) {
-    guard place != self.place, map?.has(place) == true else { return }
+    guard place != self.place, map?.has(place, outline) == true else { return }
     history.append(self.place)
     move(to: place)
   }
@@ -168,14 +186,25 @@ final class CodeMapModel {
     arranging?.cancel()
     guard let map else { return }
     guard map.links.count > Self.mostAtOnce else {
-      return show(Shown(map, place, cwd: cwd, tests: tests, all: showsAll), selecting: selecting)
+      return arrived(Shown(map, outline, place, cwd: cwd, readAt: readAt, tests: tests, all: showsAll), selecting: selecting)
     }
-    let place = place, cwd = cwd, tests = tests, all = showsAll
+    let place = place, cwd = cwd, tests = tests, all = showsAll, outline = outline, readAt = readAt
     arranging = Task { [weak self] in
-      let shown = await Task.detached(priority: .userInitiated) { Shown(map, place, cwd: cwd, tests: tests, all: all) }.value
+      let shown = await Task.detached(priority: .userInitiated) { Shown(map, outline, place, cwd: cwd, readAt: readAt, tests: tests, all: all) }.value
       guard !Task.isCancelled else { return }
-      self?.show(shown, selecting: selecting)
+      self?.arrived(shown, selecting: selecting)
     }
+  }
+
+  /// Shows where the user went. Code an agent has since rewritten is read again first: at the
+  /// old lines there may be another function now.
+  private func arrived(_ new: Shown, selecting: CodeMapPlace?) {
+    var new = new
+    if new.isStale {
+      new.source = []
+      if !loading { refresh() }
+    }
+    show(new, selecting: selecting)
   }
 
   private func show(_ new: Shown, selecting: CodeMapPlace? = nil) {

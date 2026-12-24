@@ -7,10 +7,9 @@ struct CodeMapCanvas: View {
   let model: CodeMapModel
   /// Gives the map the keyboard, which the search field may have.
   let takeKeys: () -> Void
-  @State private var hovered: Int?
 
-  static let box = CGSize(width: 188, height: 46)
-  private static let gap = CGSize(width: 58, height: 12)
+  static let box = CGSize(width: 200, height: 46)
+  private static let gap = CGSize(width: 50, height: 12)
   private static let margin: CGFloat = 26
   /// Room for "Used by" and "Uses" over the outside columns.
   private static let top: CGFloat = 50
@@ -18,7 +17,7 @@ struct CodeMapCanvas: View {
   var body: some View {
     GeometryReader { proxy in
       let size = contentSize
-      let fit = min(1, max(0.65, (proxy.size.width - 2) / size.width))
+      let fit = Self.fit(size, in: proxy.size)
       let scale = model.zoom ?? fit
       ScrollView([.horizontal, .vertical]) {
         drawing(size)
@@ -32,7 +31,7 @@ struct CodeMapCanvas: View {
             takeKeys()
           }
       }
-      .onChange(of: model.revision) { hovered = nil }
+      .onChange(of: model.revision) { model.hovered = nil }
       .overlay(alignment: .bottomTrailing) { zoomControl(scale, fit: fit).padding(12) }
     }
   }
@@ -83,10 +82,20 @@ struct CodeMapCanvas: View {
       size: Self.box)
   }
 
+  /// For checks: the middle of a box in the scroll view's content, which is centered when it is
+  /// smaller than the view.
+  func center(_ node: Int, in viewport: CGSize) -> CGPoint {
+    let size = contentSize, scale = model.zoom ?? Self.fit(size, in: viewport), box = frame(node)
+    return CGPoint(
+      x: box.midX * scale + max(0, viewport.width - size.width * scale) / 2, y: box.midY * scale + max(0, viewport.height - size.height * scale) / 2)
+  }
+
+  private static func fit(_ size: CGSize, in viewport: CGSize) -> CGFloat { min(1, max(0.65, (viewport.width - 2) / size.width)) }
+
   // MARK: Drawing
 
   private func drawing(_ size: CGSize) -> some View {
-    let lit = hovered ?? model.selected
+    let lit = model.hovered ?? model.selected
     let near = lit.map(model.neighbors) ?? []
     let revision = model.revision
     return ZStack(alignment: .topLeading) {
@@ -105,7 +114,7 @@ struct CodeMapCanvas: View {
         )
         .frame(width: place.width, height: place.height)
         .contentShape(Rectangle())
-        .onHover { inside in if inside { hovered = node.id } else if hovered == node.id { hovered = nil } }
+        .onHover { inside in if inside { model.hovered = node.id } else if model.hovered == node.id { model.hovered = nil } }
         // Both end on the second click, and by then the first may have changed the screen: this
         // box's number would then select another one there.
         .gesture(TapGesture(count: 2).onEnded { open(node) })
@@ -134,7 +143,7 @@ struct CodeMapCanvas: View {
   }
 
   private func open(_ node: CodeMapScope.Node) {
-    hovered = nil
+    model.hovered = nil
     model.go(to: node.place)
   }
 
@@ -210,30 +219,39 @@ struct CodeMapBox: View {
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: Theme.radius)
     let outside = node.side != .inside
-    HStack(spacing: 9) {
+    HStack(spacing: 7) {
       CodeMapIcon(kind: node.kind, word: node.word)
       VStack(alignment: .leading, spacing: 2) {
         Text(node.title).font(Theme.ui(12.5, .medium)).foregroundStyle(outside ? Theme.textDim : Theme.text)
-          .lineLimit(1).truncationMode(.middle)
+          .lineLimit(1).truncationMode(node.word == "section" ? .tail : .middle)
         Text(node.subtitle).font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted).lineLimit(1).truncationMode(.head)
       }
       Spacer(minLength: 0)
     }
-    .padding(.horizontal, 10)
+    .padding(.horizontal, 8)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    // Opaque under the fill, so no line shows through.
     .background(selected ? Theme.selected : hover ? Theme.raised : outside ? Theme.bg : Theme.panel, in: shape)
-    .background(Theme.bg, in: shape)
     .overlay {
       shape.strokeBorder(
         selected ? Theme.accent : Theme.border, style: StrokeStyle(lineWidth: selected ? 1.5 : 1, dash: outside && !selected ? [4, 3] : []))
     }
     .opacity(dimmed ? 0.3 : 1)
+    // Opaque under it all, dimmed or not, so no line runs through the names.
+    .background(Theme.bg, in: shape)
     .onHover { hover = $0 }
-    .help("\(node.title)\n\(node.subtitle)")
+    .help(help)
+  }
+
+  private var help: String {
+    switch node.place {
+    case .file(let path): "\(path)\n\(node.size) lines"
+    case .area(let path, _), .rest(let path, _): "\(path.isEmpty ? node.title : path)\n\(node.subtitle)"
+    default: "\(node.title)\n\(node.subtitle)"
+    }
   }
 }
 
+/// A kind of box or name.
 struct CodeMapIcon: View {
   let kind: CodeSymbolKind?
   var word = ""
@@ -245,7 +263,12 @@ struct CodeMapIcon: View {
 
   private var symbol: String {
     switch kind {
-    case nil: word == "loose" ? "doc.on.doc" : "folder"
+    case nil:
+      switch word {
+      case "loose": "doc.on.doc"
+      case "section", "helpers": "square.stack"
+      default: "folder"
+      }
     case .file: "doc.text"
     case .type: "cube"
     case .extension: "puzzlepiece.extension"

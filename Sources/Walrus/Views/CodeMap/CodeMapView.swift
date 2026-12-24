@@ -8,6 +8,7 @@ struct CodeMapView: View {
   let project: Project
   @Bindable var model: CodeMapModel
   @FocusState private var mapFocused: Bool
+  @State private var takingKeys: Task<Void, Never>?
   @State private var width: CGFloat = 0
 
   /// Below this the details go: the map needs the room.
@@ -21,11 +22,43 @@ struct CodeMapView: View {
     }
     .themedSurface(.content)
     .background { GeometryReader { proxy in Color.clear.onChange(of: proxy.size.width, initial: true) { width = $1 } } }
-    .onAppear { mapFocused = true }
-    .onChange(of: model.moves) { mapFocused = true }
+    .onAppear(perform: takeKeys)
+    .onDisappear { takingKeys?.cancel() }
+    .onChange(of: model.moves) { takeKeys() }
+    // The search field comes with the first map. A later one must not take the keys from it.
+    .onChange(of: model.map == nil) { if model.map != nil { takeKeys() } }
     // The map has the keys, so the search is over.
     .onChange(of: mapFocused) { if mapFocused { model.query = "" } }
     .onKeyPress(.escape) { escape() }
+    // Out here with Esc, not on the map: they work whichever part of the screen has the keys.
+    // While something is typed in the search they are its own.
+    .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { press in
+      guard model.query.isEmpty, model.shown.focus == nil, model.map != nil, press.modifiers.isDisjoint(with: [.command, .option, .control, .shift]) else { return .ignored }
+      model.move(press.key == .leftArrow ? .left : press.key == .rightArrow ? .right : press.key == .upArrow ? .up : .down)
+      return .handled
+    }
+    .onKeyPress(.return) {
+      guard model.query.isEmpty, model.shown.focus == nil, let node = model.selectedNode else { return .ignored }
+      model.go(to: node.place)
+      return .handled
+    }
+  }
+
+  /// Gives the map the keyboard. Asked again for a moment, because the chat, palette or level
+  /// that had it is still on its way out: SwiftUI drops the request then without a word, and the
+  /// window hands the keys to the first field it finds, the search.
+  private func takeKeys() {
+    mapFocused = true
+    takingKeys?.cancel()
+    takingKeys = Task {
+      var held = 0
+      for _ in 0..<12 where held < 2 {
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        guard !Task.isCancelled, model.query.isEmpty else { return }
+        // Kept for two looks in a row, it is the map's, and a click on the search is the user's.
+        if mapFocused { held += 1 } else { (held, mapFocused) = (0, true) }
+      }
+    }
   }
 
   /// Esc undoes the last narrowing: the search, the selection, the level, then the screen.
@@ -91,13 +124,35 @@ struct CodeMapView: View {
     .accessibilityLabel("Worktree \(name)")
   }
 
+  /// Every level when there is room. If not, the ones in the middle become one "…", because names
+  /// cut down to a letter or two say nothing.
   private var trail: some View {
+    let all = model.trail
+    return ViewThatFits(in: .horizontal) {
+      crumbs(all, hidden: nil)
+      if all.count > 3 { crumbs([all[0]] + all.suffix(2), hidden: all[all.count - 3]) }
+      if all.count > 2 { crumbs([all[0], all[all.count - 1]], hidden: all[all.count - 2]) }
+      crumbs(Array(all.suffix(1)), hidden: all.dropLast().last)
+    }
+  }
+
+  /// `hidden` is the last of the levels left out before the one after it.
+  private func crumbs(_ places: [CodeMapPlace], hidden: CodeMapPlace?) -> some View {
     HStack(spacing: 4) {
-      ForEach(Array(model.trail.enumerated()), id: \.element) { n, place in
-        if n > 0 { Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textFaint).accessibilityHidden(true) }
-        let last = n == model.trail.count - 1
+      ForEach(Array(places.enumerated()), id: \.element) { n, place in
+        if n > 0 { chevron }
+        if let hidden, n == min(1, places.count - 1) {
+          Button { model.go(to: hidden) } label: {
+            Text("…").font(Theme.ui(13)).foregroundStyle(Theme.textDim).padding(.horizontal, 3).contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help("Go to \(name(hidden))")
+          .accessibilityLabel("Go to \(name(hidden))")
+          chevron
+        }
+        let last = n == places.count - 1
         Button { model.go(to: place) } label: {
-          Text(place == .root ? project.name : model.map?.name(of: place) ?? "")
+          Text(name(place))
             .font(Theme.ui(13, last ? .semibold : .regular)).foregroundStyle(last ? Theme.text : Theme.textDim)
             .lineLimit(1).truncationMode(.middle)
             .contentShape(Rectangle())
@@ -105,10 +160,15 @@ struct CodeMapView: View {
         .buttonStyle(.plain)
         .allowsHitTesting(!last)
         .accessibilityRemoveTraits(last ? .isButton : [])
-        .layoutPriority(last ? 1 : 0)
       }
     }
   }
+
+  private var chevron: some View {
+    Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textFaint).accessibilityHidden(true)
+  }
+
+  private func name(_ place: CodeMapPlace) -> String { place == .root ? project.name : model.map?.name(of: place) ?? "" }
 
   // MARK: Content
 
@@ -120,12 +180,6 @@ struct CodeMapView: View {
       .focusable()
       .focusEffectDisabled()
       .focused($mapFocused)
-      .onMoveCommand { if model.shown.focus == nil { model.move($0) } }
-      .onKeyPress(.return) {
-        guard model.shown.focus == nil, let node = model.selectedNode else { return .ignored }
-        model.go(to: node.place)
-        return .handled
-      }
   }
 
   @ViewBuilder private var level: some View {
@@ -169,12 +223,7 @@ struct CodeMapView: View {
 
   private func footer(_ map: CodeMap) -> some View {
     HStack(spacing: 14) {
-      if model.selected == nil {
-        Text("Click a box to see its connections, double-click to go inside")
-      } else {
-        key(Theme.green, "Uses it")
-        key(Theme.blue, "It uses")
-      }
+      CodeMapKey(model: model)
       Spacer(minLength: 8)
       if model.scope.hiddenInside > 0 || model.showsAll {
         Button(model.showsAll ? "Show the most connected" : "Show \(model.scope.hiddenInside) more") { model.toggleAll() }
@@ -190,14 +239,29 @@ struct CodeMapView: View {
     .frame(height: 28)
   }
 
+  private func open(_ path: String, _ line: Int) { appModel.openFile(path, in: model.cwd, line: line) }
+}
+
+/// What the colors mean while a box is lit. A view of its own, because it follows the pointer:
+/// read in the screen's body, that drew the whole screen again for every box passed over.
+private struct CodeMapKey: View {
+  let model: CodeMapModel
+
+  var body: some View {
+    if model.selected == nil, model.hovered == nil {
+      Text("Click a box to see its connections, double-click to go inside")
+    } else {
+      key(Theme.green, "Uses it")
+      key(Theme.blue, "It uses")
+    }
+  }
+
   private func key(_ color: Color, _ text: String) -> some View {
     HStack(spacing: 5) {
       Capsule().fill(color).frame(width: 14, height: 3)
       Text(text)
     }
   }
-
-  private func open(_ path: String, _ line: Int) { appModel.openFile(path, in: model.cwd, line: line) }
 }
 
 /// What the search field finds, under it.

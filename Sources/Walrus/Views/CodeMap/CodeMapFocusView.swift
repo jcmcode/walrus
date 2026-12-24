@@ -94,7 +94,16 @@ struct CodeMapFocusView: View {
     return count == 0 ? "" : count == 1 ? "1 use" : "\(count) uses"
   }
 
-  private var code: some View {
+  @ViewBuilder private var code: some View {
+    if model.shown.source.isEmpty {
+      Text(model.loading ? "This file has changed. Reading it again…" : "This code can't be read any more.")
+        .font(Theme.ui(12)).foregroundStyle(Theme.textMuted).padding(16)
+    } else {
+      source
+    }
+  }
+
+  private var source: some View {
     ScrollView(.horizontal) {
       HStack(alignment: .top, spacing: 14) {
         Text(model.shown.source.indices.map { String(it.line + $0) }.joined(separator: "\n"))
