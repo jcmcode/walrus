@@ -1170,7 +1170,7 @@ extension Git {
       try job.record()
       removalCheckpoint?(.prepared)
       do throws(GitError) {
-        do { try held?.save() } catch { throw keptForSkills(error) }
+        do { try held?.save(removal: job.id, returning: keepNotes) } catch { throw keptForSkills(error) }
         removalCheckpoint?(.skills)
         if dirty || wt.isDetached || !before.commits.isEmpty {
           if let previous = job.retry(before, head: head) {

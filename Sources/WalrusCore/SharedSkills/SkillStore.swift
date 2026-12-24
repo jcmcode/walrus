@@ -85,6 +85,10 @@ struct SkillState {
   private var extra = Object()
   private var unknownScopes = Object()
   private var unknownCopies = [Any]()
+  /// Entries of the saved list from a newer build, or damaged. They are written back as they are.
+  private var unknownSaved = [Any]()
+  /// The list itself makes no sense, so nothing can be recorded in it.
+  var savedUnreadable: Bool { extra["saved"] != nil }
   private var scopeFields = [String: Object]()
   private var copyFields = [String: Object]()
   var saved = [SavedSkill]()
@@ -128,7 +132,14 @@ struct SkillState {
       values[key] = nil
       return result
     }
-    saved = read("saved", saved)
+    if let list = values["saved"] as? [Any] {
+      values["saved"] = nil
+      for raw in list {
+        if JSONSerialization.isValidJSONObject(raw), let bytes = try? JSONSerialization.data(withJSONObject: raw),
+          let entry = try? JSONDecoder().decode(SavedSkill.self, from: bytes) { saved.append(entry) }
+        else { unknownSaved.append(raw) }
+      }
+    }
     layouts = read("layouts", layouts)
     removed = read("removed", removed)
     owners = read("owners", owners)
@@ -175,7 +186,9 @@ struct SkillState {
     }
     values["copies"] = (records as [Any]) + unknownCopies
     if values["layouts"] == nil { values["layouts"] = try JSONSerialization.jsonObject(with: encoder.encode(layouts)) }
-    if values["saved"] == nil { values["saved"] = try JSONSerialization.jsonObject(with: encoder.encode(saved)) }
+    if values["saved"] == nil {
+      values["saved"] = (try JSONSerialization.jsonObject(with: encoder.encode(saved)) as? [Any] ?? []) + unknownSaved
+    }
     if values["removed"] == nil { values["removed"] = try JSONSerialization.jsonObject(with: encoder.encode(removed)) }
     values["owners"] = owners.mapValues(\.uuidString)
     values["outputs"] = outputs
@@ -363,7 +376,8 @@ package struct SkillStore: Sendable {
             let folder = try saved.folder()
             guard fstat(folder.fd, &info) == 0 else { throw changed }
             let remaining = SavedSkill(name: saved.name, project: saved.project, checkout: saved.checkout,
-              location: saved.location, edited: false, stamp: SkillStamp(info, hash: files.hash, files: files.manifest))
+              location: saved.location, edited: false, stamp: SkillStamp(info, hash: files.hash, files: files.manifest),
+              removal: saved.removal, left: saved.left)
             if try !remaining.restored(to: nil) { output = remaining }
           }
           try locked { state in

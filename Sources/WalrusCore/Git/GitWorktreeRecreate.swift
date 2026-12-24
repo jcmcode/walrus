@@ -215,6 +215,7 @@ extension Git {
     guard !removalPending(checkout) else { return }
     forgetRemovedWorktree(repo: repo, refBases: removedWorktreeRefBases(checkout))
     forgetEarlierWork(repo: repo, path: checkout)
+    if !entryExists(checkout) { removalSkills?.settle(checkout, .left) }
   }
 
   /// The recovery branches themselves stay.
@@ -495,6 +496,7 @@ extension Git {
     result.earlierBranches = notes.earlier
     forgetRemovedWorktree(repo: main, refBases: removedWorktreeRefBases(path))
     forgetEarlierWork(repo: main, path: path)
+    removalSkills?.settle(path, .recreated)
     recreateCheckpoint?(.forgotten)
     _ = unlink(marker.path)
   }

@@ -135,6 +135,11 @@ struct SavedSkill: Codable, Equatable {
   let location: String
   let edited: Bool
   let stamp: SkillStamp
+  /// Set while the worktree it came from is removed. Only recreating that one clears it, so
+  /// another chat at the same path never gets these files.
+  var removal: UUID?
+  /// The worktree isn't coming back. The files stay in the Skills row.
+  var left: Bool?
 
   func folder() throws -> SkillFolder {
     let folder = try SkillFolder(location)

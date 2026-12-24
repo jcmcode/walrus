@@ -27,6 +27,7 @@ public enum Git {
         throw GitError("Checkout created at \(path), but old recreation notes remain. Check permissions on the Git refs.")
       }
       forgetEarlierWork(repo: repo, path: path)
+      removalSkills?.settle(path, .left)
     }
     return result
   }

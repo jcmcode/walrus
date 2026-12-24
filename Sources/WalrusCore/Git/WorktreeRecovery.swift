@@ -149,7 +149,9 @@ extension Git {
           catch { job.noteCleanupFailure(); throw error }
           outcome = "Finished removing "
         } else {
-          outcome = try job.rollback() ? "Restored " : "No parked folders remain for "
+          let restored = try job.rollback()
+          if restored { removalSkills?.settle(job.path, .restored(job.id)) }
+          outcome = restored ? "Restored " : "No parked folders remain for "
         }
         notices.append(RemovalNotice(project: job.main, path: job.path, message: outcome + job.path + "." + job.recovery,
                                      reveal: nil))
