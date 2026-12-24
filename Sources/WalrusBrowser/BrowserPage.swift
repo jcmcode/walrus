@@ -17,7 +17,6 @@ public struct BrowserConsoleEntry: Identifiable, Equatable, Sendable {
 /// What the agent did last, for the pane's activity line.
 public struct BrowserActivity: Equatable, Sendable {
   public var text: String
-  public var date = Date()
   public var failed = false
 }
 
@@ -752,7 +751,7 @@ public final class BrowserPage {
     }
     // Redrawing and PNG-encoding a Retina snapshot is tens of ms, so it runs off the main
     // actor. The image is handed over whole and not touched here again.
-    let handoff = UnsendableImage(image)
+    let handoff = UnsendableImage(image: image)
     let png = await Task.detached(priority: .userInitiated) { Self.png(handoff.image, maxWidth: 1600) }.value
     guard let png else { throw BrowserArgumentError("The screenshot couldn't be encoded.") }
     return png
@@ -1125,5 +1124,4 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
 /// makes crossing the isolation boundary safe.
 private struct UnsendableImage: @unchecked Sendable {
   let image: NSImage
-  init(_ image: NSImage) { self.image = image }
 }

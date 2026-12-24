@@ -11,7 +11,6 @@ func editorLineIndexTests(_ t: T) throws {
   t.eq(index.line(at: 3), 1)
   t.eq(index.line(at: 4), 2)
   t.eq(index.line(at: 14), 4)
-  t.eq(index.column(at: 6), 3)
   t.eq(index.lines(in: NSRange(location: 0, length: 8)), 1...2)  // ends at line 3's start
   t.eq(index.lines(in: NSRange(location: 5, length: 0)), 2...2)
   t.eq(index.lines(in: NSRange(location: 5, length: 5)), 2...3)

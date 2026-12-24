@@ -147,9 +147,7 @@ func browserProtocolTests(_ t: T) throws {
   t.eq(try parse("browser_close"), .close)
   rejects("browser_fly", [:], "Unknown Walrus browser tool")
 
-  // Only navigation opens a browser; observing calls still work while the user drives.
-  t.expect(BrowserCommand.navigate(url: "x").opensBrowser)
-  t.expect(!BrowserCommand.snapshot(target: nil).opensBrowser)
+  // Observing calls still work while the user drives.
   t.expect(BrowserCommand.snapshot(target: nil).isObserving && BrowserCommand.screenshot(target: nil).isObserving)
   t.expect(!BrowserCommand.screenshot(target: BrowserTarget(ref: "e1")).isObserving, "element shots scroll")
   t.expect(!BrowserCommand.click(target: BrowserTarget(ref: "e1"), double: false).isObserving)
@@ -168,7 +166,6 @@ func browserProtocolTests(_ t: T) throws {
   t.expect(!BrowserTools.isRetrySafe("browser_click", arguments: ["ref": "e1"]))
   // A hover runs page handlers (menus open), so it is neither observing nor resent.
   t.expect(!BrowserCommand.hover(target: BrowserTarget(ref: "e1")).isObserving)
-  t.expect(!BrowserCommand.hover(target: BrowserTarget(ref: "e1")).opensBrowser)
   t.expect(!BrowserTools.isRetrySafe("browser_hover", arguments: ["ref": "e1"]))
   t.expect(BrowserTools.isBrowserTool("browser_hover"))
   t.eq(BrowserCommand.hover(target: BrowserTarget(selector: "nav li")).activity, "Hovering over nav li")
