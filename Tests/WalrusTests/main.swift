@@ -1,6 +1,10 @@
 import Foundation
 import WalrusCore
 
+if CommandLine.arguments.dropFirst().first == "--removal-worker" {
+  removalTestWorker(Array(CommandLine.arguments.dropFirst(2)))
+}
+
 // Exercise the production host entry point even when SwiftPM built only walrus-tests.
 if CommandLine.arguments.dropFirst().first == "--session-host" {
   try MainActor.assumeIsolated { try SessionHostClient.runHelper() }
@@ -9,6 +13,14 @@ if CommandLine.arguments.dropFirst().first == "--session-host" {
 
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
+  ("removal-interference", worktreeInterferenceTests),
+  ("removal-extra.packages", worktreeManyPackagesTests),
+  ("removal-crash", worktreeCrashTests),
+  ("removal-extra.volumes", worktreeVolumeTests),
+  ("removal-extra.stress", worktreeStressTests),
+  ("removal-extra.late", worktreeLateRemovalTests),
+  ("removal-protection.loss", worktreeLossTests),
+  ("removal-protection.dependencies", worktreeDependencyTests),
   ("handoff.workspace", handoffWorkspaceTests),
   ("launch.activation", launchActivationTests),
   ("setup.check", setupCheckTests),

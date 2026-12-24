@@ -1,0 +1,119 @@
+import Foundation
+
+extension Git {
+  /// Data Git's checkout step cannot recover from a tree alone. Paths are repository
+  /// input, including when the notes were written by another version of Walrus.
+  struct WorktreeExtras: Codable, Equatable {
+    var raw: [String: String] = [:]
+    var restricted: [String] = []
+    var retainsHistory = false
+    var empty: Bool { raw.isEmpty && restricted.isEmpty && !retainsHistory }
+
+    func save(in path: String) throws(GitError) -> String? {
+      guard !empty else { return nil }
+      guard let git = Shell.which("git"), let data = try? JSONEncoder().encode(self) else {
+        throw GitError("Cannot store worktree metadata.")
+      }
+      return try checked(Shell.runWithInput(git, ["hash-object", "-w", "--stdin"],
+        input: String(decoding: data, as: UTF8.self), cwd: path, timeout: 60, env: Shell.gitEnvironment()))
+    }
+
+    func restore(at path: String, work: String) -> Bool {
+      let base = canonicalPath(path)
+      let restricted = Set(restricted)
+      for file in restricted.union(raw.keys) {
+        let parts = file.split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." || $0.lowercased() == ".git" }),
+          !file.contains("\0"), work.allSatisfy(\.isHexDigit),
+          let oid = output(g(path, ["rev-parse", "--verify", "\(work):\(file)"])),
+          raw[file] == nil || raw[file] == oid else { return false }
+        let fd = open(base + "/" + file, O_WRONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { return false }
+        if restricted.contains(file), fchmod(fd, 0o600) != 0 { return false }
+        if raw[file] != nil {
+          let blob = Shell.runBytes(["git", "cat-file", "blob", oid], cwd: path, timeout: 120, env: Shell.gitEnvironment())
+          guard blob.result.ok else { return false }
+          let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+          do {
+            try handle.truncate(atOffset: 0)
+            try handle.write(contentsOf: blob.stdout)
+          } catch { return false }
+        }
+      }
+      return true
+    }
+  }
+
+  /// Exclude only history reachable outside this registration. Running --reflog
+  /// in the linked checkout itself would let its own HEAD log vouch for its safety.
+  static func privateCommits(_ path: String, main: String, head: String) throws(GitError) -> [String] {
+    let log = try checked(g(path, ["--no-optional-locks", "reflog", "show", "--format=%H", "HEAD"]))
+    let refs = try checked(g(path, ["for-each-ref", "--format=%(objectname)", "refs/worktree/"]))
+    let candidates = Set((log + "\n" + refs).split(separator: "\n").map(String.init)).subtracting([head])
+    guard !candidates.isEmpty else { return [] }
+    guard let git = Shell.which("git") else { throw GitError("Cannot verify the worktree's private history.") }
+    let input = (["^" + head] + candidates.sorted()).joined(separator: "\n") + "\n"
+    let unique = try checked(Shell.runWithInput(git, ["--no-replace-objects", "rev-list", "--single-worktree",
+      "--not", "--exclude=refs/walrus/*", "--all", "--reflog", "--not", "--stdin"],
+      input: input, cwd: main, timeout: 60, env: Shell.gitEnvironment()))
+    let tips = unique.split(separator: "\n").map(String.init).filter(candidates.contains)
+    guard tips.count < 512 else { throw GitError("Too many private commits. Create branches for them first.") }
+    return tips
+  }
+
+  /// A named removal can save edits, but the same physical and Git checks
+  /// must succeed before offering it. Never ask Git to run in a parked folder.
+  package static func previewWorktreeRemoval(_ path: String) -> Result<String?, GitError> {
+    do throws(GitError) {
+      guard !removalPending(path), let main = mainWorktreePath(path),
+        let wt = linkedWorktrees(main).first(where: { checkoutKey($0.path) == checkoutKey(path) }),
+        !wt.isLocked, let head = wt.head else { throw GitError("Checkout is unavailable or locked.") }
+      let inventory = try inspectRemoval(wt.path)
+      let contents = try WorktreeContents(wt.path, main: main, head: head, cleanOnly: false, bulk: false, inventory: inventory)
+      var warnings = [String]()
+      if !contents.commits.isEmpty { warnings.append("Worktree-only commits will stay on a recovery branch.") }
+      if let ignored = contents.ignored { warnings.append(ignored) }
+      return .success(warnings.isEmpty ? nil : warnings.joined(separator: "\n\n"))
+    } catch { return .failure(error) }
+  }
+
+  struct WorktreeContents {
+    let index, working: String
+    let fingerprint: Int
+    let ignored: String?
+    let commits: [String]
+    var extra: WorktreeExtras
+
+    init(_ path: String, main: String, head: String, cleanOnly: Bool, bulk: Bool,
+         inventory: RemovalInventory, lockedIndex: String? = nil) throws(GitError) {
+      let tree = try checked(g(path, ["rev-parse", "--verify", "\(head)^{tree}"]))
+      if let lockedIndex {
+        // Git must not write to the locked real index during the post-rename check.
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-index-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        do { try FileManager.default.copyItem(atPath: lockedIndex, toPath: copy.path) }
+        catch { throw GitError("Cannot verify the locked worktree index.") }
+        index = try checked(gitWithIndex(copy.path, ["-C", path] + throwawayIndexConfig + ["write-tree"]))
+      } else {
+        index = try checked(g(path, ["-c", "core.hooksPath=/dev/null", "write-tree"]))
+      }
+      var extra = WorktreeExtras()
+      working = try workingTreeForRemoval(path, headTree: tree, inventory: inventory, extra: &extra)
+      if cleanOnly && (index != tree || working != tree || !extra.restricted.isEmpty) {
+        throw GitError("The checkout has unsaved changes or private file permissions.")
+      }
+      commits = try privateCommits(path, main: main, head: head)
+      if cleanOnly && !commits.isEmpty {
+        throw GitError("Private commits in the worktree HEAD log or refs/worktree. Save them to a branch first.")
+      }
+      extra.retainsHistory = !commits.isEmpty
+      self.extra = extra
+      fingerprint = inventory.fingerprint
+      ignored = localFileWarning(path, main: main, inventory: inventory)
+      if bulk, let ignored { throw GitError(ignored) }
+    }
+  }
+}

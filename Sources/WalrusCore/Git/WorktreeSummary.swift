@@ -131,7 +131,7 @@ extension Git {
 
   package static func linkedWorktrees(_ repo: String, registrations: [GitWorktree]? = nil) -> [GitWorktree] {
     let project = checkoutKey(repo)
-    return (registrations ?? worktrees(repo)).dropFirst().filter { !$0.isBare && !containsCheckoutKey(checkoutKey($0.path), project) }
+    return (registrations ?? worktrees(repo)).dropFirst().filter { !$0.isBare && !removalPending($0.path) && !containsCheckoutKey(checkoutKey($0.path), project) }
   }
 
   fileprivate static func inspectWorktree(_ row: inout WorktreeSummary, repo: String) throws(GitError) {
@@ -185,6 +185,14 @@ package struct ListedWorktreeRemoval {
   }
 
   package func check() throws(GitError) {
+    let inventory = try Git.inspectRemoval(row.id)
+    try checkRegistration()
+    guard let head = row.checkout.head, let main = Git.mainWorktreePath(repo) else { throw GitError("Missing HEAD.") }
+    _ = try Git.WorktreeContents(row.id, main: main, head: head, cleanOnly: managedRoot != nil,
+                                 bulk: managedRoot != nil, inventory: inventory)
+  }
+
+  func checkRegistration() throws(GitError) {
     let path = row.id
     guard Git.existingRealPath(path) == path, !row.checkout.isLocked, !row.checkout.isPrunable,
       Git.linkedWorktrees(repo).contains(row.checkout),
@@ -207,19 +215,16 @@ package struct ListedWorktreeRemoval {
     fresh.managed = true
     try Git.inspectWorktree(&fresh, repo: repo)
     if let reason = fresh.refusal(busy: false, terminal: false) { throw GitError(reason) }
-    if let warning = Git.localFileWarning(path, main: main) { throw GitError(warning) }
   }
 
   /// Do the expensive checks before asking any agents or language servers to stop.
   /// A successful preflight never substitutes for the checks after they exit.
   package func preflight() throws(GitError) {
-    try checkBeforeRemoval()
-    guard let head = row.checkout.head else { throw GitError("Missing HEAD.") }
-    let clean = try Git.worktreeMatchesHead(row.id, head: head)
-    if managedRoot != nil && !clean { throw GitError("The checkout has unsaved changes.") }
+    try checkActivity()
+    try check()
   }
 
-  func checkBeforeRemoval() throws(GitError) {
+  func checkActivity() throws(GitError) {
     if managedRoot != nil, !terminalNames.isEmpty {
       guard let running = Tmux.checkedSessions() else { throw GitError("Couldn't check running terminals.") }
       if hasTerminal(running) { throw GitError("A terminal is running.") }
@@ -228,7 +233,6 @@ package struct ListedWorktreeRemoval {
       throw GitError("Couldn't check for running processes.")
     }
     if let first = processes.first { throw GitError("\(first.command) is still running in the worktree.") }
-    try check()
   }
 
   package func hasTerminal(_ sessions: [String]) -> Bool {
@@ -236,7 +240,6 @@ package struct ListedWorktreeRemoval {
   }
 
   package func remove() -> Result<String?, GitError> {
-    do throws(GitError) { try check() } catch { return .failure(error) }
     return Git.removeWorktreeKeepingThreads(path: row.id, listed: self)
   }
 }

@@ -13,6 +13,7 @@ public enum Git {
     -> Result<String, GitError>
   {
     let path = worktreePath(repo: repo, branch: branch, root: root)
+    guard !removalPending(path) else { return .failure(GitError("Removal pending at \(path).")) }
     let exists = g(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]).ok
     let args = exists ? ["worktree", "add", path, branch] : ["worktree", "add", "-b", branch, path]
     let r = g(repo, args)
@@ -53,6 +54,7 @@ public enum Git {
     guard rev.ok else { return .failure(fail(rev)) }
     let head = rev.stdout.trimmingCharacters(in: .newlines)
     let path = worktreePath(repo: repo, branch: branch, root: root)
+    guard !removalPending(path) else { return .failure(GitError("Removal pending at \(path).")) }
     guard !FileManager.default.fileExists(atPath: path) else {
       return .failure(GitError("The worktree destination already exists at \(path)."))
     }
@@ -87,6 +89,7 @@ public enum Git {
   ) -> Result<(worktree: NewWorktree, reused: Bool), GitError> {
     if let repo = mainWorktreePath(cwd) {
       let path = worktreePath(repo: repo, branch: branch, root: root)
+      guard !removalPending(path) else { return .failure(GitError("Removal pending at \(path).")) }
       let expected = ClientFS.canonical(path)
       if let w = worktrees(cwd).first(where: { $0.branch == branch && ClientFS.canonical($0.path) == expected }) {
         let token = recovery?.recover(at: path, branch: branch)
