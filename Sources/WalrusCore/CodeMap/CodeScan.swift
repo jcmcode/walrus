@@ -47,7 +47,6 @@ struct ScannedSymbol: Sendable {
   var locals: [String: ScannedLocal] = [:]
   /// Not visible in other files.
   var hidden = false
-  var isStatic = false
 }
 
 struct ScannedLocal: Sendable {
@@ -151,8 +150,31 @@ struct ScanState {
   var owner: Int { initializing?.symbol ?? scopes.last?.symbol ?? 0 }
   /// Declarations read now belong to a type or the file.
   var declares: Bool { initializing == nil && chains.isEmpty && (scopes.last?.declares ?? true) }
-  /// The function whose names are local here, if any.
-  var function: Int { owner }
+
+  mutating func closeScope(line: Int) {
+    guard scopes.count > 1, let scope = scopes.popLast() else { return }
+    file.symbols[scope.symbol].endLine = max(file.symbols[scope.symbol].endLine, line)
+    chain = scope.chain
+    finishChain(call: true)
+  }
+
+  private mutating func finishChain(call: Bool) {
+    guard let last = chain?.indices.last else {
+      chain = [.unknown]
+      return
+    }
+    if call { chain?[last].call = true } else { chain?[last].element = true }
+  }
+
+  mutating func bracket(_ token: CodeToken) {
+    if token.is("(") || token.is("[") {
+      chains.append(chain)
+      chain = nil
+    } else {
+      chain = chains.popLast() ?? nil
+      finishChain(call: token.is(")"))
+    }
+  }
 
   static let end = CodeToken(kind: .end, text: "", line: 0, startsLine: true, spaced: true)
 
@@ -207,7 +229,7 @@ struct ScanState {
 
   mutating func local(_ name: String, _ type: TypeName? = nil, _ origin: [ChainPart]? = nil) {
     guard name != "_", !name.isEmpty else { return }
-    let f = function
+    let f = owner
     // Two locals with one name in different blocks: keep the one something is known about.
     if type == nil, origin == nil, file.symbols[f].locals[name] != nil { return }
     file.symbols[f].locals[name] = ScannedLocal(type: type, origin: origin)

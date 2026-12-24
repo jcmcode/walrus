@@ -85,15 +85,4 @@ public enum FileTree {
     }
     return out
   }
-
-  /// Git status letter per file path, plus "M" propagated to ancestor dirs.
-  public static func badges(_ changes: [GitFileChange]) -> [String: Character] {
-    var res: [String: Character] = [:]
-    for c in changes {
-      let letter: Character = c.status == "?" ? "?" : (c.status == "A" ? "A" : "M")
-      if res[c.path] == nil || letter == "M" { res[c.path] = letter }
-      for a in ancestors(c.path) where res[a] == nil { res[a] = "•" }
-    }
-    return res
-  }
 }

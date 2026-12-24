@@ -157,9 +157,9 @@ struct CodeMapBuilder {
   }
 
   private mutating func declareSwift() {
-    for n in symbols.indices where symbols[n].kind == .type { types[symbols[n].name, default: []].append(n) }
+    for n in symbols.indices where symbols[n].kind == .type && isSwift(fileOf[n]) { types[symbols[n].name, default: []].append(n) }
     for n in symbols.indices where symbols[n].kind == .extension {
-      let named = (types[symbols[n].name] ?? []).filter { isSwift(fileOf[$0]) }
+      let named = types[symbols[n].name] ?? []
       if let type = named.first(where: { fileOf[$0] == fileOf[n] }) ?? named.first(where: { isTopLevel($0) }) ?? named.first {
         extended[n] = type
       }
@@ -325,7 +325,7 @@ struct CodeMapBuilder {
   private func isLocal(_ name: String, _ from: Int) -> Bool { symbols[from].locals[name] != nil }
 
   private func swiftType(_ name: String, from: Int) -> Int? {
-    guard let all = types[name]?.filter({ isSwift(fileOf[$0]) && reaches($0, from: fileOf[from]) }), !all.isEmpty else { return nil }
+    guard let all = types[name]?.filter({ reaches($0, from: fileOf[from]) }), !all.isEmpty else { return nil }
     let file = fileOf[from]
     // Nested in what it is mentioned in, or beside it.
     var scope: Int? = from
@@ -475,8 +475,7 @@ struct CodeMapBuilder {
     case .type(let type):
       guard let symbol = member(chain[chain.count - 1].name, of: type) else { return .unknown }
       return step(into: symbol, depth: depth)
-    case .outside: return .unknown
-    case .unknown: return .unknown
+    case .outside, .unknown: return .unknown
     }
   }
 }

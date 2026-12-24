@@ -41,11 +41,7 @@ struct ScriptCodeScanner {
 
   private mutating func run() {
     while i < s.tokens.count { next() }
-    while let scope = s.scopes.popLast(), !s.scopes.isEmpty { end(scope, line: s.file.lines) }
-  }
-
-  private mutating func end(_ scope: ScanState.Scope, line: Int) {
-    s.file.symbols[scope.symbol].endLine = max(s.file.symbols[scope.symbol].endLine, line)
+    while s.scopes.count > 1 { s.closeScope(line: s.file.lines) }
   }
 
   /// Whether the statement at a token goes on from the line before.
@@ -92,30 +88,10 @@ struct ScriptCodeScanner {
       s.scopes.append(.init(symbol: s.owner, declares: false, chain: nil))
       s.chain = nil
     case "}":
-      guard s.scopes.count > 1, let scope = s.scopes.popLast() else { return }
-      end(scope, line: t.line)
-      s.chain = [.unknown]
-    case "(":
-      arrowParameters(i)
-      s.chains.append(s.chain)
-      s.chain = nil
-    case ")":
-      s.chain =
-        s.chains.popLast().flatMap { $0 }.map { parts in
-          var parts = parts
-          if !parts.isEmpty { parts[parts.count - 1].call = true }
-          return parts
-        } ?? [.unknown]
-    case "[":
-      s.chains.append(s.chain)
-      s.chain = nil
-    case "]":
-      s.chain =
-        s.chains.popLast().flatMap { $0 }.map { parts in
-          var parts = parts
-          if !parts.isEmpty { parts[parts.count - 1].element = true }
-          return parts
-        } ?? [.unknown]
+      s.closeScope(line: t.line)
+    case "(", "[", ")", "]":
+      if t.is("(") { arrowParameters(i) }
+      s.bracket(t)
     case ".", "?.": break
     case "@":
       // A decorator: `@Column()` uses Column, and what is in its brackets is read as usual.
@@ -190,8 +166,8 @@ struct ScriptCodeScanner {
       if s.scopes.count == 1, s.chains.isEmpty { return importStatement() }
     case "export" where inFile: return exportStatement()
     case "function": return function(start: i)
-    case "class" where after.kind == .word && s.declares: return classDeclaration(start: i)
-    case "interface" where after.kind == .word && s.declares, "enum" where after.kind == .word && s.declares:
+    case "class", "interface", "enum":
+      guard after.kind == .word, s.declares else { break }
       return typeBlock(start: i)
     case "type" where after.kind == .word && (s.token(i + 2).is("=") || s.token(i + 2).is("<")):
       return alias(start: i)
@@ -216,12 +192,7 @@ struct ScriptCodeScanner {
       return
     default: break
     }
-    if Self.keywords.contains(t.text), !Self.soft.contains(t.text) {
-      s.chain = nil
-      i += 1
-      return
-    }
-    if before.isWord("as") || before.isWord("satisfies"), Self.keywords.contains(t.text) {  // `as string`
+    if Self.keywords.contains(t.text), !Self.soft.contains(t.text) || before.isWord("as") || before.isWord("satisfies") {  // `as string`
       s.chain = nil
       i += 1
       return
@@ -411,13 +382,9 @@ struct ScriptCodeScanner {
           endLine: s.token(start).line))
     }
     header(symbol, start: start, at: p, nested: nested)
-    guard s.token(i).is("{") else { return }  // An overload.
-    s.scopes.append(.init(symbol: symbol, declares: false, chain: nil))
-    s.chain = nil
-    i += 1
   }
 
-  /// Reads `(…): T` at `p` into `symbol`, and leaves `i` after it.
+  /// Reads `(…): T` at `p` into `symbol`, then enters its body if it has one.
   private mutating func header(_ symbol: Int, start: Int, at p: Int, nested: Bool) {
     let end = s.closing(p)
     parameters(p, end, of: symbol)
@@ -429,6 +396,10 @@ struct ScriptCodeScanner {
       i = stop
     }
     if !nested { s.file.symbols[symbol].signature = s.text(start..<|i) }
+    guard s.token(i).is("{") else { return }  // An overload.
+    s.scopes.append(.init(symbol: symbol, declares: false, chain: nil))
+    s.chain = nil
+    i += 1
   }
 
   private mutating func parameters(_ p: Int, _ end: Int, of symbol: Int) {
@@ -485,20 +456,6 @@ struct ScriptCodeScanner {
     return nil
   }
 
-  private mutating func classDeclaration(start: Int) {
-    let name = s.token(start + 1).text
-    let symbol = s.add(
-      ScannedSymbol(name: name, kind: .type, word: "class", parent: s.owner, line: s.token(start).line, endLine: s.token(start).line))
-    var p = s.closingAngle(start + 2)
-    let from = p
-    while p < s.tokens.count, !s.token(p).is("{") { p = max(p + 1, s.closingAngle(p)) }
-    types(from..<|p, role: .inherits, from: symbol)
-    s.file.symbols[symbol].signature = s.text(start..<|p)
-    s.scopes.append(.init(symbol: symbol, declares: true, chain: nil))
-    s.chain = nil
-    i = p + 1
-  }
-
   private mutating func classMember(_ t: CodeToken) {
     let start = i
     var p = i
@@ -509,7 +466,6 @@ struct ScriptCodeScanner {
       i = max(p, i + 1)
       return
     }
-    let isStatic = (start..<|p).contains { s.token($0).isWord("static") }
     let name = s.token(p).text
     p += 1
     if s.token(p).is("?") || s.token(p).is("!") { p += 1 }
@@ -518,7 +474,7 @@ struct ScriptCodeScanner {
     let open = s.closingAngle(p)
     if s.token(open).is("(") {
       let symbol = s.add(
-        ScannedSymbol(name: name, kind: .function, word: "method", parent: owner, line: line, endLine: line, isStatic: isStatic))
+        ScannedSymbol(name: name, kind: .function, word: "method", parent: owner, line: line, endLine: line))
       // `constructor(private db: Database)` declares a property.
       if name == "constructor" {
         for q in (open + 1)..<|max(open + 2, s.closing(open)) where modifiers.contains(s.token(q).text) && s.token(q + 1).kind == .word && s.token(q + 2).is(":") {
@@ -530,24 +486,9 @@ struct ScriptCodeScanner {
         }
       }
       header(symbol, start: start, at: open, nested: false)
-      if s.token(i).is("{") {
-        s.scopes.append(.init(symbol: symbol, declares: false, chain: nil))
-        s.chain = nil
-        i += 1
-      }
       return
     }
-    var type: TypeName?
-    var end = p
-    if s.token(p).is(":") {
-      end = typeEnd(p + 1)
-      type = typeName((p + 1)..<|end)
-    }
-    value(name: name, word: "property", start: start, at: s.token(end).is("=") ? end + 1 : nil, type: type)
-    let symbol = s.file.symbols.count - 1
-    s.file.symbols[symbol].isStatic = isStatic
-    if end > p { types((p + 1)..<|end, role: .holds, from: symbol) }
-    if !s.token(end).is("=") { i = end }
+    declaration(name: name, word: "property", start: start, at: p)
   }
 
   private mutating func typeBlock(start: Int) {
@@ -557,9 +498,17 @@ struct ScriptCodeScanner {
       ScannedSymbol(name: name, kind: .type, word: word, parent: s.owner, line: s.token(start).line, endLine: s.token(start).line))
     var p = s.closingAngle(start + 2)
     let from = p
-    while p < s.tokens.count, !s.token(p).is("{") { p += 1 }
+    while p < s.tokens.count, !s.token(p).is("{") {
+      p = word == "class" ? max(p + 1, s.closingAngle(p)) : p + 1
+    }
     types(from..<|p, role: .inherits, from: symbol)
     s.file.symbols[symbol].signature = s.text(start..<|p)
+    if word == "class" {
+      s.scopes.append(.init(symbol: symbol, declares: true, chain: nil))
+      s.chain = nil
+      i = p + 1
+      return
+    }
     let end = s.closing(p)
     if word == "interface" { types(p..<|end, role: .holds, from: symbol) }
     s.file.symbols[symbol].endLine = s.token(end - 1).line
@@ -606,6 +555,10 @@ struct ScriptCodeScanner {
       i = p + 5
       return
     }
+    declaration(name: name, word: word, start: start, at: p)
+  }
+
+  private mutating func declaration(name: String, word: String, start: Int, at p: Int) {
     var type: TypeName?
     var end = p
     if s.token(p).is(":") {
@@ -792,7 +745,7 @@ struct ScriptCodeScanner {
       return TypeName(element: s.token(p + 2).text)
     }
     if ["Promise", "Readonly", "Partial", "Required", "NonNullable", "Awaited"].contains(t.text), s.token(p + 1).is("<") {
-      return typeName((p + 2)..<|max(p + 2, s.closingAngle(p + 1) - 1), depth: depth + 1)
+      return typeName((p + 2)..<|(s.closingAngle(p + 1) - 1), depth: depth + 1)
     }
     if s.token(p + 1).is("."), s.token(p + 2).kind == .word, range.contains(p + 2) { return TypeName(name: s.token(p + 2).text) }
     return TypeName(name: t.text)

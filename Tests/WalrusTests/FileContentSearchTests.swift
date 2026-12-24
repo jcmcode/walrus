@@ -88,6 +88,7 @@ func fileContentSearchTests(_ t: T) throws {
     try git(dir, "commit", "-qm", "baseline")
 
     let found = FileContentSearch.searchBlocking("needle", cwd: dir.path)
+    t.eq(FileContentSearch.searchBlocking("needle", cwd: dir.path, limit: .max), found)
     t.eq(found.error, nil)
     t.expect(!found.truncated && !found.timedOut)
     // Tracked and untracked files, not ignored ones, not binaries.

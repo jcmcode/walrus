@@ -31,15 +31,14 @@ package struct CodeMapLayout: Sendable {
     // A type's own members only guide the layout, less than any real use.
     let edges = scope.edges.filter { isInside.contains($0.from) && isInside.contains($0.to) }
       .map { (from: $0.from, to: $0.to, weight: Double($0.weight) + ($0.links.isEmpty ? 0.5 : 0)) }
-    var layers = Self.layers(placed, edges, most: 5 - (before.isEmpty ? 0 : 1) - (after.isEmpty ? 0 : 1) + (placed.count > 24 ? 1 : 0))
+    let layers = Self.layers(placed, edges, most: 5 - (before.isEmpty ? 0 : 1) - (after.isEmpty ? 0 : 1) + (placed.count > 24 ? 1 : 0))
     let order = Self.untangle(layers, scope.edges.map { ($0.from, $0.to, Double(max(1, $0.weight))) }, before: before, after: after)
-    layers = order.layers
 
     var columns: [[Int]] = []
     if !order.before.isEmpty { columns.append(order.before) }
     let first = columns.count
     let rowsWanted = max(mostRows, Int((Double(placed.count) / 6).rounded(.up)))
-    for layer in layers {
+    for layer in order.layers {
       // A long column is folded into several, still in order.
       let parts = max(1, (layer.count + rowsWanted - 1) / rowsWanted)
       let size = (layer.count + parts - 1) / parts
@@ -136,16 +135,17 @@ package struct CodeMapLayout: Sendable {
     var y: [Int: Double] = [:]
     func settle(_ column: [Int]) { for (n, node) in column.enumerated() { y[node] = Double(n) + 0.5 - Double(column.count) / 2 } }
     columns.forEach(settle)
+    let members = columns.map { Set($0) }
     for round in 0..<12 {
       let sweep = round % 2 == 0 ? Array(columns.indices) : columns.indices.reversed()
       for c in sweep {
-        let own = Set(columns[c])
+        let own = members[c]
         let wanted = columns[c].map { node -> (Int, Double) in
           let others = (near[node] ?? []).filter { !own.contains($0.0) && y[$0.0] != nil }
-          let total = others.map(\.1).reduce(0, +)
-          return (node, total > 0 ? others.map { y[$0.0]! * $0.1 }.reduce(0, +) / total : y[node]!)
+          let total = others.reduce(0) { $0 + $1.1 }
+          return (node, total > 0 ? others.reduce(0) { $0 + y[$1.0]! * $1.1 } / total : y[node]!)
         }
-        columns[c] = wanted.enumerated().sorted { ($0.element.1, $0.offset) < ($1.element.1, $1.offset) }.map(\.element.0)
+        columns[c] = wanted.sorted { $0.1 < $1.1 }.map(\.0)
         settle(columns[c])
       }
     }
