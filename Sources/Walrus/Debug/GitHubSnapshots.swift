@@ -27,6 +27,7 @@ import WalrusCore
 
     s.shot("github-issues", CGSize(width: 1100, height: 720)) { screen(feed) }
     s.shot("github-issue-assigned", CGSize(width: 1100, height: 560)) { screen(feed, selecting: items[1].id) }
+    s.shot("github-issues-narrow", CGSize(width: 550, height: 480)) { screen(feed) }
     s.shot("github-prs", CGSize(width: 1100, height: 720)) { screen(feed, .pullRequest) }
     s.shot("github-prs-medium", CGSize(width: 760, height: 560)) { screen(feed, .pullRequest, selecting: items[5].id) }
     s.shot("github-prs-narrow", CGSize(width: 550, height: 560)) { screen(feed, .pullRequest, selecting: items[4].id) }
@@ -64,6 +65,37 @@ import WalrusCore
     r.shot("github-assign-pr", CGSize(width: 540, height: 640)) {
       AssignGitHubItemSheet(request: GitHubAssignRequest(project: project, item: items[3]))
     }
+    // The issue editor: new, editing, a clash with GitHub, and an account that can't label.
+    let repo = GitHubRepository(host: "github.com", owner: "example", name: "walrus")
+    let labels = labelColors.sorted { $0.key < $1.key }.map { GitHubIssueForm.Label(name: $0.key, color: $0.value) }
+    let form = GitHubIssueForm(repository: repo, labels: labels, people: ["hubot", "octocat"])
+    let sheet = CGSize(width: 560, height: 560)
+    r.shot("github-issue-new", sheet) {
+      GitHubIssueSheet(request: GitHubIssueRequest(project: project, preview: form))
+    }
+    var editing = form
+    editing.latest = items[0]
+    r.shot("github-issue-edit", sheet) {
+      GitHubIssueSheet(request: GitHubIssueRequest(project: project, item: items[0], preview: editing))
+    }
+    var mine = GitHubIssueEdit(original: GitHubIssueDraft(items[0]))
+    mine.draft.body = "My own description"
+    editing.latest?.body = "Someone else's description"
+    r.model.githubIssueDrafts.set(mine, project.id, issue: 42)
+    r.shot("github-issue-clash", CGSize(width: 560, height: 620)) {
+      GitHubIssueSheet(request: GitHubIssueRequest(project: project, item: items[0], preview: editing))
+    }
+    r.model.githubIssueDrafts.set(nil, project.id, issue: 42)
+    r.shot("github-issue-reader", sheet) {
+      GitHubIssueSheet(
+        request: GitHubIssueRequest(project: project, preview: GitHubIssueForm(repository: repo, canTriage: false)))
+    }
+    r.shot("github-issue-picker", CGSize(width: 260, height: 300)) {
+      GitHubChoiceList(
+        noun: "labels", choices: labels.map { ($0.name, $0.color) }, selection: .constant(["bug", "ui"]))
+    }
+    GitHubIssueChecks.run(s.model, project: project, feed: feed, form: form)
+
     r.shot("github-sidebar-bits", CGSize(width: 300, height: 60)) {
       HStack { GitHubRefChip(ref: items[0].ref); GitHubRefChip(ref: items[3].ref) }.padding()
     }

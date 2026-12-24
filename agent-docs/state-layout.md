@@ -3,7 +3,7 @@
 Read this before changing persisted state, `Project` fields, workspace layouts or companion panes.
 
 - `Store`: `~/Library/Application Support/walrus/state.json` holds projects, the thread index and layouts. `threads/<id>.json` caches each transcript for instant display on reopen.
-- More files sit beside `state.json`: `drafts.json` (see Composer), `notification-state.json` (see Navigation, unread state and notifications) and the session host's `session-returns.json` (returned prompts awaiting a receipt, see Chat pipeline). Isolated runs keep the first two off the user's disk and start no host.
+- More files sit beside `state.json`: `drafts.json` (see Composer), `github-issue-drafts.json` (unsent issues, see [github.md](github.md)), `notification-state.json` (see Navigation, unread state and notifications) and the session host's `session-returns.json` (returned prompts awaiting a receipt, see Chat pipeline). Isolated runs keep the first three off the user's disk and start no host.
 - `Project` also carries `pinnedThreads` (the pinned block has its own order, apart from `threadOrder`, so unpinning puts a thread back where it was), `lastLaunch` (the New Thread sheet's last picks per agent) and `worktreeSetup`. Each decodes tolerantly. Removing a project forgets its records and never touches a checkout (`ProjectRemovalSummary`).
 - User config is `~/.config/walrus/config.json` (`WalrusConfig` / `AgentSpec`, with `Paths` for locations).
 - Every built-in agent ships enabled, but pickers, subagents and usage only offer agents that are on *and* installed (`WalrusConfig.availableAgents`, `AgentSpec.isInstalled`). Claude and Codex count as installed by their own CLI, because Walrus pre-installs their adapters.

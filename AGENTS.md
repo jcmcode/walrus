@@ -58,6 +58,7 @@ scripts/bundle.sh [--install]     # build/Walrus.app
 | Shortcuts, panes, unread, notifications | [navigation-notifications.md](agent-docs/navigation-notifications.md) |
 | Saved state, workspace layout | [state-layout.md](agent-docs/state-layout.md) |
 | Diffs, merging, pull requests | [diff-landing.md](agent-docs/diff-landing.md) |
+| GitHub screen, creating and editing issues | [github.md](agent-docs/github.md) |
 | Install script, first-run setup | [setup.md](agent-docs/setup.md) |
 | Worktree setup | [worktree-setup.md](agent-docs/worktree-setup.md) |
 | Archiving, deleting, removing worktrees | [worktrees.md](agent-docs/worktrees.md) |

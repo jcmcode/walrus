@@ -575,6 +575,17 @@ private extension CommandPalette {
           title: "GitHub Issues & PRs — \(p.name)", subtitle: counts,
           symbol: "tray.full", shortcut: "⇧⌘G",
           action: { [model] in model.openGitHub(p) }))
+      if let feed, feed.fetchedAt != nil, !feed.hasNoGitHubRemote {
+        out.append(
+          PaletteItem(
+            id: "gh-new-" + p.id.uuidString, category: "GitHub",
+            title: "New GitHub Issue — \(p.name)", subtitle: "",
+            symbol: "plus", searchText: "create open bug report",
+            action: { [model] in
+              model.openGitHub(p)
+              model.newIssue(in: p)
+            }))
+      }
     }
     out += githubItems()
 

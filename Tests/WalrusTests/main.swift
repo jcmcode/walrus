@@ -190,6 +190,7 @@ runSuites([
   ("workspace.drop-outer-share", paneDropOuterShareTests),
   ("workspace.drop-outer-self", paneDropOuterSelfTests),
   ("github", githubTests),
+  ("github.issues", githubIssueTests),
   ("github.live", githubLiveTests),
   ("notifications", notificationTests),
   ("notifications.text", notificationTextTests),

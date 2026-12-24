@@ -496,6 +496,8 @@ final class AppModel {
   var githubFocusItem: String?
   /// Non-nil → the assign-to-agent sheet is open.
   var githubAssign: GitHubAssignRequest?
+  /// Non-nil → the issue editor sheet, for a new issue or an existing one.
+  var githubIssueEditor: GitHubIssueRequest?
   /// Rambles (all projects), persisted in state.json.
   var rambles: [Ramble] = []
   /// Non-nil → the detail area shows this Ramble's board instead of the workspace.
@@ -537,6 +539,9 @@ final class AppModel {
   // GitHub feed (per project id), refreshed by the poller.
   var githubFeeds: [UUID: GitHubFeed] = [:]
   var githubLoading: Set<UUID> = []
+  /// Issues saved from here, by project. A fetch that began before a save would bring the old
+  /// copy back (or drop a new issue), so its result gets these on top.
+  @ObservationIgnored var githubWrites: [UUID: [(item: GitHubItem, at: Date)]] = [:]
   var handoffDraft: HandoffDraft?
   /// The confirmation sheet for switching a thread's agent mid-conversation.
   var agentSwitchRequest: AgentSwitchRequest?
@@ -839,6 +844,8 @@ final class AppModel {
   @ObservationIgnored let store: Store
   /// Last successful GitHub poll per project, so the feed shows immediately after relaunch.
   @ObservationIgnored let githubCache: GitHubFeedCache
+  /// Issue text that hasn't been sent to GitHub yet.
+  @ObservationIgnored let githubIssueDrafts: GitHubIssueDraftStore
   /// Projects fetched live this session (cached feeds have `fetchedAt` but may be stale).
   @ObservationIgnored private var githubFetchedLive: Set<UUID> = []
   @ObservationIgnored private var sessions: [UUID: ThreadSession] = [:]
@@ -874,6 +881,8 @@ final class AppModel {
       statusWorkDir = Paths.statusDir
     }
     githubCache = GitHubFeedCache(dir: stateDir.appendingPathComponent("github"))
+    githubIssueDrafts = GitHubIssueDraftStore(
+      url: Snapshots.isIsolatedRun ? nil : stateDir.appendingPathComponent("github-issue-drafts.json"))
     draftStore = DraftStore(
       url: Snapshots.isIsolatedRun ? nil : stateDir.appendingPathComponent(Paths.draftsFile.lastPathComponent))
     let config = WalrusConfig.load()
@@ -2054,6 +2063,8 @@ final class AppModel {
     githubFeeds[project.id] = nil
     githubFetchedLive.remove(project.id)
     githubCache.delete(project.id)
+    githubWrites[project.id] = nil
+    githubIssueDrafts.removeAll(project.id)
     if githubProject == project.id { closeGitHub() }
     if gitGraphProject == project.id { closeGitGraph() }
     if newChatProject == project.id { newChatProject = nil }
@@ -2544,6 +2555,7 @@ final class AppModel {
     draftStore.flush()
     notificationPrefs.flush()
     githubCache.flush()
+    githubIssueDrafts.flush()
     subagentCoordinator.flushCatalog()
     ScratchStore.shared.flush()
   }
@@ -2663,6 +2675,7 @@ final class AppModel {
     guard !Snapshots.isIsolatedRun, !githubLoading.contains(id) else { return }
     githubLoading.insert(id)
     let path = project.path
+    let started = Date()
     Task {
       let result = await Task.detached(priority: .utility) {
         GitHubFeedFetcher.fetch(repo: path)
@@ -2678,7 +2691,9 @@ final class AppModel {
             notifyGitHub(c, project: name)
           }
         }
-        feed.items = items
+        let late = githubWrites[id]?.filter { $0.at > started } ?? []
+        githubWrites[id] = late.isEmpty ? nil : late
+        feed.items = late.reduce(items) { GitHubIssues.applying($1.item, to: $0) }
         feed.fetchedAt = Date()
         feed.error = nil
         feed.errorKind = nil

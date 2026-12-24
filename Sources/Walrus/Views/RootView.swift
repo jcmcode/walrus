@@ -149,6 +149,9 @@ struct RootView: View {
     .sheet(item: $model.githubAssign) { req in
       AssignGitHubItemSheet(request: req)
     }
+    .sheet(item: $model.githubIssueEditor) { req in
+      GitHubIssueSheet(request: req)
+    }
     .sheet(isPresented: $model.showSubagentSetup) {
       SubagentSetupSheet(isFirstRun: !model.config.subagentsSetupComplete)
         .environment(model)
