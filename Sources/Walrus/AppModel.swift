@@ -2775,6 +2775,7 @@ final class AppModel {
     subagentCoordinator.flushCatalog()
     ScratchStore.shared.flush()
     TerminalTabStore.shared.flush()
+    projectSkills.finishChanges()
   }
 
   // MARK: - Terminals

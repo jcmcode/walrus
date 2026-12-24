@@ -90,10 +90,15 @@ struct SkillState {
   var saved = [SavedSkill]()
   var layouts = [String: SkillLayout]()
   var removed = [String: SkillStamp]()
+  /// Which project's skills a folder gets when more than one could claim it. The host starts
+  /// chats knowing only the chat's own project, so refresh writes the answer here.
+  var owners = [String: UUID]()
 
   func unreadable(_ name: String) -> Bool { unknownScopes[name] != nil }
-  func uncertain(_ path: String) -> Bool {
+  /// With a name, a record that says it is about another skill doesn't count.
+  func uncertain(_ path: String, name: String? = nil) -> Bool {
     unknownCopies.contains { raw in
+      if let name, let other = (raw as? Object)?["name"] as? String, other != name { return false }
       guard let value = (raw as? Object)?["path"] as? String else { return true }
       return SkillFolder.absolute(value) == path
     }
@@ -126,6 +131,7 @@ struct SkillState {
     saved = read("saved", saved)
     layouts = read("layouts", layouts)
     removed = read("removed", removed)
+    owners = read("owners", owners)
     extra = values
     struct Scope: Decodable { var all: Bool?; var projects: Set<UUID>? }
     for (name, raw) in rawScopes {
@@ -171,6 +177,7 @@ struct SkillState {
     if values["layouts"] == nil { values["layouts"] = try JSONSerialization.jsonObject(with: encoder.encode(layouts)) }
     if values["saved"] == nil { values["saved"] = try JSONSerialization.jsonObject(with: encoder.encode(saved)) }
     if values["removed"] == nil { values["removed"] = try JSONSerialization.jsonObject(with: encoder.encode(removed)) }
+    values["owners"] = owners.mapValues(\.uuidString)
     values["outputs"] = outputs
     return try JSONSerialization.data(withJSONObject: values)
   }
@@ -194,7 +201,7 @@ package struct SkillStore: Sendable {
 
   /// Only hold the settings lock for short read/merge/write operations. Concurrent
   /// launches and the window can prepare different worktrees independently.
-  func withLock<T>(_ name: String, _ body: () throws -> T) throws -> T {
+  func withLock<T>(_ name: String, wait: TimeInterval = 1.8, _ body: () throws -> T) throws -> T {
     let root = try SkillFolder(directory.path)
     // Darwin can return ENOENT when two processes first create the same lock.
     var lock: Int32 = -1
@@ -205,7 +212,7 @@ package struct SkillStore: Sendable {
     }
     guard lock >= 0 else { throw skillIO("Skills") }
     defer { close(lock) }
-    let until = ProcessInfo.processInfo.systemUptime + 1.8
+    let until = ProcessInfo.processInfo.systemUptime + wait
     while flock(lock, LOCK_EX | LOCK_NB) != 0 {
       guard errno == EWOULDBLOCK, ProcessInfo.processInfo.systemUptime < until else {
         throw SkillProblem("Skills are busy. Walrus will try again on the next refresh.")
@@ -332,7 +339,8 @@ package struct SkillStore: Sendable {
   }
 
   package func resolve(_ issue: SkillIssue, row: SkillRow, keep: Bool) throws {
-    try checkoutLock(issue.path) {
+    // The window's own scan can hold this lock. Nothing retries a choice the user just made.
+    try checkoutLock(issue.path, wait: 10) {
       let changed = SkillProblem("The copy changed. Review it again.")
       if issue.output {
         guard let saved = try locked({ $0.saved.first { $0.location == issue.path && $0.edited && $0.name == row.name } }),
@@ -383,9 +391,9 @@ package struct SkillStore: Sendable {
     }
   }
 
-  func checkoutLock<T>(_ path: String, _ body: () throws -> T) throws -> T {
+  func checkoutLock<T>(_ path: String, wait: TimeInterval = 1.8, _ body: () throws -> T) throws -> T {
     let key = SHA256.hash(data: Data(path.utf8)).prefix(2).map { String(format: "%02x", $0) }.joined()
-    return try withLock("skills-\(key).lock", body)
+    return try withLock("skills-\(key).lock", wait: wait, body)
   }
 
   /// Only live skills and links. Setup also skips private generation folders.

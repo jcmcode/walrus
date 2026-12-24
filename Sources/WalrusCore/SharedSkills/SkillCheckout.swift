@@ -229,6 +229,7 @@ struct SkillCheckout {
     let conflict = SkillProblem("An existing skill takes precedence.")
     guard SkillImport.valid(name) else { throw conflict }
     let shared = try shared()
+    let targets = shared ? [SkillGit.targets(name)[0]] : SkillGit.targets(name)
     let tracked = try git?.tracked(name, shared: shared, removing: desired == nil) == true
     if tracked && desired != nil { throw SkillProblem("A tracked skill takes precedence.") }
     if desired != nil { try store.ensureFolders(self, project: item.project, agents: true, shared: shared) }
@@ -265,7 +266,9 @@ struct SkillCheckout {
       } else {
         if desired != nil {
           guard let files else { throw SkillProblem("Can’t read an edited file. Show the copy to check it.") }
-          return SkillIssue(path, "Edited copy", edit: files.hash)
+          // Only the user can decide about an edit, so it stays even where Git can see it.
+          let shown = git.map { $0.shows(targets) ?? !$0.ignores(targets[0] + "/SKILL.md") } == true
+          return SkillIssue(path, shown ? "Edited copy that Git doesn’t ignore" : "Edited copy", edit: files.hash)
         }
         // Preserve the entire directory, even if a placed file became a link.
         item.savedEdit = true
@@ -298,8 +301,17 @@ struct SkillCheckout {
     try save(item)
     if let desired, let git {
       let changed = try store.withLock("skills-exclude.lock") { try git.exclude(name, enabled: true) }
-      if changed || desired.hash != item.copy?.hash || (!shared && item.link == nil) {
-        try git.checkIgnored(name, files: desired, shared: shared)
+      if changed || desired.hash != item.copy?.hash || (!shared && item.link == nil)
+        || git.shows(targets) != false {
+        do { try git.checkIgnored(name, files: desired, shared: shared) }
+        catch let shown as SkillShown {
+          // Edits were returned above, so what is still here is unchanged. Take it back before
+          // someone stages it. Its script output goes to the saved files.
+          if item.copy != nil || item.link != nil {
+            _ = try reconcile(&item, desired: nil, store: store, restoring: [], save: save)
+          }
+          throw shown
+        }
       }
     } else if desired == nil, let claude, try matchesLink(item, claude) {
       if !tracked || git?.tracksLink(name) == false {
@@ -377,7 +389,13 @@ struct SkillCheckout {
     }
 
     let live = agents.flatMap { try? SkillFolder(name, in: $0.fd) }
-    let keep = desired == nil || interruptedRemoval ? 0 : 2
+    // Old generations sit beside the skills folder, under an ignore rule of their own.
+    let exposed = item.retired?.contains { old in
+      guard old.parent.hasPrefix(path + "/.agents/.walrus-") else { return false }
+      let relative = String(old.path.dropFirst(path.count + 1))
+      return git.map { $0.shows([relative]) ?? !$0.ignores(relative) } == true
+    } == true
+    let keep = desired == nil || interruptedRemoval || exposed ? 0 : 2
     let retired = item.retired ?? []
     var remaining = [RetiredSkill]()
     for (index, old) in retired.enumerated() {

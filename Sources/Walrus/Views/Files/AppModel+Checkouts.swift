@@ -150,6 +150,8 @@ extension AppModel {
   func refreshAfterSwitch(_ cwd: String, root: String) {
     let visible = workPlace.flatMap { Git.inCheckout($0.cwd, root: root) ? $0.cwd : nil }
     switchedCheckout = (visible ?? cwd, UUID())
+    // The new branch's ignore rules can show Walrus's skill copies to Git.
+    projectSkills.refresh()
     if visible != nil { refreshProjectCommands() }
     for doc in checkoutDocuments(root) where doc.loaded && !doc.isDirty {
       doc.reloadFromDisk()

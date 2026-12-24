@@ -42,19 +42,26 @@ final class SkillEvents {
   var busy = false
   @ObservationIgnored private var events: SkillEvents?
   @ObservationIgnored private var notices: SkillEvents?
+  @ObservationIgnored private let home: String
   @ObservationIgnored private weak var model: AppModel?
   @ObservationIgnored private var complete = false
   @ObservationIgnored private var removed = Set<UUID>()
   @ObservationIgnored private var pending = false
-  @ObservationIgnored private var queue = DispatchQueue(label: "walrus.project-skills", qos: .utility)
+  @ObservationIgnored private var scanning = false
+  @ObservationIgnored private var changing = 0
+  @ObservationIgnored private var outdated = false
+  @ObservationIgnored private let work = SkillWork()
 
-  init(directory: URL?) { store = directory.map(SkillStore.init) }
+  init(directory: URL?, home: String = Paths.home) {
+    store = directory.map(SkillStore.init)
+    self.home = home
+  }
 
   func start(_ model: AppModel, complete: Bool) {
     guard let store else { return }
     self.model = model
     self.complete = complete
-    queue.async { [weak self] in
+    work.scan { [weak self] in
       try? store.prepare()
       DispatchQueue.main.async { [weak self] in
         self?.notices = SkillEvents(store.notices) { [weak self] in
@@ -84,30 +91,56 @@ final class SkillEvents {
   }
 
   func refresh() {
-    guard store != nil else { return }
-    if busy { pending = true; return }
-    perform { _ in }
-  }
-
-  func perform(_ change: @escaping @Sendable (SkillStore) throws -> Void) {
     guard let store, let model else { return }
+    if scanning || changing > 0 { pending = true; return }
     let worktreeRoot = model.config.worktreeRoot, removed = removed
-    let projects = model.projects, threads = model.threads, complete = complete
+    let projects = model.projects, threads = model.threads, complete = complete, home = home
+    scanning = true
+    outdated = false
     busy = true
-    queue.async { [weak self] in
+    work.scan { [weak self] in
       let result = Result {
-        try change(store)
-        return try store.refresh(projects: projects, threads: threads, home: Paths.home, complete: complete, removed: removed, worktreeRoot: worktreeRoot)
+        try store.refresh(projects: projects, threads: threads, home: home, complete: complete, removed: removed, worktreeRoot: worktreeRoot)
       }
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
-        self.busy = false
+        self.scanning = false
         switch result {
-        case .success(let rows): self.rows = rows; self.error = nil
+        // Rows read before a change would show the old choice again until the next scan.
+        case .success(let rows): if !self.outdated { self.rows = rows; self.error = nil }
         case .failure(let error): self.error = error.localizedDescription
         }
-        if self.pending { self.pending = false; self.refresh() }
+        self.settle()
       }
     }
+  }
+
+  func perform(_ change: @escaping @Sendable (SkillStore) throws -> Void) {
+    guard let store, model != nil else { return }
+    changing += 1
+    busy = true
+    work.change { [weak self] in
+      let result = Result { try change(store) }
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.changing -= 1
+        switch result {
+        case .success: self.outdated = true; self.pending = true
+        case .failure(let error): self.error = error.localizedDescription
+        }
+        self.settle()
+      }
+    }
+  }
+
+  private func settle() {
+    busy = scanning || changing > 0
+    if !busy && pending { pending = false; refresh() }
+  }
+
+  /// Quitting keeps what the user confirmed, but never waits for the checkouts to be scanned.
+  func finishChanges() {
+    guard changing > 0 else { return }
+    if !work.finishChanges(within: 3) { NSLog("walrus: quit before a skill change was saved") }
   }
 }

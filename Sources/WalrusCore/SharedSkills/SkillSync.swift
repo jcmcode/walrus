@@ -85,9 +85,25 @@ extension SkillStore {
     let projects = projects.filter { !$0.isRemote }, threads = threads.filter { !$0.isRemote }
     try prepare()
     let libraryFolder = try SkillFolder(library.path)
-    let names = Set(try libraryFolder.names().filter { !SkillFiles.skip($0) })
-    let ids = Set(projects.map(\.id))
+    var ids = Set(projects.map(\.id))
+    let paths = Dictionary(projects.map { ($0.id, Git.canonicalPath($0.path)) }, uniquingKeysWith: { a, _ in a })
+    var claims = [String: [UUID]]()
+    for thread in threads where launch == nil && thread.isWorktree && ids.contains(thread.projectID) && !thread.isHidden {
+      claims[Git.canonicalPath(thread.effectiveWorktreePath), default: []].append(thread.projectID)
+    }
+    // A change can be saved while this runs. Adding publishes the folder before its scope and
+    // removing does both under this lock, so read the names here or a new scope looks stale.
+    var names = Set<String>()
     var state = try locked { state in
+      names = Set(try libraryFolder.names().filter { !SkillFiles.skip($0) })
+      if launch == nil, !state.scopes.isEmpty || !state.copies.isEmpty {
+        let owners = Self.owners(projects: projects, paths: paths, claims: claims,
+          previous: state.owners.filter { complete ? ids.contains($0.value) : !removed.contains($0.value) }, complete: complete)
+        if owners != state.owners {
+          state.owners = owners
+          try save(state)
+        }
+      }
       if launch == nil, complete || !removed.isEmpty {
         let previous = state.scopes
         state.scopes = state.scopes.filter { names.contains($0.key) }
@@ -100,7 +116,6 @@ extension SkillStore {
       return state
     }
 
-    let paths = Dictionary(projects.map { ($0.id, Git.canonicalPath($0.path)) }, uniquingKeysWith: { a, _ in a })
     var locations = [String: UUID]()
     var checkouts = [String: Result<SkillCheckout, Error>]()
     func checkout(_ path: String) throws -> SkillCheckout {
@@ -127,11 +142,13 @@ extension SkillStore {
       var path = launch.isWorktree ? launch.effectiveWorktreePath : main
       if !launch.isWorktree, Git.canonicalPath(launch.cwd) != main, let top = Git.topLevel(launch.cwd),
         top != Git.topLevel(main) { path = top }
-      locations[Git.canonicalPath(path)] = launch.projectID
+      path = Git.canonicalPath(path)
+      // The folder keeps the skills the last refresh gave it, not those of whoever starts here.
+      let owner = state.owners[path] ?? launch.projectID
+      ids.insert(owner)
+      locations[path] = owner
     } else {
-      for thread in threads where thread.isWorktree && ids.contains(thread.projectID) && !thread.isHidden {
-        locations[Git.canonicalPath(thread.effectiveWorktreePath)] = thread.projectID
-      }
+      for (path, projects) in claims { locations[path] = state.owners[path] ?? projects[0] }
       for project in projects {
         guard let path = paths[project.id] else { continue }
         if !state.scopes.isEmpty || !state.removed.isEmpty || state.copies.contains(where: { $0.project == project.id }),
@@ -172,7 +189,6 @@ extension SkillStore {
     let all = names.union(state.copies.map(\.name)).union(state.outputs.keys)
       .union(state.saved.map(\.name)).union(state.removed.keys)
     let ordered = locations.sorted { $0.key < $1.key }
-    let referenced = Set(threads.filter(\.isWorktree).map { Git.canonicalPath($0.effectiveWorktreePath) }).union(paths.values)
     for name in all.sorted() {
       let url = library.appendingPathComponent(name)
       var item: SkillImport?
@@ -249,10 +265,15 @@ extension SkillStore {
             && (try? SkillCheckout(path, inspect: false).parent(".agents", create: false)?.info(name)) != nil else { continue }
           do {
             guard FileManager.default.fileExists(atPath: path) else {
-              if let old = recorded, !referenced.contains(path), let common = old.common,
-                let list = trees[common], !list.isEmpty, !list.contains(where: { $0.path == path }),
-                access(path, F_OK) != 0, errno == ENOENT {
+              if let old = recorded, let common = old.common, Self.removed(old, from: trees[common] ?? []) {
                 try checkoutLock(path) {
+                  // Old generations had a rule of their own in the shared file.
+                  if let id = state.layouts[path]?.history, let metadata = try? SkillFolder(common) {
+                    let git = SkillGit(path: path, common: common, prefix: old.prefix ?? "", metadata: metadata)
+                    _ = try withLock("skills-exclude.lock") {
+                      try git.exclude(".agents/.walrus-" + id.uuidString, enabled: false, history: true)
+                    }
+                  }
                   state = try locked { latest in
                     latest.copies.removeAll { $0 == old }
                     latest.layouts[path] = nil
@@ -340,7 +361,8 @@ extension SkillStore {
                   }
                 }
               } catch {
-                if current.copy == nil && current.link == nil && current.pending == nil && current.staging == nil {
+                if current.copy == nil && current.link == nil && current.pending == nil && current.staging == nil
+                  && current.retired?.isEmpty != false {
                   try record(nil)
                   if let git = target.git { withdraw[key(git)] = git }
                 }
@@ -400,7 +422,7 @@ extension SkillStore {
         let outputs = state.saved.filter { $0.name == name && ($0.project == project.id ||
           ($0.edited && complete && !ids.contains($0.project))) }
         var row = SkillRow(name, url: url, summary: item?.summary ?? "", hash: hash, scope: scope)
-        row.issues = issues[project.id] ?? []
+        row.issues = launch == nil ? issues[project.id] ?? [] : issues.values.flatMap { $0 }
         if let problem { row.issues.append(SkillIssue(url.path, problem)) }
         if let scope, let message = scope.visibility(project, projects: projects) {
           row.issues.append(SkillIssue(project.path, message))
@@ -457,6 +479,32 @@ extension SkillStore {
       }
     }
     return rows
+  }
+
+  /// Folders more than one project could claim. A project's own root always wins. A worktree
+  /// with chats from several keeps the project it had, so a launch can't change its skills.
+  private static func owners(projects: [Project], paths: [UUID: String], claims: [String: [UUID]],
+    previous: [String: UUID], complete: Bool) -> [String: UUID] {
+    var owners = complete ? [:] : previous
+    for (path, ids) in claims where Set(ids).count > 1 {
+      owners[path] = previous[path].flatMap { ids.contains($0) ? $0 : nil } ?? ids[0]
+    }
+    for project in projects { if let path = paths[project.id] { owners[path] = project.id } }
+    return owners
+  }
+
+  /// Git has dropped the worktree and its folder is gone, so nothing is left to hide there. A
+  /// chat that still names it can be restored: that places the skill and its rules again.
+  /// A disk that isn't mounted, or a removal that can still be undone, isn't an answer.
+  private static func removed(_ copy: SkillCopy, from trees: [GitWorktree]) -> Bool {
+    let path = copy.path, prefix = copy.prefix ?? ""
+    let root = prefix.isEmpty ? path : String(path.dropLast(prefix.count))
+    guard !trees.isEmpty, !Git.removalPending(root), access(path, F_OK) != 0, errno == ENOENT else { return false }
+    // A project below the root of a checkout that is still there: only its own folder went.
+    if !prefix.isEmpty, access(root, F_OK) == 0 { return true }
+    guard !trees.contains(where: { $0.path == root }) else { return false }
+    let parts = path.split(separator: "/")
+    return parts.first != "Volumes" || parts.count < 2 || access("/Volumes/" + parts[1], F_OK) == 0
   }
 
   private static func discovered(_ path: String, source: String, owned: [SkillCopy]) -> [SkillRow] {
