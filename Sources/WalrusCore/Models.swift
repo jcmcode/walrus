@@ -304,6 +304,23 @@ public struct ToolInfo: Codable, Hashable, Sendable {
   public var locations: [String]
   public var rawInput: String?  // pretty JSON, for the expanded view
   public var rawOutput: String?
+
+  /// Some adapters send only a terminal reference alongside streamed stdout. Keep the
+  /// expanded row and Find in agreement when the adapter also supplies formatted output.
+  package var displayedContent: [ToolContent] {
+    guard let rawOutput else { return content }
+    for entry in content {
+      switch entry {
+      case .diff: return content
+      case .text(let text) where text.contains(where: { !$0.isWhitespace }): return content
+      default: continue
+      }
+    }
+    let trimmed = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed != "exit code 0", trimmed != "{}" else { return content }
+    return content + [.text(rawOutput)]
+  }
+
   /// Set when this tool call launched a subagent (claude Agent/Task, codex spawn);
   /// holds the subagent's own events. Additive; nil for older transcripts.
   public var subagent: SubagentInfo?

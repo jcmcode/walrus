@@ -204,7 +204,7 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⌥⌘→ / ⌥⌘← | Focus next / previous pane |
 | ⇧⌘⏎ | Zoom the active pane, or maximize the editor in Code view |
 | ⌘W | Close the active pane of a split (asks before ending a running process; a chat keeps running), the editor's tab in Code view, else the window |
-| ⌘F | Find in the transcript (⌘G next, ⇧⌘G previous while the find bar is open) |
+| ⌘F | Find in the transcript, including command output and deleted lines (⌘G next, ⇧⌘G previous while the find bar is open) |
 | ⇧⌘F | Filter threads |
 | ⌃⌘↑ / ⌃⌘↓ | Previous / next prompt in the transcript |
 | ⏎ / ⇧⏎ | Send / newline (⏎ / ⎋ answer a permission prompt when the composer is empty) |
