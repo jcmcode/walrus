@@ -745,7 +745,10 @@ private func skillLife(_ t: T, _ label: String, known: Bool, in make: (_ body: (
         t.eq(try listed().map { $0.message.contains("can’t confirm") }, [!known])
         _ = try Git.recreateWorktree(repo: f.repo.path, path: tree, branch: "topic").get()
         // Returned, or still listed. Never neither.
-        t.eq(try listed().count, known ? 0 : 1)
+        // From another disk they come back as a copy, and the saved ones stay listed as well.
+        var here = stat(), there = stat()
+        _ = (stat(f.repo.path, &here), stat(f.store.directory.path, &there))
+        t.eq(try listed().count, known && here.st_dev == there.st_dev ? 0 : 1)
         t.eq(f.fm.fileExists(atPath: tree + "/" + copyPath + "/output/a.txt"), known)
       default:
         for scope in [SkillScope(projects: [f.project.id]), SkillScope(), nil] {
