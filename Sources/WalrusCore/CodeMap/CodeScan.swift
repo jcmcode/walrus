@@ -82,6 +82,8 @@ struct ScannedLocal: Sendable {
   var value: ScannedValue?
   /// A type declared inside a function.
   var symbol: Int?
+  /// What a function declared inside another takes.
+  var parameters: [ScannedParameter]?
   /// `guard let name else`: what had the name before, so using it is using that.
   var same = false
   /// The one of the same name around it, by its place in the list. Looking outward hops along
@@ -141,6 +143,10 @@ indirect enum ChainValue: Sendable {
   case returns(ScannedValue)
   /// What a function of the system's that puts it together is called with: `zip(a, b)`.
   case given([ScannedValue])
+  /// The same for any other call, where it only counts if the call says it returns that.
+  case handed(ScannedValue)
+  /// `a + b`, which is a list when one of them is.
+  case sum(ScannedValue, ScannedValue)
   /// `import("./x")`, whose parts are what the file exports.
   case module(String)
   /// `\.name`: what this call is given, of each.
@@ -170,6 +176,8 @@ struct ClosureParameter: Sendable {
   /// What a system function hands on just as it is: `.sheet(item: $review) { review in`. With the
   /// label it has there, which says it is the system's function.
   var passed: (value: ScannedValue, label: String)?
+  /// What else the call is given, for a key path: `T` of `KeyPath<T, Date>` is said there.
+  var others: [(label: String, value: ScannedValue)] = []
 }
 
 struct ScannedReference: Sendable {
@@ -187,6 +195,8 @@ struct ScannedReference: Sendable {
   var first: ScannedValue?
   /// A label in `Foo(name: …)`: the property it sets, when `Foo` has no `init` of its own.
   var sets = false
+  /// `rows.count == 3`: compared or asked for more, which a function that isn't called can't be.
+  var isValue = false
 }
 
 struct ScriptImport: Sendable {

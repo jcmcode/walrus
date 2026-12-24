@@ -237,7 +237,8 @@ func codeMapSystemTests(_ t: T) throws {
     extension EnvironmentValues { var plan: Plan { get { .blank } set {} } }
     extension UTType { static let job = UTType(exportedAs: "a") }
     extension NSAttributedString.Key { static let quoted = NSAttributedString.Key("q") }
-    extension NSView { func tidy() {} }
+    extension NSView { func tidy() {}
+      func parts<T: NSView>(of type: T.Type) -> [T] { [] } }
     """,
     "Use.swift": """
     func dictionaries(jobs: [Job]) {
@@ -286,7 +287,10 @@ func codeMapSystemTests(_ t: T) throws {
       func makeCoordinator() -> Coordinator { Coordinator() }
       func updateNSView(_ view: NSView, context: Context) { context.coordinator.sync(); _ = context.environment.plan }
     }
-    final class Page: NSTextView { func fix() { tidy() } }
+    final class Page: NSTextView { var shownText = ""
+      func fix() { tidy() } }
+    func pages() { _ = NSHostingView(rootView: Text("a")).parts(of: Page.self).map(\\.shownText) }
+    func labels() { _ = NSTextFieldCell().parts(of: Page.self).map(\\.shownText) }
     private extension Optional where Wrapped == Job { func orStop() {} }
     func optional(job: Job?, shade: Shade?) { job.orStop(); shade.orStop() }
     extension View { fileprivate func boxed() -> some View { self } }
@@ -335,6 +339,8 @@ func codeMapSystemTests(_ t: T) throws {
   has("styled", "uses Key.quoted")
   has("Field.updateNSView", "calls Coordinator.sync", "uses EnvironmentValues.plan")
   has("Page.fix", "calls NSView.tidy")
+  has("pages", "calls NSView.parts", "uses Page.shownText")
+  hasNot("labels", "shownText")
   has("boxes", "calls View.boxed?")
   // An optional's own, of that type only.
   has("optional", "calls Optional.orStop")
@@ -432,6 +438,122 @@ func codeMapCallsTests(_ t: T) throws {
     has(name, "uses Disk.path")
   }
   t.eq(to("needed", "open"), [19])
+}
+
+/// Whose property a key path names, by what it is given to.
+func codeMapKeyPathTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "a.swift": codeMapKeyPathSource,
+    "b.swift": """
+    struct Other { struct Entry { var digest = 1 } }
+    struct Files { struct Entry { var data = 1 }
+      var entries = [String: Entry]()
+      func summed() { entries.mapValues(\\.digest) } }
+    extension Files.Entry { var digest: Int { 1 } }
+    """,
+  ])
+  func uses(_ name: String, _ wanted: Set<String>, line: UInt = #line) {
+    let found = links(map, from: name)
+    t.expect(wanted.isSubset(of: found), "\(name): \(found)", line: line)
+  }
+  func usesNone(_ name: String, line: UInt = #line) {
+    let found = links(map, from: name).filter { $0.hasSuffix(".name") || $0.hasSuffix(".size") || $0.hasSuffix(".first") }
+    t.expect(found.isEmpty, "\(name): \(found)", line: line)
+  }
+  for name in [
+    "sum", "sums", "joined", "grouped", "paired", "decoded", "every", "generic", "genericLater", "genericElement", "local", "localLabel",
+    "comparator", "comparators", "asked", "typed", "typedList", "returned", "standard", "handed", "observed", "registrar",
+  ] { uses("Board.\(name)", ["uses Row.name"]) }
+  uses("Board.changed", ["uses Board.rows"])
+  uses("Board.apart", ["uses Row.name", "uses Tag.size"])
+  // The other `Entry` has no `digest` of its own to be mistaken for.
+  uses("Files.summed", ["uses Entry.digest"])
+  for name in [
+    "foreign", "foreignSum", "notOurs", "wrongLabel", "overloaded", "unbound", "plainType", "ownObserve", "elsewhereComparator", "text", "notHanded", "shadowed",
+  ] { usesNone("Board.\(name)") }
+}
+
+private let codeMapKeyPathSource = """
+struct Row { var name = ""; var size = 1 }
+struct Tag { var name = ""; var size = 1 }
+enum Side: CaseIterable { case left, right
+  var name: String { "" } }
+class State { var rows: [Row] = [] }
+func best<T>(_ list: [T], by: KeyPath<T, String>) {}
+func later<T>(by: (T) -> String, in list: [T]) {}
+func each<S: Sequence>(_ list: S, by: KeyPath<S.Element, String>) {}
+func nothing<T>(_ n: Int, by: KeyPath<T, String>) {}
+func shadow<Tag>(_ n: Int, by: KeyPath<Tag, String>) {}
+func plain(_ view: SystemView, by: KeyPath<SystemView, String>) {}
+func locked<T>(_ body: (State) throws -> T) rethrows -> T { fatalError() }
+func busy<T>(_ value: T, _ body: (State) -> Void) -> T { value }
+class Watcher { func observe(_ path: KeyPath<Tag, Int>) {} }
+class Board {
+  var rows: [Row] = []
+  var more: [Row] = []
+  var tags: [Tag] = []
+  var byID: [String: [Row]] = [:]
+  let registrarOf = ObservationRegistrar()
+  let row = Row()
+  func sum() { (rows + more).map(\\.name) }
+  func sums() { let all = (elsewhere() ?? []) + rows + more; all.map(\\.name) }
+  func joined() { byID.values.joined().map(\\.name) }
+  func grouped() { let g = Dictionary(grouping: rows, by: { $0 }); g["a"]?.map(\\.name) }
+  func paired() { let p = Dictionary(uniqueKeysWithValues: rows.map { ("", $0) }); p.values.map(\\.name) }
+  func decoded() { let c = system(); ((try? c.decode([Row].self, forKey: .rows)) ?? []).map(\\.name) }
+  func every() { rows.allSatisfy(\\.name.isEmpty) }
+  func generic() { best(rows, by: \\.name) }
+  func genericLater() { later(by: \\.name, in: rows) }
+  func genericElement() { each(rows, by: \\.name) }
+  func local() { func pick(_ n: Int, _ of: (Row) -> String) {}; pick(1, \\.name) }
+  func localLabel() { func pick(of: (Row) -> String, or: (Tag) -> Int) {}; pick(of: \\.name, or: { _ in 1 }) }
+  func apart() { func pick(of: (Row) -> String, or: (Tag) -> Int) {}; pick(of: \\.name, or: \\.size) }
+  func comparator() { rows.sorted(using: KeyPathComparator(\\.name)) }
+  func comparators() { rows.sorted(using: [KeyPathComparator(\\.name), KeyPathComparator(\\.size)]) }
+  func asked() { row[keyPath: \\.name] }
+  func typed() { let path: KeyPath<Row, String> = \\.name }
+  func typedList() { let paths: [KeyPath<Row, String>] = [\\.name, \\.name] }
+  func returned() -> KeyPath<Row, String> { return \\.name }
+  func standard(_ of: (Row) -> String = \\.name) {}
+  func handed() { let s = locked { state in state.rows.isEmpty; return state }; s.rows.map(\\.name) }
+  func observed() { let one = Seen(); one.observe(\\.row.name) }
+  func registrar() { registrarOf.access(row, keyPath: \\.name) }
+  func changed() { withMutation(keyPath: \\.rows) {} }
+
+  func foreign() { elsewhere().map(\\.name) }
+  func foreignSum() { (elsewhere() + somewhere()).map(\\.name) }
+  func notOurs() { 5.map(\\.name) }
+  func wrongLabel() { func pick(of: (Row) -> String) {}; pick(or: \\.name) }
+  func overloaded() { func pick(_ of: (Row) -> String) {}; func pick(_ of: (Tag) -> String) {}; pick(\\.name) }
+  func unbound() { nothing(1, by: \\.name) }
+  func shadowed() { shadow(1, by: \\.name) }
+  func plainType() { plain(elsewhere(), by: \\.name) }
+  func ownObserve() { Watcher().observe(\\.first) }
+  func elsewhereComparator() { store(rows, KeyPathComparator(\\.name)) }
+  func text() { (rows.count + more.count).map(\\.name) }
+  func notHanded() { let s = busy(1) { state in return state }; s.rows.map(\\.name) }
+}
+class Seen { var row = Row(); var first = 1 }
+"""
+
+/// A property read as a value is never the function of the same name.
+func codeMapValueOrCallTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "a.swift": """
+    class Grid: SystemGrid { func numberOfRows(in view: Int) -> Int { 1 }
+      func total(_ n: Int) -> Int { n }
+      var total: Int { 2 } }
+    struct Page { let grid: Grid
+      func compares() { grid.numberOfRows == 3 }
+      func both() { grid.total == 3 }
+      func hands() { use(grid.numberOfRows) }
+      func calls() { grid.numberOfRows(in: 1) == 3 } }
+    """
+  ])
+  t.expect(!links(map, from: "Page.compares").contains("uses Grid.numberOfRows"))
+  t.expect(links(map, from: "Page.both").contains("uses Grid.total"), "\(links(map, from: "Page.both"))")
+  t.expect(links(map, from: "Page.hands").contains("uses Grid.numberOfRows"), "\(links(map, from: "Page.hands"))")
+  t.expect(links(map, from: "Page.calls").contains("calls Grid.numberOfRows"), "\(links(map, from: "Page.calls"))")
 }
 
 func codeMapScopeTests(_ t: T) throws {
@@ -648,8 +770,14 @@ func codeMapBrokenTests(_ t: T) throws {
     func w1() { do throws(A) { try b { c } d: { e } } catch let e as F.G where e.h { e.i(_:j:) } catch let k { k.l } catch { error.m(n:) { o } } }
     extension A.B: C { case d(E), f; static func == (a: Self, b: Self) -> Bool { for (a, b) in c { a.d { $0 } } } }
     """
+  let paths = """
+    func f<T, U: V>(_ a: [T], by: KeyPath<T, U> = \\.b) -> T { ((a + b) + [c]).map(\\.d.e) }
+    extension A.B { func g() -> KeyPath<A, B> { func h(i: (A) -> B) {}; h(i: \\.j); f(&k, by: \\.l); return \\.m }
+      let n: [KeyPath<A, B>] = [\\.o, \\A.p, \\.[0].q], r = s.sorted(using: [KeyPathComparator(\\.t)])
+      func u() { let v = Dictionary(grouping: w, by: \\.x), y = z { a in return a }; b[keyPath: \\.c]; withMutation(keyPath: \\.d) {} } }
+    """
   // Cut off anywhere, and with any piece of it missing.
-  for (name, text) in [("a.tsx", script), ("a.ts", script), ("a.svelte", "<script>\n\(script)\n</script>\n<A b={c}/>"), ("A.swift", swift)] {
+  for (name, text) in [("a.tsx", script), ("a.ts", script), ("a.svelte", "<script>\n\(script)\n</script>\n<A b={c}/>"), ("A.swift", swift), ("A.swift", paths)] {
     let bytes = Array(text.utf8)
     for n in 0...bytes.count {
       let cut = String(decoding: bytes[..<n], as: UTF8.self)
@@ -687,6 +815,8 @@ func codeMapBrokenTests(_ t: T) throws {
     ("a.ts", "function f(" + many("{a:", 20_000)), ("a.ts", many("(", 60_000)), ("a.ts", "const a = b" + many(".c()", 20_000)),
     ("A.swift", many("a.map { $0.b { ", 20_000)), ("A.swift", many("case let a: ", 40_000)), ("A.swift", many("let a = ", 40_000)),
     ("A.swift", "func f() { let s = 1\n" + many("{ s in s }\n", 15_000) + many("s.a\n", 15_000)), ("A.swift", many("if let a = b, ", 20_000)),
+    ("A.swift", "let a = b" + many(" + b", 20_000)), ("A.swift", many("(a + ", 20_000)), ("A.swift", "f(" + many("a: \\.b, ", 20_000)),
+    ("A.swift", many("a.locked { b in return a.locked { ", 10_000)), ("A.swift", (0..<300).map { "let a\($0) = a\($0 + 1) + a\($0 + 1)" }.joined(separator: "\n")),
     ("a.ts", many("(a) => ", 20_000)), ("a.ts", many("for (const a of (", 20_000)), ("a.ts", many("interface A { b: { ", 20_000)), ("a.ts", many("a = {b: ", 20_000)),
     ("a.ts", "function f() { const s = 1\n" + many("{ const s = 2 }\n", 15_000) + many("s.a\n", 15_000)),
     ("a.tsx", "const a = " + many("<a>", 5_000)), ("a.tsx", many("const a = <b>{", 300)),
