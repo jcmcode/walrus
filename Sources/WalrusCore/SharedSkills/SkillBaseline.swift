@@ -8,20 +8,20 @@ extension SkillStore {
   /// a snapshot of "all changes" would then commit them for good. This doesn't rely on those
   /// rules or on a refresh having run. An edited copy still counts as Walrus's. A skill with
   /// tracked files, or that no record proves is Walrus's, is the user's, whatever is in it.
-  /// Throws when it can't tell.
-  /// A recovery branch keeps a folder that only has a library skill's files (`savingAlike`), as
-  /// nothing may be lost or hold up a removal. Any other snapshot asks, like `Git.stageAll`.
-  package func managed(_ added: [String], tracked: [String], in top: String, savingAlike: Bool = false) throws -> [String] {
+  /// Throws when there is a record it can't settle.
+  package func managed(_ added: [String], tracked: [String], in top: String) throws -> [String] {
     let found = try claims(added, tracked: tracked, in: top)
-    if let first = found.unclear.first ?? (savingAlike ? nil : found.alike.first) { throw Self.unsure(first, lost: found.lost) }
+    if let first = found.unclear.first { throw Self.unsure(first, lost: found.lost) }
     return found.ours + found.leftovers
   }
 
   struct Claims {
     var ours = [String]()
-    /// Something says a folder is Walrus's, but nothing proves it.
+    /// There is a record that may be about the folder, but it can't be read or its disk can't be
+    /// confirmed.
     var unclear = [String]()
-    /// No more than the same files as a library skill. The user's, unless a record was lost.
+    /// The user's, as nothing proves otherwise. Its files also match a skill Walrus has or
+    /// placed, so it could be a copy left behind, which is worth a word where there is room.
     var alike = [String]()
     /// Old copies in `.agents/.walrus-*` that no record names. Never a skill of the user's, so
     /// they stop nothing, but nothing proves they may go either.
@@ -86,8 +86,7 @@ extension SkillStore {
     }
 
     enum Owner { case walrus, user, unclear, alike, leftover }
-    /// Proof only (`SkillOwnership`). What looks like a copy that a stash or a backup brought
-    /// back is said, not guessed. The next refresh gives it to the user.
+    /// Proof only (`SkillOwnership`).
     func owner(_ base: String, _ name: String, _ info: stat) -> Owner {
       let records = state.copies.filter { $0.name == name }, here = records.filter { $0.path == base }
       if here.contains(where: { $0.owns(info) }) { return .walrus }
@@ -97,7 +96,6 @@ extension SkillStore {
       guard info.st_mode & S_IFMT == S_IFDIR,
         let folder = try? SkillFolder(base + "/.agents/skills/" + name) else { return .user }
       func matches(_ stamp: SkillStamp) -> Bool { (try? SkillFiles.placed(in: folder, stamp: stamp).hash) == stamp.hash }
-      if here.compactMap(\.copy).contains(where: matches) { return .unclear }
       let original = library.flatMap { try? SkillFiles.scan(SkillFolder(name, in: $0.fd), importing: true) }
         .map { SkillStamp(info, hash: $0.hash, files: $0.manifest) }
       return ([original].compactMap { $0 } + records.compactMap(\.copy)).contains(where: matches) ? .alike : .user

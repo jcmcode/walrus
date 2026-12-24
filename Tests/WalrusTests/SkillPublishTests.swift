@@ -167,16 +167,14 @@ func skillBaselineTests(_ t: T) throws {
     try skillWrite(f.copy.appendingPathComponent("output/result"), "generated")
     t.eq(try spawn(f), mine)
     t.expect(f.has(f.repo, copyPath + "/output/result"))
-    // Brought back by a stash or a backup: new identity, same contents. It asks, until a
-    // refresh gives the folder to the user.
+    // Brought back by a stash or a backup: new identity, so nothing proves it is Walrus's.
     try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo", "two"))
     let aside = base.appendingPathComponent("aside")
     try f.fm.moveItem(at: f.copy, to: aside)
     try f.fm.copyItem(at: aside, to: f.copy)
     try f.fm.removeItem(at: f.link)
     try f.fm.createSymbolicLink(atPath: f.link.path, withDestinationPath: "../../.agents/skills/demo")
-    do { _ = try spawn(f); t.fail("guessed whose a restored copy is") }
-    catch { t.expect((error as? GitError)?.message.contains(copyPath) == true) }
+    t.eq(try spawn(f), mine.union([copyPath + "/SKILL.md", copyPath + "/output/result", linkPath]))
     // The user's own skill in its place, under the same name, comes along.
     try f.fm.removeItem(at: f.copy)
     try skillWrite(f.copy.appendingPathComponent("SKILL.md"), "personal")
@@ -286,13 +284,11 @@ func skillStageAllTests(_ t: T) throws {
     try f.store.choose(f.refresh(), scope: SkillScope())
     _ = try f.refresh()
     try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo"))
-    // Nothing proves that, so it asks. Staging it once settles it.
+    // It goes in, with a word that it could be a copy left behind.
     let said = message(Git.stageAll(f.repo.path))
-    t.expect(said?.contains(copyPath) == true && said?.contains("If it’s yours") == true, said ?? "silent")
-    t.eq(try staged(f), [])
-    t.eq(message(Git.stage(f.repo.path, path: copyPath + "/SKILL.md")), nil)
-    t.eq(message(Git.stageAll(f.repo.path)), nil)
+    t.expect(said?.contains("Included " + copyPath) == true, said ?? "silent")
     t.eq(try staged(f), [copyPath + "/SKILL.md"])
+    t.eq(message(Git.stageAll(f.repo.path)), nil)
   }
   // Nothing else to take: say why instead of Git's "nothing added to commit". An edit is named.
   try shown { f in
@@ -307,7 +303,7 @@ func skillStageAllTests(_ t: T) throws {
     t.eq(try output(f.repo, "rev-parse", "HEAD"), head)
     t.eq(try staged(f), [])
   }
-  // Lost records prove nothing. Everything else is staged, and the skill's name is said. One
+  // Lost records prove nothing. The rest is staged, and the skill is named either way. One
   // Walrus never had is no question.
   for kind in ["missing", "damaged", "older"] {
     for refreshed in [false, true] {
@@ -322,14 +318,19 @@ func skillStageAllTests(_ t: T) throws {
         }
         if refreshed { for _ in 0..<3 { _ = try? f.refresh() } }
         guard let seen = Git.status(f.repo.path) else { return t.fail("no status") }
+        // Settings that can't be read may have named it. Without any there is nothing to go by.
+        let mine: Set = ["notes.txt", ".agents/skills/mine/SKILL.md"]
+        let taken = kind == "damaged" ? mine : mine.union([copyPath + "/SKILL.md", linkPath])
         for said in [message(Git.stageAll(f.repo.path)), try { () -> String? in
-          t.eq(try staged(f), ["notes.txt", ".agents/skills/mine/SKILL.md"])
+          t.eq(try staged(f), taken)
           try git(f.repo, "reset", "-q")
           return message(Git.commit(f.repo.path, message: "x", reviewed: seen, stageAllIfNone: true))
         }()] {
           t.expect(said?.contains(copyPath) == true && said?.contains("mine") == false, "\(kind): \(said ?? "silent")")
         }
-        t.eq(try output(f.repo, "show", "--name-only", "--format=", "HEAD"), ".agents/skills/mine/SKILL.md\nnotes.txt\n")
+        t.eq(Set(try output(f.repo, "show", "--name-only", "--format=", "HEAD").split(separator: "\n").map(String.init)), taken)
+        // What was left out is still there to see.
+        t.eq(Git.status(f.repo.path)?.files.contains { $0.path.hasPrefix(copyPath) }, kind == "damaged")
         t.expect(f.has(f.repo, copyPath + "/SKILL.md"))
       }
     }

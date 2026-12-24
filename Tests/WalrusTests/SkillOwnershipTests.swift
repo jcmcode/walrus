@@ -103,6 +103,15 @@ func skillOwnFolderTests(_ t: T) throws {
       try f.handmade(dir, extra: false)
       let before = contents(dir)
       try f.store.add(SkillImport(url: dir.appendingPathComponent(copyPath)), to: project.id)
+      if git {
+        // Walrus having the skill too stops nothing, before or after a refresh.
+        for branch in ["before", "after"] {
+          let made = try Git.createSubagentWorktree(parentCWD: dir.path, branch: branch, root: "sibling", changes: .all, skills: f.store).get()
+          t.expect(f.has(URL(fileURLWithPath: made.cwd), copyPath + "/SKILL.md"), branch)
+          _ = Git.removeWorktreeAndBranch(repo: dir.path, path: made.worktreePath, branch: branch, force: true)
+          _ = try f.store.refresh(projects: [project], threads: [])
+        }
+      }
       for _ in 0..<2 {
         let row = try f.row([project], project.id)
         t.expect(row.issues.contains { $0.message.contains("An existing skill takes precedence.") }, "\(row.issues.map(\.message))")
@@ -168,14 +177,8 @@ func skillOwnRemovalTests(_ t: T) throws {
     t.expect(row.issues.contains { $0.path == Git.canonicalPath(tree.path) && $0.message.contains("precedence") })
     t.eq(contents(tree), before)
     t.expect(!f.rules(f.repo).contains("Walrus"))
-    // Its files match the library's, so a snapshot asks. Staging it is the answer.
-    func spawn() -> Result<SubagentWorktreeResult, GitError> {
-      Git.createSubagentWorktree(parentCWD: tree.path, branch: "child", root: "sibling", changes: .all, skills: f.store)
-    }
-    guard case .failure(let error) = spawn() else { return t.fail("took a skill along without asking") }
-    t.expect(error.message.contains(copyPath) && error.message.contains("stage it"), error.message)
-    try git(tree, "add", copyPath, linkPath)
-    t.expect(f.has(URL(fileURLWithPath: try spawn().get().cwd), copyPath + "/notes.txt"), "the user's skill was left out")
+    let made = try Git.createSubagentWorktree(parentCWD: tree.path, branch: "child", root: "sibling", changes: .all, skills: f.store).get()
+    t.expect(f.has(URL(fileURLWithPath: made.cwd), copyPath + "/notes.txt"), "the user's skill was left out")
   }
 }
 
@@ -211,17 +214,11 @@ func skillHandMovedTests(_ t: T) throws {
         defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
         // The shared rule still hides one moved between worktrees.
         if !kind.hasPrefix("worktree") {
-          switch Git.createSubagentWorktree(parentCWD: there.path, branch: "child", root: "sibling", changes: .all, skills: f.store) {
-          case .success(let made):
-            t.expect(edited || kind == "renamed", label + ": didn't ask")
-            t.eq((try? f.fm.contentsOfDirectory(atPath: made.cwd + "/" + folder))?.sorted(), edited ? ["SKILL.md", "more.md"] : ["SKILL.md"])
-          case .failure(let error): t.expect(!edited && kind != "renamed" && error.message.contains(folder), label + ": " + error.message)
-          }
-          // Unchanged files could be a copy whose record was lost, so those it asks about.
-          if let left = try Git.stageAll(there.path).get() {
-            t.expect(!edited && kind != "renamed" && left.contains(folder), label + ": " + left)
-            t.expect((try? Git.stage(there.path, path: folder + "/SKILL.md").get()) != nil, label)
-          }
+          let made = try Git.createSubagentWorktree(parentCWD: there.path, branch: "child", root: "sibling", changes: .all, skills: f.store).get()
+          t.eq((try? f.fm.contentsOfDirectory(atPath: made.cwd + "/" + folder))?.sorted(), edited ? ["SKILL.md", "more.md"] : ["SKILL.md"])
+          // Unchanged files could be a copy whose record was lost, so those are mentioned.
+          let said = try Git.stageAll(there.path).get()
+          t.eq(said?.contains("Included " + folder), edited || kind == "renamed" ? nil : true)
           t.expect(Shell.run(["git", "diff", "--cached", "--name-only"], cwd: there.path).stdout.contains(folder + "/SKILL.md"), label)
           try git(there, "rm", "-rq", "--cached", ".agents")
         }

@@ -89,7 +89,7 @@ final class SkillRemoval {
     for entry in listing.stdout.split(separator: "\0") {
       if entry.hasPrefix("? ") { visible.insert(String(entry.dropFirst(2))) } else { tracked.insert(String(entry.dropFirst(2))) }
     }
-    shown = try store.managed(Array(visible), tracked: Array(tracked), in: path, savingAlike: true)
+    shown = try store.managed(Array(visible), tracked: Array(tracked), in: path)
     let roots = shown.map { $0 + "/" }
     visible = visible.filter { file in !roots.contains { (file + "/").hasPrefix($0) } }
 

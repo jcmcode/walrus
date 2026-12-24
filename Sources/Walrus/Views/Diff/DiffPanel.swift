@@ -111,10 +111,10 @@ struct DiffPanel: View {
     } message: {
       Text(model.error ?? "")
     }
-    .alert("Not everything was included", isPresented: Binding(get: { model.leftOut != nil }, set: { if !$0 { model.leftOut = nil } })) {
+    .alert("Check the skill files", isPresented: Binding(get: { model.skillNote != nil }, set: { if !$0 { model.skillNote = nil } })) {
       Button("OK") {}
     } message: {
-      Text(model.leftOut ?? "")
+      Text(model.skillNote ?? "")
     }
   }
 
@@ -175,8 +175,8 @@ final class DiffModel {
   var commitMessage = ""
   var committing = false
   var commitSuccess: String?
-  /// What Stage All or a commit of everything left out, although it can be the user's.
-  var leftOut: String?
+  /// What Stage All or a commit of everything did with skills that may or may not be the user's.
+  var skillNote: String?
   /// A generated commit message is on its way (one CLI run of the thread's agent).
   var generatingMessage = false
   /// Why the last generation failed, shown under the commit field.
@@ -510,7 +510,7 @@ final class DiffModel {
     let cwd = cwd
     Task {
       switch await Task.detached(operation: { Git.stageAll(cwd) }).value {
-      case .success(let left): leftOut = left
+      case .success(let left): skillNote = left
       case .failure(let e): error = e.message
       }
       await refresh(force: true)
@@ -580,7 +580,7 @@ final class DiffModel {
       case .success(let left):
         commitMessage = ""
         commitSuccess = "Committed"
-        leftOut = left
+        skillNote = left
         await refresh(force: true)
         try? await Task.sleep(nanoseconds: 2_000_000_000)
         commitSuccess = nil

@@ -366,7 +366,8 @@ extension Git {
 
   /// Everything except the skill copies Walrus placed. A branch switched to elsewhere can show
   /// those to Git before a refresh takes them back. The result names what was left out without
-  /// being sure, or although someone's work can be in it. Nil when that isn't the case.
+  /// being sure, or although someone's work can be in it, and what was included but may be a copy
+  /// Walrus lost track of. Nil when there is nothing to say.
   public static func stageAll(_ cwd: String) -> Result<String?, GitError> {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
     let found: SkillStore.Claims, changed: [String]
@@ -374,8 +375,7 @@ extension Git {
       found = try skillClaims(root)
       changed = try found.ours.isEmpty ? [] : removalSkills?.changed(found.ours, in: root) ?? []
     } catch { return .failure(GitError(error.localizedDescription)) }
-    let unclear = found.unclear + found.alike, left = found.ours + found.leftovers + unclear
-    guard !left.isEmpty else { return result(git(root, ["add", "-A"])).map { nil } }
+    let left = found.ours + found.leftovers + found.unclear
     let added = g(root, ["add", "-A", "--", "."] + left.map { ":(top,exclude,literal)" + $0 })
     guard added.ok else { return result(added).map { nil } }
     /// Every skill by name. A link to one is said with it.
@@ -393,8 +393,9 @@ extension Git {
     }
     var notes = [String]()
     if !changed.isEmpty { notes.append("Left out \(list(changed)). Walrus placed this, but it has changes. Keep them in Skills, or stage the files one by one.") }
-    if !unclear.isEmpty { notes.append("Left out \(list(unclear)). Walrus can’t tell whether it or you put this there. If it’s yours, stage the files one by one.") }
+    if !found.unclear.isEmpty { notes.append("Left out \(list(found.unclear)). Walrus can’t tell whether it or you put this there. If it’s yours, stage the files one by one.") }
     if !found.leftovers.isEmpty { notes.append("Left out \(list(found.leftovers)). These are old skill copies Walrus no longer keeps track of. Delete them if you don’t need them.") }
+    if !found.alike.isEmpty { notes.append("Included \(list(found.alike)). The files match a skill in Walrus, so this may be a copy it left behind. If it isn’t yours, take it out again.") }
     return .success(notes.isEmpty ? nil : notes.joined(separator: "\n\n"))
   }
 
