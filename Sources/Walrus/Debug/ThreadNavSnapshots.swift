@@ -184,6 +184,17 @@ enum ThreadNavSnapshots: SnapshotArea {
     check("no notice for a subagent on screen", !model[unread: quiet.id])
     model.notificationPrefs.assumesViewerSheet = false
     SubagentNavigator.shared.close()
+    if let filed {
+      model.selection = unread2.id
+      model.open(filed)
+      check("feed opens the source subagent", model.selection == quiet.id
+        && SubagentNavigator.shared.path == [.session(threadID: child.id)])
+      model.handleBanner(action: nil, userInfo: BannerPayload.thread(unread.id, session: child.id).userInfo)
+      check("unrelated session falls back to banner owner", model.selection == unread.id && SubagentNavigator.shared.path.isEmpty)
+      model.handleBanner(action: nil, userInfo: BannerPayload.thread(quiet.id, session: child.id).userInfo)
+      check("banner opens the source subagent", SubagentNavigator.shared.path == [.session(threadID: child.id)])
+      SubagentNavigator.shared.close()
+    }
     // Docked as a split pane and made active, it is watched the same way; its owner's own
     // entry is not touched by that.
     model.threadBecameVisible()

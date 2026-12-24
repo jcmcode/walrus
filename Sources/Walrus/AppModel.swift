@@ -2550,7 +2550,7 @@ final class AppModel {
   func open(_ n: AppNotification) {
     markNotificationRead(n.id)
     if let t = n.threadID, isAvailable(t) {
-      select(t)
+      openNotification(thread: t, session: n.sessionID)
     } else if let u = n.url, let url = URL(string: u) {
       NSWorkspace.shared.open(url)
     } else {

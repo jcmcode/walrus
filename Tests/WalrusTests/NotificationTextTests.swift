@@ -310,7 +310,10 @@ func bannerPayloadTests(_ t: T) throws {
 
   let asked = PermissionPrompt(id: "42", tool: tool, options: [once, always, reject])
   // No ticket, no buttons: the prompt's own id is not enough to answer with.
-  t.expect(!BannerPayload.thread(thread, session: sub, prompt: asked).actionable)
+  let bodyOnly = BannerPayload.thread(thread, session: sub, prompt: asked)
+  t.expect(!bodyOnly.actionable)
+  t.eq(BannerPayload.response(action: nil, userInfo: bodyOnly.userInfo), .open(thread, session: sub))
+  t.eq(BannerPayload.response(action: BannerPayload.allowAction, userInfo: bodyOnly.userInfo), .ignore)
   t.expect(!BannerPayload.thread(thread, session: sub, prompt: asked, ticket: "").actionable)
   let p = BannerPayload.thread(thread, session: sub, prompt: asked, ticket: "T1")
   t.expect(p.actionable)
@@ -320,7 +323,7 @@ func bannerPayloadTests(_ t: T) throws {
     .answer(session: sub, thread: thread, ticket: "T1", optionID: "a1"))
   t.eq(BannerPayload.response(action: BannerPayload.denyAction, userInfo: p.userInfo),
     .answer(session: sub, thread: thread, ticket: "T1", optionID: "r1"))
-  t.eq(BannerPayload.response(action: nil, userInfo: p.userInfo), .open(thread))
+  t.eq(BannerPayload.response(action: nil, userInfo: p.userInfo), .open(thread, session: sub))
   t.eq(BannerPayload.response(action: "something.else", userInfo: p.userInfo), .ignore)
   // Without a separate session the thread answers for itself, and says so in the payload.
   let own = BannerPayload.thread(thread, prompt: asked, ticket: "T2")
