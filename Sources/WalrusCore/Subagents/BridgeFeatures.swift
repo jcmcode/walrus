@@ -15,8 +15,16 @@ public enum BridgeFeatures {
   /// The `browser_*` tools exist.
   public static let browser = "browser"
 
+  /// The tools in `BrowserTools.pageTools` exist.
+  public static let browserPageTools = "browser_page_tools"
+
   /// Everything this build's coordinator supports (advertised in `bridge/meta`).
-  public static let all = [worktreeBaseChanges, finishAgentWorktree, browser]
+  public static let all = [worktreeBaseChanges, finishAgentWorktree, browser, browserPageTools]
+
+  /// What a host advertises: `all`, less the browser tools the window in front of it can't run.
+  public static func offered(pageTools: Bool) -> [String] {
+    pageTools ? all : all.filter { $0 != browserPageTools }
+  }
 
   /// Features a host advertised; a host from before this list existed advertises none.
   public static func advertised(in meta: JSON?) -> Set<String> {
@@ -68,6 +76,7 @@ public enum BridgeFeatures {
       let name = tool["name"]?.string
       if name == "finish_agent_worktree", !supported.contains(finishAgentWorktree) { return nil }
       if let name, BrowserTools.isBrowserTool(name), !supported.contains(browser) { return nil }
+      if let name, BrowserTools.pageTools.contains(name), !supported.contains(browserPageTools) { return nil }
       guard name == "spawn_agent", !supported.contains(worktreeBaseChanges),
         case .object(var t) = tool, case .object(var schema)? = t["inputSchema"],
         case .object(var props)? = schema["properties"]
@@ -88,6 +97,9 @@ public enum BridgeFeatures {
     }
     if BrowserTools.isBrowserTool(tool), !supported.contains(browser) {
       return "The Walrus browser isn't available yet. \(updating)"
+    }
+    if BrowserTools.pageTools.contains(tool), !supported.contains(browserPageTools) {
+      return "\(tool) isn't available yet. \(updating)"
     }
     if tool == "spawn_agent", !supported.contains(worktreeBaseChanges) {
       for key in ["base", "changes"] where arguments[key] != nil && arguments[key] != .null {

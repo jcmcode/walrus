@@ -10,6 +10,7 @@ import WebKit
 @MainActor
 enum BrowserSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
+    BrowserChecks.run()
     let project = Project(name: "storefront", path: "/Users/dev/Projects/storefront")
     var thread = ThreadInfo(
       projectID: project.id, agent: "claude", title: "Add a coupon field to checkout", cwd: project.path, branch: "coupons")
@@ -63,6 +64,8 @@ enum BrowserSnapshots: SnapshotArea {
     BrowserPaneView.snapshotPreviews[page.id] = wide
     defer { BrowserPaneView.snapshotPreviews[page.id] = nil }
     page.log("error", "Uncaught TypeError: Cannot read properties of undefined (reading 'percent') (checkout.js:42)")
+    page.log("log", "Cart loaded: 3 items")
+    page.log("warn", "Coupon input is uncontrolled")
     page.stageForSnapshot(activity: "Clicking Apply coupon button", busy: true)
 
     let renderer = Snapshots.Renderer(dir: r.dir, model: m)
@@ -80,8 +83,76 @@ enum BrowserSnapshots: SnapshotArea {
       BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
     }
 
+    renderer.shot("browser-pane-console", CGSize(width: 760, height: 560), settle: 0.3) {
+      BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false), drawer: .console)
+    }
+
+    // What the agent did, a failure included.
+    var missed: BrowserReply?
+    Task {
+      missed = await m.browsers.perform(BrowserRequest(
+        thread: thread, command: .click(target: BrowserTarget(selector: "#pay", element: "Pay button"), double: false), allowExternal: false))
+    }
+    Snapshots.wait(upTo: 10, step: 0.01) { missed != nil }
+    _ = perform(.snapshot(target: nil), for: thread)
+    if !page.activityLog.entries.contains(where: \.failed) || page.activity?.state != .done {
+      print("FAIL snapshot browser: a failed action and the one after it should be listed")
+      Snapshots.record("browser activity list")
+    }
+    renderer.shot("browser-pane-activity", CGSize(width: 760, height: 560), settle: 0.3) {
+      BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false), drawer: .activity)
+    }
+
+    // The empty address field, with what is listening on this Mac.
+    let blank = BrowserPage(thread: thread)
+    renderer.shot("browser-pane-servers", CGSize(width: 760, height: 400), settle: 0.3) {
+      BrowserPaneView(
+        page: blank, context: .pane(active: true, multiple: true, zoomed: false),
+        servers: ServerSuggestions(showing: [
+          LocalServer(port: 5173, process: "node", inCheckout: true), LocalServer(port: 3000, process: "node"),
+          LocalServer(port: 8000, process: "python3.12"),
+        ]))
+    }
+
+    // As narrow as a pane gets beside a chat.
+    for width in [340, 400] {
+      renderer.shot("browser-pane-\(width)", CGSize(width: width, height: 480), settle: 0.3) {
+        BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false), drawer: .console)
+      }
+    }
+
+    // Picking an element: outlined under the pointer, named in the status line.
+    if load(page, html: checkoutPage, size: CGSize(width: 760, height: 475)) != nil {
+      page.setPicking(true)
+      page.pickHover(at: CGPoint(x: 688, y: 247))
+      Snapshots.wait(upTo: 3, step: 0.02) { page.pickTarget != nil }
+      renderer.shot("browser-pane-pick", CGSize(width: 760, height: 560), settle: 0.1) {
+        BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
+      }
+      page.setPicking(false)
+    }
+
+    // A phone-sized page scaled into the pane, with the agent's highlight on the scaled field.
+    page.setPageSize(.phone)
+    let coupon = BrowserCommand.type(
+      target: BrowserTarget(selector: "#coupon", element: "Coupon code"), text: "WELCOME10", clear: true, submit: false)
+    // Typing scrolls the field into view, so the picture is taken after it, and the highlight comes from a second try.
+    if load(page, html: checkoutPage, size: CGSize(width: 390, height: 844)) != nil, perform(coupon, for: thread),
+      let phone = capture(page), perform(coupon, for: thread)
+    {
+      BrowserPaneView.snapshotPreviews[page.id] = phone
+      renderer.shot("browser-pane-phone", CGSize(width: 760, height: 560), settle: 0.05) {
+        BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
+      }
+    } else {
+      print("FAIL snapshot browser: the phone page didn't render")
+      Snapshots.record("browser phone page")
+    }
+    page.setPageSize(.fit)
+    BrowserPaneView.snapshotPreviews[page.id] = narrow
+
     // The status line's error count and the toolbar's camera hand the page to the composer.
-    m.sendConsoleErrors(of: page)
+    m.sendConsole(of: page)
     if m.drafts[thread.id]?.contains("reading 'percent'") != true {
       print("snapshot browser: console errors should be offered to the thread's composer")
     }
@@ -118,7 +189,7 @@ enum BrowserSnapshots: SnapshotArea {
       BrowserPaneView(page: page, context: .pane(active: false, multiple: true, zoomed: false))
     }
 
-    renderer.shot("browser-settings", CGSize(width: 660, height: 600), settle: 0.3) {
+    renderer.shot("browser-settings", CGSize(width: 660, height: 960), settle: 0.3) {
       BrowserSettings()
     }
     page.userInControl = false
@@ -203,13 +274,18 @@ enum BrowserSnapshots: SnapshotArea {
     page.webView.loadHTMLString(html, baseURL: URL(string: "http://localhost:5173/checkout"))
     let deadline = Date().addingTimeInterval(5)
     repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } while page.webView.isLoading && Date() < deadline
+    return capture(page)
+  }
+
+  private static func capture(_ page: BrowserPage) -> NSImage? {
+    let deadline = Date().addingTimeInterval(5)
     var image: NSImage?
     var done = false
     page.webView.takeSnapshot(with: WKSnapshotConfiguration()) { img, _ in
       image = img
       done = true
     }
-    while !done && Date() < deadline.addingTimeInterval(5) { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    while !done && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
     return image
   }
 

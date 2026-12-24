@@ -270,6 +270,9 @@ public final class SessionHostClient {
           }
           return
         }
+        if envelope == nil, let params = Self.unreadableReply(to: packet) {
+          _ = try? await rpc.request("host/browserReply", params: params)
+        }
         guard let envelope, let browser = self.browser else { continue }
         Task { @MainActor in
           let reply = await browser.perform(envelope.request)
@@ -282,6 +285,14 @@ public final class SessionHostClient {
 
   /// The same words the host uses when it detaches the relay for an update.
   static let restartingReply = BrowserReply.error("Walrus is restarting. Try again in a moment.")
+
+  /// The answer to a request this build can't decode (a command from a newer host): dropping it
+  /// would leave the agent waiting for the timeout. Nil for a poll that simply ended.
+  package nonisolated static func unreadableReply(to packet: JSON) -> [String: JSON]? {
+    struct Header: Decodable { let id: UUID }
+    guard !packet.isNull, let header = try? packet.unpack(Header.self) else { return nil }
+    return try? browserReplyParams(header.id, .error("This Walrus window is from before this browser tool. Ask the user to restart Walrus."))
+  }
 
   private nonisolated static func browserReplyParams(_ id: UUID, _ reply: BrowserReply) throws -> [String: JSON] {
     ["id": try JSON.packet(id), "reply": try JSON.packet(reply)]

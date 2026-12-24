@@ -112,6 +112,8 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   case worktreeControl
   /// Host: understands `host/lookUpOptions`.
   case optionsLookup
+  /// Window: runs the browser commands of `BrowserCommand.isPageTool`.
+  case browserPageTools
 
   package static let all = allCases.map(\.rawValue)
 }
