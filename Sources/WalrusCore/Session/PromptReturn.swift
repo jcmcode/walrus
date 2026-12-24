@@ -114,6 +114,8 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   case optionsLookup
   /// Host reads mcp-servers.json locally on each Chat and Terminal UI launch.
   case sharedMCP
+  /// Reconciles project skills before launching an adapter, including host-created subagents.
+  case projectSkills
 
   package static let all = allCases.map(\.rawValue)
 }

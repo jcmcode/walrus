@@ -212,6 +212,7 @@ public final class SubagentCoordinator {
 
   /// Explicitly opt in only the app and a compatible session host. Smoke tests,
   /// catalog lookups and isolated runs have no access to the user's servers.
+  package var skillStore: SkillStore?
   package var sharedMCP: SharedMCPStore?
 
   package func attachMCP(to session: ThreadSession) {
@@ -846,7 +847,8 @@ public final class SubagentCoordinator {
         host.reportWorktreeSetup(WorktreeSetupNotice(thread: child))
       } else {
         // Tracked, so deleting the child stops it; its result is read, so no status file is left.
-        WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: name) { [weak self] update in
+        WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: name,
+          skillDirectory: skillStore?.directory) { [weak self] update in
           NSLog("walrus: worktree setup for subagent %@: %@", name, update.lines.joined(separator: " | "))
           await self?.reportWorktreeSetup(child, update)
         }

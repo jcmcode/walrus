@@ -274,6 +274,7 @@ public class ThreadSession {
   @ObservationIgnored public internal(set) var newSessionModel: String?
   /// Fires when `cancel()` is invoked on this session.
   @ObservationIgnored public var onCancel: (() -> Void)?
+  @ObservationIgnored package var projectSkills: (store: SkillStore, project: Project)?
   package internal(set) var mcpLaunch: MCPLaunch?
   var mcpCapabilities: JSON? { agent?.capabilities?["mcpCapabilities"] }
 
@@ -1647,6 +1648,12 @@ public class ThreadSession {
       // Again: the folder can go while the adapter installs. Starting a process in a folder
       // that is gone fails with "The file doesn't exist".
       if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
+      if let (store, project) = projectSkills, !thread.isHidden {
+        let info = thread
+        try await Task.detached { try store.beforeLaunch(info, project: project) }.value
+        guard !stale() else { return }
+        if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
+      }
       let a = ACPAgent(spec: spec, cwd: thread.cwd)
       a.allowWrites = !preferReadOnlyMode
       a.extraReadRoots = extraReadRoots

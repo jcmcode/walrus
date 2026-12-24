@@ -1,0 +1,129 @@
+import Foundation
+
+/// Git's exclude file belongs to the repository, including all its linked trees.
+/// Change only complete, recognized lines in our block and preserve the user's
+/// bytes on either side (even non-UTF8 text and a missing final newline).
+struct SkillGit {
+  let path: String
+  let common: String
+  let prefix: String
+  let metadata: SkillFolder
+
+  private static func run(_ path: String, _ args: [String]) -> Shell.Result {
+    Shell.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] + args,
+      cwd: path, timeout: 6, path: nil, base: Shell.gitEnvironment())
+  }
+
+  static func inspect(_ path: String) throws -> Self? {
+    let path = SkillFolder.absolute(path)
+    let result = run(path, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
+      "--git-path", "info/exclude"])
+    let unsafe = SkillProblem("Couldn’t verify this folder’s Git exclude file.")
+    if !result.ok {
+      // A broken repository must not silently fall back to an unignored copy.
+      var url = URL(fileURLWithPath: path)
+      while true {
+        if try SkillFolder(url.path).info(".git") != nil { throw unsafe }
+        if url.path == "/" { break }
+        url.deleteLastPathComponent()
+      }
+      guard result.status == 128 else { throw unsafe }
+      return nil
+    }
+    let lines = result.stdout.components(separatedBy: "\n")
+    guard lines.count == 4, lines[3].isEmpty else { throw unsafe }
+    let top = lines[0], common = lines[1]
+    guard path == top || path.hasPrefix(top + "/"), common.hasSuffix("/.git"),
+      lines[2] == common + "/info/exclude",
+      let kind = try SkillFolder(top).info(".git")?.st_mode,
+      kind & S_IFMT == S_IFDIR ? common == top + "/.git" :
+        kind & S_IFMT == S_IFREG && Git.worktrees(top).contains(where: { $0.path == top })
+    else { throw unsafe }
+    let prefix = path == top ? "" : String(path.dropFirst(top.count + 1)) + "/"
+    guard !prefix.contains(where: { "*?[]\\\n\r".contains($0) }) else { throw unsafe }
+    return Self(path: path, common: common, prefix: prefix, metadata: try SkillFolder(common))
+  }
+
+  func tracked(_ name: String) throws -> Bool {
+    let head = Self.run(path, ["rev-parse", "--verify", "--quiet", "HEAD"])
+    let args = ["ls-files", "-z", "--cached"] + (head.ok ? ["--with-tree=HEAD"] : [])
+    let result = Self.run(path, args + ["--", ":(icase).agents", ":(icase).claude"])
+    guard result.ok, result.stderr.isEmpty else { throw SkillProblem("Couldn’t check tracked skills.") }
+    let targets = Self.targets(name)
+    return result.stdout.split(separator: "\0").contains { raw in
+      let file = raw.lowercased()
+      return targets.contains { $0 == file || file.hasPrefix($0 + "/") || $0.hasPrefix(file + "/") }
+    }
+  }
+
+  static func targets(_ name: String) -> [String] { [".agents/skills/" + name, ".claude/skills/" + name] }
+
+  /// A higher-priority .gitignore may re-include a file extension inside
+  /// otherwise ignored directories. Probe every file before publishing.
+  func checkIgnored(_ name: String, files: SkillFiles) throws {
+    let paths = files.entries.compactMap { entry -> String? in
+      entry.value.data == nil ? nil : ".agents/skills/" + name + "/" + entry.key
+    } + [".claude/skills/" + name]
+    let input = paths.joined(separator: "\0") + "\0"
+    let result = Shell.runWithInput("/usr/bin/env",
+      ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "check-ignore", "--no-index", "-z", "--stdin"],
+      input: input, cwd: path, timeout: 6, env: Shell.gitEnvironment())
+    guard result.ok, result.stdout == input, result.stderr.isEmpty else {
+      throw SkillProblem("Git doesn’t ignore all files in \(name). Check the repository’s ignore rules.")
+    }
+  }
+
+  static func editing(_ original: Data, adding: Set<String>, removing: Set<String>) throws -> Data {
+    let start = Data("# >>> Walrus project skills".utf8)
+    let end = Data("# <<< Walrus project skills\n".utf8)
+    let malformed = SkillProblem("The Walrus block in info/exclude was edited. Check it before retrying.")
+    var before = original, after = Data(), lines = Set<String>()
+    if let a = original.range(of: start) {
+      guard let b = original.range(of: end), a.upperBound < b.lowerBound,
+        let body = String(data: original[a.upperBound..<b.lowerBound], encoding: .utf8),
+        body.hasSuffix("\n") else { throw malformed }
+      var block = body.components(separatedBy: "\n")
+      block.removeLast()
+      let marker = block.removeFirst()
+      guard marker == "" || marker == " (joined)",
+        a.lowerBound == 0 ? marker == "" : original[a.lowerBound - 1] == 10 else { throw malformed }
+      before = original.prefix(a.lowerBound - (marker.isEmpty ? 0 : 1))
+      after = original.subdata(in: b.upperBound..<original.count)
+      guard after.range(of: start) == nil, after.range(of: end) == nil else { throw malformed }
+      for line in block {
+        guard line.hasPrefix("/"), line.contains("/.agents/skills/") || line.contains("/.claude/skills/"),
+          SkillImport.valid(String(line.split(separator: "/").last ?? "")) else { throw malformed }
+        lines.insert(line)
+      }
+    } else if original.range(of: end) != nil { throw malformed }
+    lines.subtract(removing)
+    lines.formUnion(adding)
+    if lines.isEmpty { return before + after }
+    let joined = !before.isEmpty && before.last != 10
+    let body = (joined ? " (joined)\n" : "\n") + lines.sorted().joined(separator: "\n") + "\n"
+    return before + (joined ? Data([10]) : Data()) + start + Data(body.utf8) + end + after
+  }
+
+  func exclude(_ name: String, enabled: Bool) throws {
+    let info = try SkillFolder("info", in: metadata.fd, create: true)
+    let entry = try info.info("exclude")
+    let read = { try info.read("exclude", limit: 4 * 1024 * 1024) }
+    let original = try entry == nil ? Data() : read()
+    let lines = Set(Self.targets(name).map { "/" + prefix + $0 })
+    let updated = try Self.editing(original, adding: enabled ? lines : [], removing: enabled ? [] : lines)
+    guard updated != original else { return }
+    let temp = "exclude.walrus-\(UUID())"
+    try info.write(temp, updated, mode: (entry?.st_mode ?? 0o644) & 0o777)
+    var discardTemp = true
+    defer { if discardTemp { unlinkat(info.fd, temp, 0) } }
+    guard try info.info("exclude")?.st_ino == entry?.st_ino, try entry == nil || read() == original,
+      renameatx_np(info.fd, temp, info.fd, "exclude", UInt32(entry == nil ? RENAME_EXCL : RENAME_SWAP)) == 0
+    else { throw SkillProblem("Git’s exclude file changed. Try again.") }
+    if let entry {
+      guard (try? info.info(temp)?.st_ino) == entry.st_ino, (try? info.read(temp)) == original else {
+        discardTemp = renameatx_np(info.fd, temp, info.fd, "exclude", UInt32(RENAME_SWAP)) == 0
+        throw SkillProblem("Git’s exclude file changed. Try again.")
+      }
+    }
+  }
+}
