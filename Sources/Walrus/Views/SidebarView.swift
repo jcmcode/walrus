@@ -35,6 +35,7 @@ struct SidebarView: View {
   @AppStorage("sidebarAllProjects") private var allProjectsStored = false
   /// Snapshots force a mode without touching user defaults.
   var allProjectsOverride: Bool?
+  var worktreePreview: (rows: [WorktreeSummary], open: Bool)?
 
   init(allProjectsOverride: Bool? = nil, initialFilter: String = "", openArchives: Set<UUID> = []) {
     self.allProjectsOverride = allProjectsOverride
@@ -262,6 +263,7 @@ struct SidebarView: View {
 
   /// The archive at the foot of a project's list. A filter opens it on its matches.
   @ViewBuilder private func projectArchive(_ project: Project, archived: [ThreadInfo]) -> some View {
+    if !filtering { WorktreeSection(project: project, preview: worktreePreview).id(project.id) }
     if !archived.isEmpty {
       archivedSection(archived, in: project).padding(.top, 10)
     }

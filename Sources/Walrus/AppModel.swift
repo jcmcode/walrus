@@ -2215,7 +2215,12 @@ final class AppModel {
     checkoutsBeingDeleted.formUnion(leaving)
     for root in leaving { languageServers.stop(in: root) }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
-      defer { Task { @MainActor [weak self] in self?.checkoutsBeingDeleted.subtract(leaving) } }
+      defer {
+        Task { @MainActor [weak self] in
+          self?.checkoutsBeingDeleted.subtract(leaving)
+          if !leaving.isEmpty { self?.worktreeEpoch += 1 }
+        }
+      }
       // A new worktree's setup still running would start a terminal after this sweep.
       await WorktreeSetupRuns.cancelAndWait(deleted)
       var names = terminalNames

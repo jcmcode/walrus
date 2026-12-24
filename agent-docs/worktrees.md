@@ -9,6 +9,12 @@ A thread owns its transcript and its branch. Its worktree is only a checkout of 
 - Walrus's transcript is `threads/<id>.json` beside `state.json`, keyed by thread ID. The agent's own history is in the agent's home folder (`~/.claude/projects/<folder slug>/`, `~/.codex/sessions/`). Neither is inside the worktree, so removing one loses no conversation.
 - Reading a thread never needs its folder. Continuing it does: the agent process starts in the thread's `cwd` and `session/load` passes that path, and Claude files its history under a name made from it. That is why a worktree is recreated at the same path.
 
+## Project sidebar
+
+Worktrees beside Archived counts linked registrations with one Git call. Expanding it reads status and ahead/behind counts, caches conflicting paths by both tips and measures allocated blocks one checkout at a time. The approximate total includes ignored files and can overcount shared APFS blocks. Click a row to open its newest chat. A conflict offers the same editable draft as the merge confirmation.
+
+Remove All Merged requires a reachable branch tip with commit evidence in its branch reflog. Fresh branches, expired evidence and squash-only merges stay out. `ListedWorktreeRemoval` checks the confirmed registration, managed location, base, Git operations, files and running processes again. Bulk cleanup never kills terminals or forces removal. Explicit removal without a chat uses the same recovery and notes as thread removal. Run `walrus-tests worktree-sidebar` and snapshot `Worktree` for this section.
+
 ## Removing a worktree (the thread stays)
 
 `AppModel.removeWorktree` (the "Remove Worktree…" menu item and palette command, after the sidebar's confirmation), archiving (`removeWorktreesOnArchive`, on unless `config.archiveRemovesWorktree` is off) and the agent tool `finish_agent_worktree remove` all end in `Git.removeWorktreeKeepingThreads`:

@@ -58,7 +58,7 @@ extension AppModel {
     guard thread.isWorktree, let project = project(for: thread) else { return false }
     let folder = resolve(Git.worktreeFolder(repo: project.path, root: config.worktreeRoot))
     let path = resolve(thread.effectiveWorktreePath)
-    return path != folder && path.hasPrefix(folder + "/")
+    return Git.isManagedWorktree(path: path, folder: folder)
   }
 
   /// The checkouts archiving `thread` would free: as `removeWorktreesOnArchive` decides, so a
@@ -298,6 +298,7 @@ extension AppModel {
   /// `finish_agent_worktree remove`. Refresh the missing-worktree set right away and announce
   /// any recovery branch where uncommitted work was saved.
   func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {
+    worktreeEpoch += 1
     languageServers.stop(in: notice.thread.effectiveWorktreePath)
     refreshMissingWorktrees()
     forgetCheckouts(removed: notice.thread.effectiveWorktreePath)
@@ -325,7 +326,7 @@ extension AppModel {
     worktreeWork.subtract(release.users.map(\.id))
   }
 
-  private func worktreeRemoved(_ release: WorktreeRelease, _ result: Result<String?, GitError>, quiet: Bool) {
+  func worktreeRemoved(_ release: WorktreeRelease, _ result: Result<String?, GitError>, quiet: Bool) {
     let ids = Set(release.users.map(\.id))
     worktreeWork.subtract(ids)
     worktreeEpoch += 1

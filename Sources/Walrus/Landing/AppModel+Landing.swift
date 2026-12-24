@@ -79,18 +79,7 @@ extension AppModel {
 
   /// Conflicts offer an editable draft. `changed` marks a second asking.
   private func confirmMerge(_ plan: MergePlan, changed: Bool, thread: ThreadInfo?) async -> Bool {
-    let alert = NSAlert()
-    alert.messageText = plan.title
-    alert.informativeText =
-      (changed ? "The branch or the main checkout changed while this was open. Nothing was merged.\n\n" : "")
-      + plan.message
-    alert.alertStyle = plan.canMerge && !plan.worktreeDirty && !changed ? .informational : .warning
-    if let action = plan.action(hasChat: thread != nil) {
-      alert.addButton(withTitle: action)
-      alert.addButton(withTitle: "Cancel")
-    } else {
-      alert.addButton(withTitle: "OK")
-    }
+    let alert = Self.mergeAlert(plan, changed: changed, hasChat: thread != nil)
     let response: NSApplication.ModalResponse
     if let window = mainWindow, window.isVisible {
       response = await alert.beginSheetModal(for: window)
@@ -104,6 +93,22 @@ extension AppModel {
     return plan.canMerge
   }
 
+  static func mergeAlert(_ plan: MergePlan, changed: Bool, hasChat: Bool) -> NSAlert {
+    let alert = NSAlert()
+    alert.messageText = plan.title
+    alert.informativeText =
+      (changed ? "The branch or the main checkout changed while this was open. Nothing was merged.\n\n" : "")
+      + plan.message
+    alert.alertStyle = plan.canMerge && !plan.worktreeDirty && !changed ? .informational : .warning
+    if let action = plan.action(hasChat: hasChat) {
+      alert.addButton(withTitle: action)
+      alert.addButton(withTitle: "Cancel")
+    } else {
+      alert.addButton(withTitle: "OK")
+    }
+    return alert
+  }
+
   func openWorktreeChat(_ id: UUID, inserting text: String? = nil) {
     guard let thread = threadInfo(for: id), !thread.isHidden else { return }
     var owner = thread
@@ -112,7 +117,8 @@ extension AppModel {
       let next = threadInfo(for: parent) { owner = next }
     if owner.archived { unarchiveThread(owner) }
     if let text { insertIntoComposer(text, thread: id) }
-    select(owner.id)
+    selection = owner.id
+    revealPanes()
     if thread.isSubagent { SubagentNavigator.shared.open(.session(threadID: id), owner: owner.id) }
   }
 
