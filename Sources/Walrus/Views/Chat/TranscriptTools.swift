@@ -16,8 +16,26 @@ final class TranscriptCommands {
   /// the viewer sheet, and closing one must leave the other reachable.
   private var controllers: [UUID: [Weak]] = [:]
 
+  /// A message to show in a chat that isn't on screen yet; its transcript picks it up.
+  private var request: (thread: UUID, item: String, query: String, made: TimeInterval)?
+  /// Long enough to read the largest transcript from disk, short enough that a chat which
+  /// never came up (it is in its Terminal UI) doesn't open its find bar much later.
+  private static let requestLife: TimeInterval = 15
+
   func register(_ controller: TranscriptController) {
     controllers[controller.thread] = others(than: controller) + [Weak(controller: controller)]
+    guard let request, request.thread == controller.thread else { return }
+    self.request = nil
+    guard ProcessInfo.processInfo.systemUptime - request.made < Self.requestLife else { return }
+    controller.show(request.item, query: request.query)
+  }
+
+  /// Open the find bar on `query` at the message `item`: now if the chat is `mounted` in a
+  /// pane, else when its transcript appears.
+  func show(_ item: String, query: String, in thread: UUID, mounted: Bool) {
+    request = nil
+    if mounted, let controller = controller(for: thread) { return controller.show(item, query: query) }
+    request = (thread, item, query, ProcessInfo.processInfo.systemUptime)
   }
 
   func unregister(_ controller: TranscriptController) {
@@ -154,6 +172,8 @@ final class TranscriptController {
   /// A new query's search hasn't shown its match yet. A re-run before it does (output
   /// arrived meanwhile) still has to pick a match and go to it.
   private var pendingMove = false
+  /// The message the search for `query` should stop at, instead of the one nearest the reader.
+  private var target: (item: String, query: String)?
   private var watch = 0
 
   /// Room for the find bar, so a row jumped to isn't hidden under it.
@@ -203,7 +223,19 @@ final class TranscriptController {
     find.focusRequests += 1
   }
 
+  /// Open the bar on `query` with the message `item` as its current match.
+  func show(_ item: String, query: String) {
+    // The bar searches when it opens and when its query changes. A second search would have
+    // no target left and could settle on another match.
+    let searches = !find.open || find.query != query
+    target = (item, query)
+    find.query = query
+    openFind()
+    if !searches { runSearch(moving: true) }
+  }
+
   func closeFind() {
+    target = nil
     guard find.open else { return }
     stopSearch()
     find.open = false
@@ -256,7 +288,11 @@ final class TranscriptController {
       self.find.searching = false
       self.pendingMove = false
       if moving {
-        self.find.show(found, current: TranscriptSearch.initial(in: found, from: self.topRow()?.index))
+        let aim = self.target.flatMap { target in
+          target.query == query ? found.firstIndex { $0.id == target.item } : nil
+        }
+        self.target = nil
+        self.find.show(found, current: aim ?? TranscriptSearch.initial(in: found, from: self.topRow()?.index))
         self.showCurrent()
       } else {
         let kept = self.find.currentMatch.flatMap { current in found.firstIndex { $0.id == current.id } }

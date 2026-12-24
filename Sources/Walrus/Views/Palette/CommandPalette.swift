@@ -23,6 +23,8 @@ struct PaletteItem: Identifiable {
   var bias = 0
   /// Archived threads read as set aside until picking one restores it.
   var dimmed = false
+  /// A message found in a chat: the row gets a second line with the words around the match.
+  var message: MessageMatch? = nil
   var action: @MainActor () -> Void
   /// ⌘⏎ (or the row's context menu): open beside the active pane instead of in it.
   var split: (@MainActor (PaneEdge) -> Void)? = nil
@@ -52,6 +54,8 @@ struct CommandPalette: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openSettings) private var openSettings
   @State private var notes: [ScratchNotes.Note] = []
+  /// Snapshots open the palette on this, since nothing can type in them.
+  static var previewQuery = ""
 
   var body: some View {
     PaletteSearch(base: baseItems())
@@ -71,8 +75,25 @@ struct CommandPalette: View {
 private struct PaletteSearch: View {
   @Environment(AppModel.self) private var model
   let base: [PaletteItem]
-  @State private var query = ""
+  @State private var query = CommandPalette.previewQuery
   @State private var searchResults = FileSearch.Results()
+  @State private var messageResults = MessageResults()
+
+  /// The query, once it is worth searching messages for. Not in a palette without the usual
+  /// entries: it is asking for something else.
+  private var messageQuery: String? {
+    let q = query.trimmingCharacters(in: .whitespaces)
+    return !base.isEmpty && MessageSearch.isSearchable(q) ? q : nil
+  }
+
+  /// Messages come last, so nothing above moves when they arrive.
+  private var allItems: [PaletteItem] {
+    let items = items
+    guard let q = messageQuery else { return items }
+    let messages = messageResults.shown(for: q).compactMap { model.paletteItem(for: $0, query: q) }
+    // The note that files couldn't be listed stands in for "no matches", and there are some.
+    return messages.isEmpty || items.first?.id != "f-error" ? items + messages : messages
+  }
 
   private var fileSearch: FileSearch? {
     let q = query.trimmingCharacters(in: .whitespaces)
@@ -130,8 +151,11 @@ private struct PaletteSearch: View {
   }
 
   var body: some View {
-    PalettePanel(query: $query, items: items)
+    PalettePanel(
+      query: $query, items: allItems,
+      searching: messageQuery != nil && messageQuery != messageResults.query)
       .fileSearch(fileSearch, results: $searchResults)
+      .messageSearch(messageQuery, results: $messageResults)
   }
 }
 
@@ -139,6 +163,8 @@ private struct PalettePanel: View {
   @Environment(AppModel.self) private var model
   @Binding var query: String
   let items: [PaletteItem]
+  /// Messages are still being searched, so an empty list doesn't mean no matches yet.
+  let searching: Bool
   @State private var selectedID: String?
   @FocusState private var focused: Bool
 
@@ -175,9 +201,16 @@ private struct PalettePanel: View {
                   .foregroundStyle(Theme.textMuted)
                   .frame(maxWidth: .infinity)
                   .padding(.vertical, 28)
+                  .opacity(searching ? 0 : 1)
               } else {
                 ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
                   if query.isEmpty && (i == 0 || items[i - 1].category != item.category) {
+                    SectionLabel(item.category)
+                      .padding(.horizontal, 10)
+                      .padding(.top, i == 0 ? 4 : 10)
+                      .padding(.bottom, 2)
+                  }
+                  if item.message != nil && (i == 0 || items[i - 1].message == nil) {
                     SectionLabel(item.category)
                       .padding(.horizontal, 10)
                       .padding(.top, i == 0 ? 4 : 10)
@@ -200,7 +233,7 @@ private struct PalettePanel: View {
             }
             .padding(6)
           }
-          .frame(height: min(390, CGFloat(max(items.count, 1)) * 34 + 34))
+          .frame(height: min(390, CGFloat(max(items.count, 1)) * 34 + 34 + messagesHeight))
           .onChange(of: index) { _, i in
             if i < items.count { proxy.scrollTo(items[i].id) }
           }
@@ -262,6 +295,12 @@ private struct PalettePanel: View {
     }
   }
 
+  /// What the message rows need beyond an ordinary row's height, with their heading.
+  private var messagesHeight: CGFloat {
+    let count = items.reduce(0) { $1.message == nil ? $0 : $0 + 1 }
+    return count == 0 ? 0 : CGFloat(count) * (MessageMatchLabel.height + 2 - 34) + 26
+  }
+
   private func footerHint(_ key: String, _ label: String) -> some View {
     HStack(spacing: 4) {
       KeyHint(key)
@@ -281,22 +320,27 @@ private struct PalettePanel: View {
         }
       }
       .frame(width: 18)
-      Text(item.title)
-        .font(Theme.ui(12.5, selected ? .medium : .regular))
-        .foregroundStyle(selected ? Theme.text : Theme.textDim)
-        .lineLimit(1)
+      if let message = item.message {
+        MessageMatchLabel(title: item.title, match: message, selected: selected)
+      } else {
+        Text(item.title)
+          .font(Theme.ui(12.5, selected ? .medium : .regular))
+          .foregroundStyle(selected ? Theme.text : Theme.textDim)
+          .lineLimit(1)
+      }
       if !item.subtitle.isEmpty {
         Text(item.subtitle)
           .font(Theme.mono(11))
           .foregroundStyle(Theme.textMuted)
           .lineLimit(1).truncationMode(.middle)
       }
-      Spacer(minLength: 4)
+      if item.message == nil { Spacer(minLength: 4) }
       if let st = item.status { StatusDot(status: st) }
       if let sc = item.shortcut { KeyHint(sc) }
     }
     .opacity(item.dimmed ? 0.6 : 1)
     .padding(.horizontal, 10).padding(.vertical, 6.5)
+    .frame(height: item.message == nil ? nil : MessageMatchLabel.height)
     .background(selected ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
     .overlay(alignment: .leading) {
       if selected {

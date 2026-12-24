@@ -318,6 +318,8 @@ final class AppModel {
   /// The single usage monitor (cheap to create; started at launch).
   @ObservationIgnored let usageMonitor: UsageMonitor
   /// Tokens and API-price cost per agent, model and project (Settings > Usage).
+  /// Finds messages for the command palette (`AppModel+MessageSearch`).
+  @ObservationIgnored let messageSearch: MessageSearchStore
   @ObservationIgnored let tokenUsage = TokenUsageStore(url: Snapshots.isIsolatedRun ? nil : TokenUsageStore.defaultURL)
   /// Banked usage resets per agent, read on demand by the expanded usage panel.
   /// Isolated runs get no providers so they never start a real agent.
@@ -833,6 +835,7 @@ final class AppModel {
   init(store: Store = Store(), sessionHost host: SessionHostClient? = nil) {
     self.sessionHost = host
     self.store = store
+    messageSearch = MessageSearchStore(url: MessageIndex.url(beside: store.stateURL, isolated: Snapshots.isIsolatedRun))
     let stateDir = store.stateURL.deletingLastPathComponent()
     if Snapshots.isIsolatedRun {
       usageMonitor = UsageMonitor(cacheDir: stateDir.appendingPathComponent("usage"), isolated: true)
@@ -915,6 +918,7 @@ final class AppModel {
       MainActor.assumeIsolated {
         self?.reapIdleSessions()
         self?.refreshMissingWorktrees()
+        self?.refreshMessageIndex()
       }
     }
     reapTimer?.tolerance = 5
@@ -2082,6 +2086,7 @@ final class AppModel {
       deleteThreads(deletion)
     }
     persist()
+    refreshMessageIndex()
   }
 
   /// Delete All Archived: one batch, so a worktree two of the threads share is cleaned up once.
@@ -2092,6 +2097,7 @@ final class AppModel {
     guard worktreeIdle(for: deletion.threads) else { return }
     deleteThreads(deletion)
     persist()
+    refreshMessageIndex()
   }
 
   /// The index, sessions and transcript files share an ID namespace. A damaged index gives

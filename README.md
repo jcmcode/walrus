@@ -39,6 +39,8 @@ A lightweight native macOS app for working with all your coding agents in one pl
 - **Code view.** ⇧⌘M puts the editor beside one of your chats: files on the left, code in the
   middle, the agent on the right, with **Changes** as the editor's first tab. ⇧⌘⏎ gives the editor the
   whole window, and the status bar still says which agents are waiting for you.
+- **Find what was said.** ⌘K also searches the messages of every chat, in all projects and archived
+  ones included, and opens the chat at the one you pick.
 - **Files.** ⇧⌘E lists the checkout in the left column and searches file names or contents. File links in chat
   open at the line they name, ⌘-click opens a
   link in your editor, and **Open in Editor** uses the editor set in Settings › General.
