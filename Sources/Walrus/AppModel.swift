@@ -2439,14 +2439,19 @@ final class AppModel {
     for root in leaving {
       languageServers.stop(in: root)
       TerminalTabStore.shared.forgetFolders(in: root)
-      forgetReaders { _, path in Git.path(path, isInside: root) }
       // Picked, it would keep the files and the terminal panel on a folder that is going.
       for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: root) }) == true { dock.checkout = nil }
     }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
       defer {
+        // Read off disk, however each one went: a removal can fail or be refused, and an
+        // unfinished one can still be put back.
+        let gone = leaving.filter { !FileManager.default.fileExists(atPath: $0) && !Git.removalPending($0) }
         Task { @MainActor [weak self] in
           self?.checkoutsBeingDeleted.subtract(leaving)
+          // Only now: a file being read stays open when its worktree does, and one opened
+          // during the cleanup goes too.
+          self?.forgetReaders { _, path in gone.contains { Git.path(path, isInside: $0) } }
           if !leaving.isEmpty {
             self?.worktreeEpoch += 1
             self?.retryWorktreeRecovery()

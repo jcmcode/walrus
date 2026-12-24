@@ -101,6 +101,8 @@ struct MarkdownPanel: View {
 /// A pane with no file open.
 struct EditorEmptyState: View {
   @Environment(AppModel.self) private var model
+  /// Whether its pane is the one in use.
+  let inUse: Bool
 
   var body: some View {
     VStack(spacing: 12) {
@@ -121,9 +123,14 @@ struct EditorEmptyState: View {
     // The palette and the side panel list a chat's checkout; without a chat there is none.
     if model.workPlace != nil {
       Button("Go to File…") { model.paletteScope = .files }.help("⌘P")
-      // The rail has the button for them, except when the editor covers it.
-      if model.editorMaximized { Button("Browse Files") { model.showFiles() }.help("⇧⌘E") }
       if model.offersInspector { Button("Review Changes") { model.openChanges() }.help("⇧⌘D") }
+      // The rail has the button for them, except when the editor covers it. Only the pane in use
+      // shows it, so there are never two. The others keep its place: pressing the mouse in a pane
+      // puts it in use, and the button being clicked must not move away.
+      if model.editorMaximized {
+        Button("Browse Files") { model.showFiles() }.help("⇧⌘E")
+          .opacity(inUse ? 1 : 0).disabled(!inUse).accessibilityHidden(!inUse)
+      }
     } else {
       Button("Open File…") { model.choosePanelDocuments(contentTypes: [.item]) }
       Button("New Markdown File") { model.newMarkdown() }
