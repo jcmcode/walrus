@@ -37,20 +37,18 @@ public enum AttachmentStaging {
     }
   }
 
-  /// An existing regular file (not a folder, not a web URL).
-  public static func isAttachableFile(_ url: URL) -> Bool {
+  private static func exists(_ url: URL, isDirectory wantDir: Bool) -> Bool {
     guard url.isFileURL else { return false }
     var isDir: ObjCBool = false
     return FileManager.default.fileExists(atPath: url.standardizedFileURL.path, isDirectory: &isDir)
-      && !isDir.boolValue
+      && isDir.boolValue == wantDir
   }
 
+  /// An existing regular file (not a folder, not a web URL).
+  public static func isAttachableFile(_ url: URL) -> Bool { exists(url, isDirectory: false) }
+
   /// An existing folder. It can't be a prompt block, so a drop puts its path in the message.
-  public static func isFolder(_ url: URL) -> Bool {
-    guard url.isFileURL else { return false }
-    var isDir: ObjCBool = false
-    return FileManager.default.fileExists(atPath: url.standardizedFileURL.path, isDirectory: &isDir) && isDir.boolValue
-  }
+  public static func isFolder(_ url: URL) -> Bool { exists(url, isDirectory: true) }
 
   /// What dropped folders add to the message: `@path/` for one inside `cwd` (relative, so it
   /// still holds in a worktree of the same project), the full path for any other. A path with

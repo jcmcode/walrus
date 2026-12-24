@@ -27,15 +27,6 @@ public struct CommandRequest: Equatable, Sendable {
     }
   }
 
-  /// One line for a list of sessions: the command exactly as sent, or how long it is when it
-  /// has more lines than fit. Never cleaned up or shortened to its first line, which could show
-  /// something other than what is being asked. Nil for anything but a shell request.
-  public static func preview(of tool: ToolInfo) -> String? {
-    guard let command = NotificationText.command(of: tool), !command.isEmpty else { return nil }
-    let lines = command.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
-    return lines > 1 ? "Asks to run a \(lines)-line command" : "Asks to run " + visible(command)
-  }
-
   private static func text(_ value: Any?) -> String {
     guard let value else { return "" }
     if let s = value as? String { return s }

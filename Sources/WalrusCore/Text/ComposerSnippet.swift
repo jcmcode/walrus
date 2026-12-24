@@ -17,13 +17,7 @@ public enum ComposerSnippet {
   /// continues below it. The fence is longer than any run of backticks in the body, so
   /// output that itself contains a fence can't close the block early.
   public static func fenced(_ body: String, title: String, info: String = "") -> String {
-    var longest = 0
-    var run = 0
-    for ch in body {
-      run = ch == "`" ? run + 1 : 0
-      longest = max(longest, run)
-    }
-    let fence = String(repeating: "`", count: max(3, longest + 1))
+    let fence = CIFailures.fence(for: body)
     return "\(title)\n\(fence)\(info)\n\(body)\n\(fence)\n\n"
   }
 

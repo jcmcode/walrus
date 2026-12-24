@@ -2237,13 +2237,12 @@ public class ThreadSession {
   /// adds after the cache (turns continued in the agent's own TUI), and `sent` the cached
   /// rows shown as never sent that the replay shows the agent did get.
   ///
-  /// The cache is authoritative for what it has; turns are lined up by user-message text,
-  /// as `TranscriptReducer.mergeReplay` does, with these differences. A row marked `unsent`
-  /// (or still `awaitingSend`) was never a turn and is left out, unless it was `dispatched`:
-  /// its process died while handing it to the agent, so it may or may not be a turn, and it
-  /// is one exactly when the replay has it there. A prompt Retry sent again (`resent`) may
-  /// be in the agent's history once per attempt or only once, so each cached turn takes
-  /// one copy of its prompt plus up to that many more.
+  /// The cache is authoritative for what it has; turns are lined up by user-message text.
+  /// A row marked `unsent` (or still `awaitingSend`) was never a turn and is left out,
+  /// unless it was `dispatched`: its process died while handing it to the agent, so it may
+  /// or may not be a turn, and it is one exactly when the replay has it there. A prompt
+  /// Retry sent again (`resent`) may be in the agent's history once per attempt or only
+  /// once, so each cached turn takes one copy of its prompt plus up to that many more.
   ///
   /// The copies are chosen for the whole cache at once: taking every copy a turn may have,
   /// turn by turn, would let a retried "continue" take a later, real "continue" as its copy

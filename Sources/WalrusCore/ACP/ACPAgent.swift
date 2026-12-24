@@ -145,14 +145,6 @@ public final class ACPAgent {
     return (env, installedClaude)
   }
 
-  /// `launchSetup`'s environment alone.
-  nonisolated package static func launchEnvironment(
-    for spec: AgentSpec, executable: String, base: [String: String] = Shell.environment,
-    accepts: (_ agent: String, _ cli: String, _ adapter: String, _ path: String?) -> Bool = InstalledCLI.accepts
-  ) -> [String: String] {
-    launchSetup(for: spec, executable: executable, base: base, accepts: accepts).env
-  }
-
   /// With `CLAUDE_CODE_EXECUTABLE` set, claude-agent-acp can't know the CLI's version and
   /// passes MCP servers and settings in `--mcp-config` / `--settings`, putting the walrus
   /// MCP's bridge token (`WALRUS_BRIDGE_TOKEN`) on the CLI's command line, where any process
@@ -564,9 +556,7 @@ public enum ClientFS {
 
   public static func read(_ params: JSON, root: String) throws -> String {
     guard let path = params["path"]?.string else { throw FSError.badParams }
-    let (dir, name) = try resolveParent(path, root: root)
-    let full = (dir as NSString).appendingPathComponent(name)
-    let h = try openRegularFile(full, followLinks: false)
+    let h = try openRegularFile(try confine(path, root: root), followLinks: false)
     let data: Data
     do { data = try h.readToEnd() ?? Data() } catch {
       throw FSError.io("cannot read \(path): \(error.localizedDescription)")
