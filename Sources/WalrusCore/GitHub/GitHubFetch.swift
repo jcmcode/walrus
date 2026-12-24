@@ -3,7 +3,7 @@ import Foundation
 /// `gh issue list` / `gh pr list` fetching and parsing behind `GitHubFeedFetcher`.
 package enum GitHubFetchImpl {
   static let issueFields = [
-    "number", "title", "body", "url", "state", "author", "labels", "assignees", "comments",
+    "number", "title", "body", "url", "state", "author", "labels", "assignees",
     "createdAt", "updatedAt",
   ]
   static let prFields =
@@ -12,23 +12,63 @@ package enum GitHubFetchImpl {
       "isCrossRepository",
     ]
 
-  /// `gh issue list` / `gh pr list` have no comment-count field, only `comments` (every body).
-  /// This filter cuts the bodies in gh's embedded jq, so Walrus holds and parses a count; it
-  /// does NOT shrink the request: gh still asks GitHub for the comment nodes. Avoiding that
-  /// needs `gh api graphql` with `comments { totalCount }`, which would make the repo targeting
-  /// (`gh repo set-default`, forks, hosts) and the issue/PR field shapes (notably
-  /// `statusCheckRollup`, which `GitHub.summarize` reads in gh's flattened form) ours to
-  /// reimplement, so it is left out. `parse` already accepts an integer `comments`.
-  package static let commentCountFilter = "map(.comments |= length)"
+  /// `gh issue list` / `gh pr list` have no comment-count field, only `comments`, which downloads
+  /// every comment body. This asks for the totals alone, in the order gh lists items.
+  private static let commentCountQuery = """
+    query($owner: String!, $name: String!, $n: Int!) {
+      repository(owner: $owner, name: $name) {
+        issues(first: $n, states: OPEN, orderBy: {field: CREATED_AT, direction: DESC}) {
+          nodes { number comments { totalCount } }
+        }
+        pullRequests(first: $n, states: OPEN, orderBy: {field: CREATED_AT, direction: DESC}) {
+          nodes { number comments { totalCount } }
+        }
+      }
+    }
+    """
+
+  /// The `gh` call for the comment counts of the repository `items` came from, or nil without
+  /// a usable item. The repository is read from an item's URL, so gh's own choice for the lists
+  /// (`gh repo set-default`, forks, GitHub Enterprise hosts) holds here too.
+  package static func commentCountCall(for items: [GitHubItem], limit: Int) -> [String]? {
+    for item in items {
+      guard let url = URL(string: item.url), let host = url.host else { continue }
+      let parts = url.pathComponents.filter { $0 != "/" }
+      guard parts.count >= 4 else { continue }  // owner/name/issues|pull/number
+      // GraphQL pages hold 100 at most. `-f` keeps an all-digit name a string.
+      return [
+        "gh", "api", "graphql", "--hostname", host, "-f", "owner=\(parts[0])", "-f", "name=\(parts[1])",
+        "-F", "n=\(min(max(1, limit), 100))", "-f", "query=\(commentCountQuery)",
+      ]
+    }
+    return nil
+  }
+
+  /// `items` with the counts from a `commentCountCall` response. Issues and pull requests share
+  /// one number sequence. An item the response lacks keeps its count.
+  package static func addingCommentCounts(_ json: String, to items: [GitHubItem]) -> [GitHubItem] {
+    let root = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+    guard let repository = (root?["data"] as? [String: Any])?["repository"] as? [String: Any] else { return items }
+    var counts: [Int: Int] = [:]
+    for list in ["issues", "pullRequests"] {
+      for node in (repository[list] as? [String: Any])?["nodes"] as? [[String: Any]] ?? [] {
+        guard let number = int(node["number"]) else { continue }
+        counts[number] = int((node["comments"] as? [String: Any])?["totalCount"])
+      }
+    }
+    return items.map {
+      var item = $0
+      if let count = counts[item.number] { item.commentCount = count }
+      return item
+    }
+  }
 
   static func fetch(repo: String, limit: Int) -> Result<[GitHubItem], GitHubError> {
     guard Shell.which("gh") != nil else { return .failure(GitHubErrors.ghMissing) }
     let n = String(max(1, limit))
     let calls: [[String]] = [
-      ["gh", "issue", "list", "--state", "open", "--limit", n, "--json", issueFields.joined(separator: ","),
-       "--jq", commentCountFilter],
-      ["gh", "pr", "list", "--state", "open", "--limit", n, "--json", prFields.joined(separator: ","),
-       "--jq", commentCountFilter],
+      ["gh", "issue", "list", "--state", "open", "--limit", n, "--json", issueFields.joined(separator: ",")],
+      ["gh", "pr", "list", "--state", "open", "--limit", n, "--json", prFields.joined(separator: ",")],
     ]
     // Run both concurrently; each writes its own slot.
     let lock = NSLock()
@@ -43,7 +83,12 @@ package enum GitHubFetchImpl {
       }
     }
     group.wait()
-    return combine(issues: results[0], prs: results[1])
+    let combined = combine(issues: results[0], prs: results[1])
+    guard case .success(let items) = combined, let call = commentCountCall(for: items, limit: limit) else {
+      return combined
+    }
+    // Counts are a detail: without them (offline by now, rate limited) the list still shows.
+    return .success(addingCommentCounts(Shell.run(call, cwd: repo, timeout: 15).stdout, to: items))
   }
 
   /// Merge the two `gh` results. Issues disabled on the repo → no issues (not an error).

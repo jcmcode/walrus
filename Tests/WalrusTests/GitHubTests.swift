@@ -101,9 +101,29 @@ func githubTests(_ t: T) throws {
   t.eq(i.labels, ["bug", "p1"])
   t.eq(i.assignees, ["bob"])
   t.eq(i.commentCount, 3)
-  // The fetch cuts comment bodies down to a count in gh's jq (`commentCountFilter`).
   t.eq(GitHubFeedFetcher.parseIssues(#"[{"number": 5, "title": "t", "comments": 7}]"#).first?.commentCount, 7)
-  t.eq(GitHubFetchImpl.commentCountFilter, "map(.comments |= length)")
+  // Counts come from their own query, aimed at the repository the listed items belong to.
+  func listed(_ number: Int, _ url: String, _ kind: GitHubItem.Kind = .issue) -> GitHubItem {
+    GitHubItem(
+      kind: kind, number: number, title: "t", body: "", url: url, state: "OPEN", author: "a", commentCount: 1)
+  }
+  let countItems = [
+    listed(5, "https://ghe.example.com/octo/42/issues/5"),
+    listed(6, "https://ghe.example.com/octo/42/pull/6", .pullRequest),
+    listed(7, "https://ghe.example.com/octo/42/issues/7"),
+  ]
+  let countCall = GitHubFetchImpl.commentCountCall(for: countItems, limit: 500) ?? []
+  t.eq(Array(countCall.prefix(11)), [
+    "gh", "api", "graphql", "--hostname", "ghe.example.com", "-f", "owner=octo", "-f", "name=42", "-F", "n=100",
+  ])
+  t.expect(GitHubFetchImpl.commentCountCall(for: [], limit: 100) == nil)
+  t.expect(GitHubFetchImpl.commentCountCall(for: [listed(1, "")], limit: 100) == nil)
+  let countJSON = #"""
+    {"data": {"repository": {"issues": {"nodes": [{"number": 5, "comments": {"totalCount": 140}}]},
+     "pullRequests": {"nodes": [{"number": 6, "comments": {"totalCount": 0}}]}}}}
+    """#
+  t.eq(GitHubFetchImpl.addingCommentCounts(countJSON, to: countItems).map(\.commentCount), [140, 0, 1])
+  t.eq(GitHubFetchImpl.addingCommentCounts("", to: countItems), countItems)
   t.eq(i.createdAt, Date(timeIntervalSince1970: 1_795_187_045))  // 2026-11-20T15:04:05Z
   t.eq(i.updatedAt.timeIntervalSince(i.createdAt), 17 * 3600 + 55 * 60 + 55)
   t.eq(i.isDraft, false)
