@@ -157,7 +157,7 @@ final class MarkdownDocument: Identifiable {
   /// Save As gave it another file.
   @ObservationIgnored var onMoved: ((MarkdownDocument) -> Void)?
   @ObservationIgnored var onClose: ((MarkdownDocument) -> Void)?
-  /// "Ask Agent" is open under the editor. On the document, so switching tabs keeps it.
+  /// "Ask Agent" is open at the selection. On the document, so switching tabs keeps it.
   var asking = false
   /// Bumped to open it, or to give it the keyboard when it already is.
   var askRequests = 0 { didSet { asking = true } }
@@ -165,6 +165,10 @@ final class MarkdownDocument: Identifiable {
   var askText = "" {
     didSet { if askText != oldValue, let url { onAskText?(url.path, askText) } }
   }
+  /// It is being handed over, and why the last try failed. Here because the card can be closed
+  /// meanwhile, and the question must be neither sent twice nor lost quietly.
+  var askWorking = false
+  var askError: String?
   @ObservationIgnored var onAskText: ((String, String) -> Void)?
   /// Says why a file can't be written right now (its worktree is missing or being removed).
   /// Saving would recreate the folder and leave it in the way of the real one.
@@ -409,7 +413,14 @@ final class MarkdownDocument: Identifiable {
     flagged = nil
     let moved = url != dest.standardizedFileURL
     if moved { onMoved?(self) }
+    let wasCode = isCode
     url = dest.standardizedFileURL
+    if wasCode, !isCode {
+      // Its editor goes off screen for good, and `close()` won't know it had one. What it shows
+      // holds the document, which holds it.
+      asking = false
+      editor.close()
+    }
     buffer.saved(snapshot, csv: isExact)
     loadError = nil
     loaded = true

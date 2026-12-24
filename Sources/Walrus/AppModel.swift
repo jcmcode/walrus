@@ -265,6 +265,7 @@ final class AppModel {
   var selection: UUID? {
     get { workspace.active }
     set {
+      quietPane = nil
       if let newValue { TranscriptCommands.shared.userActed(goingTo: newValue) }
       if newValue != nil { leaveBoards() }  // Picking a session returns to the workspace.
       guard let id = newValue, let projectID = paneProject(id),
@@ -284,6 +285,22 @@ final class AppModel {
       persist()
     }
   }
+  /// A chat about to be mounted that must not take the keyboard, as its composer otherwise
+  /// does: the user sent it something from the code and is still there.
+  @ObservationIgnored var quietPane: UUID?
+
+  /// Bring a chat in front, like picking it, but leave the keyboard where it is.
+  func showQuietly(_ id: UUID) {
+    guard let project = paneProject(id), projects.contains(where: { $0.id == project }) else { return }
+    if id != workspace.active || project != spaces.active {
+      // Behind a board nothing is mounted now, and by then the user has come to the chat.
+      if showingWorkspace, project != spaces.active || !workspace.threadIDs.contains(id) { quietPane = id }
+      spaces.open(id, in: project, replacing: navigationTarget(in: project))
+      persist()
+    }
+    revealPanes()
+  }
+
   /// The visible pane whose group a newly opened pane replaces in `project`: the active pane
   /// when it is a chat or a chat's companion, else (a standalone terminal, note or browser) the
   /// chat the user was most recently in, so a project terminal stays beside the chats it serves.
@@ -306,6 +323,7 @@ final class AppModel {
   }
   func focusComposer(_ id: UUID) {
     guard !codeHidesPanes else { return }  // see `revealPanes`
+    if quietPane == id { quietPane = nil }
     releaseMarkdownFocus()
     TranscriptCommands.shared.userActed(goingTo: id)
     // Still claimed: this is a message being opened, which leaves the keyboard to its find bar.
@@ -329,6 +347,7 @@ final class AppModel {
   /// Isolated runs get no providers so they never start a real agent.
   @ObservationIgnored let bankedResets = BankedResetStore(
     providers: Snapshots.isIsolatedRun ? [] : nil, hub: UsageHub.shared)
+  let sharedMCP: MCPSettings
   /// Cross-agent subagent coordinator + local MCP Unix socket bridge.
   /// Isolated runs get an ephemeral bridge key, private socket path and temp staging dir:
   /// real `bridge.key`, socket and `bridge-sessions` must not be touched by snapshot or E2E runs.
@@ -357,22 +376,39 @@ final class AppModel {
     var symbol: String { "plusminus" }
   }
   private(set) var terminalThreads = Set<UUID>()
-  func closeTerminalDrawer(_ thread: UUID) { terminalThreads.remove(thread) }
+  func closeTerminalDrawer(_ thread: UUID) {
+    terminalThreads.remove(thread)
+    TerminalTabStore.shared.cancelRestore(thread)
+  }
   var showTerminal: Bool {
     get { selection.map(terminalThreads.contains) ?? false }
     set {
       guard let selection else { return }
       // No shell in a folder that isn't there: tmux would start it in the home folder.
       if newValue, missingWorktrees.contains(selection) || worktreeWork.contains(selection) { return NSSound.beep() }
-      if newValue { revealPanes() }
-      if newValue { terminalThreads.insert(selection) } else { terminalThreads.remove(selection) }
+      if newValue {
+        revealPanes()
+        if terminalThreads.insert(selection).inserted { TerminalTabStore.shared.requestRestore(selection) }
+      } else {
+        closeTerminalDrawer(selection)
+      }
     }
   }
   var showDiff = false
   var inspectorTab: InspectorTab = .diff
   /// Wide viewer mode: the inspector claims much more width (for reading rendered documents).
   var inspectorWide = false
-  var showPalette = false
+  enum PaletteScope { case all, files }
+  var paletteScope: PaletteScope?
+  var showPalette: Bool {
+    get { paletteScope != nil }
+    set { paletteScope = newValue ? .all : nil }
+  }
+
+  func togglePalette(_ scope: PaletteScope) {
+    if !showPalette { showMainWindow() }
+    paletteScope = paletteScope == scope ? nil : scope
+  }
   /// Presents the Cross-Agent Subagents setup flow (first-run or reopened from Settings / ⌘K).
   var showSubagentSetup = false
   /// The "Set Up Walrus" checklist of tools the app needs on this Mac (`SetupSheet`).
@@ -841,6 +877,7 @@ final class AppModel {
     self.store = store
     messageSearch = MessageSearchStore(url: MessageIndex.url(beside: store.stateURL, isolated: Snapshots.isIsolatedRun))
     let stateDir = store.stateURL.deletingLastPathComponent()
+    sharedMCP = MCPSettings(directory: Snapshots.isIsolatedRun ? nil : stateDir)
     if Snapshots.isIsolatedRun {
       usageMonitor = UsageMonitor(cacheDir: stateDir.appendingPathComponent("usage"), isolated: true)
       statusWorkDir = stateDir.appendingPathComponent("status")
@@ -879,6 +916,7 @@ final class AppModel {
     notifications = NotificationFeed.load(from: Self.notificationsURL(store))
     refreshStashedTerminals()  // `spaces`' didSet doesn't run in init
     subagentCoordinator.host = self
+    subagentCoordinator.sharedMCP = sharedMCP.store
     subagentCoordinator.browser = browsers
     browsers.allowExternal = config.browserAllowExternal
     browsers.onOpen = { [weak self] page in
@@ -1576,7 +1614,7 @@ final class AppModel {
     }
     if closeInEditor() { return }
     if let thread = DrawerFocusMarker.focusedDrawer(in: main), terminalThreads.contains(thread) {
-      terminalThreads.remove(thread)
+      closeTerminalDrawer(thread)
       return
     }
     guard showingWorkspace, workspace.threadIDs.count > 1 else {
@@ -1601,7 +1639,7 @@ final class AppModel {
     spaces.remove(thread: thread) {
       project(for: thread).flatMap { mostRecentThread(in: $0)?.id }
     }
-    terminalThreads.remove(thread.id)
+    closeTerminalDrawer(thread.id)
     if let index = projects.firstIndex(where: { $0.id == thread.projectID }) {
       projects[index].threadOrder?.removeAll { $0 == thread.id }
     }
@@ -1818,6 +1856,11 @@ final class AppModel {
     config.availableAgents { installedAgentIDs?.contains($0.id) ?? true }
   }
 
+  func previewFiles(_ files: [String], in cwd: String) {
+    guard Snapshots.isIsolatedRun else { return }
+    fileIndex[cwd] = files
+  }
+
   /// Snapshot-only: pretend these agents are installed.
   func previewInstalledAgents(_ ids: Set<String>?) { installedAgentIDs = ids }
 
@@ -1948,11 +1991,7 @@ final class AppModel {
       self[session: thread.id] = s
       return s
     }
-    s.mcpServersProvider = { [weak self] in
-      guard let self else { return [] }
-      let current = self.threads.first(where: { $0.id == thread.id }) ?? thread
-      return self.subagentCoordinator.mcpServers(for: current)
-    }
+    subagentCoordinator.attachMCP(to: s)
     s.onOptionsChange = { [weak self] s in self?.subagentCoordinator.noteOptions(from: s) }
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
     s.persistTranscript(in: store) { [weak self] in self?.touch(thread.id) }
@@ -2028,6 +2067,7 @@ final class AppModel {
     rambles.removeAll { $0.projectID == project.id }
     if let d = openRambleID, !rambles.contains(where: { $0.id == d }) { openRambleID = nil }
     deleteThreads(ThreadDeletion(removingProject: project.id, from: threads))
+    sharedMCP.forget(project.id)
     spaces.removeProject(project.id, order: projects.map(\.id))
     projects.removeAll { $0.id == project.id }
     if let next = activeProject, workspace.root == nil {
@@ -2533,13 +2573,13 @@ final class AppModel {
     githubCache.flush()
     subagentCoordinator.flushCatalog()
     ScratchStore.shared.flush()
+    TerminalTabStore.shared.flush()
   }
 
   // MARK: - Terminals
 
-  func terminalSessionName(_ thread: ThreadInfo, tabIndex: Int = 0) -> String {
-    let base = Tmux.threadSessionName(thread.id)
-    return tabIndex == 0 ? base : "\(base)-\(tabIndex)"
+  func terminalSessionName(_ thread: ThreadInfo) -> String {
+    Tmux.threadSessionName(thread.id)
   }
 
   // MARK: In-app notification feed
@@ -2569,7 +2609,7 @@ final class AppModel {
   func open(_ n: AppNotification) {
     markNotificationRead(n.id)
     if let t = n.threadID, isAvailable(t) {
-      select(t)
+      openNotification(thread: t, session: n.sessionID)
     } else if let u = n.url, let url = URL(string: u) {
       NSWorkspace.shared.open(url)
     } else {

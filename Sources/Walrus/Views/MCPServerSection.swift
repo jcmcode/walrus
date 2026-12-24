@@ -1,0 +1,178 @@
+import SwiftUI
+import WalrusCore
+
+/// Only explicit user actions write this file. A bad or newer file must survive
+/// an older window that can't read it.
+@Observable @MainActor final class MCPSettings {
+  let store: SharedMCPStore?
+  var servers: [SharedMCPServer] = []
+  var loadError: String?
+  var previewOpen = false
+  var terminalLaunches: [UUID: MCPLaunch] = [:]
+
+  init(directory: URL?) {
+    store = directory.map(SharedMCPStore.init)
+    reload()
+  }
+
+  func reload() {
+    do {
+      let list = try store?.read()
+      servers = list?.servers ?? []
+      loadError = list?.warning
+    } catch { loadError = error.localizedDescription }
+  }
+
+  func replace(_ old: SharedMCPServer?, with server: SharedMCPServer?, threads: [ThreadInfo], projects: [Project]) throws {
+    guard let store, loadError == nil else { throw MCPProblem("MCP settings are unavailable.") }
+    let updated = try store.replacing(old, with: server, in: servers, projects: projects)
+    // A tmux session reattached after an app restart has no launch report.
+    for thread in threads where thread.terminalHandoff == true && terminalLaunches[thread.id] == nil {
+      terminalLaunches[thread.id] = MCPLaunch(ids: servers.filter { $0.applies(to: thread) }.map(\.id))
+    }
+    servers = updated
+  }
+
+  func forget(_ project: UUID) {
+    guard let store else { return }
+    do { servers = try store.forgetting(project, in: servers) }
+    catch { loadError = error.localizedDescription }
+  }
+}
+
+extension AppModel {
+  var needsMCPHostUpdate: Bool {
+    // The host reference itself is observation-ignored. Refresh when the old host retires.
+    _ = sessionHostUpdatePending
+    return sessionHost?.supports(.sharedMCP) == false
+  }
+}
+
+/// Matching the project footer's disclosure, including the icon-free narrow width.
+struct ProjectDisclosure<Content: View>: View {
+  let title: String
+  let symbol: String
+  let count: Int
+  @State var open: Bool = false
+  @ViewBuilder var content: () -> Content
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      Button {
+        withAnimation(Theme.snappy) { open.toggle() }
+      } label: {
+        ViewThatFits(in: .horizontal) {
+          heading(compact: false)
+          heading(compact: true)
+        }
+        .lineLimit(1).foregroundStyle(Theme.textMuted)
+        .padding(.leading, 6).padding(.vertical, 4).contentShape(Rectangle())
+      }.buttonStyle(.plain)
+      if open { content() }
+    }.padding(.top, 10)
+  }
+
+  private func heading(compact: Bool) -> some View {
+    HStack(spacing: compact ? 3 : 5) {
+      Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold))
+        .foregroundStyle(Theme.textFaint).rotationEffect(.degrees(open ? 90 : 0)).frame(width: 10)
+      if !compact { Image(systemName: symbol).font(.system(size: 10)) }
+      Text(title).font(Theme.ui(11, .medium)).fixedSize()
+      Text("\(count)").font(Theme.mono(10)).foregroundStyle(Theme.textFaint).fixedSize()
+      Spacer(minLength: 0)
+    }
+  }
+}
+
+struct MCPServerSection: View {
+  @Environment(AppModel.self) private var model
+  let project: Project
+  @State private var draft: SharedMCPServer?
+  @State private var error: String?
+
+  var body: some View {
+    let settings = model.sharedMCP
+    let servers = settings.servers.filter { $0.visible(in: project.id) }
+    ProjectDisclosure(title: "MCP Servers", symbol: "server.rack", count: servers.count, open: settings.previewOpen) {
+      ForEach(servers) { server in
+        HStack(spacing: 5) {
+          Button { draft = server } label: {
+            HStack(spacing: 5) {
+              Image(systemName: server.isHTTP ? "globe" : "terminal").font(.system(size: 10))
+              Text(server.name).lineLimit(1).truncationMode(.middle)
+              if server.project == nil { Image(systemName: "square.stack").font(.system(size: 9)) }
+              Spacer(minLength: 0)
+            }.contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help("Edit \(server.name) · " + (server.project == nil ? "All Projects" : project.name))
+          Toggle("Enable \(server.name) in \(project.name)", isOn: Binding(
+            get: { !server.disabled.contains(project.id) },
+            set: { enabled in
+              var updated = server
+              if enabled { updated.disabled.remove(project.id) } else { updated.disabled.insert(project.id) }
+              do {
+                try settings.replace(server, with: updated, threads: model.threads, projects: model.projects)
+                error = nil
+              } catch { self.error = error.localizedDescription }
+            }))
+            .toggleStyle(.switch).labelsHidden().controlSize(.mini)
+        }.disabled(settings.loadError != nil).foregroundStyle(Theme.textDim).padding(.leading, 20).padding(.trailing, 6).frame(height: 24)
+      }
+      if let problem = settings.loadError ?? error {
+        Text(problem).foregroundStyle(Theme.red).padding(.leading, 20)
+      }
+      if model.needsMCPHostUpdate {
+        Text(MCPLaunch.updating)
+          .foregroundStyle(Theme.amber).padding(.leading, 20)
+      }
+      HStack {
+        Button { draft = SharedMCPServer(project: project.id) } label: {
+          HStack(spacing: 5) {
+            Image(systemName: "plus").font(.system(size: 10))
+            Text("Add Server…")
+          }.padding(.vertical, 4)
+        }
+        .buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.leading, 20)
+        .disabled(settings.loadError != nil)
+        Spacer(minLength: 0)
+        Button("Reload") { settings.reload(); error = nil }
+          .buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.trailing, 6)
+      }
+    }
+    .font(Theme.ui(11))
+    .sheet(item: $draft) { server in
+      MCPServerSheet(project: project, server: server, editing: servers.contains(server))
+    }
+  }
+}
+
+struct MCPNotice: View {
+  @Environment(AppModel.self) private var model
+  let session: ThreadSession
+  let terminal: Bool
+
+  private var message: String? {
+    let settings = model.sharedMCP
+    let thread = session.thread
+    let wanted = settings.servers.contains { $0.applies(to: thread) }
+    if settings.loadError != nil { return "Check MCP Servers in the sidebar." }
+    if model.needsMCPHostUpdate && wanted { return MCPLaunch.updating }
+    if terminal {
+      if wanted && !SubagentCoordinator.supportsTerminalMCP(session.spec) {
+        return "Use Chat to access MCP servers with \(session.spec.name)."
+      }
+      return settings.terminalLaunches[thread.id]?.notice(for: thread, servers: settings.servers)
+    }
+    guard session.isConnected, let launch = session.mcpLaunch else { return nil }
+    return launch.notice(for: thread, servers: settings.servers)
+  }
+
+  var body: some View {
+    if let message {
+      Text(message).font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(2)
+        .padding(.horizontal, 10).padding(.vertical, 5).frame(maxWidth: .infinity).background(Theme.sidebar)
+        .help(message)
+    }
+  }
+}

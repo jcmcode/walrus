@@ -203,7 +203,7 @@ private struct EditorEmptyState: View {
       HStack(spacing: 8) {
         // The palette and the side panel list a chat's checkout; without a chat there is none.
         if model.chromeThread != nil {
-          Button("Go to File…") { model.showPalette = true }.help("⌘P")
+          Button("Go to File…") { model.paletteScope = .files }.help("⌘P")
           Button("Browse Files") { model.showFiles() }.help("⇧⌘E")
           Button("Review Changes") { model.openInspector(.diff) }.help("⇧⌘D")
         } else {
@@ -309,7 +309,7 @@ private struct MarkdownTabBar: View {
 
   private var openMenu: some View {
     Menu {
-      Button("Go to File… (⌘P)") { model.showPalette = true }.disabled(model.chromeThread == nil)
+      Button("Go to File… (⌘P)") { model.paletteScope = .files }.disabled(model.chromeThread == nil)
       Button("New Markdown File") { model.newMarkdown() }
     } label: {
       Image(systemName: "plus")
@@ -899,6 +899,9 @@ enum MarkdownPanelHitArea {
   fileprivate static weak var view: MarkdownPanelFocus.FocusView?
 
   static func contains(_ event: NSEvent) -> Bool { view?.contains(event) ?? false }
+
+  /// Snapshot checks only: what a click on the panel's own surface does.
+  static func claimForCheck() { view.map { _ = $0.window?.makeFirstResponder($0) } }
 
   /// `view` belongs to a workspace pane: a chat's composer, a terminal, a note or a web page.
   static func isPane(_ view: NSView) -> Bool {

@@ -242,11 +242,26 @@ extension AppModel {
     }
   }
 
-  /// Put the page's console errors, with its address, into its thread's composer.
-  func sendConsoleErrors(of page: BrowserPage) {
-    let errors = page.console.filter { $0.level == "error" }.map(\.text)
-    guard let text = ComposerSnippet.consoleErrors(errors, url: page.url?.absoluteString) else { return }
+  /// Put the page's console errors and failed requests (or whatever `filter` shows), with its
+  /// address, into its thread's composer.
+  func sendConsole(of page: BrowserPage, filter: BrowserLogFilter = .errors) {
+    page.flushLog()
+    guard let text = ComposerSnippet.browserLog(page.logBook.lines(filter), filter: filter, url: page.url?.absoluteString)
+    else { return }
     insertSnippet(text, thread: page.thread.id)
+  }
+
+  /// Put a reference to the element the user clicked, and a picture of it, into the page's
+  /// thread's composer.
+  func insertElement(of page: BrowserPage, at point: CGPoint) {
+    let thread = page.thread.id
+    Task {
+      guard let picked = await page.pick(at: point) else { return page.pickFailed() }
+      if let file = picked.screenshot {
+        attach(await Task.detached(priority: .userInitiated) { AttachmentStaging.attachments(for: [file]) }.value, to: thread)
+      }
+      insertSnippet(ComposerSnippet.element(picked.element), thread: thread)
+    }
   }
 
   /// Attach a picture of the page as it looks now to its thread's composer.

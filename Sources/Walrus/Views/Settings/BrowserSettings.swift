@@ -43,6 +43,16 @@ struct BrowserSettings: View {
           .disabled(!model.config.browserEnabled)
       }
 
+      SettingsSection(
+        SettingID.browserTools.title,
+        note: "Click the status line in the browser’s pane to see what the agent did."
+      ) {
+        VStack(alignment: .leading, spacing: 5) {
+          ForEach(BrowserTools.all) { Text($0.summary) }
+        }
+        .setting(.browserTools)
+      }
+
       SettingsSection(SettingID.openBrowsers.title) {
         if model.browsers.pages.isEmpty {
           Text("None").foregroundStyle(Theme.textMuted).setting(.openBrowsers)

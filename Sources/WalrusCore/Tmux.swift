@@ -190,8 +190,15 @@ public enum Tmux {
   }
 
   public static func sessions() -> [String] {
+    checkedSessions() ?? []
+  }
+
+  /// Cleanup must distinguish an absent server from a failed query.
+  package static func checkedSessions() -> [String]? {
     let r = Shell.run(["tmux", "-L", socket, "list-sessions", "-F", "#{session_name}"])
-    guard r.ok else { return [] }
+    if r.status == 1, r.stderr.hasPrefix("no server running on ")
+      || (r.stderr.hasPrefix("error connecting to ") && r.stderr.contains("No such file or directory")) { return [] }
+    guard r.ok, !r.truncated else { return nil }
     return r.stdout.split(separator: "\n").map(String.init)
   }
 

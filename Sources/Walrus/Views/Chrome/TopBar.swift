@@ -196,7 +196,7 @@ struct TopBar: View {
     HStack(spacing: Self.spacing) {
       if !model.projects.isEmpty { ViewSwitch(labels: labels).padding(.trailing, 8) }
       if searchCollapsed {
-        ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)", size: Self.button, iconSize: 13.5) { model.showPalette.toggle() }
+        ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)", size: Self.button, iconSize: 13.5) { model.togglePalette(.all) }
       }
       // ⌘T (`newTerminal`): a terminal of the chat's own, split beside it, that stays with that
       // chat. One of its terminals on screen but not focused gets focus first; once focused,

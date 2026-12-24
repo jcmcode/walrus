@@ -7,6 +7,10 @@ if CommandLine.arguments.dropFirst().first == "--session-host" {
   exit(0)
 }
 
+if CommandLine.arguments.dropFirst().first == "--mcp-exec-fixture" {
+  try runMCPExecFixture()
+}
+
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
   ("handoff.workspace", handoffWorkspaceTests),
@@ -15,6 +19,12 @@ runSuites([
   ("store", storeTests),
   ("state.tolerant-decode", stateTolerantDecodeTests),
   ("state.lossy-entry", stateLossyEntryPointTests),
+  ("mcp.shared", sharedMCPTests),
+  ("mcp.launch", mcpLaunchTests),
+  ("mcp.probe", mcpProbeTests),
+  ("mcp.http", mcpHTTPTests),
+  ("mcp.helper", mcpHelperTests),
+  ("mcp.host", mcpHostTests),
   ("session.launchOptions", threadLaunchOptionsTests),
   ("session.launch-settings", launchSettingsTests),
   ("session.launch-settings.live", launchSettingsSessionTests),
@@ -68,6 +78,7 @@ runSuites([
   ("sessions.host-channel", hostControlChannelTests),
   ("terminal-ui", terminalUITests),
   ("tmux", tmuxTests),
+  ("tmux.drawer", terminalDrawerTests),
   ("tmux.dead", tmuxDeadParsingTests),
   ("acp.rpc-lingering", rpcLingeringStdoutTests),
   ("worktree-setup.copy", worktreeSetupCopyTests),
@@ -187,6 +198,13 @@ runSuites([
   ("browser.protocol", browserProtocolTests),
   ("browser.policy", browserURLPolicyTests),
   ("browser.reply", browserReplyTests),
+  ("browser.network", browserNetworkTests),
+  ("browser.page-size", browserPageSizeTests),
+  ("browser.picked-element", browserPickedElementTests),
+  ("browser.log", browserLogTests),
+  ("browser.local-servers", localServerTests),
+  ("browser.activity", browserActivityTests),
+  ("browser.older-builds", browserOlderBuildTests),
   ("browser.config", browserConfigTests),
   ("browser.relay", browserRelayTests),
   ("browser.bridge", browserBridgeTests),

@@ -30,6 +30,7 @@ struct SessionPresentation: Codable, Equatable {
   var hostStopCount: Int?
   /// The queued ids "Send now" can steer into the running turn.
   var steerableIDs: [String]?
+  var mcpLaunch: MCPLaunch?
 
   @MainActor init(_ s: ThreadSession) {
     thread = s.thread
@@ -48,6 +49,7 @@ struct SessionPresentation: Codable, Equatable {
     installing = s.installingAdapter
     modeRestoreFailed = s.modeRestoreFailed
     version = s.agentVersion
+    mcpLaunch = s.mcpLaunch
     queued = s.queued
     pid = s.agentPID
     queuedIDs = s.queuedIDs
@@ -488,6 +490,7 @@ final class HostedThreadSession: ThreadSession {
     if isConnected != s.connected { isConnected = s.connected }
     if installingAdapter != s.installing { installingAdapter = s.installing }
     if modeRestoreFailed != s.modeRestoreFailed { modeRestoreFailed = s.modeRestoreFailed }
+    if mcpLaunch != s.mcpLaunch { mcpLaunch = s.mcpLaunch }
     if agentVersion != s.version { agentVersion = s.version }
     if remote.queued != s.queued { remote.queued = s.queued }
     if remote.queuedIDs != s.queuedIDs { remote.queuedIDs = s.queuedIDs }

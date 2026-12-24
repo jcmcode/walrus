@@ -223,6 +223,28 @@ func editorHandoffTests(_ t: T) throws {
   var unsaved = picked
   unsaved.unsaved = true
   t.expect(EditorHandoff.adding(unsaved, to: "Fix").contains("unsaved edits to this file; the selection there reads:\n```swift\nlet a"))
+  // Part of a line is named; a whole one, or one that can't be quoted, is just its lines.
+  func part(_ exact: String) -> EditorSelection {
+    EditorSelection(path: "a.swift", lines: 3...3, text: "  let a = seen\n", exact: exact, language: .swift)
+  }
+  t.eq(
+    EditorHandoff.block(part("seen "), instruction: "Why?"),
+    "a.swift:3 (selected `seen`)\n```swift\n  let a = seen\n```\nWhy?\n")
+  t.eq(EditorHandoff.adding(part("seen"), to: "Why?"), "Why?\n\nEditor context: a.swift:3 (selected `seen`)")
+  t.eq(part("let a = seen").exact, nil)
+  t.eq(part("a`b").exact, nil)
+  t.eq(part("a\nb").exact, nil)
+
+  func top(_ selection: ClosedRange<CGFloat>) -> CGFloat {
+    EditorAskPlacement.top(selection: selection, card: 100, viewport: 500)
+  }
+  t.eq(top(40...80), 86)  // under it
+  t.eq(top(400...440), 294)  // no room: over it
+  t.eq(top(20...480), 392)  // fills the view
+  t.eq(top(-300...(-200)), 8)  // scrolled away above, and below
+  t.eq(top(900...950), 392)
+  t.eq(EditorAskPlacement.top(selection: 0...20, card: 100, viewport: 60), 8)
+
   // The reference is one Walrus's own transcript links back to the file.
   t.eq(FileReference.resolve(EditorSelection.reference("a.swift", 3...3), cwd: "/x")?.line, 3)
 

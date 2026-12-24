@@ -44,7 +44,7 @@ package enum TranscriptSearch {
         guard let tool = item.tool else { continue }
         let title = occurrences(of: query, in: tool.title).count
         // A subagent launch renders as a card with its own transcript, not as output.
-        let detail = tool.subagent == nil ? tool.content.reduce(0) { $0 + occurrences(of: query, in: $1) } : 0
+        let detail = tool.subagent == nil ? tool.displayedContent.reduce(0) { $0 + occurrences(of: query, in: $1) } : 0
         if title + detail > 0 {
           out.append(Match(id: item.id, index: index, inDetail: title == 0, fraction: 0, count: title + detail))
         }
@@ -73,8 +73,18 @@ package enum TranscriptSearch {
   private static func occurrences(of query: String, in content: ToolContent) -> Int {
     switch content {
     case .text(let text): return occurrences(of: query, in: text).count
-    case .diff(let path, _, let new):
-      return occurrences(of: query, in: path).count + occurrences(of: query, in: new).count
+    case .diff(let path, let old, let new):
+      let count = occurrences(of: query, in: path).count + occurrences(of: query, in: new).count
+      guard let old, !old.isEmpty, old != new, occurrences(of: query, in: old).count > 0 else { return count }
+      // Only removed ranges contribute extra matches. Terminate both last lines so
+      // appending a line doesn't also count the previous last line as a replacement.
+      let before = old + "\n"
+      let lines = LineChanges.split(before)
+      return LineChanges.between(before, new + "\n").reduce(count) { total, change in
+        guard !change.old.isEmpty else { return total }
+        let removed = String(decoding: lines[change.old].joined(), as: UTF8.self)
+        return total + occurrences(of: query, in: removed).count
+      }
     case .terminal: return 0
     }
   }

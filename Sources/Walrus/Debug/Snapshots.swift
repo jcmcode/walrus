@@ -208,7 +208,7 @@ enum Snapshots {
       IslandSnapshots.self, ViewerSnapshots.self, CSVSnapshots.self, TerminalModeSnapshots.self,
       WorkspaceSnapshots.self, ProjectSpacesSnapshots.self, ThreadListSnapshots.self, SubagentSnapshots.self,
       ScratchSnapshots.self, ThemeSnapshots.self, RambleSnapshots.self, StatusSnapshots.self, HandoffSnapshots.self,
-      UsageSnapshots.self, UsagePanelSnapshots.self, BrowserSnapshots.self, ThreadNavSnapshots.self,
+      UsageSnapshots.self, UsagePanelSnapshots.self, BrowserSnapshots.self, ThreadNavSnapshots.self, MCPSnapshots.self,
       MessageSearchSnapshots.self,
       LandingSnapshots.self, MarkdownSnapshots.self, EditorSnapshots.self, LayoutSnapshots.self, UnifiedChatSnapshots.self, SetupSnapshots.self, SettingsSnapshots.self,
     ]
@@ -344,9 +344,16 @@ enum ShellSnapshots: SnapshotArea {
       }
     }
 
+    previewModel.previewFiles(["README.md", "Sources/App.swift", "Tests/AppTests.swift"], in: t1.cwd)
     pr.shot("palette", CGSize(width: 720, height: 520)) {
       CommandPalette()
     }
+
+    previewModel.paletteScope = .files
+    pr.shot("palette-files", CGSize(width: 720, height: 520)) {
+      CommandPalette()
+    }
+    previewModel.showPalette = false
 
     pr.shot("new-thread", CGSize(width: 530, height: 580)) {
       NewThreadSheet(

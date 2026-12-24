@@ -185,7 +185,7 @@ enum EditorSnapshots: SnapshotArea {
       shots.shot(name, size, settle: 0.8) { MarkdownDockHost(root: m.workspace.root) { WorkspaceView(root: m.workspace.root!) } }
     }
     shot("editor-beside-chat")
-    shots.shot("editor-ask", CGSize(width: 620, height: 170), settle: 0.4) { EditorAskPanel(doc: doc) {} }
+    shots.shot("editor-ask", CGSize(width: 620, height: 170), settle: 0.4) { EditorAskCard(doc: doc) {} }
     doc.asking = false
     dock.expanded = true
     shot("editor-expanded")
@@ -257,6 +257,7 @@ enum EditorSnapshots: SnapshotArea {
     }
     try checkTabs(m, tmp: tmp)
     try checkViews(tmp: tmp, checkout: checkout)
+    try checkAsk(tmp: tmp, checkout: checkout, shots: r)
     try checkMaximized(tmp: tmp, checkout: checkout, shots: r)
     try checkWindow(tmp: tmp, checkout: checkout)
 
@@ -284,6 +285,243 @@ enum EditorSnapshots: SnapshotArea {
     print(String(format: "editor typing, 20,000 lines: %.1f ms a key, slowest %.1f", ms(total) / 20, ms(slowest)))
     session.cancel()
     for open in dock.docs { open.close() }
+  }
+
+  /// The workspace as the window shows it: chats made or picked later are mounted too.
+  private struct LiveWorkspace: View {
+    @Environment(AppModel.self) private var model
+    var body: some View {
+      if let root = model.workspace.root { MarkdownDockHost(root: root) { WorkspaceView(root: root) } }
+    }
+  }
+
+  /// The "Ask Agent" card, with real keys: it opens at the selection with the keyboard, says
+  /// where the question goes, sends it there and gets out of the way.
+  private static func checkAsk(tmp: URL, checkout: URL, shots r: Snapshots.Renderer) throws {
+    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "ask: " + what) } }
+    func settles(_ done: () -> Bool) -> Bool { Snapshots.wait(upTo: 5, step: 0.03, until: done) }
+    let project = Project(name: "app", path: checkout.path)
+    let chats = ["claude", "codex"].map { ThreadInfo(projectID: project.id, agent: $0, title: "\($0) chat", cwd: checkout.path) }
+    let m = Snapshots.scratchModel(in: tmp, prefix: "ask-")
+    // Isolated runs must not start an agent: these exit at once.
+    m.config.agents = m.config.agents.map { agent in
+      var agent = agent
+      agent.command = ["/usr/bin/false"]
+      return agent
+    }
+    m.projects = [project]
+    m.threads = chats
+    m.selection = chats[0].id
+    for chat in chats { _ = m.session(for: chat, cachedItems: []) }
+    /// Bubbles only: one that waits for the agent is in `queued` as well.
+    func asked(_ id: UUID) -> [String] {
+      m.existingSession(id)?.items.filter { $0.kind == .user }.map(\.text) ?? []
+    }
+    try (0..<120).map { "let value\($0) = other\($0)" }.joined(separator: "\n")
+      .write(to: checkout.appendingPathComponent("Ask.swift"), atomically: true, encoding: .utf8)
+    m.openFile("Ask.swift:10", in: chats[0].id)
+    guard let dock = m.markdownDock, let doc = dock.selected else { throw MarkdownSnapshots.Failure(description: "ask: no editor") }
+    let size = CGSize(width: 1280, height: 760)
+    let host = NSHostingView(rootView: LiveWorkspace()
+      .environment(m).environment(\.colorScheme, Theme.isLight ? .light : .dark).frame(width: size.width, height: size.height))
+    let window = Snapshots.hiddenWindow(host, size: size)
+    defer {
+      window.contentView = nil
+      window.close()
+      for doc in dock.docs { doc.close() }
+    }
+    let tv = doc.editor.text
+    try expect(settles { tv.window === window && doc.caret.lines == 10...10 }, "the file is shown")
+    func key(_ chars: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags = []) {
+      guard let event = Snapshots.keyDown(chars, code: code, flags, in: window) else { return }
+      // NSApplication offers a command key around before it is typed.
+      if !flags.contains(.command) || !window.performKeyEquivalent(with: event) { window.sendEvent(event) }
+      Snapshots.spin(0.05)
+    }
+    func type(_ text: String) { (window.firstResponder as? NSTextView)?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+    var card: NSView? { tv.enclosingScrollView?.superview?.subviews.first { $0 !== doc.editor.scroll } }
+    /// The keyboard is in the card's field.
+    var typing: Bool {
+      guard let card, let view = window.firstResponder as? NSView else { return false }
+      return view !== tv && view.isDescendant(of: card)
+    }
+    func open(_ exact: String) throws {
+      window.makeFirstResponder(tv)
+      dock.focused = true
+      tv.setSelectedRange((tv.string as NSString).range(of: exact))
+      doc.editor.askAgent()
+      try expect(settles { typing }, "the card has the keyboard: \(String(describing: window.firstResponder))")
+    }
+
+    // At the selection, over neither it nor the edge, and there after a scroll.
+    try open("other9")
+    guard let first = card, let selected = tv.lineFragments(tv.selectedRange(), index: doc.editor.index) else {
+      throw MarkdownSnapshots.Failure(description: "ask: no card")
+    }
+    let holder = first.superview!
+    func gap() -> CGFloat { holder.convert(selected, from: tv).minY - first.frame.maxY }
+    try expect(settles { abs(gap() - 6) < 1 }, "just under the line: \(gap())")
+    let short = first.frame.height
+    doc.editor.scroll.contentView.scroll(to: NSPoint(x: doc.editor.scroll.contentView.bounds.minX, y: 1200))
+    doc.editor.scroll.reflectScrolledClipView(doc.editor.scroll.contentView)
+    Snapshots.spin(0.1)
+    try expect(holder.bounds.contains(first.frame), "it stays in view after a scroll: \(first.frame)")
+    doc.editor.reveal(line: 10)
+    tv.setSelectedRange((tv.string as NSString).range(of: "other9"))
+
+    // ⇧⏎ is a new line, and the card grows with it. Esc keeps the question.
+    type("Why this")
+    key("\r", 36, .shift)
+    type("name?")
+    try expect(settles { doc.askText == "Why this\nname?" }, "⇧⏎ is a new line: \(doc.askText.debugDescription)")
+    try expect(settles { first.frame.height > short + 8 }, "it grows: \(short), \(first.frame.height)")
+    key("\u{1b}", 53)
+    try expect(settles { !doc.asking && card == nil && window.firstResponder === tv }, "Esc goes back to the code")
+    try expect(doc.askText == "Why this\nname?" && asked(chats[0].id).isEmpty, "with the question kept, not sent")
+
+    // ⏎ sends to the chat in front, with the exact words selected, and gives the code the keyboard.
+    try open("other9")
+    try expect(settles { (window.firstResponder as? NSTextView)?.selectedRange() == NSRange(location: 14, length: 0) },
+      "typing goes on after a kept question, not over it: \(String(describing: (window.firstResponder as? NSTextView)?.selectedRange()))")
+    key("\r", 36)
+    try expect(settles { asked(chats[0].id).count == 1 }, "⏎ sends: \(doc.askError ?? doc.askText)")
+    try expect(asked(chats[0].id)[0].trimmingCharacters(in: .whitespacesAndNewlines)
+      == "Ask.swift:10 (selected `other9`)\n```swift\nlet value9 = other9\n```\nWhy this\nname?", "told: \(asked(chats[0].id))")
+    try expect(settles { !doc.asking && doc.askText.isEmpty && window.firstResponder === tv }, "then it is out of the way")
+
+    /// Nothing takes the keyboard from the code in the moment after a send either.
+    func staysInCode() -> Bool {
+      guard settles({ window.firstResponder === tv && dock.focused }) else { return false }
+      Snapshots.spin(0.6)
+      return window.firstResponder === tv && dock.focused
+    }
+    try expect(staysInCode(), "the code keeps the keyboard")
+
+    // To another chat, from an editor filling the window: the answer is put beside the code.
+    m.toggleMaximizedEditor()
+    window.makeFirstResponder(tv)
+    dock.focused = true
+    var outcome: AppModel.EditorAskOutcome?
+    m.askAgent(doc, instruction: "And here?", target: .chat(chats[1].id), send: true) { outcome = $0 }
+    try expect(settles { outcome == .sent(chats[1].id) }, "sent: \(String(describing: outcome))")
+    try expect(!m.editorMaximized && m.showingCode && m.selection == chats[1].id, "its chat is beside the code")
+    try expect(staysInCode(), "which keeps the keyboard: \(String(describing: window.firstResponder))")
+
+    // One that can't take it (its terminal has it) says so, and the question stays.
+    let away = m.threads.firstIndex { $0.id == chats[0].id }!
+    m.threads[away].terminalHandoff = true
+    try expect(m.editorTargets(doc).map(\.id) == [chats[1].id], "a chat in its terminal isn't offered")
+    outcome = nil
+    m.askAgent(doc, instruction: "Lost?", target: .chat(chats[0].id), send: true) { outcome = $0 }
+    try expect(settles { outcome != nil }, "answered")
+    if case .failed? = outcome {} else { throw MarkdownSnapshots.Failure(description: "ask: not refused: \(String(describing: outcome))") }
+    try expect((m.drafts[chats[0].id] ?? "").isEmpty, "nor left in a box nobody sees")
+    m.threads[away].terminalHandoff = nil
+
+    // ⌘⏎ starts another agent in the same checkout, named after the question.
+    try open("other8")
+    type("Explain this value")
+    try expect(settles { doc.askText == "Explain this value" }, "typed")
+    let known = Set(m.threads.map(\.id))
+    key("\r", 36, .command)
+    try expect(settles { m.threads.count == known.count + 1 && !doc.asking }, "⌘⏎ starts a chat: \(doc.askError ?? "no error"), \(m.threads.count - known.count) new, asking \(doc.asking), working \(doc.askWorking), typing \(typing), \(String(describing: window.firstResponder)), draft \(m.drafts), \(asked(chats[1].id).count)")
+    guard let new = m.threads.first(where: { !known.contains($0.id) }) else { return }
+    try expect(new.title == "Explain this value" && new.cwd == checkout.path && asked(new.id).count == 1
+      && m.selection == new.id && m.showingCode, "here, with the question: \(new.title), \(asked(new.id))")
+    try expect(settles { m.quietPane == nil && !host.descendants(of: ComposerNSTextView.self).isEmpty }, "its message box is on screen")
+    try expect(staysInCode(), "the new chat doesn't take the keyboard: \(String(describing: window.firstResponder))")
+
+    // Sent by clicking: the panel holds the keyboard meanwhile, and the code gets it back.
+    try open("other7")
+    doc.askText = "Clicked"
+    doc.askWorking = true
+    try expect(settles { !typing }, "the field lets go while it is sent")
+    MarkdownPanelHitArea.claimForCheck()
+    try expect(doc.editor.ask.isAttended(in: m), "still the user's place: \(String(describing: window.firstResponder))")
+    dock.focused = false
+    window.makeFirstResponder(nil)
+    try expect(!doc.editor.ask.isAttended(in: m), "not once they have left it")
+    doc.askWorking = false
+    dock.focused = true
+    doc.asking = false
+    doc.askText = ""
+
+    // Sent while a board covers the panes: the chat still gets the keyboard once it is picked.
+    m.githubProject = project.id
+    m.showQuietly(chats[0].id)
+    try expect(m.quietPane == nil, "nothing is mounted to keep quiet")
+    m.quietPane = chats[0].id
+    m.selection = chats[0].id
+    try expect(m.quietPane == nil && m.showingWorkspace, "picking a chat ends it")
+    m.showQuietly(new.id)
+
+    // Another tab and back with a question open: typing goes on in it, never into the file.
+    try open("other8")
+    type("Half a")
+    m.openFile("package.json", in: checkout.path)
+    try expect(settles { tv.window == nil }, "the other tab")
+    dock.selectedID = doc.id
+    dock.takeKeyboard()
+    try expect(settles { tv.window === window && typing }, "the card has the keyboard again: \(String(describing: window.firstResponder))")
+    try expect(doc.askText == "Half a", "with its text")
+    // Esc from the code closes it too.
+    window.makeFirstResponder(tv)
+    key("\u{1b}", 53)
+    try expect(settles { !doc.asking && card == nil } && doc.askText == "Half a", "Esc in the code")
+    doc.askText = ""
+
+    // A failure keeps the card, its text and the keyboard.
+    try open("other8")
+    type("Try")
+    doc.writeBlocker = { _ in "going away" }
+    let before = doc.text
+    doc.text = before + "\n// edit"
+    Snapshots.spin(0.1)
+    key("\r", 36)
+    try expect(settles { doc.askError != nil && !doc.askWorking } && doc.asking && doc.askText == "Try", "a failure is shown: \(doc.askError ?? "nil")")
+    try expect(settles { typing }, "with the keyboard: \(String(describing: window.firstResponder))")
+    doc.writeBlocker = nil
+    doc.text = before
+    key("\u{1b}", 53)
+    try expect(settles { !doc.asking && doc.askError == nil }, "closed")
+
+    // Clicking the code with nothing typed puts it away; with a question it stays.
+    try open("other8")
+    doc.askText = "half"
+    doc.editor.ask.codeClicked()
+    try expect(doc.asking, "a question keeps it open")
+    doc.askText = ""
+    doc.editor.ask.codeClicked()
+    try expect(!doc.asking, "nothing typed: it goes")
+
+    // Pictures: the button by a selection, and the card in a narrow editor low in the file.
+    tv.setSelectedRange((tv.string as NSString).range(of: "value8 = other8"))
+    let shots = Snapshots.Renderer(dir: r.dir, model: m)
+    func panel(_ name: String, _ width: CGFloat) {
+      shots.shot(name, CGSize(width: width, height: 420), settle: 0.8) {
+        MarkdownPanel(dock: dock, mode: .push, width: width, viewport: 1280, liveFraction: .constant(nil))
+      }
+    }
+    panel("editor-ask-button", 760)
+    tv.setSelectedRange((tv.string as NSString).range(of: "other11"))
+    m.drafts[new.id] = "Also,"
+    doc.askText = "Is this still used anywhere? If nothing reads it, remove it and whatever only it needed."
+    doc.asking = true
+    panel("editor-ask-narrow", 340)
+    doc.asking = false
+
+    // A worktree inside the project's folder is not the project's own chats' to work on.
+    let inner = checkout.appendingPathComponent("trees/fix")
+    try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+    try "let a = 1\n".write(to: inner.appendingPathComponent("In.swift"), atomically: true, encoding: .utf8)
+    let tree = ThreadInfo(projectID: project.id, agent: "claude", title: "fix", cwd: inner.path, branch: "fix", isWorktree: true,
+      worktreePath: inner.path)
+    m.threads.append(tree)
+    m.openFile("In.swift", in: tree.id)
+    guard let nested = dock.selected else { return }
+    try expect(nested.title == "In.swift" && m.editorTargets(nested).map(\.id) == [tree.id], "only the worktree's own chat")
+    for chat in m.threads { m.existingSession(chat.id)?.cancel() }
+    print("editor ask: ok")
   }
 
   /// Agents and Code are two views of one workspace: the split survives the trip, one chat is

@@ -10,13 +10,16 @@ A lightweight native macOS app for working with all your coding agents in one pl
   prompts (from the project's other threads too), and queued follow-ups can be edited or removed.
   A prompt the agent never received (Stop, a crash) comes back to the composer, and a failed turn
   offers **Retry last message**.
+- **Mention a file.** Type `@` anywhere in a draft, including the first message of a new chat, and press Tab to complete a file path.
 - **Find your place.** ⌘F searches the transcript, ⌃⌘↑ / ⌃⌘↓ step between your prompts, and a
   transcript can be copied or exported as Markdown.
 - **Projects → threads.** Add repos, start threads per agent, optionally in a fresh git worktree
   that a per-project setup prepares (files to copy, a command to run).
 - **Real terminals underneath.** ⌘T (or the top bar's terminal button) opens a terminal beside the
   current chat, in its directory; it belongs to that chat, leaving the screen with it and coming back
-  in the same arrangement. ⌘J toggles a terminal drawer under the chat. Terminals are embedded
+  in the same arrangement. ⌘J toggles a terminal drawer under the chat. Its live tabs keep their
+  names and selection across restarts. If Walrus can’t check which sessions are running, click
+  **Retry** or reopen the drawer. Terminals are embedded
   (libghostty, themed to match Walrus; no Ghostty install needed, or opt into your own Ghostty config
   in Settings › Terminal) and backed by tmux on a private `walrus` socket, so they survive restarts.
   Each chat pane has a "Chat | Terminal UI" switch (⇧⌘T) that swaps the chat for the agent's own TUI,
@@ -39,18 +42,23 @@ A lightweight native macOS app for working with all your coding agents in one pl
 - **Code view.** ⇧⌘M puts the editor beside one of your chats: files on the left, code in the
   middle, the agent on the right, with **Changes** as the editor's first tab. ⇧⌘⏎ gives the editor the
   whole window, and the status bar still says which agents are waiting for you.
+- **Ask about code.** Select lines in the editor and press ⌘L. Type a question or a change in the card that
+  opens there, then ⏎ sends it to the chat beside the code, or ⌘⏎ to a new agent. The file, the lines and
+  the right worktree go with it.
 - **Files.** ⇧⌘E lists the checkout in the left column and searches file names or contents. File links in chat
   open at the line they name, ⌘-click opens a
   link in your editor, and **Open in Editor** uses the editor set in Settings › General.
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
-  errors into the thread's message, or attach a screenshot of the page. Nothing is sent until you send it.
+  errors into the thread's message, attach a screenshot of the page, or pick an element on it. Nothing is sent until you send it.
 - **Find what was said.** ⌘K also searches the messages of every chat, in all projects and archived
   ones included, and opens the chat at the one you pick.
 - **Usage in the sidebar.** Claude limits (live from the agent), Codex limits (from its local
-  session logs).
+  session logs, checked at most once a minute in the background). Scheduled CLI probes wait
+  until a Walrus window is visible.
 - Notifications that say what happened, with **Allow Once** / **Deny** on the banner when it shows
   the whole shell command on one line (with its folder when that isn't the thread's checkout), plus a dock badge, unread dots in the sidebar, a menu bar extra and the ⌘K
-  command palette. Choose which events notify in Settings › Notifications, or mute a single thread.
+  command palette. Click a subagent’s notification to open its conversation.
+  Choose which events notify in Settings › Notifications, or mute a single thread.
 
 ## Install
 
@@ -129,6 +137,15 @@ Right-click a project to pick its color or its default agent, rename it, move it
 or edit its **New Worktree Setup…**. **Remove Project…** says what goes with it first and never
 touches a checkout.
 
+Expand **MCP Servers** at the foot of the Project sidebar and choose **Add Server…**.
+Enter a command or Streamable HTTP URL, or use **Paste JSON** to review an `mcpServers` list.
+**Test** runs the command or contacts the URL immediately, so use only servers you trust.
+Keep secrets in environment variables or headers. Click a server to edit or remove it.
+By default all agents in this project get it on their next chat or subagent start. You can
+pick agents, share across projects and switch it off per project. Separate projects can use
+the same server name. Walrus relays URLs for agents that only accept commands. Terminal UI
+supports Claude, Codex and Antigravity. For other agents, use Chat.
+
 Right-click a thread to pin it to the top of its project or mute its notifications. The sidebar
 filter (⇧⌘F) also finds archived threads, and **Delete All Archived…** clears them in one step.
 ⌘N opens a new chat, where you pick the agent and model and can switch them later. ⇧⌘N starts an
@@ -190,6 +207,7 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⌘N / ⇧⌘N | New chat / new agent session |
 | ⌘O | Add project |
 | ⌘K | Command palette |
+| ⌘P | Go to File in the active chat’s checkout. Switch between files and all commands with ⌘P and ⌘K. |
 | ⇧⌘K | All open threads / back to the project |
 | ⌘T | New terminal beside the current chat (a project terminal without one) |
 | ⌘J | Toggle terminal drawer |
@@ -206,7 +224,7 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⌥⌘→ / ⌥⌘← | Focus next / previous pane |
 | ⇧⌘⏎ | Zoom the active pane, or maximize the editor in Code view |
 | ⌘W | Close the active pane of a split (asks before ending a running process; a chat keeps running), the editor's tab in Code view, else the window |
-| ⌘F | Find in the transcript (⌘G next, ⇧⌘G previous while the find bar is open) |
+| ⌘F | Find in the transcript, including command output and deleted lines (⌘G next, ⇧⌘G previous while the find bar is open) |
 | ⇧⌘F | Filter threads |
 | ⌃⌘↑ / ⌃⌘↓ | Previous / next prompt in the transcript |
 | ⏎ / ⇧⏎ | Send / newline (⏎ / ⎋ answer a permission prompt when the composer is empty) |

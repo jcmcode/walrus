@@ -86,7 +86,7 @@ enum SettingID: String, CaseIterable, Identifiable {
   // Terminal
   case terminalStyle, terminalFontSize, terminalConfig
   // Browser
-  case browser, browserAutoOpen, browserExternal, openBrowsers
+  case browser, browserAutoOpen, browserExternal, browserTools, openBrowsers
   // Usage
   case tokenUsage, usageRefresh, usageCompact
   // GitHub
@@ -171,6 +171,7 @@ enum SettingID: String, CaseIterable, Identifiable {
     case .browser: (.browser, "Give agents the Walrus browser", "built-in web tools enable apply sessions")
     case .browserAutoOpen: (.browser, "Show the browser when an agent starts browsing", "pane auto open")
     case .browserExternal: (.browser, "Allow sites beyond this Mac", "external internet local addresses localhost safety")
+    case .browserTools: (.browser, "What agents can do in the browser", "tools list click type screenshot console network javascript")
     case .openBrowsers: (.browser, "Open browsers", "pages show close")
 
     case .tokenUsage: (.usage, "Tokens and cost", "spend spending money price api analytics history statistics model agent project")

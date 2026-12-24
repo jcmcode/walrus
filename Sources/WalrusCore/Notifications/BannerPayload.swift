@@ -42,6 +42,7 @@ package enum BannerPayload {
     _ thread: UUID, session: UUID? = nil, prompt: PermissionPrompt? = nil, ticket: String? = nil
   ) -> (userInfo: [String: String], actionable: Bool) {
     var info = [threadKey: thread.uuidString]
+    if let session, session != thread { info[sessionKey] = session.uuidString }
     guard let ticket, !ticket.isEmpty, let quick = quickAnswers(for: prompt) else { return (info, false) }
     info[sessionKey] = (session ?? thread).uuidString
     info[ticketKey] = ticket
@@ -54,7 +55,7 @@ package enum BannerPayload {
 
   package enum Response: Equatable {
     /// Bring the thread forward (a click on the banner itself).
-    case open(UUID)
+    case open(UUID, session: UUID? = nil)
     case openURL(String)
     /// Answer one prompt, in the background. `thread` is the banner's owning thread.
     case answer(session: UUID, thread: UUID, ticket: String, optionID: String)
@@ -77,7 +78,7 @@ package enum BannerPayload {
       else { return .ignore }
       return .answer(session: session, thread: thread, ticket: ticket, optionID: option)
     }
-    if let thread { return .open(thread) }
+    if let thread { return .open(thread, session: string(sessionKey).flatMap(UUID.init(uuidString:))) }
     if let url = string(urlKey), let parsed = URL(string: url),
       parsed.scheme == "https" || parsed.scheme == "http"
     {

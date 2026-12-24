@@ -2,108 +2,121 @@ import Observation
 import SwiftUI
 import WalrusCore
 
-struct TerminalTabItem: Identifiable, Equatable {
-  let id: UUID
-  var title: String
-  var sessionName: String
-}
+typealias TerminalTabItem = TerminalDrawer.Tab
 
-/// Persists terminal tabs per thread across thread switches during an app session.
 @MainActor
 @Observable
 final class TerminalTabStore {
   static let shared = TerminalTabStore()
-  private var tabsByThread: [UUID: [TerminalTabItem]] = [:]
-  private var activeByThread: [UUID: UUID] = [:]
-  private var counters: [UUID: Int] = [:]
+  private var drawers: [UUID: TerminalDrawer] = [:]
+  private let directory = Snapshots.isIsolatedRun ? nil : Paths.supportDir.appendingPathComponent("terminal-tabs")
+  private let writes = DispatchQueue(label: "walrus.terminal-tabs", qos: .utility)
 
-  /// Initialize the default tab for `thread` if not yet registered. Call from lifecycle hooks,
-  /// never during `View.body`.
-  func ensureInitialized(for thread: ThreadInfo, model: AppModel) {
-    guard tabsByThread[thread.id]?.isEmpty != false else { return }
-    let first = Self.firstTab(thread, model: model)
-    tabsByThread[thread.id] = [first]
-    activeByThread[thread.id] = first.id
-    counters[thread.id] = 1
+  private(set) var restores = TerminalDrawer.Restores()
+
+  func requestRestore(_ id: UUID, addingTab: Bool = false) {
+    guard drawers[id] == nil else { return }
+    restores.begin(id, addingTab: addingTab)
   }
 
-  /// Pure read-only accessor safe to call inside `View.body`.
-  func tabs(for thread: ThreadInfo, model: AppModel) -> [TerminalTabItem] {
-    if let existing = tabsByThread[thread.id], !existing.isEmpty { return existing }
-    return [Self.firstTab(thread, model: model)]
-  }
+  func cancelRestore(_ id: UUID) { restores.cancel(id) }
 
-  /// The default tab shares the thread's id, so it is the same tab before and after registration.
-  private static func firstTab(_ thread: ThreadInfo, model: AppModel) -> TerminalTabItem {
-    TerminalTabItem(id: thread.id, title: "Terminal 1", sessionName: model.terminalSessionName(thread))
-  }
-
-  /// Pure read-only accessor safe to call inside `View.body`.
-  func activeID(for thread: ThreadInfo, model: AppModel) -> UUID {
-    let list = tabs(for: thread, model: model)
-    if let id = activeByThread[thread.id], list.contains(where: { $0.id == id }) {
-      return id
+  /// Wait for the private socket before mounting any panes. Otherwise a default
+  /// pane could recreate a first tab that the user closed before quitting.
+  func prepare(_ request: TerminalDrawer.Restores.Request, model: AppModel) async {
+    let id = request.thread
+    guard restores.pending[id] == request, !model.worktreeUnavailable(id) else { return }
+    let result: TerminalDrawer?
+    if let file = directory?.appendingPathComponent(id.uuidString + ".json") {
+      result = await Task.detached { [writes] in
+        // A previous checkout's deletion must finish before the new one reads.
+        let data = writes.sync { try? Data(contentsOf: file) }
+        return request.restore(data: data, sessions: Tmux.checkedSessions())
+      }.value
+    } else {
+      result = request.restore(data: nil, sessions: [])
     }
-    return list[0].id
+    guard !Task.isCancelled, model.isAvailable(id), !model.worktreeUnavailable(id) else { return }
+    finish(request, drawer: result)
+  }
+
+  func finish(_ request: TerminalDrawer.Restores.Request, drawer: TerminalDrawer?) {
+    guard let drawer = restores.finish(request, drawer: drawer) else { return }
+    drawers[request.thread] = drawer
+    save(request.thread)
+  }
+
+  private func save(_ id: UUID) {
+    guard let directory, let drawer = drawers[id] else { return }
+    writes.async {
+      let file = directory.appendingPathComponent(id.uuidString + ".json")
+      try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      try? JSONEncoder().encode(drawer).write(to: file, options: .atomic)
+    }
+  }
+
+  func flush() { writes.sync {} }
+
+  func ready(_ id: UUID) -> Bool { drawers[id] != nil }
+
+  func tabs(for thread: ThreadInfo, model: AppModel) -> [TerminalTabItem] {
+    drawers[thread.id]?.tabs ?? TerminalDrawer(thread: thread.id).tabs
+  }
+
+  func activeID(for thread: ThreadInfo, model: AppModel) -> UUID {
+    drawers[thread.id]?.active ?? thread.id
   }
 
   func select(_ tabID: UUID, for thread: ThreadInfo, model: AppModel) {
-    ensureInitialized(for: thread, model: model)
-    activeByThread[thread.id] = tabID
+    guard drawers[thread.id]?.tabs.contains(where: { $0.id == tabID }) == true else { return }
+    drawers[thread.id]?.active = tabID
+    save(thread.id)
   }
 
   @discardableResult
-  func addTab(for thread: ThreadInfo, model: AppModel) -> TerminalTabItem {
-    ensureInitialized(for: thread, model: model)
-    var list = tabsByThread[thread.id] ?? []
-    let next = (counters[thread.id] ?? list.count) + 1
-    counters[thread.id] = next
-    let item = TerminalTabItem(
-      id: UUID(), title: "Terminal \(next)",
-      sessionName: model.terminalSessionName(thread, tabIndex: next - 1))
-    list.append(item)
-    tabsByThread[thread.id] = list
-    activeByThread[thread.id] = item.id
+  func addTab(for thread: ThreadInfo, model: AppModel) -> TerminalTabItem? {
+    let id = thread.id
+    guard !model.worktreeUnavailable(id) else { return nil }
+    guard let item = drawers[id]?.add(thread: id) else {
+      // The palette can ask for a tab before the drawer has ever been shown.
+      requestRestore(id, addingTab: true)
+      return nil
+    }
+    save(id)
     return item
   }
 
   func closeTab(_ tab: TerminalTabItem, for thread: ThreadInfo, model: AppModel) {
-    ensureInitialized(for: thread, model: model)
-    var list = tabsByThread[thread.id] ?? []
-    guard list.count > 1 else {
+    guard var drawer = drawers[thread.id], drawer.tabs.count > 1 else {
       model.showTerminal = false
       return
     }
-    list.removeAll { $0.id == tab.id }
-    tabsByThread[thread.id] = list
-    if activeByThread[thread.id] == tab.id {
-      activeByThread[thread.id] = list.last?.id
-    }
-    let name = tab.sessionName
-    TerminalCache.shared.remove(name)
-    Task.detached { Tmux.kill(name) }
+    drawer.tabs.removeAll { $0.id == tab.id }
+    if drawer.active == tab.id { drawer.active = drawer.tabs.last!.id }
+    drawers[thread.id] = drawer
+    save(thread.id)
+    guard !Snapshots.isIsolatedRun else { return }
+    TerminalCache.shared.remove(tab.sessionName)
+    Task.detached { Tmux.kill(tab.sessionName) }
   }
 
   func rename(_ tabID: UUID, to title: String, for thread: ThreadInfo, model: AppModel) {
-    ensureInitialized(for: thread, model: model)
     let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, var list = tabsByThread[thread.id],
-      let i = list.firstIndex(where: { $0.id == tabID })
-    else { return }
-    list[i].title = trimmed
-    tabsByThread[thread.id] = list
+    guard !trimmed.isEmpty, let i = drawers[thread.id]?.tabs.firstIndex(where: { $0.id == tabID }) else { return }
+    drawers[thread.id]?.tabs[i].title = trimmed
+    save(thread.id)
   }
 
-  /// The tmux sessions of the thread's registered tabs, leaving them registered (a removal
-  /// stops them first and forgets the tabs only once it has succeeded).
   func sessionNames(for threadID: UUID) -> [String] {
-    (tabsByThread[threadID] ?? []).map(\.sessionName)
+    drawers[threadID]?.tabs.map(\.sessionName) ?? []
   }
 
   func removeAll(for threadID: UUID) -> [String] {
-    let names = (tabsByThread.removeValue(forKey: threadID) ?? []).map(\.sessionName)
-    activeByThread[threadID] = nil
-    counters[threadID] = nil
+    let names = drawers.removeValue(forKey: threadID)?.tabs.map(\.sessionName) ?? []
+    cancelRestore(threadID)
+    if let file = directory?.appendingPathComponent(threadID.uuidString + ".json") {
+      writes.async { try? FileManager.default.removeItem(at: file) }
+    }
     return names
   }
 }
@@ -119,9 +132,30 @@ struct TerminalTabs: View {
   private var store: TerminalTabStore { .shared }
 
   var body: some View {
+    let request = visible && !model.worktreeUnavailable(thread.id) ? store.restores.pending[thread.id] : nil
+    Group {
+      if store.ready(thread.id) {
+        drawer
+      } else if store.restores.failed.contains(thread.id) {
+        HStack(spacing: 10) {
+          Text("Couldn’t check terminal sessions.").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+          Button("Retry") { store.requestRestore(thread.id) }
+          Button("Hide") { model.closeTerminalDrawer(thread.id) }
+        }
+        .controlSize(.small)
+      } else {
+        Text("Checking terminal sessions…").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+      }
+    }
+    .task(id: request) {
+      if let request { await store.prepare(request, model: model) }
+    }
+  }
+
+  private var drawer: some View {
     let tabs = store.tabs(for: thread, model: model)
     let activeID = store.activeID(for: thread, model: model)
-    VStack(spacing: 0) {
+    return VStack(spacing: 0) {
       HStack(spacing: 0) {
         ScrollView(.horizontal, showsIndicators: false) {
           HStack(spacing: 2) {
@@ -173,22 +207,27 @@ struct TerminalTabs: View {
       Hairline()
 
       ZStack {
-        ForEach(tabs) { tab in
-          let isActive = tab.id == activeID
-          TerminalPane(
-            sessionName: tab.sessionName,
-            cwd: thread.cwd,
-            visible: visible && isActive,
-            focusOnShow: true
-          )
-          .opacity(isActive ? 1 : 0)
-          .allowsHitTesting(isActive)
-          .accessibilityHidden(!isActive)
+        if Snapshots.isIsolatedRun && !TerminalModeSnapshots.liveTerminals {
+          Color.clear
+        } else {
+          surfaces(tabs, activeID: activeID)
         }
       }
     }
-    .task(id: thread.id) {
-      store.ensureInitialized(for: thread, model: model)
+  }
+
+  private func surfaces(_ tabs: [TerminalTabItem], activeID: UUID) -> some View {
+    ForEach(tabs) { tab in
+      let isActive = tab.id == activeID
+      TerminalPane(
+        sessionName: tab.sessionName,
+        cwd: thread.cwd,
+        visible: visible && isActive,
+        focusOnShow: true
+      )
+      .opacity(isActive ? 1 : 0)
+      .allowsHitTesting(isActive)
+      .accessibilityHidden(!isActive)
     }
   }
 
