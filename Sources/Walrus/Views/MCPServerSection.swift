@@ -95,17 +95,23 @@ struct MCPServerSection: View {
     let servers = settings.servers.filter { $0.visible(in: project.id) }
     ProjectDisclosure(title: "MCP Servers", symbol: "server.rack", count: servers.count, open: settings.previewOpen) {
       ForEach(servers) { server in
+        let transport = server.isHTTP ? "URL" : "Command"
+        let scope = server.project == nil ? "All Projects" : project.name
         HStack(spacing: 5) {
           Button { draft = server } label: {
             HStack(spacing: 5) {
-              Image(systemName: server.isHTTP ? "globe" : "terminal").font(.system(size: 10))
+              Image(systemName: server.isHTTP ? "link" : "terminal").font(.system(size: 10))
               Text(server.name).lineLimit(1).truncationMode(.middle)
-              if server.project == nil { Image(systemName: "square.stack").font(.system(size: 9)) }
+              if server.project == nil {
+                Image(systemName: "square.stack").font(.system(size: 10))
+                  .accessibilityLabel("All Projects").help("All Projects")
+              }
               Spacer(minLength: 0)
             }.contentShape(Rectangle())
           }
           .buttonStyle(.plain)
-          .help("Edit \(server.name) · " + (server.project == nil ? "All Projects" : project.name))
+          .accessibilityLabel("Edit \(server.name), \(transport), \(scope)")
+          .help("Edit \(server.name) · \(transport) · \(scope)")
           Toggle("Enable \(server.name) in \(project.name)", isOn: Binding(
             get: { !server.disabled.contains(project.id) },
             set: { enabled in
@@ -121,6 +127,12 @@ struct MCPServerSection: View {
       }
       if let problem = settings.loadError ?? error {
         Text(problem).foregroundStyle(Theme.red).padding(.leading, 20)
+        Button("Show File") {
+          guard let file = settings.store?.file else { return }
+          NSWorkspace.shared.activateFileViewerSelecting([file])
+        }
+        .buttonStyle(.link).padding(.leading, 20)
+        .help("Show mcp-servers.json in Finder")
       }
       if model.needsMCPHostUpdate {
         Text(MCPLaunch.updating)
@@ -136,8 +148,14 @@ struct MCPServerSection: View {
         .buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.leading, 20)
         .disabled(settings.loadError != nil)
         Spacer(minLength: 0)
-        Button("Reload") { settings.reload(); error = nil }
-          .buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.trailing, 6)
+        if settings.loadError != nil || error != nil || !servers.isEmpty {
+          Button("Reload") { settings.reload(); error = nil }
+            .buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.trailing, 6)
+        }
+      }
+      if !servers.isEmpty && settings.loadError == nil {
+        Text("Open chats pick up changes in their next session.")
+          .foregroundStyle(Theme.textMuted).padding(.leading, 20)
       }
     }
     .font(Theme.ui(11))

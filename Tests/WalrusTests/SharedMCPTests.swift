@@ -45,6 +45,27 @@ func sharedMCPTests(_ t: T) throws {
   ] {
     t.expect((try? SharedMCPServer.imported(invalid, project: project)) == nil)
   }
+  var blank = MCPForm(SharedMCPServer(project: project))
+  t.expect(!blank.hasRequiredFields)
+  blank.server.command = "example"
+  blank.server.name = "  "
+  t.expect(!blank.hasRequiredFields)
+  blank.server.name = "docs"
+  t.expect(blank.hasRequiredFields)
+  blank.server.command = " \t"
+  t.expect(!blank.hasRequiredFields)
+  blank.http = true
+  blank.server.url = " "
+  t.expect(!blank.hasRequiredFields)
+  blank.server.url = servers[0].url
+  t.expect(blank.hasRequiredFields)
+  blank.server.agents = []
+  t.expect(!blank.hasRequiredFields)
+  blank.server.agents = ["claude"]
+  blank.server.fields = [.init()]
+  t.expect(!blank.hasRequiredFields)
+  blank.server.fields[0].key = "X-Example"
+  t.expect(blank.hasRequiredFields)
   var form = MCPForm(servers[1])
   form.http = true
   t.expect(form.draft.fields.isEmpty && form.draft.command.isEmpty && form.draft.arguments.isEmpty)

@@ -326,6 +326,16 @@ package struct MCPForm {
     http = server.isHTTP
   }
 
+  /// Leave validation errors such as reserved names to the inline explanation.
+  /// A blank required field, though, means there's nothing to test or save yet.
+  package var hasRequiredFields: Bool {
+    [server.name, http ? server.url : server.command].allSatisfy {
+      !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    } && server.agents?.isEmpty != true && server.fields.allSatisfy {
+      !$0.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+  }
+
   package var draft: SharedMCPServer {
     var copy = server
     copy.name = server.name.trimmingCharacters(in: .whitespacesAndNewlines)
