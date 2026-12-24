@@ -149,6 +149,27 @@ extension Git {
       return prior
     }
 
+    /// A branch that goes with the checkout, as long as it is still at this commit.
+    struct DoomedBranch: Codable {
+      let name, tip: String
+      /// Walrus made it for a checkout nobody used. Otherwise only a merged branch may go.
+      let unused: Bool
+    }
+    var doomed: DoomedBranch?
+
+    /// Part of the committed removal, so a crash can't leave the branch in the way of a retry.
+    /// A branch that moved, is in use or isn't merged simply stays.
+    private mutating func dropBranch() throws(GitError) {
+      guard let branch = doomed else { return }
+      let ref = "refs/heads/" + branch.name
+      let trees = worktrees(main)
+      if !trees.isEmpty, commitID(main, ref) == branch.tip, !trees.contains(where: { $0.branch == branch.name }) {
+        _ = branch.unused ? g(main, ["update-ref", "--no-deref", "-d", ref, branch.tip]) : g(main, ["branch", "-d", "--", branch.name])
+      }
+      doomed = nil
+      try record()
+    }
+
     var savedIndex: String?
     var savedHead: String?
     var savedBranch: String?
@@ -478,6 +499,7 @@ extension Git {
           try dropNotes()
           if separate != true { forgetEarlierWork(repo: main, path: path) }
         }
+        try dropBranch()
       } else if entryExists(parked) {
         // Its recovery branch went with the project. What is left here may be the only copy.
         throw GitError("The project’s Git folder is gone. Move anything you need out of \(parked), then delete it.")

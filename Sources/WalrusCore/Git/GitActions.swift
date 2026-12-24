@@ -1101,7 +1101,8 @@ extension Git {
   /// the checkout back doesn't have to infer it from the shape of the recovery commits.
   static func removeWorktreeSaving(
     path: String, listed: ListedWorktreeRemoval? = nil, cleanCheckout: GitWorktree? = nil,
-    requireNoIgnored: Bool = false, keepNotes: Bool = false, checkoutLocked: Bool = false, skills: SkillStore? = nil
+    requireNoIgnored: Bool = false, keepNotes: Bool = false, checkoutLocked: Bool = false, skills: SkillStore? = nil,
+    dropping: RemovalJournal.DoomedBranch? = nil
   ) -> Result<WorktreeSave, GitError> {
     do throws(GitError) {
       let lock = try removalLock(path)
@@ -1144,6 +1145,7 @@ extension Git {
       do { try held?.confirm() } catch { throw keptForSkills(error) }
       let bases = removedWorktreeRefBases(wt.path)
       job.discardNotes = !keepNotes
+      job.doomed = dropping
       job.savedIndex = before.index
       var save = WorktreeSave(main: main.path, head: head)
       let tree = try checked(g(wt.path, ["rev-parse", "--verify", "\(head)^{tree}"]))
@@ -1383,7 +1385,9 @@ extension Git {
       }
       if let checkout = trees.first(where: { $0.path == target }) {
         guard checkout.branch == wt.branch, checkout.head == wt.head, !checkout.isLocked else { throw kept }
-        _ = try removeWorktreeSaving(path: wt.path, cleanCheckout: checkout, requireNoIgnored: true, skills: skills).get()
+        _ = try removeWorktreeSaving(path: wt.path, cleanCheckout: checkout, requireNoIgnored: true, skills: skills,
+                                     dropping: .init(name: wt.branch, tip: wt.head, unused: true)).get()
+        if commitID(wt.repo, "refs/heads/" + wt.branch) == nil { return .success(()) }
       }
       let remaining = worktrees(wt.repo)
       guard !remaining.isEmpty, !remaining.contains(where: { $0.branch == wt.branch }) else { throw kept }
@@ -1430,6 +1434,7 @@ extension Git {
   public static func removeWorktreeAndBranch(
     repo: String, path: String, branch: String?, force: Bool
   ) -> Result<Void, GitError> {
+    let tip = branch.flatMap { commitID(repo, "refs/heads/" + $0) }
     if force {
       if case .failure(let error) = removeWorktree(repo: repo, path: path, force: true) { return .failure(error) }
     } else {
@@ -1439,12 +1444,16 @@ extension Git {
           checkout.head != nil, let current = checkout.branch, !checkout.isLocked,
           branch == nil || branch == "" || branch == current
         else { throw GitError("Worktree kept. Check its branch, HEAD and lock status before removing it.") }
-        _ = try removeWorktreeSaving(path: path, cleanCheckout: checkout).get()
+        _ = try removeWorktreeSaving(path: path, cleanCheckout: checkout, dropping: branch == current
+          ? checkout.head.map { .init(name: current, tip: $0, unused: false) } : nil).get()
       } catch {
         return .failure(error)
       }
     }
-    if let branch, !branch.isEmpty {
+    if let branch, !branch.isEmpty, force || commitID(repo, "refs/heads/" + branch) != nil {
+      if force, let now = commitID(repo, "refs/heads/" + branch), now != tip {
+        return .failure(GitError("Worktree removed, but branch '\(branch)' was kept: it has new commits."))
+      }
       let r = g(repo, ["branch", force ? "-D" : "-d", branch])
       if !r.ok {
         return .failure(GitError("Worktree removed, but branch '\(branch)' was kept: \(fail(r).message)"))
