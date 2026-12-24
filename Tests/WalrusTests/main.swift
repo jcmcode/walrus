@@ -72,6 +72,7 @@ runSuites([
   ("skills.publish.worktree", skillSharedWorktreeTests),
   ("skills.publish.disable", skillLastDisableTests),
   ("skills.publish.retire", skillRetireTests),
+  ("skills.publish.downgrade", skillDowngradeTests),
   ("skills.live", skillLiveTests),
   ("remote.live", remoteLiveTests),
   ("remote.node.live", remoteNodeLiveTests),

@@ -350,3 +350,31 @@ func skillRetireTests(_ t: T) throws {
     f.clean(t, URL(fileURLWithPath: tree.path))
   }
 }
+
+func skillDowngradeTests(_ t: T) throws {
+  try withDirectory("downgrade") { base in
+    let fm = FileManager.default
+    let root = base.appendingPathComponent(".agents/skills")
+    let bundle = base.appendingPathComponent("Walrus.app/Contents/Resources/walrus-subagents/SKILL.md")
+    try skillWrite(bundle, "bundled")
+    let agents = root.path + "/walrus-subagents", claude = base.path + "/.claude/skills/walrus-subagents"
+    func link(_ path: String) -> String? { try? fm.destinationOfSymbolicLink(atPath: path) }
+    func sync(_ on: Bool) throws {
+      try SubagentSkill.syncGlobalSkill(
+        config: WalrusConfig(subagentsSetupComplete: true, globalSubagentSkillEnabled: on), bundledFile: bundle, root: root)
+    }
+    try sync(true)
+    t.expect(link(agents) != nil && link(claude) != nil)
+    // The older build only knew the first link.
+    try fm.removeItem(atPath: agents)
+    try sync(false)
+    t.eq(link(claude), nil)
+    t.expect(!SubagentSkill.isGlobalSkillInstalled(root: root))
+    // Someone's own skill, or a link of theirs, is never removed.
+    try skillWrite(URL(fileURLWithPath: agents + "/SKILL.md"), "mine")
+    try fm.createSymbolicLink(atPath: claude, withDestinationPath: "../../.agents/skills/walrus-subagents")
+    try sync(false)
+    t.eq(try String(contentsOfFile: claude + "/SKILL.md", encoding: .utf8), "mine")
+    t.eq(link(claude), "../../.agents/skills/walrus-subagents")
+  }
+}

@@ -455,7 +455,14 @@ public enum SubagentSkill {
   ) throws {
     let enabled = config.globalSubagentSkillEnabled
       ?? (!config.subagentsSetupComplete || isGlobalSkillInstalled(root: root))
-    if enabled { try installGlobalSkill(root: root, bundledFile: bundledFile) }
+    if enabled { return try installGlobalSkill(root: root, bundledFile: bundledFile) }
+    // A build from before the Claude link turns off only the one it knows. Only a saved "off"
+    // counts, and only a link into the app is certainly ours.
+    guard config.globalSubagentSkillEnabled == false else { return }
+    for base in roots(root) {
+      let dir = globalSkillDir(root: base)
+      if let target = link(dir), bundled(target) { try removeOwned(dir) }
+    }
   }
 
   public static func uninstallGlobalSkill(root: URL = defaultGlobalSkillsRoot) throws {
