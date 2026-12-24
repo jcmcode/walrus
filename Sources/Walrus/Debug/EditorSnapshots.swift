@@ -898,16 +898,29 @@ enum EditorSnapshots: SnapshotArea {
     escape()
     try expect(!m.columnPeek && settles { chatHasKeyboard }, "and give it back: \(responder)")
 
-    // A picture stays open through the column going away and coming back.
-    m.openFile("shot.png", in: checkout.path)
-    let files = m.filePanelState(for: checkout.path)
-    try expect(m.columnPeek && settles { files.imagePath == "shot.png" }, "a picture opens in the column")
-    escape()
-    _ = settles { !searching }
+    // A picture picked in the column opens in the editor like any file, and puts the column away.
+    let shotFile = checkout.appendingPathComponent("shot.png")
+    let bitmap = NSBitmapImageRep(
+      bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 48, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+      isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+    try bitmap?.representation(using: .png, properties: [:])?.write(to: shotFile)
+    defer { try? FileManager.default.removeItem(at: shotFile) }
     m.showFiles()
-    try expect(settles { searching } && files.imagePath == "shot.png", "and is still there next time")
-    escape()
-    files.imagePath = nil
+    try expect(m.columnPeek, "the files are over the code")
+    m.openFile("shot.png", in: checkout.path)
+    try expect(!m.columnPeek && dock.selected?.title == "shot.png", "a picture opens in the editor")
+    try expect(settles { dock.selected?.shownViewer.map { (window.firstResponder as? NSView)?.isDescendant(of: $0.view) == true } == true },
+      "and has the keyboard: \(responder)")
+    if let viewer = dock.selected?.shownViewer, let larger = Snapshots.keyDown("+", code: 24, .command, in: window) {
+      let scale = viewer.scale
+      try expect(window.performKeyEquivalent(with: larger) && viewer.scale > scale && !viewer.fits, "⌘+ enlarges it")
+      m.focusPane(chats[0].id)
+      try expect(settles { chatHasKeyboard }, "the chat takes it back: \(responder)")
+      let enlarged = viewer.scale
+      _ = window.performKeyEquivalent(with: larger)
+      try expect(viewer.scale == enlarged, "⌘+ in the chat isn't the picture's")
+    }
+    if let shot = dock.selected { m.removeMarkdown(shot, from: dock) }
 
     // Whatever was found, or asked for elsewhere, puts the column away.
     func puts(_ what: String, _ act: () -> Void) throws {

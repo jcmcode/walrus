@@ -11,8 +11,6 @@ final class FilePanelState {
   /// An empty set after collapsing everything is deliberate.
   var initialized = false
   var lastEditorPath: String?
-  /// The picture on show under the tree. Read again when the column comes back.
-  var imagePath: String?
 }
 
 extension AppModel {
@@ -25,8 +23,7 @@ extension AppModel {
 }
 
 /// The file tree and search of a thread's working directory. Files open in the editor beside
-/// the chat (`MarkdownPanel`), the one place text is shown and edited; only pictures are
-/// previewed here.
+/// the chat (`MarkdownPanel`), the one place a file is shown, pictures and PDFs included.
 struct FilesPanel: View {
   let cwd: String
   var threadID: UUID? = nil
@@ -41,16 +38,7 @@ struct FilesPanel: View {
   @State private var contentResults: ContentSearch.Results
   /// The content match last opened, marked in the list.
   @State private var opened: LineJump?
-  private var imagePath: String? {
-    get { state.imagePath }
-    nonmutating set { state.imagePath = newValue }
-  }
   @FocusState private var searchFocused: Bool
-  @State private var image: CGImage?
-  @State private var loadError: String?
-  @State private var fileBytes: Int = 0
-  @State private var watcher: FileWatcher?
-  @State private var readTask: Task<Void, Never>?
   @State private var prompt: FilePrompt?
   @State private var promptText = ""
   @State private var problem: String?
@@ -102,7 +90,7 @@ struct FilesPanel: View {
   }
 
   var body: some View {
-    let selected = imagePath ?? editorPath
+    let selected = editorPath
     VStack(spacing: 0) {
       HStack(spacing: 10) {
         CheckoutLabel(cwd: cwd, threadID: threadID)
@@ -114,34 +102,25 @@ struct FilesPanel: View {
       .padding(.horizontal, 12).padding(.top, 10)
       searchBar
       Hairline()
-      if loading && files.isEmpty && imagePath == nil {
+      if loading && files.isEmpty {
         ProgressView().controlSize(.small)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else if files.isEmpty && imagePath == nil {
+      } else if files.isEmpty {
         if let failure = model.fileIndexErrors[cwd] {
           emptyPlaceholder(failure, symbol: "exclamationmark.triangle")
         } else {
           emptyPlaceholder("No files found", symbol: "folder")
         }
       } else {
-        if !files.isEmpty {
-          treeSection(selected: selected).frame(maxHeight: imagePath == nil ? .infinity : 210)
-        }
-        if let imagePath {
-          Hairline()
-          imageViewer(path: imagePath)
-        }
+        treeSection(selected: selected).frame(maxHeight: .infinity)
       }
     }
     .fileSearch(fileSearch, results: $searchResults)
     .contentSearch(contentSearch, results: $contentResults, live: !isStaticPreview)
     .task(id: cwd) {
       guard !isStaticPreview else { return }
-      if watcher == nil, let path = imagePath, let full = previewURL(path) { load(path, full) }
-      applyPendingOpen()
       await reloadFiles()
     }
-    .onChange(of: model.openFileRequest) { _, _ in applyPendingOpen() }
     .onChange(of: editorPath, initial: true) { _, path in
       guard state.lastEditorPath != path else { return }
       state.lastEditorPath = path
@@ -149,11 +128,6 @@ struct FilesPanel: View {
       state.expandedDirs.formUnion(FileTree.ancestors(path))
       // A file the agent (or Save As) just made may not be in the list yet.
       if !isStaticPreview, !loading, !files.contains(path) { Task { await reloadFiles() } }
-    }
-    .onDisappear {
-      readTask?.cancel()
-      watcher?.cancel()
-      watcher = nil
     }
     .modifier(prompts)
   }
@@ -338,49 +312,6 @@ struct FilesPanel: View {
     Button("Reveal in Finder") { reveal(path) }
   }
 
-  // MARK: - Pictures
-
-  private func imageViewer(path: String) -> some View {
-    VStack(spacing: 0) {
-      HStack(spacing: 6) {
-        Image(systemName: FileIcon.symbol(for: path))
-          .font(.system(size: 11))
-          .foregroundStyle(FileIcon.color(for: path))
-        Text(path)
-          .font(Theme.mono(11))
-          .foregroundStyle(Theme.text)
-          .lineLimit(1).truncationMode(.head)
-          .help(path)
-        Spacer(minLength: 4)
-        if threadID != nil {
-          iconButton("at", tint: Theme.accent, help: "Insert @\(path) into the message box") { mention(path) }
-        }
-        iconButton("arrow.up.forward.square", help: "Open in its app") { openExternal(path) }
-        iconButton("folder", help: "Reveal in Finder") { reveal(path) }
-        iconButton("xmark", size: 10, help: "Close picture") { closeImage() }
-      }
-      .padding(.horizontal, 10).padding(.vertical, 6)
-      Hairline()
-      if let err = loadError {
-        VStack(spacing: 8) {
-          Image(systemName: "photo").font(.system(size: 22)).foregroundStyle(Theme.textMuted)
-          Text(err).font(Theme.ui(12)).foregroundStyle(Theme.textDim)
-          if fileBytes > 0 {
-            Text(ByteCountFormatter.string(fromByteCount: Int64(fileBytes), countStyle: .file))
-              .font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
-          }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else if let image {
-        FileImageView(image: image, name: (path as NSString).lastPathComponent)
-          .id(path)
-      } else {
-        ProgressView().controlSize(.small)
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-      }
-    }
-  }
-
   private func iconButton(
     _ symbol: String, size: CGFloat = 11, tint: Color = Theme.textMuted, help: String,
     action: @escaping () -> Void
@@ -416,18 +347,6 @@ struct FilesPanel: View {
 
   private func safeFileURL(_ rawPath: String) -> URL? { resolvedFile(rawPath)?.url }
 
-  /// Tree selections stay inside the checkout. Only a reference to an absolute image
-  /// outside it can take the read-only preview path. Saving always uses `safeFileURL`.
-  private func referencedImageURL(_ path: String) -> URL? {
-    guard path.hasPrefix("/"), PromptBuilder.isImage(path: path) else { return nil }
-    let url = URL(fileURLWithPath: path).standardizedFileURL
-    let base = URL(fileURLWithPath: cwd).standardizedFileURL
-    guard FileReference.relativePath(of: url, inside: base) == nil else { return nil }
-    return url
-  }
-
-  private func previewURL(_ path: String) -> URL? { safeFileURL(path) ?? referencedImageURL(path) }
-
   // MARK: - Actions
 
   private func reloadFiles(force: Bool = false) async {
@@ -448,75 +367,16 @@ struct FilesPanel: View {
     }
   }
 
-  private func applyPendingOpen() {
-    guard let req = model.openFileRequest, req.cwd == cwd else { return }
-    model.openFileRequest = nil
-    let path = resolvedFile(req.path)?.relativePath ?? req.path
-    state.expandedDirs.formUnion(FileTree.ancestors(path))
-    showImage(path)
-  }
-
-  /// Text goes to the editor, pictures show here.
   private func open(_ path: String, line: Int? = nil) {
-    guard !PromptBuilder.isImage(path: path) else { return showImage(path) }
     guard let url = resolvedFile(path)?.url else {
       problem = "\(path) leads outside this checkout."
       return
     }
-    closeImage()
     // The name in the tree, not what a link in the checkout points at: Save keeps the link.
     let named = URL(fileURLWithPath: cwd).appendingPathComponent(path)
     guard !isStaticPreview, !url.hasDirectoryPath else { return }
     model.openPanelDocument(
       named.path, project: threadID.flatMap(model.threadInfo(for:))?.projectID, line: line, from: threadID)
-  }
-
-  private func showImage(_ path: String) {
-    readTask?.cancel()
-    watcher?.cancel()
-    watcher = nil
-    imagePath = path
-    image = nil
-    loadError = nil
-    fileBytes = 0
-    guard let full = previewURL(path) else {
-      loadError = "Path escapes working directory"
-      return
-    }
-    load(path, full)
-  }
-
-  private func closeImage() {
-    readTask?.cancel()
-    watcher?.cancel()
-    watcher = nil
-    imagePath = nil
-    image = nil
-    loadError = nil
-  }
-
-  private func load(_ path: String, _ full: URL) {
-    if !isStaticPreview { watcher = FileWatcher(path: full.path) { read(path, full) } }
-    read(path, full)
-  }
-
-  private func read(_ path: String, _ full: URL) {
-    guard imagePath == path else { return }
-    readTask?.cancel()
-    readTask = Task {
-      let result = await Self.readPreview(full, displayPath: path)
-      guard !Task.isCancelled, imagePath == path else { return }
-      fileBytes = result.bytes
-      switch result.content {
-      case .unavailable(let error): (loadError, image) = (error, nil)
-      case .image(let decoded): (loadError, image) = (nil, decoded)
-      case .text: (loadError, image) = ("Not a picture", nil)
-      }
-    }
-  }
-
-  @concurrent private static func readPreview(_ url: URL, displayPath: String) async -> (content: FilePreview, bytes: Int) {
-    FilePreview.read(url, displayPath: displayPath)
   }
 
   /// The thread's checkout is missing, or being removed or recreated: nothing is written there.
@@ -527,12 +387,12 @@ struct FilesPanel: View {
   }
 
   private func openExternal(_ relPath: String) {
-    guard let u = previewURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
+    guard let u = safeFileURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
     model.openInExternalEditor(u)
   }
 
   private func reveal(_ relPath: String) {
-    guard let u = previewURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
+    guard let u = safeFileURL(relPath), FileManager.default.fileExists(atPath: u.path) else { return }
     NSWorkspace.shared.activateFileViewerSelecting([u])
   }
 
@@ -699,8 +559,13 @@ enum FileIcon {
     case "csv": return "tablecells"
     case "json", "yaml", "yml", "toml": return "curlybraces"
     case "sh", "bash", "zsh": return "terminal"
-    case "svg", "icns": return "photo"
-    default: return PromptBuilder.imageExtensions.contains(ext) ? "photo" : "doc.text"
+    case "svg": return "photo"
+    default:
+      return switch FileViewer.of(path) {
+      case .image: "photo"
+      case .pdf: "doc.richtext"
+      case nil: "doc.text"
+      }
     }
   }
 
@@ -715,6 +580,7 @@ enum FileIcon {
     case "json", "yaml", "yml": return Theme.purple
     case "md", "markdown": return Theme.textDim
     case "csv", "sh", "bash", "zsh": return Theme.green
+    case "pdf": return Theme.red
     default: return Theme.textMuted
     }
   }

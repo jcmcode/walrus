@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WalrusCore
 
-/// A project's editor panel: its open files (tabs; markdown, CSV and code) and how it is
+/// A project's editor panel: its open files (tabs; markdown, CSV, code, pictures and PDFs) and how it is
 /// shown. "Markdown" in these names is where it started. Not persisted; documents are files, and unsaved ones are confirmed before quitting.
 @MainActor
 @Observable
@@ -33,8 +33,8 @@ final class MarkdownDock {
   var hasUnsaved: Bool { docs.contains(where: \.isDirty) }
   /// No chat is beside the editor.
   var alone: Bool { expanded || maximized }
-  /// Only documents are open, no code.
-  var isProse: Bool { !docs.isEmpty && !docs.contains(where: \.isCode) }
+  /// Only documents are open: no code, and no pictures or PDFs, which use all the room they get.
+  var isProse: Bool { !docs.isEmpty && !docs.contains { $0.isCode || $0.isMedia } }
 
   /// Move the keyboard into the panel, whatever it shows.
   func takeKeyboard() {

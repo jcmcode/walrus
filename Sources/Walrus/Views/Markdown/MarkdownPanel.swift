@@ -389,7 +389,7 @@ private struct MarkdownTab: View {
   var body: some View {
     HStack(spacing: 5) {
       Group {
-        if doc.isCode, let url = doc.url {
+        if doc.isCode || doc.isMedia, let url = doc.url {
           Image(systemName: FileIcon.symbol(for: url.path)).font(.system(size: 10.5))
             .foregroundStyle(FileIcon.color(for: url.path))
         } else if doc.isCSV {
@@ -487,8 +487,8 @@ private struct MarkdownDocumentPane: View {
         doc.recheckMissing()
       }
     }
-    .task(id: doc.isCSV || doc.isCode ? nil : doc.text) {
-      guard !doc.isCSV, !doc.isCode, previewText != doc.text else { return }
+    .task(id: doc.isCSV || doc.isCode || doc.isMedia ? nil : doc.text) {
+      guard !doc.isCSV, !doc.isCode, !doc.isMedia, previewText != doc.text else { return }
       if doc.mode == .split { try? await Task.sleep(for: .milliseconds(150)) }
       if !Task.isCancelled { previewText = doc.text }
     }
@@ -500,13 +500,18 @@ private struct MarkdownDocumentPane: View {
             Button("Save") { save() }.keyboardShortcut("s", modifiers: .command)
             Button("Save As") { saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
           }
-          if !doc.isCode {
-            Button("Cycle View") { doc.mode = doc.mode.next }.keyboardShortcut("p", modifiers: [.command, .shift])
+          if !doc.modes.isEmpty {
+            Button("Cycle View") { doc.mode = doc.nextMode }.keyboardShortcut("p", modifiers: [.command, .shift])
           }
         }
         .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
       }
     }
+  }
+
+  /// The user is in the panel, with nothing over it that has the keyboard.
+  private func takesKeyboard() -> Bool {
+    dock.focused && !model.columnPeek && !model.showPalette && model.mainWindow?.attachedSheet == nil
   }
 
   private func save() {
@@ -534,6 +539,14 @@ private struct MarkdownDocumentPane: View {
     } else if !doc.loaded {
       // Read off the main thread; typing before it arrives would be overwritten.
       ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else if doc.isMedia {
+      if let media = doc.media {
+        MediaViewerView(viewer: media, wantsKeyboard: takesKeyboard)
+      } else {
+        ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+    } else if doc.isSVG, doc.mode == .preview {
+      SVGPreview(doc: doc, wantsKeyboard: takesKeyboard)
     } else if doc.isCode {
       CodeEditorPane(doc: doc, dock: dock, width: width)
     } else {
@@ -647,13 +660,15 @@ private struct MarkdownToolbar: View {
       // The path truncates; the view switch drops its labels when the panel is narrow.
       HStack(spacing: 8) {
         location
-        if !doc.isCode { modePicker(labels: width >= 600) }
+        if let viewer = doc.shownViewer { MediaControls(viewer: viewer, width: width) }
+        if doc.isMedia { mentionButton }
+        if !doc.modes.isEmpty { modePicker(labels: width >= 600) }
         // Only when there is something to save: the rest of the time the row is just the path.
         if doc.isDirty || doc.isUntitled { saveButton }
         moreMenu
       }
       .padding(.horizontal, 10)
-      .frame(height: doc.isCode ? 28 : 32)
+      .frame(height: doc.isCode && !doc.isSVG ? 28 : 32)
       .background(Theme.bg)
       Hairline()
     }
@@ -690,7 +705,7 @@ private struct MarkdownToolbar: View {
 
   private func modePicker(labels: Bool) -> some View {
     HStack(spacing: 2) {
-      ForEach(EditorMode.markdownOrder, id: \.self) { m in
+      ForEach(doc.modes, id: \.self) { m in
         Button {
           doc.mode = m
           if m == .preview { doc.lineJump = nil }
@@ -716,6 +731,20 @@ private struct MarkdownToolbar: View {
     .fixedSize()
   }
 
+  /// Name the file in the message box of the chat beside it.
+  @ViewBuilder private var mentionButton: some View {
+    if let chat = model.chromeThread, let url = doc.url {
+      Button { model.insertIntoComposer("@\(model.editorPath(url, in: chat.cwd) ?? url.path) ", thread: chat.id) } label: {
+        Image(systemName: "at").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accent)
+          .frame(width: 22, height: 20)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help("Mention in “\(chat.title)”")
+      .accessibilityLabel("Mention in chat")
+    }
+  }
+
   private var saveButton: some View {
     let enabled = doc.isDirty || doc.isUntitled
     return Button(action: save) {
@@ -738,11 +767,15 @@ private struct MarkdownToolbar: View {
 
   private var moreMenu: some View {
     Menu {
-      Button("Save As…", action: saveAs).disabled(!doc.canSave)
+      if doc.isMedia {
+        if let media = doc.media, media.isPicture { Button("Copy Image") { media.copyPicture() } }
+      } else {
+        Button("Save As…", action: saveAs).disabled(!doc.canSave)
+      }
       if let url = doc.url {
         Divider()
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        Button("Open in External Editor") {
+        Button(doc.isMedia ? "Open in Its App" : "Open in External Editor") {
           model.openInExternalEditor(url, line: doc.isCode ? doc.caret.lines.lowerBound : nil)
         }
         Button("Copy Path") { NSPasteboard.copyText(url.path) }
@@ -763,14 +796,19 @@ private struct MarkdownToolbar: View {
   }
 }
 
+extension MarkdownDocument {
+  /// The ways this file can be looked at, when there is more than one.
+  var modes: [EditorMode] { isSVG ? [.preview, .edit] : isCode || isMedia ? [] : EditorMode.markdownOrder }
+
+  var nextMode: EditorMode {
+    guard !modes.isEmpty else { return mode }
+    return modes[((modes.firstIndex(of: mode) ?? 0) + 1) % modes.count]
+  }
+}
+
 extension EditorMode {
   /// Preview first: the panel is mostly for reading what an agent wrote.
   static let markdownOrder: [EditorMode] = [.preview, .split, .edit]
-
-  var next: EditorMode {
-    let order = Self.markdownOrder
-    return order[((order.firstIndex(of: self) ?? 0) + 1) % order.count]
-  }
 
   var markdownLabel: String {
     switch self {
@@ -837,7 +875,14 @@ private struct MarkdownPanelFocus: NSViewRepresentable {
 
     /// Make this the first responder unless something in the panel already is.
     private func claimFocus() {
-      guard let window, !responderInside(window.firstResponder) else { return }
+      guard let window else { return }
+      // A picture or PDF scrolls and zooms from the keyboard, so it is given it rather than this.
+      if let dock, !dock.showsChanges, let viewer = dock.selected?.shownViewer, viewer.view.window === window {
+        let held = window.firstResponder as? NSView
+        if held == nil || held === self || !responderInside(held) { viewer.takeKeyboard() }
+        return
+      }
+      guard !responderInside(window.firstResponder) else { return }
       window.makeFirstResponder(self)
     }
 
