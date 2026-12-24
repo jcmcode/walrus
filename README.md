@@ -10,6 +10,7 @@ A lightweight native macOS app for working with all your coding agents in one pl
   prompts (from the project's other threads too), and queued follow-ups can be edited or removed.
   A prompt the agent never received (Stop, a crash) comes back to the composer, and a failed turn
   offers **Retry last message**.
+- **Mention a file.** Type `@` anywhere in a draft, including the first message of a new chat, and press Tab to complete a file path.
 - **Find your place.** ⌘F searches the transcript, ⌃⌘↑ / ⌃⌘↓ step between your prompts, and a
   transcript can be copied or exported as Markdown.
 - **Projects → threads.** Add repos, start threads per agent, optionally in a fresh git worktree

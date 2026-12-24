@@ -10,6 +10,7 @@
 !/VERSION
 !/Sources/**/*.swift
 !/Sources/WalrusCore/TerminalDrawer.swift
+!/Sources/Walrus/Views/Chat/ComposerSuggestions.swift
 !/Tests/WalrusTests/**/*.swift
 !/scripts/*.sh
 !/scripts/*.swift

@@ -61,6 +61,19 @@ enum ComposerKeyChecks {
     }
     let up: UInt16 = 126, down: UInt16 = 125, tab: UInt16 = 48
 
+    r.model.previewFiles(["Sources/App.swift"], in: s.thread.cwd)
+    tv.insertText("🧪 @Ap then test", replacementRange: tv.selectedRange())
+    settle()
+    tv.setSelectedRange(NSRange(location: 6, length: 0))
+    settle()
+    press(tab, [])
+    expect(tv.string == "🧪 @Sources/App.swift then test", "mid-draft completion: \(tv.string)")
+    expect(tv.selectedRange().location == "🧪 @Sources/App.swift ".utf16.count, "completion caret")
+    tv.setSelectedRange(NSRange(location: "🧪 @Sources/App.swift".utf16.count, length: 0))
+    settle()
+    press(tab, [])
+    expect(tv.selectedRange().location == "🧪 @Sources/App.swift ".utf16.count, "exact match advances the caret")
+    tv.selectAll(nil)
     // Typing reaches the model's drafts, and through `didSet` the draft store.
     tv.insertText("my draft", replacementRange: tv.selectedRange())
     settle()

@@ -142,6 +142,16 @@ public enum Mentions {
     return nil
   }
 
+  /// Keep the rest of a mid-message draft intact. Reuse an existing space
+  /// after the token so typing can continue immediately after the completion.
+  package static func replacing(in text: String, cursor: Int, with path: String?) -> (text: String, cursor: Int)? {
+    guard let token = active(in: text, cursor: cursor), let range = Range(token.range, in: text) else { return nil }
+    let hasSpace = text[range.upperBound...].first == " "
+    let replacement = path.map { "@" + $0 + (hasSpace ? "" : " ") } ?? ""
+    let caret = token.range.location + replacement.utf16.count + (hasSpace && path != nil ? 1 : 0)
+    return (text.replacingCharacters(in: range, with: replacement), caret)
+  }
+
   /// All `@token`s in the text (without the @), in order, de-duplicated.
   public static func extract(_ text: String) -> [String] {
     var out: [String] = []

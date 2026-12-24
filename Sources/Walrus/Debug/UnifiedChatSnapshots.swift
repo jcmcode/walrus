@@ -74,6 +74,11 @@ enum UnifiedChatSnapshots: SnapshotArea {
         project: project, previewOffers: offers,
         previewText: "Add a --verbose flag to the CLI and cover it with a test.\nKeep the help text in sync.")
     }
+    model.previewFiles(["Sources/App.swift", "Sources/AppModel.swift"], in: project.path)
+    pr.shot("unified-new-chat-mention", CGSize(width: 760, height: 640), settle: 0.5) {
+      NewChatView(project: project, previewOffers: offers, previewText: "Check @App", previewIsRepository: true)
+    }
+    model.newChatDrafts.removeAll()
     // Ultracode picked before the first message, and the same row where it has to collapse.
     // Seeded as the project's last picks, which is how a new chat opens with it on.
     model.rememberLaunch(
@@ -123,6 +128,28 @@ enum UnifiedChatSnapshots: SnapshotArea {
     let session = model.session(for: thread, cachedItems: [])
     session.items = [ChatItem(kind: .user, text: "Audit the argument parser for unknown-flag handling.")]
       + SubagentSnapshots.demoItems()
+    session.commands = [SessionChoice(id: "review", name: "review")]
+    let newChat = NewChatView(project: project, previewOffers: offers, previewText: "See @App then test",
+      previewAgent: "claude", previewIsRepository: true)
+    let host = NSHostingView(rootView: newChat.environment(model))
+    let window = Snapshots.hiddenWindow(host, size: CGSize(width: 760, height: 620))
+    Snapshots.spin(0.3)
+    if let editor = host.firstDescendant(of: ComposerNSTextView.self) {
+      func accept() {
+        Snapshots.spin(0.3)
+        if let key = Snapshots.keyDown("\t", code: 48, in: window) { editor.keyDown(with: key) }
+        Snapshots.spin(0.15)
+      }
+      editor.setSelectedRange(NSRange(location: 8, length: 0))
+      accept()
+      check(editor.string == "See @Sources/App.swift then test", "new chat completes a file at the caret")
+      editor.selectAll(nil)
+      editor.insertText("/rev", replacementRange: editor.selectedRange())
+      accept()
+      check(editor.string == "/review ", "new chat reuses commands already advertised in this folder")
+    } else { check(false, "new chat editor mounted") }
+    window.close()
+    model.newChatDrafts.removeAll()
     session.status = .working
     session.models = offers[0].models
     session.currentModel = "opus"
