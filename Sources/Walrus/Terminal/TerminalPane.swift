@@ -34,6 +34,81 @@ final class TerminalCache {
   private(set) var ended: Set<String> = []
   private(set) var commandLabels: [String: String] = [:]
   @ObservationIgnored private var pending: [String: Task<Void, Never>] = [:]
+  /// The terminal the user asked to type in, while its surface is still being built.
+  @ObservationIgnored private var focusWhenReady: String?
+  /// Sessions this launch created and nothing has been typed into yet. Their shell may still be
+  /// starting up.
+  @ObservationIgnored private(set) var untouched: Set<String> = []
+  /// Sessions whose last key was Return, or that had none. Only a hint: Return can also take a
+  /// completion or expand history, leaving a line half typed (`emptyPrompts` is the proof).
+  @ObservationIgnored private(set) var clean: Set<String> = []
+  /// How each shell created here looks with nothing typed, read before the first key.
+  @ObservationIgnored private(set) var emptyPrompts: [String: Tmux.InputLine] = [:]
+  /// The terminal that last had the keyboard. Asking for its output from the palette or a menu
+  /// means that one, though the keyboard has just moved on.
+  @ObservationIgnored private(set) var lastFocused: String?
+
+  /// A snapshot run draws the panel's terminals blank: it must not start real shells.
+  static var startsShells: Bool { Snapshots.requested == nil || TerminalModeSnapshots.liveTerminals }
+
+  /// Give terminal `name` the keyboard, now or once its shell is up.
+  func focus(_ name: String) {
+    if let state = states[name] {
+      focusWhenReady = nil
+      state.requestFocus()
+    } else {
+      focusWhenReady = name
+    }
+  }
+
+  /// Redirect a still-pending request for the panel to the tab that survived.
+  /// A click elsewhere while tmux answered already cleared the request.
+  func restored(_ owner: TerminalOwner, active: String) {
+    if focusWhenReady == owner.sessionName { focus(active) }
+  }
+
+  /// The user went elsewhere before the terminal they asked for was up.
+  func forgetFocus() { focusWhenReady = nil }
+
+  /// The same, for `owner`'s terminals only: the one asked for may be of the place gone to.
+  func forgetFocus(of owner: TerminalOwner) {
+    guard let name = focusWhenReady, name == owner.sessionName || name.hasPrefix(owner.sessionName + "-") else { return }
+    focusWhenReady = nil
+  }
+
+  /// Read the prompt of a shell just created, once it has settled and before anything is typed.
+  /// A shell that never gets there (typed into while it started, or without a line editor)
+  /// has no known empty prompt, and Run leaves it alone.
+  private func learnPrompt(of name: String, in cwd: String) {
+    Task {
+      var last: Tmux.Prompt?
+      // A new shell reads the user's startup files first, which can take a while.
+      for attempt in 0..<100 {
+        try? await Task.sleep(for: .milliseconds(150))
+        guard untouched.contains(name) else { return }
+        let now = await Task.detached { Tmux.prompt(name, in: cwd) }.value
+        guard untouched.contains(name) else { return }
+        // Seen twice, as a prompt can be drawn in steps; a blank one only when nothing follows.
+        if case .editing(let line) = now, now == last, !line.isBlank || attempt > 20 {
+          emptyPrompts[name] = line
+          return
+        }
+        last = now
+      }
+    }
+  }
+
+  private func forgetPrompt(of name: String) {
+    untouched.remove(name)
+    clean.remove(name)
+    emptyPrompts[name] = nil
+  }
+
+  /// `name` was typed into. `entered`: with Return, or given up with ⌃C.
+  func noteTyping(in name: String, entered: Bool) {
+    untouched.remove(name)
+    if entered { clean.insert(name) } else { clean.remove(name) }
+  }
   /// The Ghostty config text every terminal uses (see `refresh`).
   @ObservationIgnored private var currentConfig: String?
   @ObservationIgnored private var refreshTask: Task<Void, Never>?
@@ -84,24 +159,37 @@ final class TerminalCache {
       guard !Task.isCancelled else { return }
       if let launch { commandLabels[name] = launch.label }
       let confDir = Snapshots.isIsolatedRun ? Self.isolatedConfDir : Paths.supportDir
-      let options = await Task.detached(priority: .userInitiated) {
-        Self.options(
-          name: name, cwd: cwd, command: launch?.command, environment: launch?.environment ?? [:], confDir: confDir)
+      let (options, exists) = await Task.detached(priority: .userInitiated) {
+        (Self.options(
+          name: name, cwd: cwd, command: launch?.command, environment: launch?.environment ?? [:], confDir: confDir),
+          Tmux.hasSession(name))
       }.value
       let config = await self.configOffMain()
       guard !Task.isCancelled else { return }  // removed or restarted meanwhile
       self.pending[name] = nil
       let s = TerminalViewState(configSource: .generated(config), theme: TerminalTheme())
-      s.makePlatformView = { WalrusTerminalView(frame: .zero) }
+      s.makePlatformView = {
+        let view = WalrusTerminalView(frame: .zero)
+        view.sessionName = name
+        return view
+      }
+      if !exists {
+        self.forgetPrompt(of: name)
+        self.untouched.insert(name)
+        self.clean.insert(name)
+        if launch == nil { self.learnPrompt(of: name, in: cwd) }
+      }
       s.configuration = options
       s.onClose = { [weak self, weak s] _ in
         Task { @MainActor in
           guard let self, let s, self.states[name] === s else { return }
           self.states[name] = nil
+          self.forgetPrompt(of: name)
           self.ended.insert(name)
         }
       }
       self.states[name] = s
+      if self.focusWhenReady == name { self.focus(name) }
       // The theme (or Ghostty config) may have changed while this state was being built.
       if let latest = self.currentConfig, latest != config {
         s.controller.updateConfigSource(.generated(latest))
@@ -115,7 +203,11 @@ final class TerminalCache {
     states[name] = nil
     commandLabels.removeValue(forKey: name)
     ended.remove(name)
+    forgetPrompt(of: name)
   }
+
+  /// The terminal view of session `name` took the keyboard.
+  func noteFocused(_ name: String) { lastFocused = name }
 
   private func configOffMain() async -> String {
     if currentConfig == nil { refresh(AppModel.shared.config) }
@@ -151,7 +243,7 @@ struct TerminalPane: View {
   let sessionName: String
   let cwd: String
   var makeCommand: (@MainActor () async -> TerminalLaunch)? = nil
-  /// False while kept mounted but hidden (e.g. the collapsed drawer): stops rendering and
+  /// False while kept mounted but hidden (e.g. in the hidden terminal panel): stops rendering and
   /// gives up keyboard focus, so a hidden terminal never keeps receiving keystrokes.
   var visible = true
   /// Take keyboard focus when the terminal appears or becomes visible again.

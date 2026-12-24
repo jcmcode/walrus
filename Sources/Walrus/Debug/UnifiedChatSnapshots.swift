@@ -166,7 +166,7 @@ enum UnifiedChatSnapshots: SnapshotArea {
     model.session(for: child, cachedItems: []).status = .working
 
     pr.shot("unified-thread", CGSize(width: 1000, height: 720), settle: 0.4) {
-      ThreadView(session: session, paneHeight: 720, fitsSubagents: true)
+      ThreadView(session: session, fitsSubagents: true)
     }
 
     for width in [380.0, 520.0] {
@@ -194,7 +194,7 @@ enum UnifiedChatSnapshots: SnapshotArea {
     emptySession.models = offers[1].models
     emptySession.currentModel = "gpt-5.5"
     pr.shot("unified-thread-empty", CGSize(width: 900, height: 620), settle: 0.3) {
-      ThreadView(session: emptySession, paneHeight: 620)
+      ThreadView(session: emptySession)
     }
 
     // The chat's logo follows the app icon setting: a mascot glyph on the Ocean palette
@@ -231,7 +231,7 @@ enum UnifiedChatSnapshots: SnapshotArea {
     // The same thread turned back into an agent session: the classic layout, untouched.
     model.setUnified(thread, false)
     pr.shot("unified-off-thread", CGSize(width: 1000, height: 720), settle: 0.4) {
-      ThreadView(session: session, paneHeight: 720, fitsSubagents: true)
+      ThreadView(session: session, fitsSubagents: true)
     }
     model.setUnified(thread, true)
 

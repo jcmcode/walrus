@@ -16,7 +16,18 @@ final class HandoffDraft: Identifiable {
   var includeChanges = false
   var canCreateWorktree = false
   var sourceBranch: String?
+  /// What the new chat should know. A summary of the source chat, or code from the editor.
   var brief = ""
+  /// What it should do, in the user's words. Sent after the brief.
+  var instruction = ""
+  /// Files of the source checkout that a new worktree won't have unless they are carried.
+  var uncommitted = 0
+  /// Set for a new task from the editor: the code it is about, as a title names it. There is no
+  /// chat to sum up then, and `source` only says which checkout to start from.
+  var subject: String?
+  /// That code's file: a new worktree has to have it.
+  var file: URL?
+  @ObservationIgnored var onStart: ((ThreadInfo) -> Void)?
   var error: String?
   var phase = HandoffPhase.setup
   @ObservationIgnored var summaryTask: Task<Void, Never>?
@@ -26,6 +37,15 @@ final class HandoffDraft: Identifiable {
     self.source = source
     self.recipient = recipient
     self.summarizer = summarizer
+  }
+
+  /// Exactly what the new chat is sent: the two fields of the sheet.
+  var message: String { EditorHandoff.task(context: brief, instruction: instruction) }
+
+  /// A task from the editor is only code until it says what to do with it.
+  var isReady: Bool {
+    let said = !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return subject == nil ? !message.isEmpty : said
   }
 
   func stopSummarizing() {
@@ -57,13 +77,75 @@ extension AppModel {
       source: source, recipient: (agents.first { $0.id != source.agent } ?? agents.first)?.id ?? "",
       summarizer: preferred?.id ?? "")
     handoffDraft = draft
+    readCheckout(for: draft)
+  }
+
+  /// `file` is what a new task is about: with changes of its own that aren't committed, a new
+  /// worktree carries them unless the user says otherwise. Its agent would read other code.
+  private func readCheckout(for draft: HandoffDraft, file: URL? = nil) {
+    let cwd = draft.source.cwd
     Task {
-      let (branch, canBranch) = await Task.detached {
-        (Git.currentBranch(source.cwd), Git.isRepo(source.cwd) && Git.resolveCommit(source.cwd) != nil)
+      let (branch, canBranch, uncommitted, touched) = await Task.detached {
+        // Every untracked file by name, whatever the user has `git status` leave out.
+        let changed = Set(Git.changedFiles(cwd).map(\.path))
+        let root = URL(fileURLWithPath: Git.canonicalPath(Git.topLevel(cwd) ?? cwd))
+        let path = file.flatMap {
+          FileReference.relativePath(of: URL(fileURLWithPath: Git.canonicalPath($0.path)), inside: root)
+        }
+        let touched = path.map(changed.contains) ?? false
+        return (
+          Git.currentBranch(cwd), Git.isRepo(cwd) && Git.resolveCommit(cwd) != nil, changed.count, touched)
       }.value
       draft.sourceBranch = branch
       draft.canCreateWorktree = canBranch
+      draft.uncommitted = uncommitted
+      if touched { draft.includeChanges = true }
     }
+  }
+
+  /// "Hand Off as New Task…": what is selected in `doc`, or the file, to a new chat with the
+  /// agent and checkout picked in the sheet. Saved first, like anything an agent is asked about.
+  func openEditorTask(
+    _ doc: MarkdownDocument, instruction: String = "", in host: CodeEditorHost? = nil, started: (() -> Void)? = nil
+  ) {
+    guard handoffDraft == nil, let url = doc.url,
+      let project = projects.first(where: { markdownDocks[$0.id]?.docs.contains { $0 === doc } == true })
+    else { return }
+    if let blocked = writeBlocker(for: url) { return askFailed(blocked) }
+    let source = editorSource(doc, url, in: project)
+    // Taken now: the save may ask a question, and the caret can move meanwhile.
+    guard var selection = editorSelection(doc, for: source.cwd, in: host) else { return askFailed("This file isn't open.") }
+    selection.unsaved = false
+    let subject = selection.text == nil ? doc.title : EditorSelection.reference(doc.title, (host ?? doc.editor).shown.caret.lines)
+    MarkdownPanelActions.save(doc, in: mainWindow) { [weak self] saved in
+      // Later: a question the save asked is still closing, and a window shows one sheet.
+      DispatchQueue.main.async {
+        guard let self, self.handoffDraft == nil else { return }
+        guard saved, doc.url == url else { return self.askFailed(doc.saveError ?? "The file wasn't saved.") }
+        let draft = HandoffDraft(source: source, recipient: self.preferredAgent(for: project), summarizer: "")
+        draft.subject = subject
+        draft.file = url
+        draft.brief = EditorHandoff.block(selection, instruction: "").trimmingCharacters(in: .newlines)
+        draft.instruction = instruction
+        draft.phase = .review
+        draft.onStart = { [weak doc] chat in
+          doc?.discussionThread = chat.id
+          doc?.asking = false
+          started?()
+        }
+        self.handoffDraft = draft
+        self.readCheckout(for: draft, file: url)
+      }
+    }
+  }
+
+  /// Straight to the brief, for a follow-up that needs no account of the chat so far.
+  func skipSummary(_ draft: HandoffDraft) {
+    guard handoffDraft === draft, draft.phase == .setup else { return }
+    draft.error = nil
+    draft.summarizer = ""  // nobody prepared it
+    draft.brief = "This follows on from the chat “\(draft.source.title)”."
+    draft.phase = .review
   }
 
   func dismissHandoff() {
@@ -120,13 +202,14 @@ extension AppModel {
 
   func launchHandoff(_ draft: HandoffDraft) {
     guard handoffDraft === draft, draft.phase == .review else { return }
-    let brief = draft.brief.trimmingCharacters(in: .whitespacesAndNewlines)
+    let message = draft.message
     let recipient = draft.recipient
-    guard !brief.isEmpty, availableAgents.contains(where: { $0.id == recipient }) else {
-      draft.error = "Choose an installed agent and enter a starting prompt."
+    let isTask = draft.subject != nil
+    guard draft.isReady, availableAgents.contains(where: { $0.id == recipient }) else {
+      draft.error = "Choose an installed agent and say what it should do."
       return
     }
-    guard let source = threadInfo(for: draft.source.id), let project = project(for: source) else {
+    guard let source = threadInfo(for: draft.source.id) ?? (isTask ? draft.source : nil), let project = project(for: source) else {
       draft.error = "The source thread or its project is no longer available."
       return
     }
@@ -138,35 +221,42 @@ extension AppModel {
     let managedCheckouts = threads.filter { $0.projectID == project.id && $0.isWorktree }.map(\.effectiveWorktreePath)
     let newWorktree = draft.newWorktree
     let includeChanges = newWorktree && draft.includeChanges
+    let file = draft.file?.path
     draft.phase = .launching
     draft.error = nil
     preparingThreadWorkspaces += 1
     Task {
       defer { preparingThreadWorkspaces -= 1 }
       do {
-        let space = try await Task.detached(priority: .userInitiated) {
-          try HandoffWorkspace.prepare(source: source, newWorktree: newWorktree,
-            root: root, includeChanges: includeChanges, managedCheckouts: managedCheckouts)
+        let (space, branch) = try await Task.detached(priority: .userInitiated) {
+          let branch = Git.currentBranch(source.cwd)
+          let space = try HandoffWorkspace.prepare(source: source, newWorktree: newWorktree,
+            root: root, includeChanges: includeChanges, managedCheckouts: managedCheckouts, file: file)
+          return (space, branch)
         }.value
         let target = ThreadInfo(projectID: project.id, agent: recipient, cwd: space.cwd)
         var failure = unavailableAgentMessage(for: target)
-        if threadInfo(for: source.id) == nil || self.project(for: source) == nil {
+        if (!isTask && threadInfo(for: source.id) == nil) || self.project(for: source) == nil {
           failure = "The source thread or its project was removed."
         }
         if let failure {
           try await Task.detached { [skills = projectSkills.store] in try space.rollback(skills: skills) }.value
           throw HandoffSummary.Failure(failure)
         }
-        let title = source.title.hasPrefix("Handoff · ") ? source.title : "Handoff · \(source.title)"
-        // A handoff from a fork pull request's thread is still the fork's code: no setup.
+        let title = draft.subject.map { EditorHandoff.taskTitle(instruction: draft.instruction, file: $0) }
+          ?? (source.title.hasPrefix("Handoff · ") ? source.title : "Handoff · \(source.title)")
+        // A handoff from a fork pull request's thread is still the fork's code: no setup. A task
+        // from the editor is whoever's code the checkout holds, not just the chat's it was near.
         let withheld = isWorktreeSetupWithheld(source)
+          || shouldWithholdSetup(from: source.cwd, currentBranch: branch, targetBranch: space.branch)
         let skipped = withheld && space.isWorktree && claimWithheldWorktree(space.freshWorktree, at: space.worktreePath ?? space.cwd, in: project)
         let thread = startThread(in: project, agent: recipient, cwd: space.cwd, branch: space.branch,
           isWorktree: space.isWorktree, worktreePath: space.worktreePath,
-          firstMessage: brief, title: title, linkedItem: source.linkedItem,
-          worktreeBaseSHA: space.worktreeBaseSHA, freshWorktree: space.freshWorktree)
+          firstMessage: message, title: title, linkedItem: isTask ? nil : source.linkedItem,
+          worktreeBaseSHA: space.worktreeBaseSHA, freshWorktree: withheld ? nil : space.freshWorktree)
         if withheld { withholdWorktreeSetup(from: thread, skipped: skipped, why: .derived) }
-        finishHandoff(to: thread, brief: brief)
+        draft.onStart?(thread)
+        finishHandoff(to: thread, brief: message)
       } catch {
         draft.error = (error as? GitError)?.message ?? error.localizedDescription
         draft.phase = .review

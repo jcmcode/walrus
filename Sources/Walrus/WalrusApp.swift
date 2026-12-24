@@ -400,7 +400,7 @@ struct WalrusCommands: Commands {
         model.choosePanelDocuments(contentTypes: [.commaSeparatedText])
       }
     }
-    // ⌘W closes the active pane of a split workspace (or hides a focused ⌘J drawer), else the
+    // ⌘W closes the active pane of a split workspace (or hides the terminal panel while typing in it), else the
     // key window as usual (a single pane, Settings, a popped-out terminal window or tab).
     CommandGroup(replacing: .saveItem) {
       Button("Close") { model.performCloseCommand() }
@@ -450,12 +450,16 @@ struct WalrusCommands: Commands {
       Button("Command Palette") { model.togglePalette(.all) }
         .keyboardShortcut("k")
       Button("Hand Off to Agent…") {
-        if let thread = model.selectedThread {
+        if let thread = model.chromeThread {
           model.showMainWindow()
           model.openHandoff(thread)
         }
       }
-      .disabled(model.selectedThread.map { model.canHandOff($0) } != true)
+      .disabled(model.chromeThread.map { model.canHandOff($0) } != true)
+      Button("Hand Off Open File as New Task…") {
+        if let doc = model.askableDocument { model.openEditorTask(doc) }
+      }
+      .disabled(model.askableDocument == nil)
       if let thread = model.selectedThread, model.offersAgentSwitching(thread) {
         Button("Switch Agent…") {
           if let thread = model.selectedThread {
@@ -476,10 +480,11 @@ struct WalrusCommands: Commands {
       // Not while a new chat or a board covers the workspace: it would change a thread the
       // user can't see.
       .disabled(!model.showingWorkspace || (model.selectedThread.map { $0.isSubagent || $0.isHidden } ?? true))
-      Button("Toggle Terminal Drawer") { model.showTerminal.toggle() }
+      // Opens it, moves the keyboard into it, then hides it (`toggleTerminalPanel`).
+      Button("Toggle Terminal Panel") { model.toggleTerminalPanel() }
         .keyboardShortcut("j")
-        // Closing always works; opening needs the thread's folder (`showTerminal`).
-        .disabled(!model.showTerminal && model.selectedThread.map { model.worktreeUnavailable($0.id) } == true)
+        // Hiding always works; opening needs the folder to be there.
+        .disabled(model.showPalette || !model.showTerminal && model.terminalPlace.map { model.terminalUnavailable($0) != nil } ?? true)
       let inTUI = model.selectedThread.flatMap { model.existingSession($0.id) }?.handedOff == true
       Button(inTUI ? "Switch to Chat" : "Switch to Terminal UI") { OpenInTerminal.toggleSelected(model: model) }
         .keyboardShortcut("t", modifiers: [.command, .shift])
@@ -490,14 +495,26 @@ struct WalrusCommands: Commands {
         } ?? true)
       Button("Focus Next Pane") { if !model.showPalette { model.cyclePane(by: 1) } }
         .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
-        .disabled(model.showPalette || model.workspace.threadIDs.count < 2)
+        .disabled(model.showPalette || !model.canStepPanes)
       Button("Focus Previous Pane") { if !model.showPalette { model.cyclePane(by: -1) } }
         .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
-        .disabled(model.showPalette || model.workspace.threadIDs.count < 2)
+        .disabled(model.showPalette || !model.canStepPanes)
       // The one ⇧⌘↩: the editor in Code view, the active pane of a split in Agents.
       Button(model.enlargeTitle ?? "Zoom Pane") { if model.canEnlarge { model.toggleEnlarged() } }
         .keyboardShortcut(.return, modifiers: [.command, .shift])
         .disabled(!model.canEnlarge)
+      // The editor's panes. Not ⌥⌘←/→, which steps through the chats in both views.
+      Button("Split Editor Right") { model.splitEditor(.trailing) }
+        .keyboardShortcut("\\")
+        .disabled(!model.canSplitEditor)
+      Button("Split Editor Down") { model.splitEditor(.bottom) }
+        .disabled(!model.canSplitEditor)
+      Button("Next Editor Pane") { model.stepEditorPane(by: 1) }
+        .keyboardShortcut(.rightArrow, modifiers: [.command, .control])
+        .disabled(!model.canStepEditorPane)
+      Button("Previous Editor Pane") { model.stepEditorPane(by: -1) }
+        .keyboardShortcut(.leftArrow, modifiers: [.command, .control])
+        .disabled(!model.canStepEditorPane)
       Button("Toggle Diff") { model.toggleInspector(.diff) }
         .keyboardShortcut("d", modifiers: [.command, .shift])
       Button("Toggle Files") { model.toggleFiles() }

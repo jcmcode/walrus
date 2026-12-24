@@ -78,7 +78,7 @@ final class ThemeState {
   }
 
   /// Resolve either a PostScript name or a font family name (like Ghostty's "JetBrains Mono").
-  private static func resolvePostScriptName(_ name: String) -> String? {
+  static func resolvePostScriptName(_ name: String) -> String? {
     if let direct = NSFont(name: name, size: 12) { return direct.fontName }
     if let family = NSFontManager.shared.font(withFamily: name, traits: [], weight: 5, size: 12) {
       return family.fontName

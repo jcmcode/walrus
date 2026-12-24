@@ -73,6 +73,7 @@ struct CommandPalette: View {
         notes = await ScratchNotes.recent()
       }
       .task(id: model.workPlace?.cwd) {
+        model.refreshProjectCommands()
         if let cwd = model.workPlace?.cwd, model.fileIndex[cwd] == nil {
           model.refreshFileIndex(for: cwd)
         }
@@ -532,14 +533,38 @@ private extension CommandPalette {
           action: { [model] in model.jumpToProject(p.id) }))
     }
 
-    // Opening the drawer needs the thread's folder (`showTerminal`); hiding it always works.
-    if model.showTerminal || model.selectedThread.map({ model.worktreeUnavailable($0.id) }) != true {
+    // Opening the panel needs the checkout's folder; hiding it always works.
+    let terminalUsable = model.terminalPlace.map { model.terminalUnavailable($0) == nil } ?? false
+    if model.showTerminal || terminalUsable {
       out.append(
         PaletteItem(
           id: "term", category: "Actions",
-          title: model.showTerminal ? "Hide Terminal Drawer" : "Show Terminal Drawer",
-          symbol: "terminal", tint: Theme.accent, shortcut: "⌘J", searchText: "bottom panel",
+          title: model.showTerminal ? "Hide Terminal Panel" : "Show Terminal Panel",
+          symbol: "terminal", tint: Theme.accent, shortcut: "⌘J", searchText: "bottom shell drawer",
           action: { [model] in model.showTerminal.toggle() }))
+    }
+    if terminalUsable, let place = model.terminalPlace {
+      let folder = (place.cwd as NSString).lastPathComponent
+      out.append(
+        PaletteItem(
+          id: "term-new", category: "Actions",
+          title: "New Terminal Panel Tab", subtitle: folder, symbol: "plus.rectangle", tint: Theme.accent,
+          action: { [model] in model.newTerminalTab() }))
+      let kept = model.terminalProject?.terminalCommands ?? TerminalCommands()
+      var listed = Set<String>()
+      func run(_ line: String, name: String? = nil, source: String) {
+        guard listed.insert(line).inserted else { return }
+        out.append(
+          PaletteItem(
+            id: "run-" + line, category: "Run", title: "Run: \(line)",
+            subtitle: [name, source, folder].compactMap { $0 }.joined(separator: " · "),
+            symbol: "play", tint: Theme.green, searchText: "terminal command", needsQuery: true,
+            action: { [model] in model.runInTerminal(line) }))
+      }
+      for saved in kept.saved { run(saved.line, name: saved.name, source: "Saved") }
+      for command in model.projectCommands[place.cwd] ?? [] { run(command.line, source: command.source) }
+      for command in ProjectCommands.git { run(command.line, source: command.source) }
+      for line in kept.recent { run(line, source: "Recent") }
     }
     out.append(
       PaletteItem(
@@ -612,7 +637,8 @@ private extension CommandPalette {
           searchText: "code map graph files functions types calls dependencies explore architecture",
           action: { [model] in model.toggleCodeMap(p) }))
     }
-    if let source = model.selectedThread, model.canHandOff(source) {
+    out += model.editorPaletteItems()
+    if let source = model.chromeThread, model.canHandOff(source) {
       out.append(
         PaletteItem(
           id: "agent-handoff", category: "Actions", title: "Hand Off to Agent…",
@@ -710,20 +736,9 @@ private extension CommandPalette {
               }
             }
           }))
-      out.append(
-        PaletteItem(
-          id: "term-new", category: "Actions",
-          title: "New Terminal Drawer Tab",
-          subtitle: t.title,
-          symbol: "plus.rectangle", tint: Theme.accent,
-          action: { [model] in
-            guard model.selectedThread?.id == t.id, !model.worktreeUnavailable(t.id) else { return }
-            model.showTerminal = true
-            TerminalTabStore.shared.addTab(for: t, model: model)
-          }))
     }
     // From the chat or from one of its own terminals: the terminal in focus, else the open
-    // drawer's tab, else the one beside the chat (`terminalOutputSource`).
+    // panel's tab, else the one beside the chat (`terminalOutputSource`).
     if let t = model.terminalOutputTarget, !t.isHidden, !t.archived {
       out.append(
         PaletteItem(

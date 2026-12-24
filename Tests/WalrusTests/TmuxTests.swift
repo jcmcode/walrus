@@ -3,9 +3,10 @@ import WalrusCore
 
 func terminalDrawerTests(_ t: T) throws {
   let thread = UUID()
-  let base = Tmux.threadSessionName(thread)
-  var drawer = TerminalDrawer(thread: thread)
-  let second = drawer.add(thread: thread)
+  let owner = TerminalOwner.thread(thread)
+  let base = owner.sessionName
+  var drawer = TerminalDrawer(owner: owner)
+  let second = drawer.add(owner: owner)
   drawer.tabs[1].title = "Tests"
   let data = try JSONEncoder().encode(drawer)
   let live = [base, second.sessionName, base + "-1", base + "-other", Tmux.threadSessionName(UUID())]
@@ -13,49 +14,78 @@ func terminalDrawerTests(_ t: T) throws {
   func finish(_ request: TerminalDrawer.Restores.Request, data: Data?, sessions: [String]?) -> TerminalDrawer? {
     restores.finish(request, drawer: request.restore(data: data, sessions: sessions))
   }
-  let lookup = restores.begin(thread, addingTab: true)
+  let lookup = restores.begin(owner, addingTab: true)
   t.expect(finish(lookup, data: data, sessions: nil) == nil, "a failed query must not mount or save even from the palette")
-  t.expect(restores.failed.contains(thread), "offer a retry instead of a blank drawer")
-  let retry = restores.begin(thread)
+  t.expect(restores.failed.contains(owner), "offer a retry instead of a blank drawer")
+  let retry = restores.begin(owner)
   let recovered = finish(retry, data: data, sessions: live)
   t.eq(recovered?.tabs.map(\.title), ["Terminal 1", "Tests", "Terminal 2"])
   t.eq(recovered?.active, second.id)
-  t.expect(!restores.failed.contains(thread))
-  let empty = restores.begin(thread)
+  t.expect(!restores.failed.contains(owner))
+  let empty = restores.begin(owner)
   t.eq(finish(empty, data: data, sessions: [])?.tabs, [drawer.tabs[0]])
 
-  let removed = restores.begin(thread)
-  restores.cancel(thread)
+  let removed = restores.begin(owner)
+  restores.cancel(owner)
   t.expect(finish(removed, data: data, sessions: live) == nil, "removal invalidates even an unloaded drawer")
-  let oldCheckout = restores.begin(thread)
-  restores.cancel(thread)
-  let recreated = restores.begin(thread)
+  let oldCheckout = restores.begin(owner)
+  restores.cancel(owner)
+  let recreated = restores.begin(owner)
   t.expect(finish(oldCheckout, data: data, sessions: live) == nil, "recreation reuses the thread ID, never the old lookup")
   t.eq(finish(recreated, data: nil, sessions: [])?.tabs, [drawer.tabs[0]])
-  let closing = restores.begin(thread, addingTab: true)
-  restores.cancel(thread)
-  let reopened = restores.begin(thread)
+  let closing = restores.begin(owner, addingTab: true)
+  restores.cancel(owner)
+  let reopened = restores.begin(owner)
   t.expect(finish(closing, data: data, sessions: live) == nil, "a late palette action cannot add a tab after reopening")
   t.eq(finish(reopened, data: data, sessions: [base, second.sessionName])?.tabs, drawer.tabs)
-  let superseded = restores.begin(thread)
-  let latest = restores.begin(thread, addingTab: true)
-  t.expect(finish(superseded, data: nil, sessions: nil) == nil && !restores.failed.contains(thread))
+  let superseded = restores.begin(owner)
+  let latest = restores.begin(owner, addingTab: true)
+  t.expect(finish(superseded, data: nil, sessions: nil) == nil && !restores.failed.contains(owner))
   t.eq(finish(latest, data: data, sessions: [base, second.sessionName])?.tabs.count, 3)
 
-  var restored = TerminalDrawer.restore(thread: thread, data: data, sessions: live)
+  // Both a chat and a checkout with no chat may have shells from both app versions.
+  let folder = TerminalOwner.folder("/tmp/example-checkout")
+  t.eq(owner.fileName, thread.uuidString + ".json")
+  t.expect(folder.fileName.hasPrefix("f-") && !folder.fileName.contains("/"))
+  for target in [owner, folder] {
+    let numbered = target.sessionName + "-2"
+    let uuid = target.sessionName + "-" + UUID().uuidString.lowercased()
+    let running = [numbered, uuid, Tmux.threadSessionName(UUID()), target.sessionName + "-0"]
+    var first = TerminalDrawer.restore(owner: target, data: nil, sessions: running)
+    t.eq(Set(first.tabs.map(\.sessionName)), [numbered, uuid])
+    first.tabs.sort { $0.sessionName == uuid && $1.sessionName != uuid }
+    first.tabs[0].title = "Server"
+    first.tabs[1].title = "Build"
+    for tab in first.tabs {
+      first.active = tab.id
+      let file = try JSONEncoder().encode(first)
+      let next = TerminalDrawer.restore(owner: target, data: file, sessions: running.reversed())
+      t.eq(next.tabs.map(\.sessionName), [uuid, numbered])
+      t.eq(next.tabs.map(\.title), ["Server", "Build"])
+      t.eq(next.tabs.first { $0.id == next.active }?.sessionName, tab.sessionName)
+      t.expect(!next.tabs.contains { $0.sessionName == target.sessionName }, "the closed first tab stays closed")
+    }
+  }
+  let chatRequest = restores.begin(owner)
+  let folderRequest = restores.begin(folder)
+  restores.cancel(owner)
+  t.expect(finish(chatRequest, data: data, sessions: live) == nil)
+  t.eq(finish(folderRequest, data: nil, sessions: [folder.sessionName])?.tabs.first?.sessionName, folder.sessionName)
+
+  var restored = TerminalDrawer.restore(owner: owner, data: data, sessions: live)
   t.eq(restored.tabs.map(\.sessionName), Array(live.prefix(3)))
   t.eq(restored.tabs[1].title, "Tests")
   t.eq(restored.active, second.id)
-  t.expect(!live.contains(restored.add(thread: thread).sessionName))
-  let gone = TerminalDrawer.restore(thread: thread, data: data, sessions: [base])
+  t.expect(!live.contains(restored.add(owner: owner).sessionName))
+  let gone = TerminalDrawer.restore(owner: owner, data: data, sessions: [base])
   t.eq(gone.tabs.count, 1)
   t.eq(gone.active, thread)
-  t.eq(TerminalDrawer.restore(thread: thread, data: data, sessions: [second.sessionName]).tabs.map(\.title), ["Tests"])
-  t.eq(TerminalDrawer.restore(thread: thread, data: Data(), sessions: []).active, thread)
-  let old = TerminalDrawer.restore(thread: thread, data: nil, sessions: [base + "-1", base])
+  t.eq(TerminalDrawer.restore(owner: owner, data: data, sessions: [second.sessionName]).tabs.map(\.title), ["Tests"])
+  t.eq(TerminalDrawer.restore(owner: owner, data: Data(), sessions: []).active, thread)
+  let old = TerminalDrawer.restore(owner: owner, data: nil, sessions: [base + "-1", base])
   t.eq(old.tabs.map(\.title), ["Terminal 1", "Terminal 2"])
   let mixed = Data(#"{"tabs":[false,{"id":"\#(second.id)","title":"Kept","sessionName":"\#(second.sessionName)"}]}"#.utf8)
-  t.eq(TerminalDrawer.restore(thread: thread, data: mixed, sessions: live).tabs.first?.title, "Kept")
+  t.eq(TerminalDrawer.restore(owner: owner, data: mixed, sessions: live).tabs.first?.title, "Kept")
 }
 
 /// The attach command must not depend on how the shared tmux server was started: another

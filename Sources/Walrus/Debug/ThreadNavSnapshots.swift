@@ -356,18 +356,18 @@ enum ThreadNavSnapshots: SnapshotArea {
       model.hideMarkdownPanel()
       model.threadBecameVisible()
       check("read once back with the agents", !model[unread: chat.id] && model.watchedSessions == [chat.id])
-      // With the chat itself in focus the drawer's tab is read while it is open, else the
+      // With the chat itself in focus the panel's tab is read while it is open, else the
       // terminal beside it.
       model.cyclePane(by: 1)
       check("insert output reads the terminal beside the chat",
         model.selection == chat.id
           && terminal.map { model.terminalOutputSource(for: chat).session == ScratchWindows.sessionName($0) } == true)
       model.showTerminal = true
-      check("insert output reads the open drawer",
+      check("insert output reads the open panel",
         model.terminalOutputSource(for: chat).session == model.terminalSessionName(chat))
       model.showTerminal = false
       // A terminal not on screen beside the chat is never read: behind the zoomed chat, or
-      // behind the code. Then it falls back to the (closed) drawer's tab.
+      // behind the code. Then it falls back to the (closed) panel's tab.
       model.toggleZoom(chat.id)
       check("insert output skips a terminal behind the zoomed chat",
         model.terminalOutputSource(for: chat).session == model.terminalSessionName(chat))
@@ -497,7 +497,7 @@ enum ThreadNavSnapshots: SnapshotArea {
         ("Show Code", "m", [.command, .shift]),
         ("Toggle Files", "e", [.command, .shift]),
         ("All Threads", "k", [.command, .shift]),
-        ("Toggle Terminal Drawer", "j", [.command]),
+        ("Toggle Terminal Panel", "j", [.command]),
         ("Previous Prompt", String(UnicodeScalar(NSUpArrowFunctionKey)!), [.command, .control]),
         ("Filter Threads", "f", [.command, .shift]),
       ]

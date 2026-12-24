@@ -20,10 +20,10 @@ struct MarkdownDockHost<Content: View>: View {
         viewport: proxy.size.width, alone: dock?.alone ?? false, widthFraction: liveFraction ?? dock?.widthFraction,
         prose: dock?.isProse ?? false)
       let panes = root?.threadIDs ?? []
-      let switches = shown && placement.mode == .push && panes.count > 1
+      let headed = shown && placement.mode == .push
       ZStack(alignment: .topLeading) {
         VStack(spacing: 0) {
-          if switches { ChatSwitcher(panes: panes) }
+          if headed { ChatSwitcher(panes: panes) }
           content.frame(maxHeight: .infinity)
         }
         .frame(width: shown ? placement.workspaceWidth(in: proxy.size.width) : proxy.size.width,
@@ -32,7 +32,7 @@ struct MarkdownDockHost<Content: View>: View {
         // Behind an editor that fills the window it would still take clicks and VoiceOver.
         .allowsHitTesting(!(shown && placement.mode == .cover))
         .accessibilityHidden(shown && placement.mode == .cover)
-        .environment(\.workspaceCovered, shown && placement.mode == .cover)
+        .environment(\.workspaceCovered, shown && placement.mode == .cover || model.terminalFillsContent)
         if shown, let dock {
           MarkdownPanel(
             dock: dock, mode: placement.mode, width: placement.width, viewport: proxy.size.width,
@@ -48,7 +48,7 @@ struct MarkdownDockHost<Content: View>: View {
         guard alone, let dock else { return }
         DispatchQueue.main.async {
           // Still so: the chat may have been asked for again since.
-          guard model.codeHidesPanes, MarkdownPanelHitArea.paneHoldsKeyboard || MarkdownPanelHitArea.nothingHoldsKeyboard
+          guard model.codeHidesPanes, !model.terminalFillsContent, MarkdownPanelHitArea.paneHoldsKeyboard || MarkdownPanelHitArea.nothingHoldsKeyboard
           else { return }
           dock.takeKeyboard()
         }
@@ -70,84 +70,8 @@ private struct WorkspaceCoveredKey: EnvironmentKey {
   static let defaultValue = false
 }
 
-/// Above the chat in Code view: the split's other panes, one click away, with their status, so
-/// an agent that finishes or needs an answer still shows while you are in the code.
-private struct ChatSwitcher: View {
-  @Environment(AppModel.self) private var model
-  let panes: [UUID]
-  static let height: CGFloat = 29
-
-  var body: some View {
-    VStack(spacing: 0) {
-      ScrollViewReader { scroller in
-        ScrollView(.horizontal) {
-          HStack(spacing: 2) {
-            ForEach(panes, id: \.self) { id in
-              ChatSwitcherTab(id: id, active: model[selected: id], showsTitle: panes.count <= 2 || model[selected: id]).id(id)
-            }
-          }
-          .padding(.horizontal, 6)
-        }
-        .scrollIndicators(.never)
-        .onChange(of: model.workspace.active, initial: true) { _, id in if let id { scroller.scrollTo(id) } }
-      }
-      .frame(height: Self.height - 1)
-      .background(Theme.sidebar)
-      Hairline()
-    }
-  }
-}
-
-private struct ChatSwitcherTab: View {
-  @Environment(AppModel.self) private var model
-  let id: UUID
-  let active: Bool
-  let showsTitle: Bool
-  @State private var hovered = false
-
-  var body: some View {
-    let thread = model.threadInfo(for: id)
-    let title = thread?.title ?? ScratchStore.shared.entry(id)?.title
-      ?? model.browsers.page(pane: id).map { "Browser · \($0.thread.title)" } ?? "Pane"
-    let status = model.existingSession(id)?.status ?? .idle
-    let unread = !active && model[unread: id]
-    Button { model.focusPane(id) } label: {
-      HStack(spacing: 5) {
-        if let thread {
-          ChatLogo(thread: thread, size: 11).frame(width: 13, height: 13)
-          StatusDot(status: status)
-        } else {
-          Image(systemName: ScratchStore.shared.entry(id)?.item.isTerminal == true ? "terminal" : "globe")
-            .font(.system(size: 10)).foregroundStyle(Theme.textMuted).frame(width: 13)
-        }
-        if showsTitle {
-          Text(title)
-            .font(Theme.ui(11.5, active ? .semibold : .medium))
-            .foregroundStyle(active ? Theme.text : Theme.textDim)
-            .lineLimit(1).truncationMode(.tail)
-            .frame(maxWidth: 210, alignment: .leading)
-            .fixedSize()
-        }
-        if unread { Circle().fill(Theme.accent).frame(width: 5, height: 5) }
-      }
-      .padding(.horizontal, 7)
-      .frame(height: 22)
-      .background(active ? Theme.bg : hovered ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(active ? Theme.border : .clear, lineWidth: 1))
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .layoutPriority(active ? 1 : 0)
-    .onHover { hovered = $0 }
-    .help(active ? title : "Show “\(title)” beside the code (⌥⌘→ steps through them)")
-    .accessibilityLabel(unread ? "\(title), unread" : title)
-    .accessibilityValue(status == .needsInput ? "Waiting for you" : status == .working ? "Working" : status == .error ? "Error" : "")
-    .accessibilityAddTraits(active ? .isSelected : [])
-  }
-}
-
-/// The editor panel: tabs, the Preview / Split / Code switch (code files have only the
-/// editor), Save, and the document; or on the Changes tab, the checkout's changes.
+/// The editor panel: its panes, or in too small an area the one in use, and the edge it shares
+/// with the chat.
 struct MarkdownPanel: View {
   @Environment(AppModel.self) private var model
   let dock: MarkdownDock
@@ -157,22 +81,8 @@ struct MarkdownPanel: View {
   @Binding var liveFraction: Double?
 
   var body: some View {
-    let changes = model.changesThread(in: dock)
-    let handle = mode == .push ? PanelResizeHandle.width : 0
     HStack(spacing: 0) {
-      VStack(spacing: 0) {
-        MarkdownTabBar(dock: dock, showsChanges: changes != nil)
-        if let changes {
-          DiffPanel(model: model.changes(in: changes.cwd), threadID: changes.thread)
-            .id(changes.cwd)
-        } else if let doc = dock.selected {
-          MarkdownDocumentPane(doc: doc, dock: dock, width: width - handle)
-            .id(doc.id)
-        } else {
-          EditorEmptyState()
-        }
-      }
-      .themedSurface(.content)
+      EditorPanesView(dock: dock, handle: mode == .push ? PanelResizeHandle.width : 0).themedSurface(.content)
       // The chat's leading edge, so it asks for the chat's width; the editor's share is saved.
       if mode == .push {
         PanelResizeHandle(label: "Resize chat", panelWidth: viewport - width) { asked in
@@ -186,57 +96,75 @@ struct MarkdownPanel: View {
       }
     }
     .background(Theme.bg)
-    .background { MarkdownPanelFocus(dock: dock, editorAnswers: changes == nil && dock.selected?.showsCodeEditor == true, handle: handle, covered: model.columnPeek) }
-    // The document's editor just went, with the keyboard if it had it.
-    .onChange(of: changes != nil) { _, shown in if shown, dock.focused { dock.focusRequests += 1 } }
   }
 }
 
-/// Code view with no file open.
-private struct EditorEmptyState: View {
+/// A pane with no file open.
+struct EditorEmptyState: View {
   @Environment(AppModel.self) private var model
 
   var body: some View {
     VStack(spacing: 12) {
       Image(systemName: "curlybraces").font(.system(size: 26, weight: .light)).foregroundStyle(Theme.textFaint)
       Text("Pick a file to read or edit").font(Theme.ui(13, .medium)).foregroundStyle(Theme.textDim)
-      HStack(spacing: 8) {
-        if model.workPlace != nil {
-          Button("Go to File…") { model.paletteScope = .files }.help("⌘P")
-          Button("Browse Files") { model.showFiles() }.help("⇧⌘E")
-          Button("Review Changes") { model.openInspector(.diff) }.help("⇧⌘D")
-        } else {
-          Button("Open File…") { model.choosePanelDocuments(contentTypes: [.item]) }
-          Button("New Markdown File") { model.newMarkdown() }
-        }
+      // Under each other in a narrow pane.
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) { actions }.fixedSize()
+        VStack(spacing: 8) { actions }
       }
       .controlSize(.small)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(Theme.bg)
   }
+
+  @ViewBuilder private var actions: some View {
+    // The palette and the side panel list a chat's checkout; without a chat there is none.
+    if model.workPlace != nil {
+      Button("Go to File…") { model.paletteScope = .files }.help("⌘P")
+      Button("Browse Files") { model.showFiles() }.help("⇧⌘E")
+      Button("Review Changes") { model.openInspector(.diff) }.help("⇧⌘D")
+    } else {
+      Button("Open File…") { model.choosePanelDocuments(contentTypes: [.item]) }
+      Button("New Markdown File") { model.newMarkdown() }
+    }
+  }
 }
 
 // MARK: - Tabs
 
-private struct MarkdownTabBar: View {
+/// One pane's tabs, with its buttons. Maximizing, which is for the whole editor, is on
+/// the bar at the top right only.
+struct MarkdownTabBar: View {
   @Environment(AppModel.self) private var model
   @Environment(ChromeGitMonitor.self) private var git: ChromeGitMonitor?
   let dock: MarkdownDock
-  let showsChanges: Bool
+  let pane: EditorPanes.Pane
+  let width: CGFloat
+  /// The one pane there is room for: the others are a click away at the start of the bar.
+  let alone: Bool
+  let drop: DragPreview<PaneDropZone>
   @State private var tabsWidth: CGFloat = 0
 
   static let height: CGFloat = 29
 
   var body: some View {
-    let docs = dock.docs
-    let titles = EditorTabTitle.titles(docs.map { $0.url?.path ?? $0.title })
+    let docs = pane.tabs.compactMap(dock.doc)
+    // Told apart from the files of every pane: two named alike are often why there are two.
+    let names = Dictionary(
+      zip(dock.docs.map(\.id), EditorTabTitle.titles(dock.docs.map { $0.url?.path ?? $0.title })), uniquingKeysWith: { a, _ in a })
+    let inUse = dock.panes.focused == pane.id
+    let showsChanges = dock.panes.changesPane == pane.id && model.workPlace != nil
+    // First in the first pane, and in the pane that has them on show.
+    let hasChanges = dock.panes.ids.first == pane.id || showsChanges || alone
     VStack(spacing: 0) {
       HStack(spacing: 4) {
-        if let thread = model.workPlace {
+        if alone, dock.panes.count > 1 { EditorPaneNumbers(dock: dock).padding(.leading, 6) }
+        if hasChanges, let thread = model.workPlace {
           // Outside the scrolling tabs, so it is always in the same place. The count is the
           // window's own git poll; before that has an answer there is none.
           ChangesTab(count: git?.cwd == thread.cwd ? git?.summary?.changed ?? 0 : 0, selected: showsChanges) {
+            dock.focusPane(pane.id)
             dock.showsChanges = true
           }
           .padding(.leading, 6)
@@ -245,8 +173,10 @@ private struct MarkdownTabBar: View {
         ScrollViewReader { scroller in
           ScrollView(.horizontal) {
             HStack(spacing: 2) {
-              ForEach(Array(zip(docs, titles)), id: \.0.id) { doc, title in
-                MarkdownTab(doc: doc, dock: dock, title: title, selected: !showsChanges && doc.id == dock.selected?.id).id(doc.id)
+              ForEach(docs) { doc in
+                MarkdownTab(
+                  doc: doc, dock: dock, pane: pane.id, title: names[doc.id] ?? doc.title,
+                  selected: !showsChanges && doc.id == pane.selected, inUse: inUse, drop: drop).id(doc.id)
               }
               // What the tabs leave free, as wide as the bar has room for.
               Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -254,25 +184,25 @@ private struct MarkdownTabBar: View {
                 .onTapGesture(count: 2) { model.toggleMaximizedEditor() }
                 .accessibilityHidden(true)
             }
-            .padding(.horizontal, model.workPlace == nil ? 6 : 0)
+            .padding(.horizontal, hasChanges && model.workPlace != nil ? 0 : 6)
             .frame(minWidth: tabsWidth)
           }
           .scrollIndicators(.never)
           .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { tabsWidth = $0 }
           // The tab you are in is never the one cut off.
-          .onChange(of: dock.selected?.id, initial: true) { _, id in
+          .onChange(of: pane.selected, initial: true) { _, id in
             if let id { DispatchQueue.main.async { scroller.scrollTo(id) } }
           }
-          .onChange(of: docs.count) { if let id = dock.selected?.id { scroller.scrollTo(id) } }
+          .onChange(of: docs.count) { if let id = pane.selected { scroller.scrollTo(id) } }
         }
         openMenu
-        // Leaving a maximized editor is always spelled out: everything else is off screen.
-        if dock.maximized {
+        if width >= 300 { splitMenu }
+        if !alone, dock.panes.topTrailing != pane.id {
+          Color.clear.frame(width: 1)
+        } else if dock.maximized {
+          // Leaving a maximized editor is always spelled out: everything else is off screen.
           restoreButton.padding(.trailing, 6)
         } else {
-          barButton("sidebar.right", help: dock.expanded ? "Show Chat" : "Hide Chat") {
-            model.toggleChatBesideEditor()
-          }
           barButton("arrow.up.left.and.arrow.down.right", help: "Maximize Editor", keys: "⇧⌘↩") {
             model.toggleMaximizedEditor()
           }
@@ -282,7 +212,7 @@ private struct MarkdownTabBar: View {
       .frame(height: Self.height - 1)
       .background(Theme.sidebar)
       .overlay(alignment: .top) {
-        if dock.focused { Rectangle().fill(Theme.accent).frame(height: 2) }
+        if dock.focused, inUse { Rectangle().fill(Theme.accent).frame(height: 2) }
       }
       Hairline()
     }
@@ -308,8 +238,18 @@ private struct MarkdownTabBar: View {
 
   private var openMenu: some View {
     Menu {
-      Button("Go to File… (⌘P)") { model.paletteScope = .files }.disabled(model.workPlace == nil)
-      Button("New Markdown File") { model.newMarkdown() }
+      Button("Go to File… (⌘P)") {
+        dock.focusPane(pane.id)
+        model.paletteScope = .files
+      }.disabled(model.workPlace == nil)
+      Button("New Markdown File") {
+        dock.focusPane(pane.id)
+        model.newMarkdown()
+      }
+      if width < 300 {
+        Divider()
+        EditorPaneCommands(dock: dock, pane: pane.id)
+      }
     } label: {
       Image(systemName: "plus")
         .font(.system(size: 10.5, weight: .semibold))
@@ -322,6 +262,21 @@ private struct MarkdownTabBar: View {
     .fixedSize()
     .help("Open or make a file")
     .accessibilityLabel("Open or make a file")
+  }
+
+  private var splitMenu: some View {
+    Menu { EditorPaneCommands(dock: dock, pane: pane.id) } label: {
+      Image(systemName: "rectangle.split.2x1")
+        .font(.system(size: 10.5, weight: .semibold))
+        .foregroundStyle(Theme.textMuted)
+        .frame(width: 22, height: 20)
+        .contentShape(Rectangle())
+    }
+    .menuStyle(.button).buttonStyle(.plain)
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .help("Split the editor (⌘\\)")
+    .accessibilityLabel("Split the editor")
   }
 
   private func barButton(
@@ -379,9 +334,13 @@ private struct MarkdownTab: View {
   @Environment(AppModel.self) private var model
   let doc: MarkdownDocument
   let dock: MarkdownDock
+  let pane: UUID
   /// The file name, with a folder when another tab has the same one.
   let title: String
   let selected: Bool
+  /// In the pane that has the user's attention; the colors of the others are quieter.
+  let inUse: Bool
+  let drop: DragPreview<PaneDropZone>
   @State private var hovered = false
   @State private var closeHovered = false
 
@@ -397,7 +356,7 @@ private struct MarkdownTab: View {
           MarkdownGlyph().frame(width: 13, height: 8)
         }
       }
-      .foregroundStyle(selected ? Theme.accent : Theme.textMuted)
+      .foregroundStyle(selected && inUse ? Theme.accent : Theme.textMuted)
       Text(title)
         .font(Theme.ui(11.5, selected ? .semibold : .medium))
         .foregroundStyle(selected ? Theme.text : Theme.textDim)
@@ -409,7 +368,7 @@ private struct MarkdownTab: View {
         if doc.isDirty && !hovered {
           Circle().fill(Theme.textDim).frame(width: 6, height: 6)
         } else {
-          Button { model.closeMarkdown(doc, in: dock) } label: {
+          Button { model.closeMarkdown(doc, in: dock, pane: pane) } label: {
             Image(systemName: "xmark")
               .font(.system(size: 8, weight: .bold))
               .foregroundStyle(closeHovered ? Theme.text : Theme.textMuted)
@@ -435,13 +394,16 @@ private struct MarkdownTab: View {
       RoundedRectangle(cornerRadius: Theme.radius)
         .stroke(selected ? Theme.border : .clear, lineWidth: 1))
     .contentShape(Rectangle())
-    .onTapGesture { dock.selectedID = doc.id }
+    .onTapGesture { dock.select(doc.id, in: pane) }
+    .modifier(EditorTabDragSource(tab: doc.id, pane: pane, title: title, drop: drop))
     .onHover { hovered = $0 }
     .help(doc.url.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "Not saved yet")
     .contextMenu {
-      Button("Close") { model.closeMarkdown(doc, in: dock) }
-      Button("Close Other Tabs") { model.closeOtherMarkdown(than: doc, in: dock) }
-        .disabled(dock.docs.count < 2)
+      Button("Close") { model.closeMarkdown(doc, in: dock, pane: pane) }
+      Button("Close Other Tabs") { model.closeOtherMarkdown(than: doc, in: dock, pane: pane) }
+        .disabled((dock.panes.pane(pane)?.tabs.count ?? 0) < 2)
+      Divider()
+      EditorTabPaneMenu(dock: dock, tab: doc.id, pane: pane)
       if let url = doc.url {
         Divider()
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
@@ -453,17 +415,22 @@ private struct MarkdownTab: View {
 
 // MARK: - Document
 
-private struct MarkdownDocumentPane: View {
+struct MarkdownDocumentPane: View {
   @Environment(AppModel.self) private var model
   @Bindable var doc: MarkdownDocument
   let dock: MarkdownDock
+  let pane: UUID
   let width: CGFloat
   /// The preview trails typing slightly so long documents stay responsive.
   @State private var previewText: String
 
-  init(doc: MarkdownDocument, dock: MarkdownDock, width: CGFloat) {
+  /// This pane has the user's attention: its shortcuts answer, and its editor gets the keyboard.
+  private var inUse: Bool { dock.focused && dock.panes.focused == pane }
+
+  init(doc: MarkdownDocument, dock: MarkdownDock, pane: UUID, width: CGFloat) {
     self.doc = doc
     self.dock = dock
+    self.pane = pane
     self.width = width
     _previewText = State(initialValue: doc.text)
   }
@@ -493,7 +460,7 @@ private struct MarkdownDocumentPane: View {
     }
     .background {
       // ⌘S and friends belong to the panel while the user is working in it.
-      if dock.focused {
+      if inUse {
         Group {
           if doc.canSave {
             Button("Save") { save() }.keyboardShortcut("s", modifiers: .command)
@@ -510,11 +477,11 @@ private struct MarkdownDocumentPane: View {
 
   /// The user is in the panel, with nothing over it that has the keyboard.
   private func takesKeyboard() -> Bool {
-    dock.focused && !model.columnPeek && !model.showPalette && model.mainWindow?.attachedSheet == nil
+    inUse && !model.columnPeek && !model.terminalFillsContent && !model.showPalette && model.mainWindow?.attachedSheet == nil
   }
 
   private func save() {
-    MarkdownPanelActions.save(doc, in: model.mainWindow)
+    MarkdownPanelActions.save(doc, in: model.mainWindow, tidy: true)
   }
 
   private func saveAs() {
@@ -538,6 +505,10 @@ private struct MarkdownDocumentPane: View {
     } else if !doc.loaded {
       // Read off the main thread; typing before it arrives would be overwritten.
       ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else if doc.isMedia || doc.isSVG && doc.mode == .preview, !dock.panes.leads(pane, for: doc.id) {
+      // One drawing, with its page and zoom: it is where the user is.
+      Text("Shown in the other pane. Click to have it here.").font(Theme.ui(12.5)).foregroundStyle(Theme.textMuted)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else if doc.isMedia {
       if let media = doc.media {
         MediaViewerView(viewer: media, wantsKeyboard: takesKeyboard)
@@ -547,14 +518,15 @@ private struct MarkdownDocumentPane: View {
     } else if doc.isSVG, doc.mode == .preview {
       SVGPreview(doc: doc, wantsKeyboard: takesKeyboard)
     } else if doc.isCode {
-      CodeEditorPane(doc: doc, dock: dock, width: width)
+      CodeEditorPane(doc: doc, dock: dock, pane: pane, width: width)
     } else {
       HSplitView {
         if doc.mode != .preview {
           PlainTextEditor(
-            text: $doc.text, reloads: doc.reloads, focus: dock.focused,
+            text: $doc.text, reloads: doc.reloads, focus: inUse,
             csvRevision: doc.isCSV ? doc.textRevision : nil,
-            markdownStyling: !doc.isCSV, lineJump: doc.lineJump)
+            markdownStyling: !doc.isCSV, lineJump: doc.lineJump, followsJumps: dock.panes.leads(pane, for: doc.id),
+            focusRequests: dock.focusRequests, settings: model.config.editor, onZoom: { model.zoomEditor($0) })
             .id(doc.isCSV)
             .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -569,8 +541,7 @@ private struct MarkdownDocumentPane: View {
   @ViewBuilder private var preview: some View {
     if doc.isCSV, let url = doc.url {
       CSVDocumentPreview(text: doc.text, revision: doc.textRevision, path: url.path, project: model.newThreadTarget,
-                         threadID: doc.discussionThread ?? model.selectedThread?.id ?? model.companionOwner?.id,
-                         hasUnsavedEdits: doc.isDirty,
+                         threadID: nil, document: doc, hasUnsavedEdits: doc.isDirty,
                          onDiscuss: { doc.discussionThread = $0 })
     } else if previewText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       VStack(spacing: 10) {
@@ -828,36 +799,43 @@ extension EditorMode {
 
 // MARK: - Focus
 
-/// Tracks whether the user is working in the panel: a click inside focuses it, a click
-/// elsewhere in the window doesn't. Also lets workspace panes ignore clicks that land on
-/// the panel above them (`MarkdownPanelHitArea`).
-private struct MarkdownPanelFocus: NSViewRepresentable {
+/// Tracks whether the user is working in the panel, and in which of its panes: a click inside
+/// focuses the pane it lands in, a click elsewhere in the window doesn't. Also lets workspace
+/// panes ignore clicks that land on the panel above them (`MarkdownPanelHitArea`).
+struct MarkdownPanelFocus: NSViewRepresentable {
+  /// A pane on screen, in the panel's own coordinates from its top left.
+  struct Area: Equatable {
+    var pane: UUID
+    var frame: CGRect
+    /// The file whose code editor it shows, if it does. That answers focus requests itself.
+    var editor: UUID?
+  }
+
   let dock: MarkdownDock
-  /// A code editor is on screen, and answers focus requests itself.
-  let editorAnswers: Bool
-  /// The width of the resize handle along the panel's right edge.
-  let handle: CGFloat
+  let areas: [Area]
   /// The left column lies over the panel (`columnPeek`) and gets the clicks.
   let covered: Bool
 
   func makeNSView(context: Context) -> FocusView { FocusView() }
   func updateNSView(_ view: FocusView, context: Context) {
     view.dock = dock
-    view.editorAnswers = editorAnswers
-    view.handle = handle
+    view.areas = areas
     view.covered = covered
     view.takeFocus(dock.focusRequests)
   }
 
   final class FocusView: NSView {
     weak var dock: MarkdownDock?
-    var editorAnswers = false
-    var handle: CGFloat = 0
+    var areas: [Area] = []
     var covered = false
     private var monitor: Any?
     private var focusRequests = 0
 
+    override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+
+    /// The pane in use.
+    private var current: Area? { areas.first { $0.pane == dock?.panes.focused } }
 
     /// Move keyboard focus off a covered composer or terminal into the panel. A Code or
     /// Split view's editor focuses itself when it appears, so this leaves it be.
@@ -867,34 +845,37 @@ private struct MarkdownPanelFocus: NSViewRepresentable {
       DispatchQueue.main.async { [weak self] in
         // The code editor answers these requests itself; anything else, or nothing at all, is
         // held here, so the keyboard never stays in a chat that is out of sight.
-        guard let self, self.dock?.isShown == true, !self.editorAnswers else { return }
+        guard let self, let dock = self.dock, dock.isShown, self.current?.editor == nil else { return }
+        // Asked for a chat in the meantime, beside the editor: it has the keyboard now.
+        guard dock.focused || dock.alone else { return }
         self.claimFocus()
       }
     }
 
-    /// Make this the first responder unless something in the panel already is.
+    /// Make this the first responder unless something in the pane in use already is.
     private func claimFocus() {
-      guard let window else { return }
+      guard let window, !TerminalPanelMarker.covers(self) else { return }
       // A picture or PDF scrolls and zooms from the keyboard, so it is given it rather than this.
       if let dock, !dock.showsChanges, let viewer = dock.selected?.shownViewer, viewer.view.window === window {
         let held = window.firstResponder as? NSView
-        if held == nil || held === self || !responderInside(held) { viewer.takeKeyboard() }
+        if held == nil || held === self || !responderInside(held, current?.frame) { viewer.takeKeyboard() }
         return
       }
-      guard !responderInside(window.firstResponder) else { return }
+      guard !responderInside(window.firstResponder, current?.frame) else { return }
       window.makeFirstResponder(self)
     }
 
-    /// Whether `responder` is a view within the panel's area (this view only spans it as a
-    /// background, so the panel's own views aren't its descendants).
-    fileprivate func responderInside(_ responder: NSResponder?) -> Bool {
+    /// Whether `responder` is a view within the panel's area, or `part` of it (this view only
+    /// spans it as a background, so the panel's own views aren't its descendants).
+    fileprivate func responderInside(_ responder: NSResponder?, _ part: CGRect? = nil) -> Bool {
       guard let view = responder as? NSView, view.window === window else { return false }
       if view === self { return true }
       // Panes lie under an editor that fills the window, so where they are says nothing.
       if MarkdownPanelHitArea.isPane(view) { return false }
       // A file's editor on its way out: SwiftUI takes it away a moment after its tab is left.
-      if view is CodeTextView, !editorAnswers { return false }
-      let mine = convert(bounds, to: nil)
+      if let code = view as? CodeTextView,
+        !areas.contains(where: { $0.pane == code.host?.pane && $0.editor == code.host?.doc?.id }) { return false }
+      let mine = convert(part ?? bounds, to: nil)
       let theirs = view.convert(view.visibleBounds, to: nil)
       return !theirs.isEmpty && mine.contains(CGPoint(x: theirs.midX, y: theirs.midY))
     }
@@ -908,16 +889,25 @@ private struct MarkdownPanelFocus: NSViewRepresentable {
       takeFocus(dock?.focusRequests ?? 0)
       monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
         guard let self, !self.covered, event.window === self.window, let dock = self.dock else { return event }
-        let inside = self.contains(event)
-        // Resizing moves the keyboard neither into the editor nor out of it.
-        if inside, self.convert(event.locationInWindow, from: nil).x >= self.bounds.maxX - self.handle { return event }
-        if dock.focused != inside { dock.focused = inside }
-        if inside {
-          // A click on the tab bar, toolbar or preview doesn't move the keyboard; don't
-          // leave it in a composer the panel covers. (After the click, which may have
-          // focused the editor itself.)
-          DispatchQueue.main.async { [weak self] in
-            if self?.dock?.focused == true { self?.claimFocus() }
+        guard self.contains(event) else {
+          if dock.focused { dock.focused = false }
+          return event
+        }
+        // Resizing (the chat's edge, or one between panes) moves the keyboard neither into the
+        // editor nor out of it.
+        let point = self.convert(event.locationInWindow, from: nil)
+        guard let area = self.areas.first(where: { $0.frame.contains(point) }) else { return event }
+        if !dock.focused { dock.focused = true }
+        dock.focusPane(area.pane)
+        // A click on the tab bar, toolbar or preview doesn't move the keyboard; don't leave it
+        // in a composer the panel covers, or in another pane. (After the click, which may have
+        // focused the editor itself, closed the pane or picked another tab.)
+        DispatchQueue.main.async { [weak self] in
+          guard let self, let dock = self.dock, dock.focused, let current = self.current else { return }
+          if current.editor == nil {
+            self.claimFocus()
+          } else if !self.responderInside(self.window?.firstResponder, current.frame) {
+            dock.focusRequests += 1
           }
         }
         return event
@@ -956,13 +946,13 @@ enum MarkdownPanelHitArea {
 
   static var paneHoldsKeyboard: Bool {
     guard let responder = view?.window?.firstResponder as? NSView else { return false }
-    return isPane(responder)
+    return isPane(responder) && !TerminalPanelMarker.hasKeyboard
   }
 
   static var nothingHoldsKeyboard: Bool { view?.window.map { $0.firstResponder === $0 } ?? false }
   static var keyboardIsInside: Bool { view?.window.map(holdsKeyboard) ?? false }
 
-  /// The keyboard is in the chat beside the editor: its message box, terminal or drawer, or
+  /// The keyboard is in the chat beside the editor: its message box or terminal, or
   /// anything else in the column right of the panel (selected text, a find field). Only
   /// meaningful while that chat is on screen; one the editor covers lies under it.
   static var chatHoldsKeyboard: Bool {
@@ -974,7 +964,7 @@ enum MarkdownPanelHitArea {
 
   /// The keyboard is really in the panel: it is on screen in `window` and that window's first
   /// responder lies within it. `MarkdownDock.focused` alone can be stale (a board unmounted the
-  /// panel, or a drawer or new terminal took the keys without a click), and ⌘W must not close
+  /// panel, or a terminal took the keys without a click), and ⌘W must not close
   /// a document the user isn't in.
   @MainActor static func holdsKeyboard(in window: NSWindow) -> Bool {
     guard let view, view.window === window, !view.isHiddenOrHasHiddenAncestor else { return false }

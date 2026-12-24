@@ -4,250 +4,217 @@ import WalrusCore
 
 typealias TerminalTabItem = TerminalDrawer.Tab
 
+/// What the terminal panel shows: an owner's tabs, and the folder their shells start in.
+struct TerminalPlace: Hashable, Identifiable {
+  let owner: TerminalOwner
+  let cwd: String
+  var id: TerminalOwner { owner }
+
+  init(owner: TerminalOwner, cwd: String) {
+    self.owner = owner
+    self.cwd = cwd
+  }
+
+  init(_ thread: ThreadInfo) { self.init(owner: .thread(thread.id), cwd: thread.cwd) }
+
+  var thread: UUID? { if case .thread(let id) = owner { id } else { nil } }
+}
+
+/// A panel can follow a different chat while tmux is answering. Only the
+/// current lookup for that owner may mount panes or replace its saved tabs.
 @MainActor
 @Observable
 final class TerminalTabStore {
-  static let shared = TerminalTabStore()
-  private var drawers: [UUID: TerminalDrawer] = [:]
-  private let directory = Snapshots.isIsolatedRun ? nil : Paths.supportDir.appendingPathComponent("terminal-tabs")
+  static let shared = TerminalTabStore(directory: Snapshots.isIsolatedRun ? nil : Paths.supportDir.appendingPathComponent("terminal-tabs"))
+  private let directory: URL?
   private let writes = DispatchQueue(label: "walrus.terminal-tabs", qos: .utility)
-
+  private var drawers: [TerminalOwner: TerminalDrawer] = [:]
   private(set) var restores = TerminalDrawer.Restores()
+  @ObservationIgnored private(set) var lookups: [TerminalOwner: Task<Bool, Never>] = [:]
+  private(set) var mounted: [TerminalPlace] = []
+  static let mountedLimit = 6
 
-  func requestRestore(_ id: UUID, addingTab: Bool = false) {
-    guard drawers[id] == nil else { return }
-    restores.begin(id, addingTab: addingTab)
-  }
+  init(directory: URL?) { self.directory = directory }
 
-  func cancelRestore(_ id: UUID) { restores.cancel(id) }
+  func ready(_ owner: TerminalOwner) -> Bool { drawers[owner] != nil }
 
-  /// Wait for the private socket before mounting any panes. Otherwise a default
-  /// pane could recreate a first tab that the user closed before quitting.
-  func prepare(_ request: TerminalDrawer.Restores.Request, model: AppModel) async {
-    let id = request.thread
-    guard restores.pending[id] == request, !model.worktreeUnavailable(id) else { return }
-    let result: TerminalDrawer?
-    if let file = directory?.appendingPathComponent(id.uuidString + ".json") {
-      result = await Task.detached { [writes] in
-        // A previous checkout's deletion must finish before the new one reads.
-        let data = writes.sync { try? Data(contentsOf: file) }
+  /// Open, the panel following a chat, and Run all share one lookup.
+  func prepare(_ place: TerminalPlace, model: AppModel, addingTab: Bool = false) {
+    let owner = place.owner
+    guard model.terminalUnavailable(place) == nil else { return }
+    if ready(owner) {
+      if addingTab { addTab(for: place) }
+      return
+    }
+    guard addingTab || restores.pending[owner] == nil && !restores.failed.contains(owner) else { return }
+    let request = begin(owner, addingTab: addingTab)
+    guard TerminalCache.startsShells else {
+      finish(request, drawer: request.restore(data: nil, sessions: []))
+      return
+    }
+    let file = directory?.appendingPathComponent(owner.fileName)
+    lookups[owner] = Task { [weak model, writes] in
+      let result = await Task.detached {
+        let data = writes.sync { file.flatMap { try? Data(contentsOf: $0) } }
         return request.restore(data: data, sessions: Tmux.checkedSessions())
       }.value
-    } else {
-      result = request.restore(data: nil, sessions: [])
+      guard !Task.isCancelled, restores.pending[owner] == request else { return false }
+      guard let model, model.showTerminal, model.terminalPlace == place, model.terminalUnavailable(place) == nil,
+        place.thread.map(model.isAvailable) ?? true else {
+        cancelRestore(owner)
+        return false
+      }
+      finish(request, drawer: result)
+      if ready(owner) { TerminalCache.shared.restored(owner, active: activeTab(for: place).sessionName) }
+      return ready(owner)
     }
-    guard !Task.isCancelled, model.isAvailable(id), !model.worktreeUnavailable(id) else { return }
-    finish(request, drawer: result)
+  }
+
+  func begin(_ owner: TerminalOwner, addingTab: Bool = false) -> TerminalDrawer.Restores.Request {
+    lookups.removeValue(forKey: owner)?.cancel()
+    return restores.begin(owner, addingTab: addingTab)
   }
 
   func finish(_ request: TerminalDrawer.Restores.Request, drawer: TerminalDrawer?) {
+    guard restores.pending[request.owner] == request else { return }
+    lookups[request.owner] = nil
     guard let drawer = restores.finish(request, drawer: drawer) else { return }
-    drawers[request.thread] = drawer
-    save(request.thread)
+    drawers[request.owner] = drawer
+    save(request.owner)
   }
 
-  private func save(_ id: UUID) {
-    guard let directory, let drawer = drawers[id] else { return }
+  func cancelRestore(_ owner: TerminalOwner) {
+    lookups.removeValue(forKey: owner)?.cancel()
+    restores.cancel(owner)
+  }
+
+  func cancelRestores(in root: String, threads: Set<UUID>) {
+    for owner in restores.pending.keys {
+      switch owner {
+      case .thread(let id) where threads.contains(id): cancelRestore(owner)
+      case .folder(let path) where Git.path(path, isInside: root): cancelRestore(owner)
+      default: break
+      }
+    }
+  }
+
+  private func save(_ owner: TerminalOwner) {
+    guard let directory, let drawer = drawers[owner] else { return }
     writes.async {
-      let file = directory.appendingPathComponent(id.uuidString + ".json")
       try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-      try? JSONEncoder().encode(drawer).write(to: file, options: .atomic)
+      try? JSONEncoder().encode(drawer).write(to: directory.appendingPathComponent(owner.fileName), options: .atomic)
     }
   }
 
   func flush() { writes.sync {} }
 
-  func ready(_ id: UUID) -> Bool { drawers[id] != nil }
+  func tabs(for place: TerminalPlace) -> [TerminalTabItem] { drawers[place.owner]?.tabs ?? [] }
 
-  func tabs(for thread: ThreadInfo, model: AppModel) -> [TerminalTabItem] {
-    drawers[thread.id]?.tabs ?? TerminalDrawer(thread: thread.id).tabs
+  /// Output requests can address the setup shell before the panel has ever opened.
+  /// The panel itself only attaches to restored tabs.
+  func activeTab(for place: TerminalPlace) -> TerminalTabItem {
+    let drawer = drawers[place.owner] ?? TerminalDrawer(owner: place.owner)
+    return drawer.tabs.first { $0.id == drawer.active } ?? drawer.tabs[0]
   }
 
-  func activeID(for thread: ThreadInfo, model: AppModel) -> UUID {
-    drawers[thread.id]?.active ?? thread.id
-  }
-
-  func select(_ tabID: UUID, for thread: ThreadInfo, model: AppModel) {
-    guard drawers[thread.id]?.tabs.contains(where: { $0.id == tabID }) == true else { return }
-    drawers[thread.id]?.active = tabID
-    save(thread.id)
+  func select(_ tab: UUID, for place: TerminalPlace) {
+    guard tabs(for: place).contains(where: { $0.id == tab }) else { return }
+    drawers[place.owner]?.active = tab
+    save(place.owner)
   }
 
   @discardableResult
-  func addTab(for thread: ThreadInfo, model: AppModel) -> TerminalTabItem? {
-    let id = thread.id
-    guard !model.worktreeUnavailable(id) else { return nil }
-    guard let item = drawers[id]?.add(thread: id) else {
-      // The palette can ask for a tab before the drawer has ever been shown.
-      requestRestore(id, addingTab: true)
-      return nil
-    }
-    save(id)
-    return item
+  func addTab(for place: TerminalPlace) -> TerminalTabItem? {
+    guard let tab = drawers[place.owner]?.add(owner: place.owner) else { return nil }
+    save(place.owner)
+    return tab
   }
 
-  func closeTab(_ tab: TerminalTabItem, for thread: ThreadInfo, model: AppModel) {
-    guard var drawer = drawers[thread.id], drawer.tabs.count > 1 else {
-      model.showTerminal = false
-      return
-    }
-    drawer.tabs.removeAll { $0.id == tab.id }
-    if drawer.active == tab.id { drawer.active = drawer.tabs.last!.id }
-    drawers[thread.id] = drawer
-    save(thread.id)
-    guard !Snapshots.isIsolatedRun else { return }
-    TerminalCache.shared.remove(tab.sessionName)
-    Task.detached { Tmux.kill(tab.sessionName) }
+  /// The last tab stays. Closing it hides the panel instead.
+  func closeTab(_ tab: TerminalTabItem, for place: TerminalPlace) {
+    guard var drawer = drawers[place.owner], drawer.tabs.count > 1,
+      let index = drawer.tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+    let name = drawer.tabs.remove(at: index).sessionName
+    if drawer.active == tab.id { drawer.active = drawer.tabs[min(index, drawer.tabs.count - 1)].id }
+    drawers[place.owner] = drawer
+    save(place.owner)
+    guard TerminalCache.startsShells else { return }
+    TerminalCache.shared.remove(name)
+    Task.detached { Tmux.kill(name) }
   }
 
-  func rename(_ tabID: UUID, to title: String, for thread: ThreadInfo, model: AppModel) {
+  func rename(_ tab: UUID, to title: String, for place: TerminalPlace) {
     let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, let i = drawers[thread.id]?.tabs.firstIndex(where: { $0.id == tabID }) else { return }
-    drawers[thread.id]?.tabs[i].title = trimmed
-    save(thread.id)
+    guard !trimmed.isEmpty, let i = tabs(for: place).firstIndex(where: { $0.id == tab }),
+      tabs(for: place)[i].displayTitle != trimmed else { return }
+    drawers[place.owner]?.tabs[i].title = trimmed
+    save(place.owner)
   }
 
-  func sessionNames(for threadID: UUID) -> [String] {
-    drawers[threadID]?.tabs.map(\.sessionName) ?? []
+  func note(command: String, in tab: UUID, for place: TerminalPlace) {
+    guard let i = tabs(for: place).firstIndex(where: { $0.id == tab }) else { return }
+    drawers[place.owner]?.tabs[i].command = command
   }
 
-  func removeAll(for threadID: UUID) -> [String] {
-    let names = drawers.removeValue(forKey: threadID)?.tabs.map(\.sessionName) ?? []
-    cancelRestore(threadID)
-    if let file = directory?.appendingPathComponent(threadID.uuidString + ".json") {
+  /// Keep `place` mounted (`mounted`).
+  func mount(_ place: TerminalPlace) {
+    guard mounted.first != place else { return }
+    mounted.removeAll { $0.owner == place.owner }
+    mounted.insert(place, at: 0)
+    if mounted.count > Self.mountedLimit { mounted.removeLast(mounted.count - Self.mountedLimit) }
+  }
+
+  /// The tmux sessions of an owner's stored tabs, leaving them stored (a worktree's removal
+  /// stops them first and forgets the tabs only once it has succeeded).
+  func sessionNames(for owner: TerminalOwner) -> [String] {
+    drawers[owner]?.tabs.map(\.sessionName) ?? []
+  }
+
+  /// Forget an owner's tabs. Returns their sessions, which the caller ends.
+  @discardableResult
+  func removeAll(for owner: TerminalOwner) -> [String] {
+    cancelRestore(owner)
+    let names = drawers.removeValue(forKey: owner)?.tabs.map(\.sessionName) ?? []
+    if let file = directory?.appendingPathComponent(owner.fileName) {
       writes.async { try? FileManager.default.removeItem(at: file) }
     }
+    mounted.removeAll { $0.owner == owner }
     return names
+  }
+
+  /// Forget the tabs of folders at or under `root`, a checkout that is gone. Their sessions
+  /// were ended before it was removed (`Tmux.folderSessions`).
+  func forgetFolders(in root: String) {
+    let owners = Set(drawers.keys).union(mounted.map(\.owner)).union(restores.pending.keys)
+      .union(restores.failed).union([.folder(root)])
+    for case .folder(let path) in owners where Git.path(path, isInside: root) {
+      let owner = TerminalOwner.folder(path)
+      for name in removeAll(for: owner) + [owner.sessionName] { TerminalCache.shared.remove(name) }
+    }
   }
 }
 
-/// Multiple tmux-backed Ghostty terminals for a thread, rendered as a compact tab bar.
-struct TerminalTabs: View {
-  let thread: ThreadInfo
-  var visible: Bool = true
-  @Environment(AppModel.self) private var model
-  @State private var renamingID: UUID?
-  @State private var renameText = ""
-
+/// The terminals of one place, one on top of the other, the active tab on show.
+struct TerminalTabPanes: View {
+  let place: TerminalPlace
+  let visible: Bool
   private var store: TerminalTabStore { .shared }
 
   var body: some View {
-    let request = visible && !model.worktreeUnavailable(thread.id) ? store.restores.pending[thread.id] : nil
-    Group {
-      if store.ready(thread.id) {
-        drawer
-      } else if store.restores.failed.contains(thread.id) {
-        HStack(spacing: 10) {
-          Text("Couldn’t check terminal sessions.").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
-          Button("Retry") { store.requestRestore(thread.id) }
-          Button("Hide") { model.closeTerminalDrawer(thread.id) }
-        }
-        .controlSize(.small)
-      } else {
-        Text("Checking terminal sessions…").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+    let active = store.activeTab(for: place).id
+    ZStack {
+      ForEach(store.tabs(for: place)) { tab in
+        let shown = visible && tab.id == active
+        TerminalPane(sessionName: tab.sessionName, cwd: place.cwd, visible: shown)
+          .opacity(shown ? 1 : 0)
+          .allowsHitTesting(shown)
+          .accessibilityHidden(!shown)
       }
     }
-    .task(id: request) {
-      if let request { await store.prepare(request, model: model) }
-    }
-  }
-
-  private var drawer: some View {
-    let tabs = store.tabs(for: thread, model: model)
-    let activeID = store.activeID(for: thread, model: model)
-    return VStack(spacing: 0) {
-      HStack(spacing: 0) {
-        ScrollView(.horizontal, showsIndicators: false) {
-          HStack(spacing: 2) {
-            ForEach(tabs) { tab in
-              TerminalTabButton(
-                tab: tab,
-                active: tab.id == activeID,
-                canClose: tabs.count > 1,
-                isRenaming: renamingID == tab.id,
-                renameText: $renameText,
-                onSelect: { store.select(tab.id, for: thread, model: model) },
-                onClose: { store.closeTab(tab, for: thread, model: model) },
-                onStartRename: {
-                  renameText = tab.title
-                  renamingID = tab.id
-                },
-                onCommitRename: {
-                  store.rename(tab.id, to: renameText, for: thread, model: model)
-                  renamingID = nil
-                },
-                onCancelRename: { renamingID = nil }
-              )
-            }
-          }
-          .padding(.horizontal, 6)
-        }
-
-        barButton("plus", help: "New terminal tab") { store.addTab(for: thread, model: model) }
-
-        Spacer(minLength: 4)
-
-        barButton("text.insert", help: "Insert this terminal's recent output into the thread's message") {
-          model.sendTerminalOutput(of: thread)
-        }
-        .accessibilityLabel("Insert terminal output into the thread's message")
-
-        Text((thread.cwd as NSString).abbreviatingWithTildeInPath)
-          .font(Theme.mono(10))
-          .foregroundStyle(Theme.textFaint)
-          .lineLimit(1).truncationMode(.head)
-          .padding(.trailing, 8)
-
-        barButton("chevron.down", size: 10, help: "Hide terminal (⌘J)") { model.showTerminal = false }
-          .padding(.trailing, 4)
-      }
-      .frame(height: 28)
-      .background(Theme.sidebar)
-
-      Hairline()
-
-      ZStack {
-        if Snapshots.isIsolatedRun && !TerminalModeSnapshots.liveTerminals {
-          Color.clear
-        } else {
-          surfaces(tabs, activeID: activeID)
-        }
-      }
-    }
-  }
-
-  private func surfaces(_ tabs: [TerminalTabItem], activeID: UUID) -> some View {
-    ForEach(tabs) { tab in
-      let isActive = tab.id == activeID
-      TerminalPane(
-        sessionName: tab.sessionName,
-        cwd: thread.cwd,
-        visible: visible && isActive,
-        focusOnShow: true
-      )
-      .opacity(isActive ? 1 : 0)
-      .allowsHitTesting(isActive)
-      .accessibilityHidden(!isActive)
-    }
-  }
-
-  /// One of the tab bar's icon buttons.
-  private func barButton(
-    _ symbol: String, size: CGFloat = 10.5, help: String, action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: size, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 24, height: 24)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .help(help)
   }
 }
 
-private struct TerminalTabButton: View {
+struct TerminalTabButton: View {
   let tab: TerminalTabItem
   let active: Bool
   let canClose: Bool
@@ -283,10 +250,12 @@ private struct TerminalTabButton: View {
           }
           .onAppear { focused = true }
       } else {
-        Text(tab.title)
+        Text(tab.displayTitle)
           .font(Theme.ui(11.5, active ? .medium : .regular))
           .foregroundStyle(active ? Theme.text : Theme.textDim)
-          .lineLimit(1)
+          .lineLimit(1).truncationMode(.tail)
+          .frame(maxWidth: 170)
+          .fixedSize()
       }
       if canClose && (hover || active) {
         Button(action: onClose) {
@@ -295,7 +264,8 @@ private struct TerminalTabButton: View {
             .foregroundStyle(Theme.textMuted)
         }
         .buttonStyle(.plain)
-        .help("Close terminal tab")
+        .help("Close this terminal and end what runs in it")
+        .accessibilityLabel("Close \(tab.displayTitle)")
       }
     }
     .padding(.horizontal, 8)
@@ -312,5 +282,9 @@ private struct TerminalTabButton: View {
     .onHover { hover = $0 }
     .onTapGesture(count: 2, perform: onStartRename)
     .onTapGesture(perform: onSelect)
+    .help(tab.displayTitle)
+    .accessibilityElement(children: .contain)
+    .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
+    .accessibilityAction { onSelect() }
   }
 }

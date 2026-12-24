@@ -37,6 +37,7 @@ enum SettingsSnapshots: SnapshotArea {
 
     for tab in SettingsTab.allCases { shot(tab.rawValue, tab) }
     shot("appearance-full", .appearance, height: 960)
+    shot("editor-full", .editor, height: 860)
     shot("subagents-full", .subagents, height: 900)
     shot("status-full", .status, height: 1100)
     tokenUsage(s, m, theme)
@@ -150,6 +151,7 @@ enum SettingsSnapshots: SnapshotArea {
       ("sound", .notifySound), ("font", .codeFont), ("cyber", .theme), ("ghostty", .terminalStyle),
       ("worktree", .worktreeLocation), ("claude", .agentList), ("vs code", .editor), ("localhost", .browserExternal),
       ("notch", .islandDisplay), ("dark mode", .theme), ("update", .updates), ("cost", .tokenUsage), ("STATUS", .status),
+      ("trailing whitespace", .editorTrims), ("editor font", .editorFont), ("wrap", .editorWraps),
     ]
     for (query, id) in cases {
       let found = SettingID.search(query, in: m.config)

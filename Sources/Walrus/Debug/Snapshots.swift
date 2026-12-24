@@ -212,7 +212,7 @@ enum Snapshots {
       ScratchSnapshots.self, ThemeSnapshots.self, RambleSnapshots.self, StatusSnapshots.self, HandoffSnapshots.self,
       UsageSnapshots.self, UsagePanelSnapshots.self, BrowserSnapshots.self, ThreadNavSnapshots.self, MCPSnapshots.self, SkillSnapshots.self,
       MessageSearchSnapshots.self,
-      LandingSnapshots.self, MarkdownSnapshots.self, EditorSnapshots.self, LayoutSnapshots.self, UnifiedChatSnapshots.self, SetupSnapshots.self, SettingsSnapshots.self,
+      LandingSnapshots.self, MarkdownSnapshots.self, EditorSnapshots.self, LayoutSnapshots.self, CodeChatSnapshots.self, UnifiedChatSnapshots.self, SetupSnapshots.self, SettingsSnapshots.self,
     ]
     var sightings = 0
     for area in areas where want(area) {

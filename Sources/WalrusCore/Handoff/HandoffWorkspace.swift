@@ -23,9 +23,11 @@ public struct HandoffWorkspace: Sendable {
   /// The source HEAD a new worktree was cut from, for `ThreadInfo.worktreeBaseSHA`.
   public var worktreeBaseSHA: String? = nil
 
+  /// `file` is what the new thread is about. A new worktree without it is no place to start: it
+  /// may be ignored by Git, or new and left behind. Then nothing is kept and this throws.
   public static func prepare(
     source: ThreadInfo, newWorktree: Bool, root: String,
-    includeChanges: Bool = false, managedCheckouts: [String] = []
+    includeChanges: Bool = false, managedCheckouts: [String] = [], file: String? = nil
   ) throws -> HandoffWorkspace {
     try requireSourceDirectory(source.cwd)
     if !newWorktree { return share(source, managedCheckouts: managedCheckouts) }
@@ -35,9 +37,22 @@ public struct HandoffWorkspace: Sendable {
       changes: includeChanges ? .all : .none)
     {
     case .success(let made):
-      return HandoffWorkspace(
+      let space = HandoffWorkspace(
         cwd: made.cwd, branch: made.branch, isWorktree: true,
         worktreePath: made.worktreePath, created: made.newWorktree, worktreeBaseSHA: made.baseSHA)
+      if let file, let top = Git.topLevel(source.cwd) {
+        let from = Git.canonicalPath(top) + "/", file = Git.canonicalPath(file)
+        if file.hasPrefix(from),
+          !FileManager.default.fileExists(atPath: (made.worktreePath as NSString).appendingPathComponent(String(file.dropFirst(from.count))))
+        {
+          try space.rollback()
+          let name = (file as NSString).lastPathComponent
+          throw GitError(includeChanges
+            ? "\(name) wouldn't be in a new worktree: Git ignores it. Start the task in this checkout instead."
+            : "\(name) isn't committed, so it wouldn't be in a new worktree. Include uncommitted changes, or start in this checkout.")
+        }
+      }
+      return space
     case .failure(let error):
       throw error
     }

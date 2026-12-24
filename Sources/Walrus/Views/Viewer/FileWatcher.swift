@@ -10,8 +10,9 @@ final class FileWatcher: @unchecked Sendable {
   private var source: DispatchSourceFileSystemObject?
   private var pending: DispatchWorkItem?
   private var cancelled = false
-  /// Set when an open failed, so the next successful attach tells the viewer to reload.
-  private var failedOpen = false
+  /// Nobody watched the file for a while (it was being replaced, or couldn't be opened), so a
+  /// write may have gone unseen: the next successful attach tells the viewer to read it again.
+  private var unwatched = false
 
   @MainActor init(path: String, onChange: @escaping @MainActor @Sendable () -> Void) {
     self.path = path
@@ -42,7 +43,7 @@ final class FileWatcher: @unchecked Sendable {
     guard !cancelled else { return }
     let fd = open(path, O_EVTONLY)
     guard fd >= 0 else {
-      failedOpen = true
+      unwatched = true
       // File may be mid-replace (atomic write); try again shortly, then slowly so a file that
       // reappears much later is still picked up. The retry stops with `cancel()`.
       if retries == 0 { NSLog("walrus: file watcher can't open %@; retrying every 2s", path) }
@@ -58,16 +59,32 @@ final class FileWatcher: @unchecked Sendable {
       self.fire()
       if !ev.isDisjoint(with: [.delete, .rename, .revoke]) {
         // The inode we watch is gone (editor/agent replaced the file): re-attach to the new one.
-        src.cancel()
-        self.source = nil
-        self.queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.attach(retries: 20) }
+        self.reattach(src)
       }
     }
     src.setCancelHandler { close(fd) }
+    // Only now do events arrive. A file replaced since it was opened above would never send one:
+    // the one watched is no longer the one at `path`.
+    src.setRegistrationHandler { [weak self, weak src] in
+      guard let self, let src, self.source === src else { return }
+      var watched = stat(), there = stat()
+      if fstat(fd, &watched) != 0 || stat(self.path, &there) != 0
+        || watched.st_ino != there.st_ino || watched.st_dev != there.st_dev {
+        self.reattach(src)
+      } else if self.unwatched {
+        self.unwatched = false
+        self.fire()
+      }
+    }
     source = src
     src.resume()
-    // The file came back after we missed it: viewers still show the missing/stale state.
-    if failedOpen { failedOpen = false; fire() }
+  }
+
+  private func reattach(_ old: DispatchSourceFileSystemObject) {
+    old.cancel()
+    source = nil
+    unwatched = true
+    queue.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.attach(retries: 20) }
   }
 
   private func fire() {

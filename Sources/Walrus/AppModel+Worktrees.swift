@@ -186,17 +186,18 @@ extension AppModel {
   /// host to refuse without stopping anything if any session (even one with no GUI mirror) is
   /// mid-turn or still starting.
   ///
-  /// Stopping is not forgetting: drawer tabs, ⌘T terminals and Terminal UI state are only
+  /// Stopping is not forgetting: panel tabs, ⌘T terminals and Terminal UI state are only
   /// stopped here (their tmux sessions killed so nothing keeps running in the folder), and
   /// forgotten in `worktreeRemoved` once the folder is really gone. A removal that is refused
-  /// (something still running, `lsof` failing, a locked worktree) leaves them all in place,
-  /// showing "ended" with a Restart.
+  /// (something still running, `lsof` failing, a locked worktree) leaves them all in place, with
+  /// new shells.
   func removeWorktree(
     _ release: WorktreeRelease, quiet: Bool, archiveRoot: UUID? = nil, requireIdle: Bool = false
   ) {
     let ids = Set(release.users.map(\.id))
     guard worktreeWork.isDisjoint(with: ids) else { return }
     worktreeWork.formUnion(ids)
+    TerminalTabStore.shared.cancelRestores(in: release.root, threads: ids)
     if let archiveRoot { archivesUnderWay[archiveRoot, default: (0, [])].steps += 1 }
     languageServers.stop(in: release.owner.effectiveWorktreePath)
     if let sessionHost {
@@ -243,7 +244,6 @@ extension AppModel {
     var terminalNames: Set<String> = []
     var tabPrefixes: [String] = []
     for user in release.users {
-      closeTerminalDrawer(user.id)
       let tui = OpenInTerminal.sessionName(user)
       // A Terminal UI that already launched has sent its first prompt: killing it below must
       // not let a remount send it a second time, whatever the removal's outcome. One still
@@ -254,10 +254,10 @@ extension AppModel {
       guard !Snapshots.isIsolatedRun else { continue }
       // A shell left in a folder that is gone is no use, and keeps its files open. The TUI's
       // surface goes now, so its end doesn't read as the user leaving Terminal UI; the
-      // drawer's tabs stay registered and show "ended" until the removal has succeeded.
+      // panel's tabs stay stored until the removal has succeeded.
       TerminalCache.shared.remove(tui)
       let base = terminalSessionName(user)
-      terminalNames.formUnion([base, tui] + TerminalTabStore.shared.sessionNames(for: user.id))
+      terminalNames.formUnion([base, tui] + TerminalTabStore.shared.sessionNames(for: .thread(user.id)))
       tabPrefixes.append(base + "-")
     }
     if !Snapshots.isIsolatedRun {
@@ -276,6 +276,8 @@ extension AppModel {
       if !tabPrefixes.isEmpty {
         for name in Tmux.sessions() where tabPrefixes.contains(where: name.hasPrefix) { names.insert(name) }
       }
+      // And those of the folder itself, opened while no chat worked there.
+      names.formUnion(Tmux.folderSessions(in: root))
       for name in names { Tmux.kill(name) }
       // A subagent's branch goes with an archived chat when nothing on it would be lost.
       // Before the thread is reported idle, so a recreate can't meet it half way.
@@ -467,7 +469,7 @@ extension AppModel {
     for user in release.users {
       OpenInTerminal.forgetTUIState(user.id)
       let names = [terminalSessionName(user), OpenInTerminal.sessionName(user)]
-        + TerminalTabStore.shared.removeAll(for: user.id)
+        + TerminalTabStore.shared.removeAll(for: .thread(user.id))
       for name in names { TerminalCache.shared.remove(name) }
     }
     for entry in ScratchStore.shared.entries
@@ -506,8 +508,8 @@ extension AppModel {
     let ids = Set((WorktreeRelease(thread: owner, in: threads, projects: projects)?.users ?? [owner]).map(\.id))
       .union([thread.id])
     worktreeWork.formUnion(ids)
-    // A checkout lost outside Walrus may still have a drawer lookup in flight.
-    for id in ids { closeTerminalDrawer(id) }
+    // A checkout lost outside Walrus may still have a panel lookup in flight.
+    TerminalTabStore.shared.cancelRestores(in: root, threads: ids)
     Task {
       let result = await Task.detached {
         Git.recreateWorktree(repo: project.path, path: root, branch: branch).map { ($0, FreshWorktrees.note(root)) }

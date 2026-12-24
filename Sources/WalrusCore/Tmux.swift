@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// tmux on a dedicated socket so we never touch the user's own tmux server.
@@ -129,7 +130,7 @@ public enum Tmux {
   /// Window title: the running command (unless it's the shell) and the directory.
   static let titleFormat = "#{?#{m:*sh,#{pane_current_command}},,#{pane_current_command} · }#{b:pane_current_path}"
 
-  public static func hasSession(_ name: String) -> Bool {
+  public static func hasSession(_ name: String, socket: String = Tmux.socket) -> Bool {
     Shell.run(["tmux", "-L", socket, "has-session", "-t", "=\(name)"]).ok
   }
 
@@ -240,11 +241,124 @@ public enum Tmux {
     return r.stdout.split(separator: "\n").map(String.init)
   }
 
-  /// The session behind the first tab of a thread's terminal drawer (⌘J). Core needs the name
-  /// too: a new worktree's setup command starts there before the user has opened the drawer.
+  /// The session behind the first tab of a thread's terminal panel (⌘J). Core needs the name
+  /// too: a new worktree's setup command starts there before the user has opened the panel.
   /// (A terminal opened beside a chat with ⌘T is a scratch pane with a session of its own.)
   public static func threadSessionName(_ thread: UUID) -> String {
     sessionName("t-" + thread.uuidString.lowercased())
+  }
+
+  /// The session behind the first tab of the terminal panel in a folder no chat works in. A
+  /// hash, because tmux names can't hold a path, and names nothing when listed.
+  public static func folderSessionName(_ path: String) -> String {
+    let digest = SHA256.hash(data: Data(path.utf8)).prefix(10)
+    return folderPrefix + digest.map { String(format: "%02x", $0) }.joined()
+  }
+
+  private static let folderPrefix = "f-"
+
+  /// The folder sessions (`folderSessionName`, any tab) started in `root` or inside it. Asked of
+  /// tmux, not worked out from the path: they outlive the window that opened them, and the
+  /// folder may have been reached by another name.
+  public static func folderSessions(in root: String, socket: String = Tmux.socket) -> [String] {
+    // `-u`: without it tmux prints a path's non-ASCII letters as underscores.
+    let r = Shell.run(["tmux", "-u", "-L", socket, "list-sessions", "-F", "#{session_name} #{session_path}"], timeout: 5)
+    guard r.ok else { return [] }
+    return r.stdout.split(separator: "\n").compactMap { line in
+      let parts = line.split(separator: " ", maxSplits: 1)
+      guard parts.count == 2, parts[0].hasPrefix(folderPrefix), Git.path(String(parts[1]), isInside: root) else { return nil }
+      return String(parts[0])
+    }
+  }
+
+  // MARK: Typing a command
+
+  /// A shell's input line as the terminal shows it. Recorded while nothing has been typed, it is
+  /// how an empty prompt looks in that shell, and only the same line again is known to be empty.
+  /// What was typed can't be told any other way: Return doesn't always run a line (in zsh it can
+  /// just take a completion, or expand `!!`), and a prompt can look like anything.
+  public struct InputLine: Equatable, Sendable {
+    /// The shell itself, so another one's prompt is never taken for this one's.
+    public let pid: Int32
+    /// The whole row, prompt included, and how far along it the cursor is: spaces at the end
+    /// of a row aren't in its text.
+    public let text: String
+    public let cursor: Int
+    public var isBlank: Bool { text.allSatisfy(\.isWhitespace) }
+  }
+
+  /// What session `name` would do with a line typed into it.
+  public enum Prompt: Equatable, Sendable {
+    /// There is no such session.
+    case missing
+    /// A program, script or `read` would get it, or the shell is somewhere else, or there is
+    /// more under the input line.
+    case busy
+    /// Its shell is editing this line, which may already hold something.
+    case editing(InputLine)
+  }
+
+  /// Whether the shell of session `name` is taking input in `directory`, and its line as shown.
+  /// `isShell` alone isn't enough: a running `build.sh` shows up as `sh` too, so the shell
+  /// itself must hold the terminal, and be editing a line (it has turned off the terminal's own
+  /// echo and line input) rather than waiting in `read`. Blocks: call off the main thread.
+  public static func prompt(_ name: String, in directory: String, socket: String = Tmux.socket) -> Prompt {
+    let target = "=\(name):"
+    func show(_ format: String) -> [String] { ["display-message", "-p", "-t", target, format, ";"] }
+    // One call, so that the cursor and the screen are of the same moment.
+    let r = Shell.run(
+      ["tmux", "-u", "-L", socket] + show("#{pane_pid} #{cursor_x} #{cursor_y}") + show("#{pane_tty}")
+        + show("#{pane_current_command}") + show("#{pane_current_path}") + ["capture-pane", "-p", "-t", target], timeout: 2)
+    let lines = r.stdout.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    let numbers = lines.first?.split(separator: " ").compactMap { Int32($0) } ?? []
+    // tmux answers with blanks for a session it doesn't have.
+    guard numbers.count == 3 else { return hasSession(name, socket: socket) ? .busy : .missing }
+    guard r.ok, lines.count > 4, isShell(lines[2]), Git.canonicalPath(lines[3]) == Git.canonicalPath(directory),
+      editsLine(tty: lines[1])
+    else { return .busy }
+    let groups = Shell.run(["/bin/ps", "-o", "pgid=,tpgid=", "-p", "\(numbers[0])"], timeout: 2)
+      .stdout.split(whereSeparator: \.isWhitespace)
+    guard groups.count == 2, groups[0] == groups[1] else { return .busy }
+    let screen = lines[4...], row = 4 + Int(numbers[2])
+    // The rest of a longer input, or a list of completions.
+    guard screen.dropFirst(Int(numbers[2]) + 1).allSatisfy({ $0.allSatisfy(\.isWhitespace) }) else { return .busy }
+    return .editing(InputLine(pid: numbers[0], text: screen.indices.contains(row) ? screen[row] : "", cursor: Int(numbers[1])))
+  }
+
+  /// A line editor (zsh's, readline, fish) has the terminal: it reads key by key and draws what
+  /// is typed itself.
+  private static func editsLine(tty: String) -> Bool {
+    let fd = open(tty, O_RDONLY | O_NOCTTY | O_NONBLOCK)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    var mode = termios()
+    return tcgetattr(fd, &mode) == 0 && mode.c_lflag & tcflag_t(ICANON | ECHO) == 0
+  }
+
+  /// Puts `line` at session `name`'s prompt, and presses Return after it when `execute`. As a
+  /// paste, so nothing in it is read as a key, and from standard input: Foundation decomposes
+  /// accented letters in a program's arguments, which names another file or script. Out of copy
+  /// mode first, which would swallow it.
+  ///
+  /// `empty` is that shell's prompt with nothing typed. Unless the line looks exactly so right
+  /// now, nothing is typed and this is false: added to something half typed, Return would run
+  /// the two as one. Blocks: call off the main thread.
+  public static func type(
+    _ line: String, into name: String, in directory: String, empty: InputLine, execute: Bool,
+    socket: String = Tmux.socket
+  ) -> Bool {
+    guard ProjectCommands.singleLine(line) != nil, let tmux = Shell.which("tmux"),
+      prompt(name, in: directory, socket: socket) == .editing(empty)
+    else { return false }
+    let target = "=\(name):", buffer = "walrus-\(UUID().uuidString)"
+    return Shell.runWithInput(
+      tmux,
+      ["-u", "-L", socket, "load-buffer", "-b", buffer, "-", ";",
+       "if-shell", "-F", "-t", target, "#{pane_in_mode}", "send-keys -X -t '\(target)' cancel", ";",
+       "paste-buffer", "-d", "-p", "-b", buffer, "-t", target]
+        + (execute ? [";", "send-keys", "-t", target, "Enter"] : []),
+      input: line, cwd: nil, timeout: 5
+    ).ok
   }
 
   /// The last `lines` lines of session `name`'s active pane, scrollback included, as plain

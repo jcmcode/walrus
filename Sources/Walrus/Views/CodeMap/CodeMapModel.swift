@@ -254,7 +254,7 @@ final class CodeMapModel {
 }
 
 extension AppModel {
-  /// Show how a project's code connects, for the checkout of the chat in front. The branch graph
+  /// Show how a project's code connects, for the checkout being worked in (`workPlace`). The branch graph
   /// and this are two views of the same screen, so whatever closes one closes the other.
   func openCodeMap(_ project: Project, cwd: String? = nil) {
     openGitGraph(project, cwd: cwd)

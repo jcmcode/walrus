@@ -35,8 +35,8 @@ extension AppModel {
 
   /// Call once a thread exists for a checkout. If Walrus has just created that worktree (and
   /// not merely reused one), copy the project's files into it and start its setup command in
-  /// the thread's terminal drawer (⌘J). Nothing waits for it: the agent connects and takes its
-  /// first prompt meanwhile, and the user can watch the command by opening the drawer.
+  /// the thread's terminal panel (⌘J). Nothing waits for it: the agent connects and takes its
+  /// first prompt meanwhile, and the user can watch the command by opening the panel.
   func runWorktreeSetup(for thread: ThreadInfo, claimedFolder: FreshWorktrees.Folder?) {
     projectSkills.refresh()
     let path = thread.effectiveWorktreePath
@@ -145,6 +145,18 @@ extension AppModel {
     return setup.isWithheld(for: thread) { id in threads.first { $0.id == id } }
   }
 
+  /// A fork can be open under a second project or from a subdirectory, and its
+  /// recorded branch can now be checked out somewhere else. Keep both checks.
+  func shouldWithholdSetup(from cwd: String, currentBranch: String?, targetBranch: String? = nil) -> Bool {
+    let root = Git.checkoutRoot(containing: cwd) ?? Git.canonicalPath(cwd)
+    return threads.contains { thread in
+      guard isWorktreeSetupWithheld(thread) else { return false }
+      if let branch = thread.branch, branch == currentBranch || branch == targetBranch { return true }
+      return Git.inCheckout(thread.cwd, root: root)
+        || (thread.isWorktree && Git.canonicalPath(thread.effectiveWorktreePath) == root)
+    }
+  }
+
   /// Record that `thread` runs someone else's code, so no worktree derived from it (a
   /// subagent's, a handoff's) is set up either, here or in the session host; and tell the
   /// user if a setup was skipped just now.
@@ -186,9 +198,9 @@ extension AppModel {
   var terminalOutputTarget: ThreadInfo? { chromeThread }
 
   /// Which of `thread`'s terminals "Insert Terminal Output" reads. A chat has two kinds: the
-  /// terminals opened beside it (⌘T, companion panes) and the tabs of its drawer (⌘J). The
-  /// one the user is in wins, then the drawer while it is open, then a terminal on screen
-  /// beside the chat, and last the drawer's tab even when closed (a new worktree's setup
+  /// terminals opened beside it (⌘T, companion panes) and its tabs in the terminal panel (⌘J).
+  /// The one the user is in wins, then the panel while it shows this chat's, then a terminal on
+  /// screen beside the chat, and last the panel's tab even when closed (a new worktree's setup
   /// command runs there).
   func terminalOutputSource(for thread: ThreadInfo) -> (session: String, title: String) {
     func companion(_ id: UUID) -> (session: String, title: String) {
@@ -204,15 +216,16 @@ extension AppModel {
     let shown = visibleTerminals(of: thread).filter { pane in
       (inCode || layout.zoomed.map { $0 == pane } ?? true) && !covered.contains(pane)
     }
+    let place = TerminalPlace(thread)
+    let tab = TerminalTabStore.shared.activeTab(for: place)
+    let inPanel = showTerminal && terminalPlace == place
+    // The chat's own terminal stays the active pane while the user types in the panel.
+    if inPanel, TerminalCache.shared.lastFocused == tab.sessionName { return (tab.sessionName, tab.displayTitle) }
     if spaces.active == thread.projectID, let active = workspace.active, shown.contains(active) {
       return companion(active)
     }
-    if !terminalThreads.contains(thread.id), let beside = shown.last { return companion(beside) }
-    let store = TerminalTabStore.shared
-    let tabs = store.tabs(for: thread, model: self)
-    let active = store.activeID(for: thread, model: self)
-    let tab = tabs.first { $0.id == active } ?? tabs[0]
-    return (tab.sessionName, tab.title)
+    if !inPanel, let beside = shown.last { return companion(beside) }
+    return (tab.sessionName, tab.displayTitle)
   }
 
   /// Put the recent output of one of the thread's terminals (`terminalOutputSource`) into its
@@ -233,14 +246,16 @@ extension AppModel {
       session: ScratchWindows.sessionName(pane), title: title.isEmpty ? "Terminal" : title, into: owner)
   }
 
-  private func insertTerminalOutput(session: String, title: String, into thread: UUID) {
+  /// The chat is brought into view, so the draft is seen. `question` goes under the output.
+  func insertTerminalOutput(session: String, title: String, into thread: UUID, question: String? = nil) {
     Task {
       let text = await Task.detached(priority: .userInitiated) {
         Tmux.capture(session, lines: ComposerSnippet.terminalLines).flatMap { ComposerSnippet.terminal($0, name: title) }
       }.value
       // Nothing to send: the terminal was never opened, or it is empty.
       guard let text else { return NSSound.beep() }
-      insertSnippet(text, thread: thread)
+      if codeHidesPanes || !workspace.threadIDs.contains(thread) { selection = thread }
+      insertSnippet(text + (question ?? ""), thread: thread)
     }
   }
 

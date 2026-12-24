@@ -287,6 +287,15 @@ enum ComposerKeyChecks {
 
     model.attach([attachment], to: thread.id)
     wait()
+    let checking = start(a, wa)
+    expect(model.branchBlocker(project.path, users: [thread])?.contains(thread.title) == true,
+      "the branch switch missed a pending attachment check")
+    model.switchingCheckout = project.path
+    finish(checking)
+    model.submitComposerDraft("hello there", in: c)
+    expect(sent().isEmpty && c.composerFileCheck == nil && model.drafts[thread.id] == "hello there"
+      && model.draftAttachments[thread.id] == [attachment], "a checkout change sent or lost the draft or tray")
+    model.switchingCheckout = nil
     let stopped = start(a, wa)
     c.cancel()
     let edited = start(a, wa)
@@ -395,7 +404,14 @@ enum ComposerKeyChecks {
       client.sessionForDelivery = { mirrors[$0.id] }
       try client.start()
       try client.configure(config, projects: [])
+      hosted.switchingCheckout = thread.cwd
+      parent.send("keep in composer")
+      expect(!parent.hasPendingPrompts && hosted.drafts[thread.id] == "keep in composer",
+        "sent to the host during a checkout change")
+      hosted.switchingCheckout = nil
       child.send("working")
+      expect(hosted.branchBlocker(childInfo.cwd, users: [childInfo])?.contains(childInfo.title) == true,
+        "the switch missed a send awaiting the host's reply")
       client.settle()
       let (w, view) = mount(child, in: hosted)
       defer { unmount(w) }

@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The leading edge of a side panel: a hairline in a grab strip of its own, dragged by an
+/// The leading edge of a side panel, or the top edge of one along the bottom: a hairline in a grab strip of its own, dragged by an
 /// AppKit view. A SwiftUI gesture overlaid on the panel lost its hits and cursor to the text
 /// views and terminals beside it, which left about a point of edge that could be caught.
 struct PanelResizeHandle: View {
@@ -9,8 +9,11 @@ struct PanelResizeHandle: View {
   static let width: CGFloat = 9
 
   let label: String
-  /// The panel's width now; a drag measures from the value it started on.
+  /// The panel's width (its height, along the bottom) now; a drag measures from the value it
+  /// started on.
   let panelWidth: CGFloat
+  /// The direction it is dragged in.
+  var axis: Axis = .horizontal
   /// The width the pointer asks for while dragging, before any clamping.
   let drag: (CGFloat) -> Void
   let end: () -> Void
@@ -18,20 +21,21 @@ struct PanelResizeHandle: View {
   @State private var lit = false
 
   var body: some View {
+    let side = axis == .horizontal, line: CGFloat = lit ? 2 : 1
     ZStack {
       Rectangle()
         .fill(lit ? Theme.accent.opacity(0.85) : Theme.border)
-        .frame(width: lit ? 2 : 1)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(width: side ? line : nil, height: side ? nil : line)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: side ? .leading : .top)
       Capsule()
         .fill(lit ? Theme.accent : Theme.borderStrong)
-        .frame(width: 3, height: 32)
+        .frame(width: side ? 3 : 32, height: side ? 32 : 3)
     }
-    .frame(width: Self.width)
-    .frame(maxHeight: .infinity)
+    .frame(width: side ? Self.width : nil, height: side ? nil : Self.width)
+    .frame(maxWidth: side ? nil : .infinity, maxHeight: side ? .infinity : nil)
     .background(Theme.sidebar)
     .overlay {
-      PanelDragArea(panelWidth: panelWidth, lit: $lit, drag: drag, end: end, reset: reset)
+      PanelDragArea(panelWidth: panelWidth, axis: axis, lit: $lit, drag: drag, end: end, reset: reset)
     }
     .help("Drag to resize. Double-click to reset.")
     .accessibilityElement()
@@ -43,8 +47,10 @@ struct PanelResizeHandle: View {
   }
 }
 
-private struct PanelDragArea: NSViewRepresentable {
+/// Drags an edge between two areas. `panelWidth` is the size of the one after it.
+struct PanelDragArea: NSViewRepresentable {
   let panelWidth: CGFloat
+  let axis: Axis
   @Binding var lit: Bool
   let drag: (CGFloat) -> Void
   let end: () -> Void
@@ -56,7 +62,7 @@ private struct PanelDragArea: NSViewRepresentable {
   final class DragView: NSView {
     var area: PanelDragArea?
     /// Where the drag began, in screen coordinates: the view itself moves as the panel does.
-    private var origin: (x: CGFloat, width: CGFloat)?
+    private var origin: (at: CGFloat, width: CGFloat)?
     private var dragged = false
     private var inside = false
 
@@ -71,8 +77,9 @@ private struct PanelDragArea: NSViewRepresentable {
         owner: self))
     }
 
-    override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
-    override func cursorUpdate(with event: NSEvent) { NSCursor.resizeLeftRight.set() }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: cursor) }
+    override func cursorUpdate(with event: NSEvent) { cursor.set() }
+    private var cursor: NSCursor { area?.axis == .vertical ? .resizeUpDown : .resizeLeftRight }
 
     override func mouseEntered(with event: NSEvent) {
       inside = true
@@ -90,19 +97,19 @@ private struct PanelDragArea: NSViewRepresentable {
         return
       }
       guard let area else { return }
-      origin = (screenX(event), area.panelWidth)
+      origin = (position(event), area.panelWidth)
       dragged = false
       light(true)
     }
 
     override func mouseDragged(with event: NSEvent) {
       guard let origin else { return }
-      NSCursor.resizeLeftRight.set()
-      let dx = screenX(event) - origin.x
+      cursor.set()
+      let moved = origin.at - position(event)
       // A click that wobbles isn't a resize.
-      guard dragged || abs(dx) >= 1 else { return }
+      guard dragged || abs(moved) >= 1 else { return }
       dragged = true
-      area?.drag(origin.width - dx)
+      area?.drag(origin.width + moved)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -112,8 +119,10 @@ private struct PanelDragArea: NSViewRepresentable {
       if !inside { light(false) }
     }
 
-    private func screenX(_ event: NSEvent) -> CGFloat {
-      window?.convertPoint(toScreen: event.locationInWindow).x ?? event.locationInWindow.x
+    /// Falls as the panel grows: leftward, or up (where the screen's own numbers rise).
+    private func position(_ event: NSEvent) -> CGFloat {
+      let point = window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+      return area?.axis == .vertical ? -point.y : point.x
     }
 
     private func light(_ on: Bool) {

@@ -103,7 +103,8 @@ enum TerminalThemeConfig {
   /// and ⇧⌘U aren't bound by default.)
   /// The thread commands are here for the same reason: ⌃Tab / ⌃⇧Tab (next / previous tab) are
   /// Next / Previous Thread, ⇧⌘J (write_screen_file) is Next Thread Needing Attention, and
-  /// ⌃⌘↑ / ⌃⌘↓ (resize_split) are Previous / Next Prompt. `WALRUS_SNAPSHOT_ONLY=ThreadNav`
+  /// ⌃⌘↑ / ⌃⌘↓ (resize_split) are Previous / Next Prompt, and ⌃⌘← / ⌃⌘→ step through the
+  /// editor's panes. `WALRUS_SNAPSHOT_ONLY=ThreadNav`
   /// loads this config into libghostty and fails if one of the app's chords is still bound.
   /// They come after a loaded Ghostty config (written for Ghostty.app's own tabs and splits) and
   /// before the `terminal.conf` include. Ghostty loads `config-file` includes last, after the
@@ -117,6 +118,7 @@ enum TerminalThemeConfig {
       "super+d", "super+[", "super+]", "super+shift+w", "super+alt+w", "super+alt+shift+w",
       "super+enter", "super+ctrl+f", "super+alt+arrow_up", "super+alt+arrow_down",
       "ctrl+tab", "ctrl+shift+tab", "super+shift+j", "super+ctrl+arrow_up", "super+ctrl+arrow_down",
+      "super+ctrl+arrow_left", "super+ctrl+arrow_right",
     ] + (1...9).flatMap { ["super+\($0)", "super+digit_\($0)"] }
   ).map { "keybind = \($0)=unbind" }
 

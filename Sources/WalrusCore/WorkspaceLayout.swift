@@ -43,7 +43,7 @@ public indirect enum WorkspaceNode: Equatable, Codable, Sendable {
   }
 
   /// The tree with `anchor`'s leaf split in half to show `node` at `edge` of it.
-  fileprivate func splitting(_ anchor: UUID, with node: WorkspaceNode, at edge: PaneEdge) -> WorkspaceNode {
+  func splitting(_ anchor: UUID, with node: WorkspaceNode, at edge: PaneEdge) -> WorkspaceNode {
     mapPanes { existing in
       guard existing == anchor else { return .pane(existing) }
       return .split(id: UUID(), axis: edge.axis, fraction: 0.5,
@@ -53,7 +53,7 @@ public indirect enum WorkspaceNode: Equatable, Codable, Sendable {
   }
 
   /// Collapses a divider automatically when only one child survives.
-  fileprivate func mapPanes(_ transform: (UUID) -> WorkspaceNode?) -> WorkspaceNode? {
+  func mapPanes(_ transform: (UUID) -> WorkspaceNode?) -> WorkspaceNode? {
     switch self {
     case .pane(let id): return transform(id)
     case .split(let id, let axis, let fraction, let first, let second):
@@ -82,7 +82,7 @@ public indirect enum WorkspaceNode: Equatable, Codable, Sendable {
 
   /// The pane that takes over visually when `id` closes: the nearest leaf of its
   /// sibling subtree (the side of the sibling that touched the closed pane).
-  fileprivate func neighbor(of id: UUID) -> UUID? {
+  func neighbor(of id: UUID) -> UUID? {
     guard case .split(_, _, _, let first, let second) = self else { return nil }
     if first == .pane(id) { return second.threadIDs.first }
     if second == .pane(id) { return first.threadIDs.last }

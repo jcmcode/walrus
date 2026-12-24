@@ -133,7 +133,7 @@ struct TopBar: View {
         p.name, detail: model.graphShowsCode ? "Code map" : "Git branch graph",
         symbol: model.graphShowsCode ? "map" : "point.topleft.down.to.point.bottomright.curvepath")
     } else if let p = model.newChatProject.flatMap({ id in model.projects.first { $0.id == id } })
-      ?? (model.config.unifiedByDefault && model.workspace.root == nil ? model.newThreadTarget : nil)
+      ?? (model.config.unifiedByDefault && model.workspace.root == nil && !model.codeHidesPanes ? model.newThreadTarget : nil)
     {
       crumb(p.name, detail: "New chat", symbol: "square.and.pencil")
     } else if let t = model.chromeThread {

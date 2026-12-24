@@ -475,6 +475,17 @@ public class ThreadSession {
   /// A GUI submit can outlive the editor that started it. All editors of this session
   /// share one check, and tearing down the session invalidates its result.
   @ObservationIgnored package var composerFileCheck: Task<Void, Never>?
+  /// A window can be changing the files under an idle session. Check again at
+  /// dispatch because a prompt can outlive the view or callback that sent it.
+  @ObservationIgnored package var checkoutChanging: (String) -> Bool = { _ in false }
+
+  func returnIfChangingCheckout(_ text: String, _ attachments: [Attachment], id: String? = nil) -> Bool {
+    guard checkoutChanging(thread.cwd) else { return false }
+    onPromptsReturned?(thread, [ReturnedPrompt(id: id, text: text, attachments: attachments)])
+    return true
+  }
+
+  package func resumeAfterCheckoutChange() { pump() }
   package func cancelComposerFileCheck() {
     composerFileCheck?.cancel()
     composerFileCheck = nil
@@ -512,6 +523,7 @@ public class ThreadSession {
     // A repeat still acknowledges the original submission. Only a new prompt must pass
     // the window's check before this session connects, creates a bubble or queues it.
     if let expected, expected != stopCount { return false }
+    if returnIfChangingCheckout(text, attachments, id: id) { return false }
     let needsConnect = agent == nil && connectTask == nil
     if needsConnect { connect() }  // before appending, so a load replay keeps this message
     // A new message supersedes the failed one: Retry would run that one after this, out of order.
@@ -653,7 +665,7 @@ public class ThreadSession {
   /// leaves it there with a note; a Stop before the answer returns it to the composer.
   /// Does nothing unless `steerableIDs` lists it.
   public func steerQueued(_ id: String) {
-    guard steerableIDs.contains(id), let a = agent, let sid = sessionID,
+    guard !checkoutChanging(thread.cwd), steerableIDs.contains(id), let a = agent, let sid = sessionID,
       let i = queue.firstIndex(where: { $0.id == id && !$0.isRetry })
     else { return }
     let msg = queue.remove(at: i)
@@ -946,7 +958,8 @@ public class ThreadSession {
   public func retry() {
     // Not with the agent switched off in Settings (the composer is disabled then too), and
     // never in a subagent: its parent owns what it is asked.
-    guard var msg = failedPrompt, spec.enabled, !thread.isSubagent, !handedOff, !modeRestoreFailed
+    guard var msg = failedPrompt, spec.enabled, !thread.isSubagent, !handedOff, !modeRestoreFailed,
+      !checkoutChanging(thread.cwd)
     else { return }
     failedPrompt = nil
     retryItemID = nil
@@ -2022,7 +2035,7 @@ public class ThreadSession {
 
   private func pump() {
     guard !turnActive, connectTask == nil, let a = agent, let sid = sessionID, isConnected,
-      !modeRestoreFailed, modeChanges == 0, !queue.isEmpty, steering == nil
+      !modeRestoreFailed, modeChanges == 0, !queue.isEmpty, steering == nil, !checkoutChanging(thread.cwd)
     else { return }
     // A read-only session only ever prompts while the agent reports a read-only mode, so a
     // failed switch (or the agent changing mode) holds prompts instead of running them.

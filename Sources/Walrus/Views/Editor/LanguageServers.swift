@@ -93,7 +93,7 @@ final class LanguageServers {
     entry.lastSeen = Date()
     entry.visible.insert(ObjectIdentifier(doc))
     entry.docs[LanguageServerClient.key(url)] = Weak(doc: doc)
-    doc.editor.server = entry.client
+    doc.server = entry.client
     entry.client.open(url, language: doc.language.languageServerID(path: url.path), text: doc.text)
     show(entry)
   }
@@ -157,7 +157,7 @@ final class LanguageServers {
       if entry.docs.isEmpty, entry.visible.isEmpty { stopLater(key, entry) }
     }
     if !doc.problems.isEmpty { doc.problems = [] }
-    doc.editorIfCode?.server = nil
+    doc.server = nil
   }
 
   /// End the server `doc` uses, so that attaching starts a fresh one.
@@ -212,7 +212,7 @@ struct EditorPlace: Equatable {
 
 extension AppModel {
   func wireLanguageServer(_ doc: MarkdownDocument) {
-    doc.onSaved = { doc in if let url = doc.url { doc.editorIfCode?.server?.saved(url) } }
+    doc.onSaved = { doc in if let url = doc.url { doc.server?.saved(url) } }
     doc.onClose = { [weak self] in self?.languageServers.closed($0) }
     doc.onMoved = { [weak self] in self?.languageServers.closed($0) }
     doc.editorActions = EditorActions(
@@ -220,7 +220,11 @@ extension AppModel {
         guard let self, let doc else { return }
         self.goTo(location, from: doc)
       },
-      back: { [weak self] in self?.goBackInEditor() })
+      back: { [weak self] in self?.goBackInEditor() },
+      zoom: { [weak self] in self?.zoomEditor($0) },
+      settings: { [weak self] in self?.config.editor ?? EditorSettings() },
+      ask: { [weak self, weak doc] in if let self, let doc { self.quickAsk(doc, $0, in: $1) } },
+      handOff: { [weak self, weak doc] in if let self, let doc { self.openEditorTask(doc, in: $0) } })
   }
 
   func attachLanguageServer(_ doc: MarkdownDocument) async {
@@ -281,12 +285,17 @@ extension AppModel {
   private static let editorTabsKey = "editorTabs"
 
   /// What a change of which should be saved: everything but where carets are, which moves
-  /// with every line and is picked up along with the next change or on quitting.
+  /// with every line and is picked up along with the next change or on quitting, and the picked
+  /// checkout, which is saved where it is picked.
   var editorTabsShape: [UUID: EditorTabs] {
     markdownDocks.mapValues { dock in
       EditorTabs(
-        tabs: dock.docs.compactMap { doc in doc.url.map { EditorTabs.Tab(path: $0.path, thread: doc.discussionThread) } },
-        selected: dock.selected?.url?.path, visible: dock.visible, expanded: dock.expanded, width: dock.widthFraction)
+        tabs: dock.panes.tabs.compactMap(dock.doc).compactMap { doc in
+          doc.url.map { EditorTabs.Tab(path: $0.path, thread: doc.discussionThread) }
+        },
+        selected: dock.selected?.url?.path, visible: dock.visible, expanded: dock.expanded, width: dock.widthFraction,
+        split: dock.panes.saved { dock.doc($0)?.url?.path },
+        closed: dock.emptied ? EditorTabs.Closed(chat: dock.closedChat) : nil)
     }
   }
 
@@ -297,6 +306,8 @@ extension AppModel {
         doc.url.map { ($0.path, doc.restoredLine ?? (doc.showsCodeEditor ? doc.caret.lines.lowerBound : nil)) }
       }, uniquingKeysWith: { a, _ in a })
       guard var tabs = all[id] else { continue }
+      tabs.checkout = dock.pickedCheckout
+      tabs.closed?.checkout = dock.currentCheckout
       for i in tabs.tabs.indices { tabs.tabs[i].line = lines[tabs.tabs[i].path] ?? nil }
       all[id] = tabs
     }
@@ -308,12 +319,12 @@ extension AppModel {
     UserDefaults.standard.set(data, forKey: Self.editorTabsKey)
   }
 
-  func restoreEditorTabs() {
-    guard !Snapshots.isIsolatedRun, let data = UserDefaults.standard.data(forKey: Self.editorTabsKey) else { return }
+  static func loadEditorTabs() -> [UUID: EditorTabs] {
+    guard !Snapshots.isIsolatedRun, let data = UserDefaults.standard.data(forKey: editorTabsKey) else { return [:] }
     let saved = EditorTabs.decode(data)
     // Not something this build reads: the next save replaces it, so keep a copy.
-    if saved.isEmpty, data.count > 2 { UserDefaults.standard.set(data, forKey: Self.editorTabsKey + ".unreadable") }
-    restoreEditorTabs(saved)
+    if saved.isEmpty, data.count > 2 { UserDefaults.standard.set(data, forKey: editorTabsKey + ".unreadable") }
+    return saved
   }
 
   /// Puts tabs back without reading a file: each is read when it is first shown.
@@ -322,17 +333,34 @@ extension AppModel {
     unrestoredTabs = saved.filter { id, _ in !projects.contains { $0.id == id } }
     for (id, tabs) in saved where markdownDocks[id] == nil && projects.contains(where: { $0.id == id }) {
       let dock = MarkdownDock()
-      dock.docs = tabs.tabs.map { tab in
+      let docs = tabs.tabs.map { tab in
         let doc = makeDocument(URL(fileURLWithPath: tab.path), mode: .preview)
         doc.discussionThread = tab.thread
         doc.restored = true
         doc.restoredLine = tab.line
         return doc
       }
-      dock.selectedID = dock.docs.first { $0.url?.path == tabs.selected }?.id ?? dock.docs.first?.id
+      dock.restore(docs, tabs)
       dock.visible = tabs.visible
       dock.expanded = tabs.expanded
       dock.widthFraction = tabs.width
+      var folder: ObjCBool = false
+      if let checkout = tabs.checkout, FileManager.default.fileExists(atPath: checkout, isDirectory: &folder), folder.boolValue {
+        dock.checkout = checkout
+        dock.visitedCheckouts.insert(checkout)
+      }
+      if let closed = tabs.closed {
+        if tabs.visible, spaces.layout(for: id).root == nil {
+          let chat = closed.chat.flatMap(threadInfo(for:)).flatMap { $0.projectID == id && !$0.archived ? $0 : nil }
+          var isFolder: ObjCBool = false
+          let checkout = closed.checkout.flatMap {
+            FileManager.default.fileExists(atPath: $0, isDirectory: &isFolder) && isFolder.boolValue ? $0 : nil
+          }
+          dock.restoreClosed(chat: chat, checkout: checkout)
+        } else {
+          dock.expanded = false  // a chat opened after all: it is no longer closed, nor hidden
+        }
+      }
       markdownDocks[id] = dock
     }
   }
@@ -342,6 +370,12 @@ extension AppModel {
 struct EditorActions {
   var open: (LSPLocation) -> Void
   var back: () -> Void
+  var zoom: (Double?) -> Void
+  /// As they are now: a tab that isn't on screen has yet to take up a change.
+  var settings: () -> EditorSettings
+  /// Send this to the agent Ask Agent would, about what is selected in that pane.
+  var ask: (String, CodeEditorHost) -> Void
+  var handOff: (CodeEditorHost) -> Void
 }
 
 struct TightLabel: LabelStyle {

@@ -72,6 +72,7 @@ final class AppModel {
       previous.island = config.island
       previous.themeSurfaces = config.themeSurfaces
       previous.externalEditor = config.externalEditor
+      previous.editor = config.editor
       previous.notifyNeedsInput = config.notifyNeedsInput
       previous.notifyFinished = config.notifyFinished
       previous.notifyErrors = config.notifyErrors
@@ -165,11 +166,15 @@ final class AppModel {
   /// One workspace layout per project; only the active project's is on screen.
   private(set) var spaces = ProjectSpaces() {
     didSet {
-      if activeProjectID != spaces.active { activeProjectID = spaces.active }
+      if activeProjectID != spaces.active {
+        activeProjectID = spaces.active
+        terminalFilled = false  // filled over the project left, not over this one's work
+      }
       let next = spaces.current.active
+      if next != nil, let dock = spaces.active.flatMap({ markdownDocks[$0] }) { dock.chatOpened() }
       // A different chat takes its checkout with it. A companion terminal or a
       // project switch leaves the project's pin alone.
-      if oldValue.active == spaces.active, oldValue.current.active != next,
+      if oldValue.active == spaces.active, let last = oldValue.current.active, last != next,
         let next, threadInfo(for: next) != nil, markdownDock?.checkout != nil
       { markdownDock?.checkout = nil }
       if let next, recentPanes.first != next {
@@ -270,40 +275,37 @@ final class AppModel {
   var selection: UUID? {
     get { workspace.active }
     set {
-      quietPane = nil
-      if let newValue { TranscriptCommands.shared.userActed(goingTo: newValue) }
-      if newValue != nil { leaveBoards() }  // Picking a session returns to the workspace.
-      guard let id = newValue, let projectID = paneProject(id),
-        projects.contains(where: { $0.id == projectID })
-      else { return }
-      guard id != workspace.active || projectID != spaces.active else {
-        // Already the one in front, but behind the editor: picking it means seeing it.
-        if codeHidesPanes {
-          revealPanes()
-          focusPaneContent(id)
-        }
-        return
-      }
-      spaces.open(id, in: projectID, replacing: navigationTarget(in: projectID))
-      revealPanes()
-      focusPaneContent(id)
-      persist()
+      if let newValue { bringForward(newValue) } else { quietPane = nil }
     }
   }
   /// A chat about to be mounted that must not take the keyboard, as its composer otherwise
   /// does: the user sent it something from the code and is still there.
   @ObservationIgnored var quietPane: UUID?
 
-  /// Bring a chat in front, like picking it, but leave the keyboard where it is.
-  func showQuietly(_ id: UUID) {
-    guard let project = paneProject(id), projects.contains(where: { $0.id == project }) else { return }
-    if id != workspace.active || project != spaces.active {
-      // Behind a board nothing is mounted now, and by then the user has come to the chat.
-      if showingWorkspace, project != spaces.active || !workspace.threadIDs.contains(id) { quietPane = id }
-      spaces.open(id, in: project, replacing: navigationTarget(in: project))
-      persist()
+  /// Open `id` where it belongs and bring it into view. `focus: false` leaves the keyboard where
+  /// it is, and a board that was opened meanwhile up: an answer that was asked for from the code
+  /// is read while the code is worked on.
+  func bringForward(_ id: UUID, focus: Bool = true) {
+    if focus {
+      quietPane = nil
+      TranscriptCommands.shared.userActed(goingTo: id)
+      leaveBoards()  // Picking a session returns to the workspace.
     }
+    guard let projectID = paneProject(id), projects.contains(where: { $0.id == projectID }) else { return }
+    guard id != workspace.active || projectID != spaces.active else {
+      // Already the one in front, but behind the editor: picking it means seeing it.
+      if codeHidesPanes {
+        revealPanes()
+        if focus { focusPaneContent(id) }
+      }
+      return
+    }
+    // Behind a board nothing is mounted now, and by then the user has come to the chat.
+    if !focus, showingWorkspace, projectID != spaces.active || !workspace.threadIDs.contains(id) { quietPane = id }
+    spaces.open(id, in: projectID, replacing: navigationTarget(in: projectID))
     revealPanes()
+    if focus { focusPaneContent(id) }
+    persist()
   }
 
   /// The visible pane whose group a newly opened pane replaces in `project`: the active pane
@@ -381,25 +383,16 @@ final class AppModel {
     var title: String { self == .diff ? "Changes" : "Files" }
     var symbol: String { self == .diff ? "plusminus" : "folder" }
   }
-  private(set) var terminalThreads = Set<UUID>()
-  func closeTerminalDrawer(_ thread: UUID) {
-    terminalThreads.remove(thread)
-    TerminalTabStore.shared.cancelRestore(thread)
-  }
-  var showTerminal: Bool {
-    get { selection.map(terminalThreads.contains) ?? false }
-    set {
-      guard let selection else { return }
-      // No shell in a folder that isn't there: tmux would start it in the home folder.
-      if newValue, missingWorktrees.contains(selection) || worktreeWork.contains(selection) { return NSSound.beep() }
-      if newValue {
-        revealPanes()
-        if terminalThreads.insert(selection).inserted { TerminalTabStore.shared.requestRestore(selection) }
-      } else {
-        closeTerminalDrawer(selection)
-      }
-    }
-  }
+  /// The terminal panel (`showTerminal`, `terminalFillsContent`). Not saved: a launch starts on the work.
+  var terminalOpen = false
+  var terminalFilled = false
+  /// The keyboard came to the terminal from the editor, and goes back there.
+  @ObservationIgnored var terminalFromEditor = false
+  /// The command being put in a terminal (`runInTerminal`); the next one waits for it.
+  @ObservationIgnored var terminalRun: Task<Void, Never>?
+  /// What each checkout can run, as last read (`refreshProjectCommands`).
+  var projectCommands: [String: [ProjectCommand]] = [:]
+  var savedCommandsEditor: SavedCommandsRequest?
   var showDiff = false
   var inspectorTab: InspectorTab = .diff
   /// Wide viewer mode: the inspector claims much more width (for reading rendered documents).
@@ -416,7 +409,14 @@ final class AppModel {
     paletteScope = paletteScope == scope ? nil : scope
   }
   var showCheckouts = false
-  var switchingCheckout: String?
+  var switchingCheckout: String? {
+    didSet {
+      guard switchingCheckout == nil, let root = oldValue else { return }
+      for session in sessions.values where session.hasPendingPrompts && Git.inCheckout(session.thread.cwd, root: root) {
+        session.resumeAfterCheckoutChange()
+      }
+    }
+  }
   var switchedCheckout: (cwd: String, revision: UUID)?
   /// The Git operation being reviewed (see `GitOperationSheet`).
   var gitOperationRequest: GitOperationRequest?
@@ -574,7 +574,7 @@ final class AppModel {
   var preparingThreadWorkspaces = 0
 
   var preparingSessions: Bool {
-    preparingThreadWorkspaces > 0 || !newChatStarting.isEmpty || !ramblePreparing.isEmpty || !statusRuns.isEmpty
+    switchingCheckout != nil || preparingThreadWorkspaces > 0 || !newChatStarting.isEmpty || !ramblePreparing.isEmpty || !statusRuns.isEmpty
       || rambles.contains { $0.tasks.contains { $0.status == .launching } }
   }
 
@@ -665,7 +665,7 @@ final class AppModel {
 
   /// The changes are on screen: a tab of the editor in Code view, else the panel on the right.
   var changesShown: Bool {
-    if showingCode { return markdownDock.flatMap(changesThread) != nil }
+    if showingCode { return markdownDock?.panes.changesPane != nil && workPlace != nil }
     return githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
       && showDiff && inspectorTab == .diff
   }
@@ -676,8 +676,15 @@ final class AppModel {
 
   func openInspector(_ tab: InspectorTab) {
     leaveBoards()
+    terminalFilled = false
     if showingCode, let dock = markdownDock {
-      if tab == .files { showFiles() } else if workPlace != nil { dock.showsChanges = true }
+      if tab == .files {
+        showFiles()
+      } else if let pane = dock.panes.changesPane {
+        dock.goToPane(pane)  // already on show there
+      } else if workPlace != nil {
+        dock.showsChanges = true
+      }
     } else {
       if tab == .files { agentsShowFiles = false }
       inspectorTab = tab
@@ -686,7 +693,10 @@ final class AppModel {
   }
 
   func toggleInspector(_ tab: InspectorTab) {
-    if tab == .files ? rightFilesShown : changesShown {
+    // In a pane other than the one in use, asking for the changes goes there: with little room
+    // that pane isn't even on screen.
+    let shown = tab == .files ? rightFilesShown : changesShown
+    if shown, !showingCode || markdownDock?.showsChanges == true {
       if showingCode { markdownDock?.showsChanges = false } else { showDiff = false }
     } else {
       openInspector(tab)
@@ -809,7 +819,11 @@ final class AppModel {
     drafts[thread] = merged
     draftRestores[thread, default: 0] += 1
     if focus {
-      if paneProject(thread) == spaces.active { revealPanes() }
+      if let closed = closedChat, closed.id == thread {
+        bringForward(thread)  // what was added has to be seen, and the chat was put away
+      } else if paneProject(thread) == spaces.active {
+        revealPanes()
+      }
       focusComposer(thread)
     }
   }
@@ -906,7 +920,8 @@ final class AppModel {
     }
   }
 
-  init(store: Store = Store(), sessionHost host: SessionHostClient? = nil) {
+  /// `savedTabs` stands in for the saved editor tabs, for checks of a relaunch.
+  init(store: Store = Store(), sessionHost host: SessionHostClient? = nil, savedTabs: [UUID: EditorTabs]? = nil) {
     self.sessionHost = host
     self.store = store
     messageSearch = MessageSearchStore(url: MessageIndex.url(beside: store.stateURL, isolated: Snapshots.isIsolatedRun))
@@ -946,7 +961,10 @@ final class AppModel {
     drafts = draftStore.load(keeping: readable.map { Set($0.threads.map(\.id)) })
     draftAttachments = draftStore.loadAttachments(keeping: readable.map { Set($0.threads.map(\.id)) })
     if !loaded.readable, FileManager.default.fileExists(atPath: store.stateURL.path) { draftStore.keepBadCopy() }
-    spaces = ProjectSpaces.restore(from: state, extra: ScratchStore.shared.dockedIDsByProject)
+    let savedTabs = savedTabs ?? Self.loadEditorTabs()
+    spaces = ProjectSpaces.restore(
+      from: state, extra: ScratchStore.shared.dockedIDsByProject,
+      leftEmpty: Set(savedTabs.filter { $0.value.visible && $0.value.closed != nil }.keys))
     if let ids = UserDefaults.standard.stringArray(forKey: "collapsedProjects") {
       collapsedProjects = Set(ids.compactMap(UUID.init(uuidString:)))
     }
@@ -1010,7 +1028,8 @@ final class AppModel {
       self.watchdog = watchdog
     }
     restoreInspectorState()
-    restoreEditorTabs()
+    adoptOldEditorWraps()
+    restoreEditorTabs(savedTabs)
     let projectIDs = state.projects.map(\.id)
     Task { [githubCache] in
       let cached = await Task.detached(priority: .utility) { githubCache.loadAll(projectIDs) }.value
@@ -1155,17 +1174,34 @@ final class AppModel {
       ?? browsers.page(pane: id)?.thread.projectID
   }
 
-  /// Take a non-thread pane (terminal, note) out of every workspace; an emptied visible
-  /// workspace falls back to the project's most recent thread.
+  /// Take a non-thread pane (terminal, note) out of every workspace (see `workspaceEmptied`
+  /// for when it was the last).
   func removeFromWorkspace(_ id: UUID) {
     let wasActive = workspace.active == id
+    let shown = workspace.threadIDs.contains(id), place = workPlace?.cwd
     // Forget, not just remove: a companion may be stashed with an off-screen chat.
     spaces.forget(id)
-    if workspace.root == nil, let project = activeProject {
-      spaces.activate(project.id, fallback: mostRecentThread(in: project)?.id)
-    }
+    if shown { workspaceEmptied(closing: id, in: place) }
     if wasActive, let next = workspace.active { focusPaneContent(next) }  // any pane kind
     persist()
+  }
+
+  /// Closing `id` may have left nothing on screen. Beside the code that is what was asked for:
+  /// the editor has the window, and goes on in the checkout the chat was in. The split has
+  /// nothing else to show, so there the project's most recent thread opens.
+  private func workspaceEmptied(closing id: UUID, in cwd: String?) {
+    guard workspace.root == nil, let project = activeProject else { return }
+    guard showingCode, let dock = markdownDock else {
+      return spaces.activate(project.id, fallback: mostRecentThread(in: project)?.id)
+    }
+    let inside = MarkdownPanelHitArea.keyboardIsInside
+    dock.chatsClosed(last: threadInfo(for: id)?.id, in: cwd)
+    // Someone typing a question for an agent, or in the sidebar, keeps their place.
+    if inside {
+      dock.focused = true
+    } else if MarkdownPanelHitArea.paneHoldsKeyboard || MarkdownPanelHitArea.nothingHoldsKeyboard {
+      dock.takeKeyboard()
+    }
   }
 
   /// Split / swap within the active project. Threads of another project are refused.
@@ -1480,7 +1516,8 @@ final class AppModel {
   // MARK: - Project spaces
 
   /// Show `project`'s workspace. Sessions, terminals and TUIs of the previous project keep
-  /// running; an empty workspace opens the project's most recent thread.
+  /// running; an empty workspace opens the project's most recent thread, unless its chats were
+  /// closed to leave the code alone.
   func switchProject(_ id: UUID) {
     guard let project = projects.first(where: { $0.id == id }) else { return }
     columnPeek = false
@@ -1489,7 +1526,8 @@ final class AppModel {
     closeGitGraph()
     if let d = openRambleID, rambles.first(where: { $0.id == d })?.projectID != id { openRambleID = nil }
     guard id != spaces.active || workspace.root == nil else { return }
-    spaces.activate(id, fallback: mostRecentThread(in: project)?.id)
+    let codeAlone = markdownDocks[id].map { $0.isShown && $0.emptied } ?? false
+    spaces.activate(id, fallback: codeAlone ? nil : mostRecentThread(in: project)?.id)
     if let a = workspace.active { focusComposer(a) }
     persist()
     if let preloadID { cancelSessionPreload(for: preloadID) }
@@ -1562,15 +1600,12 @@ final class AppModel {
 
   /// Close a pane, keeping its thread. A chat leaves with its companion panes, terminals or a
   /// browser (they come back when it is reopened). Refused when that would leave nothing on
-  /// screen (`canClose`).
+  /// screen (`canClose`), which in Code view it never does: the editor is there.
   func closePane(_ id: UUID) {
-    guard workspace.canClose(id) else { return }
-    let wasActive = workspace.active == id
+    guard workspace.threadIDs.contains(id), workspace.canClose(id) || showingCode else { return }
+    let wasActive = workspace.active == id, place = workPlace?.cwd
     workspace.remove(id)
-    // Defensive, like `removeFromWorkspace`: never leave the workspace blank.
-    if workspace.root == nil, let project = activeProject {
-      spaces.activate(project.id, fallback: mostRecentThread(in: project)?.id)
-    }
+    workspaceEmptied(closing: id, in: place)
     if wasActive, let next = workspace.active { focusPaneContent(next) }  // any pane kind
     persist()
   }
@@ -1619,20 +1654,26 @@ final class AppModel {
     stepPane(by: offset)
   }
 
+  /// ⌥⌘→ has somewhere to go: another pane, or in Code view the chat that was put away.
+  var canStepPanes: Bool { workspace.threadIDs.count > 1 || (codeHidesPanes && hiddenChat != nil) }
+
   func stepPane(by offset: Int) {
     let ids = workspace.threadIDs
-    guard ids.count > 1 else { return }
+    guard ids.count > 1 else {
+      if canStepPanes { bringBackChat() }
+      return
+    }
     let index = workspace.active.flatMap { ids.firstIndex(of: $0) } ?? 0
     focusPane(ids[((index + offset) % ids.count + ids.count) % ids.count])
   }
 
   /// ⌘W (File › Close). In the main window with several panes on screen it works on panes, like
-  /// VS Code, and never closes the window: with the focus in an open ⌘J drawer it hides the
-  /// drawer (its shells keep running, as with ⌘J), otherwise it closes the active pane (a
+  /// VS Code, and never closes the window: with the focus in the terminal panel (or that over
+  /// everything) it hides the panel (its shells keep running, as with ⌘J), otherwise it closes the active pane (a
   /// terminal through the same confirmation as its ✕, a browser is hidden, a chat closes with
   /// its companions, and a chat whose companions are all that's left beeps, as it has no ✕).
-  /// In Code view it is the editor's (`closeInEditor`) unless the chat has the keyboard, and
-  /// the window stays. In Agents a single pane, or a board over the workspace, closes the window
+  /// In Code view it is the editor's (`closeInEditor`) unless the chat has the keyboard: then
+  /// that chat closes, the only one included, and the window stays. In Agents a single pane, or a board over the workspace, closes the window
   /// as usual; the palette just closes itself. A popped-out terminal asks before ending a running process, like its pane's
   /// ✕. A popover or other window without a close button (a settings popover's field has the
   /// keyboard) is left alone: `performClose` would only beep, and nothing behind it may close.
@@ -1651,23 +1692,28 @@ final class AppModel {
       showPalette = false
       return
     }
-    if closeInEditor() { return }
-    if let thread = DrawerFocusMarker.focusedDrawer(in: main), terminalThreads.contains(thread) {
-      closeTerminalDrawer(thread)
+    if !columnPeek, showTerminal, terminalFilled || TerminalPanelMarker.hasKeyboard {
+      closeTerminalPanel()
       return
     }
-    guard showingWorkspace, workspace.threadIDs.count > 1 else {
-      // The only chat, beside the code: it can't be closed, and the window has files open.
-      if showingCode { return NSSound.beep() }
+    if closeInEditor() { return }
+    if showingCode, workspace.root == nil { return closeNewChatBesideCode() }
+    guard showingCode || (showingWorkspace && workspace.threadIDs.count > 1) else {
       main.performClose(nil)
       return
     }
     guard let id = workspace.active, workspace.threadIDs.contains(id) else { return NSSound.beep() }
+    closeAnyPane(id)
+  }
+
+  /// Close a pane whatever it shows, as its own ✕ does: a terminal asks before ending a running
+  /// process, a browser is hidden, a chat leaves with its companions.
+  func closeAnyPane(_ id: UUID) {
     if ScratchStore.shared.entry(id) != nil {
       requestCloseScratch(id)
     } else if browsers.page(pane: id) != nil {
       removeFromWorkspace(id)
-    } else if workspace.canClose(id) {
+    } else if workspace.canClose(id) || showingCode {
       closePane(id)
     } else {
       NSSound.beep()
@@ -1678,7 +1724,6 @@ final class AppModel {
     spaces.remove(thread: thread) {
       project(for: thread).flatMap { mostRecentThread(in: $0)?.id }
     }
-    closeTerminalDrawer(thread.id)
     if let index = projects.firstIndex(where: { $0.id == thread.projectID }) {
       projects[index].threadOrder?.removeAll { $0 == thread.id }
     }
@@ -1785,8 +1830,9 @@ final class AppModel {
   /// every click into the terminal and came back on every click out, and each time the split
   /// was laid out again and the shell reflowed to a new width (with the inspector open, the
   /// terminal was squeezed to its minimum and could end up scrolled out of view).
+  /// A chat closed beside the code still says which checkout the editor is in (`closedChat`).
   var chromeThread: ThreadInfo? {
-    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
+    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) } ?? closedChat
   }
 
   func threads(in project: Project) -> [ThreadInfo] {
@@ -1839,7 +1885,7 @@ final class AppModel {
   /// Non-nil when the thread's agent can't be started.
   func unavailableAgentMessage(for thread: ThreadInfo) -> String? {
     if let sessionHostError { return sessionHostError }
-    if let switchingCheckout, Git.path(thread.cwd, isInside: switchingCheckout) { return "Changing checkout…" }
+    if isSwitchingCheckout(thread.cwd) { return "Changing checkout…" }
     if missingWorktrees.contains(thread.id) { return "This thread’s worktree is not on disk. Recreate it to continue." }
     if worktreeWork.contains(thread.id) { return "This thread’s worktree is being removed." }
     if let a = config.agent(thread.agent), a.enabled { return nil }
@@ -2023,6 +2069,7 @@ final class AppModel {
     let host = isStatus ? nil : sessionHost
     let s = host?.session(thread, spec: spec, cached: cachedItems)
       ?? ThreadSession(thread: thread, spec: spec, cachedItems: reconcileReturned(thread.id, cachedItems))
+    s.checkoutChanging = { [weak self] cwd in self?.isSwitchingCheckout(cwd) == true }
     s.configurePermissions(config: config, projectPath: project(for: thread)?.path)
     if isStatus {
       s.onNeedsInput = { [weak s] _ in s?.answerPlannerPermission() }
@@ -2132,6 +2179,13 @@ final class AppModel {
     newChatAttachments[project.id] = nil
     newChatErrors[project.id] = nil
     forgetCheckouts()
+    // The project folder's own terminals go like those of its chats.
+    let terminals = TerminalOwner.folder(project.path)
+    TerminalTabStore.shared.removeAll(for: terminals)
+    if !Snapshots.isIsolatedRun {
+      let base = terminals.sessionName
+      Task.detached { for name in Tmux.sessions() where name == base || name.hasPrefix(base + "-") { Tmux.kill(name) } }
+    }
     persist()
     refreshMessageIndex()
   }
@@ -2271,9 +2325,11 @@ final class AppModel {
       subagentCoordinator.noteThreadDeleted(thread.id)
       if sessionHost == nil { store.deleteTranscript(thread.id) }
       browsers.retire(thread: thread.id)
-      guard !thread.isHidden, !Snapshots.isIsolatedRun else { continue }
+      guard !thread.isHidden else { continue }
+      let tabs = TerminalTabStore.shared.removeAll(for: .thread(thread.id))
+      guard !Snapshots.isIsolatedRun else { continue }
       let base = terminalSessionName(thread)
-      let names = [base, OpenInTerminal.sessionName(thread)] + TerminalTabStore.shared.removeAll(for: thread.id)
+      let names = [base, OpenInTerminal.sessionName(thread)] + tabs
       for name in names { TerminalCache.shared.remove(name) }
       terminalNames.formUnion(names)
       tabPrefixes.append(base + "-")
@@ -2322,13 +2378,19 @@ final class AppModel {
     let leaving = Set(deletion.worktrees(protecting: workingDirectories)
       .filter { !$0.isHidden && !cleanup.sharedIDs.contains($0.id) }.map(\.effectiveWorktreePath))
     checkoutsBeingDeleted.formUnion(leaving)
-    for root in leaving { languageServers.stop(in: root) }
+    for root in leaving {
+      languageServers.stop(in: root)
+      TerminalTabStore.shared.forgetFolders(in: root)
+      // Picked, it would keep the files and the terminal panel on a folder that is going.
+      for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: root) }) == true { dock.checkout = nil }
+    }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
       defer { Task { @MainActor [weak self] in self?.checkoutsBeingDeleted.subtract(leaving) } }
       // A new worktree's setup still running would start a terminal after this sweep.
       await WorktreeSetupRuns.cancelAndWait(deleted)
       var names = terminalNames
       for name in Tmux.sessions() where tabPrefixes.contains(where: name.hasPrefix) { names.insert(name) }
+      for root in leaving { names.formUnion(Tmux.folderSessions(in: root)) }
       for name in names { Tmux.kill(name) }
       // Inherited terminals can share an owner's worktree. Stop the whole batch before touching Git.
       for stopped in agentsStopped { await stopped.value }
@@ -2703,10 +2765,15 @@ final class AppModel {
     worktreeBaseSHA: String? = nil, freshWorktree: FreshWorktrees.Token? = nil,
     select: Bool = true
   ) -> ThreadInfo {
+    let changing = isSwitchingCheckout(cwd ?? project.path)
     let t = createThread(
       in: project, agent: agent, cwd: cwd, branch: branch, isWorktree: isWorktree, worktreePath: worktreePath, title: title,
-      linkedItem: linkedItem, terminalUI: terminalUI, prompt: firstMessage, launch: launch,
+      linkedItem: linkedItem, terminalUI: terminalUI && !changing, prompt: firstMessage, launch: launch,
       worktreeBaseSHA: worktreeBaseSHA, freshWorktree: freshWorktree, select: select)
+    if changing {
+      if !firstMessage.isEmpty { insertIntoComposer(firstMessage, thread: t.id, focus: false) }
+      return t
+    }
     let text = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
     if !terminalUI, !text.isEmpty {
       session(for: t, cachedItems: []).send(text)

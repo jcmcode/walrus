@@ -442,7 +442,8 @@ struct NewChatView: View {
     .onAppear {
       text = previewText ?? model.newChatDrafts[project.id] ?? ""
       attachments = model.newChatAttachments[project.id] ?? []
-      focused = !covered
+      // Beside the code, not when a file was just asked for: ⌘N lets go of the editor first.
+      focused = !covered && !model.markdownPanelFocused
       if previewOffers == nil { model.refreshStatusOffers() }
     }
     .onChange(of: agent, initial: true) { _, agent in

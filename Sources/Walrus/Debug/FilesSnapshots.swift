@@ -308,6 +308,35 @@ extension FilesSnapshots {
     precondition(reason()?.contains(child.title) == true)
     session.status = .idle
     precondition(reason() == nil)
+    session.stageForSnapshot(queued: ["follow up"])
+    precondition(reason()?.contains(child.title) == true)
+    m.switchingCheckout = other
+    precondition(m.isSwitchingCheckout(child.cwd) && !m.isSwitchingCheckout(repo))
+    shots.shot("layout-changing-checkout", CGSize(width: 1000, height: 640), settle: 0.5) {
+      RootView(git: git)
+    }
+    let delayed = m.startThread(in: project, agent: "codex", cwd: child.cwd, firstMessage: "keep me", select: false)
+    precondition(m.drafts[delayed.id] == "keep me" && m.existingSession(delayed.id) == nil)
+    let delayedSession = m.session(for: delayed, cachedItems: [])
+    delayedSession.send("also keep")
+    precondition(delayedSession.items.isEmpty && m.drafts[delayed.id] == "also keep\n\nkeep me")
+    m.switchingCheckout = nil
+    precondition(session.queued == ["follow up"])
+    session.cancel()
+    precondition(reason() == nil)
+    print("PASS checkout switch protects queued prompts, new threads and direct sends in subfolders")
+    var second = Project(name: "Subfolder", path: child.cwd)
+    let fork = ThreadInfo(projectID: second.id, agent: "codex", cwd: child.cwd, branch: "fork-topic")
+    m.projects.append(second)
+    m.threads.append(fork)
+    precondition(!m.shouldWithholdSetup(from: other, currentBranch: "feature/layout"))
+    second.worktreeSetup = WorktreeSetup(withheld: [fork.id])
+    m.projects[m.projects.count - 1] = second
+    precondition(m.shouldWithholdSetup(from: other, currentBranch: "feature/layout"))
+    precondition(!m.shouldWithholdSetup(from: repo, currentBranch: "main"))
+    precondition(m.shouldWithholdSetup(from: repo, currentBranch: "fork-topic"))
+    precondition(m.shouldWithholdSetup(from: repo, currentBranch: "main", targetBranch: "fork-topic"))
+    print("PASS setup withholding follows checkout across projects and current and target branches after confirmation")
     m.worktreeWork.insert(child.id)
     precondition(reason() != nil)
     m.worktreeWork.remove(child.id)

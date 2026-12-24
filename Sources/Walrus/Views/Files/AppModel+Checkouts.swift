@@ -2,8 +2,12 @@ import AppKit
 import WalrusCore
 
 extension AppModel {
+  func isSwitchingCheckout(_ cwd: String) -> Bool {
+    switchingCheckout.map { Git.inCheckout(cwd, root: $0) } ?? false
+  }
+
   func checkoutLocked(_ cwd: String, thread: UUID?) -> Bool {
-    if let switchingCheckout, Git.path(cwd, isInside: switchingCheckout) { return true }
+    if isSwitchingCheckout(cwd) { return true }
     if checkoutsBeingDeleted.contains(cwd) { return true }
     if let thread, worktreeUnavailable(thread) { return true }
     return worktreeWork.union(missingWorktrees).contains {
@@ -15,12 +19,15 @@ extension AppModel {
   /// The branch belongs to the whole checkout, including subagents working in subfolders
   /// and chats in other projects. Recompute on confirmation, never trust the menu's list.
   func checkoutUsers(_ root: String) -> [ThreadInfo] {
-    threads.filter { WorktreeRelease.uses($0, root: root) }
+    threads.filter {
+      Git.inCheckout($0.cwd, root: root)
+        || ($0.isWorktree && Git.canonicalPath($0.effectiveWorktreePath) == Git.canonicalPath(root))
+    }
   }
 
   func checkoutDocuments(_ root: String) -> [MarkdownDocument] {
     markdownDocks.values.flatMap(\.docs).filter { doc in
-      doc.url.map { editorPath($0, in: root) != nil || Git.path($0.path, isInside: root) } ?? false
+      doc.url.map { Git.inCheckout($0.path, root: root) } ?? false
     }
   }
 
@@ -43,7 +50,7 @@ extension AppModel {
     _ root: String, users: [ThreadInfo], before action: String = "switching branches", holding: Bool = false
   ) -> String? {
     if sessionHostError != nil { return "Reconnect the session host to check which agents are working." }
-    if (switchingCheckout != nil && !holding) || changeModels.contains(where: { $1.committing && Git.path($0, isInside: root) }) {
+    if (switchingCheckout != nil && !holding) || changeModels.contains(where: { $1.committing && Git.inCheckout($0, root: root) }) {
       return "Wait for the current Git operation to finish."
     }
     if users.contains(where: { worktreeUnavailable($0.id) })
@@ -54,7 +61,10 @@ extension AppModel {
     if let terminal = users.first(where: { $0.terminalHandoff == true }) {
       return "“\(terminal.title)” is in Terminal UI. Return to Chat before \(action)."
     }
-    if let busy = users.first(where: { existingSession($0.id)?.hasWorkForUpdate == true }) {
+    if let busy = users.first(where: {
+      guard let session = existingSession($0.id) else { return false }
+      return session.hasWorkForUpdate || session.composerFileCheck != nil
+    }) {
       return "“\(busy.title)” is working here. Wait for it to finish or stop it before \(action)."
     }
     return nil
@@ -65,6 +75,23 @@ extension AppModel {
     alert.messageText = "Couldn’t change checkout"
     alert.informativeText = message
     alert.run(on: mainWindow) { _ in }
+  }
+
+  /// Keep the reviewed HEAD even if the user moves to another checkout while naming it.
+  private func offerNewBranch(_ message: String, cwd: String, reviewed: Git.Checkouts) {
+    let alert = NSAlert()
+    alert.messageText = "Keep the detached commit?"
+    alert.informativeText = message
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+    field.placeholderString = "Branch name"
+    alert.accessoryView = field
+    alert.window.initialFirstResponder = field
+    alert.addButton(withTitle: "New Branch…")
+    alert.addButton(withTitle: "Cancel")
+    alert.run(on: mainWindow) { [weak self] response in
+      guard response == .alertFirstButtonReturn else { return }
+      self?.requestBranch(field.stringValue, existing: nil, cwd: cwd, reviewed: reviewed)
+    }
   }
 
   /// Idle chats keep their history but the files beneath them change. Save through the
@@ -97,27 +124,38 @@ extension AppModel {
         guard self.workPlace?.cwd == cwd, Set(current.map(\.id)) == Set(users.map(\.id)),
           !self.checkoutDocuments(root).contains(where: \.isDirty)
         else { return self.checkoutNotice("The checkout, chats or edits changed. Review them and try again.") }
+        let projects = self.projects.map(\.path).filter { $0 != cwd && Git.inCheckout($0, root: root) }
         self.switchingCheckout = root
-        defer { self.switchingCheckout = nil }
+        defer {
+          self.switchingCheckout = nil
+          self.refreshAfterSwitch(cwd, root: root)
+        }
         do {
           try await Task.detached(priority: .userInitiated) {
-            if let existing { try Git.switchBranch(cwd, to: existing, reviewed: reviewed) }
-            else { try Git.createBranch(cwd, named: name, reviewed: reviewed) }
+            if let existing {
+              for folder in projects { try Git.requireProjectFolder(folder, root: root, on: existing) }
+              try Git.switchBranch(cwd, to: existing, reviewed: reviewed)
+            } else { try Git.createBranch(cwd, named: name, reviewed: reviewed) }
           }.value
-          self.refreshAfterSwitch(cwd, root: root)
+        } catch let error as GitError where error.offersNewBranch {
+          self.offerNewBranch(error.message, cwd: cwd, reviewed: reviewed)
         } catch { self.checkoutNotice((error as? GitError)?.message ?? error.localizedDescription) }
       }
     }
   }
 
   func refreshAfterSwitch(_ cwd: String, root: String) {
-    switchedCheckout = (cwd, UUID())
+    let visible = workPlace.flatMap { Git.inCheckout($0.cwd, root: root) ? $0.cwd : nil }
+    switchedCheckout = (visible ?? cwd, UUID())
+    if visible != nil { refreshProjectCommands() }
     for doc in checkoutDocuments(root) where doc.loaded && !doc.isDirty {
       doc.reloadFromDisk()
       if doc.showsCodeEditor { doc.editor.refreshMarks() }
     }
-    Task { _ = await loadFileIndex(for: cwd, force: true) }
-    if let changes = changeModels[cwd], changes.isOnScreen {
+    for path in Set(fileIndex.keys).union([cwd, visible ?? cwd]) where Git.inCheckout(path, root: root) {
+      Task { _ = await loadFileIndex(for: path, force: true) }
+    }
+    for (path, changes) in changeModels where changes.isOnScreen && Git.inCheckout(path, root: root) {
       Task { await changes.refresh(force: true) }
     }
   }
@@ -129,9 +167,10 @@ extension AppModel {
     let root = config.worktreeRoot
     let agent = preferredAgent(for: project)
     let source = reviewed.current.path
-    let withheld = threads.contains {
-      (Git.path($0.cwd, isInside: source) || $0.branch == name) && isWorktreeSetupWithheld($0)
+    func mustSkipSetup(_ model: AppModel) -> Bool {
+      model.shouldWithholdSetup(from: source, currentBranch: reviewed.current.branch, targetBranch: name)
     }
+    let withheld = mustSkipSetup(self)
     let alert = NSAlert()
     alert.messageText = "Create a worktree for “\(name)”?"
     let start = existing == nil ? "Start a new branch from \(reviewed.current.branch ?? "HEAD"). " : ""
@@ -150,15 +189,22 @@ extension AppModel {
       guard workPlace?.cwd == cwd, newThreadTarget?.id == project.id, switchingCheckout == nil,
         !checkoutLocked(cwd, thread: workPlace?.thread), !agent.isEmpty
       else { return checkoutNotice("Check that the project, checkout and a chat agent are available.") }
-      switchingCheckout = cwd
+      let skip = withheld || mustSkipSetup(self)
+      switchingCheckout = source
       Task {
-        defer { self.switchingCheckout = nil }
+        defer {
+          self.switchingCheckout = nil
+          self.refreshAfterSwitch(cwd, root: source)
+        }
         do {
           let made = try await Task.detached(priority: .userInitiated) {
             try Git.newWorktree(cwd, repo: project.path, root: root, name: name, existing: existing, reviewed: reviewed)
           }.value
-          guard self.projects.contains(where: { $0.id == project.id && $0.path == project.path && $0.worktreeSetup == project.worktreeSetup })
+          guard let current = self.projects.first(where: { $0.id == project.id && $0.path == project.path }),
+            current.worktreeSetup?.command == project.worktreeSetup?.command,
+            (current.worktreeSetup?.copy ?? []) == (project.worktreeSetup?.copy ?? [])
           else { return self.checkoutNotice("The project changed. The new worktree is at \(made.path). Setup was skipped.") }
+          let withheld = skip || mustSkipSetup(self)
           let thread = self.createThread(
             in: project, agent: agent, cwd: made.path, branch: name, isWorktree: true, title: name,
             worktreeBaseSHA: made.start, freshWorktree: withheld ? nil : made.token, select: false)
