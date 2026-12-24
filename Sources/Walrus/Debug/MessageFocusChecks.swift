@@ -308,6 +308,44 @@ struct MessageFocusChecks {
     check("the footer leads to the messages", end > 60 && abs(list.documentVisibleRect.minY - end) < 2,
       "scrolled from \(top) to \(list.documentVisibleRect.minY) of \(end)")
     save("palette-messages-revealed")
+    // ⌘P in the same palette: the same words name chats and messages, but no file.
+    // A real checkout by now: until here, that its files can't be listed was part of the check.
+    if let cwd = model.chromeThread?.cwd {
+      let folder = URL(fileURLWithPath: cwd)
+      try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      for name in ["App.swift", "AppDelegate.swift", "README.md"] {
+        try? Data().write(to: folder.appendingPathComponent(name))
+      }
+      _ = Shell.run(["git", "init", "-q", cwd])
+      var loaded = false
+      Task {
+        _ = await model.loadFileIndex(for: cwd, force: true)
+        loaded = true
+      }
+      Snapshots.wait(upTo: 5, step: 0.02) { loaded }
+    }
+    model.togglePalette(.files)
+    watch(0.6)
+    save("palette-messages-files")
+    let listed = list.documentView?.frame.height ?? 0
+    if let editor { editor.keyDown(with: Snapshots.keyDown("\r", code: 36, in: window)!) }
+    Snapshots.spin(0.2)
+    check("⌘P finds only files", listed < 120 && model.paletteScope == .files && model.selection != jitter, "\(listed) pt of rows")
+    type("app")
+    watch(0.6)
+    save("palette-messages-files-found")
+    model.togglePalette(.all)
+    type(query)
+    watch(0.8)
+    let messages = NSPoint(x: hint.x, y: list.convert(list.bounds, to: nil).minY - 15)
+    for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+      if let event = NSEvent.mouseEvent(
+        with: kind, location: messages, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+        window.sendEvent(event)
+      }
+    }
+    Snapshots.spin(0.5)
     if let editor { editor.keyDown(with: Snapshots.keyDown("\r", code: 36, in: window)!) }
     Snapshots.spin(0.3)
     check("Return then opens the message", !model.showPalette && SubagentNavigator.shared.path == [.session(threadID: jitter)],
