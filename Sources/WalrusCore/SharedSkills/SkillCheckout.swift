@@ -204,7 +204,13 @@ struct SkillCheckout {
     if tracked {
       item.copy = nil
     } else if let current, let stamp = item.copy, stamp.owns(current), let agents {
-      let files = try SkillFiles.placed(in: SkillFolder(name, in: agents.fd), stamp: stamp)
+      // Old receipts only had a whole-directory digest. When the original
+      // still matches, it supplies the placed paths even after a script ran.
+      let baseline: SkillStamp
+      if stamp.files == nil, let desired, desired.hash == stamp.hash {
+        baseline = SkillStamp(current, hash: stamp.hash, files: desired.manifest)
+      } else { baseline = stamp }
+      let files = try SkillFiles.placed(in: SkillFolder(name, in: agents.fd), stamp: baseline)
       if files.hash != stamp.hash { return SkillIssue(path, "Edited copy", edit: files.hash) }
       if stamp.files == nil { item.copy = SkillStamp(current, hash: stamp.hash, files: files.manifest) }
       if current.st_mode & 0o700 != 0o700 {
@@ -269,6 +275,12 @@ struct SkillCheckout {
           try save(item)
         } catch {
           try? FileManager.default.removeItem(atPath: stagePath + "/" + temp)
+          if (try? stage.info(temp)) == nil {
+            item.staging = nil
+            item.stageParent = nil
+            item.pending = nil
+            item.removing = nil
+          }
           throw error
         }
       }
@@ -307,7 +319,11 @@ struct SkillCheckout {
     var remaining = [RetiredSkill]()
     for old in retired.dropLast(keep) {
       do {
-        if try !old.clean(live: live) { item.remember(old.path) }
+        var current = live
+        if current == nil, let last = retired.last, last.id != old.id {
+          current = try? SkillFolder(last.path)
+        }
+        if try !old.clean(live: current) { item.remember(old.path) }
       } catch { remaining.append(old) }
     }
     remaining += retired.suffix(keep)

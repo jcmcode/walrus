@@ -65,6 +65,7 @@ package struct SkillImport: Sendable {
     if paths.count == 1, files.entries.keys.filter({ !$0.contains("/") }).count != 1 {
       throw SkillProblem("Choose the folder containing SKILL.md, without unrelated files beside the folder.")
     }
+    var total = 0, count = 0
     return try paths.map { path in
       let prefix = String(path.dropLast(8))
       var nested = SkillFiles()
@@ -74,7 +75,13 @@ package struct SkillImport: Sendable {
         if files.links[key] != nil, let data = entry.data { try nested.addLink(relative, data: data) }
         else { try nested.add(relative, data: entry.data, mode: entry.mode) }
       }
-      return try Self(nested.expanded(), suggest: true)
+      let expanded = try nested.expanded()
+      count += expanded.entries.count
+      total += expanded.entries.values.reduce(0) { $0 + ($1.data?.count ?? 0) }
+      guard count <= SkillFiles.maxCount, total <= SkillFiles.maxSize else {
+        throw SkillProblem("These skills are too large to review together. Choose one folder at a time.")
+      }
+      return try Self(expanded, suggest: true)
     }
   }
 

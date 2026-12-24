@@ -165,16 +165,17 @@ package struct SkillStore: Sendable {
       let root = try SkillFolder(directory.path)
       let name = stateURL.lastPathComponent
       var state = SkillState()
-      if try root.info(name) != nil {
-        let bytes = try root.read(name)
+      if let original = try root.info(name) {
         do {
+          let bytes = try root.read(name)
           if let (saved, previous) = cache.last, saved == bytes { state = previous }
           else {
             state = try SkillState(bytes)
             cache.last = (bytes, state)
           }
-        }
-        catch {
+        } catch {
+          guard original.st_mode & S_IFMT == S_IFREG,
+            try root.info(name)?.st_ino == original.st_ino else { throw error }
           let backup = "unreadable-skills-\(UUID()).json"
           guard renameatx_np(root.fd, name, root.fd, backup, UInt32(RENAME_EXCL)) == 0 else { throw error }
           throw SkillProblem("Walrus saved the unreadable settings as \(backup). Your skill copies are still in place.")
@@ -298,7 +299,10 @@ package struct SkillStore: Sendable {
 
   package func checkedPaths(in path: String) throws -> [String] {
     let path = Git.canonicalPath(path)
-    if !FileManager.default.fileExists(atPath: directory.path) { return [] }
+    if access(directory.path, F_OK) != 0 {
+      if errno == ENOENT { return [] }
+      throw skillIO("Skills")
+    }
     let root = try SkillFolder(directory.path)
     guard try root.info(stateURL.lastPathComponent) != nil else {
       if try root.names().contains(where: { $0.hasPrefix("unreadable-skills-") }) { throw skillIO("Skills") }

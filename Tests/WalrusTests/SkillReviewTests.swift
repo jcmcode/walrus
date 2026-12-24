@@ -30,6 +30,8 @@ func skillDownloadTests(_ t: T) throws {
       t.expect(try SkillImport(url: url).files.contains { $0.path == "latest.md" })
       t.expect(try SkillImport(url: url).files.contains { $0.path == "node_modules/.bin/run" && $0.executable })
     }
+    try fm.createSymbolicLink(at: dir.appendingPathComponent("absolute"), withDestinationURL: dir.appendingPathComponent("ref/item.md"))
+    t.expect(try SkillImport(url: dir).files.contains { $0.path == "absolute" })
     let batch = root.appendingPathComponent("batch")
     for name in ["one", "two"] { try skillWrite(batch.appendingPathComponent(name + "/SKILL.md"), skillMarkdown(name)) }
     for url in [batch, try skillZip(root, "batch")] {
@@ -283,6 +285,20 @@ func skillGitReviewTests(_ t: T) throws {
     try git(f.repo, "update-ref", "-d", "refs/stash")
     _ = try f.refresh()
     t.eq(f.store.verifiedPaths(in: f.repo.path).count, 2)
+  }
+  try withDirectory("fallback") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    let path = base.path + "/linked"
+    try git(f.repo, "worktree", "add", "-qb", "linked", path)
+    let sibling = Project(name: "Sibling", path: path)
+    _ = try f.store.refresh(projects: [f.project, sibling], threads: [])
+    let skills = path + "/.claude/skills"
+    t.eq(try f.fm.contentsOfDirectory(atPath: skills), [])
+    try f.fm.removeItem(atPath: skills)
+    try f.store.beforeLaunch(ThreadInfo(projectID: sibling.id, agent: "test", cwd: path), project: sibling)
+    t.eq(try f.fm.contentsOfDirectory(atPath: skills), [])
+    t.expect(!f.fm.fileExists(atPath: path + "/.agents/skills/demo"))
   }
   for kind in ["sibling", "tracked", "deleted", "offline", "undo", "partial", "legacy"] {
     try withDirectory("shared") { base in

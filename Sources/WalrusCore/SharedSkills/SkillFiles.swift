@@ -188,7 +188,20 @@ struct SkillFiles {
           var bytes = [UInt8](repeating: 0, count: 4097)
           let count = readlinkat(current.fd, name, &bytes, bytes.count)
           guard count > 0 else { throw skillIO(name) }
-          try files.addLink(path, data: Data(bytes.prefix(count)))
+          var data = Data(bytes.prefix(count))
+          if data.first == 47 {
+            // An absolute folder shortcut can be rebased only if it points
+            // back inside the pinned import root. ZIP targets stay relative.
+            var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard fcntl(folder.fd, F_GETPATH, &buffer) == 0,
+              let target = String(data: data, encoding: .utf8) else { throw skillIO(path) }
+            let root = String(cString: buffer) + "/"
+            let absolute = SkillFolder.absolute(target)
+            guard absolute.hasPrefix(root) else { throw SkillProblem("A shortcut points outside this skill.") }
+            let up = String(repeating: "../", count: prefix.filter { $0 == "/" }.count)
+            data = Data((up + absolute.dropFirst(root.count)).utf8)
+          }
+          try files.addLink(path, data: data)
         default: throw SkillProblem("Links and special files are unsupported at \(path).")
         }
       }

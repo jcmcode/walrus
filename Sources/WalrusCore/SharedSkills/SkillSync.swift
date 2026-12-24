@@ -180,7 +180,7 @@ extension SkillStore {
           var existing = state.copies.first { $0.name == name && $0.path == path }
           let enabled = ids.contains(id) && scope?.enabled(id) == true
           guard existing != nil || enabled else { continue }
-          if enabled && problem != nil || scope == nil && names.contains(name) { continue }
+          if scope == nil && names.contains(name) { continue }
 
           func record(_ current: SkillCopy?) throws {
             guard existing != current else { return }
@@ -242,6 +242,7 @@ extension SkillStore {
                 issues[id, default: []].append(collision)
               }
             }
+            if enabled && problem != nil && collision == nil { continue }
             let desired = enabled && collision == nil ? item?.contents : nil
             guard desired != nil || existing != nil else { continue }
             try checkoutLock(path) {
@@ -271,6 +272,23 @@ extension SkillStore {
         if let problem { row.issues.append(SkillIssue(url.path, problem)) }
         for output in saved { row.issues.append(SkillIssue(output, "Saved files from this skill", output: true)) }
         rows[project.id, default: []].append(row)
+      }
+    }
+    // Claude falls back to the main checkout's .claude/skills if this
+    // directory is absent. An empty directory opts a linked project out.
+    // Only touch known Walrus locations, never arbitrary Git siblings.
+    if !state.copies.isEmpty {
+      for (path, id) in ordered where ids.contains(id) {
+        guard let root = try? SkillFolder(path), let marker = try? root.info(".git"),
+          marker.st_mode & S_IFMT == S_IFREG, let target = try? checkout(path),
+          let git = target.git, git.prefix.isEmpty, let first = siblings(git).first,
+          !first.isBare, first.path != path, state.copies.contains(where: {
+            $0.path == first.path && $0.common == git.common && $0.copy != nil && state.scopes[$0.name]?.enabled(id) != true
+          }) else { continue }
+        do {
+          if try target.shared() { _ = try target.parent(".agents", create: true) }
+          else { _ = try target.parent(".claude", create: true) }
+        } catch { warn(id, "Claude may also see the main checkout’s skills. " + error.localizedDescription) }
       }
     }
     if state.partial {
