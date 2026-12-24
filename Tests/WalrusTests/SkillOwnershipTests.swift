@@ -184,8 +184,13 @@ func skillHandMovedTests(_ t: T) throws {
       let target = there.appendingPathComponent(".agents/skills/" + name)
       try f.fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
       if kind == "copied" { try f.fm.copyItem(at: f.copy, to: target) } else { try f.fm.moveItem(at: f.copy, to: target) }
+      if kind == "renamed" {
+        try skillWrite(target.appendingPathComponent("SKILL.md"), skillMarkdown("mine", "Rewritten"))
+        try skillWrite(target.appendingPathComponent("more.md"), "more")
+      }
       let made = try Git.createSubagentWorktree(parentCWD: there.path, branch: "child", root: "sibling", changes: .all, skills: f.store).get()
-      t.expect(f.has(URL(fileURLWithPath: made.cwd), ".agents/skills/" + name + "/SKILL.md"), kind)
+      let carried = URL(fileURLWithPath: made.cwd).appendingPathComponent(".agents/skills/" + name)
+      t.eq(try? f.fm.contentsOfDirectory(atPath: carried.path).sorted(), kind == "renamed" ? ["SKILL.md", "more.md"] : ["SKILL.md"])
       _ = try f.refresh()
       t.expect(f.has(there, ".agents/skills/" + name + "/SKILL.md"), kind)
       try f.store.choose(f.refresh(), scope: SkillScope())
