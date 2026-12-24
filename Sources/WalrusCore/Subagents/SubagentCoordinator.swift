@@ -819,8 +819,8 @@ public final class SubagentCoordinator {
           (host, parent, spec) = try spawnContext(caller, agent: spec.id)
           guard reserved, !Task.isCancelled else { throw CoordinatorError("Subagent creation was cancelled.") }
         } catch {
-          let handle = wt.newWorktree
-          if case .failure(let cleanup) = await Task.detached(operation: { Git.discardUnusedWorktree(handle) }).value {
+          let handle = wt.newWorktree, skills = skillStore
+          if case .failure(let cleanup) = await Task.detached(operation: { Git.discardUnusedWorktree(handle, skills: skills) }).value {
             throw CoordinatorError("\(errorText(error)) \(cleanup.message)")
           }
           throw error

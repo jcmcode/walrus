@@ -3,11 +3,19 @@ import Foundation
 /// Git's exclude file belongs to the repository, including all its linked trees.
 /// Change only complete, recognized lines in our block and preserve the user's
 /// bytes on either side (even non-UTF8 text and a missing final newline).
-struct SkillGit {
+final class SkillGit {
   let path: String
   let common: String
   let prefix: String
   let metadata: SkillFolder
+
+  private var trackedFiles: [String]?
+  required init(path: String, common: String, prefix: String, metadata: SkillFolder) {
+    self.path = path
+    self.common = common
+    self.prefix = prefix
+    self.metadata = metadata
+  }
 
   private static func run(_ path: String, _ args: [String]) -> Shell.Result {
     Shell.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"] + args,
@@ -33,37 +41,56 @@ struct SkillGit {
     let lines = result.stdout.components(separatedBy: "\n")
     guard lines.count == 4, lines[3].isEmpty else { throw unsafe }
     let top = lines[0], common = lines[1]
-    guard path == top || path.hasPrefix(top + "/"), common.hasSuffix("/.git"),
+    guard path == top || path.hasPrefix(top + "/"), common.hasPrefix("/"), common != "/",
       lines[2] == common + "/info/exclude",
       let kind = try SkillFolder(top).info(".git")?.st_mode,
       kind & S_IFMT == S_IFDIR ? common == top + "/.git" :
-        kind & S_IFMT == S_IFREG && Git.worktrees(top).contains(where: { $0.path == top })
+        kind & S_IFMT == S_IFREG
     else { throw unsafe }
     let prefix = path == top ? "" : String(path.dropFirst(top.count + 1)) + "/"
     guard !prefix.contains(where: { "*?[]\\\n\r".contains($0) }) else { throw unsafe }
     return Self(path: path, common: common, prefix: prefix, metadata: try SkillFolder(common))
   }
 
-  func tracked(_ name: String) throws -> Bool {
-    let head = Self.run(path, ["rev-parse", "--verify", "--quiet", "HEAD"])
-    let args = ["ls-files", "-z", "--cached"] + (head.ok ? ["--with-tree=HEAD"] : [])
-    let result = Self.run(path, args + ["--", ":(icase).agents", ":(icase).claude"])
-    guard result.ok, result.stderr.isEmpty else { throw SkillProblem("Couldn’t check tracked skills.") }
-    let targets = Self.targets(name)
-    return result.stdout.split(separator: "\0").contains { raw in
-      let file = raw.lowercased()
-      return targets.contains { $0 == file || file.hasPrefix($0 + "/") || $0.hasPrefix(file + "/") }
+  /// Check the index (including sparse entries) and HEAD once per checkout.
+  /// An unborn branch has no tree to overlay on the index.
+  func tracked(_ name: String, shared: Bool = false, refresh: Bool = false) throws -> Bool {
+    if trackedFiles == nil || refresh {
+      let args = ["ls-files", "-z", "--cached"]
+      let paths = ["--", ":(icase).agents", ":(icase).claude"]
+      var result = Self.run(path, args + ["--with-tree=HEAD"] + paths)
+      if !result.ok && Self.run(path, ["rev-parse", "--verify", "--quiet", "HEAD"]).status == 1 {
+        result = Self.run(path, args + paths)
+      }
+      guard result.ok, result.stderr.isEmpty else { throw SkillProblem("Couldn’t check tracked skills.") }
+      trackedFiles = result.stdout.split(separator: "\0").map { $0.lowercased() }
     }
+    let targets = Self.targets(name)
+    for file in trackedFiles ?? [] {
+      if shared && file == ".claude/skills" { continue }
+      if targets.contains(where: { $0.hasPrefix(file + "/") }) {
+        throw SkillProblem("Git tracks a file or link at \(file) where a folder is needed.")
+      }
+      if targets.contains(where: { $0 == file || file.hasPrefix($0 + "/") }) { return true }
+    }
+    return false
+  }
+
+  func tracksLink(_ name: String) -> Bool { trackedFiles?.contains(".claude/skills/" + name) == true }
+
+  func stashed(_ name: String) -> Bool {
+    let result = Self.run(path, ["ls-tree", "-r", "-z", "--name-only", "refs/stash^3", "--"] + Self.targets(name))
+    return result.ok && !result.stdout.isEmpty
   }
 
   static func targets(_ name: String) -> [String] { [".agents/skills/" + name, ".claude/skills/" + name] }
 
   /// A higher-priority .gitignore may re-include a file extension inside
   /// otherwise ignored directories. Probe every file before publishing.
-  func checkIgnored(_ name: String, files: SkillFiles) throws {
+  func checkIgnored(_ name: String, files: SkillFiles, shared: Bool) throws {
     let paths = files.entries.compactMap { entry -> String? in
       entry.value.data == nil ? nil : ".agents/skills/" + name + "/" + entry.key
-    } + [".claude/skills/" + name]
+    } + (shared ? [] : [".claude/skills/" + name])
     let input = paths.joined(separator: "\0") + "\0"
     let result = Shell.runWithInput("/usr/bin/env",
       ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "check-ignore", "--no-index", "-z", "--stdin"],
@@ -104,14 +131,14 @@ struct SkillGit {
     return before + (joined ? Data([10]) : Data()) + start + Data(body.utf8) + end + after
   }
 
-  func exclude(_ name: String, enabled: Bool) throws {
+  @discardableResult func exclude(_ name: String, enabled: Bool) throws -> Bool {
     let info = try SkillFolder("info", in: metadata.fd, create: true)
     let entry = try info.info("exclude")
     let read = { try info.read("exclude", limit: 4 * 1024 * 1024) }
     let original = try entry == nil ? Data() : read()
     let lines = Set(Self.targets(name).map { "/" + prefix + $0 })
     let updated = try Self.editing(original, adding: enabled ? lines : [], removing: enabled ? [] : lines)
-    guard updated != original else { return }
+    guard updated != original else { return false }
     let temp = "exclude.walrus-\(UUID())"
     try info.write(temp, updated, mode: (entry?.st_mode ?? 0o644) & 0o777)
     var discardTemp = true
@@ -125,5 +152,6 @@ struct SkillGit {
         throw SkillProblem("Git’s exclude file changed. Try again.")
       }
     }
+    return true
   }
 }

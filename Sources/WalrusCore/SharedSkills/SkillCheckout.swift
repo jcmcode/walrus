@@ -7,14 +7,17 @@ struct SkillStamp: Codable, Equatable {
   let nanos: Int
   let hash: String
 
-  init(_ info: stat, hash: String) {
+  let files: [String: String]?
+
+  init(_ info: stat, hash: String, files: [String: String]? = nil) {
+    self.files = files
     device = info.st_dev
     inode = info.st_ino
     seconds = info.st_birthtimespec.tv_sec
     nanos = info.st_birthtimespec.tv_nsec
     self.hash = hash
   }
-  func owns(_ info: stat) -> Bool { self == Self(info, hash: hash) }
+  func owns(_ info: stat) -> Bool { self == Self(info, hash: hash, files: files) }
 }
 
 struct SkillCopy: Codable, Equatable {
@@ -27,6 +30,24 @@ struct SkillCopy: Codable, Equatable {
   var link: SkillStamp?
   var pending: SkillStamp?
   var staging: UUID?
+  struct LinkStage: Codable, Equatable {
+    let parent: String
+    let id: UUID
+  }
+  var linkStage: LinkStage?
+  var stageParent: String?
+  var removing: Bool?
+  var retired: [RetiredSkill]?
+  var output: [String]?
+
+  mutating func retire(_ old: RetiredSkill) {
+    if retired == nil { retired = [] }
+    retired?.append(old)
+  }
+  mutating func remember(_ path: String) {
+    if output == nil { output = [] }
+    output?.append(path)
+  }
   var target: String { "../../.agents/skills/" + name }
 }
 
@@ -35,7 +56,7 @@ struct SkillCheckout {
   let root: SkillFolder
   let git: SkillGit?
 
-  init(_ path: String) throws {
+  init(_ path: String, inspect: Bool = true) throws {
     let location = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path.lowercased() + "/"
     let protected = [".agents", ".claude", ".cursor", ".codex", ".gemini", ".gemini/antigravity"].contains {
       location.hasPrefix(Paths.home.lowercased() + "/" + $0 + "/skills/")
@@ -49,7 +70,7 @@ struct SkillCheckout {
       project.st_dev != home.st_dev || project.st_ino != home.st_ino else {
       throw SkillProblem("Choose a project folder other than your home folder.")
     }
-    git = try SkillGit.inspect(path)
+    git = try inspect ? SkillGit.inspect(path) : nil
   }
 
   func parent(_ name: String, create: Bool) throws -> SkillFolder? {
@@ -73,71 +94,128 @@ struct SkillCheckout {
     return n == item.target.utf8.count && bytes.prefix(n).elementsEqual(item.target.utf8)
   }
 
+  /// Only this exact shared layout is allowed. All access still goes through
+  /// the pinned .agents descriptors, never through the checkout link.
+  func shared() throws -> Bool {
+    guard try root.info(".claude") != nil, let provider = try? SkillFolder(".claude", in: root.fd),
+      try provider.info(".git") == nil, let entry = try provider.info("skills"), entry.st_mode & S_IFMT == S_IFLNK
+    else { return false }
+    var bytes = [UInt8](repeating: 0, count: 4096)
+    let n = readlinkat(provider.fd, "skills", &bytes, bytes.count)
+    guard n > 0, n < bytes.count else { return false }
+    var target = String(decoding: bytes.prefix(n), as: UTF8.self)
+    while target.hasSuffix("/") { target.removeLast() }
+    return target == "../.agents/skills" || target == path + "/.agents/skills"
+  }
+
   func verified(_ item: SkillCopy) throws -> [String] {
+    let shared = try shared()
     guard let agents = try parent(".agents", create: false), let info = try agents.info(item.name),
-      let copy = item.copy, copy.owns(info), try git?.tracked(item.name) != true,
-      try SkillFiles.scan(SkillFolder(item.name, in: agents.fd)).hash == copy.hash else { return [] }
+      let copy = item.copy, copy.owns(info), try git?.tracked(item.name, shared: shared) != true,
+      try SkillFiles.placed(in: SkillFolder(item.name, in: agents.fd), stamp: copy).hash == copy.hash else { return [] }
     var paths = [".agents/skills/" + item.name]
-    if let claude = try parent(".claude", create: false), try matchesLink(item, claude) {
+    if !shared, let claude = try parent(".claude", create: false), try matchesLink(item, claude) {
       paths.append(".claude/skills/" + item.name)
     }
     return paths
   }
 
-  /// Quarantine before deleting. Re-read the moved tree so even an intervening
-  /// save or exchange cannot turn a preflight match into recursive user-data loss.
-  private func retire(_ stamp: SkillStamp, from parent: SkillFolder, name: String) throws {
-    guard let info = try parent.info(name), stamp.owns(info) else { return }
-    let folder = try SkillFolder(name, in: parent.fd)
-    let files = try SkillFiles.scan(folder)
-    guard files.hash == stamp.hash else { throw SkillProblem("An edited copy was preserved at \(name).") }
-    for path in files.entries.keys.sorted().reversed() {
-      let flag = files.entries[path]?.data == nil ? AT_REMOVEDIR : 0
-      let (container, leaf) = try folder.parent(of: path)
-      guard unlinkat(container.fd, leaf, flag) == 0 else { throw skillIO(path) }
+  func foreign(_ name: String, receipt: SkillCopy?) throws -> Bool {
+    let agents = try parent(".agents", create: false)
+    if let current = try agents?.info(name), receipt?.copy?.owns(current) != true,
+      receipt?.pending?.owns(current) != true { return true }
+    if try !shared(), let claude = try parent(".claude", create: false), try claude.info(name) != nil {
+      guard let receipt, try matchesLink(receipt, claude) else { return true }
     }
-    guard unlinkat(parent.fd, name, AT_REMOVEDIR) == 0 else { throw skillIO(name) }
+    return false
   }
 
-  private var stage: SkillFolder { git?.metadata ?? root }
+  private func staging(_ support: URL) throws -> String {
+    var local = stat(), storage = stat()
+    guard fstat(root.fd, &local) == 0, stat(support.path, &storage) == 0 else { throw skillIO(path) }
+    if local.st_dev == storage.st_dev {
+      let base = try SkillFolder(support.path)
+      _ = try SkillFolder("skill-copies", in: base.fd, create: true)
+      return support.path + "/skill-copies"
+    }
+    let url = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
+      appropriateFor: URL(fileURLWithPath: path), create: true)
+    let parent = Git.canonicalPath(url.path)
+    guard !parent.hasPrefix(path + "/"), stat(parent, &storage) == 0, local.st_dev == storage.st_dev else {
+      throw SkillProblem("Can’t prepare files on the project’s disk.")
+    }
+    return parent
+  }
 
-  /// Intent is durable before either rename. An interrupted exchange may leave
-  /// either generation in the staging directory. Only retire a proven match.
+  /// The exchange is the publication point. Decide which generation is live
+  /// by identity, then queue the old files for separately resumable cleanup.
   private func recover(_ item: inout SkillCopy, agents: SkillFolder?) throws {
     guard let id = item.staging else { return }
+    let parent = item.stageParent ?? git?.common ?? path
     let temp = "walrus-skill-" + id.uuidString
-    if let info = try agents?.info(item.name), let pending = item.pending, pending.owns(info) {
-      if let old = item.copy { try retire(old, from: stage, name: temp) }
+    let current = try agents?.info(item.name)
+    if let pending = item.pending, let current, pending.owns(current) {
+      if let old = item.copy {
+        item.retire(RetiredSkill(parent: parent, id: id, stamp: old))
+      }
       item.copy = pending
-    } else if let pending = item.pending {
-      try retire(pending, from: stage, name: temp)
-    } else if let old = item.copy {
-      try retire(old, from: stage, name: temp)
-      if try agents?.info(item.name) == nil { item.copy = nil }
+    } else if item.removing == true || (item.stageParent == nil && item.pending == nil) {
+      if let old = item.copy, current.map({ !old.owns($0) }) ?? true {
+        item.retire(RetiredSkill(parent: parent, id: id, stamp: old))
+        item.copy = nil
+      }
+    } else if let stage = try? SkillFolder(parent), let info = try stage.info(temp) {
+      if let pending = item.pending, pending.owns(info) {
+        item.retire(RetiredSkill(parent: parent, id: id, stamp: pending))
+      } else if item.pending == nil && item.stageParent != nil {
+        // An incomplete private build, never published to the checkout.
+        try FileManager.default.removeItem(atPath: parent + "/" + temp)
+      }
     }
-    item.staging = nil
     item.pending = nil
+    item.removing = nil
+    item.staging = nil
+    item.stageParent = nil
   }
 
-  /// A receipt without files is intentional until the final exclude edit has
-  /// succeeded. A crash at any earlier point can replay the operation.
-  func reconcile(_ item: inout SkillCopy, desired: SkillFiles?, save: (SkillCopy) throws -> Void) throws -> SkillIssue? {
+  func reconcile(_ item: inout SkillCopy, desired: SkillFiles?, store: SkillStore,
+    launch: Bool, save: (SkillCopy) throws -> Void) throws -> SkillIssue?
+  {
     let name = item.name
     let conflict = SkillProblem("An existing skill takes precedence.")
     guard SkillImport.valid(name) else { throw conflict }
-    if try git?.tracked(name) == true { throw SkillProblem("A tracked skill takes precedence.") }
+    let shared = try shared()
+    let tracked = try git?.tracked(name, shared: shared) == true
+    if tracked && desired != nil { throw SkillProblem("A tracked skill takes precedence.") }
     let agents = try parent(".agents", create: desired != nil)
-    let claude = try parent(".claude", create: desired != nil)
+    let claude = try shared ? nil : parent(".claude", create: desired != nil)
+    if let stage = item.linkStage {
+      let folder = try SkillFolder(stage.parent)
+      let temp = "walrus-link-" + stage.id.uuidString
+      if let info = try folder.info(temp), info.st_mode & S_IFMT == S_IFLNK {
+        guard unlinkat(folder.fd, temp, 0) == 0 else { throw skillIO(temp) }
+      }
+      item.linkStage = nil
+    }
+    let interruptedRemoval = item.staging != nil && item.pending == nil && (item.stageParent == nil || item.removing == true)
     try recover(&item, agents: agents)
     let current = try agents?.info(name)
     var displaced = false
-    if let current, let stamp = item.copy, stamp.owns(current), let agents {
-      let files = try SkillFiles.scan(SkillFolder(name, in: agents.fd))
-      if files.hash != stamp.hash {
-        return SkillIssue(path, "Edited copy", edit: files.hash)
+    if tracked {
+      item.copy = nil
+    } else if let current, let stamp = item.copy, stamp.owns(current), let agents {
+      let files = try SkillFiles.placed(in: SkillFolder(name, in: agents.fd), stamp: stamp)
+      if files.hash != stamp.hash { return SkillIssue(path, "Edited copy", edit: files.hash) }
+      if stamp.files == nil { item.copy = SkillStamp(current, hash: stamp.hash, files: files.manifest) }
+      if current.st_mode & 0o700 != 0o700 {
+        let folder = try SkillFolder(name, in: agents.fd)
+        guard fchmod(folder.fd, current.st_mode & 0o777 | 0o700) == 0 else { throw skillIO(name) }
       }
     } else {
       if current != nil && desired != nil { throw conflict }
+      if current == nil, item.copy != nil, desired != nil, git?.stashed(name) == true {
+        throw SkillProblem("This copy is in a Git stash. Restore the stash before updating it.")
+      }
       displaced = current != nil
       item.copy = nil
     }
@@ -149,39 +227,60 @@ struct SkillCheckout {
       }
     } else { item.link = nil }
 
-    if let previous = item.common, previous != git?.common {
-      throw SkillProblem("The repository at this path changed.")
+    if desired != nil {
+      if let previous = item.common, previous != git?.common {
+        throw SkillProblem("The repository at this path changed.")
+      }
+      item.common = git?.common
+      item.prefix = git?.prefix
     }
-    item.common = git?.common
-    item.prefix = git?.prefix
-    if let desired {
-      try save(item)
-      try git?.exclude(name, enabled: true)
-      try git?.checkIgnored(name, files: desired)
-    } else if let claude, try matchesLink(item, claude) {
-      guard unlinkat(claude.fd, name, 0) == 0 else { throw skillIO(name) }
+    try save(item)
+    if let desired, let git {
+      let changed = try store.withLock("skills-exclude.lock") { try git.exclude(name, enabled: true) }
+      if changed || desired.hash != item.copy?.hash || (!shared && item.link == nil) {
+        try git.checkIgnored(name, files: desired, shared: shared)
+      }
+    } else if desired == nil, let claude, try matchesLink(item, claude) {
+      if !tracked || git?.tracksLink(name) == false {
+        guard unlinkat(claude.fd, name, 0) == 0 else { throw skillIO(name) }
+      }
       item.link = nil
     }
 
-    if let agents, desired?.hash != item.copy?.hash {
+    let update = desired?.hash != item.copy?.hash
+    let stagePath = try update || (desired != nil && item.link == nil && !shared) ? staging(store.directory) : nil
+    if let agents, update, let stagePath {
+      let stage = try SkillFolder(stagePath)
       let id = UUID(), temp = "walrus-skill-" + id.uuidString
-      if let desired {
-        try desired.stage(in: stage, as: temp)
-        guard let stamp = try stage.info(temp), try SkillFiles.scan(SkillFolder(temp, in: stage.fd)).hash == desired.hash
-        else { throw SkillProblem("Couldn’t verify the staged copy.") }
-        item.pending = SkillStamp(stamp, hash: desired.hash)
-      }
       item.staging = id
+      item.stageParent = stagePath
+      item.removing = desired == nil
       try save(item)
-      guard try git?.tracked(name) != true,
+      if let desired {
+        do {
+          try desired.stage(in: stage, as: temp)
+          let built = try SkillFolder(temp, in: stage.fd)
+          guard let stamp = try stage.info(temp), try SkillFiles.scan(built).hash == desired.hash
+          else { throw SkillProblem("Couldn’t verify the staged copy.") }
+          if let files = item.copy?.files {
+            try SkillFiles.carry(from: SkillFolder(name, in: agents.fd), to: built, placed: files)
+          }
+          item.pending = SkillStamp(stamp, hash: desired.hash, files: desired.manifest)
+          try save(item)
+        } catch {
+          try? FileManager.default.removeItem(atPath: stagePath + "/" + temp)
+          throw error
+        }
+      }
+      guard try git?.tracked(name, shared: shared, refresh: true) != true,
         try agents.info(name).map({ item.copy?.owns($0) == true }) ?? (item.copy == nil) else { throw conflict }
       if let stamp = item.copy,
-        try SkillFiles.scan(SkillFolder(name, in: agents.fd)).hash != stamp.hash {
+        try SkillFiles.placed(in: SkillFolder(name, in: agents.fd), stamp: stamp).hash != stamp.hash {
         throw SkillProblem("The copy changed during the update. Review it again.")
       }
       if desired != nil {
-        let flags = UInt32(current == nil ? RENAME_EXCL : RENAME_SWAP)
-        guard renameatx_np(stage.fd, temp, agents.fd, name, flags) == 0 else { throw skillIO(name) }
+        guard renameatx_np(stage.fd, temp, agents.fd, name, UInt32(current == nil ? RENAME_EXCL : RENAME_SWAP)) == 0
+        else { throw skillIO(name) }
       } else {
         guard renameatx_np(agents.fd, name, stage.fd, temp, UInt32(RENAME_EXCL)) == 0 else { throw skillIO(name) }
       }
@@ -189,16 +288,31 @@ struct SkillCheckout {
       try save(item)
     }
 
-    if desired != nil, item.link == nil, let claude {
-      // Build the link privately as well. Never claim an existing link merely
-      // because it happens to have the same relative target.
-      let temp = "walrus-link-" + UUID().uuidString
+    if desired != nil, item.link == nil, let claude, let stagePath {
+      let stage = try SkillFolder(stagePath)
+      let id = UUID(), temp = "walrus-link-" + id.uuidString
+      item.linkStage = SkillCopy.LinkStage(parent: stagePath, id: id)
+      try save(item)
       guard symlinkat(item.target, stage.fd, temp) == 0, let info = try stage.info(temp) else { throw skillIO(name) }
       defer { unlinkat(stage.fd, temp, 0) }
       item.link = SkillStamp(info, hash: item.target)
       try save(item)
       guard renameatx_np(stage.fd, temp, claude.fd, name, UInt32(RENAME_EXCL)) == 0 else { throw skillIO(name) }
+      item.linkStage = nil
     }
+
+    let live = agents.flatMap { try? SkillFolder(name, in: $0.fd) }
+    let keep = desired == nil || interruptedRemoval || (launch && !update) ? 0 : 2
+    let retired = item.retired ?? []
+    var remaining = [RetiredSkill]()
+    for old in retired.dropLast(keep) {
+      do {
+        if try !old.clean(live: live) { item.remember(old.path) }
+      } catch { remaining.append(old) }
+    }
+    remaining += retired.suffix(keep)
+    item.retired = remaining.isEmpty ? nil : remaining
+    try save(item)
     return displaced ? SkillIssue(path, "An existing skill takes precedence.") : nil
   }
 }

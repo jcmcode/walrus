@@ -819,11 +819,19 @@ public enum WorktreeSetupRuns {
     run.task = Task.detached(priority: .userInitiated) {
       defer { finished(thread, run) }
       let cancelled = { run.isCancelled }
-      let paths = skillDirectory.map { SkillStore(directory: $0).verifiedPaths(in: source) } ?? []
+      var paths = [String]()
+      var notices = [String]()
+      if let skillDirectory, !setup.copy.isEmpty {
+        do { paths = try SkillStore(directory: skillDirectory).checkedPaths(in: source) }
+        catch {
+          paths = [".agents/skills", ".claude/skills"]
+          notices.append("Skipped skill folders because Walrus couldn’t verify its copies. " + error.localizedDescription)
+        }
+      }
       let done = setup.run(
         from: source, to: worktree, folder: folder, session: session, socket: socket, confDir: confDir,
         excluding: paths, cancelled: cancelled)
-      var failures = done.report.problems
+      var failures = notices + done.report.problems
       switch done.command {
       case .none: break
       case .failed(let why): failures.append(why)

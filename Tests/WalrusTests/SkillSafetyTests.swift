@@ -124,9 +124,8 @@ func skillSafetyTests(_ t: T) throws {
     try skillWrite(f.copy.appendingPathComponent("extra"), "user")
     try f.store.choose(row, scope: SkillScope())
     let kept = try f.refresh()
-    t.expect(kept.issues.first?.edit != nil)
-    t.expect(f.fm.fileExists(atPath: f.copy.appendingPathComponent("extra").path))
-    if let issue = kept.issues.first { try f.store.resolve(issue, row: kept, keep: false) }
+    guard let output = kept.issues.first(where: \.output) else { return t.fail("missing saved files") }
+    t.eq(try String(contentsOfFile: output.path + "/extra", encoding: .utf8), "user")
     _ = try f.refresh()
     t.expect(!f.fm.fileExists(atPath: f.copy.path))
     f.clean(t, f.repo)
@@ -151,16 +150,16 @@ func skillRecoveryTests(_ t: T) throws {
     try skillWrite(replacement, skillMarkdown("demo", "New original"))
     try f.store.add(SkillImport(url: replacement), to: f.second.id, replacing: before.hash)
     let after = try f.refresh()
-    t.eq(before.scope, after.scope)
+    t.eq(after.scope?.projects, [f.project.id, f.second.id])
     var interrupted = try state()
     guard var receipt = (initial["copies"] as? [Object])?.first,
-      let new = (interrupted["copies"] as? [Object])?.first else {
+      let new = (interrupted["copies"] as? [Object])?.first(where: { ($0["path"] as? String) == Git.canonicalPath(f.repo.path) }) else {
       return t.fail("Missing receipt")
     }
     // Simulate quitting after an exchange and before saving its new receipt.
     receipt["pending"] = new["copy"]
     receipt["staging"] = UUID().uuidString
-    interrupted["copies"] = [receipt]
+    interrupted["copies"] = [receipt] + ((interrupted["copies"] as? [Object]) ?? []).filter { ($0["path"] as? String) != Git.canonicalPath(f.repo.path) }
     try JSONSerialization.data(withJSONObject: interrupted).write(to: file)
     t.expect((try f.refresh()).issues.isEmpty)
     t.eq(f.store.verifiedPaths(in: f.repo.path).count, 2)
@@ -205,7 +204,9 @@ func skillHostTests(_ t: T) throws {
       let session = client.session(thread, spec: spec, cached: [])
       client.sessionForDelivery = { _ in session }
       try client.start()
-      try client.configure(config, projects: [f.project])
+      try client.configure(config, projects: [])
+      // AppModel.projects.didSet queues host/config before a new chat.
+      client.configureAsync(config, projects: [f.project]) { error in t.expect(error == nil) }
       client.startDrain()
       t.eq(client.supports(.projectSkills), !legacy)
       session.connect()

@@ -76,6 +76,7 @@ func skillDamageTests(_ t: T) throws {
       direct.projectSkills = (f.store, f.project)
       direct.connect()
       t.expect(rig.wait(3.8) { direct.isConnected || direct.lastError != nil } && direct.isConnected, problem)
+      t.expect(f.store.warning(for: f.project.id) != nil, problem)
       if problem == "link" {
         try f.fm.removeItem(at: f.store.library)
         try f.store.prepare()
@@ -90,7 +91,7 @@ func skillDamageTests(_ t: T) throws {
     typealias Object = [String: Any]
     var state = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! Object
     var scopes = state["scopes"] as! Object
-    scopes["future"] = "unknown"
+    scopes["future"] = ["all": "unknown"]
     state["scopes"] = scopes
     try JSONSerialization.data(withJSONObject: state).write(to: file)
     t.eq(try f.refresh().scope?.enabled(f.project.id), true)
@@ -99,11 +100,56 @@ func skillDamageTests(_ t: T) throws {
     try JSONSerialization.data(withJSONObject: state).write(to: file)
     t.eq(try f.refresh().scope?.enabled(f.project.id), true)
     t.expect(try JSONDecoder().decode(SkillScope.self, from: Data(#"{"all":true}"#.utf8)).all)
+    try f.store.choose(f.refresh(), scope: SkillScope(all: true))
     t.expect(try String(contentsOf: file, encoding: .utf8).contains("unknown"))
+    t.expect(try String(contentsOf: file, encoding: .utf8).contains("future"))
+    t.expect((try? f.store.checkedPaths(in: f.repo.path)) == nil)
   }
 }
 
 func skillOutputTests(_ t: T) throws {
+  try withDirectory("failed-verification") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    let file = f.store.directory.appendingPathComponent("project-skills.json")
+    try skillWrite(file, "{")
+    let id = UUID()
+    guard let folder = FreshWorktrees.Folder(f.other.path) else { return t.fail("missing checkout") }
+    let log = base.appendingPathComponent("setup.log")
+    WorktreeSetupRuns.start(thread: id, setup: WorktreeSetup(copy: [".agents", ".claude"]),
+      from: f.repo.path, to: f.other.path, folder: folder, session: "ignored", skillDirectory: f.store.directory) {
+      try? $0.lines.joined().write(to: log, atomically: true, encoding: .utf8)
+    }
+    t.expect(spin { f.fm.fileExists(atPath: log.path) })
+    t.expect(try String(contentsOf: log, encoding: .utf8).contains("Skipped skill folders"))
+    t.expect(!f.fm.fileExists(atPath: f.other.path + "/.agents/skills/demo"))
+    let backups = try f.fm.contentsOfDirectory(at: f.store.directory, includingPropertiesForKeys: nil)
+    t.expect(backups.contains { $0.lastPathComponent.hasPrefix("unreadable-") && (try? Data(contentsOf: $0)) == Data("{".utf8) })
+    _ = try f.refresh()
+    t.expect(f.fm.fileExists(atPath: f.copy.path))
+  }
+  try withDirectory("retention") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    let extras = f.copy.appendingPathComponent("output/test")
+    try skillWrite(extras, "generated")
+    try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo", "edited"))
+    let row = try f.refresh()
+    guard let issue = row.issues.first(where: { $0.edit != nil }) else { return t.fail("missing edit") }
+    try f.store.resolve(issue, row: row, keep: true)
+    t.expect(!f.fm.fileExists(atPath: f.original.deletingLastPathComponent().path + "/output"))
+    let stage = f.store.directory.appendingPathComponent("skill-copies")
+    for i in 0..<5 {
+      try skillWrite(f.original, skillMarkdown("demo", "update \(i)"))
+      _ = try f.refresh()
+      t.expect(try f.fm.contentsOfDirectory(atPath: stage.path).count <= 2)
+      t.eq(try String(contentsOf: extras, encoding: .utf8), "generated")
+    }
+    try f.store.beforeLaunch(ThreadInfo(projectID: f.project.id, agent: "test", cwd: f.repo.path), project: f.project)
+    t.eq(try f.fm.contentsOfDirectory(atPath: stage.path), [])
+  }
   for path in ["__pycache__/helper.pyc", "output/result.json", ".DS_Store", ""] {
     try withDirectory("outputs") { base in
       let f = try SkillFixture(base)
@@ -211,6 +257,33 @@ func skillLayoutTests(_ t: T) throws {
 }
 
 func skillGitReviewTests(_ t: T) throws {
+  try withDirectory("saved-copy") { base in
+    let f = try SkillFixture(base)
+    try f.add()
+    _ = try f.refresh()
+    // Model the ignored-files parent Git records for an all-files stash.
+    // Use plumbing only, in this disposable repository.
+    func object(_ args: [String]) throws -> String {
+      let result = Shell.run(["git", "-c", "user.name=T", "-c", "user.email=t@example.com",
+        "-c", "commit.gpgSign=false"] + args, cwd: f.repo.path)
+      guard result.ok else { throw GitError(result.stderr) }
+      return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    try git(f.repo, "add", "-f", ".agents", ".claude")
+    let tree = try object(["write-tree"])
+    let saved = try object(["commit-tree", tree, "-m", "ignored"])
+    let index = try object(["commit-tree", "HEAD^{tree}", "-m", "index"])
+    let stash = try object(["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-p", index, "-p", saved, "-m", "fixture"])
+    try git(f.repo, "update-ref", "refs/stash", stash)
+    try git(f.repo, "read-tree", "HEAD")
+    try f.fm.removeItem(at: f.copy)
+    try f.fm.removeItem(at: f.link)
+    t.expect(try f.refresh().issues.contains { $0.message.contains("stash") })
+    t.expect(!f.fm.fileExists(atPath: f.copy.path))
+    try git(f.repo, "update-ref", "-d", "refs/stash")
+    _ = try f.refresh()
+    t.eq(f.store.verifiedPaths(in: f.repo.path).count, 2)
+  }
   for kind in ["sibling", "tracked", "deleted", "offline", "undo", "partial", "legacy"] {
     try withDirectory("shared") { base in
       let f = try SkillFixture(base)
@@ -249,7 +322,7 @@ func skillGitReviewTests(_ t: T) throws {
         _ = try f.refresh()
         t.expect(!f.fm.fileExists(atPath: wt.path + "/.agents/skills/demo"))
       case "undo":
-        t.expect(try Git.discardUnusedWorktree(wt).get() == ())
+        t.expect(try Git.discardUnusedWorktree(wt, skills: f.store).get() == ())
       case "partial":
         typealias Object = [String: Any]
         var json = try JSONSerialization.jsonObject(with: Data(contentsOf: state)) as! Object

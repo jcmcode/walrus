@@ -1650,7 +1650,7 @@ public class ThreadSession {
       if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
       if let (store, project) = projectSkills, !thread.isHidden {
         let info = thread
-        try await Task.detached { try store.beforeLaunch(info, project: project) }.value
+        await store.prepareLaunch(info, project: project)
         guard !stale() else { return }
         if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
       }

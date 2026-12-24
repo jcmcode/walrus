@@ -1131,6 +1131,10 @@ extension Git {
   /// Undo a checkout acquired for an abandoned spawn. Even a checkout hook can leave
   /// local work, so only discard a pristine checkout and compare-and-delete its original ref.
   package static func discardUnusedWorktree(_ wt: NewWorktree) -> Result<Void, GitError> {
+    discardUnusedWorktree(wt, skills: nil)
+  }
+
+  package static func discardUnusedWorktree(_ wt: NewWorktree, skills: SkillStore?) -> Result<Void, GitError> {
     // Whatever happens next, no thread will start in this checkout as a new one.
     FreshWorktrees.forget(wt.path, token: wt.freshToken)
     let target = realPath(wt.path)
@@ -1142,7 +1146,9 @@ extension Git {
       }
       if let checkout = trees.first(where: { $0.path == target }) {
         guard checkout.branch == wt.branch, checkout.head == wt.head, !checkout.isLocked else { throw kept }
-        let ignored = try checked(g(wt.path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]))
+        let owned = skills?.verifiedPaths(in: wt.path) ?? []
+        let exclusions = owned.map { ":(exclude,literal)" + $0 }
+        let ignored = try checked(g(wt.path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--"] + exclusions))
         guard ignored.isEmpty, try worktreeMatchesHead(wt.path, head: wt.head),
           worktrees(wt.repo).contains(checkout)
         else { throw kept }
