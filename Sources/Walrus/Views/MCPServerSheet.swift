@@ -169,7 +169,7 @@ struct MCPServerSheet: View {
   private func save(_ value: SharedMCPServer?) {
     guard value == nil || form.hasRequiredFields else { return }
     do {
-      try model.sharedMCP.replace(original, with: value, threads: model.threads, projects: model.projects)
+      try model.sharedMCP.replace(original, with: value, projects: model.projects)
       if remaining.isEmpty { dismiss() } else { review(remaining.removeFirst()) }
     } catch { self.error = error.localizedDescription }
   }

@@ -1,4 +1,4 @@
-import Foundation
+import SwiftUI
 import WalrusCore
 
 /// Finding what was said, from the command palette (`MessageSearchStore`).
@@ -33,6 +33,13 @@ extension AppModel {
   /// opens over the chat it works for, as from its notification.
   func openMessage(_ hit: MessageSearch.Hit, query: String) {
     guard let root = threadInfo(for: hit.chat.root), let thread = threadInfo(for: hit.chat.id) else { return }
+    if thread.terminalHandoff == true || root.terminalHandoff == true {
+      // Selecting the thread would mount a terminal instead of a transcript.
+      // Leave the workspace, tmux session and archive state alone.
+      TranscriptCommands.shared.show(hit.item, query: query, in: thread.id, over: selection ?? root.id, mounted: false)
+      savedTranscript = thread
+      return
+    }
     TranscriptCommands.shared.opening { show(hit, of: thread, over: root, query: query) }
   }
 
@@ -47,5 +54,47 @@ extension AppModel {
     if root.archived { restoreThread(root) }
     selection = root.id
     if !isRoot, !alreadyInSheet { SubagentNavigator.shared.open(sheet, owner: root.id) }
+  }
+}
+
+/// Use the normal transcript and find bar, without a composer, host connection
+/// or persistence callbacks. The agent may still be writing to its own history.
+struct SavedTranscriptView: View {
+  @Environment(AppModel.self) private var model
+  @Environment(\.dismiss) private var dismiss
+  let thread: ThreadInfo
+  @State private var copy: ThreadSession?
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack {
+        Text("Saved transcript").font(Theme.ui(13, .semibold))
+        Text(thread.title).lineLimit(1).foregroundStyle(Theme.textMuted)
+        Spacer()
+        Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+      }
+      .padding(12)
+      Hairline()
+      if let copy {
+        TranscriptView(session: copy)
+      } else {
+        ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+      }
+    }
+    .frame(width: 740, height: 580)
+    .background(Theme.bg)
+    .task(id: thread.id) {
+      let items: [ChatItem]
+      if let live = model.existingSession(thread.id) {
+        let waiting = live.hiddenQueuedIDs
+        items = live.items.filter { !waiting.contains($0.id) }
+      } else {
+        items = await Task.detached(priority: .userInitiated) { [store = model.store, id = thread.id] in
+          store.loadTranscript(id)
+        }.value
+      }
+      guard !Task.isCancelled else { return }
+      copy = ThreadSession(thread: thread, spec: model.resolvedSpec(thread.agent), cachedItems: items)
+    }
   }
 }

@@ -346,6 +346,7 @@ final class AppModel {
   @ObservationIgnored let usageMonitor: UsageMonitor
   /// Finds messages for the command palette (`AppModel+MessageSearch`).
   @ObservationIgnored let messageSearch: MessageSearchStore
+  var savedTranscript: ThreadInfo?
   /// Tokens and API-price cost per agent, model and project (Settings > Usage).
   @ObservationIgnored let tokenUsage = TokenUsageStore(url: Snapshots.isIsolatedRun ? nil : TokenUsageStore.defaultURL)
   /// Banked usage resets per agent, read on demand by the expanded usage panel.
@@ -978,6 +979,7 @@ final class AppModel {
           NSLog("walrus: could not install the global subagent skill: %@", error.localizedDescription)
         }
       }
+      sharedMCP.completeProjectList = loaded.isComplete
       projectSkills.start(self, complete: loaded.isComplete)
       startSessionHost()
       resolveSubmissions()
@@ -2101,7 +2103,18 @@ final class AppModel {
   }
 
   func removeProject(_ project: Project) {
-    guard discardMarkdownDock(for: project.id) else { return }
+    guard projects.contains(where: { $0.id == project.id }) else { return }
+    // Let the user finish saving documents first. Keep the dock, chats and
+    // project intact if we can't remove its private settings.
+    guard discardMarkdownDock(for: project.id, beforeClose: {
+      do {
+        try sharedMCP.forget([project.id])
+        return true
+      } catch {
+        projectPrompts.removalError = error.localizedDescription
+        return false
+      }
+    }) else { return }
     unrestoredTabs[project.id] = nil
     intelligentProjects.remove(project.id)
     cancelStatus(project.id)
@@ -2109,7 +2122,6 @@ final class AppModel {
     rambles.removeAll { $0.projectID == project.id }
     if let d = openRambleID, !rambles.contains(where: { $0.id == d }) { openRambleID = nil }
     deleteThreads(ThreadDeletion(removingProject: project.id, from: threads))
-    sharedMCP.forget(project.id)
     spaces.removeProject(project.id, order: projects.map(\.id))
     projects.removeAll { $0.id == project.id }
     projectSkills.forget(project.id)

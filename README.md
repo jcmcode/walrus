@@ -56,7 +56,8 @@ A lightweight native macOS app for working with all your coding agents in one pl
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
   errors into the thread's message, attach a screenshot of the page, or pick an element on it. Nothing is sent until you send it.
 - **Find what was said.** ⌘K also searches the messages of every chat, in all projects and archived
-  ones included, and opens the chat at the one you pick.
+  ones included, and opens the chat at the one you pick. For a chat in Terminal UI, it shows
+  the saved transcript and leaves the terminal running.
 - **Usage in the sidebar.** Claude limits (live from the agent), Codex limits (from its local
   session logs, checked at most once a minute in the background). Scheduled CLI probes wait
   until a Walrus window is visible.

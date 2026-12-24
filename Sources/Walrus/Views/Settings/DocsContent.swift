@@ -80,7 +80,7 @@ struct DocTopic: Identifiable {
       DocEntry("Add an MCP server", "In the Project sidebar, open **MCP Servers › Add Server…**. Give it a name and enter a **Command** or **URL**. If you copied a server configuration, click **Paste JSON** to review it. Put secrets in environment variables for a command or headers for a URL. **Test** runs the command or connects to the URL right away."),
       DocEntry("Choose projects and agents for a server", "All agents in **This Project** get the tools in new chats. Choose **All Projects** to share them, or turn off **All agents** to pick agents. Use the sidebar switch to turn a server off for just this project."),
       DocEntry("Use a server in Terminal UI", "Claude, Codex and Antigravity can use these tools in **Terminal UI**. For other agents, use **Chat**."),
-      DocEntry("Edit or repair a server", "Click its name to edit or remove it. Open chats pick up changes in their next session. If Walrus can’t read an entry, click **Show File** to find it in Finder. Fix the file, then click **Reload**."),
+      DocEntry("Edit or repair a server", "Click its name to edit or remove it. Open chats pick up changes in their next session. If Walrus can’t read an entry, click **Show File** to find it in Finder. Fix the file, then click **Reload**. Use **Clean Up Missing Projects…** to remove servers left behind by projects you removed."),
     ]),
     DocTopic("Skills", symbol: "book.closed", entries: [
       DocEntry("What is a skill?", "A folder of instructions for a task. An agent loads them when it needs them. The instructions are in a file called `SKILL.md`. The folder can also contain scripts or reference files. Agents can run the scripts, so only add skills you trust."),
@@ -94,7 +94,7 @@ struct DocTopic: Identifiable {
       DocEntry("Switch between Agents and Code", "Use **Agents** and **Code** above the sidebar, or press ⇧⌘M. **Code** puts the editor beside one chat. Your split is still there when you go back to **Agents**."),
       DocEntry("Collapse the sidebar", "Press ⌃⌘S or click the sidebar button at the top left."),
       DocEntry("Find anything quickly", "Press ⌘K for the command palette. Type to find a chat, message, file, issue or pull request, or to run a command."),
-      DocEntry("Search messages across chats", "Press ⌘K and type words you remember. **Messages** shows matches from all projects, including archived chats. Click a match to open the chat at that message. Use ⌘F inside a chat for command output."),
+      DocEntry("Search messages across chats", "Press ⌘K and type words you remember. **Messages** shows matches from all projects, including archived chats. Click a match to open the chat at that message. In **Terminal UI**, the saved transcript opens and the terminal keeps running. Use ⌘F inside a chat for command output."),
     ]),
     DocTopic("Files and editor", symbol: "doc.text", entries: [
       DocEntry("Find and open files", "Press ⌘P to search for files by name in the active checkout. Switch between ⌘P and ⌘K to keep your search. If Walrus can’t list files and there are no matches, press Return to retry. Press ⇧⌘E for the file list, where you can filter by name or search inside files."),

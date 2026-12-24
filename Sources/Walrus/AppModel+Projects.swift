@@ -5,6 +5,7 @@ import WalrusCore
 /// shared by the switcher, its popover rows and the sidebar's project headers.
 struct ProjectPrompts {
   var removal: Project?
+  var removalError: String?
   var rename: Project?
   var renameText = ""
 }

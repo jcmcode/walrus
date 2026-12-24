@@ -114,6 +114,32 @@ func tmuxTests(_ t: T) throws {
   let other = Shell.run([tmux, "-L", socket, "display", "-p", "-t", "=other:", "#{status} #{remain-on-exit}"])
   t.eq(other.stdout.trimmingCharacters(in: .whitespacesAndNewlines), "on on")
 
+  // Use the real shell command on this private socket. Staging a new launch
+  // must not overwrite the report of a process that was already running.
+  let thread = ThreadInfo(projectID: UUID(), agent: "codex", cwd: "/tmp")
+  let server = SharedMCPServer(project: thread.projectID)
+  let empty = MCPLaunch(ids: []), enabled = MCPLaunch(ids: [server.id])
+  func mount(_ name: String, report: MCPLaunch, attachOnly: Bool = false) {
+    let command = Tmux.attachCommand(name: name, cwd: "/tmp", command: "sleep 90",
+      socket: socket, confDir: confDir, attachOnly: attachOnly, mcp: report)
+    t.expect(Shell.run(["/bin/zsh", "-lc", command]).ok)
+  }
+  t.eq(Tmux.terminalMCP("missing", socket: socket), nil)
+  mount("vanished", report: enabled, attachOnly: true)
+  t.expect(!Tmux.hasSession("vanished", socket: socket))
+  mount("tui-1", report: enabled, attachOnly: true)
+  t.eq(Tmux.terminalMCP("tui-1", socket: socket), .unknown)
+  t.expect(Tmux.TerminalMCP.unknown.notice(for: thread, servers: [])?.contains("Restart") == true)
+  for (name, first, next) in [("off", empty, enabled), ("on", enabled, empty)] {
+    mount(name, report: first)
+    t.eq(Tmux.terminalMCP(name, socket: socket), .launched(first))
+    mount(name, report: next)
+    let restored = Tmux.terminalMCP(name, socket: socket)
+    t.eq(restored, .launched(first))
+    t.eq(restored?.notice(for: thread, servers: first == empty ? [server] : []), MCPLaunch.pending)
+    t.eq(restored?.notice(for: thread, servers: first == empty ? [] : [server]), nil)
+  }
+
   // Copy mode (a scroll up or a drag) must not swallow typing: every key leaves it and
   // reaches the program, and only the mouse keeps tmux's scroll and selection bindings.
   for table in ["copy-mode", "copy-mode-vi"] {

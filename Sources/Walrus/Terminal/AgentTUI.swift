@@ -59,6 +59,10 @@ enum OpenInTerminal {
   /// Resolve the displayed command and its private bridge flags once, when a terminal launches.
   static func launchCommand(for session: ThreadSession, model: AppModel) async -> TerminalLaunch {
     let thread = session.thread, spec = session.spec
+    let name = sessionName(thread)
+    if await Task.detached(priority: .userInitiated, operation: { Tmux.available && Tmux.hasSession(name) }).value {
+      return TerminalLaunch(label: spec.tuiCommand ?? spec.id, command: "", attachOnly: true)
+    }
     if let store = model.projectSkills.store, let project = model.project(for: thread) {
       await store.prepareLaunch(thread, project: project)
     }
@@ -67,14 +71,13 @@ enum OpenInTerminal {
       command(for: thread, spec: spec, initialPrompt: prompt) { ClaudeSessions.exists(id: $0, cwd: $1) }
     }.value
     var launch = base
+    var revision: MCPLaunch?
     if !Task.isCancelled {
-      var revision: MCPLaunch?
       if let host = model.sessionHost {
         launch = (try? await host.tui(base, thread: thread) { revision = $0 }) ?? base
       } else {
         launch = model.subagentCoordinator.tuiLaunchCommand(baseCommand: base, spec: spec, thread: thread) { revision = $0 }
       }
-      model.sharedMCP.terminalLaunches[thread.id] = revision ?? MCPLaunch(ids: [])
     }
     launch = ACPAgent.trustingWorkspace(tuiCommand: launch)
     // Like chat agents (ACPAgent), the TUI gets the `open` shim and is marked as an agent, so
@@ -89,7 +92,7 @@ enum OpenInTerminal {
         launch = String(launch[..<space]) + " " + flags + String(launch[space...])
       }
     }
-    return TerminalLaunch(label: base, command: launch, environment: environment)
+    return TerminalLaunch(label: base, command: launch, environment: environment, mcp: revision ?? MCPLaunch(ids: []))
   }
 
   /// Agents whose TUI takes a first prompt as a positional argument.

@@ -198,17 +198,34 @@ package struct SharedMCPStore: Sendable {
   }
 
   package func forgetting(_ project: UUID, in current: [SharedMCPServer]) throws -> [SharedMCPServer] {
-    var updated = current.filter { $0.project != project }
-    for index in updated.indices { updated[index].disabled.remove(project) }
-    if current != updated { try save(updated, replacing: current) }
+    try forgetting(projects: [project], in: current)
+  }
+
+  /// An older app can forget a project without knowing about this file. Only
+  /// offer cleanup with a complete project list, and never infer it from a path.
+  package static func disconnected(in servers: [SharedMCPServer], projects: [Project]?) -> Set<UUID> {
+    guard let projects else { return [] }
+    return Set(servers.compactMap(\.project)).subtracting(projects.map(\.id))
+  }
+
+  package func forgetting(projects: Set<UUID>, in current: [SharedMCPServer]) throws -> [SharedMCPServer] {
+    // Even an apparently empty list can be stale or the readable part of a broken file.
+    try checkCurrent(current)
+    var updated = current.filter { server in server.project.map { !projects.contains($0) } ?? true }
+    for index in updated.indices { updated[index].disabled.subtract(projects) }
+    if current != updated { try save(updated) }
     return updated
   }
 
   private func save(_ updated: [SharedMCPServer], replacing current: [SharedMCPServer]) throws {
+    try checkCurrent(current)
+    try save(updated)
+  }
+
+  private func checkCurrent(_ current: [SharedMCPServer]) throws {
     guard try load() == current else {
       throw MCPProblem("Servers changed in another window. Reload MCP Servers before saving.")
     }
-    try save(updated)
   }
 
   package func save(_ servers: [SharedMCPServer]) throws {

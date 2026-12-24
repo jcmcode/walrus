@@ -19,7 +19,7 @@ final class TranscriptCommands {
   /// A message to show in a chat that isn't on screen yet; its transcript picks it up.
   private var request: (thread: UUID, item: String, query: String, made: TimeInterval)?
   /// Long enough to read the largest transcript from disk, short enough that a chat which
-  /// never came up (it is in its Terminal UI) doesn't open its find bar much later.
+  /// never came up doesn't open its find bar much later.
   private static let requestLife: TimeInterval = 15
 
   /// The chats that must leave the keyboard alone while a message is being opened: its own, and
