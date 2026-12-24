@@ -7,6 +7,8 @@ extension Git {
     private var digest = Hasher()
     var fingerprint: Int { digest.finalize() }
     var privateFiles = Set<String>()
+    /// Each name as the disk has it, by its form without case. Nil where case counts.
+    var spellings: [String: String]?
     var outputs = [String]()
     var sensitive = [String]()
     var repositories = [String]()
@@ -85,6 +87,7 @@ extension Git {
             digest.combine(st.st_ctimespec.tv_nsec)
           }
           if !administrative {
+            if !folder { spellings?[checkoutKey(path, ignoringCase: true)] = path }
             let lower = name.lowercased()
             if lower == ".git", !prefix.isEmpty { repositories.append(path) }
             if name == "HEAD", !folder { bare |= 1 }
@@ -130,6 +133,7 @@ extension Git {
     throws(GitError) -> RemovalInventory
   {
     var inventory = RemovalInventory()
+    inventory.spellings = volumeIgnoresCase(path) ? [:] : nil
     inventory.exempt = skills?.exempt(bulk: bulk) ?? []
     inventory.copies = skills?.shown ?? []
     try inventory.walk(path)

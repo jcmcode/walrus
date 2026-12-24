@@ -187,6 +187,13 @@ extension Git {
         case .finished(let done): result = done
         case .cleared(let folders, _):
           kept = folders
+          if job.timedOut == true {
+            message += "Git or the repository’s post-checkout hook took too long, so Walrus won’t try again by itself."
+            if let branch = try RemovalNotes(job.path, main: job.main).recovery { message += " Your saved changes are on branch \(branch)." }
+            message += " Check the hook, then choose Recreate Worktree." + (kept.isEmpty ? "" : " " + keptMessage(kept))
+            notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: nil))
+            continue
+          }
           // The user asked for it, so carry on from the start.
           switch recreateWorktree(repo: job.main, path: job.path, branch: job.branch) {
           case .success(let again): result = again
@@ -198,7 +205,9 @@ extension Git {
           }
         }
         kept += result.keptFolders
-        if result.restoreFailed {
+        if !result.unrestored.isEmpty {
+          message += unrestoredMessage(result.unrestored, branch: result.recoveryBranch, commit: result.savedCommit)
+        } else if result.restoreFailed {
           message += "Files there changed since, so the saved changes were not put back. They are "
             + (result.recoveryBranch.map { "on branch \($0)." } ?? "in commit \(result.savedCommit ?? "").")
         } else { message += result.restoredChanges ? "Your uncommitted changes are back." : "It is finished now." }
