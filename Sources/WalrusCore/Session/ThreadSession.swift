@@ -712,7 +712,7 @@ public class ThreadSession {
       guard current() else { return }
       if case .remote(let device, _) = a.route, !linked.isEmpty {
         // It can't go later either: back to the composer alone, and the queue stays.
-        self.appendItem(ChatItem(kind: .info, text: "Not sent: " + Self.unsendable(linked, to: device)))
+        self.appendItem(ChatItem(kind: .info, text: "Not sent: " + Self.unsendable(linked, to: device.displayName)))
         return self.unsteer(msg, -1)
       }
       // Below anything streamed while its files were read, then on disk as being handed
@@ -2323,7 +2323,7 @@ public class ThreadSession {
         }
         if self.turnStopped(gen, a) { return }
         if case .remote(let device, _) = a.route, !linked.isEmpty {
-          return self.refuseBeforeSend(msg, reason: Self.unsendable(linked, to: device))
+          return self.refuseBeforeSend(msg, reason: Self.unsendable(linked, to: device.displayName))
         }
         // On disk as being handed over before it is: a crash from here on leaves a row a
         // later replay can confirm, not one that says the agent never got it.
@@ -2929,8 +2929,9 @@ public class ThreadSession {
     return true
   }
 
-  private static func unsendable(_ names: [String], to device: RemoteDevice) -> String {
-    "\(names.joined(separator: ", ")) can't be sent to \(device.displayName). Only images and text files go with a message to another device."
+  /// Why files or folders didn't go to an agent on `device`.
+  package static func unsendable(_ names: [String], to device: String) -> String {
+    "\(names.joined(separator: ", ")) can't be sent to \(device). Only images and text files go with a message to another device."
   }
 
   private func reportSetterError(_ what: String, _ error: Error) {

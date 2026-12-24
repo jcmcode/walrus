@@ -316,6 +316,8 @@ struct NewChatView: View {
   /// This checkout has work a device chat wouldn't see, and whether to send it along.
   @State private var hasEdits = false
   @State private var includesEdits = false
+  /// Folders just dropped here that a device chat can't take, until a send or another drop.
+  @State private var refusedFolders: [String] = []
   /// Snapshots start on a copy.
   var previewCopy: UUID?
   /// The checkout this chat will start in.
@@ -408,6 +410,13 @@ struct NewChatView: View {
         if elsewhere, !noAgentAvailable {
           Text("Uses the agent’s defaults on \(target?.device.displayName ?? model.deviceName(project)). You can change them in the chat once it has started.")
             .font(Theme.ui(11)).foregroundStyle(Theme.textFaint)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+        }
+        if elsewhere, !refusedFolders.isEmpty {
+          Text(ThreadSession.unsendable(refusedFolders, to: target?.device.displayName ?? model.deviceName(project)))
+            .font(Theme.ui(11)).foregroundStyle(Theme.amber)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 14)
@@ -851,9 +860,10 @@ struct NewChatView: View {
   }
 
   /// Commands are session-specific. Only borrow a list already advertised by
-  /// this agent in the same project folder, without connecting a session.
+  /// this agent in the same project folder, without connecting a session. A chat here says
+  /// nothing about a device: its commands can be skills only this Mac has.
   private var knownCommands: [SessionChoice] {
-    guard text.hasPrefix("/") else { return [] }
+    guard target == nil, text.hasPrefix("/") else { return [] }
     for thread in model.threads(in: project) where thread.agent == agent && thread.cwd == project.path {
       if let commands = model.existingSession(thread.id)?.commands, !commands.isEmpty { return commands }
     }
@@ -862,7 +872,7 @@ struct NewChatView: View {
 
   private var suggestions: ComposerSuggestions {
     ComposerSuggestions(model: model, cwd: project.path, text: text, commands: knownCommands,
-      editor: editor, focused: focused, apply: { text = $0 }, resumeKey: { handleKey($0, []) })
+      elsewhere: elsewhere, editor: editor, focused: focused, apply: { text = $0 }, resumeKey: { handleKey($0, []) })
   }
 
   private func handleKey(_ key: ComposerKey, _ modifiers: NSEvent.ModifierFlags) -> Bool {
@@ -895,7 +905,8 @@ struct NewChatView: View {
     launches[agent] = next.normalized(for: offer)
   }
 
-  /// A paste or drop: files to the tray, folders to the text as paths (see `AppModel.attach`).
+  /// A paste or drop: files to the tray, folders to the text as paths, or refused for a device
+  /// (see `AppModel.attach`).
   private func drop(_ dropped: DroppedContent) {
     guard !dropped.isEmpty else {
       if !Snapshots.isIsolatedRun { NSSound.beep() }
@@ -903,6 +914,11 @@ struct NewChatView: View {
     }
     add(dropped.attachments)
     guard !dropped.folders.isEmpty, !working else { return }
+    if elsewhere {
+      refusedFolders = dropped.folders.map(\.lastPathComponent)
+      return
+    }
+    refusedFolders = []
     text = ComposerInsertion.merged(
       draft: text, inserting: AttachmentStaging.folderMentions(dropped.folders, cwd: project.path))
     focused = !covered
@@ -933,6 +949,7 @@ struct NewChatView: View {
     // Only remember picks the user could see (the agent advertised something).
     let remember = offer.map { !$0.models.isEmpty || !$0.modes.isEmpty || $0.knowsSettings } ?? false
     sending = true
+    refusedFolders = []
     model.newChatErrors[target.id] = nil
     Task {
       let failure = await model.startNewChat(

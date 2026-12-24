@@ -200,6 +200,9 @@ struct SkillChooser: View {
     _previous = State(initialValue: SkillScope(all: row.scope?.all != true))
   }
 
+  /// Skills are never placed on a device, and saving drops a remote project.
+  private var projects: [Project] { model.localProjects }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       Text("Choose Projects").font(Theme.ui(15, .semibold))
@@ -214,17 +217,17 @@ struct SkillChooser: View {
         }))
       ScrollView {
         VStack(alignment: .leading, spacing: 8) {
-          ForEach(model.projects) { project in
+          ForEach(projects) { project in
             Toggle(project.name, isOn: Binding(
               get: { scope.enabled(project.id) }, set: { scope.set(project.id, $0) }))
               .help(project.path)
-            if let message = scope.visibility(project, projects: model.projects) {
+            if let message = scope.visibility(project, projects: projects) {
               Text(message).font(Theme.ui(11)).foregroundStyle(Theme.amber)
                 .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
             }
           }
         }.frame(maxWidth: .infinity, alignment: .leading)
-      }.frame(height: min(224, CGFloat(model.projects.count) * 27 + CGFloat(model.projects.filter { scope.visibility($0, projects: model.projects) != nil }.count) * 44))
+      }.frame(height: min(224, CGFloat(projects.count) * 27 + CGFloat(projects.filter { scope.visibility($0, projects: projects) != nil }.count) * 44))
       HStack {
         Spacer()
         Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)

@@ -874,15 +874,20 @@ final class AppModel {
 
   /// Add what a paste or drop carried: files to the tray, folders to the text as paths. One
   /// that came to nothing (an image that can't be read, a file already gone) beeps, so it
-  /// doesn't look like the drop missed.
+  /// doesn't look like the drop missed. A chat on a device refuses a folder, like a file it
+  /// can't be sent: the path is private and could name another folder there.
   func attach(_ dropped: DroppedContent, to thread: UUID) {
     guard !dropped.isEmpty else {
       if !Snapshots.isIsolatedRun { NSSound.beep() }
       return
     }
     attach(dropped.attachments, to: thread)
-    if !dropped.folders.isEmpty, let cwd = threadInfo(for: thread)?.cwd {
-      insertIntoComposer(AttachmentStaging.folderMentions(dropped.folders, cwd: cwd), thread: thread)
+    guard !dropped.folders.isEmpty, let info = threadInfo(for: thread) else { return }
+    if isRemote(info) {
+      existingSession(thread)?.submissionNotice = ThreadSession.unsendable(
+        dropped.folders.map(\.lastPathComponent), to: deviceName(info))
+    } else {
+      insertIntoComposer(AttachmentStaging.folderMentions(dropped.folders, cwd: info.cwd), thread: thread)
     }
   }
 
@@ -2187,6 +2192,8 @@ final class AppModel {
     // Let the user finish saving documents first. Keep the dock, chats and
     // project intact if we can't remove its private settings.
     guard discardMarkdownDock(for: project.id, beforeClose: {
+      // No servers are kept for a project on a device, so a damaged file must not hold it here.
+      if project.isRemote { return true }
       do {
         try sharedMCP.forget([project.id])
         return true

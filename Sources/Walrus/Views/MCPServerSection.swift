@@ -202,6 +202,7 @@ struct MCPNotice: View {
   private var message: String? {
     let settings = model.sharedMCP
     let thread = session.thread
+    guard !model.isRemote(thread) else { return nil }  // it never gets these servers
     let wanted = settings.servers.contains { $0.applies(to: thread) }
     if settings.loadError != nil { return "Check MCP Servers in the sidebar." }
     if model.needsMCPHostUpdate && wanted { return MCPLaunch.updating }

@@ -147,6 +147,6 @@ enum ComposerSnapshots: SnapshotArea {
       }
     }
     ComposerKeyChecks.run(r, session: session("claude"))
-    FileDropChecks.run()
+    FileDropChecks.run(r)
   }
 }
