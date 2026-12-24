@@ -62,6 +62,20 @@ func landingMergePlanTests(_ t: T) throws {
   t.expect(plan.message.contains("Nothing is pushed"))
   t.expect(!plan.message.contains("uncommitted"))
   t.eq(plan.successSummary, "Merged 'feat/x' into 'main' (1 commit). Not pushed.")
+  t.eq(plan.action(hasChat: false), "Merge")
+  f.conflicts = ["a.txt", "dir/b.txt"]
+  let conflict = MergePlan(f)
+  t.expect(!conflict.canMerge && !conflict.sameConfirmation(as: plan))
+  t.eq(conflict.action(hasChat: true), "Ask Agent to Resolve…")
+  t.expect(conflict.action(hasChat: false) == nil)
+  t.expect(conflict.message.contains("a.txt\ndir/b.txt"))
+  for part in ["this worktree", "'main' into 'feat/x'", "resolve", "a.txt", "dir/b.txt", "checks", "commit", "Do not push"] {
+    t.expect(conflict.resolutionRequest?.contains(part) == true, part)
+  }
+  f.conflicts = []
+  f.checkFailure = "Can't check merge"
+  t.expect(!MergePlan(f).canMerge && MergePlan(f).resolutionRequest == nil)
+  f.checkFailure = nil
   f.ahead = 3
   f.worktreeDirty = true
   plan = MergePlan(f)
@@ -142,7 +156,8 @@ func landingMergeRepoTests(_ t: T) throws {
   commit(dir, "one.txt", "main: conflicting one")
   let before = try git(dir, ["rev-parse", "HEAD"])
   plan = Git.mergePlan(worktree: wt)
-  t.expect(plan.canMerge, "the plan doesn't try the merge")
+  t.expect(!plan.canMerge, "conflict stops the merge before confirmation")
+  t.expect(plan.message.contains("one.txt") && plan.message.contains("conflict"), plan.message)
   t.eq(plan.baseTip, before.trimmingCharacters(in: .whitespacesAndNewlines))
   if case .failure(let e) = Git.mergeIntoBase(
     mainRepo: dir, branch: "feat/land", base: "main", tip: plan.tip, baseTip: plan.baseTip)

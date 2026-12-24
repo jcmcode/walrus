@@ -878,7 +878,7 @@ extension Git {
   }
 
   package static func prospectiveMerge(_ cwd: String, onto: String, incoming: String) -> Result<ProspectiveMerge, GitError> {
-    let r = g(cwd, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", onto, incoming], timeout: 120)
+    let r = g(cwd, ["--no-optional-locks", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", onto, incoming], timeout: 120)
     // 0 is a clean merge and 1 a conflicted one; both print the tree first.
     let fields = r.stdout.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
     guard r.status == 0 || r.status == 1, let tree = fields.first, tree.count >= 40, tree.allSatisfy(\.isHexDigit)

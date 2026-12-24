@@ -3,7 +3,7 @@ import WalrusCore
 
 /// Threads with a merge being planned, confirmed or run, so a second click can't start
 /// another. An extension can't hold stored state, and nothing needs to observe this.
-@MainActor private var mergesInFlight: Set<UUID> = []
+@MainActor private var mergesInFlight: Set<String> = []
 
 /// Landing an agent's work: merging a thread's worktree branch into its base, and handing a
 /// failing CI run to the thread's agent. Every action here starts from a click, shows what
@@ -13,7 +13,7 @@ extension AppModel {
   /// (`finish_agent_worktree`), so only a user thread's own worktree is offered.
   func canMergeBranch(_ thread: ThreadInfo) -> Bool {
     // The merge is worked out in the thread's checkout, so it needs one.
-    thread.isWorktree && thread.parentThreadID == nil && !mergesInFlight.contains(thread.id)
+    thread.isWorktree && thread.parentThreadID == nil && !mergesInFlight.contains(thread.effectiveWorktreePath)
       && !missingWorktrees.contains(thread.id) && !worktreeWork.contains(thread.id)
   }
 
@@ -26,15 +26,19 @@ extension AppModel {
   /// instead. The outcome goes to the notification feed.
   func mergeThreadBranch(_ thread: ThreadInfo) {
     guard canMergeBranch(thread), !Snapshots.isIsolatedRun else { return }
-    mergesInFlight.insert(thread.id)
-    let cwd = thread.worktreePath ?? thread.cwd
+    mergeWorktree(at: thread.effectiveWorktreePath, thread: thread)
+  }
+
+  func mergeWorktree(at cwd: String, thread: ThreadInfo? = nil) {
+    guard !Snapshots.isIsolatedRun, mergesInFlight.insert(cwd).inserted else { return }
+    let title = thread?.title ?? (cwd as NSString).lastPathComponent
     Task {
-      defer { mergesInFlight.remove(thread.id) }
+      defer { mergesInFlight.remove(cwd) }
       let read = { await Task.detached(priority: .userInitiated) { Git.mergePlan(worktree: cwd) }.value }
       var plan = await read()
       var changed = false
       while true {
-        guard await confirmMerge(plan, changed: changed) else { return }
+        guard await confirmMerge(plan, changed: changed, thread: thread) else { return }
         let confirmed = plan
         plan = await read()
         changed = true
@@ -44,12 +48,13 @@ extension AppModel {
             mainRepo: confirmed.mainRepo, branch: confirmed.branch, base: confirmed.base, tip: confirmed.tip,
             baseTip: confirmed.baseTip)
         }.value
+        worktreeEpoch += 1
         switch result {
         case .success:
           postNotification(
             AppNotification(
-              kind: .finished, title: thread.title, body: confirmed.successSummary, threadID: thread.id,
-              agent: thread.agent))
+              kind: .finished, title: title, body: confirmed.successSummary, threadID: thread?.id,
+              agent: thread?.agent))
         case .failure(let e) where e.sourceMoved || e.baseMoved:
           // A commit landed on the branch or on the base between the re-read and the merge.
           plan = await read()
@@ -58,31 +63,30 @@ extension AppModel {
           // Merged as confirmed; only bringing the main checkout along went wrong.
           postNotification(
             AppNotification(
-              kind: .error, title: thread.title, body: Self.brief(e.message), threadID: thread.id, agent: thread.agent))
+              kind: .error, title: title, body: Self.brief(e.message), threadID: thread?.id, agent: thread?.agent))
         case .failure(let e):
           let state = e.nothingChanged ? ", nothing changed" : ""
           postNotification(
             AppNotification(
-              kind: .error, title: thread.title,
+              kind: .error, title: title,
               body: "Not merged into '\(confirmed.base)'\(state): \(Self.brief(e.message))",
-              threadID: thread.id, agent: thread.agent))
+              threadID: thread?.id, agent: thread?.agent))
         }
         return
       }
     }
   }
 
-  /// The plan as a sheet on the main window. A plan that can't run only has OK, so the
-  /// reason is read before anything is tried. `changed` marks a second asking.
-  private func confirmMerge(_ plan: MergePlan, changed: Bool) async -> Bool {
+  /// Conflicts offer an editable draft. `changed` marks a second asking.
+  private func confirmMerge(_ plan: MergePlan, changed: Bool, thread: ThreadInfo?) async -> Bool {
     let alert = NSAlert()
     alert.messageText = plan.title
     alert.informativeText =
       (changed ? "The branch or the main checkout changed while this was open. Nothing was merged.\n\n" : "")
       + plan.message
     alert.alertStyle = plan.canMerge && !plan.worktreeDirty && !changed ? .informational : .warning
-    if plan.canMerge {
-      alert.addButton(withTitle: "Merge")
+    if let action = plan.action(hasChat: thread != nil) {
+      alert.addButton(withTitle: action)
       alert.addButton(withTitle: "Cancel")
     } else {
       alert.addButton(withTitle: "OK")
@@ -93,7 +97,23 @@ extension AppModel {
     } else {
       response = alert.runModal()
     }
-    return plan.canMerge && response == .alertFirstButtonReturn
+    guard response == .alertFirstButtonReturn else { return false }
+    if let thread, let prompt = plan.resolutionRequest {
+      openWorktreeChat(thread.id, inserting: prompt)
+    }
+    return plan.canMerge
+  }
+
+  func openWorktreeChat(_ id: UUID, inserting text: String? = nil) {
+    guard let thread = threadInfo(for: id), !thread.isHidden else { return }
+    var owner = thread
+    var seen = Set<UUID>()
+    while let parent = owner.parentThreadID, seen.insert(owner.id).inserted,
+      let next = threadInfo(for: parent) { owner = next }
+    if owner.archived { unarchiveThread(owner) }
+    if let text { insertIntoComposer(text, thread: id) }
+    select(owner.id)
+    if thread.isSubagent { SubagentNavigator.shared.open(.session(threadID: id), owner: owner.id) }
   }
 
   /// Git's conflict output runs to many lines; the feed shows the first few.

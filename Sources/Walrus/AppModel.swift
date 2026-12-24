@@ -560,7 +560,7 @@ final class AppModel {
   /// Resolved folders for menu wording only (see `resolvedForWording`).
   @ObservationIgnored var wordingPaths: [String: String] = [:]
   /// Counts finished removals and recreations, so a disk scan begun before one is dropped.
-  @ObservationIgnored var worktreeEpoch = 0
+  var worktreeEpoch = 0
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
   @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
