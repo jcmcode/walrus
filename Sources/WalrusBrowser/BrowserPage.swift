@@ -61,6 +61,9 @@ public final class BrowserPage {
   /// A blocked navigation or failed load, shown in the pane until the next one starts.
   public private(set) var notice: String?
   public private(set) var console: [BrowserConsoleEntry] = []
+  /// Finished `fetch` and `XMLHttpRequest` calls, newest last. Kept apart from the console, so an
+  /// app that polls can't push its messages out.
+  public private(set) var requests: [BrowserRequestRecord] = []
   public internal(set) var allowExternal = false
 
   @ObservationIgnored private var delegate: BrowserWebDelegate?
@@ -96,6 +99,7 @@ public final class BrowserPage {
   /// The viewport a page gets before a pane gives it one.
   public static let defaultSize = CGSize(width: 1280, height: 800)
   static let maxConsoleEntries = 500
+  static let maxRequests = 200
   /// Our helpers' world: invisible to the page, unaffected by its CSP.
   static let world = WKContentWorld.world(name: "walrus-browser")
 
@@ -118,6 +122,8 @@ public final class BrowserPage {
     config.applicationNameForUserAgent = "Walrus"
     config.userContentController.addUserScript(
       WKUserScript(source: BrowserScripts.consoleHook, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+    config.userContentController.addUserScript(
+      WKUserScript(source: BrowserScripts.networkHook, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
     let web = WKWebView(frame: frame, configuration: config)
     web.isInspectable = true
     web.allowsBackForwardNavigationGestures = true
@@ -127,6 +133,7 @@ public final class BrowserPage {
   private func install(_ web: WKWebView) {
     guard let delegate else { return }
     web.configuration.userContentController.add(delegate, contentWorld: .page, name: "walrusConsole")
+    web.configuration.userContentController.add(delegate, contentWorld: .page, name: "walrusNetwork")
     web.navigationDelegate = delegate
     web.uiDelegate = delegate
     observations = [
@@ -604,6 +611,15 @@ public final class BrowserPage {
 
   static let maxConsoleText = 4_000
 
+  /// A finished request, from the page's network hook. It shares the console's numbering, so
+  /// an action's reply can tell which requests it caused.
+  func requestFinished(_ message: [String: Any]) {
+    guard let record = BrowserRequestRecord(id: nextConsoleID + 1, message: message) else { return }
+    nextConsoleID += 1
+    requests.append(record)
+    if requests.count > Self.maxRequests { requests.removeFirst(requests.count - Self.maxRequests) }
+  }
+
   /// A URL as Walrus quotes it in notices, replies and log lines: page-chosen URLs can be
   /// megabytes long (`data:`), and the start says enough to recognize one.
   static func shown(_ url: URL) -> String { clipped(url.absoluteString) }
@@ -635,7 +651,8 @@ public final class BrowserPage {
     let recent = console.filter { $0.id > mark }
     return BrowserEvents.summary(
       events: events ? recent.filter(\.notable).map(\.text) : [],
-      errors: recent.filter { $0.level == "error" }.map(\.text))
+      errors: recent.filter { $0.level == "error" }.map(\.text),
+      requests: requests.filter { $0.id > mark && $0.isFailure }.map(\.line))
   }
 
   /// Run a helper from the isolated library. Its body sees `args` as local variables. A helper
@@ -1112,8 +1129,9 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
 
   func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
     // The page can post here directly, so cap it on this side too.
-    guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any],
-      let text = (body["text"] as? String).map({ String($0.prefix(4_000)) })
+    guard message.frameInfo.isMainFrame, let body = message.body as? [String: Any] else { return }
+    if message.name == "walrusNetwork" { page?.requestFinished(body); return }
+    guard let text = (body["text"] as? String).map({ String($0.prefix(4_000)) })
     else { return }
     let level = (body["level"] as? String).flatMap { ["log", "info", "warn", "error", "debug"].contains($0) ? $0 : nil }
     page?.log(level ?? "log", text)

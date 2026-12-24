@@ -10,6 +10,7 @@ import WebKit
 @MainActor
 enum BrowserSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
+    BrowserChecks.run()
     let project = Project(name: "storefront", path: "/Users/dev/Projects/storefront")
     var thread = ThreadInfo(
       projectID: project.id, agent: "claude", title: "Add a coupon field to checkout", cwd: project.path, branch: "coupons")

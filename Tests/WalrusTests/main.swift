@@ -175,6 +175,7 @@ runSuites([
   ("browser.protocol", browserProtocolTests),
   ("browser.policy", browserURLPolicyTests),
   ("browser.reply", browserReplyTests),
+  ("browser.network", browserNetworkTests),
   ("browser.config", browserConfigTests),
   ("browser.relay", browserRelayTests),
   ("browser.bridge", browserBridgeTests),

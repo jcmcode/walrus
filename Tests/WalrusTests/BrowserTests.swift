@@ -456,6 +456,40 @@ func browserReplyTests(_ t: T) throws {
   t.expect(SubagentSkill.browserInstructions.count <= 700, "\(SubagentSkill.browserInstructions.count) characters")
 }
 
+func browserNetworkTests(_ t: T) throws {
+  func record(_ url: String, _ outcome: String = "status", status: Int = 500, method: String = "post", ms: Double = 34)
+    -> BrowserRequestRecord?
+  {
+    BrowserRequestRecord(id: 1, message: ["method": method, "url": url, "outcome": outcome, "status": status, "ms": ms])
+  }
+  t.eq(record("http://localhost:3000/api/cart")?.line, "POST http://localhost:3000/api/cart → 500 (34 ms)")
+  // Nothing that could hold a secret survives, even if the page posts it to the handler itself.
+  for url in [
+    "http://localhost:3000/a?token=s3cret", "http://localhost:3000/a#s3cret", "http://me:s3cret@localhost:3000/a",
+  ] {
+    t.eq(record(url)?.url, "http://localhost:3000/a")
+  }
+  t.eq(record("data:text/plain,s3cret")?.url, "data:")
+  t.eq(record("blob:http://localhost:3000/5f1c")?.url, "blob:")
+  t.eq(record("http://localhost/" + String(repeating: "a", count: 5_000))?.url.count, BrowserRequestRecord.maxURLCharacters)
+  t.eq(record("http://localhost/", method: "GET\nX: y")?.method, "?")
+  t.eq(record("http://localhost/", ms: .infinity)?.milliseconds, 0)
+  t.eq(record("http://localhost/", ms: -5)?.milliseconds, 0)
+
+  // A 4xx or 5xx, no response and a timeout are failures; an abort is the page's own choice.
+  t.eq([399, 400, 503].map { record("http://localhost/", status: $0)?.isFailure }, [false, true, true])
+  t.eq(["error", "timeout", "abort", "opaque"].map { record("http://localhost/", $0)?.isFailure }, [true, true, false, false])
+  t.eq(record("http://localhost/x", "error", method: "GET")?.line, "GET http://localhost/x → failed, no response (34 ms)")
+
+  t.expect(record("not a url") == nil && record("http://localhost/", "status", status: 0) == nil)
+  t.expect(record("http://localhost/", "other") == nil && BrowserRequestRecord(id: 1, message: [:]) == nil)
+
+  // An action's reply names the requests that failed because of it, after its console errors.
+  t.eq(
+    BrowserEvents.summary(events: [], errors: ["boom"], requests: ["a", "b", "c", "d"]),
+    "\n\n1 console error (browser_console shows all):\n  boom\n\n4 failed requests:\n  b\n  c\n  d")
+}
+
 func browserConfigTests(_ t: T) throws {
   t.expect(WalrusConfig().browserAutoOpen)
   let legacy = try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"subagentsEnabled": false}"#.utf8))

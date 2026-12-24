@@ -840,6 +840,128 @@ enum BrowserScripts {
     })();
     """#
 
+  /// Installed beside `consoleHook`: reports each finished `fetch` and `XMLHttpRequest` (method,
+  /// origin and path, outcome, duration) to the `walrusNetwork` handler. Workers and frames
+  /// aren't covered.
+  ///
+  /// The page must not be able to tell. Each function is replaced by a `Proxy` with only an
+  /// `apply` trap, so its name, length, properties, receiver checks and `[native code]` text
+  /// are the original's. Arguments go through untouched, and are only looked at without running
+  /// page code (no getters, no `toString`). `fetch` returns a promise derived from the native
+  /// one with the same response or error, rather than a side branch: a branch would mark a
+  /// rejection as handled and hide it from `unhandledrejection`. The response is never read or
+  /// cloned, so it still streams.
+  static let networkHook = #"""
+    (() => {
+      'use strict';
+      const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.walrusNetwork;
+      if (!handler) return;
+      const { apply, getOwnPropertyDescriptor, getPrototypeOf } = Reflect;
+      const now = performance.now.bind(performance);
+      const NativeURL = URL, NativeRequest = Request, then = Promise.prototype.then;
+      const getter = (proto, name) => getOwnPropertyDescriptor(proto, name).get;
+      const requestURL = getter(Request.prototype, 'url'), requestMethod = getter(Request.prototype, 'method');
+      const requestSignal = getter(Request.prototype, 'signal'), aborted = getter(AbortSignal.prototype, 'aborted');
+      const status = getter(Response.prototype, 'status'), type = getter(Response.prototype, 'type');
+      const responseURL = getter(Response.prototype, 'url');
+      const report = (seen, outcome, code, finalURL) => {
+        try {
+          const u = new NativeURL(seen.url || finalURL, document.baseURI);
+          const web = u.protocol === 'http:' || u.protocol === 'https:';
+          handler.postMessage({
+            method: seen.method, url: web ? u.origin + u.pathname : u.protocol, outcome, status: code || 0,
+            ms: Math.round(now() - seen.start),
+          });
+        } catch (e) {}
+      };
+      // An option's value if it is plain data: reading a getter would run page code a second time.
+      const option = (init, name) => {
+        for (let o = init, i = 0; o && typeof o === 'object' && i < 8; o = getPrototypeOf(o), i++) {
+          const d = getOwnPropertyDescriptor(o, name);
+          if (d) return d.value;
+        }
+      };
+      const address = (input) => typeof input === 'string' ? input : input instanceof NativeURL ? input.href : '';
+
+      if (typeof window.fetch === 'function') {
+        window.fetch = new Proxy(window.fetch, {
+          apply(target, self, args) {
+            const seen = { start: now(), method: 'GET', url: '' };
+            let signal;
+            try {
+              const [input, init] = args;
+              if (input instanceof NativeRequest) {
+                seen.url = apply(requestURL, input, []);
+                seen.method = apply(requestMethod, input, []);
+                signal = apply(requestSignal, input, []);
+              } else seen.url = address(input);
+              const method = option(init, 'method');
+              if (typeof method === 'string') seen.method = method;
+              signal = option(init, 'signal') || signal;
+            } catch (e) {}
+            return apply(then, apply(target, self, args), [
+              (response) => {
+                try {
+                  const code = apply(status, response, []);
+                  report(seen, code ? 'status' : 'opaque', code, apply(responseURL, response, []));
+                } catch (e) {}
+                return response;
+              },
+              (error) => {
+                let kind = 'error';
+                try {
+                  if (signal && apply(aborted, signal, [])) kind = error && error.name === 'TimeoutError' ? 'timeout' : 'abort';
+                } catch (e) {}
+                report(seen, kind);
+                throw error;
+              },
+            ]);
+          },
+        });
+      }
+
+      const xhr = XMLHttpRequest.prototype;
+      const listen = EventTarget.prototype.addEventListener;
+      const xhrStatus = getter(xhr, 'status'), xhrURL = getter(xhr, 'responseURL');
+      const requests = new WeakMap();
+      xhr.open = new Proxy(xhr.open, {
+        apply(target, self, args) {
+          const result = apply(target, self, args);  // throws for a bad method or URL: nothing was opened
+          requests.set(self, {
+            method: typeof args[0] === 'string' ? args[0] : '?', url: address(args[1]),
+            sync: args.length > 2 && !args[2], sent: false, start: 0,
+          });
+          return result;
+        },
+      });
+      xhr.send = new Proxy(xhr.send, {
+        apply(target, self, args) {
+          const seen = requests.get(self);
+          if (!seen || seen.sent) return apply(target, self, args);
+          seen.sent = true;
+          seen.start = now();
+          const done = (kind) => {
+            // Opening the object again drops this request without an event; its listeners stay behind.
+            if (requests.get(self) !== seen || seen.done) return;
+            seen.done = true;
+            const code = kind === 'load' ? apply(xhrStatus, self, []) : 0;
+            report(seen, kind === 'load' ? (code ? 'status' : 'opaque') : kind, code, apply(xhrURL, self, []));
+          };
+          for (const kind of ['load', 'error', 'timeout', 'abort']) {
+            apply(listen, self, [kind, () => { try { done(kind); } catch (e) {} }, { once: true }]);
+          }
+          try {
+            return apply(target, self, args);
+          } catch (error) {
+            // A synchronous request reports its network error by throwing, with no event.
+            if (seen.sync) try { done('error'); } catch (e) {}
+            throw error;
+          }
+        },
+      });
+    })();
+    """#
+
   /// `browser_evaluate`'s function body, run with `callAsyncJavaScript` in the page world. The
   /// agent's script is part of the body rather than passed to eval or `new Function`, which a
   /// page's CSP can forbid. As an expression it may `await` and may be a function (called); as

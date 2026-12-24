@@ -82,7 +82,7 @@ public enum SubagentSkill {
 
     1. **Open.** Start the dev server yourself, in the background, then `browser_navigate` to it (`url`, e.g. `http://localhost:5173`). `action: back | forward | reload` moves through history. It waits for the page to load.
     2. **Read.** `browser_snapshot` outlines the page: roles, names, values and states, with a `[ref=eN]` on each element you can act on. On a big page pass a `selector` (e.g. `main`) or a `ref` to outline just that part.
-    3. **Act by ref.** `browser_click`, `browser_type`, `browser_press_key` and `browser_hover` do what a user would. Each reply gives the page's title and URL and any dialog, popup or new console error.
+    3. **Act by ref.** `browser_click`, `browser_type`, `browser_press_key` and `browser_hover` do what a user would. Each reply gives the page's title and URL and any dialog, popup, new console error or failed request.
     4. **Wait.** After something that loads, `browser_wait_for` a `text`, a `text_gone` or a visible `selector`. Prefer that to a fixed number of `seconds`.
     5. **Read again.** Take a new snapshot to confirm the result. Every snapshot replaces all refs, a scoped one too.
     6. **Check for errors.** `browser_console` has messages, uncaught errors, failed resource loads, navigations and dialogs.
