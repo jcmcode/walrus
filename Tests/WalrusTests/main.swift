@@ -94,6 +94,7 @@ runSuites([
   ("skills.ownership.reclaim", skillReclaimTests),
   ("skills.ownership.interrupted", skillInterruptedTests),
   ("skills.ownership.aside", skillSetAsideTests),
+  ("skills.ownership.choice", skillChoiceTests),
   ("skills.live", skillLiveTests),
   ("remote.live", remoteLiveTests),
   ("remote.node.live", remoteNodeLiveTests),

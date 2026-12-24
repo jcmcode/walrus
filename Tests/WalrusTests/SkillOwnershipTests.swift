@@ -337,3 +337,47 @@ func skillSetAsideTests(_ t: T) throws {
     t.expect(f.has(URL(fileURLWithPath: try spawn("c").get().cwd), ".agents/skills/mine/SKILL.md"))
   }
 }
+
+/// Keep and Discard confirmed while something holds the checkout, then quit.
+func skillChoiceTests(_ t: T) throws {
+  for keep in [true, false] {
+    for changed in [false, true] {
+      try withDirectory("choice") { base in
+        let f = try SkillFixture(base)
+        try f.add()
+        _ = try f.refresh()
+        let file = f.copy.appendingPathComponent("SKILL.md")
+        let edited = skillMarkdown("demo", "my edit"), first = skillMarkdown("demo")
+        try skillWrite(file, edited)
+        let row = try f.refresh()
+        guard let issue = row.issues.first(where: { $0.edit != nil }) else { return t.fail("no edit") }
+        let locks = try f.fm.contentsOfDirectory(atPath: f.store.directory.path)
+          .filter { $0.hasPrefix("skills-") && $0.count == "skills-0000.lock".count }
+          .map { open(f.store.directory.path + "/" + $0, O_RDONLY) }
+        for lock in locks { t.eq(flock(lock, LOCK_EX), 0) }
+        let work = SkillWork(), store = f.store, start = Date()
+        work.change { try? store.resolve(issue, row: row, keep: keep) }
+        t.expect(!work.finishChanges(within: 0.5))
+        t.expect(Date().timeIntervalSince(start) < 2)
+        // What the process leaves when it exits here. Let it finish, then put that back.
+        let left = try Data(contentsOf: f.settings)
+        for lock in locks { close(lock) }
+        t.expect(work.finishChanges(within: 10))
+        t.expect(try !String(contentsOf: f.settings, encoding: .utf8).contains("my edit"))
+        let done = SkillStore(directory: f.store.directory)
+        t.eq(done.finishChoices(), nil)
+        try left.write(to: f.settings)
+        try skillWrite(f.original, first)
+        if changed { try skillWrite(file, edited + " and more") }
+
+        let next = SkillStore(directory: f.store.directory)
+        t.eq(next.finishChoices() != nil, changed)
+        t.eq(try String(contentsOf: f.original, encoding: .utf8), keep && !changed ? edited : first)
+        let after = try f.refresh()
+        t.eq(after.issues.contains { $0.edit != nil }, changed)
+        t.eq(try String(contentsOf: file, encoding: .utf8), changed ? edited + " and more" : keep ? edited : first)
+        t.eq(next.finishChoices(), nil)
+      }
+    }
+  }
+}

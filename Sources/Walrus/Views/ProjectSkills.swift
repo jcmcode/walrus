@@ -67,7 +67,9 @@ final class SkillEvents {
     self.complete = complete
     work.scan { [weak self] in
       try? store.prepare()
+      let unfinished = store.finishChoices()
       DispatchQueue.main.async { [weak self] in
+        if let unfinished { self?.changeError = unfinished }
         self?.notices = SkillEvents(store.notices) { [weak self] in
           self?.readWarnings()
           self?.refresh()
@@ -144,6 +146,7 @@ final class SkillEvents {
   }
 
   /// Quitting keeps what the user confirmed, but never waits for the checkouts to be scanned.
+  /// A Keep or Discard still waiting for its checkout is on record, and the next launch does it.
   func finishChanges() {
     guard changing > 0 else { return }
     if !work.finishChanges(within: 3) { NSLog("walrus: quit before a skill change was saved") }

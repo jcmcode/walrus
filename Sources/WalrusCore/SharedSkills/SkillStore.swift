@@ -75,6 +75,14 @@ package struct SkillIssue: Sendable, Identifiable {
   }
 }
 
+/// Keep As Original or Discard, with what the user was looking at. The hashes make it safe to
+/// carry out later: anything that changed since is refused, as it is right away.
+struct SkillChoice: Codable, Equatable {
+  let name, path, edit: String
+  let output, keep: Bool
+  let original: String?
+}
+
 /// Preserve entries this version cannot understand. In particular a malformed
 /// selection must never look like an explicit switch-off.
 struct SkillState {
@@ -93,6 +101,8 @@ struct SkillState {
   /// Which project's skills a folder gets when more than one could claim it. The host starts
   /// chats knowing only the chat's own project, so refresh writes the answer here.
   var owners = [String: UUID]()
+  /// Keep and Discard choices that still wait for their checkout, in case the app quits first.
+  var choices = [SkillChoice]()
 
   func unreadable(_ name: String) -> Bool { unknownScopes[name] != nil }
   /// With a name, a record that says it is about another skill doesn't count.
@@ -132,6 +142,7 @@ struct SkillState {
     layouts = read("layouts", layouts)
     removed = read("removed", removed)
     owners = read("owners", owners)
+    choices = read("choices", choices)
     extra = values
     struct Scope: Decodable { var all: Bool?; var projects: Set<UUID>? }
     for (name, raw) in rawScopes {
@@ -178,6 +189,9 @@ struct SkillState {
     if values["saved"] == nil { values["saved"] = try JSONSerialization.jsonObject(with: encoder.encode(saved)) }
     if values["removed"] == nil { values["removed"] = try JSONSerialization.jsonObject(with: encoder.encode(removed)) }
     values["owners"] = owners.mapValues(\.uuidString)
+    if values["choices"] == nil, !choices.isEmpty {
+      values["choices"] = try JSONSerialization.jsonObject(with: encoder.encode(choices))
+    }
     values["outputs"] = outputs
     return try JSONSerialization.data(withJSONObject: values)
   }
@@ -207,6 +221,8 @@ package struct SkillStore: Sendable {
     return try body()
   }
 
+  private static let busy = "Skills are busy. Walrus will try again on the next refresh."
+
   func openLock(_ name: String, wait: TimeInterval = 1.8) throws -> Int32 {
     let root = try SkillFolder(directory.path)
     // Darwin can return ENOENT when two processes first create the same lock.
@@ -221,7 +237,7 @@ package struct SkillStore: Sendable {
     while flock(lock, LOCK_EX | LOCK_NB) != 0 {
       guard errno == EWOULDBLOCK, ProcessInfo.processInfo.systemUptime < until else {
         close(lock)
-        throw SkillProblem("Skills are busy. Walrus will try again on the next refresh.")
+        throw SkillProblem(Self.busy)
       }
       usleep(10000)
     }
@@ -345,19 +361,56 @@ package struct SkillStore: Sendable {
   }
 
   package func resolve(_ issue: SkillIssue, row: SkillRow, keep: Bool) throws {
+    guard let edit = issue.edit else { throw SkillProblem("The copy changed. Review it again.") }
+    let choice = SkillChoice(name: row.name, path: issue.path, edit: edit, output: issue.output, keep: keep, original: row.hash)
+    try locked { state in
+      guard !state.choices.contains(choice) else { return }
+      state.choices.append(choice)
+      try save(state)
+    }
+    do { try carryOut(choice) } catch {
+      forget(choice)
+      throw error
+    }
+  }
+
+  /// Choices the last run quit on, before its checkout was free. Call before anything else can
+  /// make one. Returns why one couldn't be carried out. One whose checkout is busy again stays.
+  package func finishChoices() -> String? {
+    guard let waiting = try? currentState().choices else { return nil }
+    var problem: String?
+    for choice in waiting {
+      do { try carryOut(choice) } catch {
+        guard (error as? SkillProblem)?.errorDescription != Self.busy else { continue }
+        forget(choice)
+        problem = "\(choice.name): " + error.localizedDescription
+      }
+    }
+    return problem
+  }
+
+  private func forget(_ choice: SkillChoice) {
+    try? locked { state in
+      state.choices.removeAll { $0 == choice }
+      try save(state)
+    }
+  }
+
+  private func carryOut(_ choice: SkillChoice) throws {
+    let name = choice.name, keep = choice.keep, expected = choice.edit
     // The window's own scan can hold this lock. Nothing retries a choice the user just made.
-    try checkoutLock(issue.path, wait: 10) {
+    try checkoutLock(choice.path, wait: 10) {
       let changed = SkillProblem("The copy changed. Review it again.")
-      if issue.output {
-        guard let saved = try locked({ $0.saved.first { $0.location == issue.path && $0.edited && $0.name == row.name } }),
-          let expected = issue.edit else { throw changed }
+      if choice.output {
+        guard let saved = try locked({ $0.saved.first { $0.location == choice.path && $0.edited && $0.name == name } })
+        else { throw changed }
         let files = try SkillFiles.edited(saved.folder(), placed: nil)
         guard files.hash == expected else { throw changed }
         try withLock("skills-library.lock") {
-          guard try fingerprint(row.name) == row.hash else { throw changed }
+          guard try fingerprint(name) == choice.original else { throw changed }
           var output: SavedSkill?
           if keep {
-            try publish(SkillImport(files, folder: row.name), replacing: row.hash)
+            try publish(SkillImport(files, folder: name), replacing: choice.original)
             // Keep the script output available when promoting a saved edit.
             var info = stat()
             let folder = try saved.folder()
@@ -367,30 +420,32 @@ package struct SkillStore: Sendable {
             if try !remaining.restored(to: nil) { output = remaining }
           }
           try locked { state in
-            if keep && row.hash == nil { state.select(row.name, SkillScope()) }
+            if keep && choice.original == nil { state.select(name, SkillScope()) }
             state.saved.removeAll { $0 == saved }
             if let output { state.saved.append(output) }
+            state.choices.removeAll { $0 == choice }
             try save(state)
           }
         }
         return
       }
-      let receipt = try locked { $0.copies.first { $0.path == issue.path && $0.name == row.name } }
-      guard let expected = issue.edit, let old = receipt?.copy else { throw changed }
-      let checkout = try SkillCheckout(issue.path)
+      let receipt = try locked { $0.copies.first { $0.path == choice.path && $0.name == name } }
+      guard let old = receipt?.copy else { throw changed }
+      let checkout = try SkillCheckout(choice.path)
       let folder = try checkout.parent(".agents", create: false)
-      guard try checkout.git?.tracked(row.name, shared: checkout.shared()) != true,
-        let info = try folder?.info(row.name), old.owns(info), let folder else { throw changed }
-      let directory = try SkillFolder(row.name, in: folder.fd)
+      guard try checkout.git?.tracked(name, shared: checkout.shared()) != true,
+        let info = try folder?.info(name), old.owns(info), let folder else { throw changed }
+      let directory = try SkillFolder(name, in: folder.fd)
       let placed = try SkillFiles.placed(in: directory, stamp: old)
       guard placed.hash == expected else { throw changed }
       let files = try keep ? SkillFiles.edited(directory, placed: old.files) : placed
       try withLock("skills-library.lock") {
-        guard try fingerprint(row.name) == row.hash else { throw changed }
-        if keep { try publish(SkillImport(files, folder: row.name), replacing: row.hash) }
+        guard try fingerprint(name) == choice.original else { throw changed }
+        if keep { try publish(SkillImport(files, folder: name), replacing: choice.original) }
         try locked { state in
           guard let i = state.copies.firstIndex(where: { $0 == receipt }) else { throw changed }
           state.copies[i].copy = SkillStamp(info, hash: files.hash, files: files.manifest)
+          state.choices.removeAll { $0 == choice }
           try save(state)
         }
       }
