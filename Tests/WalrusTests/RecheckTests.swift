@@ -265,6 +265,100 @@ func staleWriteTests(_ t: T) throws {
   }
 }
 
+/// Walrus and Git both stopped, as in a power cut, part-way through `git worktree add`.
+func halfMadeCheckoutTests(_ t: T) throws {
+  let fm = FileManager.default
+  /// Leaves what Git leaves: its own lock, no index, and some of the files.
+  func half(_ body: (String, String, String) throws -> Void) throws {
+    try removed { repo, path in
+      let nonce = UUID().uuidString
+      write(repo + "/.git", "removal-test", nonce)
+      _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recreate-started"])
+      try git(repo, ["worktree", "add", "-q", path, "topic"])
+      let admin = rev(path, ["rev-parse", "--absolute-git-dir"])
+      write(admin, "locked", "initializing")
+      try fm.moveItem(atPath: admin + "/index", toPath: admin + "/index.lock")
+      try fm.removeItem(atPath: path + "/readme")
+      write(path, "note.nb", "in")  // cut off while it was written
+      try body(repo, path, admin)
+    }
+  }
+  for next in ["recover", "recreate"] {
+    try half { repo, path, _ in
+      if next == "recover" {
+        let notices = Git.recoverWorktreeRemovals()
+        t.expect(notices.count == 1 && !notices[0].contains("changed since"), "\(notices)")
+        t.expect(!fm.fileExists(atPath: path) && !Git.removalPending(path))
+      }
+      t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges)
+      isBack(t, repo, path)
+      t.expect(Git.recoverWorktreeRemovals().isEmpty)
+      t.expect(!Git.worktrees(repo).contains(where: \.isLocked))
+    }
+  }
+  // A file nobody can account for is moved aside, never deleted.
+  try half { repo, path, _ in
+    write(path, "mine.txt", "mine")
+    let message = Git.recoverWorktreeRemovals().joined()
+    t.expect(!fm.fileExists(atPath: path) && !Git.removalPending(path), message)
+    let kept = try fm.contentsOfDirectory(atPath: repo + ".worktrees").filter { $0 != "topic" }
+    t.expect(kept.count == 1 && message.contains(kept[0]), message)
+    t.eq(kept.first.flatMap { text(repo + ".worktrees/" + $0 + "/mine.txt") }, "mine")
+    _ = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
+    isBack(t, repo, path)
+  }
+  // Git can outlive Walrus. Wait for it.
+  try half { repo, path, admin in
+    let busy = Process()
+    busy.executableURL = URL(fileURLWithPath: "/bin/sh")
+    busy.arguments = ["-c", "exec 3<> '\(admin)/index.lock'; echo ready; sleep 60"]
+    let pipe = Pipe()
+    busy.standardOutput = pipe
+    try busy.run()
+    _ = pipe.fileHandleForReading.availableData
+    let before = try fm.contentsOfDirectory(atPath: path).sorted()
+    let notices = Git.recoverWorktreeRemovals()
+    t.expect(notices.count == 1 && Git.removalPending(path), "\(notices)")
+    t.eq(try fm.contentsOfDirectory(atPath: path).sorted(), before)
+    busy.terminate()
+    busy.waitUntilExit()
+    _ = Shell.run(["pkill", "-P", "\(busy.processIdentifier)"])
+    _ = Git.recoverWorktreeRemovals()
+    t.expect(!Git.removalPending(path))
+  }
+  // The user's own lock is not Git's.
+  try half { repo, path, admin in
+    write(admin, "locked", "on my USB disk")
+    _ = Git.recoverWorktreeRemovals()
+    t.expect(fm.fileExists(atPath: path) && text(admin + "/locked") == "on my USB disk")
+  }
+}
+
+/// A missing recovery branch isn't proof that the work is back.
+func deletedRecoveryBranchTests(_ t: T) throws {
+  func added(_ body: (String, String) throws -> Void) throws {
+    try removed { repo, path in
+      let nonce = UUID().uuidString
+      write(repo + "/.git", "removal-test", nonce)
+      _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recreate-added"])
+      try git(repo, ["branch", "-D", "walrus-wt-delete-1"])
+      try body(repo, path)
+    }
+  }
+  try added { repo, path in
+    t.expect(Git.recoverWorktreeRemovals().joined().contains("are back"))
+    isBack(t, repo, path)
+  }
+  try added { repo, path in
+    write(path, "readme", "typed since")
+    let work = rev(repo, ["for-each-ref", "--format=%(objectname)", "refs/walrus/removed/*/work"])
+    let message = Git.recoverWorktreeRemovals().joined()
+    t.expect(!message.contains("are back") && message.contains(work.prefix(12)), message)
+    t.eq(text(path + "/readme"), "typed since")
+    t.eq(rev(repo, ["for-each-ref", "--format=%(objectname)", "refs/walrus/removed/*/work"]), work)
+  }
+}
+
 /// Pruned while its disk was away: the folder is back, but Git no longer knows it.
 func forgottenCheckoutTests(_ t: T) throws {
   for step in [Git.RemovalStep.notes, .locked] {

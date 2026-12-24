@@ -664,6 +664,9 @@ extension AppModel {
             notes.append("The worktree came back on a different commit than it was removed at, so what was saved then was not applied. It is on branch \(recovery).")
           }
         }
+        if info.restoreFailed, info.recoveryBranch == nil, let commit = info.savedCommit {
+          notes.append("Files there changed since, so the saved changes were not put back. They are in commit \(commit).")
+        }
         if let error = info.hookError { notes.append("The repository’s post-checkout hook failed: \(error)") }
         if !info.earlierBranches.isEmpty {
           notes.append("Changes saved before that were never put back. They are on \(info.earlierBranches.joined(separator: ", ")).")

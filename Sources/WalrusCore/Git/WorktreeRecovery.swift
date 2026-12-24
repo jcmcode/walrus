@@ -172,10 +172,20 @@ extension Git {
       do throws(GitError) {
         guard let fd = try openRemovalLock(job.path) else { continue }
         defer { close(fd) }
-        guard let result = try finishRecreate(job.path) else { continue }
         var message = "Recreating \(job.path) was interrupted. "
-        if result.restoreFailed, let branch = result.recoveryBranch {
-          message += "Files there changed since, so the saved changes were not put back. They are on branch \(branch)."
+        let result: RecreatedWorktree
+        switch try finishRecreate(job.path) {
+        case .none: continue
+        case .cleared(let kept):
+          message += "Git hadn’t finished the checkout. Choose Recreate Worktree to start again."
+          if let kept { message += " Files that aren’t in the commit are at \(kept)." }
+          notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: nil))
+          continue
+        case .finished(let done): result = done
+        }
+        if result.restoreFailed {
+          message += "Files there changed since, so the saved changes were not put back. They are "
+            + (result.recoveryBranch.map { "on branch \($0)." } ?? "in commit \(result.savedCommit ?? "").")
         } else { message += result.restoredChanges ? "Your uncommitted changes are back." : "It is finished now." }
         if !result.earlierBranches.isEmpty { message += " Earlier saved work is on \(result.earlierBranches.joined(separator: ", "))." }
         notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: nil))

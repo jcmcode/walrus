@@ -20,6 +20,9 @@ public struct RecreatedWorktree: Equatable, Sendable {
   /// Recovery branches with work saved at this path before the last removal and never put back.
   public var earlierBranches: [String] = []
 
+  /// Where the saved files are when they couldn't be put back and their branch is gone.
+  package var savedCommit: String?
+
   public init() {}
 }
 
@@ -127,7 +130,8 @@ extension Git {
   struct RemovalNotes {
     var head, work, index: String?
     var extras = WorktreeExtras()
-    var recovery: String?
+    /// The recovery branch the notes name, and the same if it still exists.
+    var named, recovery: String?
     var earlier = [String]()
 
     init(_ path: String, main: String) throws(GitError) {
@@ -146,7 +150,7 @@ extension Git {
       }
       // Only a recovery branch Walrus made, and only while it still exists. One step, never
       // a chain: a branch that was itself pointed at another would name that other one.
-      let named = output(g(main, ["symbolic-ref", "--quiet", "--no-recurse", "\(base)/recovery"])).flatMap(recoveryBranch(fromNote:))
+      named = output(g(main, ["symbolic-ref", "--quiet", "--no-recurse", "\(base)/recovery"])).flatMap(recoveryBranch(fromNote:))
       recovery = named.flatMap { exists($0) ? $0 : nil }
       let refs = try checked(g(main, ["for-each-ref", "--format=%(refname)"] + bases.map { $0 + "/earlier/" }))
       earlier = refs.split(separator: "\n").compactMap { $0.split(separator: "/").last.map(String.init) }.filter(exists)
@@ -156,7 +160,11 @@ extension Git {
   /// New notes are about to replace these. Work they name that was never put back stays
   /// linked to the path, so the next recreate can say where it is.
   static func keepEarlierWork(_ path: String, main: String) throws(GitError) -> [String] {
-    let notes = try RemovalNotes(path, main: main)
+    var notes = try RemovalNotes(path, main: main)
+    // These notes are the last thing that holds the work. Give it its branch back.
+    if notes.recovery == nil, let work = notes.work, let name = notes.named, g(main, ["update-ref", "refs/heads/" + name, work, ""]).ok {
+      notes.recovery = name
+    }
     if let branch = notes.recovery {
       guard let tip = commitID(main, "refs/heads/" + branch),
         g(main, ["update-ref", "\(removedWorktreeRefBases(path)[0])/earlier/\(branch)", tip]).ok
@@ -273,7 +281,7 @@ extension Git {
       let lock = try removalLock(path)
       defer { close(lock) }
       try releaseCommittedPath(path)
-      if let finished = try finishRecreate(path) { return .success(finished) }
+      if case .finished(let result) = try finishRecreate(path) { return .success(result) }
       guard !removalPending(path) else { throw GitError("Finish the interrupted removal before recreating this worktree.") }
       guard !entryExists(path) else {
         throw GitError("Something already exists at \(path). Move it away before recreating the worktree.")
@@ -353,7 +361,7 @@ extension Git {
         }
       }
       let marker = recreateURL(path)
-      do { try JSONEncoder().encode(PendingRecreate(path: path, main: main, branch: name, recovery: notes.recovery)).write(to: marker, options: .atomic) }
+      do { try JSONEncoder().encode(PendingRecreate(path: path, main: main, branch: name)).write(to: marker, options: .atomic) }
       catch { throw GitError("Cannot record that \(path) is being recreated. \(error.localizedDescription)") }
       recreateCheckpoint?(.started)
       let caseConfig = volumeIgnoresCase(path) ? [] : ["-c", "core.ignorecase=false"]
@@ -387,7 +395,7 @@ extension Git {
 
   /// Written before Git makes the checkout. Without it, a crash before the saved work is back
   /// leaves what looks like an ordinary clean worktree.
-  struct PendingRecreate: Codable { let path, main: String; let branch, recovery: String? }
+  struct PendingRecreate: Codable { let path, main: String; let branch: String? }
 
   static func recreateURL(_ path: String) -> URL { journalURL(path).deletingPathExtension().appendingPathExtension("recreating") }
 
@@ -397,42 +405,132 @@ extension Git {
     }
   }
 
-  /// Finish a recreate that was cut off, with the path's removal lock held. Nil when there is
-  /// none, or when it hadn't made the checkout yet. The saved work only goes over a checkout nobody has used:
-  /// each file must still be the committed or the saved version. Otherwise the notes stay.
-  static func finishRecreate(_ path: String) throws(GitError) -> RecreatedWorktree? {
+  enum InterruptedRecreate {
+    case none
+    /// Git never finished the checkout. It is out of the way, and its files are at `kept`
+    /// unless every one was just the commit's.
+    case cleared(kept: String?)
+    case finished(RecreatedWorktree)
+  }
+
+  /// Finish a recreate that was cut off, with the path's removal lock held. The saved work only
+  /// goes over a checkout nobody has used: each file must still be the committed or the saved
+  /// version. Otherwise the notes stay.
+  @discardableResult static func finishRecreate(_ path: String) throws(GitError) -> InterruptedRecreate {
     let marker = recreateURL(path)
-    guard entryExists(marker.path) else { return nil }
+    guard entryExists(marker.path) else { return .none }
     guard let data = try? Data(contentsOf: marker), let job = try? JSONDecoder().decode(PendingRecreate.self, from: data),
       checkoutKey(job.path) == checkoutKey(path) else { throw GitError("Cannot read \(marker.path).") }
     let parent = (path as NSString).deletingLastPathComponent
     guard entryExists(parent) else { throw GitError("The folder that held this worktree, \(parent), isn't available. Is its disk connected?") }
-    guard entryExists(path) else {
+    func clear() throws(GitError) {
       guard unlink(marker.path) == 0 else { throw removalError("Cannot clear \(marker.path)") }
-      return nil
+    }
+    let admin = try registration(of: path, main: job.main)
+    guard try !gitIsWorking(on: path, admin: admin) else {
+      throw GitError("Git is still making the checkout at \(path). Walrus will finish when Git is done.")
+    }
+    let unfinished = admin.map { (try? String(contentsOfFile: $0 + "/locked", encoding: .utf8))?
+      .trimmingCharacters(in: .whitespacesAndNewlines) == "initializing" } == true
+    if unfinished, let admin {
+      let kept = try setAside(path, admin: admin, main: job.main, head: RemovalNotes(path, main: job.main).head)
+      try clear()
+      return .cleared(kept: kept)
+    }
+    // Git makes the folder first. Only an empty one can be removed this way.
+    if entryExists(path), admin == nil { _ = rmdir(path) }
+    guard entryExists(path) else {
+      try clear()
+      return .none
     }
     let notes = try RemovalNotes(path, main: job.main)
     var result = RecreatedWorktree()
-    // The recovery branch only goes once the work is confirmed to be back.
-    let done = notes.head == nil || (job.recovery != nil && notes.recovery == nil)
-    if done || (recreated(path, main: job.main, branch: job.branch) != nil && unused(path, notes)) {
+    if notes.head == nil {
+      // The last step before the marker goes.
+      removalSkills?.settle(path, .recreated)
+      try clear()
+      return .finished(result)
+    }
+    if recreated(path, main: job.main, branch: job.branch) != nil && unused(path, notes) {
       if let branch = job.branch { markSubagentCheckout(path, branch: branch) }
-      if done {
-        result.restoredChanges = notes.work != nil
-        result.earlierBranches = notes.earlier
-        forgetRemovedWorktree(repo: job.main, refBases: removedWorktreeRefBases(path))
-        forgetEarlierWork(repo: job.main, path: path)
-        _ = unlink(marker.path)
-      } else {
-        finishRecreate(path, main: job.main, notes: notes, marker: marker, result: &result)
-      }
-      return result
+      finishRecreate(path, main: job.main, notes: notes, marker: marker, result: &result)
+      return .finished(result)
     }
     result.recoveryBranch = notes.recovery
-    result.restoreFailed = notes.recovery != nil
+    result.restoreFailed = notes.work != nil || notes.recovery != nil
+    result.savedCommit = notes.work
     result.earlierBranches = notes.earlier
-    guard unlink(marker.path) == 0 else { throw removalError("Cannot clear \(marker.path)") }
-    return result
+    try clear()
+    return .finished(result)
+  }
+
+  /// The folder in `.git/worktrees` that belongs to `path`, even before Git finished it.
+  private static func registration(of path: String, main: String) throws(GitError) -> String? {
+    let common = try checked(g(main, ["rev-parse", "--path-format=absolute", "--git-common-dir"]))
+    for id in (try? FileManager.default.contentsOfDirectory(atPath: common + "/worktrees")) ?? [] {
+      let admin = common + "/worktrees/" + id
+      guard let link = try? String(contentsOfFile: admin + "/gitdir", encoding: .utf8) else { continue }
+      let file = URL(fileURLWithPath: link.trimmingCharacters(in: .newlines), relativeTo: URL(fileURLWithPath: admin, isDirectory: true))
+      if checkoutKey(file.standardizedFileURL.deletingLastPathComponent().path) == checkoutKey(path) { return admin }
+    }
+    return nil
+  }
+
+  /// Git can outlive the Walrus that started it. Anything unclear counts as still working.
+  private static func gitIsWorking(on path: String, admin: String?) throws(GitError) -> Bool {
+    let list = Shell.run(["/bin/ps", "-axww", "-o", "command="], timeout: 5)
+    guard list.ok, !list.truncated else { throw GitError("Couldn’t check whether Git is still working on \(path).") }
+    if list.stdout.split(separator: "\n").contains(where: { $0.contains("worktree add ") && $0.contains(path) }) { return true }
+    guard let admin, entryExists(admin + "/index.lock") else { return false }
+    // Git keeps this file open for as long as it is checking files out.
+    let open = Shell.run(["/usr/sbin/lsof", "-F", "p", "--", admin + "/index.lock"], timeout: 5)
+    return !(open.status == 1 && open.stdout.isEmpty && open.stderr.isEmpty)
+  }
+
+  /// Move an unfinished checkout out of the way and drop the registration Git was still
+  /// setting up. Its files only go if they are all the commit's.
+  private static func setAside(_ path: String, admin: String, main: String, head: String?) throws(GitError) -> String? {
+    var kept: String?
+    if entryExists(path) {
+      let identity = try DirectoryID(path)
+      let disposable = head.map { onlyHolds(path, commit: $0, main: main) } ?? false
+      let aside = path + "-unfinished-" + UUID().uuidString.prefix(8)
+      guard renamex_np(path, aside, UInt32(RENAME_EXCL)) == 0 else { throw removalError("Cannot move \(path) aside") }
+      kept = aside
+      if disposable {
+        var files = RemovalInventory()
+        do throws(GitError) {
+          try files.walk(aside, deleting: true, administrative: true, expected: identity)
+          kept = nil
+        } catch {}
+      }
+    }
+    let identity = try DirectoryID(admin)
+    var registration = RemovalInventory()
+    try registration.walk(admin, deleting: true, administrative: true, expected: identity)
+    return kept
+  }
+
+  /// True when every file is the commit's, or the start of it: Git was stopped mid-write.
+  private static func onlyHolds(_ path: String, commit: String, main: String) -> Bool {
+    let index = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-unfinished-\(UUID().uuidString)").path
+    defer { try? FileManager.default.removeItem(atPath: index) }
+    // Ask from the main checkout. The unfinished one has a broken registration.
+    let config = throwawayIndexConfig + (volumeIgnoresCase(path) ? [] : ["-c", "core.ignorecase=false"])
+    func git(_ args: [String]) -> String? {
+      let r = gitWithIndex(index, ["-C", main, "--work-tree", path] + config + args)
+      return r.ok && !r.stdout.contains("\u{fffd}") ? r.stdout : nil
+    }
+    guard git(["read-tree", commit]) != nil, git(["ls-files", "-z", "--others"])?.split(separator: "\0").allSatisfy({ $0 == ".git" }) == true,
+      let changes = git(["diff-files", "-z", "--name-status", "--no-renames", "--ignore-submodules=none"]) else { return false }
+    let fields = changes.split(separator: "\0")
+    guard fields.count % 2 == 0 else { return false }
+    for i in stride(from: 0, to: fields.count, by: 2) where fields[i] != "D" {
+      guard fields[i] == "M", let present = try? Data(contentsOf: URL(fileURLWithPath: path + "/" + fields[i + 1])) else { return false }
+      let blob = Shell.runBytes(["git", "cat-file", "blob", commit + ":" + fields[i + 1]], cwd: main, timeout: 60, env: Shell.gitEnvironment())
+      guard blob.result.ok, blob.stdout.starts(with: present) else { return false }
+    }
+    return true
   }
 
   private static func unused(_ path: String, _ notes: RemovalNotes) -> Bool {

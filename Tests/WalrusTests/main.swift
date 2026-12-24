@@ -45,6 +45,8 @@ runSuites([
   ("removal-branch", removedBranchTests),
   ("removal-stale-write", staleWriteTests),
   ("removal-rollback.forgotten", forgottenCheckoutTests),
+  ("removal-recreate.half", halfMadeCheckoutTests),
+  ("removal-recreate.branch", deletedRecoveryBranchTests),
   ("removal-rollback.conflicts", rollbackConflictTests),
   ("removal-rollback.missing", rollbackMissingFolderTests),
   ("removal-rollback.replacement", rollbackReplacementTests),
