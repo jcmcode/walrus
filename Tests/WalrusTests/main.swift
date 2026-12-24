@@ -37,6 +37,7 @@ runSuites([
   ("removal-skills.bulk", skillRemovalBulkTests),
   ("removal-skills.unsafe", skillRemovalUnsafeTests),
   ("removal-skills.crash", skillRemovalCrashTests),
+  ("removal-skills.interrupted", skillInterruptedCheckoutTests),
   ("removal-skills.race", skillRemovalRaceTests),
   ("removal-recreate.hook", recreateHookTests),
   ("removal-recreate.crash", recreateCrashTests),

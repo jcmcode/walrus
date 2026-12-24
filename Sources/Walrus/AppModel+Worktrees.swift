@@ -57,8 +57,9 @@ extension AppModel {
     let root = config.worktreeRoot
     let checkouts = threads.filter(\.isWorktree).map(\.effectiveWorktreePath)
     Task {
-      let notices = await Task.detached(priority: .utility) {
-        Git.recoverWorktreeRemovals(projects: paths, root: root, checkouts: checkouts)
+      let (notices, waited) = await Task.detached(priority: .utility) {
+        let waited = checkouts.contains(where: Git.removalPending)
+        return (Git.recoverWorktreeRemovals(projects: paths, root: root, checkouts: checkouts), waited)
       }.value
       let previous = worktreeChanges.pending
       worktreeChanges.pending = notices.filter { $0.reveal != nil }
@@ -71,6 +72,8 @@ extension AppModel {
             title: "Interrupted worktree removal", body: notice.message))
         }
       }
+      // Skills stay out of a checkout until its recovery is done.
+      if waited || !notices.isEmpty { projectSkills.refresh() }
       worktreeChanges.recovering = false
       if worktreeChanges.retryRequested {
         worktreeChanges.retryRequested = false

@@ -261,6 +261,7 @@ extension SkillStore {
           guard recorded != nil || enabled || (scope != nil || state.removed[name] != nil)
             && (try? SkillCheckout(path, inspect: false).parent(".agents", create: false)?.info(name)) != nil else { continue }
           do {
+            if Git.removalPending(path) { continue }
             guard FileManager.default.fileExists(atPath: path) else {
               if let old = recorded, let common = old.common, Self.removed(old, from: trees[common] ?? []) {
                 try checkoutLock(path) {
@@ -286,6 +287,7 @@ extension SkillStore {
               continue
             }
             let target = try checkout(path)
+            if Self.waits(path, target.git) { continue }
             if enabled, let main = paths[id], main != path {
               guard let git = target.git, try checkout(main).git?.common == git.common else {
                 throw SkillProblem("This worktree no longer belongs to the project.")
@@ -300,7 +302,7 @@ extension SkillStore {
             let desired = enabled && conflict == nil ? item?.contents : nil
             try checkoutLock(path) {
               state = try locked { $0 }
-              guard state.scopes[name] == scope, !state.unreadable(name) else { return }
+              guard state.scopes[name] == scope, !state.unreadable(name), !Self.waits(path, target.git) else { return }
               var existing = receipt(state, path)
               var current = existing ?? SkillCopy(project: id, path: path, name: name)
               if enabled { current.project = id }
@@ -452,14 +454,15 @@ extension SkillStore {
     }
     var warnings = [UUID: String]()
     for (path, id) in ordered {
-      guard !state.copies.isEmpty || state.layouts[path] != nil,
-        let target = try? checkout(path) else { continue }
+      guard !state.copies.isEmpty || state.layouts[path] != nil, !Git.removalPending(path),
+        let target = try? checkout(path), !Self.waits(path, target.git) else { continue }
       var main: String?
       if let git = target.git, git.prefix.isEmpty, let first = siblings(git).first,
         !first.isBare, first.path != path { main = first.path }
       if main == nil && state.layouts[path] == nil { continue }
       do {
-        let warning = try checkoutLock(path) {
+        let warning = try checkoutLock(path) { () -> String? in
+          if Self.waits(path, target.git) { return nil }
           let known = try locked { latest in
             Set(latest.copies.filter { $0.path == main && ($0.copy != nil || $0.link != nil) }.map(\.name))
           }
@@ -514,12 +517,20 @@ extension SkillStore {
   private static func removed(_ copy: SkillCopy, from trees: [GitWorktree]) -> Bool {
     let path = copy.path, prefix = copy.prefix ?? ""
     let root = prefix.isEmpty ? path : String(path.dropLast(prefix.count))
-    guard !trees.isEmpty, !Git.removalPending(root), access(path, F_OK) != 0, errno == ENOENT else { return false }
+    guard !trees.isEmpty, !Git.removalPending(root), !Git.removalSetAside(root), access(path, F_OK) != 0, errno == ENOENT else { return false }
     // A project below the root of a checkout that is still there: only its own folder went.
     if !prefix.isEmpty, access(root, F_OK) == 0 { return true }
     guard !trees.contains(where: { $0.path == root }) else { return false }
     let parts = path.split(separator: "/")
     return parts.first != "Volumes" || parts.count < 2 || access("/Volumes/" + parts[1], F_OK) == 0
+  }
+
+  /// A removal or a recreate of this checkout was cut off. Recovery tells its files from someone
+  /// else's by comparing them, so nothing may be added or taken away before it is done. The
+  /// refresh after that catches up.
+  private static func waits(_ path: String, _ git: SkillGit?) -> Bool {
+    let prefix = git?.prefix ?? ""
+    return Git.removalPending(prefix.isEmpty ? path : String(path.dropLast(prefix.count)))
   }
 
   /// The name of a folder for replaced copies. Nobody else makes one like it.

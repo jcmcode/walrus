@@ -477,6 +477,97 @@ func skillRemovalCrashTests(_ t: T) throws {
   }
 }
 
+/// A project with one skill and the helper from the removal tests. `below` puts the project in a
+/// folder of the repository.
+private func withInterrupted(below: Bool = false, _ body: (_ repo: String, _ tree: String, _ skill: String, _ run: (String) throws -> Int32,
+  _ refresh: () throws -> SkillRow?, _ launch: () throws -> String?) throws -> Void) throws {
+  try withRemoval { repo, tree, _ in
+    let support = URL(fileURLWithPath: repo + "/.git"), sub = below ? "/pkg" : ""
+    if below {
+      for dir in [repo, tree] { try skillWrite(URL(fileURLWithPath: dir + "/pkg/file"), "x") }
+      for dir in [repo, tree] {
+        try git(URL(fileURLWithPath: dir), "add", "pkg")
+        try git(URL(fileURLWithPath: dir), "commit", "-qm", "pkg")
+      }
+    }
+    let store = SkillStore(directory: support)
+    let project = Project(name: "Main", path: repo + sub)
+    var thread = ThreadInfo(projectID: project.id, agent: "test", cwd: tree + sub, isWorktree: true)
+    thread.worktreePath = tree + sub
+    try store.prepare()
+    try skillWrite(support.appendingPathComponent("name.md"), skillMarkdown("demo"))
+    try store.add(SkillImport(url: support.appendingPathComponent("name.md")), to: project.id)
+    // A personal skill in main is linked into the worktree, and that must wait as well.
+    try skillWrite(support.appendingPathComponent("info/exclude"), ".claude/\n")
+    try skillWrite(URL(fileURLWithPath: repo + "/.claude/skills/mine/SKILL.md"), skillMarkdown("mine"))
+    func refresh() throws -> SkillRow? {
+      try store.refresh(projects: [project], threads: [thread])[project.id]?.first { $0.source == nil }
+    }
+    _ = try refresh()
+    guard present(tree + sub + copy + "/SKILL.md") else { throw GitError("The skill wasn't placed.") }
+    let nonce = UUID().uuidString
+    write(repo + "/.git", "removal-test", nonce)
+    Git.configureRemovalRecovery(beside: support.appendingPathComponent("test-state"))
+    defer { Git.configureRemovalRecovery(beside: FileManager.default.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    try body(repo, tree, tree + sub + copy, { action in
+      let p = Process()
+      p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+      p.arguments = ["--removal-worker", repo, nonce, action]
+      p.standardOutput = FileHandle.nullDevice
+      try p.run()
+      p.waitUntilExit()
+      return p.terminationStatus
+    }, refresh, {
+      try store.beforeLaunch(thread, project: project)
+      return store.warning(for: project.id)
+    })
+  }
+}
+
+/// A recreate or a removal was cut off, and a refresh or a chat gets there before recovery does.
+func skillInterruptedCheckoutTests(_ t: T) throws {
+  for below in [false, true] {
+    try withInterrupted(below: below) { repo, tree, skill, run, refresh, launch in
+      let note = below ? "in a folder" : "at the root"
+      write(tree, "readme", "edited")
+      t.expect(Git.removeWorktreeKeepingThreads(path: tree).isOK, note)
+      _ = try refresh()
+      t.eq(try run("recreate-added"), SIGKILL, note)
+      t.expect(Git.removalPending(tree) && present(tree), note)
+      _ = try refresh()
+      t.eq(try launch(), nil as String?, note)
+      t.expect(!present(skill) && !present(tree + "/.claude"), note + ": filled a checkout that isn't finished")
+      let notices = Git.recoverWorktreeRemovals()
+      t.expect(notices.count == 1 && notices[0].contains("are back"), "\(note): \(notices)")
+      t.eq(try FileManager.default.contentsOfDirectory(atPath: repo + ".worktrees"), ["topic"], note)
+      t.eq(text(tree + "/readme"), "edited", note)
+      t.eq(try refresh()?.issues.map(\.message), [], note)
+      t.expect(present(skill + "/SKILL.md"), note + ": the skill didn't come after recovery")
+    }
+  }
+  // The branch moved while the checkout was parked, so recovery gave up the path. It can still
+  // come back, and then its copy has to be known.
+  try withInterrupted { repo, tree, skill, run, refresh, _ in
+    t.eq(try run("moved"), SIGKILL)
+    let old = rev(repo, ["rev-parse", "topic"])
+    try git(URL(fileURLWithPath: repo), "commit", "--allow-empty", "-qm", "later")
+    try git(URL(fileURLWithPath: repo), "update-ref", "refs/heads/topic", "HEAD")
+    _ = Git.recoverWorktreeRemovals()
+    t.expect(!present(tree) && !Git.removalPending(tree))
+    for _ in 0..<2 { _ = try refresh() }
+    try git(URL(fileURLWithPath: repo), "update-ref", "refs/heads/topic", old)
+    _ = Git.recoverWorktreeRemovals()
+    t.expect(present(skill + "/SKILL.md"), "the checkout didn't come back")
+    t.eq(try refresh()?.issues.map(\.message), [])
+    t.eq(rev(tree, ["status", "--porcelain"]), "")
+    // Once it is removed for good, nothing is kept for it.
+    t.expect(Git.removeWorktreeKeepingThreads(path: tree).isOK)
+    _ = try refresh()
+    let state = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: repo + "/.git/project-skills.json"))) as! [String: Any]
+    t.eq((state["copies"] as! [[String: Any]]).filter { $0["path"] as? String == tree }.count, 0)
+  }
+}
+
 /// Refreshes from the window and the session host run while a checkout goes away, and so do
 /// confirmed changes. In odd rounds Git shows the copy, so a refresh tries to withdraw it.
 func skillRemovalRaceTests(_ t: T) throws {

@@ -40,6 +40,14 @@ extension Git {
       || entryExists(recreateURL(path).path)
   }
 
+  /// An unfinished removal gave up this path, but its checkout can still come back (`separateRecord`).
+  /// A dismissed one doesn't count: its record stays for good.
+  static func removalSetAside(_ path: String) -> Bool {
+    let name = journalURL(path).lastPathComponent + "."
+    return ((try? FileManager.default.contentsOfDirectory(atPath: removalDirectory.path)) ?? [])
+      .contains { $0.hasPrefix(name) && $0.hasSuffix(".json") }
+  }
+
   /// O_EXLOCK is released by the kernel on a crash. Never unlink a lock file
   /// another process might already have opened. Recreate takes this same lock.
   static func removalLock(_ path: String) throws(GitError) -> Int32 {
