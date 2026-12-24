@@ -86,7 +86,6 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     }
 
     // Track newly arrived permission prompts across both direct and hosted sessions.
-    var activeNeedsInput: Set<UUID> = []
     var livePromptIDs: [UUID: String] = [:]
     func snapshot(_ status: (UUID) -> ThreadStatus?) -> IslandActivity {
       IslandActivity(
@@ -102,23 +101,17 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
         status: status)
     }
     func readStatusesAndSnapshot() -> IslandActivity {
-      var promptIDs: [UUID: String] = [:]
       let snap = snapshot { id in
         guard let session = self.model.existingSession(id) else { return nil }
         let st = session.status
         if st == .needsInput {
-          promptIDs[id] = session.permission?.id ?? "__pending__"
+          livePromptIDs[id] = session.permission?.id ?? "__pending__"
         }
         return st
       }
-      livePromptIDs = promptIDs
-      for (id, promptID) in promptIDs {
-        activeNeedsInput.insert(id)
-        if seenPermissions[id] != promptID {
-          seenPermissions[id] = promptID
-          permissionArrivals[id] = now
-          dismissedPeeks.remove(id)
-        }
+      for (id, promptID) in livePromptIDs where seenPermissions[id] != promptID {
+        permissionArrivals[id] = now
+        dismissedPeeks.remove(id)
       }
       return snap
     }
@@ -140,12 +133,10 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     }
 
     // Prune permission tracking for threads that are no longer waiting on input.
-    for id in Array(seenPermissions.keys) where !activeNeedsInput.contains(id) {
-      seenPermissions[id] = nil
-      permissionArrivals[id] = nil
-    }
+    seenPermissions = livePromptIDs
+    permissionArrivals = permissionArrivals.filter { livePromptIDs[$0.key] != nil }
     // Prune dismissed IDs once neither a pending permission nor a recent completion exists.
-    dismissedPeeks = dismissedPeeks.filter { activeNeedsInput.contains($0) || completions[$0] != nil }
+    dismissedPeeks = dismissedPeeks.filter { livePromptIDs[$0] != nil || completions[$0] != nil }
 
     // If the pointer is hovering over a permission banner whose prompt resolved or changed
     // elsewhere, immediately release the pin and avoid swapping another prompt under the cursor.
@@ -163,7 +154,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
       }
     }
 
-    let arrivalUpdated = activeNeedsInput.contains(where: { permissionArrivals[$0] == now })
+    let arrivalUpdated = permissionArrivals.values.contains(now)
     if arrivalUpdated || hoverStateChanged {
       next = snapshot { self.model.existingSession($0)?.status }
     }
@@ -174,9 +165,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     if hovered && !expanded && hoveredPeek == nil && !suppressPeekUntilHoverExit,
       let appeared = next.activePeek
     {
-      let promptID: String? =
-        if case .permission(let row) = appeared { livePromptIDs[row.id] ?? seenPermissions[row.id] } else { nil }
-      hoveredPeek = (threadID: appeared.id, promptID: promptID)
+      pin(appeared)
     }
     if next != activity { activity = next }
     if let id = replyTo, !next.rows.contains(where: { $0.id == id }) { replyTo = nil }
@@ -323,13 +312,17 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     model.newThreadProject = project
   }
 
+  private func pin(_ peek: IslandActivity.Peek) {
+    let promptID: String? = if case .permission(let row) = peek { seenPermissions[row.id] } else { nil }
+    hoveredPeek = (threadID: peek.id, promptID: promptID)
+  }
+
   func setHovered(_ inside: Bool) {
     guard hovered != inside else { return }
     hovered = inside
     if inside {
       if !expanded, let peek = activity.activePeek {
-        let promptID: String? = if case .permission(let row) = peek { seenPermissions[row.id] } else { nil }
-        hoveredPeek = (threadID: peek.id, promptID: promptID)
+        pin(peek)
       }
       if !expanded { updatePanel() }
     } else {
@@ -380,7 +373,8 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     let primary = screens.first
     let pointer = NSEvent.mouseLocation
     let candidates: [IslandScreen] = screens.enumerated().map { idx, screen in
-      let id = Self.displayID(for: screen) ?? UInt32(idx + 1)
+      let display = Self.displayID(for: screen)
+      let id = display ?? UInt32(idx + 1)
       let frame = screen.frame
       let safeTop = screen.safeAreaInsets.top
       var left = screen.auxiliaryTopLeftArea
@@ -395,7 +389,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
         right = cached.right
       }
 
-      let isBuiltIn = Self.displayID(for: screen).map { CGDisplayIsBuiltin($0) != 0 } ?? false
+      let isBuiltIn = display.map { CGDisplayIsBuiltin($0) != 0 } ?? false
       return IslandScreen(
         id: id,
         frame: frame,

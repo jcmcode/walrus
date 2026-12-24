@@ -29,22 +29,25 @@ struct PaletteItem: Identifiable {
 }
 
 /// Subsequence fuzzy matcher: higher is better, nil = no match.
-enum Fuzzy {
-  static func score(_ query: String, in text: String) -> Int? {
-    if query.isEmpty { return 0 }
-    let q = Array(query.lowercased())
-    let t = Array(text.lowercased())
+private enum Fuzzy {
+  static func score(_ query: [Character], in text: String) -> Int? {
     var qi = 0
     var score = 0
-    var prev = -2
-    for (i, c) in t.enumerated() where qi < q.count && c == q[qi] {
-      score += 1
-      if i == prev + 1 { score += 3 }  // consecutive
-      if i == 0 || (!t[i - 1].isLetter && !t[i - 1].isNumber) { score += 4 }  // word start
-      prev = i
-      qi += 1
+    var length = 0
+    var previous: Character = " "
+    var lastMatch = -2
+    for c in text.lowercased() {
+      if qi < query.count, c == query[qi] {
+        score += 1
+        if length == lastMatch + 1 { score += 3 }  // consecutive
+        if !previous.isLetter && !previous.isNumber { score += 4 }  // word start
+        lastMatch = length
+        qi += 1
+      }
+      previous = c
+      length += 1
     }
-    return qi == q.count ? score - t.count / 8 : nil
+    return qi == query.count ? score - length / 8 : nil
   }
 }
 
@@ -91,11 +94,12 @@ private struct PaletteSearch: View {
     if q.isEmpty { return base.filter { !$0.needsQuery } }
 
     // "42" / "#42" → exact issue/PR number.
-    let wantNumber = Int(q.hasPrefix("#") ? String(q.dropFirst()) : q)
+    let wantNumber = Int(q.trimmingPrefix("#"))
+    let characters = Array(q.lowercased())
     var scored: [(PaletteItem, Int)] = base.compactMap { item in
       var text = item.title + " " + item.subtitle
       if !item.searchText.isEmpty { text += " " + item.searchText }
-      guard var s = Fuzzy.score(q, in: text) else { return nil }
+      guard var s = Fuzzy.score(characters, in: text) else { return nil }
       s += 2 + item.bias
       if let n = wantNumber, item.number == n { s += 1000 }
       return (item, s)
@@ -123,16 +127,12 @@ private struct PaletteSearch: View {
     }
     // An empty file list because git failed is not "no match": say so, last.
     if scored.isEmpty, let cwd = model.workPlace?.cwd, let failure = model.fileIndexErrors[cwd] {
-      scored.append((
-        PaletteItem(id: "f-error", category: "Files", title: failure, symbol: "exclamationmark.triangle",
-          action: {}),
-        Int.min / 2
-      ))
+      return [PaletteItem(id: "f-error", category: "Files", title: failure, symbol: "exclamationmark.triangle",
+        action: {})]
     }
     // Stable: equal scores keep their listed order.
-    return scored.enumerated()
-      .sorted { $0.element.1 != $1.element.1 ? $0.element.1 > $1.element.1 : $0.offset < $1.offset }
-      .map(\.element.0)
+    scored.sort { $0.1 > $1.1 }
+    return scored.map(\.0)
   }
 
   var body: some View {
@@ -362,22 +362,24 @@ private extension CommandPalette {
     var out: [PaletteItem] = []
     // The active project's threads first; picking another project's thread switches to it.
     let active = model.activeProjectID
+    let projectNames = Dictionary(model.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+    func subtitle(_ t: ThreadInfo) -> String {
+      let branch = t.branch.map { " · \($0)" } ?? ""
+      return "\(projectNames[t.projectID] ?? "") · \(model.agentName(t.agent))\(branch)"
+    }
+
     let threads = model.threads.filter { !$0.archived && !$0.isHidden }.sorted {
       ($0.projectID == active) != ($1.projectID == active) ? $0.projectID == active : $0.updated > $1.updated
     }
     for t in threads {
-      let proj = model.project(for: t)?.name ?? ""
-      let agent = model.config.agent(t.agent)?.name ?? t.agent
-      let branchSuffix = t.branch.map { " · \($0)" } ?? ""
       out.append(
         PaletteItem(
           id: "t-" + t.id.uuidString,
           category: "Threads",
           title: t.title,
-          subtitle: "\(proj) · \(agent)\(branchSuffix)",
+          subtitle: subtitle(t),
           symbol: AgentStyle.symbol(t.agent),
           agent: t.agent,
-          tint: AgentStyle.color(t.agent),
           status: model.status(of: t),
           searchText: t.linkedItem.map { "#\($0.number)" } ?? "",
           // The thread already working on #N outranks the bare item for "#N".
@@ -388,12 +390,10 @@ private extension CommandPalette {
 
     // Archived threads stay out of the empty list; a query finds them and Enter restores one.
     for t in model.archivedThreads {
-      let proj = model.project(for: t)?.name ?? ""
-      let agent = model.config.agent(t.agent)?.name ?? t.agent
       out.append(
         PaletteItem(
           id: "ta-" + t.id.uuidString, category: "Archived",
-          title: t.title, subtitle: "Archived · \(proj) · \(agent)\(t.branch.map { " · \($0)" } ?? "")",
+          title: t.title, subtitle: "Archived · \(subtitle(t))",
           symbol: "archivebox", agent: t.agent, searchText: "archived restore",
           needsQuery: true, bias: -2, dimmed: true,
           action: { [model] in model.unarchiveThread(t) }))
@@ -556,7 +556,7 @@ private extension CommandPalette {
           action: { [model] in model.openStatus() }))
     }
     for d in model.rambles where !d.archived {
-      let proj = model.projects.first { $0.id == d.projectID }?.name ?? ""
+      let proj = projectNames[d.projectID] ?? ""
       out.append(
         PaletteItem(
           id: "ramble-" + d.id.uuidString, category: "Rambles",

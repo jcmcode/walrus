@@ -58,12 +58,12 @@ final class IslandPanel: NSPanel {
 
   func present(
     _ layout: IslandLayout,
-    displayID: UInt32?,
+    displayID: UInt32,
     visible: Bool,
     expanded: Bool,
     peeking: Bool,
     animated: Bool,
-    forceSnap: Bool = false
+    forceSnap: Bool
   ) {
     acceptsFocus = visible && expanded
     ignoresMouseEvents = !visible
@@ -79,7 +79,7 @@ final class IslandPanel: NSPanel {
     let tucked = anchored(tuckedSize, to: frame)
     let target = visible ? frame : tucked
     let entering = visible && !isVisible
-    let displayChanged = currentDisplayID != nil && displayID != nil && currentDisplayID != displayID
+    let displayChanged = currentDisplayID != nil && currentDisplayID != displayID
     let anchorShifted = !destination.isEmpty
       && (abs(target.midX - destination.midX) > 1 || abs(target.maxY - destination.maxY) > 1)
     let movedDisplay = displayChanged || anchorShifted
@@ -108,7 +108,7 @@ final class IslandPanel: NSPanel {
       break
     }
 
-    currentDisplayID = displayID ?? currentDisplayID
+    currentDisplayID = displayID
     showing = visible
     destination = target
 
