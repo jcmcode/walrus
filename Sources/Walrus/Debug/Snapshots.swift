@@ -208,7 +208,7 @@ enum Snapshots {
       IslandSnapshots.self, ViewerSnapshots.self, CSVSnapshots.self, TerminalModeSnapshots.self,
       WorkspaceSnapshots.self, ProjectSpacesSnapshots.self, ThreadListSnapshots.self, SubagentSnapshots.self,
       ScratchSnapshots.self, ThemeSnapshots.self, RambleSnapshots.self, StatusSnapshots.self, HandoffSnapshots.self,
-      UsageSnapshots.self, UsagePanelSnapshots.self, BrowserSnapshots.self, ThreadNavSnapshots.self, MCPSnapshots.self,
+      UsageSnapshots.self, UsagePanelSnapshots.self, BrowserSnapshots.self, ThreadNavSnapshots.self, MCPSnapshots.self, SkillSnapshots.self,
       LandingSnapshots.self, MarkdownSnapshots.self, EditorSnapshots.self, LayoutSnapshots.self, UnifiedChatSnapshots.self, SetupSnapshots.self, SettingsSnapshots.self,
     ]
     var strays: [String] = []

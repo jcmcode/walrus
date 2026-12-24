@@ -125,8 +125,8 @@ threads (toggle "All projects" for the grouped view). Switching is instant and n
 other projects' agents, terminals or TUIs. Opening a thread from another project (palette,
 notifications, menu bar) switches to that project first; dragging one onto a pane is refused.
 Right-click a project to pick its color or its default agent, rename it, move it up or down,
-or edit its **New Worktree Setup…**. **Remove Project…** says what goes with it first and never
-touches a checkout.
+or edit its **New Worktree Setup…**. **Remove Project…** keeps the checkouts and removes
+unchanged skill copies that Walrus installed there.
 
 Expand **MCP Servers** at the foot of the Project sidebar and choose **Add Server…**.
 Enter a command or Streamable HTTP URL, or use **Paste JSON** to review an `mcpServers` list.
@@ -135,6 +135,14 @@ Keep secrets in environment variables or headers. Click a server to edit or remo
 By default all agents in this project get it on their next chat or subagent start. You can
 pick agents, share across projects and switch it off per project. Chat skips HTTP servers
 when the agent lacks HTTP support. Terminal UI supports Claude, Codex and agy.
+
+Drop a skill folder, ZIP or Markdown file on **Skills** or choose **Add Skill…**. Review its
+files before adding it. Agents can run scripts. The skill starts in this project only.
+Right-click it to choose projects, including **All Projects** for future projects, or show
+the original in Finder. Folders added directly to the library start off everywhere.
+Walrus puts a Git-ignored copy in the project and its worktrees. Existing skills win.
+If a copy changes, choose **Keep As Original** or **Discard**. Open chats pick up changes
+in their next session.
 
 Right-click a thread to pin it to the top of its project or mute its notifications. The sidebar
 filter (⇧⌘F) also finds archived threads, and **Delete All Archived…** clears them in one step.

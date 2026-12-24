@@ -1,0 +1,260 @@
+import SwiftUI
+import WalrusCore
+
+extension AppModel {
+  var needsSkillHostUpdate: Bool {
+    _ = sessionHostUpdatePending
+    return sessionHost?.supports(.projectSkills) == false
+  }
+}
+
+struct SkillSection: View {
+  @Environment(AppModel.self) private var model
+  let project: Project
+  @State private var choosing: SkillRow?
+  @State private var removing: SkillRow?
+  @State private var review: Review?
+  @State private var targeted = false
+  @State private var problem: String?
+
+  private struct Review: Identifiable {
+    let id = UUID()
+    let item: SkillImport
+  }
+
+  var body: some View {
+    let settings = model.projectSkills
+    let rows = settings.rows[project.id] ?? []
+    ProjectDisclosure(title: "Skills", symbol: "book.closed", count: rows.count, open: settings.previewOpen) {
+      ForEach(rows) { row in
+        skill(row)
+          .contextMenu {
+            if row.source == nil {
+              Button("Choose Projects…") { choosing = row }.disabled(row.hash == nil)
+            }
+            Button("Show Files") { show(row.url) }
+            if row.source == nil {
+              Divider()
+              Button("Remove…", role: .destructive) { removing = row }.disabled(row.hash == nil)
+            }
+          }
+        ForEach(row.issues) { issue in
+          VStack(alignment: .leading, spacing: 3) {
+            Text(issue.message + " · " + URL(fileURLWithPath: issue.path).lastPathComponent)
+              .foregroundStyle(Theme.amber).help(issue.path)
+            if issue.edit != nil {
+              Button("Show Edited Files") {
+                show(URL(fileURLWithPath: issue.path).appendingPathComponent(".agents/skills/" + row.name))
+              }
+              Button("Keep As Original") { resolve(issue, row: row, keep: true) }
+              Button("Discard", role: .destructive) { resolve(issue, row: row, keep: false) }
+            }
+          }.buttonStyle(.link).padding(.leading, 20).padding(.bottom, 5)
+        }
+      }
+      if let message = settings.error {
+        Text(message).foregroundStyle(Theme.red).padding(.leading, 20)
+      }
+      if model.needsSkillHostUpdate && !rows.isEmpty {
+        Text("New worktrees need the updated session host. Wait for running chats to finish.")
+          .foregroundStyle(Theme.amber).padding(.leading, 20)
+      }
+      Button(action: pick) {
+        HStack(spacing: 5) {
+          Image(systemName: "plus").font(.system(size: 10))
+          Text("Add Skill…")
+        }.padding(.vertical, 4)
+      }.buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.leading, 20)
+      if rows.contains(where: { $0.source == nil }) {
+        Text("Open chats pick up changes in their next session.")
+          .foregroundStyle(Theme.textMuted).padding(.leading, 20)
+      }
+    }
+    .font(Theme.ui(11)).fixedSize(horizontal: false, vertical: true)
+    .background(targeted ? Theme.textMuted.opacity(0.12) : .clear)
+    .dropDestination(for: URL.self) { urls, _ in
+      guard urls.count == 1, let url = urls.first, url.isFileURL else { return false }
+      load(url)
+      return true
+    } isTargeted: { targeted = $0 }
+    .alert("Couldn’t add the skill", isPresented: Binding(
+      get: { problem != nil }, set: { if !$0 { problem = nil } })
+    ) { Button("OK") {} } message: { Text(problem ?? "") }
+    .sheet(item: $review) { SkillReview(project: project, item: $0.item) }
+    .sheet(item: $choosing) { SkillChooser(row: $0) }
+    .alert("Remove \(removing?.name ?? "") from the library and all projects?", isPresented: Binding(
+      get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing
+    ) { row in
+      Button("Remove", role: .destructive) { settings.perform { try $0.choose(row, scope: nil) } }
+      Button("Cancel", role: .cancel) {}
+    } message: { _ in Text("Edited copies stay in their projects.") }
+  }
+
+  private func show(_ url: URL) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+
+  private func resolve(_ issue: SkillIssue, row: SkillRow, keep: Bool) {
+    model.projectSkills.perform { try $0.resolve(issue, row: row, keep: keep) }
+  }
+
+  private func skill(_ row: SkillRow) -> some View {
+    let settings = model.projectSkills
+    return VStack(alignment: .leading, spacing: 1) {
+      HStack(spacing: 4) {
+        Button {
+          if row.source == nil { choosing = row } else { show(row.url) }
+        } label: {
+          HStack(spacing: 4) {
+            Text(row.name).lineLimit(1).truncationMode(.middle)
+            if row.source == nil && row.scope == nil { Text("New").foregroundStyle(Theme.amber) }
+            if row.scope?.all == true { Image(systemName: "square.stack").font(.system(size: 9)) }
+            Spacer(minLength: 0)
+          }.contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(row.hash == nil && row.source == nil)
+        if row.source == nil {
+          Toggle("Enable \(row.name) in \(project.name)", isOn: Binding(
+            get: { row.scope?.enabled(project.id) ?? false },
+            set: { value in
+              var scope = row.scope ?? SkillScope()
+              scope.set(project.id, value)
+              settings.perform { [scope] in try $0.choose(row, scope: scope) }
+            }))
+            .toggleStyle(.switch).labelsHidden().controlSize(.mini)
+            .disabled(settings.busy || row.hash == nil)
+        }
+      }.frame(minHeight: 21)
+      if let source = row.source {
+        Text(source).foregroundStyle(Theme.textMuted).font(Theme.ui(10)).lineLimit(1)
+      }
+    }.foregroundStyle(Theme.textDim).padding(.leading, 20).padding(.trailing, 6)
+      .help(row.source == nil ? row.summary : row.url.path)
+  }
+
+  private func pick() {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = true
+    panel.allowsMultipleSelection = false
+    panel.message = "Choose a skill folder, ZIP archive or Markdown file."
+    panel.begin { if $0 == .OK, let url = panel.url { load(url) } }
+  }
+
+  private func load(_ url: URL) {
+    problem = nil
+    Task {
+      do {
+        let item = try await Task.detached { try SkillImport(url: url) }.value
+        review = Review(item: item)
+      } catch { problem = error.localizedDescription }
+    }
+  }
+}
+
+struct SkillChooser: View {
+  @Environment(AppModel.self) private var model
+  @Environment(\.dismiss) private var dismiss
+  let row: SkillRow
+  @State private var scope: SkillScope
+
+  init(row: SkillRow) {
+    self.row = row
+    _scope = State(initialValue: row.scope ?? SkillScope())
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text("Choose Projects").font(Theme.ui(15, .semibold))
+      Text(row.name).font(Theme.ui(13, .medium))
+      Text(row.summary).foregroundStyle(Theme.textDim).lineLimit(5)
+      Toggle("All Projects, including future projects", isOn: Binding(
+        get: { scope.all }, set: { scope = SkillScope(all: $0) }))
+      ScrollView {
+        VStack(alignment: .leading, spacing: 8) {
+          ForEach(model.projects) { project in
+            Toggle(project.name, isOn: Binding(
+              get: { scope.enabled(project.id) }, set: { scope.set(project.id, $0) }))
+              .help(project.path)
+          }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+      }.frame(height: min(224, CGFloat(model.projects.count) * 27))
+      HStack {
+        Spacer()
+        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+        Button("Save") {
+          model.projectSkills.perform { [scope] in try $0.choose(row, scope: scope) }
+          dismiss()
+        }.keyboardShortcut(.defaultAction)
+      }
+    }.padding(18).frame(width: 400).font(Theme.ui(12)).foregroundStyle(Theme.text).background(Theme.sidebar)
+  }
+}
+
+struct SkillReview: View {
+  @Environment(AppModel.self) private var model
+  @Environment(\.dismiss) private var dismiss
+  let project: Project
+  let item: SkillImport
+  @State private var name: String
+  @State private var summary: String
+  @State private var error: String?
+  @State private var replacing = false
+
+  init(project: Project, item: SkillImport) {
+    self.project = project
+    self.item = item
+    _name = State(initialValue: item.name)
+    _summary = State(initialValue: item.summary)
+  }
+
+  var body: some View {
+    let existing = model.projectSkills.rows[project.id]?.first { $0.source == nil && $0.name == name }
+    let files = item.files
+    VStack(alignment: .leading, spacing: 12) {
+      Text("Add Skill").font(Theme.ui(15, .semibold))
+      if item.name.isEmpty { TextField("Skill name", text: $name) }
+      else { Text(name).font(Theme.ui(13, .medium)) }
+      if item.summary.isEmpty { TextField("Description", text: $summary, axis: .vertical).lineLimit(2...5) }
+      else {
+        ScrollView { Text(summary).frame(maxWidth: .infinity, alignment: .leading) }
+          .frame(maxHeight: 104).foregroundStyle(Theme.textDim)
+      }
+      Text("\(files.count) \(files.count == 1 ? "file" : "files")").font(Theme.ui(12, .semibold))
+      ScrollView {
+        VStack(spacing: 0) {
+          ForEach(files, id: \.path) { file in
+            HStack {
+              Text(file.path).lineLimit(1).truncationMode(.middle).help(file.path)
+              Spacer()
+              if file.script { Text("Script").foregroundStyle(Theme.amber) }
+              if file.executable { Text("Executable").foregroundStyle(Theme.amber) }
+            }.frame(height: 22)
+          }
+        }
+      }.frame(height: min(220, CGFloat(files.count) * 22))
+      Text("Only add skills you trust. Agents can run the included scripts and executables.")
+        .foregroundStyle(Theme.textDim).fixedSize(horizontal: false, vertical: true)
+      if let error { Text(error).foregroundStyle(Theme.red) }
+      HStack {
+        Spacer()
+        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+        Button(existing == nil ? "Add to \(project.name)" : "Replace…") {
+          if existing != nil { replacing = true } else { add(nil) }
+        }.keyboardShortcut(.defaultAction)
+          .disabled(existing != nil && existing?.hash == nil)
+          .confirmationDialog("Replace \(name) in the library and its selected projects?",
+            isPresented: $replacing, titleVisibility: .visible) {
+            Button("Replace", role: .destructive) { if let hash = existing?.hash { add(hash) } }
+            Button("Cancel", role: .cancel) {}
+          }
+      }
+    }.padding(18).frame(width: 464).font(Theme.ui(12)).foregroundStyle(Theme.text).background(Theme.sidebar)
+  }
+
+  private func add(_ hash: String?) {
+    do {
+      let ready = try item.completed(name: name, summary: summary)
+      let id = project.id
+      model.projectSkills.perform { try $0.add(ready, to: id, replacing: hash) }
+      dismiss()
+    } catch { self.error = error.localizedDescription }
+  }
+}

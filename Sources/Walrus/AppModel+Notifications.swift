@@ -374,6 +374,7 @@ extension AppModel {
       MainActor.assumeIsolated {
         self?.notificationPrefs.reload()
         self?.refreshMissingWorktrees()
+        self?.projectSkills.refresh()
       }
     }
     mainWindowKeyChanged()

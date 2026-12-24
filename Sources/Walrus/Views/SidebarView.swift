@@ -266,6 +266,7 @@ struct SidebarView: View {
       archivedSection(archived, in: project).padding(.top, 10)
     }
     if !filtering { MCPServerSection(project: project).id("mcp-\(project.id)") }
+    if !filtering { SkillSection(project: project).id("skills-\(project.id)") }
   }
 
   /// "All projects": every project with its threads, grouped (the pre-spaces sidebar).

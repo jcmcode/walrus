@@ -38,6 +38,7 @@ extension AppModel {
   /// the thread's terminal drawer (⌘J). Nothing waits for it: the agent connects and takes its
   /// first prompt meanwhile, and the user can watch the command by opening the drawer.
   func runWorktreeSetup(for thread: ThreadInfo, claimedFolder: FreshWorktrees.Folder?) {
+    projectSkills.refresh()
     let path = thread.effectiveWorktreePath
     // A thread that joins a checkout setup was withheld from works on the same code, and
     // so do the worktrees its subagents cut from it.
@@ -56,7 +57,8 @@ extension AppModel {
     let id = thread.id
     // Tracked per thread: deleting the thread stops it (`deleteThreads`).
     WorktreeSetupRuns.start(
-      thread: id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: terminalSessionName(thread)
+      thread: id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: terminalSessionName(thread),
+      skillDirectory: projectSkills.store?.directory
     ) { [weak self] update in
       await self?.worktreeSetupReported(title, update, thread: id)
     }

@@ -76,7 +76,9 @@ struct ProjectDialogs: ViewModifier {
         switch confirmation {
         case .projectRemoval(let project):
           let hasServers = model.sharedMCP.servers.contains { $0.project == project.id }
+          let hasSkills = model.projectSkills.rows[project.id]?.contains { $0.scope?.enabled(project.id) == true } == true
           Text(model.projectRemovalSummary(project).message
+            + (hasSkills ? " Walrus removes its unchanged skill copies." : "")
             + (hasServers ? " MCP servers added only to this project are removed too." : ""))
         case .worktreeRemoval(let thread): Text(model.worktreeRemovalMessage(for: thread))
         }
