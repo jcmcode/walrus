@@ -162,7 +162,7 @@ func mcpLaunchTests(_ t: T) throws {
     t.eq(launch?.unsupported, [])
     t.eq(launch?.ids, servers.map(\.id))
     t.eq(launch?.notice(for: thread, servers: servers), nil)
-    t.expect(plain.allSatisfy { $0["args"]?.array?[0] == "--shared-mcp" })
+    t.expect(plain.allSatisfy { $0["args"]?.array?.first == "--shared-mcp" })
     t.eq(launch?.notice(for: thread, servers: []), MCPLaunch.pending)
     thread.parentThreadID = UUID()
     let all = coordinator.mcpServers(for: thread, capabilities: ["http": true]) { launch = $0 }
@@ -170,7 +170,7 @@ func mcpLaunchTests(_ t: T) throws {
     t.eq(launch?.unsupported, [])
     t.eq(launch?.notice(for: thread, servers: servers), nil)
     t.expect(!JSON.array(all).compact.contains("masked-"))
-    t.expect(all.allSatisfy { $0["args"]?.array?[0] == "--shared-mcp" })
+    t.expect(all.allSatisfy { $0["args"]?.array?.first == "--shared-mcp" })
     let codex = AgentSpec.defaults.first { $0.id == "codex" }!
     let command = coordinator.tuiLaunchCommand(baseCommand: "codex resume demo", spec: codex, thread: thread) { launch = $0 }
     t.expect(command.contains("mcp_servers.\(servers[0].agentKey).command") && command.contains("mcp_servers.\(servers[1].agentKey).args"))
@@ -194,7 +194,7 @@ func mcpLaunchTests(_ t: T) throws {
       t.expect(!String(decoding: data, as: UTF8.self).contains("masked-"))
       let entries = try JSON.parse(data)["mcpServers"]?.object
       t.eq(entries?.count, 2)
-      t.eq(entries?[cli == "claude" ? "docs" : servers[0].agentKey]?["args"]?.array?[0], "--shared-mcp")
+      t.eq(entries?[cli == "claude" ? "docs" : servers[0].agentKey]?["args"]?.array?.first, "--shared-mcp")
       t.expect(try PrivateMCPFile.read(base.appendingPathComponent(path)) != nil)
     }
     let custom = AgentSpec(id: "custom", name: "Custom", command: ["custom"])
@@ -204,7 +204,7 @@ func mcpLaunchTests(_ t: T) throws {
     try store.save(servers)
     t.eq(coordinator.mcpServers(for: thread, capabilities: ["http": true]) { _ in }.first?["type"], "http")
     let relayed = coordinator.mcpServers(for: thread, capabilities: nil) { _ in }
-    t.eq(relayed.first?["args"]?.array?[0], "--shared-mcp")
+    t.eq(relayed.first?["args"]?.array?.first, "--shared-mcp")
     t.expect(relayed.first?["url"] == nil)
     chmod(store.file.path, 0o644)
     _ = coordinator.tuiLaunchCommand(baseCommand: "codex", spec: codex, thread: thread) { launch = $0 }
