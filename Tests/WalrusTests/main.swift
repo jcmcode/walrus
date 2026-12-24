@@ -36,6 +36,7 @@ runSuites([
   ("removal-skills.crash", skillRemovalCrashTests),
   ("removal-skills.race", skillRemovalRaceTests),
   ("removal-rollback.conflicts", rollbackConflictTests),
+  ("removal-rollback.missing", rollbackMissingFolderTests),
   ("removal-rollback.replacement", rollbackReplacementTests),
   ("removal-interference", worktreeInterferenceTests),
   ("removal-layout.copied", worktreeCopiedPackagesTests),

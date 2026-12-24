@@ -56,7 +56,12 @@ extension Git {
   }
 
   static func openRemovalLock(_ path: String) throws(GitError) -> Int32? {
-    let file = journalURL(path).path + ".lock"
+    try openRemovalLock(record: journalURL(path).path)
+  }
+
+  /// The name comes from the volume's case rules. While its disk is away only the record has it.
+  static func openRemovalLock(record: String) throws(GitError) -> Int32? {
+    let file = record + ".lock"
     let fd = open(file, O_RDWR | O_CREAT | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
     if fd < 0 && errno == EWOULDBLOCK { return nil }
     guard fd >= 0 else { throw removalError("Cannot open \(file)") }
@@ -95,6 +100,20 @@ extension Git {
       guard let opened else { return true }
       return live.device == opened.st_dev && inode == opened.st_ino &&
         birth == opened.st_birthtimespec.tv_sec && nanos == opened.st_birthtimespec.tv_nsec
+    }
+
+    /// True only when this folder can't be at `path` any more: the nearest folder that exists
+    /// is on the same disk, and it isn't this one. With the disk disconnected that folder is on
+    /// another one, and anything unreadable proves nothing.
+    func vanished(from path: String) -> Bool {
+      guard let volume, path.hasPrefix("/"), !matches(path) else { return false }
+      var nearest = path
+      while !entryExists(nearest) {
+        guard nearest != "/" else { return false }
+        nearest = (nearest as NSString).deletingLastPathComponent
+      }
+      guard existingRealPath(nearest) == nearest, let live = try? DirectoryID(nearest) else { return false }
+      return live.volume == volume
     }
   }
 
@@ -142,6 +161,9 @@ extension Git {
     var branch: String?
     var wroteNotes = false
     var committed = false
+    /// False until the checkout is about to be renamed. Until then a missing folder was
+    /// removed by someone else. Later it may be ours under another name.
+    var moved: Bool? = false
 
     var parked: String { (path as NSString).deletingLastPathComponent + "/.walrus-removing-" + id.uuidString }
     var registration: String {
@@ -206,7 +228,9 @@ extension Git {
       return lstat(token, &a) == 0 && lstat(lock, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino
     }
 
-    func move() throws(GitError) {
+    mutating func move() throws(GitError) {
+      moved = true
+      try record()
       guard rootID.matches(path), adminID.matches(admin), locks.allSatisfy(owns) else {
         throw GitError("The checkout or its Git registration changed during removal.")
       }
@@ -222,11 +246,13 @@ extension Git {
       }
     }
 
+    /// Each folder is either there, or its disk is and the folder isn't.
     func checkParents() throws(GitError) {
       guard parentID.volume != nil, commonID.volume != nil else {
         throw GitError("This older record lacks disk identifiers. Walrus cannot safely move or delete these folders. Inspect them in Finder.")
       }
-      guard parentID.matches(parent), commonID.matches(common) else {
+      guard parentID.matches(parent) || parentID.vanished(from: parent),
+        commonID.matches(common) || commonID.vanished(from: common) else {
         throw GitError("Cannot identify the original folders at \(parent) and \(common). Check that the right disk is connected.")
       }
     }
@@ -344,28 +370,76 @@ extension Git {
       try dropNotes()
     }
 
+    private var replaced: Bool {
+      guard !rootID.matches(path), entryExists(path), let replacement = absoluteGitDir(path) else { return false }
+      return !adminID.matches(replacement) && topLevel(path).map(checkoutKey) == checkoutKey(path)
+        && worktrees(main).contains { checkoutKey($0.path) == checkoutKey(path) && !$0.isPrunable }
+    }
+
+    /// `git worktree move` took the checkout elsewhere with its registration.
+    private var registeredElsewhere: Bool {
+      guard adminID.matches(admin), let link = try? String(contentsOfFile: admin + "/gitdir", encoding: .utf8) else { return false }
+      let file = URL(fileURLWithPath: link.trimmingCharacters(in: .newlines),
+                     relativeTo: URL(fileURLWithPath: admin, isDirectory: true)).standardizedFileURL
+      return rootID.matches(realPath(file.deletingLastPathComponent().path))
+    }
+
+    /// Nothing Walrus could still put back or delete is where the record says. Dismissing
+    /// then loses nothing, and the record returns if the folder does (`dismissRemoval`).
+    var canDismiss: Bool {
+      !rootID.matches(parked) && (!rootID.matches(path) || commonID.vanished(from: common))
+    }
+
+    /// Set the record aside and let Git's registration go. No checkout is touched.
+    func dismiss() throws(GitError) {
+      try unlock()
+      guard renamex_np(recordURL.path, dismissedURL.path, UInt32(RENAME_EXCL)) == 0 else {
+        throw removalError("Cannot dismiss the record for \(path)")
+      }
+    }
+
+    /// Named as a record that has already given up the path.
+    var dismissedURL: URL { removalDirectory.appendingPathComponent(recordName + ".\(id).json.dismissed") }
+
     /// Before commit both renames are reversible. Never replace something which
     /// appeared at either original name while the checkout was out of the way.
     @discardableResult mutating func rollback() throws(GitError) -> Bool {
       try checkParents()
-      let displaced = !rootID.matches(path) || !adminID.matches(admin)
-      if displaced && !entryExists(parked) && !entryExists(registration) {
+      let atPath = rootID.matches(path), waiting = rootID.matches(parked)
+      guard commonID.matches(common) else {
+        throw GitError(waiting ? "The project’s Git folder is gone. The checkout stays at \(parked)." : "The project’s Git folder is gone.")
+      }
+      let registered = adminID.matches(admin)
+      if !atPath && !waiting {
+        guard !entryExists(parked) else { throw GitError("Cannot identify the original folder at \(parked).") }
+        let forgotten = !registered && !entryExists(registration), replaced = replaced
+        guard registeredElsewhere || (forgotten && (replaced || moved == false)) else {
+          if replaced {
+            try yieldPath()
+            try separateRecord()
+          }
+          throw GitError("The checkout is missing from \(moved == false ? path : parked). If you moved or renamed it, move it back.")
+        }
         try unlock()
-        if entryExists(path) { try yieldPath() } else { try dropNotes() }
+        if replaced { try yieldPath() } else { try dropNotes() }
         try clear()
         return false
       }
-      if !rootID.matches(path), entryExists(path), let replacement = absoluteGitDir(path),
-        !adminID.matches(replacement), topLevel(path).map(checkoutKey) == checkoutKey(path),
-        worktrees(main).contains(where: { checkoutKey($0.path) == checkoutKey(path) && !$0.isPrunable }) {
+      if replaced {
         try yieldPath()
         try separateRecord()
         throw GitError("A different checkout now occupies \(path). Move it with Git before restoring the old one.")
       }
+      if atPath && !registered && !entryExists(registration) {
+        // Never moved, and Git was told to forget it. The folder is where it was.
+        try dropNotes()
+        try clear()
+        return false
+      }
       if separate == true, case let notes = notes(), notes.exist, !notes.ours {
         throw GitError("A newer checkout was removed from \(path) and can be recreated there. The old one stays at \(parked).")
       }
-      if !adminID.matches(admin) { try checkBranch() }
+      if !registered { try checkBranch() }
       let container = (admin as NSString).deletingLastPathComponent
       if !entryExists(container) && mkdir(container, 0o755) != 0 && errno != EEXIST {
         throw removalError("Cannot create \(container)")
@@ -394,7 +468,12 @@ extension Git {
     mutating func finish() throws(GitError) {
       guard committed else { throw GitError("Removal was not committed.") }
       try checkParents()
-      if discardNotes == true { try dropNotes() }
+      if commonID.matches(common) {
+        if discardNotes == true { try dropNotes() }
+      } else if entryExists(parked) {
+        // Its recovery branch went with the project. What is left here may be the only copy.
+        throw GitError("The project’s Git folder is gone. Move anything you need out of \(parked), then delete it.")
+      }
       var first = true
       for (dir, identity) in [(parked, rootID), (registration, adminID)] where entryExists(dir) {
         guard identity.matches(dir) else { throw GitError("Identity changed at \(dir).") }

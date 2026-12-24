@@ -6,9 +6,13 @@ extension Git {
     package let path: String
     package let message: String
     package let reveal: String?
+    /// Set when the folders are gone and only the record is left (`Git.dismissRemoval`).
+    package let record: String?
+    package var canDismiss: Bool { record != nil }
     package var id: String { reveal ?? path }
 
-    package init(project: String?, path: String, message: String, reveal: String?) {
+    package init(project: String?, path: String, message: String, reveal: String?, record: String? = nil) {
+      self.record = record
       self.project = project
       self.path = path
       self.message = message
@@ -22,6 +26,34 @@ extension Git {
     // The exclusive rename is the commit point for releasing a reused path.
     job.separate = file.lastPathComponent != job.recordName
     return job.recordURL.lastPathComponent == file.lastPathComponent ? job : nil
+  }
+
+  /// Forget an interrupted removal whose folder is gone. Only the record is set aside: no
+  /// checkout, branch or note is touched. The identity is checked again under the lock, so a
+  /// folder that came back, or a disk that was connected, stays reported.
+  package static func dismissRemoval(_ notice: RemovalNotice) -> Result<Void, GitError> {
+    do throws(GitError) {
+      let changed = GitError("The folders changed. Choose Try Again.")
+      guard let record = notice.record, let initial = readRemoval(URL(fileURLWithPath: record)) else { throw changed }
+      guard let fd = try openRemovalLock(record: removalDirectory.path + "/" + initial.recordName) else {
+        throw GitError("Another process is handling \(initial.path).")
+      }
+      defer { close(fd) }
+      guard let job = readRemoval(URL(fileURLWithPath: record)), job.id == initial.id, job.canDismiss else { throw changed }
+      try job.dismiss()
+      return .success(())
+    } catch { return .failure(error) }
+  }
+
+  /// A dismissed removal stays quiet until its folder turns up again. Then it is recovered
+  /// like any other, but gives way to whatever has used the path since.
+  private static func reviveDismissed(_ file: URL) -> UUID? {
+    guard let data = try? Data(contentsOf: file), let job = try? JSONDecoder().decode(RemovalJournal.self, from: data),
+      job.dismissedURL.lastPathComponent == file.lastPathComponent else { return nil }
+    if job.rootID.matches(job.parked) {
+      _ = renamex_np(file.path, file.deletingPathExtension().path, UInt32(RENAME_EXCL))
+    }
+    return job.id
   }
 
   /// Called with the original path lock held. Incomplete disposal of a committed
@@ -49,6 +81,10 @@ extension Git {
                                    reveal: file))
     }
     let fm = FileManager.default
+    func recordedNow(_ id: UUID) -> Bool {
+      let files = (try? fm.contentsOfDirectory(at: removalDirectory, includingPropertiesForKeys: nil)) ?? []
+      return files.contains { $0.pathExtension == "json" && readRemoval($0)?.id == id }
+    }
     var files = [URL]()
     do {
       files = try fm.contentsOfDirectory(at: removalDirectory, includingPropertiesForKeys: nil)
@@ -57,6 +93,10 @@ extension Git {
     } catch {
       let cause = ((error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError)?.localizedDescription
       problem(removalDirectory.path, "Cannot read recovery records. " + (cause ?? error.localizedDescription))
+    }
+    for file in files where file.pathExtension == "dismissed" {
+      if let id = reviveDismissed(file) { known.insert(id) }
+      if entryExists(file.deletingPathExtension().path) { files.append(file.deletingPathExtension()) }
     }
     for file in files where file.pathExtension == "json" {
       guard let initial = readRemoval(file) else {
@@ -88,8 +128,10 @@ extension Git {
                                      reveal: nil))
       } catch {
         let reveal = [job.parked, job.registration, job.path, file.path].first(where: entryExists) ?? file.path
-        let message = job.remaining(error)
-        notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: reveal))
+        let dismiss = job.canDismiss && entryExists(job.recordURL.path)
+        let message = job.remaining(error) + (dismiss ? " If it is gone for good, choose Dismiss. That only forgets the record." : "")
+        notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: reveal,
+                                     record: dismiss ? job.recordURL.path : nil))
       }
     }
 
@@ -103,7 +145,7 @@ extension Git {
       if let names = try? fm.contentsOfDirectory(atPath: registrations),
         names.contains(where: { entryExists(registrations + "/" + $0 + "/locked") }) {
         for tree in worktrees(project) {
-          guard let id = tree.removalID, !known.contains(id) else { continue }
+          guard let id = tree.removalID, !known.contains(id), !recordedNow(id) else { continue }
           known.insert(id)
           let parked = (tree.path as NSString).deletingLastPathComponent + "/.walrus-removing-" + id.uuidString
           let message = "Walrus locked \(tree.path) for removal but cannot read its recovery record. "
@@ -129,6 +171,8 @@ extension Git {
           !known.contains(id) else { continue }
         let item = dir + "/" + name
         guard (try? DirectoryID(item)) != nil else { continue }
+        // Records are listed first. One written since belongs to a removal that is running now.
+        guard !recordedNow(id) else { continue }
         let message = "Found \(item) without a readable recovery record. Walrus will leave it untouched. "
           + "Check the files in Finder or restore the record from backup, then choose Try Again."
         notices.append(RemovalNotice(project: project.isEmpty ? nil : project, path: item, message: message, reveal: item))

@@ -246,7 +246,7 @@ func rollbackConflictTests(_ t: T) throws {
       defer { try? fm.removeItem(atPath: repo + ".elsewhere") }
       for _ in 0..<2 {
         let notices = recover(repo)
-        t.expect(notices.contains { $0.reveal == parked && $0.message.contains("checked out at") }, "\(notices)")
+        t.expect(notices.contains { $0.reveal == parked && $0.message.contains("checked out at") && !$0.canDismiss }, "\(notices)")
         t.eq(holders(repo), 1)
         t.eq(read(parked + "/.env"), "local")
       }
@@ -288,6 +288,130 @@ func rollbackConflictTests(_ t: T) throws {
     t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges)
     t.eq(read(path + "/readme"), "newer")
     t.eq(read(parked + "/readme"), "edited")
+  }
+}
+
+func rollbackMissingFolderTests(_ t: T) throws {
+  let fm = FileManager.default
+  func recover(_ repo: String) -> [Git.RemovalNotice] { Git.recoverWorktreeRemovals(projects: [repo]) }
+  // Nothing was parked and Git removed the checkout: the empty folder it was in says nothing.
+  for again in [false, true] {
+    try interrupted(.notes) { repo, path, _, _ in
+      try git(repo, ["worktree", "remove", "--force", path])
+      try? fm.removeItem(atPath: repo + ".worktrees")
+      if again { try fm.createDirectory(atPath: repo + ".worktrees", withIntermediateDirectories: false) }
+      _ = recover(repo)
+      t.expect(!Git.removalPending(path) && recover(repo).isEmpty)
+      t.expect(Git.addWorktree(repo: repo, branch: "topic", root: "sibling").isOK)
+    }
+  }
+  // Removal was decided and the files are gone, so only the registration is left to clear.
+  try interrupted(.committed) { repo, path, _, _ in
+    try fm.removeItem(atPath: repo + ".worktrees")
+    let notices = recover(repo)
+    t.expect(notices.allSatisfy { $0.reveal == nil } && !Git.removalPending(path), "\(notices)")
+    t.expect(try !fm.contentsOfDirectory(atPath: repo + "/.git").contains { $0.hasPrefix("walrus-removing-") })
+    try fm.createDirectory(atPath: repo + ".worktrees", withIntermediateDirectories: false)
+    t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges)
+  }
+  // A renamed folder is still the user's. Report it until it is back, or dismissed.
+  for step in [Git.RemovalStep.moved, .unregistered] {
+    for whole in [false, true] {
+      try interrupted(step) { repo, path, parked, record in
+        let place = whole ? repo + ".worktrees" : parked
+        let moved = repo + ".rescue"
+        defer { try? fm.removeItem(atPath: moved) }
+        try fm.moveItem(atPath: place, toPath: moved)
+        for _ in 0..<3 {
+          let notices = recover(repo)
+          t.eq(notices.count, 1)
+          t.expect(notices.first?.canDismiss == true && notices.first?.message.contains(parked) == true, "\(notices)")
+          t.expect(Git.removalPending(path) && fm.fileExists(atPath: record))
+        }
+        try fm.moveItem(atPath: moved, toPath: place)
+        _ = recover(repo)
+        t.expect(!Git.removalPending(path))
+        t.eq(rev(path, ["show", ":readme"]), "staged")
+        t.eq(try? String(contentsOfFile: path + "/.env", encoding: .utf8), "local")
+      }
+    }
+  }
+  // Dismiss forgets the record and nothing else. If the folder turns up, so does the removal.
+  for step in [Git.RemovalStep.moved, .unregistered] {
+    try interrupted(step) { repo, path, parked, record in
+      let moved = repo + ".rescue"
+      defer { try? fm.removeItem(atPath: moved) }
+      let present = Git.RemovalNotice(project: repo, path: path, message: "", reveal: parked, record: record)
+      t.expect(!Git.dismissRemoval(present).isOK && Git.removalPending(path), "dismissed a folder that is there")
+      try fm.moveItem(atPath: parked, toPath: moved)
+      guard let notice = recover(repo).first else { return t.fail("not reported") }
+      t.expect(Git.dismissRemoval(notice).isOK)
+      t.expect(!Git.removalPending(path) && recover(repo).isEmpty)
+      t.eq(try String(contentsOfFile: moved + "/.env", encoding: .utf8), "local")
+      t.expect(rev(repo, ["branch", "--list", "walrus-wt-delete-1"]) != "")
+      try fm.moveItem(atPath: moved, toPath: parked)
+      _ = recover(repo)
+      t.eq(rev(path, ["show", ":readme"]), "staged")
+      t.eq(try? String(contentsOfFile: path + "/.env", encoding: .utf8), "local")
+      t.expect(recover(repo).isEmpty)
+    }
+  }
+  // Another checkout has the path and the parked one was deleted by hand. The path is free at once.
+  try interrupted(.unregistered) { repo, path, parked, _ in
+    try git(repo, ["worktree", "add", "-q", "-b", "another", path])
+    try fm.removeItem(atPath: parked)
+    guard let notice = recover(repo).first else { return t.fail("not reported") }
+    t.expect(notice.canDismiss && !Git.removalPending(path))
+    t.expect(Git.dismissRemoval(notice).isOK && recover(repo).isEmpty)
+    t.eq(Git.currentBranch(path), "another")
+  }
+  // The project went too. The state has to live outside it here.
+  for step in [Git.RemovalStep.notes, .moved, .committed] {
+    try interrupted(step) { repo, path, _, record in
+      let state = repo + ".state"
+      defer { try? fm.removeItem(atPath: state) }
+      try fm.createDirectory(atPath: state, withIntermediateDirectories: false)
+      try fm.moveItem(atPath: (record as NSString).deletingLastPathComponent, toPath: state + "/worktree-removals")
+      Git.configureRemovalRecovery(beside: URL(fileURLWithPath: state + "/state.json"))
+      try fm.removeItem(atPath: repo)
+      if step == .committed {
+        // The recovery branch went with the project, so these files can be the last copy.
+        t.expect(recover(repo).contains { !$0.canDismiss && $0.reveal != nil })
+        t.eq(try fm.contentsOfDirectory(atPath: repo + ".worktrees").count, 1)
+      }
+      try fm.removeItem(atPath: repo + ".worktrees")
+      let notices = recover(repo)
+      if step != .committed {
+        t.expect(notices.count == 1 && notices[0].canDismiss, "\(notices)")
+        t.expect(Git.dismissRemoval(notices[0]).isOK)
+      }
+      t.expect(recover(repo).isEmpty && !Git.removalPending(path), "\(step)")
+    }
+  }
+  // Another disk's folder in the same place, as when the real one isn't connected.
+  for step in [Git.RemovalStep.moved, .committed] {
+    try interrupted(step) { repo, path, parked, record in
+      let url = URL(fileURLWithPath: record)
+      let data = try Data(contentsOf: url)
+      var job = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+      for field in ["rootID", "parentID"] {
+        var identity = job[field] as! [String: Any]
+        identity["volume"] = UUID().uuidString
+        job[field] = identity
+      }
+      try JSONSerialization.data(withJSONObject: job).write(to: url)
+      let moved = repo + ".rescue"
+      defer { try? fm.removeItem(atPath: moved) }
+      try fm.moveItem(atPath: repo + ".worktrees", toPath: moved)
+      for _ in 0..<2 {
+        t.expect(recover(repo).contains { $0.message.contains("right disk") }, "\(step)")
+        t.expect(Git.removalPending(path) && fm.fileExists(atPath: record))
+      }
+      try fm.moveItem(atPath: moved, toPath: repo + ".worktrees")
+      try data.write(to: url)
+      _ = recover(repo)
+      t.expect(!Git.removalPending(path) && !fm.fileExists(atPath: parked))
+    }
   }
 }
 

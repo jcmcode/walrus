@@ -243,7 +243,12 @@ func worktreeVolumeTests(_ t: T) throws {
       }
       Git.configureRemovalRecovery(beside: state.appendingPathComponent("test-state"))
       defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
-      t.expect(Git.recoverWorktreeRemovals().joined().contains("disk"))
+      let away = Git.recoverWorktreeRemovals(projects: [])
+      t.expect(away.contains { $0.message.contains("disk") } && Git.recoverWorktreeRemovals(projects: []) == away)
+      // Dismissed while the disk is away, it comes back with the disk.
+      if let notice = away.first(where: \.canDismiss) {
+        t.expect(Git.dismissRemoval(notice).isOK && Git.recoverWorktreeRemovals().isEmpty)
+      } else { t.fail("not dismissable") }
       try mounted(volume) {
         let recovered = Git.recoverWorktreeRemovals()
         t.expect(!Git.removalPending(path), "\(recovered)")

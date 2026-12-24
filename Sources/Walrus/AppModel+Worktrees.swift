@@ -79,6 +79,18 @@ extension AppModel {
     }
   }
 
+  /// The folder is gone and only its record keeps asking. Files are never touched here.
+  func dismissWorktreeRecovery(_ notice: Git.RemovalNotice) {
+    guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
+    Task {
+      let result = await Task.detached(priority: .utility) { Git.dismissRemoval(notice) }.value
+      if case .failure(let error) = result {
+        postNotification(AppNotification(kind: .error, title: "Couldn’t dismiss the removal", body: error.message))
+      }
+      retryWorktreeRecovery()
+    }
+  }
+
   /// Hidden tabs in another project can hold the only copy of an edit.
   func unsavedWorktreeMessage(_ path: String) -> String? {
     for dock in markdownDocks.values {

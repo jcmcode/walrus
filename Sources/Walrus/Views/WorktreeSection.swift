@@ -93,7 +93,10 @@ struct WorktreeSection: View {
               .foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
             HStack(spacing: 10) {
               Button("Try Again") { model.retryWorktreeRecovery() }.disabled(model.worktreeChanges.recovering)
-              if let item = notice.reveal {
+              if notice.canDismiss {
+                // The checkout is gone, so there is no folder to show.
+                Button("Dismiss") { model.dismissWorktreeRecovery(notice) }.disabled(model.worktreeChanges.recovering)
+              } else if let item = notice.reveal {
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item)]) }
               }
             }.buttonStyle(.link)
