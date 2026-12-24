@@ -18,12 +18,13 @@ enum LogoSnapshots: SnapshotArea {
         }
       }.padding(20)
     }
-    // App icons: every glyph in the classic colors with its menu bar glyph on a light and a dark
-    // bar, then a few glyphs in every palette.
-    r.shot("app-icons", CGSize(width: 900, height: 1000)) {
-      VStack(alignment: .leading, spacing: 18) {
+    // App icons: a sheet per group, every glyph in the classic colors with its menu bar glyph on
+    // a light and a dark bar, then a few glyphs in every palette.
+    for group in AppIconGlyph.groups {
+      let rows = CGFloat((group.glyphs.count + 7) / 8)
+      r.shot("app-icons-\(group.id)", CGSize(width: 900, height: 40 + rows * 132)) {
         AdaptiveGrid(minimum: 100, maximum: 110, spacing: 8) {
-          ForEach(AppIconGlyph.all) { glyph in
+          ForEach(group.glyphs) { glyph in
             VStack(spacing: 4) {
               Image(nsImage: AppIconLook(AppIconPalette.classic).image(glyph, size: 80))
               HStack(spacing: 0) {
@@ -37,15 +38,17 @@ enum LogoSnapshots: SnapshotArea {
               Text(glyph.name).font(Theme.mono(9.5)).foregroundStyle(Theme.textDim).lineLimit(1)
             }
           }
-        }
-        let samples = ["classic", "filled-kawaii", "cozy-scarf", "headphones"].map(AppIconGlyph.resolve)
-        let palettes = AppIconPalette.presets + [AppIconLook.accentPalette("#7C9CFF")]
-        VStack(alignment: .leading, spacing: 4) {
-          ForEach(samples) { glyph in
-            HStack(spacing: 2) {
-              ForEach(palettes) { palette in
-                Image(nsImage: AppIconLook(palette).image(glyph, size: 52))
-              }
+        }.padding(20)
+      }
+    }
+    r.shot("app-icon-palettes", CGSize(width: 1900, height: 280)) {
+      let samples = ["classic", "filled-kawaii", "cozy-scarf", "headphones"].map(AppIconGlyph.resolve)
+      let palettes = AppIconPalette.presets + [AppIconLook.accentPalette("#7C9CFF")]
+      VStack(alignment: .leading, spacing: 4) {
+        ForEach(samples) { glyph in
+          HStack(spacing: 2) {
+            ForEach(palettes) { palette in
+              Image(nsImage: AppIconLook(palette).image(glyph, size: 52))
             }
           }
         }

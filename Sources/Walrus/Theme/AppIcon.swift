@@ -8,11 +8,20 @@ enum AppIconGlyph: Identifiable, Hashable {
   case classic(WalrusLogo.GlyphStyle)
   case mascot(MascotGlyph)
 
-  static let all: [AppIconGlyph] = [.classic(.outline), .classic(.solid)] + MascotGlyphs.all.map { .mascot($0) }
+  /// The picker's sections. The classic walrus leads the first.
+  static let groups: [(id: String, name: String, glyphs: [AppIconGlyph])] =
+    MascotGlyphs.groups.enumerated().map { index, group in
+      let classics: [AppIconGlyph] = index == 0 ? [.classic(.outline), .classic(.solid)] : []
+      return (group.id, group.name, classics + group.glyphs.map { .mascot($0) })
+    }
+
+  static let all: [AppIconGlyph] = groups.flatMap(\.glyphs)
 
   /// An unknown id (a typo, or a newer build's glyph after a downgrade) shows the classic walrus.
   static func resolve(_ id: String) -> AppIconGlyph {
     switch id {
+    // Answered without parsing the mascot sheets: this runs at launch for the default icon.
+    case "classic": return .classic(.outline)
     case "classic-solid": return .classic(.solid)
     default: return MascotGlyphs.glyph(id).map { .mascot($0) } ?? .classic(.outline)
     }
@@ -165,6 +174,24 @@ struct AppIconPalette: Identifiable, Hashable {
     AppIconPalette(id: "ember", name: "Ember", background: [0xE8502E, 0x9E1F1F], ink: 0xFFF3E6),
     AppIconPalette(id: "honey", name: "Honey", background: [0xFFD976, 0xE39B1B], ink: 0x3B2A05),
     AppIconPalette(id: "neon", name: "Neon", background: [0x0A0A12], ink: 0xFF4FD8, glow: 0.8),
+    AppIconPalette(id: "paper", name: "Paper", background: [0xFFFFFF], ink: 0x111111),
+    AppIconPalette(id: "slate", name: "Slate", background: [0x64748B, 0x334155], ink: 0xF1F5F9),
+    AppIconPalette(id: "midnight", name: "Midnight", background: [0x312E81, 0x0F0F2D], ink: 0xE0E7FF, glow: 0.3),
+    AppIconPalette(id: "blueprint", name: "Blueprint", background: [0x1D4ED8, 0x1E3A8A], ink: 0xDBEAFE),
+    AppIconPalette(id: "ice", name: "Ice", background: [0x0B1622], ink: 0x7CE7FF, glow: 0.7),
+    AppIconPalette(id: "lagoon", name: "Lagoon", background: [0x5EEAD4, 0x0F766E], ink: 0xFFFFFF),
+    AppIconPalette(id: "matcha", name: "Matcha", background: [0xDCE8B8, 0xA3BC6B], ink: 0x2F3D14),
+    AppIconPalette(id: "phosphor", name: "Phosphor", background: [0x030A04], ink: 0x33FF66, glow: 0.9),
+    AppIconPalette(id: "amber-crt", name: "Amber CRT", background: [0x120A02], ink: 0xFFB000, glow: 0.8),
+    AppIconPalette(id: "gold", name: "Black & Gold", background: [0x1F1A12, 0x0B0906], ink: 0xE3BC5B),
+    AppIconPalette(id: "high-vis", name: "High-Vis", background: [0xFFE500], ink: 0x111111),
+    AppIconPalette(id: "tangerine", name: "Tangerine", background: [0xFFB347, 0xF97316], ink: 0xFFFFFF),
+    AppIconPalette(id: "peach", name: "Peach", background: [0xFFE3D3, 0xFFB79A], ink: 0x6B2A1A),
+    AppIconPalette(id: "cherry", name: "Cherry", background: [0xBE123C, 0x4C0519], ink: 0xFFE4E6),
+    AppIconPalette(id: "grape", name: "Grape", background: [0x9333EA, 0x3B0764], ink: 0xF3E8FF),
+    AppIconPalette(id: "ultraviolet", name: "Ultraviolet", background: [0x0D0717], ink: 0xB388FF, glow: 0.9),
+    AppIconPalette(id: "cotton-candy", name: "Cotton Candy", background: [0xFBCFE8, 0xA5D8FF], ink: 0x4A3472),
+    AppIconPalette(id: "espresso", name: "Espresso", background: [0x5D4037, 0x2B1B14], ink: 0xF5E6D3),
   ]
 
   static func preset(_ id: String) -> AppIconPalette? { presets.first { $0.id == id } }

@@ -28,11 +28,35 @@ public struct MascotGlyph: Identifiable, Equatable, Sendable {
   public let elements: [MascotElement]
 }
 
+/// A titled run of glyphs in the icon picker.
+public struct MascotGroup: Identifiable, Sendable {
+  public let id: String
+  public let name: String
+  public let glyphs: [MascotGlyph]
+}
+
 /// The mascot icon designs. Each sheet keeps its own `<style>` block (the stroke widths differ
 /// between sheets) and one `<glyph>` per design whose children are the original SVG elements in
 /// a 100-unit space, painted in order.
 public enum MascotGlyphs {
-  public static let all: [MascotGlyph] = sheets.flatMap(parse)
+  /// In picker order. The first group is the one the classic walrus joins.
+  public static let groups: [MascotGroup] = [
+    group("originals", "Originals", [sheet1, sheet2, sheet3]),
+    group("hats", "Hats & costumes", [hatsSheet]),
+    group("moods", "Moods", [moodsSheet]),
+    group("code", "Agents & code", [codeSheet]),
+    group("arctic", "Ice & ocean", [arcticSheet]),
+    group("characters", "Characters", [charactersSheet]),
+    group("solid", "Solid", [solidSheet]),
+    group("minimal", "Minimal", [minimalSheet]),
+    group("pixel", "Pixel", [pixelSheet]),
+  ]
+
+  public static let all: [MascotGlyph] = groups.flatMap(\.glyphs)
+
+  private static func group(_ id: String, _ name: String, _ sheets: [String]) -> MascotGroup {
+    MascotGroup(id: id, name: name, glyphs: sheets.flatMap(parse))
+  }
 
   public static func glyph(_ id: String) -> MascotGlyph? { all.first { $0.id == id } }
 
@@ -40,7 +64,7 @@ public enum MascotGlyphs {
   /// tests (which check every element resolves) catch a typo in the data.
   package static func parse(_ sheet: String) -> [MascotGlyph] {
     var styles: [String: (fill: MascotElement.Paint, stroke: MascotElement.Paint, width: Double)] = [:]
-    for rule in matches(#"\.([\w-]+)\s*\{([^}]*)\}"#, in: sheet) {
+    for rule in matches(Pattern.rule, in: sheet) {
       var props: [String: String] = [:]
       for decl in rule[2].split(separator: ";") {
         let kv = decl.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
@@ -50,9 +74,9 @@ public enum MascotGlyphs {
         paint(props["fill"]), paint(props["stroke"]), Double(props["stroke-width"] ?? "") ?? 0
       )
     }
-    return matches(#"<glyph\s+([^>]*)>(.*?)</glyph>"#, in: sheet).map { block in
+    return matches(Pattern.glyphTag, in: sheet).map { block in
       let meta = attributes(block[1])
-      let elements = matches(#"<(path|circle|ellipse|rect)\s+([^>]*?)/>"#, in: block[2]).compactMap {
+      let elements = matches(Pattern.element, in: block[2]).compactMap {
         element -> MascotElement? in
         let a = attributes(element[2])
         guard let style = a["class"].flatMap({ styles[$0] }) else { return nil }
@@ -82,8 +106,8 @@ public enum MascotGlyphs {
 
   /// Number of element tags in a sheet's glyphs, for the tests to compare against what parsed.
   package static func elementTagCount(_ sheet: String) -> Int {
-    matches(#"<glyph\s+[^>]*>(.*?)</glyph>"#, in: sheet).reduce(0) {
-      $0 + matches(#"<(path|circle|ellipse|rect)\s"#, in: $1[1]).count
+    matches(Pattern.glyphBody, in: sheet).reduce(0) {
+      $0 + matches(Pattern.elementStart, in: $1[1]).count
     }
   }
 
@@ -98,11 +122,25 @@ public enum MascotGlyphs {
   private static func unescape(_ s: String) -> String { s.replacingOccurrences(of: "&amp;", with: "&") }
 
   private static func attributes(_ s: String) -> [String: String] {
-    Dictionary(matches(#"([\w-]+)="([^"]*)""#, in: s).map { ($0[1], $0[2]) }, uniquingKeysWith: { a, _ in a })
+    Dictionary(matches(Pattern.attribute, in: s).map { ($0[1], $0[2]) }, uniquingKeysWith: { a, _ in a })
   }
 
-  private static func matches(_ pattern: String, in s: String) -> [[String]] {
-    guard let re = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else { return [] }
+  /// Compiled once: the sheets are parsed at launch, and compiling per element was most of the time.
+  private enum Pattern {
+    static let rule = compile(#"\.([\w-]+)\s*\{([^}]*)\}"#)
+    static let glyphTag = compile(#"<glyph\s+([^>]*)>(.*?)</glyph>"#)
+    static let element = compile(#"<(path|circle|ellipse|rect)\s+([^>]*?)/>"#)
+    static let glyphBody = compile(#"<glyph\s+[^>]*>(.*?)</glyph>"#)
+    static let elementStart = compile(#"<(path|circle|ellipse|rect)\s"#)
+    static let attribute = compile(#"([\w-]+)="([^"]*)""#)
+
+    private static func compile(_ pattern: String) -> NSRegularExpression? {
+      try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators])
+    }
+  }
+
+  private static func matches(_ re: NSRegularExpression?, in s: String) -> [[String]] {
+    guard let re else { return [] }
     let ns = s as NSString
     return re.matches(in: s, range: NSRange(location: 0, length: ns.length)).map { m in
       (0..<m.numberOfRanges).map { i in
@@ -112,7 +150,27 @@ public enum MascotGlyphs {
     }
   }
 
-  package static let sheets = [sheet1, sheet2, sheet3]
+  package static let sheets = [
+    sheet1, sheet2, sheet3, hatsSheet, moodsSheet, codeSheet, arcticSheet, charactersSheet, solidSheet,
+    minimalSheet, pixelSheet,
+  ]
+
+  /// The style block shared by the `MascotSheet*.swift` sheets. `d-fill-w-*` shapes hide what is
+  /// painted before them, so a hat or a muzzle can overlap the head without lines crossing.
+  static let lineStyles = #"""
+    <style>
+      .w-stroke { fill: none; stroke: #ffffff; stroke-width: 4; }
+      .w-thin { fill: none; stroke: #ffffff; stroke-width: 3; }
+      .w-fill { fill: #ffffff; stroke: none; }
+      .d-fill { fill: #141416; stroke: none; }
+      .d-stroke { fill: none; stroke: #141416; stroke-width: 3.6; }
+      .d-thin { fill: none; stroke: #141416; stroke-width: 2.6; }
+      .w-fill-d-stroke { fill: #ffffff; stroke: #141416; stroke-width: 3.2; }
+      .d-fill-w-stroke { fill: #141416; stroke: #ffffff; stroke-width: 4; }
+      .d-fill-w-thin { fill: #141416; stroke: #ffffff; stroke-width: 3; }
+    </style>
+
+    """#
 
   private static let sheet1 = #"""
     <style>

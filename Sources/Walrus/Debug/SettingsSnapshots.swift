@@ -58,7 +58,7 @@ enum SettingsSnapshots: SnapshotArea {
     custom.ink = "#7CFFB2"
     custom.glow = 0.5
     m.config.appIcon = custom
-    shot("appIcon-custom", .appIcon, height: 900)
+    shot("appIcon-custom", .appIcon, height: 1700)
     m.config.appIcon = AppIconSettings()
 
     checkCatalog(m)

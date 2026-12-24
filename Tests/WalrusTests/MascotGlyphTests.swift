@@ -5,7 +5,11 @@ import WalrusCore
 /// ids the config stores are unique.
 func mascotGlyphTests(_ t: T) throws {
   let all = MascotGlyphs.all
-  t.eq(all.count, 24)
+  t.eq(all.count, 153)
+  t.eq(MascotGlyphs.groups.first?.glyphs.count, 24)
+  t.expect(Set(MascotGlyphs.groups.map(\.id)).count == MascotGlyphs.groups.count, "group ids are unique")
+  t.expect(MascotGlyphs.groups.allSatisfy { !$0.name.isEmpty && !$0.glyphs.isEmpty }, "every group has a name and glyphs")
+  t.expect(Set(all.map(\.name)).count == all.count, "names are unique")
   t.expect(Set(all.map(\.id)).count == all.count, "ids are unique")
   t.expect(!all.contains { $0.id == "classic" || $0.id == "classic-solid" }, "no clash with the built-in glyphs")
   for g in all {

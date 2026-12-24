@@ -23,16 +23,15 @@ struct AppIconSettingsPage: View {
         }
       }
 
-      SettingsSection(SettingID.iconGlyph.title) {
-        AdaptiveGrid(minimum: 68, maximum: 92, spacing: 8) {
-          ForEach(AppIconGlyph.all) { glyph in
-            GlyphTile(glyph: glyph, look: look, selected: AppIconGlyph.resolve(settings.glyph) == glyph) {
-              model.config.appIcon.glyph = glyph.id
-            }
+      let selected = AppIconGlyph.resolve(settings.glyph)
+      ForEach(AppIconGlyph.groups, id: \.id) { group in
+        SettingsSection(group.name) {
+          let grid = GlyphGrid(glyphs: group.glyphs, look: look, selected: selected) {
+            model.config.appIcon.glyph = $0.id
           }
+          // Search lands on the first group.
+          if group.id == AppIconGlyph.groups.first?.id { grid.setting(.iconGlyph) } else { grid }
         }
-        .padding(.vertical, 4)
-        .setting(.iconGlyph)
       }
     }
   }
@@ -63,6 +62,22 @@ private struct AppIconPreview: View {
       }
       Spacer()
     }
+  }
+}
+
+private struct GlyphGrid: View {
+  let glyphs: [AppIconGlyph]
+  let look: AppIconLook
+  let selected: AppIconGlyph
+  let select: (AppIconGlyph) -> Void
+
+  var body: some View {
+    AdaptiveGrid(minimum: 68, maximum: 92, spacing: 8) {
+      ForEach(glyphs) { glyph in
+        GlyphTile(glyph: glyph, look: look, selected: glyph == selected) { select(glyph) }
+      }
+    }
+    .padding(.vertical, 4)
   }
 }
 
