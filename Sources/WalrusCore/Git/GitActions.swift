@@ -1123,9 +1123,9 @@ extension Git {
       // what the fingerprints then prove unchanged.
       let held = try holdSkills(wt.path, common: job.common, skills)
       defer { held?.release() }
-      if bulk || requireNoIgnored { try held?.refuseLeftovers() }
-      let exempt = held?.exempt(bulk: bulk || requireNoIgnored) ?? []
-      let inventory = try inspectRemoval(wt.path, exempt: exempt)
+      let savesNothing = bulk || requireNoIgnored
+      if savesNothing { try held?.refuseLeftovers() }
+      let inventory = try inspectRemoval(wt.path, skills: held, bulk: savesNothing)
       try listed?.checkRegistration()
       var registration = RemovalInventory()
       try registration.walk(job.admin, administrative: true)
@@ -1135,7 +1135,7 @@ extension Git {
       if requireNoIgnored {
         // Skill files Walrus placed and nobody changed can be placed again. Anything beside them counts.
         let ignored = try checked(g(wt.path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]))
-        guard ignored.split(separator: "\0").allSatisfy({ exempt.contains(String($0)) }) else { throw GitError("Unexpected ignored files in the new checkout.") }
+        guard ignored.split(separator: "\0").allSatisfy({ inventory.exempt.contains(String($0)) }) else { throw GitError("Unexpected ignored files in the new checkout.") }
       }
       do { try held?.confirm() } catch { throw keptForSkills(error) }
       let bases = removedWorktreeRefBases(wt.path)
@@ -1194,7 +1194,7 @@ extension Git {
         removalCheckpoint?(.moved)
         guard job.rootID.matches(job.parked), absoluteGitDir(job.parked).map(checkoutKey) == checkoutKey(job.admin),
           topLevel(job.parked).map(checkoutKey) == checkoutKey(job.parked) else { throw GitError("Worktree identity changed.") }
-        let moved = try inspectRemoval(job.parked, movedFrom: wt.path, exempt: exempt)
+        let moved = try inspectRemoval(job.parked, movedFrom: wt.path, skills: held, bulk: savesNothing)
         let after = try WorktreeContents(job.parked, main: main.path, head: head, cleanOnly: cleanOnly,
           bulk: bulk, inventory: moved, lockedIndex: job.admin + "/index")
         guard before.working == after.working, before.index == after.index, after.commits.isEmpty,
@@ -1318,6 +1318,9 @@ extension Git {
     guard stagedEntries.ok else { throw fail(stagedEntries) }
     _ = try gi(["update-index", "--index-info"], input: stagedEntries.stdout)
     _ = try gi(["add", "-A"])
+    if !inventory.copies.isEmpty {
+      _ = try gi(["rm", "-r", "-q", "-f", "--cached", "--ignore-unmatch", "--"] + inventory.copies.map { ":(top,literal)" + $0 })
+    }
     // A gitlink records only a commit ID. Removing a populated submodule or embedded repo
     // could discard its files, index and even its object database.
     let entries = try gi(["ls-files", "--stage", "-z"])

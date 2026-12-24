@@ -31,6 +31,7 @@ runSuites([
   ("removal-recovery", interruptedRemovalTests),
   ("removal-skills.paths", skillRemovalPathTests),
   ("removal-skills.cases", skillRemovalCaseTests),
+  ("removal-skills.shown", skillRemovalShownTests),
   ("removal-skills.bulk", skillRemovalBulkTests),
   ("removal-skills.unsafe", skillRemovalUnsafeTests),
   ("removal-skills.crash", skillRemovalCrashTests),

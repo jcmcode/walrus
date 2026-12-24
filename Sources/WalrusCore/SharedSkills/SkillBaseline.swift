@@ -82,6 +82,6 @@ extension SkillStore {
   }
 
   private static func unsure(_ path: String) -> SkillProblem {
-    SkillProblem("Couldn’t tell whether Walrus or you put \(path) there. Check it before copying uncommitted changes.")
+    SkillProblem("Couldn’t tell whether Walrus or you put \(path) there. Check it, then try again.")
   }
 }

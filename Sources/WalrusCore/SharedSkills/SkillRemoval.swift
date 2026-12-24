@@ -31,6 +31,11 @@ final class SkillRemoval {
   /// Unchanged copies and links, which can be placed again.
   private(set) var placed = Set<String>()
   private(set) var leftovers = [SkillLeftover]()
+  /// Walrus's folders and links that this branch's own rules show to Git. They stay off the
+  /// recovery branch: unchanged ones can be placed again, and the rest are in `leftovers`.
+  private(set) var shown = [String]()
+  private var tracked = Set<String>(), visible = Set<String>()
+  private var inspected = Set<String>()
 
   init(_ path: String, common: String, store: SkillStore) throws {
     let path = Git.canonicalPath(path)
@@ -76,13 +81,24 @@ final class SkillRemoval {
       guard recorded().isSubset(of: bases) else { throw SkillProblem("Skills changed. Try again.") }
     } else if errno != ENOENT { throw skillIO("Skills") }
 
+    // What Git has or would add goes to the recovery branch, except for Walrus's own copies.
+    let listing = Git.g(path, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", "--with-tree=HEAD",
+      "--", ":(top,icase,glob)**/.agents/**", ":(top,icase,glob)**/.claude/skills/**"])
+    guard listing.ok, listing.stderr.isEmpty, !listing.stdout.contains("\u{fffd}") else { throw SkillProblem("Couldn’t check tracked skills.") }
+    for entry in listing.stdout.split(separator: "\0") {
+      if entry.hasPrefix("? ") { visible.insert(String(entry.dropFirst(2))) } else { tracked.insert(String(entry.dropFirst(2))) }
+    }
+    shown = try store.managed(Array(visible), tracked: Array(tracked), in: path)
+    let roots = shown.map { $0 + "/" }
+    visible = visible.filter { file in !roots.contains { (file + "/").hasPrefix($0) } }
+
     var candidates = [String: Set<String>](), histories = [String: Set<String>]()
     for base in bases {
       let prefix = base == path ? "" : String(base.dropFirst(path.count + 1)) + "/"
       for copy in state.copies where copy.path == base { candidates[prefix, default: []].insert(copy.name) }
       if let id = state.layouts[base]?.history { histories[prefix, default: []].insert(".walrus-" + id.uuidString) }
     }
-    for line in hidden {
+    for line in hidden.union(shown) {
       let leaf = (line as NSString).lastPathComponent
       for folder in [".agents/skills/", ".claude/skills/"] where line.hasSuffix(folder + leaf) {
         candidates[String(line.dropLast((folder + leaf).count)), default: []].insert(leaf)
@@ -97,6 +113,10 @@ final class SkillRemoval {
       placed.formUnion(((try? store.placedPaths(in: base, filesOnly: true)) ?? []).map { prefix + $0 })
     }
     placed.subtract(leftovers.flatMap(\.files))
+    // Leaving a folder off the recovery branch is only safe once it was looked at here.
+    if let missed = shown.first(where: { !inspected.contains($0) }) {
+      throw SkillProblem("Couldn’t tell whether \(missed) has changes.")
+    }
   }
 
   /// The paths Walrus's block in info/exclude hides, in every checkout of the repository. A
@@ -119,7 +139,9 @@ final class SkillRemoval {
   /// Call after Git has saved the checkout. A rule added since the check could have hidden
   /// a folder from both.
   func confirm() throws {
-    guard try Self.hiddenPaths(common) == hidden else { throw SkillProblem("Skills changed. Try again.") }
+    // Other worktrees add rules of their own meanwhile. Only a path that exists here matters.
+    let added = try Self.hiddenPaths(common).subtracting(hidden)
+    guard !added.contains(where: { Git.entryExists(path + "/" + $0) }) else { throw SkillProblem("Skills changed. Try again.") }
   }
 
   /// Nil when nothing is there, or when a link leads out of a path Walrus could have hidden.
@@ -138,16 +160,10 @@ final class SkillRemoval {
     let old = try histories.sorted().compactMap { name in try folder(prefix + ".agents/" + name).map { (name, $0) } }
     let present = try names.sorted().filter { try agents?.info($0) != nil || claude?.info($0) != nil }
     guard !present.isEmpty || !old.isEmpty else { return }
-    guard !unreadable, !state.uncertain(base) else {
+    guard !unreadable, !present.contains(where: { state.uncertain(base, name: $0) }), old.isEmpty || !state.uncertain(base) else {
       let shown = present.first.map { (name: String) in ".agents/skills/" + name } ?? ".agents/" + (old.first?.0 ?? "")
       throw SkillProblem("Walrus can’t read its skill records, so it can’t tell whether \(prefix + shown) has changes. Choose projects for the skill again, or move the folder.")
     }
-    let listing = Git.g(path, ["ls-files", "-z", "--"] + present.flatMap { name in
-      SkillGit.targets(name).map { ":(literal)" + prefix + $0 }
-    } + old.map { ":(literal)" + prefix + ".agents/" + $0.0 })
-    guard listing.ok, !listing.stdout.contains("\u{fffd}") else { throw SkillProblem("Couldn’t check tracked skills.") }
-    let tracked = Set(listing.stdout.split(separator: "\0").map(String.init))
-
     let receipts = state.copies.filter { $0.path == base }
     /// Without a receipt here, use the project this repository's skills belong to. An unknown
     /// one makes the Skills row show an edited copy in every project.
@@ -155,7 +171,7 @@ final class SkillRemoval {
       ?? state.copies.first { $0.common == common }?.project ?? UUID()
 
     func keep(_ name: String, _ folder: SkillFolder, _ prefix: String, _ paths: [String], edited: Bool) {
-      let paths = paths.filter { !tracked.contains(prefix + $0) }
+      let paths = paths.filter { !tracked.contains(prefix + $0) && !visible.contains(prefix + $0) }
       guard !paths.isEmpty else { return }
       leftovers.append(SkillLeftover(name: name, project: receipts.first { $0.name == name }?.project ?? owner,
         checkout: base, edited: edited, source: folder, prefix: prefix, paths: paths))
@@ -174,6 +190,7 @@ final class SkillRemoval {
       let receipt = receipts.first { $0.name == name }
       let target = SkillGit.targets(name)
       if let agents, let info = try agents.info(name) {
+        inspected.insert(prefix + target[0])
         let owned = prefix + target[0]
         if info.st_mode & S_IFMT != S_IFDIR {
           keep(name, agents, prefix + ".agents/skills/", [name], edited: true)
@@ -193,6 +210,10 @@ final class SkillRemoval {
         }
       }
       if let claude, let info = try claude.info(name) {
+        inspected.insert(prefix + target[1])
+        // Also a link to one of the main checkout's personal skills.
+        if state.copies.contains(where: { $0.link?.owns(info) == true })
+          || state.layouts.values.contains(where: { $0.links.values.contains { $0.owns(info) } }) { continue }
         if info.st_mode & S_IFMT == S_IFDIR {
           let personal = try SkillFolder(name, in: claude.fd)
           keep(name, personal, prefix + target[1] + "/", try SkillFiles.leftovers(personal, placed: [:]).all, edited: true)
@@ -204,6 +225,7 @@ final class SkillRemoval {
 
     // Replaced copies stay in the checkout for scripts that were still running in them.
     for (history, folder) in old {
+      inspected.insert(prefix + ".agents/" + history)
       for leaf in try folder.names() {
         guard let info = try folder.info(leaf) else { throw SkillProblem("Skills changed. Try again.") }
         let place = prefix + ".agents/" + history + "/"
@@ -214,7 +236,7 @@ final class SkillRemoval {
           continue
         }
         let copy = try SkillFolder(leaf, in: folder.fd)
-        guard let receipt = receipts.first(where: { $0.staging == id || $0.retired?.contains { $0.id == id } == true }) else {
+        guard let receipt = state.copies.first(where: { $0.staging == id || $0.retired?.contains { $0.id == id } == true }) else {
           let name = (try? SkillImport(SkillFiles.scan(copy, importing: true), folder: "skill").name) ?? "skill"
           let stamps = state.copies.filter { $0.name == name }.compactMap(\.copy)
           let known = manifest(copy, info, stamps)

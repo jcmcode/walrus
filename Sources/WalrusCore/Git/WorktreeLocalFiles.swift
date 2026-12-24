@@ -9,7 +9,7 @@ extension Git {
       let common = try checked(g(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]))
       let hold = try holdSkills(path, common: common, skills)
       hold?.release()
-      return localFileWarning(path, main: main, inventory: try inspectRemoval(path, exempt: hold?.placed ?? []))
+      return localFileWarning(path, main: main, inventory: try inspectRemoval(path, skills: hold, bulk: true))
     } catch { return error.message }
   }
 

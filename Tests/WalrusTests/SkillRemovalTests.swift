@@ -224,6 +224,86 @@ func skillRemovalCaseTests(_ t: T) throws {
   }
 }
 
+/// A branch can re-include the skill folders. Then Git sees Walrus's copies too, and only
+/// what is the user's may reach the recovery branch.
+func skillRemovalShownTests(_ t: T) throws {
+  func files(_ r: Removal, _ branch: String?) -> Set<String> {
+    guard let branch else { return [] }
+    return Set(rev(r.f.repo.path, ["diff", "--name-only", "topic", branch]).split(separator: "\n").map(String.init))
+  }
+  /// The copy is placed first, then the rules change under it, as after a branch switch.
+  func shown(_ body: (Removal) throws -> Void) throws {
+    try withSkill("shown") { r in
+      try skillWrite(r.f.original, skillMarkdown("demo", "Update"))
+      _ = try r.refresh()
+      let tree = URL(fileURLWithPath: r.tree)
+      try skillWrite(tree.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
+      try git(tree, "add", ".gitignore")
+      try git(tree, "commit", "-qm", "show skills")
+      t.expect(rev(r.tree, ["status", "--porcelain", "-uall"]).contains(".agents/skills/demo/SKILL.md"))
+      try body(r)
+    }
+  }
+  for clean in [true, false] {
+    try shown { r in
+      let result = clean ? Git.removeWorktreeAndBranch(repo: r.f.repo.path, path: r.tree, branch: "", force: false).map { nil } : r.remove()
+      t.expect(result.isOK, message(result))
+      t.eq(try result.get(), nil as String?)
+      t.eq(rev(r.f.repo.path, ["branch", "--list", "walrus-wt-delete-*"]), "")
+      t.eq(try r.saved().count, 0)
+    }
+  }
+  try shown { r in
+    let tree = URL(fileURLWithPath: r.tree)
+    try skillWrite(tree.appendingPathComponent(".agents/skills/team/SKILL.md"), "team")
+    try git(tree, "add", ".agents/skills/team/SKILL.md")
+    try git(tree, "commit", "-qm", "team skill")
+    try skillWrite(tree.appendingPathComponent(".agents/skills/team/SKILL.md"), "team edit")
+    try skillWrite(tree.appendingPathComponent(".agents/skills/team/more.md"), "more")
+    try skillWrite(tree.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
+    try r.f.fm.createSymbolicLink(atPath: r.tree + "/.claude/skills/mine", withDestinationPath: "../../.agents/skills/mine")
+    try r.edit()
+    try r.output()
+    let branch = try r.remove().get()
+    t.eq(files(r, branch), [".agents/skills/team/SKILL.md", ".agents/skills/team/more.md", ".agents/skills/mine/SKILL.md", ".claude/skills/mine"])
+    let issues = try r.saved()
+    t.eq(issues.count, 1)
+    t.eq(issues.first.flatMap { text($0.path + "/SKILL.md") }, skillMarkdown("demo", "Edited here"))
+    t.eq(issues.first.flatMap { text($0.path + "/output/result.txt") }, "result")
+    try r.recreate()
+    t.eq(text(r.tree + "/.agents/skills/mine/SKILL.md"), "mine")
+  }
+  // The user's own skill took the copy's place. Git has it, so Skills doesn't need it too.
+  try shown { r in
+    try r.f.fm.removeItem(atPath: r.tree + copy)
+    try skillWrite(URL(fileURLWithPath: r.tree + copy + "/SKILL.md"), "personal")
+    let branch = try r.remove().get()
+    t.expect(files(r, branch).contains(".agents/skills/demo/SKILL.md"))
+    t.eq(try r.saved().count, 0)
+  }
+  // Moved before a refresh noticed: known by identity, though no record names this folder.
+  try shown { r in
+    let moved = r.tree + "-moved"
+    try r.output()
+    try git(r.f.repo, "worktree", "move", r.tree, moved)
+    let branch = try Git.removeWorktreeKeepingThreads(path: moved).get()
+    t.eq(branch, nil)
+    let row = try r.f.store.refresh(projects: [r.f.project], threads: [])[r.f.project.id]?.first { $0.source == nil }
+    t.eq(row?.issues.compactMap { text($0.path + "/output/result.txt") } ?? [], ["result"])
+  }
+  // It can't tell whose this is.
+  try shown { r in
+    let file = r.f.store.directory.appendingPathComponent("project-skills.json")
+    var state = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+    state["copies"] = (state["copies"] as! [Any]) + [["name": "mine", "path": 7]]
+    try JSONSerialization.data(withJSONObject: state).write(to: file)
+    try skillWrite(URL(fileURLWithPath: r.tree + "/.agents/skills/mine/SKILL.md"), "mine")
+    let outcome = r.remove()
+    t.expect(message(outcome).contains(".agents/skills/mine"), message(outcome))
+    t.eq(text(r.tree + "/.agents/skills/mine/SKILL.md"), "mine")
+  }
+}
+
 func skillRemovalBulkTests(_ t: T) throws {
   func check(_ item: ListedWorktreeRemoval) -> String? {
     do { try item.check(); return nil } catch { return error.message }
@@ -397,10 +477,17 @@ func skillRemovalCrashTests(_ t: T) throws {
   }
 }
 
-/// Refreshes from the window and the session host run while a checkout goes away.
+/// Refreshes from the window and the session host run while a checkout goes away, and so do
+/// confirmed changes. In odd rounds Git shows the copy, so a refresh tries to withdraw it.
 func skillRemovalRaceTests(_ t: T) throws {
-  for round in 0..<4 {
+  for round in 0..<6 {
     try withSkill("race") { r in
+      if round % 2 == 1 {
+        let tree = URL(fileURLWithPath: r.tree)
+        try skillWrite(tree.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
+        try git(tree, "add", ".gitignore")
+        try git(tree, "commit", "-qm", "show skills")
+      }
       try r.output("output/result.txt", "round \(round)")
       let stop = NSLock()
       var stopped = false
@@ -417,13 +504,30 @@ func skillRemovalRaceTests(_ t: T) throws {
           }
         }
       }
+      let work = SkillWork(), changes = SkillStore(directory: r.f.store.directory)
+      @Sendable func change() {
+        guard !stop.withLock({ stopped }) else { return }
+        work.change {
+          if let row = try? changes.refresh(projects: [r.f.project], threads: [], complete: false)[r.f.project.id]?.first(where: { $0.scope != nil }),
+            var scope = row.scope {
+            scope.set(r.f.second.id, !scope.enabled(r.f.second.id))
+            try? changes.choose(row, scope: scope)
+          }
+          change()
+        }
+      }
+      change()
+      let deadline = Date().addingTimeInterval(60)
       var outcome = r.remove()
-      for _ in 0..<5 where !outcome.isOK {
-        t.eq(text(r.tree + copy + "/output/result.txt"), "round \(round)", message(outcome))
+      while !outcome.isOK, Date() < deadline {
+        // Withdrawn by a refresh, or still where it was. Never neither.
+        let here = text(r.tree + copy + "/output/result.txt") == "round \(round)"
+        t.expect(try here || r.saved().contains { text($0.path + "/output/result.txt") == "round \(round)" }, message(outcome))
         outcome = r.remove()
       }
       stop.withLock { stopped = true }
       t.expect(group.wait(timeout: .now() + 60) == .success, "deadlock")
+      t.expect(work.finishChanges(within: 30), "a confirmed change never finished")
       t.expect(outcome.isOK, message(outcome))
       t.expect(!present(r.tree))
       t.expect(try r.saved().contains { text($0.path + "/output/result.txt") == "round \(round)" }, "round \(round)")

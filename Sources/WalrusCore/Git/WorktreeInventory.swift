@@ -14,6 +14,8 @@ extension Git {
     /// Skill files Walrus can place again, or saves before removing. The walk still covers
     /// them. They only stay out of the search for the user's own ignored files.
     var exempt = Set<String>()
+    /// Walrus's skill folders and links that Git would otherwise add to the recovery branch.
+    var copies = [String]()
 
     private static let outputNames: Set<String> = [
       "node_modules", ".build", "build", "dist", "target", "DerivedData", ".next", "__pycache__", "SourcePackages", ".venv",
@@ -124,9 +126,12 @@ extension Git {
     }
   }
 
-  static func inspectRemoval(_ path: String, movedFrom: String? = nil, exempt: Set<String> = []) throws(GitError) -> RemovalInventory {
+  static func inspectRemoval(_ path: String, movedFrom: String? = nil, skills: SkillRemoval? = nil, bulk: Bool = false)
+    throws(GitError) -> RemovalInventory
+  {
     var inventory = RemovalInventory()
-    inventory.exempt = exempt
+    inventory.exempt = skills?.exempt(bulk: bulk) ?? []
+    inventory.copies = skills?.shown ?? []
     try inventory.walk(path)
     let tracked = try checkPackages(path, inventory, movedFrom: movedFrom)
     inventory.sensitive.removeAll { tracked.contains($0) }

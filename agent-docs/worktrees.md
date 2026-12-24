@@ -7,6 +7,7 @@ Read this before changing what archiving, deleting or "Remove Worktree…" do to
 Git ignores the skill copies Walrus places, so a recovery branch never has them. Every removal goes through `Git.removeWorktreeSaving`, which asks `SkillRemoval` first. The store comes from `Git.removalSkills`, set beside the journal in the app and the session host.
 
 - `placed` holds unchanged files and links (`SkillStore.placedPaths`). They are the only skill files exempt from the ignored-file check. `leftovers` holds edited copies, script output, output in replaced copies under `.agents/.walrus-*`, and anything else hidden by Walrus’s block in `info/exclude`.
+- A branch's rules can show a copy to Git. `shown` (from `SkillStore.managed`) keeps those folders off the recovery branch, and their changes are leftovers like any others. Everything else Git shows goes to the recovery branch only, including the user's own skills. If ownership is unclear, the worktree stays.
 - A single removal copies leftovers to `skill-copies` and records them for the Skills row. Output returns to the copy when the worktree is recreated. An edited copy waits for review. Bulk removal and discarding a fresh checkout refuse instead.
 - Unreadable files or records, or a failed save, keep the worktree. Unreadable records don’t matter in a checkout with no skill folders.
 - Saving happens after the journal is written and before anything moves. The copy’s name comes from its contents, so a retry after a crash reuses it. A rollback deletes a copy it made if the files are still in the checkout.

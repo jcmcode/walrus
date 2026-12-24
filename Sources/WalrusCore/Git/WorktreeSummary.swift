@@ -190,7 +190,7 @@ package struct ListedWorktreeRemoval {
     let skills = try Git.holdSkills(row.id, common: Git.checked(Git.g(main, ["rev-parse", "--path-format=absolute", "--git-common-dir"])))
     skills?.release()  // `remove` checks again and holds on to it
     if bulk { try skills?.refuseLeftovers() }
-    let inventory = try Git.inspectRemoval(row.id, exempt: skills?.exempt(bulk: bulk) ?? [])
+    let inventory = try Git.inspectRemoval(row.id, skills: skills, bulk: bulk)
     try checkRegistration()
     _ = try Git.WorktreeContents(row.id, main: main, head: head, cleanOnly: bulk,
                                  bulk: bulk, inventory: inventory)

@@ -85,7 +85,7 @@ extension Git {
         !wt.isLocked, let head = wt.head else { throw GitError("Checkout is unavailable or locked.") }
       let skills = try holdSkills(wt.path, common: checked(g(main, ["rev-parse", "--path-format=absolute", "--git-common-dir"])))
       skills?.release()  // only the removal itself needs to keep refreshes out
-      let inventory = try inspectRemoval(wt.path, exempt: skills?.exempt(bulk: false) ?? [])
+      let inventory = try inspectRemoval(wt.path, skills: skills)
       let contents = try WorktreeContents(wt.path, main: main, head: head, cleanOnly: false, bulk: false, inventory: inventory)
       var warnings = [String]()
       if let skills, !skills.leftovers.isEmpty { warnings.append("Changed files in \(skills.summary) will be saved in Skills.") }
