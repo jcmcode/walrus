@@ -361,6 +361,19 @@ func removalTestWorker(_ args: [String]) -> Never {
     print(Git.recreateWorktree(repo: repo, path: repo + ".worktrees/topic", branch: "topic"))
     exit(3)
   }
+  for action in ["remove-branch-", "discard-"] where args[2].hasPrefix(action) {
+    Git.removalCheckpoint = { reached in
+      if args[2] == action + reached.rawValue { kill(getpid(), SIGKILL) }
+    }
+    let path = repo + ".worktrees/fresh"
+    if action == "discard-" {
+      print(Git.addWorktree(from: repo, newBranch: "fresh", root: "sibling").map { Git.discardUnusedWorktree($0) })
+    } else {
+      if !FileManager.default.fileExists(atPath: path) { _ = Git.addWorktree(repo: repo, branch: "fresh", root: "sibling") }
+      print(Git.removeWorktreeAndBranch(repo: repo, path: path, branch: "fresh", force: false))
+    }
+    exit(3)
+  }
   guard let step = Git.RemovalStep(rawValue: args[2]) else { exit(2) }
   Git.removalCheckpoint = { reached in
     if reached == step { kill(getpid(), SIGKILL) }

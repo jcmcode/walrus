@@ -347,18 +347,22 @@ extension Git {
       }
     }
 
-    /// Git let go of the branch when its registration moved, so anyone can have used it since.
-    /// The old index over new commits would read as edits that undo them.
+    /// Git lets go of the branch when its registration moves, and `update-ref` never asks. The
+    /// old index over new commits would read as edits that undo them.
     private mutating func checkBranch() throws(GitError) {
       guard let savedHead else { throw GitError("This older record doesn’t say which commit was checked out. The checkout stays at \(parked).") }
       guard let savedBranch else { return }
       let trees = worktrees(main)
       guard !trees.isEmpty else { throw GitError("Cannot read the worktrees of \(main).") }
-      if let other = trees.first(where: { $0.branch == savedBranch }) {
+      // While registered, this checkout is in the list itself, under either name.
+      let own = [checkoutKey(path), checkoutKey(parked)]
+      if let other = trees.first(where: { $0.branch == savedBranch && !own.contains(checkoutKey($0.path)) }) {
         throw GitError("The branch \(savedBranch) is checked out at \(other.path). Switch that folder to another branch to restore this checkout. Its files stay at \(parked).")
       }
       guard commitID(main, "refs/heads/" + savedBranch) == savedHead else {
-        // It may never fit again. Free the path, so its chat can get a checkout of the new commits.
+        // It may never fit again. Free the path and the branch, so its chat can get a checkout
+        // of the new commits.
+        if adminID.matches(admin) { try unregister() }
         try separateRecord()
         throw GitError("The branch \(savedBranch) has changed since. The old checkout stays at \(parked).")
       }
@@ -440,7 +444,7 @@ extension Git {
       if separate == true, case let notes = notes(), notes.exist, !notes.ours {
         throw GitError("A newer checkout was removed from \(path) and can be recreated there. The old one stays at \(parked).")
       }
-      if !registered { try checkBranch() }
+      if waiting || !registered { try checkBranch() }
       let container = (admin as NSString).deletingLastPathComponent
       if !entryExists(container) && mkdir(container, 0o755) != 0 && errno != EEXIST {
         throw removalError("Cannot create \(container)")

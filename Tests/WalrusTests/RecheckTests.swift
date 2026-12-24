@@ -127,3 +127,115 @@ func recreateCrashTests(_ t: T) throws {
     t.eq(text(path + "/readme"), "typed since")
   }
 }
+
+private func interrupted(_ step: Git.RemovalStep, _ check: (String, String, String) throws -> Void) throws {
+  try withRemoval { repo, path, _ in
+    write(path, "readme", "edited")
+    try interruptRemoval(repo, step)
+    Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+    defer { Git.configureRemovalRecovery(beside: FileManager.default.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    let parked = try FileManager.default.contentsOfDirectory(atPath: repo + ".worktrees").first { $0.hasPrefix(".walrus-removing-") }
+    try check(repo, path, repo + ".worktrees/" + (parked ?? ""))
+  }
+}
+
+/// `update-ref` moves a branch without asking whether a checkout has it.
+func rollbackMovedBranchTests(_ t: T) throws {
+  let fm = FileManager.default
+  for step in [Git.RemovalStep.moved, .verified, .unregistered] {
+    try interrupted(step) { repo, path, parked in
+      let old = rev(repo, ["rev-parse", "topic"])
+      write(repo, "later.txt", "later")
+      try git(repo, ["add", "later.txt"])
+      try git(repo, ["commit", "-qm", "later"])
+      try git(repo, ["update-ref", "refs/heads/topic", "HEAD"])
+      for _ in 0..<2 {
+        t.expect(Git.recoverWorktreeRemovals().joined().contains("has changed"), "\(step)")
+        t.expect(!fm.fileExists(atPath: path) && text(parked + "/readme") == "edited", "\(step)")
+      }
+      // Its chat can have the new commits.
+      let result = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
+      t.eq(result.recoveryBranch, "walrus-wt-delete-1")
+      t.eq(rev(path, ["status", "--porcelain"]), "")
+      t.eq(text(path + "/later.txt"), "later")
+      // Back where it was, and the path free: the old checkout fits again.
+      try git(repo, ["worktree", "remove", path])
+      try git(repo, ["update-ref", "refs/heads/topic", old])
+      _ = Git.recoverWorktreeRemovals()
+      t.eq(text(path + "/readme"), "edited")
+    }
+  }
+}
+
+func releasedPathTests(_ t: T) throws {
+  let makers: [(String) -> Bool] = [
+    { Git.addWorktree(repo: $0, branch: "topic", root: "sibling").isOK },
+    { repo in
+      _ = try? git(repo, ["branch", "-D", "topic"])
+      return Git.addOrReuseWorktree(from: repo, newBranch: "topic", root: "sibling").isOK
+    },
+  ]
+  for make in makers {
+    try interrupted(.committed) { repo, path, parked in
+      t.eq(chmod(parked, 0o555), 0)
+      t.expect(Git.recoverWorktreeRemovals().joined().contains(parked))
+      t.expect(make(repo), "leftovers of a finished removal blocked a new worktree")
+      t.eq(text(path + "/readme"), "original\n")
+      write(path, "readme", "new chat")
+      t.eq(chmod(parked, 0o755), 0)
+      _ = Git.recoverWorktreeRemovals()
+      t.expect(!FileManager.default.fileExists(atPath: parked) && text(path + "/readme") == "new chat")
+      t.expect(Git.recoverWorktreeRemovals().isEmpty)
+    }
+  }
+  // Undecided removals still hold their path.
+  try interrupted(.moved) { repo, _, _ in for make in makers { t.expect(!make(repo)) } }
+}
+
+func removedBranchTests(_ t: T) throws {
+  let fm = FileManager.default
+  for action in ["remove-branch", "discard"] {
+    for step in [Git.RemovalStep.moved, .committed, .deleting, .deleted, .finished] {
+      for moved in [false, true] {
+        try withRemoval { repo, _, _ in
+          let nonce = UUID().uuidString
+          write(repo + "/.git", "removal-test", nonce)
+          let ran = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, action + "-" + step.rawValue])
+          t.expect(ran.status != 0 && ran.status != 2, "\(ran)")
+          Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+          defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+          let path = repo + ".worktrees/fresh"
+          let has = { rev(repo, ["branch", "--list", "fresh"]) != "" }
+          let before = has()
+          if moved, before {
+            write(repo, "later.txt", "later")
+            try git(repo, ["add", "later.txt"])
+            try git(repo, ["commit", "-qm", "later"])
+            try git(repo, ["update-ref", "refs/heads/fresh", "HEAD"])
+          }
+          _ = Git.recoverWorktreeRemovals()
+          t.expect(Git.recoverWorktreeRemovals().allSatisfy { $0.contains("has changed") }, "\(action) \(step)")
+          if step == .moved {
+            t.expect(has() && fm.fileExists(atPath: path) != moved, "\(action) \(step) \(moved)")
+          } else {
+            t.expect(!fm.fileExists(atPath: path))
+            t.eq(has(), moved && before, line: #line)
+            if !has() { t.expect(Git.addWorktree(from: repo, newBranch: "fresh", root: "sibling").isOK, "\(action) \(step)") }
+          }
+        }
+      }
+    }
+  }
+  // Unmerged commits keep the branch in recovery too, as `git branch -d` does.
+  try withRemoval { repo, _, _ in
+    let path = try Git.addWorktree(repo: repo, branch: "fresh", root: "sibling").get()
+    try git(path, ["commit", "--allow-empty", "-qm", "unmerged"])
+    let nonce = UUID().uuidString
+    write(repo + "/.git", "removal-test", nonce)
+    _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "remove-branch-committed"])
+    Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+    defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    _ = Git.recoverWorktreeRemovals()
+    t.expect(!fm.fileExists(atPath: path) && rev(repo, ["branch", "--list", "fresh"]) != "")
+  }
+}
