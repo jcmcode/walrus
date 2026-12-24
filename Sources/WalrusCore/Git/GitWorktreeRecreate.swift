@@ -233,6 +233,10 @@ extension Git {
       // A folder deleted by hand leaves its registration behind, and git won't reuse the path.
       let stale = registered.dropFirst().first { checkoutKey($0.path) == key }
       if let stale {
+        if let id = stale.removalID {
+          let sibling = parent + "/.walrus-removing-" + id.uuidString
+          throw GitError("Walrus stopped during removal. Check \(sibling) and the recovery record before unlocking anything.")
+        }
         guard !stale.isLocked else { throw GitError("The removed worktree is still locked. Unlock it with git first.") }
         guard !entryExists(stale.path) else {
           throw GitError("Git still has a worktree at \(stale.path). Remove it with git first.")

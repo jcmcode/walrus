@@ -20,6 +20,7 @@ public enum Git {
     let result = try create()
     if result.ok || (!existed && entryExists(path + "/.git")) {
       let bases = removedWorktreeRefBases(path)
+      try markReplacement(path, repo: repo, bases: bases)
       if !forgetRemovedWorktree(repo: repo, refBases: bases) {
         throw GitError("Checkout created at \(path), but old recreation notes remain. Check permissions on the Git refs.")
       }
@@ -116,6 +117,7 @@ public enum Git {
       guard !removalPending(path) else { return .failure(GitError("Removal pending at \(path).")) }
       let expected = ClientFS.canonical(path)
       if let w = worktrees(cwd).first(where: { $0.branch == branch && ClientFS.canonical($0.path) == expected }) {
+        guard !w.removalInProgress else { return .failure(GitError("Removal pending at \(path). Check Worktrees for recovery options.")) }
         let token = recovery?.recover(at: path, branch: branch)
         return .success((NewWorktree(repo: repo, path: w.path, branch: branch, head: w.head ?? "", freshToken: token), true))
       }

@@ -59,7 +59,7 @@ extension Git {
     let dir = try checked(checkoutGit(cwd, ["rev-parse", "--absolute-git-dir"]))
     let listed = parseWorktrees(try checked(checkoutGit(cwd, ["worktree", "list", "--porcelain", "-z"])))
     let trees = placingMainFolder(listed, seenFrom: cwd)
-      .filter { !$0.isBare && !removalPending($0.path) }
+      .filter { !$0.isBare && !$0.removalInProgress }
     guard let current = trees.first(where: { $0.path == root && !$0.isPrunable }) else {
       throw GitError("Git couldn't verify the checkout at \(root).")
     }

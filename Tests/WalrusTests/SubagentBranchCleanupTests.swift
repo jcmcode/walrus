@@ -168,6 +168,15 @@ func subagentBranchCleanupTests(_ t: T) throws {
   try remove(readded)
   sh(repo, ["worktree", "add", "-q", readded.effectiveWorktreePath, "subagent/readded"])
   t.expect(!Git.isSubagentCheckout(repo: repo, thread: readded))
+  // An ordinary Walrus checkout also drops recreation notes. That must not
+  // turn it into an unmarked legacy checkout belonging to the old subagent.
+  let replacement = try spawn("replacement")
+  try remove(replacement)
+  let reused = try Git.addWorktree(repo: repo, branch: "subagent/replacement", root: root).get()
+  t.eq(reused, replacement.effectiveWorktreePath)
+  t.expect(!Git.isSubagentCheckout(repo: repo, thread: replacement))
+  t.eq(clean(replacement), .untouched)
+  t.eq(Git.currentBranch(reused), "subagent/replacement")
   let linked = try spawn("linked")
   try FileManager.default.moveItem(atPath: linked.effectiveWorktreePath, toPath: root + "/real")
   try FileManager.default.createSymbolicLink(atPath: linked.effectiveWorktreePath, withDestinationPath: root + "/real")

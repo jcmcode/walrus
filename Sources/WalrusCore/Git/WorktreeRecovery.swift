@@ -97,6 +97,21 @@ extension Git {
     // to move or delete anything, even if a folder looks exactly like ours.
     var folders = [String: String]()
     for project in projects {
+      // A chatless checkout can be outside the configured root. Its lock
+      // remains discoverable from the project even if the journal was lost.
+      let registrations = project + "/.git/worktrees"
+      if let names = try? fm.contentsOfDirectory(atPath: registrations),
+        names.contains(where: { entryExists(registrations + "/" + $0 + "/locked") }) {
+        for tree in worktrees(project) {
+          guard let id = tree.removalID, !known.contains(id) else { continue }
+          known.insert(id)
+          let parked = (tree.path as NSString).deletingLastPathComponent + "/.walrus-removing-" + id.uuidString
+          let message = "Walrus locked \(tree.path) for removal but cannot read its recovery record. "
+            + "Check \(parked) before unlocking anything. Restore the record from backup, then choose Try Again."
+          notices.append(RemovalNotice(project: project, path: tree.path, message: message,
+                                       reveal: entryExists(parked) ? parked : registrations))
+        }
+      }
       for dir in [project, project + "/.git", worktreeFolder(repo: project, root: "sibling"),
                   worktreeFolder(repo: project, root: root)] {
         folders[dir] = project

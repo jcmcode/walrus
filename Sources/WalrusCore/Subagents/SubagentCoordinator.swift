@@ -1174,7 +1174,11 @@ public final class SubagentCoordinator {
       if FileManager.default.fileExists(atPath: wtRoot) {
         let preview = await Task.detached(priority: .utility) { Git.previewWorktreeRemoval(wtRoot) }.value
         if case .failure(let error) = preview { throw CoordinatorError(error.message) }
-        if let refused = refusal(child) { throw CoordinatorError(refused) }
+        guard let current = host.threadInfo(for: child.id), current.isWorktree,
+          Git.checkoutKey(current.effectiveWorktreePath) == Git.checkoutKey(wtRoot) else {
+          throw CoordinatorError("Worktree '\(wtRoot)' was kept because the subagent was deleted or moved.")
+        }
+        if let refused = refusal(current) { throw CoordinatorError("\(refused) The worktree was kept.") }
       }
       // Stop any idle agent process sitting inside the worktree before removing the
       // directory, and any spawn of its own that hasn't made a session yet.

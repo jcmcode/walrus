@@ -73,6 +73,13 @@ func interruptedRemovalTests(_ t: T) throws {
     let url = URL(fileURLWithPath: record)
     let data = try Data(contentsOf: url)
     var job = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+    var old = job
+    var parent = old["parentID"] as! [String: Any]
+    parent["volume"] = nil
+    old["parentID"] = parent
+    try JSONSerialization.data(withJSONObject: old).write(to: url)
+    t.expect(Git.recoverWorktreeRemovals().joined().contains("lacks disk identifiers"))
+    t.expect(fm.fileExists(atPath: parked))
     var identity = job["rootID"] as! [String: Any]
     identity["volume"] = UUID().uuidString
     job["rootID"] = identity
@@ -174,7 +181,12 @@ func interruptedRemovalTests(_ t: T) throws {
     let data = try Data(contentsOf: URL(fileURLWithPath: record))
     try fm.removeItem(atPath: record)
     let missing = Git.recoverWorktreeRemovals(projects: [repo])
-    t.expect(missing.contains { $0.reveal == parked && $0.message.contains(parked) })
+    t.expect(missing.contains { $0.reveal == parked && $0.message.contains(parked) && $0.path == path })
+    t.expect(Git.linkedWorktrees(repo).isEmpty)
+    t.expect(!Git.addOrReuseWorktree(from: repo, newBranch: "topic", root: "sibling").isOK)
+    if case .failure(let error) = Git.recreateWorktree(repo: repo, path: path, branch: "topic") {
+      t.expect(error.message.contains(parked), error.message)
+    } else { t.fail("recreated over a missing journal") }
     t.expect(fm.fileExists(atPath: parked))
     write(folder, (record as NSString).lastPathComponent, "{")
     t.expect(Git.recoverWorktreeRemovals(projects: [repo]).contains { $0.reveal == parked })

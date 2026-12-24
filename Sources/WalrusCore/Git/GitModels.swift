@@ -41,6 +41,10 @@ public struct GitWorktree: Equatable, Sendable {
   public var isBare = false
   public var isDetached = false
   public var isLocked = false
+  /// A lost journal must never turn Walrus's own lock into an invitation
+  /// to unlock and prune. The reason is a warning only, never proof of identity.
+  var removalID: UUID?
+  package var removalInProgress: Bool { removalID != nil || Git.removalPending(path) }
   public var isPrunable = false
   public init(path: String) { self.path = path }
 }
@@ -201,6 +205,10 @@ extension Git {
         cur?.isDetached = true
       } else if l.hasPrefix("locked") {
         cur?.isLocked = true
+        let prefix = "locked Walrus removal "
+        if l.hasPrefix(prefix) {
+          cur?.removalID = UUID(uuidString: String(l.dropFirst(prefix.count)).trimmingCharacters(in: .newlines))
+        }
       } else if l.hasPrefix("prunable") {
         cur?.isPrunable = true
       }

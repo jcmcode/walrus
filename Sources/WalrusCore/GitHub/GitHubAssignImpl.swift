@@ -253,7 +253,7 @@ package enum GitHubAssignImpl {
     let mains = mainCheckouts(repo, wts)
     guard
       let found = wts.first(where: {
-        $0.branch == branch && !$0.isPrunable && !$0.isBare && !Git.removalPending($0.path)
+        $0.branch == branch && !$0.isPrunable && !$0.isBare && !$0.removalInProgress
           && !mains.contains(Git.realPath($0.path))
       })?.path
     else { return nil }

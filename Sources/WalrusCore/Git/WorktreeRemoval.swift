@@ -207,6 +207,9 @@ extension Git {
     }
 
     func checkParents() throws(GitError) {
+      guard parentID.volume != nil, commonID.volume != nil else {
+        throw GitError("This older record lacks disk identifiers. Walrus cannot safely move or delete these folders. Inspect them in Finder.")
+      }
       guard parentID.matches(parent), commonID.matches(common) else {
         throw GitError("Cannot identify the original folders at \(parent) and \(common). Check that the right disk is connected.")
       }

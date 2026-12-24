@@ -114,7 +114,7 @@ private struct GitOperationPlanner {
     guard let top = Git.topLevel(cwd) else { return "This folder isn't in a Git repository." }
     let listed = Git.worktrees(cwd)
     if Git.removalPending(top) { return "This checkout has an unfinished removal. Check Worktrees for recovery options." }
-    trees = listed.filter { !$0.isBare && !Git.removalPending($0.path) }
+    trees = listed.filter { !$0.isBare && !$0.removalInProgress }
     mainFolder = listed.first.flatMap { $0.isBare ? nil : $0 }
     root = trees.first { Git.realPath($0.path) == Git.realPath(top) }?.path ?? top
     plan.checkout = root

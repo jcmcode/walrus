@@ -67,7 +67,7 @@ A user thread's branch is never deleted. A subagent's (`subagent/…`, a name Wa
 - Archiving also requires the `head` note under `refs/walrus/removed`, so "Recreate Worktree" makes the branch again.
 - `finish_agent_worktree remove` keeps the branch, because the parent may not have merged it yet. With `archiveRemovesWorktree` off, archiving touches neither worktrees nor branches.
 
-Archiving, deleting and `finish_agent_worktree remove` check that the folder is still the subagent's (`Git.isSubagentCheckout`), so a worktree someone later made at the same path is kept. A checkout made for a subagent is marked with a `walrus-subagent` file in its own Git folder, which goes with it; one from before that counts while it is on its branch and no removal of it was noted.
+Archiving, deleting and `finish_agent_worktree remove` check that the folder is still the subagent's (`Git.isSubagentCheckout`), so a worktree someone later made at the same path is kept. A checkout made for a subagent is marked with a `walrus-subagent` file in its own Git folder, which goes with it; one from before that counts while it is on its branch and no removal of it was noted. A new checkout reusing the name gets an empty mark before stale notes go, so the older chat cannot claim it.
 
 Unmerged work is named, by the same rule: the delete confirmation lists it before anything goes (`Git.unmergedSubagentWork`, read before the dialog opens, given up on after three seconds, and then it says it couldn't check), "Delete Subagent" asks only when there is some, one notification after a delete names the branches kept, and archiving, which can be undone, only posts one notification that opens the chat.
 

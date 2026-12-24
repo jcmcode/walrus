@@ -131,7 +131,7 @@ extension Git {
 
   package static func linkedWorktrees(_ repo: String, registrations: [GitWorktree]? = nil) -> [GitWorktree] {
     let project = checkoutKey(repo)
-    return (registrations ?? worktrees(repo)).dropFirst().filter { !$0.isBare && !removalPending($0.path) && !containsCheckoutKey(checkoutKey($0.path), project) }
+    return (registrations ?? worktrees(repo)).dropFirst().filter { !$0.isBare && !$0.removalInProgress && !containsCheckoutKey(checkoutKey($0.path), project) }
   }
 
   fileprivate static func inspectWorktree(_ row: inout WorktreeSummary, repo: String) throws(GitError) {
