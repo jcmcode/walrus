@@ -23,8 +23,7 @@ extension AppModel {
   func copyTranscript(_ thread: ThreadInfo) {
     Task {
       guard let markdown = await transcriptMarkdown(for: thread) else { return emptyTranscript(thread) }
-      NSPasteboard.general.clearContents()
-      NSPasteboard.general.setString(markdown, forType: .string)
+      NSPasteboard.copyText(markdown)
     }
   }
 

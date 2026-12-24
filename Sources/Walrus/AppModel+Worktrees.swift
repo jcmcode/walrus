@@ -39,7 +39,7 @@ extension AppModel {
   /// lives inside it (as `WorktreeRelease` refuses), and nothing is being done to it. Cheap:
   /// menus and rows ask this, and only the action reads the disk.
   func offersWorktreeRemoval(_ thread: ThreadInfo) -> Bool {
-    thread.isWorktree && !thread.isHidden && !missingWorktrees.contains(thread.id) && !worktreeWork.contains(thread.id)
+    thread.isWorktree && !thread.isHidden && !worktreeUnavailable(thread.id)
       && !projects.contains(where: { Git.path($0.path, isInside: thread.effectiveWorktreePath) })
   }
 
@@ -72,10 +72,7 @@ extension AppModel {
     let subtree = ThreadInfo.subtree(rootedAt: thread.id, in: threads)
     guard subtree.contains(where: { $0.isWorktree && !$0.isHidden && !worktreeUnavailable($0.id) }) else { return [] }
     return WorktreeRelease.onArchive(of: thread.id, in: threads, projects: projects, resolve: resolvedForWording)
-      .filter {
-        !missingWorktrees.contains($0.owner.id) && !worktreeWork.contains($0.owner.id)
-          && isManagedWorktree($0.owner, resolve: resolvedForWording)
-      }
+      .filter { !worktreeUnavailable($0.owner.id) && isManagedWorktree($0.owner, resolve: resolvedForWording) }
   }
 
   /// `Git.canonicalPath`, remembered until the next `refreshMissingWorktrees`. SwiftUI keeps a
@@ -95,12 +92,6 @@ extension AppModel {
     let removed = worktreesRemovedOnArchive(of: thread)
     if removed.isEmpty { return .none }
     return removed.contains { $0.users.contains { $0.id == thread.id } } ? .own : .subagents
-  }
-
-  /// Archiving this thread will also remove a worktree, its own or a subagent's: say so on
-  /// the button.
-  func archiveRemovesWorktree(of thread: ThreadInfo) -> Bool {
-    archiveWorktreeEffect(of: thread) != .none
   }
 
   /// "Archive", then what it removes. `verb` is the button's own wording ("Archive Thread",
@@ -144,12 +135,11 @@ extension AppModel {
     // Sample threads point at folders that were never there.
     guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
     let candidates = threads.filter { !$0.isHidden && ($0.isWorktree || $0.isSubagent) }
-    let worktrees = candidates.filter(\.isWorktree)
     let epoch = worktreeEpoch
     Task {
       let missing = await Task.detached(priority: .utility) {
         let fm = FileManager.default
-        let gone = worktrees.filter { !fm.fileExists(atPath: $0.effectiveWorktreePath) }
+        let gone = candidates.filter { $0.isWorktree && !fm.fileExists(atPath: $0.effectiveWorktreePath) }
         // A subagent in its parent's folder is missing it with the parent, and only then:
         // a folder gone for another reason has no worktree to recreate.
         let inherited = candidates.filter { child in
@@ -171,13 +161,16 @@ extension AppModel {
   func removeWorktree(for thread: ThreadInfo) {
     guard let release = worktreeRelease(for: thread) else { return }
     if let busy = release.users.first(where: { existingSession($0.id)?.isBusy == true }) {
-      postNotification(AppNotification(
-        kind: .error, title: "Kept worktree for “\(release.owner.title)”",
-        body: "“\(busy.title)” is still working in it. Stop it or wait for it to finish, then remove the worktree.",
-        threadID: thread.id, agent: thread.agent))
-      return
+      return noteWorktreeInUse(release, by: busy.title, thread: thread)
     }
     removeWorktree(release, quiet: false, requireIdle: true)
+  }
+
+  private func noteWorktreeInUse(_ release: WorktreeRelease, by user: String, thread: ThreadInfo) {
+    postNotification(AppNotification(
+      kind: .error, title: "Kept worktree for “\(release.owner.title)”",
+      body: "“\(user)” is still working in it. Stop it or wait for it to finish, then remove the worktree.",
+      threadID: thread.id, agent: thread.agent))
   }
 
   /// Stop everything running in the checkout, then remove it. `quiet` (archiving) reports
@@ -201,18 +194,13 @@ extension AppModel {
     languageServers.stop(in: release.owner.effectiveWorktreePath)
     if let sessionHost {
       Task {
-        let prep = await sessionHost.prepareWorktreeRemoval(ids: ids, requireIdle: requireIdle)
-        switch prep {
+        switch await sessionHost.prepareWorktreeRemoval(ids: ids, requireIdle: requireIdle) {
         case .busy(let busyID):
           worktreeWork.subtract(ids)
           archiveStepDone(archiveRoot)
           let name = release.users.first(where: { $0.id == busyID })?.title
             ?? threadInfo(for: busyID)?.title ?? "Another thread"
-          postNotification(AppNotification(
-            kind: .error, title: "Kept worktree for “\(release.owner.title)”",
-            body: "“\(name)” is still working in it. Stop it or wait for it to finish, then remove the worktree.",
-            threadID: release.owner.id, agent: release.owner.agent))
-          return
+          return noteWorktreeInUse(release, by: name, thread: release.owner)
         case .unsupported:
           for user in release.users {
             existingSession(user.id)?.shutdown()
@@ -222,9 +210,8 @@ extension AppModel {
           break
         }
         if let archiveRoot, !archiveStillReleases(release, root: archiveRoot) {
-          worktreeRemovalAbandoned(release)
-          archiveStepDone(archiveRoot)
-          return
+          worktreeWork.subtract(ids)
+          return archiveStepDone(archiveRoot)
         }
         finishWorktreeRemoval(release, ids: ids, quiet: quiet, archiveRoot: archiveRoot, waitedOnHost: true)
       }
@@ -281,10 +268,7 @@ extension AppModel {
       // A subagent's branch goes with an archived chat when nothing on it would be lost.
       // Before the thread is reported idle, so a recreate can't meet it half way.
       func cleanUpBranch() async {
-        guard let archiveRoot, let job = await self?.branchCleanup(for: release, root: archiveRoot) else { return }
-        let outcome = Git.cleanUpSubagentBranch(
-          repo: job.repo, thread: release.owner, landedIn: job.landedIn, requireNote: true)
-        await self?.noteBranch(outcome, of: release.owner, archivedWith: archiveRoot)
+        if let archiveRoot { await self?.cleanUpBranch(of: release, root: archiveRoot) }
       }
       // Already gone (deleted by hand, or by the agent that owned it) is the result asked for.
       // Checked here, off the main thread; archiving says nothing about it.
@@ -304,7 +288,7 @@ extension AppModel {
       } else if let archiveRoot, await self?.archiveStillReleases(release, root: archiveRoot) != true {
         // Restored while its agents were stopping: the user wants the thread back, with its
         // checkout. Nothing was removed, so nothing is said.
-        await self?.worktreeRemovalAbandoned(release)
+        await self?.worktreeWorkEnded(ids)
         await self?.archiveStepDone(archiveRoot)
         return
       } else if let repo, !Git.isSubagentCheckout(repo: repo, thread: release.owner) {
@@ -365,19 +349,21 @@ extension AppModel {
     worktreeWork.formUnion(ids)
     archivesUnderWay[root, default: (0, [])].steps += 1
     Task.detached(priority: .utility) { [weak self] in
-      for release in jobs {
-        guard let job = await self?.branchCleanup(for: release, root: root) else { continue }
-        let outcome = Git.cleanUpSubagentBranch(
-          repo: job.repo, thread: release.owner, landedIn: job.landedIn, requireNote: true)
-        await self?.noteBranch(outcome, of: release.owner, archivedWith: root)
-      }
-      await self?.branchesCleanedUp(ids)
+      for release in jobs { await self?.cleanUpBranch(of: release, root: root) }
+      await self?.worktreeWorkEnded(ids)
       await self?.archiveStepDone(root)
     }
   }
 
-  private func noteBranch(_ outcome: SubagentBranchCleanup, of thread: ThreadInfo, archivedWith root: UUID) {
-    guard case .kept = outcome, let branch = thread.branch else { return }
+  /// Off the main actor: only the bookkeeping around the Git call is on it.
+  private nonisolated func cleanUpBranch(of release: WorktreeRelease, root: UUID) async {
+    guard let job = await branchCleanup(for: release, root: root) else { return }
+    let outcome = Git.cleanUpSubagentBranch(
+      repo: job.repo, thread: release.owner, landedIn: job.landedIn, requireNote: true)
+    if case .kept = outcome, let branch = release.owner.branch { await noteKeptBranch(branch, archivedWith: root) }
+  }
+
+  private func noteKeptBranch(_ branch: String, archivedWith root: UUID) {
     archivesUnderWay[root]?.kept.append(branch)
   }
 
@@ -420,7 +406,7 @@ extension AppModel {
           found += work
         }
         once.give(found)
-       }
+      }
       Task.detached {
         try? await Task.sleep(for: .seconds(3))
         once.give(nil)
@@ -428,11 +414,7 @@ extension AppModel {
     }
   }
 
-  private func branchesCleanedUp(_ ids: Set<UUID>) { worktreeWork.subtract(ids) }
-
-  private func worktreeRemovalAbandoned(_ release: WorktreeRelease) {
-    worktreeWork.subtract(release.users.map(\.id))
-  }
+  private func worktreeWorkEnded(_ ids: Set<UUID>) { worktreeWork.subtract(ids) }
 
   private func worktreeRemoved(_ release: WorktreeRelease, _ result: Result<String?, GitError>, quiet: Bool) {
     let ids = Set(release.users.map(\.id))

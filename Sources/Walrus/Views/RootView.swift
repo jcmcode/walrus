@@ -179,21 +179,17 @@ struct RootView: View {
     if let ramble = model.openRamble {
       RambleView(ramble: ramble)
         .id(ramble.id)
-    } else if let pid = model.githubProject,
-      let project = model.projects.first(where: { $0.id == pid })
-    {
+    } else if let project = model.project(model.githubProject) {
       GitHubView(project: project)
-        .id(pid)
-    } else if let pid = model.gitGraphProject,
-      let project = model.projects.first(where: { $0.id == pid })
-    {
+        .id(project.id)
+    } else if let project = model.project(model.gitGraphProject) {
       let cwd = model.gitGraphCWD ?? project.path
       if model.graphShowsCode, let map = model.codeMap {
         CodeMapView(project: project, model: map)
-          .id("code-\(pid.uuidString)-\(cwd)")
+          .id("code-\(project.id.uuidString)-\(cwd)")
       } else {
         GitGraphView(project: project, cwd: cwd)
-          .id("\(pid.uuidString)-\(cwd)")
+          .id("\(project.id.uuidString)-\(cwd)")
       }
     } else {
       WorkspaceDetail()
@@ -215,11 +211,9 @@ private struct WorkspaceDetail: View {
 
   var body: some View {
     if let root = model.workspace.root {
-      if let id = model.newChatProject,
-        let project = model.projects.first(where: { $0.id == id })
-      {
+      if let project = model.project(model.newChatProject) {
         NewChatView(project: project)
-          .id(id)
+          .id(project.id)
       } else {
         GeometryReader { proxy in
           let files = model.inspectorTab == .files
@@ -254,7 +248,7 @@ private struct WorkspaceDetail: View {
           }
         }
       }
-    } else if let project = model.newChatProject.flatMap({ id in model.projects.first { $0.id == id } })
+    } else if let project = model.project(model.newChatProject)
       ?? (model.config.unifiedByDefault ? model.newThreadTarget : nil)
     {
       // When new sessions are unified chats, a project with nothing open is a new chat.

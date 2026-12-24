@@ -47,8 +47,6 @@ final class NotificationPrefs {
     return state.isMuted(id)
   }
 
-  func isMuted(_ thread: UUID) -> Bool { self[muted: thread] }
-
   /// Publish `next`, invalidating only the threads whose mute actually flipped.
   private func publish(_ next: NotificationState) {
     var flipped = Array(next.muted.symmetricDifference(state.muted))
@@ -193,14 +191,12 @@ extension AppModel {
   }
 
   func notifyFinished(_ info: ThreadInfo) {
-    let agent = agentName(info.agent)
     let items = existingSession(info.id)?.items ?? []
-    notifyThread(info, kind: .finished, body: NotificationText.finished(agent: agent, items: items))
+    notifyThread(info, kind: .finished, body: NotificationText.finished(agent: agentName(info.agent), items: items))
   }
 
   func notifyError(_ info: ThreadInfo, _ message: String) {
-    let agent = agentName(info.agent)
-    notifyThread(info, kind: .error, body: NotificationText.error(agent: agent, message: message))
+    notifyThread(info, kind: .error, body: NotificationText.error(agent: agentName(info.agent), message: message))
   }
 
   /// The sessions the user is looking at. With the main window holding the keyboard that
@@ -305,7 +301,7 @@ extension AppModel {
       AppNotification(
         kind: kind, title: thread.title, body: body, threadID: thread.id, agent: thread.agent,
         threadEvent: true, sessionID: session.flatMap { $0 == thread.id ? nil : $0 }))
-    guard !Snapshots.isIsolatedRun, bannersEnabled(for: kind), !notificationPrefs.isMuted(thread.id)
+    guard !Snapshots.isIsolatedRun, bannersEnabled(for: kind), !notificationPrefs[muted: thread.id]
     else { return }
     NSApp.requestUserAttention(.informationalRequest)
     let source = session ?? thread.id
@@ -571,8 +567,6 @@ extension AppModel {
 
   // MARK: - Mute
 
-  func isMuted(_ thread: UUID) -> Bool { notificationPrefs.isMuted(thread) }
-
   /// Muting silences a thread's system banners (and clears the ones showing); the in-app
   /// feed still records its events.
   func setMuted(_ on: Bool, thread: UUID) {
@@ -581,8 +575,6 @@ extension AppModel {
   }
 }
 
-/// The UserNotifications calls. Their completion handlers run on arbitrary queues, so they
-/// live outside the main-actor model and touch nothing but the notification center.
 /// The UserNotifications calls, one at a time per group (a thread's banners, "usage",
 /// "github"). Posting waits on Notification Center (settings, perhaps the permission
 /// dialog), so without an order a clear could run between a post's last check and its
@@ -703,7 +695,7 @@ struct ThreadMuteMenuItem: View {
   let thread: ThreadInfo
 
   var body: some View {
-    let muted = model.isMuted(thread.id)
+    let muted = model.notificationPrefs[muted: thread.id]
     Button(muted ? "Unmute Notifications" : "Mute Notifications") {
       model.setMuted(!muted, thread: thread.id)
     }

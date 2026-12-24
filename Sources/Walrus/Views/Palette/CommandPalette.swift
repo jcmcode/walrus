@@ -375,9 +375,9 @@ private extension CommandPalette {
           category: "Threads",
           title: t.title,
           subtitle: "\(proj) · \(agent)\(branchSuffix)",
-          symbol: AgentStyle.symbol(t.agent),
+          symbol: Theme.agentSymbol(t.agent),
           agent: t.agent,
-          tint: AgentStyle.color(t.agent),
+          tint: Theme.agentColor(t.agent),
           status: model.status(of: t),
           searchText: t.linkedItem.map { "#\($0.number)" } ?? "",
           // The thread already working on #N outranks the bare item for "#N".
