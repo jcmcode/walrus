@@ -40,6 +40,8 @@ final class CodeMapModel {
   var match = 0
   /// Nil until the screen has been measured, then what fits.
   var zoom: CGFloat?
+  /// The zoom that fits the window, which the canvas works out and the footer shows.
+  var fit: CGFloat = 1
 
   var scope: CodeMapScope { shown.scope }
   var layout: CodeMapLayout { shown.layout }

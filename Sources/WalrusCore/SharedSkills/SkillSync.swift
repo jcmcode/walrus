@@ -336,7 +336,7 @@ extension SkillStore {
                   existing = next
                 }
               }
-              let restore = state.saved.filter { $0.checkout == path && $0.name == name && !$0.edited }
+              let restore = Array(state.saved.filter { $0.checkout == path && $0.name == name && !$0.edited && $0.removal == nil }.reversed())
               do {
                 if let issue = try target.reconcile(&current, desired: desired, store: self, restoring: restore, save: record),
                   issue.edit != nil || conflict == nil { note(issue, id) }

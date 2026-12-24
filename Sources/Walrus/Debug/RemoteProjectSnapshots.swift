@@ -70,7 +70,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
     }
     pr.shot("remote-sidebar-all", CGSize(width: 270, height: 460)) { SidebarView(allProjectsOverride: true) }
     pr.shot("remote-switcher", CGSize(width: 320, height: 260)) { ProjectSwitcherList() }
-    pr.shot("remote-tools", CGSize(width: 330, height: 330)) { ToolsList {} }
+    pr.shot("remote-tools", CGSize(width: 330, height: 410)) { ToolsList {} }
     pr.shot("remote-thread-empty", CGSize(width: 800, height: 520), settle: 0.3) {
       ThreadView(session: model.session(for: empty, cachedItems: []))
     }

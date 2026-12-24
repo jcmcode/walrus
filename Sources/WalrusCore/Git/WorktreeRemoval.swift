@@ -149,6 +149,27 @@ extension Git {
       return prior
     }
 
+    /// A branch that goes with the checkout, as long as it is still at this commit.
+    struct DoomedBranch: Codable {
+      let name, tip: String
+      /// Walrus made it for a checkout nobody used. Otherwise only a merged branch may go.
+      let unused: Bool
+    }
+    var doomed: DoomedBranch?
+
+    /// Part of the committed removal, so a crash can't leave the branch in the way of a retry.
+    /// A branch that moved, is in use or isn't merged simply stays.
+    private mutating func dropBranch() throws(GitError) {
+      guard let branch = doomed else { return }
+      let ref = "refs/heads/" + branch.name
+      let trees = worktrees(main)
+      if !trees.isEmpty, commitID(main, ref) == branch.tip, !trees.contains(where: { $0.branch == branch.name }) {
+        _ = branch.unused ? g(main, ["update-ref", "--no-deref", "-d", ref, branch.tip]) : g(main, ["branch", "-d", "--", branch.name])
+      }
+      doomed = nil
+      try record()
+    }
+
     var savedIndex: String?
     var savedHead: String?
     var savedBranch: String?
@@ -306,8 +327,8 @@ extension Git {
     /// An explicit unlock followed by prune can destroy Git's entire registration.
     /// Rebuild only from the saved branch and staged tree, never from the on-disk edits.
     private mutating func rebuildRegistration() throws(GitError) {
-      guard rootID.matches(parked), let savedHead, let savedIndex, let backlink, !entryExists(admin),
-        !entryExists(registration), !entryExists(path) else { throw GitError("Cannot verify the missing Git registration.") }
+      guard rootID.matches(path) || (rootID.matches(parked) && !entryExists(path)), let savedHead, let savedIndex,
+        let backlink, !entryExists(admin), !entryExists(registration) else { throw GitError("Cannot verify the missing Git registration.") }
       let head = savedBranch.map { "ref: refs/heads/" + $0 } ?? savedHead
       let temp = common + "/walrus-removing-" + UUID().uuidString
       guard mkdir(temp, 0o700) == 0 else { throw removalError("Cannot prepare a registration at \(temp)") }
@@ -347,20 +368,25 @@ extension Git {
       }
     }
 
-    /// Git let go of the branch when its registration moved, so anyone can have used it since.
-    /// The old index over new commits would read as edits that undo them.
+    /// Git lets go of the branch when its registration moves, and `update-ref` never asks. The
+    /// old index over new commits would read as edits that undo them.
     private mutating func checkBranch() throws(GitError) {
-      guard let savedHead else { throw GitError("This older record doesn’t say which commit was checked out. The checkout stays at \(parked).") }
+      let place = rootID.matches(path) ? path : parked
+      guard let savedHead else { throw GitError("This older record doesn’t say which commit was checked out. The checkout stays at \(place).") }
       guard let savedBranch else { return }
       let trees = worktrees(main)
       guard !trees.isEmpty else { throw GitError("Cannot read the worktrees of \(main).") }
-      if let other = trees.first(where: { $0.branch == savedBranch }) {
-        throw GitError("The branch \(savedBranch) is checked out at \(other.path). Switch that folder to another branch to restore this checkout. Its files stay at \(parked).")
+      // While registered, this checkout is in the list itself, under either name.
+      let own = [checkoutKey(path), checkoutKey(parked)]
+      if let other = trees.first(where: { $0.branch == savedBranch && !own.contains(checkoutKey($0.path)) }) {
+        throw GitError("The branch \(savedBranch) is checked out at \(other.path). Switch that folder to another branch to restore this checkout. Its files stay at \(place).")
       }
       guard commitID(main, "refs/heads/" + savedBranch) == savedHead else {
-        // It may never fit again. Free the path, so its chat can get a checkout of the new commits.
+        // It may never fit again. Free the path and the branch, so its chat can get a checkout
+        // of the new commits.
+        if adminID.matches(admin) { try unregister() }
         try separateRecord()
-        throw GitError("The branch \(savedBranch) has changed since. The old checkout stays at \(parked).")
+        throw GitError("The branch \(savedBranch) has changed since. The old checkout stays at \(place).")
       }
     }
 
@@ -386,9 +412,10 @@ extension Git {
     }
 
     /// Nothing Walrus could still put back or delete is where the record says. Dismissing
-    /// then loses nothing, and the record returns if the folder does (`dismissRemoval`).
+    /// then loses nothing, and the record returns if the folder does (`dismissRemoval`). A disk
+    /// that isn't connected says nothing about the folders on it.
     var canDismiss: Bool {
-      !rootID.matches(parked) && (!rootID.matches(path) || commonID.vanished(from: common))
+      (try? checkParents()) != nil && !rootID.matches(parked) && (!rootID.matches(path) || commonID.vanished(from: common))
     }
 
     /// Set the record aside and let Git's registration go. No checkout is touched.
@@ -431,16 +458,10 @@ extension Git {
         try separateRecord()
         throw GitError("A different checkout now occupies \(path). Move it with Git before restoring the old one.")
       }
-      if atPath && !registered && !entryExists(registration) {
-        // Never moved, and Git was told to forget it. The folder is where it was.
-        try dropNotes()
-        try clear()
-        return false
-      }
       if separate == true, case let notes = notes(), notes.exist, !notes.ours {
         throw GitError("A newer checkout was removed from \(path) and can be recreated there. The old one stays at \(parked).")
       }
-      if !registered { try checkBranch() }
+      if waiting || !registered { try checkBranch() }
       let container = (admin as NSString).deletingLastPathComponent
       if !entryExists(container) && mkdir(container, 0o755) != 0 && errno != EEXIST {
         throw removalError("Cannot create \(container)")
@@ -474,6 +495,7 @@ extension Git {
           try dropNotes()
           if separate != true { forgetEarlierWork(repo: main, path: path) }
         }
+        try dropBranch()
       } else if entryExists(parked) {
         // Its recovery branch went with the project. What is left here may be the only copy.
         throw GitError("The project’s Git folder is gone. Move anything you need out of \(parked), then delete it.")

@@ -539,3 +539,111 @@ func skillRemovalRaceTests(_ t: T) throws {
     }
   }
 }
+
+/// Saved output goes back only to the worktree it came from, brought back by Recreate.
+func skillRemovalReturnTests(_ t: T) throws {
+  func fresh(_ r: Removal) throws -> Git.NewWorktree {
+    try git(r.f.repo, "branch", "-D", "topic")
+    let made = try Git.addWorktree(from: r.f.repo.path, newBranch: "topic", root: "sibling").get()
+    t.eq(made.path, r.tree)
+    return made
+  }
+  let deletes: [(Removal) throws -> Void] = [
+    { _ = try Git.removeWorktreeKeepingBranch(path: $0.tree).get() },
+    // Archived first, then deleted, or its path simply used again.
+    { _ = try $0.remove().get(); Git.forgetRemovedWorktree(repo: $0.f.repo.path, path: $0.tree) },
+    { _ = try $0.remove().get() },
+  ]
+  for delete in deletes {
+    try withSkill("next-chat") { r in
+      try r.output()
+      try delete(r)
+      var made = try fresh(r)
+      for _ in 0..<2 {
+        t.eq(try r.saved().compactMap { text($0.path + "/output/result.txt") }, ["result"])
+        t.expect(!present(r.tree + copy + "/output"))
+        let outcome = Git.discardUnusedWorktree(made)
+        t.expect(outcome.isOK, message(outcome))
+        made = try Git.addWorktree(from: r.f.repo.path, newBranch: "topic", root: "sibling").get()
+      }
+      // The new chat's own output does return, and only that.
+      _ = try r.refresh()
+      try r.output("output/new.txt", "new")
+      _ = try r.remove().get()
+      try r.recreate()
+      _ = try r.refresh()
+      t.eq(text(r.tree + copy + "/output/new.txt"), "new")
+      t.expect(!present(r.tree + copy + "/output/result.txt"))
+      t.eq(try r.saved().compactMap { text($0.path + "/output/result.txt") }, ["result"])
+    }
+  }
+  // Files saved when the skill was turned off belong to that chat too.
+  try withSkill("turned-off") { r in
+    try r.output()
+    try r.f.store.choose(r.refresh(), scope: SkillScope())
+    _ = try r.refresh()
+    _ = try Git.removeWorktreeKeepingBranch(path: r.tree).get()
+    _ = try fresh(r)
+    try r.f.store.choose(r.refresh(), scope: SkillScope(projects: [r.f.project.id]))
+    t.eq(try r.saved().count, 1)
+    t.expect(!present(r.tree + copy + "/output"))
+  }
+  // Interrupted after saving: the files never left, so the saved copy isn't an older version.
+  try withRemoval { repo, tree, _ in
+    let support = URL(fileURLWithPath: repo + "/.git"), store = SkillStore(directory: URL(fileURLWithPath: repo + "/.git"))
+    let project = Project(name: "Main", path: repo)
+    let thread = ThreadInfo(projectID: project.id, agent: "test", cwd: tree, isWorktree: true)
+    func issues() throws -> [SkillIssue] {
+      try store.refresh(projects: [project], threads: [thread])[project.id]?.first { $0.source == nil }?.issues ?? []
+    }
+    try store.prepare()
+    let file = support.appendingPathComponent("name.md")
+    try skillWrite(file, skillMarkdown("demo"))
+    try store.add(SkillImport(url: file), to: project.id)
+    _ = try issues()
+    let output = URL(fileURLWithPath: tree + copy + "/output/result.txt")
+    try skillWrite(output, "v1")
+    try interruptRemoval(repo, .skills)
+    Git.configureRemovalRecovery(beside: support.appendingPathComponent("test-state"))
+    defer { Git.configureRemovalRecovery(beside: FileManager.default.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    _ = Git.recoverWorktreeRemovals()
+    t.eq(try issues().count, 0)
+    t.eq(try FileManager.default.contentsOfDirectory(atPath: repo + "/.git/skill-copies").filter { $0.hasPrefix("walrus-skill") }, [])
+    try skillWrite(output, "v2")
+    _ = try Git.removeWorktreeKeepingThreads(path: tree).get()
+    _ = try Git.recreateWorktree(repo: repo, path: tree, branch: "topic").get()
+    t.eq(try issues().count, 0)
+    t.eq(text(output.path), "v2")
+  }
+}
+
+/// One damaged entry must hide nothing else, and a list that can't be read can't record more.
+func skillRemovalSavedListTests(_ t: T) throws {
+  for damage in ["entry", "list"] {
+    try withSkill("list") { r in
+      let other = try Git.addWorktree(from: r.f.repo.path, newBranch: "other", root: "sibling").get().path
+      let thread = ThreadInfo(projectID: r.f.project.id, agent: "test", cwd: other, isWorktree: true)
+      _ = try r.f.refresh([r.thread, thread])
+      try skillWrite(URL(fileURLWithPath: other + copy + "/output/first.txt"), "first")
+      _ = try Git.removeWorktreeKeepingBranch(path: other).get()
+      let file = r.f.store.directory.appendingPathComponent("project-skills.json")
+      var state = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+      let entries = state["saved"] as! [Any]
+      t.eq(entries.count, 1)
+      let strange: [String: Any] = ["name": "demo", "future": 7]
+      state["saved"] = damage == "entry" ? [strange] + entries : ["entries": entries] as Any
+      try JSONSerialization.data(withJSONObject: state).write(to: file)
+      try r.output()
+      let outcome = r.remove()
+      if damage == "entry" {
+        t.expect(outcome.isOK, message(outcome))
+        t.eq(Set(try r.saved().flatMap { [text($0.path + "/output/first.txt"), text($0.path + "/output/result.txt")] }.compactMap { $0 }), ["first", "result"])
+        let after = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+        t.expect((after["saved"] as! [[String: Any]]).contains { $0["future"] as? Int == 7 })
+      } else {
+        t.expect(!outcome.isOK && text(r.tree + copy + "/output/result.txt") == "result", message(outcome))
+        t.expect(!Git.removalPending(r.tree))
+      }
+    }
+  }
+}

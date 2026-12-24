@@ -45,22 +45,48 @@ extension Git {
     } catch { return .failure(error) }
   }
 
+  /// An atomic write goes to a second file first, named after the record, and a kill can leave
+  /// it behind. Every record is written under its lock, so with the lock held nobody is
+  /// writing, and a file with exactly such a name was never finished.
+  private static func discardStaleWrite(_ file: URL) {
+    let name = file.lastPathComponent
+    guard let range = name.range(of: #"^[0-9a-f]{20}\.(json|recreating|[0-9A-F-]{36}\.json)(\.retry)?\.sb-[0-9a-f]{8}-[A-Za-z0-9]{6}$"#,
+                                 options: .regularExpression), range == name.startIndex..<name.endIndex else { return }
+    var info = stat()
+    guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(), info.st_nlink == 1,
+      let fd = try? openRemovalLock(record: removalDirectory.path + "/" + name.prefix(20) + ".json") else { return }
+    defer { close(fd) }
+    _ = unlink(file.path)
+  }
+
   /// A dismissed removal stays quiet until its folder turns up again. Then it is recovered
   /// like any other, but gives way to whatever has used the path since.
   private static func reviveDismissed(_ file: URL) -> UUID? {
     guard let data = try? Data(contentsOf: file), let job = try? JSONDecoder().decode(RemovalJournal.self, from: data),
       job.dismissedURL.lastPathComponent == file.lastPathComponent else { return nil }
-    if job.rootID.matches(job.parked) {
+    if job.rootID.matches(job.parked) || (job.rootID.matches(job.path) && job.commonID.matches(job.common)) {
       _ = renamex_np(file.path, file.deletingPathExtension().path, UInt32(RENAME_EXCL))
     }
     return job.id
   }
 
+  private static func releasable(_ path: String) -> RemovalJournal? {
+    guard let job = readRemoval(journalURL(path)), job.committed, job.cleanupFailed == true,
+      checkoutKey(job.path) == checkoutKey(path), !entryExists(path) else { return nil }
+    return job
+  }
+
+  /// Whether a new checkout has to wait. Leftovers of a finished removal, or a recreate that
+  /// made nothing yet, give way in `freshCheckout`.
+  static func removalHolds(_ path: String) -> Bool {
+    guard removalPending(path) else { return false }
+    return entryExists(journalURL(path).path) ? releasable(path) == nil : entryExists(path)
+  }
+
   /// Called with the original path lock held. Incomplete disposal of a committed
   /// checkout can continue independently of a new checkout at the old name.
   static func releaseCommittedPath(_ path: String) throws(GitError) {
-    guard var job = readRemoval(journalURL(path)), job.committed, job.cleanupFailed == true,
-      checkoutKey(job.path) == checkoutKey(path), !entryExists(path) else { return }
+    guard var job = releasable(path) else { return }
     try job.checkParents()
     if job.discardNotes == true { try job.dropNotes() }
     try job.separateRecord()
@@ -94,6 +120,7 @@ extension Git {
       let cause = ((error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError)?.localizedDescription
       problem(removalDirectory.path, "Cannot read recovery records. " + (cause ?? error.localizedDescription))
     }
+    files.forEach(discardStaleWrite)
     for file in files where file.pathExtension == "dismissed" {
       if let id = reviveDismissed(file) { known.insert(id) }
       if entryExists(file.deletingPathExtension().path) { files.append(file.deletingPathExtension()) }
@@ -122,7 +149,9 @@ extension Git {
           catch { job.noteCleanupFailure(); throw error }
           outcome = "Finished removing "
         } else {
-          outcome = try job.rollback() ? "Restored " : "No parked folders remain for "
+          let restored = try job.rollback()
+          if restored { removalSkills?.settle(job.path, .restored(job.id)) }
+          outcome = restored ? "Restored " : "No parked folders remain for "
         }
         notices.append(RemovalNotice(project: job.main, path: job.path, message: outcome + job.path + "." + job.recovery,
                                      reveal: nil))
@@ -143,10 +172,20 @@ extension Git {
       do throws(GitError) {
         guard let fd = try openRemovalLock(job.path) else { continue }
         defer { close(fd) }
-        guard let result = try finishRecreate(job.path) else { continue }
         var message = "Recreating \(job.path) was interrupted. "
-        if result.restoreFailed, let branch = result.recoveryBranch {
-          message += "Files there changed since, so the saved changes were not put back. They are on branch \(branch)."
+        let result: RecreatedWorktree
+        switch try finishRecreate(job.path) {
+        case .none: continue
+        case .cleared(let kept):
+          message += "Git hadn’t finished the checkout. Choose Recreate Worktree to start again."
+          if let kept { message += " Files that aren’t in the commit are at \(kept)." }
+          notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: nil))
+          continue
+        case .finished(let done): result = done
+        }
+        if result.restoreFailed {
+          message += "Files there changed since, so the saved changes were not put back. They are "
+            + (result.recoveryBranch.map { "on branch \($0)." } ?? "in commit \(result.savedCommit ?? "").")
         } else { message += result.restoredChanges ? "Your uncommitted changes are back." : "It is finished now." }
         if !result.earlierBranches.isEmpty { message += " Earlier saved work is on \(result.earlierBranches.joined(separator: ", "))." }
         notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: nil))

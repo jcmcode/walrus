@@ -36,6 +36,7 @@ final class SkillRemoval {
   private(set) var shown = [String]()
   private var tracked = Set<String>(), visible = Set<String>()
   private var inspected = Set<String>()
+  private var removal: UUID?
 
   init(_ path: String, common: String, store: SkillStore) throws {
     let path = Git.canonicalPath(path)
@@ -262,7 +263,11 @@ final class SkillRemoval {
 
   /// Copy everything out and record it for the Skills row. The name comes from the contents,
   /// so a retry after a crash finds the earlier copy instead of making another.
-  func save() throws {
+  /// `removal` holds the files until this worktree is recreated. With `returning` false
+  /// nobody will, and they stay in the Skills row.
+  func save(removal: UUID, returning: Bool) throws {
+    self.removal = removal
+    if access(store.directory.path, F_OK) == 0 { try hold(returning) }
     guard !leftovers.isEmpty else { return }
     try store.prepare()
     let base = try SkillFolder(store.directory.path)
@@ -298,10 +303,11 @@ final class SkillRemoval {
       }
       guard let info = try copies.info(name) else { throw skillIO(name) }
       let record = SavedSkill(name: item.name, project: item.project, checkout: item.checkout, location: location,
-        edited: item.edited, stamp: SkillStamp(info, hash: "", files: [:]))
+        edited: item.edited, stamp: SkillStamp(info, hash: "", files: [:]),
+        removal: removal, left: returning ? nil : true)
       if fresh { made.append((item, record, digest)) }
       try store.locked { state in
-        guard !state.saved.contains(record) else { return }
+        guard !state.savedUnreadable else { throw SkillProblem("Walrus can’t read its list of saved skill files, so it couldn’t add these.") }
         state.saved.removeAll { $0.location == location }
         state.saved.append(record)
         try store.save(state)
@@ -309,13 +315,23 @@ final class SkillRemoval {
     }
   }
 
+  /// Files saved here earlier, as when the skill was turned off, follow the same rule. Any
+  /// still held for a removal before this one belonged to a worktree that never came back.
+  private func hold(_ returning: Bool) throws {
+    try store.updateSaved(under: path) { saved in
+      if saved.removal != nil || !returning { saved.left = true }
+      saved.removal = saved.removal ?? removal
+    }
+  }
+
   /// The checkout is back at its path with these files still in it.
   func undo() {
+    if let removal { store.settle(path, .restored(removal), locked: true) }
     for (item, record, digest) in made {
       guard let folder = try? self.folder(item.prefix), (try? folder.digest(item.paths)) == digest,
         Git.canonicalPath(path) == path, let live = try? SkillFolder(path), live.same(root) else { continue }
       let removed: Void? = try? store.locked { state in
-        state.saved.removeAll { $0 == record }
+        state.saved.removeAll { $0.location == record.location }
         try store.save(state)
       }
       if removed != nil, (try? record.folder()) != nil { try? FileManager.default.removeItem(atPath: record.location) }
@@ -335,6 +351,62 @@ final class SkillRemoval {
   }
 
   var summary: String { Set(leftovers.map(\.name)).sorted().joined(separator: ", ") }
+}
+
+extension SkillStore {
+  enum Settled {
+    /// Recreate Worktree brought it back: its output may return.
+    case recreated
+    /// The chat was deleted, or something else has the path now.
+    case left
+    /// This removal was undone.
+    case restored(UUID)
+  }
+
+  func updateSaved(under path: String, _ change: (inout SavedSkill) -> Void) throws {
+    try locked { state in
+      var saved = state.saved
+      for i in saved.indices where saved[i].checkout == path || saved[i].checkout.hasPrefix(path + "/") { change(&saved[i]) }
+      guard saved != state.saved else { return }
+      state.saved = saved
+      try save(state)
+    }
+  }
+
+  /// Best effort. If it fails, files stay in the Skills row instead of returning by themselves.
+  func settle(_ path: String, _ outcome: Settled, locked: Bool = false) {
+    guard access(stateURL.path, F_OK) == 0 else { return }
+    let path = Git.canonicalPath(path)
+    func apply() throws {
+      switch outcome {
+      case .recreated: try updateSaved(under: path) { if $0.left != true { $0.removal = nil } }
+      case .left:
+        try updateSaved(under: path) {
+          $0.left = true
+          $0.removal = $0.removal ?? UUID()
+        }
+      case .restored(let id):
+        // The files never left, so a copy that still matches them would only turn up later as
+        // an older version.
+        let same = try self.locked { $0.saved }.filter { $0.removal == id && $0.isStillLive() }
+        try self.locked { state in
+          state.saved.removeAll(where: same.contains)
+          for i in state.saved.indices where state.saved[i].removal == id && state.saved[i].left != true { state.saved[i].removal = nil }
+          try save(state)
+        }
+        for saved in same where (try? saved.folder()) != nil { try? FileManager.default.removeItem(atPath: saved.location) }
+      }
+    }
+    try? locked ? apply() : checkoutLock(path, wait: 10, apply)
+  }
+}
+
+private extension SavedSkill {
+  func isStillLive() -> Bool {
+    guard let saved = try? folder(), let files = try? SkillFiles.allFiles(saved), !files.isEmpty,
+      let live = try? SkillFolder(checkout + "/.agents/skills/" + name), let digest = try? saved.digest(files) else { return false }
+    return (try? live.digest(files)) == digest
+  }
 }
 
 extension SkillFiles {

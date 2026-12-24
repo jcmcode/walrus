@@ -397,6 +397,8 @@ final class PageView: PDFView {
     displayMode = .singlePageContinuous
     autoScales = true
     delegate = links
+    // It would take a file dragged over the page and do nothing with it: the editor opens those.
+    unregisterDraggedTypes()
   }
 
   required init?(coder: NSCoder) { nil }

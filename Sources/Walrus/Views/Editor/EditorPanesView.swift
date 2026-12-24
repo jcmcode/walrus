@@ -1,6 +1,5 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 import WalrusCore
 
 /// The editor's panes side by side and stacked, with edges to drag between them. Laid out as
@@ -14,7 +13,16 @@ struct EditorPanesView: View {
   let handle: CGFloat
   /// An edge being dragged, committed when it is let go.
   @State private var live: (divider: UUID, fraction: Double)?
-  @State private var drop = DragPreview<PaneDropZone>()
+  /// Kept for the editor's life: the text views in it hold on to it.
+  @State private var drop = EditorDropTarget()
+
+  /// `drop` for this render.
+  private func dropTarget(_ size: CGSize) -> EditorDropTarget {
+    drop.model = model
+    drop.dock = dock
+    drop.size = size
+    return drop
+  }
 
   var body: some View {
     GeometryReader { proxy in
@@ -31,7 +39,7 @@ struct EditorPanesView: View {
       ZStack(alignment: .topLeading) {
         ForEach(panes.panes.filter { frames[$0.id] != nil }) { pane in
           let frame = frames[pane.id] ?? .zero
-          EditorPaneView(dock: dock, pane: pane, size: frame.size, alone: alone || panes.count == 1, drop: drop)
+          EditorPaneView(dock: dock, pane: pane, size: frame.size, alone: alone || panes.count == 1)
             .frame(width: frame.width, height: frame.height)
             .clipped()
             .offset(x: frame.minX, y: frame.minY)
@@ -50,6 +58,7 @@ struct EditorPanesView: View {
         }
       }
       .frame(width: size.width, height: size.height, alignment: .topLeading)
+      .coordinateSpace(name: EditorDropTarget.space)
       .background {
         MarkdownPanelFocus(
           dock: dock,
@@ -58,10 +67,14 @@ struct EditorPanesView: View {
           }, covered: model.peek != nil || model.terminalFillsContent)
           .padding(.trailing, -handle)
       }
+      .background(EditorDropAnchor(target: drop))
+      .overlay { EditorDropPreview(preview: drop.preview) }
+      .environment(\.editorDropTarget, drop)
+      .onDrop(of: EditorDropTarget.types, delegate: EditorDrop(target: dropTarget(size)))
     }
     // The document's editor just went, with the keyboard if it had it.
     .onChange(of: dock.panes.changesPane) { _, pane in if pane != nil, dock.focused { dock.focusRequests += 1 } }
-    .onDisappear { drop.clear() }
+    .onDisappear { drop.preview.clear() }
   }
 
   private func editor(of pane: EditorPanes.Pane) -> UUID? {
@@ -77,26 +90,18 @@ private struct EditorPaneView: View {
   let pane: EditorPanes.Pane
   let size: CGSize
   let alone: Bool
-  let drop: DragPreview<PaneDropZone>
 
   var body: some View {
     VStack(spacing: 0) {
-      MarkdownTabBar(dock: dock, pane: pane, width: size.width, alone: alone, drop: drop)
+      MarkdownTabBar(dock: dock, pane: pane, width: size.width, alone: alone)
       if dock.panes.changesPane == pane.id, let place = model.workPlace {
         DiffPanel(model: model.changes(in: place.cwd), threadID: place.thread).id(place.cwd)
       } else if let doc = dock.doc(pane.selected) {
         MarkdownDocumentPane(doc: doc, dock: dock, pane: pane.id, width: size.width).id(doc.id)
       } else {
-        EditorEmptyState()
+        EditorEmptyState(inUse: dock.panes.focused == pane.id)
       }
     }
-    .overlay {
-      if let target = drop.target, target.id == pane.id {
-        PaneDropPreview(
-          zone: target.zone, moving: false, size: size, title: target.zone == .center ? "Move Here" : nil)
-      }
-    }
-    .onDrop(of: [.walrusEditorTab], delegate: EditorTabDrop(dock: dock, pane: pane.id, size: size, preview: drop))
   }
 }
 
@@ -203,88 +208,6 @@ struct EditorTabPaneMenu: View {
           Button("\(i + 1): \(dock.doc(other.selected)?.title ?? "Empty")") { dock.move(tab, from: pane, to: other.id) }
         }
       }
-    }
-  }
-}
-
-// MARK: - Dragging tabs
-
-extension UTType {
-  static let walrusEditorTab = UTType(exportedAs: "dev.jcmcode.walrus.editor-tab", conformingTo: .data)
-}
-
-/// Its own type, so neither the text it is dragged over nor a chat's message box takes it.
-struct EditorTabDrag: Codable, Transferable {
-  let tab: UUID
-  let pane: UUID
-  /// The drag in flight: a destination can't read what is dragged before the drop.
-  @MainActor static var source: EditorTabDrag?
-  static var transferRepresentation: some TransferRepresentation {
-    CodableRepresentation(contentType: .walrusEditorTab).visibility(.ownProcess)
-  }
-}
-
-struct EditorTabDragSource: ViewModifier {
-  let tab: UUID
-  let pane: UUID
-  let title: String
-  let drop: DragPreview<PaneDropZone>
-
-  func body(content: Content) -> some View {
-    content.draggable({
-      let drag = EditorTabDrag(tab: tab, pane: pane)
-      EditorTabDrag.source = drag
-      return drag
-    }()) {
-      Text(title).font(Theme.ui(12)).padding(8)
-        .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-    }
-  }
-}
-
-/// A tab over a pane: the middle and the tab bar move it there, an edge splits.
-struct EditorTabDrop: DropDelegate {
-  let dock: MarkdownDock
-  let pane: UUID
-  let size: CGSize
-  let preview: DragPreview<PaneDropZone>
-
-  /// Nil where letting go would change nothing, or make panes too small to see together.
-  @MainActor func zone(at point: CGPoint) -> PaneDropZone? {
-    guard let drag = EditorTabDrag.source, dock.doc(drag.tab) != nil else { return nil }
-    let own = drag.pane == pane
-    if case .edge(let edge)? = PaneDropZone.zone(at: point, in: size, header: MarkdownTabBar.height),
-      dock.panes.canSplit, !own || (dock.panes.pane(pane)?.tabs.count ?? 0) > 1
-    {
-      let side = edge == .leading || edge == .trailing
-      let least = EditorPanes.minimumPane, gap = WorkspaceGeometry.dividerWidth
-      if side ? size.width >= least.width * 2 + gap : size.height >= least.height * 2 + gap { return .edge(edge) }
-    }
-    return own ? nil : .center
-  }
-
-  func validateDrop(info: DropInfo) -> Bool { info.hasItemsConforming(to: [.walrusEditorTab]) }
-  func dropEntered(info: DropInfo) { _ = dropUpdated(info: info) }
-  func dropUpdated(info: DropInfo) -> DropProposal? {
-    MainActor.assumeIsolated {
-      let zone = zone(at: info.location)
-      if zone != nil { preview.show(zone, on: pane) } else { preview.exit(pane) }
-      return DropProposal(operation: zone == nil ? .forbidden : .move)
-    }
-  }
-  func dropExited(info: DropInfo) { MainActor.assumeIsolated { preview.exit(pane) } }
-  func performDrop(info: DropInfo) -> Bool {
-    MainActor.assumeIsolated {
-      let zone = zone(at: info.location)
-      preview.clear()
-      guard let zone, let drag = EditorTabDrag.source else { return false }
-      EditorTabDrag.source = nil
-      if case .edge(let edge) = zone {
-        dock.move(drag.tab, from: drag.pane, to: pane, edge: edge)
-      } else {
-        dock.move(drag.tab, from: drag.pane, to: pane)
-      }
-      return true
     }
   }
 }

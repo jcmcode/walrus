@@ -41,26 +41,8 @@ struct CodeMapCanvas: View {
       .coordinateSpace(name: Self.space)
       .overlay(alignment: .topTrailing) { if hasMore { more } }
       .onChange(of: model.revision) { model.hovered = nil }
-      .overlay(alignment: .bottomTrailing) { zoomControl(scale, fit: fit).padding(12) }
+      .onChange(of: fit, initial: true) { model.fit = fit }
     }
-  }
-
-  private func zoomControl(_ scale: CGFloat, fit: CGFloat) -> some View {
-    HStack(spacing: 0) {
-      ChromeIconButton(symbol: "minus", help: "Zoom out", size: 24, iconSize: 10.5) { model.zoom = max(0.4, scale - 0.15) }
-        .accessibilityLabel("Zoom out")
-      Button { model.zoom = nil } label: {
-        Text("\(Int((scale * 100).rounded()))%").font(Theme.ui(11)).monospacedDigit().foregroundStyle(Theme.textDim)
-          .frame(width: 40, height: 24).contentShape(Rectangle())
-      }
-      .buttonStyle(.plain).help("Fit the window's width")
-      .accessibilityLabel("Zoom to fit").accessibilityValue("\(Int((scale * 100).rounded())) percent")
-      ChromeIconButton(symbol: "plus", help: "Zoom in", size: 24, iconSize: 10.5) { model.zoom = min(1.6, scale + 0.15) }
-        .accessibilityLabel("Zoom in")
-    }
-    .padding(2)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay { RoundedRectangle(cornerRadius: Theme.radius).strokeBorder(Theme.border, lineWidth: 1) }
   }
 
   private static let space = "code-map"
