@@ -354,12 +354,12 @@ private func editorPaneDropTests(_ t: T) {
   t.expect(rowPanes.dropping(a, from: only, at: .center, of: only) == nil)
   t.eq(rowPanes.dropping(b, from: only, at: .center, of: only)?.pane(only)?.selected, b)
   // Landing over the tab bar picks an insertion index; over its own slot returns nil; below the bar returns nil index.
-  t.eq(rowPanes.landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: c, from: only, tabFrames: barFrames)?.index, 0)
-  t.expect(rowPanes.landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: a, from: only, tabFrames: barFrames) == nil)
-  t.expect(rowPanes.landing(at: CGPoint(x: 130, y: 12), in: size, header: 29, tab: a, from: only, tabFrames: barFrames) == nil)
-  t.eq(rowPanes.landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: a, from: only, tabFrames: barFrames), nil)
-  t.eq(rowPanes.landing(at: CGPoint(x: 600, y: 400), in: size, header: 29, tab: file, from: nil, tabFrames: barFrames)?.index, nil)
-  t.eq(EditorPanes().landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: file, from: nil, tabFrames: [:])?.index, nil)
+  t.eq(rowPanes.landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: c, from: only, tabFrames: { _ in barFrames })?.index, 0)
+  t.expect(rowPanes.landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: a, from: only, tabFrames: { _ in barFrames }) == nil)
+  t.expect(rowPanes.landing(at: CGPoint(x: 130, y: 12), in: size, header: 29, tab: a, from: only, tabFrames: { _ in barFrames }) == nil)
+  t.eq(rowPanes.landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: a, from: only, tabFrames: { _ in barFrames }), nil)
+  t.eq(rowPanes.landing(at: CGPoint(x: 600, y: 400), in: size, header: 29, tab: file, from: nil, tabFrames: { _ in barFrames })?.index, nil)
+  t.eq(EditorPanes().landing(at: CGPoint(x: 20, y: 12), in: size, header: 29, tab: file, from: nil)?.index, nil)
 
   // Moving from another pane inserts at index and closes an emptied source.
   var twoPanes = rowPanes
@@ -385,4 +385,14 @@ private func editorPaneDropTests(_ t: T) {
   t.expect(rowPanes.dropping(a, from: nil, at: .center, of: only, index: 1) == nil, "already selected, right side")
   // Without an index, from == nil keeps its existing non-nil behavior.
   t.expect(rowPanes.dropping(a, from: nil, at: .center, of: only) != nil)
+
+  // A file already shown in a pane that isn't in use brings that pane into use.
+  var side = EditorPanes()
+  let shown = UUID()
+  side.open(shown)
+  let first = side.focused
+  side.split(first, .trailing, showing: UUID())
+  t.eq(side.dropping(shown, at: .center, of: first, index: 0)?.focused, first)
+  side.focus(first)
+  t.expect(side.dropping(shown, at: .center, of: first, index: 0) == nil, "nothing to change")
 }

@@ -87,39 +87,21 @@ struct EditorFileDrag {
     tabFrames[pane, default: [:]][tab] = frame
   }
 
-  func removeTabFrame(_ tab: UUID, in pane: UUID) {
-    tabFrames[pane]?[tab] = nil
-    if tabFrames[pane]?.isEmpty == true { tabFrames[pane] = nil }
-  }
-
   func setBarFrame(_ frame: CGRect, for pane: UUID) {
     barFrames[pane] = frame
   }
 
-  func removePaneFrames(_ pane: UUID) {
-    tabFrames[pane] = nil
-    barFrames[pane] = nil
-  }
-
-  private func liveTabFrames(in pane: UUID, keeping tabs: [UUID]) -> [UUID: CGRect] {
-    guard let stored = tabFrames[pane] else { return [:] }
-    let live = Set(tabs)
-    if stored.count != live.count || stored.keys.contains(where: { !live.contains($0) }) {
-      let pruned = stored.filter { live.contains($0.key) }
-      tabFrames[pane] = pruned.isEmpty ? nil : pruned
-      return pruned
+  /// The part in sight of each of `pane`'s tabs: one scrolled away is no place to drop, though
+  /// it lies under the bar's buttons. A closed tab's frame can linger, so only `pane`'s own count.
+  private func visibleTabs(in pane: UUID) -> [UUID: CGRect] {
+    guard let tabs = dock?.panes.pane(pane)?.tabs, let stored = tabFrames[pane] else { return [:] }
+    let live = stored.filter { tabs.contains($0.key) }
+    tabFrames[pane] = live
+    guard let bar = barFrames[pane] else { return live }
+    return live.compactMapValues { frame in
+      let seen = frame.intersection(bar)
+      return seen.isNull || seen.width < 1 ? nil : seen
     }
-    return stored
-  }
-
-  private func paneAt(_ point: CGPoint) -> UUID? {
-    guard let dock else { return nil }
-    let fits = dock.panes.fit(in: size)
-    let frames = fits ? dock.panes.geometry(in: size).panes.map { ($0.id, $0.frame) } : [(dock.panes.focused, CGRect(origin: .zero, size: size))]
-    func distance(_ frame: CGRect) -> CGFloat {
-      hypot(max(frame.minX - point.x, 0, point.x - frame.maxX), max(frame.minY - point.y, 0, point.y - frame.maxY))
-    }
-    return frames.min(by: { distance($0.1) < distance($1.1) })?.0
   }
 
   func dragged(_ carries: (UTType) -> Bool) -> Dragged? {
@@ -144,10 +126,7 @@ struct EditorFileDrag {
     case .outside, .chat:
       break
     }
-    let frames = paneAt(point).flatMap { id in
-      dock.panes.pane(id).map { liveTabFrames(in: id, keeping: $0.tabs) }
-    } ?? [:]
-    return dock.panes.landing(at: point, in: size, header: MarkdownTabBar.height, tab: tabID, from: from, tabFrames: frames)
+    return dock.panes.landing(at: point, in: size, header: MarkdownTabBar.height, tab: tabID, from: from, tabFrames: visibleTabs)
   }
 
   /// The chat isn't the one beside the code already.
@@ -165,8 +144,7 @@ struct EditorFileDrag {
     }
     guard let dock, let landing = landing(dragged, at: point) else { return nil }
     if let index = landing.index, let tabs = dock.panes.pane(landing.pane)?.tabs {
-      let frames = liveTabFrames(in: landing.pane, keeping: tabs)
-      if let rawX = EditorPanes.tabInsertionX(for: index, in: tabs, frames: frames) {
+      if let rawX = EditorPanes.tabInsertionX(for: index, in: tabs, frames: visibleTabs(in: landing.pane)) {
         let clip = barFrames[landing.pane] ?? landing.frame
         let x = max(clip.minX + 1, min(clip.maxX - 1, rawX))
         let line = CGRect(x: x - 1, y: landing.frame.minY + 4, width: 2, height: max(0, MarkdownTabBar.height - 9))
@@ -303,7 +281,7 @@ struct EditorDropPreview: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .animation(reduceMotion ? nil : .snappy(duration: 0.16), value: shown)
+    .animation(reduceMotion || Snapshots.isIsolatedRun ? nil : .snappy(duration: 0.16), value: shown)
     .allowsHitTesting(false)
   }
 }

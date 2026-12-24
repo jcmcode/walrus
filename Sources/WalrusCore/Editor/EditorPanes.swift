@@ -205,7 +205,9 @@ package struct EditorPanes: Equatable, Sendable {
       next.close(tab, in: from)
       next.focused = landed
     }
-    guard next.count <= Self.limit, (from == nil && index == nil) || next.arrangement != arrangement else { return nil }
+    // A file already there still brings its pane into use.
+    let brings = from == nil && (index == nil || landed != focused)
+    guard next.count <= Self.limit, brings || next.arrangement != arrangement else { return nil }
     return next
   }
 
@@ -247,11 +249,11 @@ package struct EditorPanes: Equatable, Sendable {
 
   /// Where `tab` (nil for a file that isn't a tab yet) lands when let go at `point` of an editor
   /// of `size`. A split there is no room for becomes a tab of the pane under the pointer. Over a
-  /// non-empty tab bar, `tabFrames` chooses an insertion index. Nil where letting go would change
+  /// non-empty tab bar, `tabFrames` (where a pane's tabs are in sight) chooses an insertion index. Nil where letting go would change
   /// nothing.
   package func landing(
     at point: CGPoint, in size: CGSize, header: CGFloat, tab: UUID? = nil, from: UUID? = nil,
-    tabFrames: [UUID: CGRect] = [:]
+    tabFrames: (_ pane: UUID) -> [UUID: CGRect] = { _ in [:] }
   ) -> Landing? {
     let whole = CGRect(origin: .zero, size: size), fits = fit(in: size)
     let frames = fits ? geometry(in: size).panes.map { ($0.id, $0.frame) } : [(focused, whole)]
@@ -262,7 +264,7 @@ package struct EditorPanes: Equatable, Sendable {
     guard let (pane, frame) = frames.min(by: { distance($0.1) < distance($1.1) }) else { return nil }
     let inside = CGPoint(x: point.x - frame.minX, y: point.y - frame.minY)
     let barIndex = header > 0 && inside.y < header
-      ? Self.tabInsertionIndex(at: point.x, in: contents[pane]?.tabs ?? [], frames: tabFrames)
+      ? Self.tabInsertionIndex(at: point.x, in: contents[pane]?.tabs ?? [], frames: tabFrames(pane))
       : nil
     let zones = [
       PaneDropZone.zone(at: inside, in: frame.size, header: header, frame: frame, workspace: size, panes: frames.count),

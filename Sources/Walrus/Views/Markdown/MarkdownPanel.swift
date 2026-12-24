@@ -219,7 +219,6 @@ struct MarkdownTabBar: View {
       }
       Hairline()
     }
-    .onDisappear { dropTarget?.removePaneFrames(pane.id) }
   }
 
   private var restoreButton: some View {
@@ -389,7 +388,6 @@ private struct MarkdownTab: View {
     .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(EditorDropTarget.space)) } action: { frame in
       dropTarget?.setTabFrame(frame, for: doc.id, in: pane)
     }
-    .onDisappear { dropTarget?.removeTabFrame(doc.id, in: pane) }
     .onTapGesture { dock.select(doc.id, in: pane) }
     .modifier(EditorTabDragSource(tab: doc.id, pane: pane, title: title))
     .onHover { hovered = $0 }

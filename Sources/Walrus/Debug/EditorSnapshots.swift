@@ -1255,18 +1255,20 @@ enum EditorSnapshots: SnapshotArea {
     try picture("editor-drop-chat")
 
     // How a drop looks before it is let go: a quarter, and a whole side.
+    /// No button is held here, so the last drag's watchdog clears its preview, and would this one's.
+    func preview(_ type: UTType, at point: CGPoint, _ name: String) throws {
+      Snapshots.spin(0.25)
+      try expect(hold(type, at: point) != nil, "\(name) is refused")
+      try picture(name)
+    }
     dock.split(.trailing)
     dock.takeKeyboard()
     try expect(settles { other.editors.count == 2 && other.editors.allSatisfy { $0.text.window === window } }, "two for the pictures")
     EditorTabDrag.source = EditorTabDrag(tab: dock.panes.pane(pane)!.tabs[0], pane: pane)
-    _ = hold(.walrusEditorTab, at: CGPoint(x: area.maxX - 120, y: 90))
-    try picture("editor-drop-quarter")
-    _ = hold(.walrusEditorTab, at: CGPoint(x: area.maxX - 120, y: 6))
-    try picture("editor-drop-side")
+    try preview(.walrusEditorTab, at: CGPoint(x: area.maxX - 120, y: 90), "editor-drop-quarter")
+    try preview(.walrusEditorTab, at: CGPoint(x: area.maxX - 120, y: 6), "editor-drop-side")
     // Preview of the insertion line over the other pane's tab bar.
-    _ = hold(.walrusEditorTab, at: CGPoint(x: area.midX + 20, y: size.height - MarkdownTabBar.height / 2))
-    Snapshots.spin(0.25)
-    try picture("editor-drop-tab-line")
+    try preview(.walrusEditorTab, at: CGPoint(x: area.midX + 20, y: size.height - MarkdownTabBar.height / 2), "editor-drop-tab-line")
     dock.closeTab(other.id, in: dock.panes.focused)
     try expect(settles { other.editor.text.window === window && dock.panes.ids == [pane] }, "one again")
 
