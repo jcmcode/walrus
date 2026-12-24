@@ -86,6 +86,7 @@ final class FakeSubagentHost: SubagentHost {
   var threads: [ThreadInfo] = []
   var sessions: [UUID: ThreadSession] = [:]
   var projects: [String] = []
+  var projectRecords: [Project] = []
   var removed: [WorktreeRemovedNotice] = []
   var setup: (setup: WorktreeSetup, source: String)?
   var notices: [WorktreeSetupNotice] = []
@@ -108,6 +109,8 @@ final class FakeSubagentHost: SubagentHost {
   }
   func allThreads() -> [ThreadInfo] { threads }
   func projectPaths() -> [String] { projects }
+  func subagentProjects() -> [Project] { projectRecords }
+  func storeRemoteSubagent(_ thread: ThreadInfo) { threads.append(thread) }
   func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) { removed.append(notice) }
   func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? { setup }
   func reportWorktreeSetup(_ notice: WorktreeSetupNotice) { notices.append(notice) }

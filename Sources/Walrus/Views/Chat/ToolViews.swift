@@ -442,6 +442,8 @@ private struct ApprovalText: View {
 
 struct PermissionCard: View {
   let prompt: PermissionPrompt
+  /// Where it would run, when that isn't this Mac.
+  var device: String?
   let respond: (String) -> Void
 
   private var firstAllow: PermissionOption? { prompt.options.first { $0.kind.hasPrefix("allow") } }
@@ -455,7 +457,8 @@ struct PermissionCard: View {
   /// Agents title a request with the command itself, cut to fit. The whole command is right
   /// below, so the title only says what is being asked.
   private func title(for request: CommandRequest?) -> String {
-    request == nil ? prompt.tool?.title ?? "Permission requested" : "Run this command?"
+    guard request != nil else { return prompt.tool?.title ?? "Permission requested" }
+    return device.map { "Run this command on \($0)?" } ?? "Run this command?"
   }
 
   private func content(besides request: CommandRequest) -> ToolInfo? {
@@ -481,6 +484,13 @@ struct PermissionCard: View {
             .foregroundStyle(Theme.text)
             .lineLimit(2)
           Spacer()
+          // A command's title says it already.
+          if let device, request == nil {
+            ChromeChip(text: ThreadTitleCluster.middleTruncate(device, 22), symbol: DeviceBadge.symbol)
+              .fixedSize()
+              .help("This would happen on \(device), not on this Mac")
+              .accessibilityLabel("On \(device)")
+          }
           Text("Needs approval")
             .font(Theme.ui(11, .semibold))
             .foregroundStyle(Theme.amber)

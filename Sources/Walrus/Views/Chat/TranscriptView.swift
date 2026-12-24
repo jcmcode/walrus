@@ -88,7 +88,7 @@ struct TranscriptView: View {
           agentID: session.spec.id,
           name: session.spec.name,
           unified: model.isUnified(session.thread),
-          cwd: cwd,
+          folder: model.displayPlace(session.thread),
           setupNote: session.installingAdapter ? "Setting up \(session.spec.name)…" : nil,
           onSuggest: { prompt in
             model.insertIntoComposer(prompt, thread: session.thread.id)
@@ -120,7 +120,7 @@ struct TranscriptView: View {
 
   @ViewBuilder private func footer(rows: [TranscriptRow]) -> some View {
     if let p = permission {
-      PermissionCard(prompt: p) { id in
+      PermissionCard(prompt: p, device: model.deviceLabel(session.thread)) { id in
         if DemoData.isEnabled { demoPermission = nil } else { session.respond(promptID: p.id, optionID: id) }
       }
       .padding(.top, 16)
@@ -294,7 +294,8 @@ struct EmptyTranscript: View {
   let name: String
   /// The unified chat shows Walrus, not the agent, as the chat's identity.
   let unified: Bool
-  let cwd: String
+  /// Where the agent works, as shown.
+  let folder: String
   /// One-time setup in progress (e.g. installing the agent's adapter).
   let setupNote: String?
   let onSuggest: (String) -> Void
@@ -348,7 +349,7 @@ struct EmptyTranscript: View {
   }
 
   private var path: some View {
-    Text((cwd as NSString).abbreviatingWithTildeInPath)
+    Text(folder)
       .font(Theme.mono(11))
       .foregroundStyle(Theme.textMuted)
       .lineLimit(1).truncationMode(.middle)
@@ -429,6 +430,8 @@ struct EmptyTranscript: View {
 /// prompt lands it collapses and the composer settles at the bottom.
 struct EmptyComposerFooter: View {
   let empty: Bool
+  /// The agent is on another device: its files can't be mentioned, and ⌘T isn't its shell.
+  var remote = false
 
   var body: some View {
     Color.clear
@@ -448,9 +451,9 @@ struct EmptyComposerFooter: View {
 
   private var hints: some View {
     HStack(spacing: 14) {
-      hint("@", "mention file")
+      if !remote { hint("@", "mention file") }
       hint("/", "commands")
-      hint("⌘T", "terminal")
+      if !remote { hint("⌘T", "terminal") }
     }
   }
 
@@ -578,17 +581,19 @@ struct ChatItemView: View {
   var onOpenFile: ((String) -> Void)? = nil
 
   var body: some View {
+    // Paths in a remote chat are its device's, so none opens. Attachments were picked here.
+    let remote = cwd.map(RemoteAnchor.isAnchor) ?? false
     switch item.kind {
     case .user:
       UserBubble(text: item.text, date: item.date, attachments: item.attachments ?? [],
-                 onOpenImage: onOpenFile, onReuse: onReuse)
+                 onOpenImage: remote ? FileActions.openAttachment : onOpenFile, onReuse: onReuse)
     case .assistant:
       AssistantMessage(id: item.id, text: item.text, date: item.date, worked: item.worked)
     case .thought:
       ThoughtView(text: item.text, live: live, disclosure: disclosures?[item.id] ?? RowDisclosure())
     case .tool:
       if let t = item.tool {
-        ToolRow(tool: t, cwd: cwd, onOpenFile: onOpenFile, disclosure: disclosures?[item.id] ?? RowDisclosure())
+        ToolRow(tool: t, cwd: cwd, onOpenFile: remote ? nil : onOpenFile, disclosure: disclosures?[item.id] ?? RowDisclosure())
       }
     case .plan:
       PlanCard(entries: item.plan ?? [])

@@ -17,15 +17,22 @@ private struct SessionHandoff: Codable {
 
 /// What a host is configured with: a change to anything else in a project isn't sent.
 private struct HostSettings: Equatable {
+  /// What the host needs a project for: its folder, the device that is on, and the worktree
+  /// setup it runs for subagent worktrees.
+  struct Place: Equatable {
+    let path: String
+    let remote: RemoteLocation?
+    let copies: [RemoteCopy]?
+    let setup: WorktreeSetup?
+  }
   let config: WalrusConfig
-  let paths: [UUID: String]
-  /// The host runs a project's worktree setup for subagent worktrees.
-  let setups: [UUID: WorktreeSetup]
+  let places: [UUID: Place]
 
   init(_ config: WalrusConfig, _ projects: [Project]) {
     self.config = config
-    paths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
-    setups = Dictionary(projects.compactMap { p in p.worktreeSetup.map { (p.id, $0) } }, uniquingKeysWith: { first, _ in first })
+    places = Dictionary(
+      projects.map { ($0.id, Place(path: $0.path, remote: $0.remote, copies: $0.copies, setup: $0.worktreeSetup)) },
+      uniquingKeysWith: { first, _ in first })
   }
 }
 
@@ -468,6 +475,15 @@ public final class SessionHostClient {
     guard !closed else {
       prepare()
       return failed(HostControlChannel.NotSent(SubagentBridgeServer.BridgeError.closed))
+    }
+    if thread.isRemote, !supports(.remoteDevices) {
+      switch action {
+      case .connect, .send, .retry, .switchAgent:
+        prepare()
+        return failed(HostControlChannel.NotSent(RemoteError(message:
+          "Walrus was updated while agents were running. Quit and reopen it once they finish to use other devices.")))
+      default: break
+      }
     }
     var params: [String: JSON]
     do {

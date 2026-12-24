@@ -7,11 +7,21 @@ if CommandLine.arguments.dropFirst().first == "--session-host" {
   exit(0)
 }
 
+// Or as the link that keeps a device's agent connected.
+if CommandLine.arguments.dropFirst().first == "--device-link" { RemoteLink.run() }
+
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
   ("handoff.workspace", handoffWorkspaceTests),
   ("launch.activation", launchActivationTests),
   ("setup.check", setupCheckTests),
+  ("remote.live", remoteLiveTests),
+  ("remote.node.live", remoteNodeLiveTests),
+  ("remote.git.live", remoteGitLiveTests),
+  ("remote.model", remoteModelTests),
+  ("remote.git", remoteGitTests),
+  ("remote.command", remoteCommandTests),
+  ("remote.session", remoteSessionTests),
   ("store", storeTests),
   ("state.tolerant-decode", stateTolerantDecodeTests),
   ("state.lossy-entry", stateLossyEntryPointTests),
@@ -175,6 +185,7 @@ runSuites([
   ("subagents.bridge.transport", subagentBridgeTransportTests),
   ("subagents.bridge.connections", subagentBridgeManyConnectionsTests),
   ("subagents.worktree", subagentWorktreeBridgeTests),
+  ("subagents.device", subagentDeviceTests),
   ("subagents.features", bridgeFeatureTests),
   ("subagents.isolated", subagentIsolatedBridgeTests),
   ("browser.protocol", browserProtocolTests),
@@ -201,6 +212,7 @@ runSuites([
   ("github.live", githubLiveTests),
   ("notifications", notificationTests),
   ("notifications.text", notificationTextTests),
+  ("notifications.device", deviceNotificationTextTests),
   ("notifications.banner", bannerPayloadTests),
   ("notifications.state", notificationStateTests),
   ("chrome", chromeTests),

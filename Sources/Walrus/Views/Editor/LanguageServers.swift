@@ -331,7 +331,7 @@ extension AppModel {
   func restoreEditorTabs(_ saved: [UUID: EditorTabs]) {
     // A project missing from a state file that couldn't be read in full may be back next time.
     unrestoredTabs = saved.filter { id, _ in !projects.contains { $0.id == id } }
-    for (id, tabs) in saved where markdownDocks[id] == nil && projects.contains(where: { $0.id == id }) {
+    for (id, tabs) in saved where markdownDocks[id] == nil && localProjects.contains(where: { $0.id == id }) {
       let dock = MarkdownDock()
       let docs = tabs.tabs.map { tab in
         let doc = makeDocument(URL(fileURLWithPath: tab.path), mode: .preview)

@@ -129,6 +129,7 @@ enum SettingsSnapshots: SnapshotArea {
     other.worktreeRoot = "/tmp/worktrees"
     other.terminalUsesGhosttyConfig = true
     other.status.enabled = false
+    other.remoteDevicesEnabled = true
     other.agents.removeAll { UsageMerge.compactWindowAgents.contains($0.id) }
     for (name, config) in [("defaults", plain), ("the other branch of each condition", other)] {
       m.config = config

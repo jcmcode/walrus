@@ -327,10 +327,15 @@ struct IslandView: View {
               .font(Theme.ui(11.5, .semibold))
               .foregroundStyle(IslandPalette.ink)
               .lineLimit(1)
-            Text(row.thread.title)
-              .font(Theme.ui(10))
-              .foregroundStyle(IslandPalette.inkSecondary)
-              .lineLimit(1)
+            HStack(spacing: 5) {
+              if let device = island.model.deviceLabel(row.thread) {
+                DeviceMarkLabel(name: device, size: 10, color: IslandPalette.ink)
+              }
+              Text(row.thread.title)
+                .font(Theme.ui(10))
+                .foregroundStyle(IslandPalette.inkSecondary)
+                .lineLimit(1)
+            }
           }
           Spacer(minLength: 0)
         }
@@ -392,6 +397,9 @@ struct IslandView: View {
             .font(Theme.ui(12, .medium))
             .foregroundStyle(IslandPalette.ink)
             .lineLimit(1)
+          if let device = island.model.deviceLabel(row.thread) {
+            DeviceMarkLabel(name: device, color: IslandPalette.inkSecondary)
+          }
           Spacer(minLength: 4)
           Image(systemName: "arrow.up.right")
             .font(.system(size: 9, weight: .semibold))
@@ -498,7 +506,7 @@ struct IslandView: View {
           .frame(width: 24, height: 24)
           .background(IslandPalette.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
         VStack(alignment: .leading, spacing: 1) {
-          islandRowTitle(row.thread, project: island.model.project(for: row.thread), size: 12)
+          islandRowTitle(row.thread, project: island.model.project(for: row.thread), device: island.model.deviceLabel(row.thread), size: 12)
           HStack(spacing: 5) {
             Circle().fill(IslandPalette.amber).frame(width: 5, height: 5)
             Text(summary)
@@ -631,6 +639,9 @@ struct IslandView: View {
           .font(Theme.ui(12.5, .semibold))
           .foregroundStyle(IslandPalette.ink)
           .lineLimit(1)
+        if let device = island.model.deviceLabel(row.thread) {
+          DeviceMarkLabel(name: device, color: IslandPalette.inkSecondary)
+        }
         Spacer(minLength: 0)
         Button { island.open(row) } label: {
           Image(systemName: "arrow.up.right")
@@ -719,7 +730,7 @@ private struct IslandStandardRowView: View {
               .offset(x: 1, y: 1)
           }
           VStack(alignment: .leading, spacing: 2.5) {
-            islandRowTitle(row.thread, project: island.model.project(for: row.thread), size: 12.5)
+            islandRowTitle(row.thread, project: island.model.project(for: row.thread), device: island.model.deviceLabel(row.thread), size: 12.5)
             HStack(spacing: 5) {
               Text(detail ?? row.phase.label)
                 .lineLimit(1)
@@ -781,9 +792,9 @@ private struct IslandStandardRowView: View {
 
 // MARK: - Supporting Views & Shapes
 
-/// A session row's title with its project after it.
+/// A session row's title with its project after it, and its machine when that isn't this Mac.
 @MainActor
-private func islandRowTitle(_ thread: ThreadInfo, project: Project?, size: CGFloat) -> some View {
+private func islandRowTitle(_ thread: ThreadInfo, project: Project?, device: String?, size: CGFloat) -> some View {
   HStack(spacing: 5) {
     Text(thread.title)
       .font(Theme.ui(size, .semibold))
@@ -795,6 +806,7 @@ private func islandRowTitle(_ thread: ThreadInfo, project: Project?, size: CGFlo
         .foregroundStyle(IslandPalette.inkMuted)
         .lineLimit(1)
     }
+    if let device { DeviceMarkLabel(name: device, color: IslandPalette.inkSecondary) }
   }
 }
 

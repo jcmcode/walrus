@@ -547,7 +547,7 @@ private struct WalrusSubagentNode: View {
     let running = live?.subagents.filter(\.info.isRunning) ?? []
     SubagentNode(
       agent: thread.agent, name: crossSubagentName(thread),
-      caption: agentName + (tools > 0 ? (tools == 1 ? ", 1 tool" : ", \(tools) tools") : ""),
+      caption: agentName + (model.deviceLabel(thread).map { " on \($0)" } ?? "") + (tools > 0 ? (tools == 1 ? ", 1 tool" : ", \(tools) tools") : ""),
       activity: crossSubagentActivityLine(live), phase: phase, last: last,
       hasNested: !children.isEmpty || !running.isEmpty,
       help: "Open this \(agentName) session", open: open
@@ -579,7 +579,7 @@ private struct WalrusSubagentNode: View {
     if live?.isBusy == true { Button("Stop Subagent") { live?.cancel() } }
     Divider()
     Button("Copy Subagent ID") { copySubagentID(thread.id) }
-    if thread.isWorktree {
+    if thread.isWorktree, !model.isRemote(thread) {
       Button("Reveal Worktree in Finder") {
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.effectiveWorktreePath)
       }

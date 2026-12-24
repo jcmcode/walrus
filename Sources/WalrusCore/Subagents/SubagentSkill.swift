@@ -117,9 +117,20 @@ public enum SubagentSkill {
       parts.append(subagentInstructions(
         enabledAgentsSummary: enabledAgentsSummary, nesting: nestingInstructions(meta)))
     }
+    if subagents, meta?["devices"]?.array?.isEmpty == false { parts.append(deviceInstructions) }
     if browser { parts.append(browserInstructions) }
     return parts.isEmpty ? "You are running inside Walrus (`walrus` MCP)." : parts.joined(separator: "\n\n")
   }
+
+  /// Only for a caller whose project has a copy on a device. The skill itself never mentions
+  /// devices: it is installed once for every project, most of which have none.
+  public static let deviceInstructions = """
+    This project also has a copy on another machine. Pass `device` (an id or name from \
+    `list_agents`) to `spawn_agent` for extra compute or for tools installed there, with one of \
+    that device's agents. It works in its own worktree there, without this Mac's services or \
+    ignored files such as `.env`, and can't spawn subagents. Ask it to commit, then call \
+    `finish_agent_worktree` with `action: "merge"` to bring its branch here.
+    """
 
   public static let browserInstructions = """
     You also have a built-in Walrus browser (`browser_*` tools): a private WebKit page the user \

@@ -166,8 +166,8 @@ extension AppModel {
     }
     let agent = agentName(info.agent)
     let summary = NotificationText.permission(
-      agent: agent, permission: prompt, subagent: info.isSubagent,
-      threadCWD: target.cwd, sessionCWD: info.cwd)
+      agent: agent, permission: prompt, subagent: info.isSubagent, device: deviceLabel(info),
+      threadCWD: folder(of: target), sessionCWD: folder(of: info))
     // Buttons only beside a banner that shows the whole command (see `PermissionSummary`),
     // and only where an answer is sure to reach the prompt it was shown for.
     let answerable = summary.complete && session.map(sessionSupportsBannerAnswers) == true ? prompt : nil
@@ -195,12 +195,12 @@ extension AppModel {
   func notifyFinished(_ info: ThreadInfo) {
     let agent = agentName(info.agent)
     let items = existingSession(info.id)?.items ?? []
-    notifyThread(info, kind: .finished, body: NotificationText.finished(agent: agent, items: items))
+    notifyThread(info, kind: .finished, body: NotificationText.finished(agent: agent, device: deviceLabel(info), items: items))
   }
 
   func notifyError(_ info: ThreadInfo, _ message: String) {
     let agent = agentName(info.agent)
-    notifyThread(info, kind: .error, body: NotificationText.error(agent: agent, message: message))
+    notifyThread(info, kind: .error, body: NotificationText.error(agent: agent, device: deviceLabel(info), message: message))
   }
 
   /// The sessions the user is looking at. With the main window holding the keyboard that

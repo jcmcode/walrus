@@ -455,11 +455,15 @@ struct GitGraphView: View {
           notice("Detached HEAD", help: "Commit \(String((g.headHash ?? "HEAD").prefix(7))) is checked out, not a branch")
         }
         if g.workingTreeDirty > 0 {
+          // The chat in front can be on another machine; this is the checkout here.
+          let opens = appModel.offersInspector
           Button { appModel.openInspector(.diff) } label: {
-            notice("\(g.workingTreeDirty) uncommitted", help: "Not in the graph until you commit. Click to see the changes.")
+            notice("\(g.workingTreeDirty) uncommitted",
+              help: "Not in the graph until you commit." + (opens ? " Click to see the changes." : ""))
               .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
+          .disabled(!opens)
         }
       }
       Spacer(minLength: 6)

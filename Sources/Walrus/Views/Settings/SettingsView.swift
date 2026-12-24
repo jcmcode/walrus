@@ -79,6 +79,7 @@ struct SettingsView: View {
     case .notifications: NotificationSettings()
     case .island: IslandSettings()
     case .agents: AgentsSettings()
+    case .devices: DevicesSettings()
     case .subagents: SubagentsSettings()
     case .ramble: RambleSettings()
     case .status: StatusSettingsTab()

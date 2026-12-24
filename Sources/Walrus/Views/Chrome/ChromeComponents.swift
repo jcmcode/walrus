@@ -74,7 +74,7 @@ struct ChromeChip: View {
   let text: String
   let symbol: String
   var mono = false
-  let color: Color
+  var color: Color = Theme.textDim
 
   var body: some View {
     HStack(spacing: 5) {

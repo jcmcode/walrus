@@ -292,6 +292,37 @@ func notificationTextTests(_ t: T) throws {
   t.eq(try JSONDecoder().decode(NotificationFeed.self, from: JSONEncoder().encode(kids)), kids)
 }
 
+/// A banner about an agent on another machine names it, and Allow Once still only sits beside a
+/// banner that shows everything.
+func deviceNotificationTextTests(_ t: T) throws {
+  func summary(_ command: String, on device: String?, subagent: Bool = false, cwd: String = "/srv/app")
+    -> NotificationText.PermissionSummary {
+    let input = try! JSONSerialization.data(withJSONObject: ["command": command, "cwd": cwd])
+    return NotificationText.permission(
+      agent: "Codex",
+      permission: PermissionPrompt(
+        id: "1", tool: ToolInfo(id: "t", title: command, kind: "execute", rawInput: String(decoding: input, as: UTF8.self)), options: []),
+      subagent: subagent, device: device, threadCWD: "/srv/app", sessionCWD: "/srv/app")
+  }
+  t.eq(summary("swift test", on: nil), .init(body: "Codex wants to run: swift test", complete: true))
+  t.eq(summary("swift test", on: "Build box"), .init(body: "Codex on Build box wants to run: swift test", complete: true))
+  t.eq(summary("swift test", on: "Build box", subagent: true).body, "Codex subagent on Build box wants to run: swift test")
+  t.eq(summary("ls", on: "Build box", cwd: "/etc").body, "Codex on Build box wants to run in /etc: ls")
+  // The name takes room from the command, and one that doesn't fit is not approved from a banner.
+  let long = String(repeating: "x", count: NotificationText.bodyLimit - "Codex wants to run: ".count)
+  t.expect(summary(long, on: nil).complete)
+  let cut = summary(long, on: "Build box")
+  t.expect(!cut.complete && cut.body.count == NotificationText.bodyLimit && cut.body.hasPrefix("Codex on Build box wants to run: "), cut.body)
+  // The device's name is free text.
+  t.eq(NotificationText.named("Codex", on: String(repeating: "n", count: 60)).count, "Codex on ".count + NotificationText.maxDeviceName)
+  t.eq(NotificationText.named("Codex", on: "Build\u{202E}\n box"), "Codex on Build box")
+  t.eq(NotificationText.named("Codex", on: "\u{200B}"), "Codex on another device")
+  t.eq(NotificationText.finished(agent: "Codex", device: "Build box", items: []), "Codex on Build box finished")
+  t.eq(NotificationText.error(agent: "Codex", device: "Build box", message: "No space left"), "Codex on Build box error: No space left")
+  t.expect(NotificationText.error(agent: "Codex", device: "Build box", message: String(repeating: "long ", count: 80)).count
+    <= NotificationText.bodyLimit)
+}
+
 func bannerPayloadTests(_ t: T) throws {
   let thread = UUID(), sub = UUID()
   let once = PermissionOption(id: "a1", name: "Allow", kind: "allow_once")

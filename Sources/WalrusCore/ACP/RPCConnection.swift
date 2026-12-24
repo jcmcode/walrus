@@ -38,6 +38,8 @@ public final class RPCConnection: @unchecked Sendable {
   public var onNotification: ((String, JSON) -> Void)?
   /// Called once on `deliveryQueue` after the process exits and stdout drained.
   public var onExit: ((Int32, [String]) -> Void)?
+  /// Each stderr line as it arrives, on `deliveryQueue`.
+  var onStderrLine: ((String) -> Void)?
   /// Every raw message line in either direction (`true` = from agent), for logging.
   public var onTrace: ((Bool, String) -> Void)?
 
@@ -53,6 +55,10 @@ public final class RPCConnection: @unchecked Sendable {
   private var stdoutBuffer = LineBuffer()
   private var headerBuffer = HeaderBuffer()
   private var stderrBuffer = LineBuffer()
+  private var stderrClosed = false
+  /// Wait a moment for the last of stderr at exit. For `ssh`, whose reason is all there; a
+  /// local agent's child can hold stderr open, and its exit shouldn't be reported later for it.
+  var waitsForStderr = false
   /// Our read ends, kept so `finish()` can drop their handlers: a grandchild that inherited
   /// the pipe would otherwise keep them installed (and the descriptors open) until it exits.
   private var readHandles: [FileHandle] = []
@@ -104,6 +110,7 @@ public final class RPCConnection: @unchecked Sendable {
       guard let self else { return }
       if data.isEmpty {
         h.readabilityHandler = nil
+        self.lock.withLock { self.stderrClosed = true }
       } else {
         self.receiveStderr(data)
       }
@@ -194,20 +201,30 @@ public final class RPCConnection: @unchecked Sendable {
     write(line: RPCMessage.response(id: id, result: nil, error: error).line)
   }
 
+  /// A line that isn't JSON-RPC, for `RemoteLink`.
+  func sendControl(_ line: String) { write(line: Data((line + "\n").utf8)) }
+
   /// Stop the process (SIGTERM, then SIGKILL after a grace period).
-  public func terminate() {
-    guard let p = stopWriting(), p.isRunning else { return }
-    DispatchQueue.global().async { Self.stop(p, grace: 2) }
+  public func terminate() { terminate(saying: nil) }
+
+  /// `last` is a final line for `RemoteLink`. It is written in the same step that closes the
+  /// pipe: queued on its own it would find the pipe already given up.
+  func terminate(saying last: String?) {
+    guard let p = stopWriting(saying: last), p.isRunning else { return }
+    DispatchQueue.global().async { Self.stop(p, grace: last == nil ? 2 : 3) }
   }
 
   /// Refuse new requests immediately. Close on the writer so a shutdown during a pipe
   /// write cannot invalidate the FileHandle under Foundation. Stopping the child also
   /// unblocks a write to a full pipe, without making the session actor wait for it.
-  private func stopWriting() -> Process? {
+  private func stopWriting(saying last: String? = nil) -> Process? {
     lock.withLock {
       if let handle = stdin {
         stdin = nil
-        writeQueue.async { try? handle.close() }
+        writeQueue.async {
+          if let last { try? handle.write(contentsOf: Data((last + "\n").utf8)) }
+          try? handle.close()
+        }
       }
       return process
     }
@@ -288,7 +305,11 @@ public final class RPCConnection: @unchecked Sendable {
 
   private func receiveStderr(_ data: Data) {
     lock.withLock {
-      for l in stderrBuffer.feed(data) { stderrRing.append(Self.diagnosticLine(l)) }
+      for l in stderrBuffer.feed(data) {
+        let line = Self.diagnosticLine(l)
+        stderrRing.append(line)
+        if let onStderrLine { deliveryQueue.async { onStderrLine(line) } }
+      }
       if stderrBuffer.pendingCount > Self.maxDiagnosticLine * 4, let partial = stderrBuffer.flush() {
         stderrRing.append(Self.diagnosticLine(partial))
       }
@@ -302,6 +323,12 @@ public final class RPCConnection: @unchecked Sendable {
     DispatchQueue.global().async { [weak self] in
       guard let self, let p = self.lock.withLock({ self.process }) else { return }
       if !Self.waitForExit(p, timeout: 1) { Self.stop(p, grace: 1.5) }
+      // Why it exited is usually its last line on stderr, which may still be on its way.
+      let deadline = Date().addingTimeInterval(0.3)
+      while self.waitsForStderr, !self.lock.withLock({ self.stderrClosed }), Date() < deadline { usleep(5_000) }
+      self.lock.withLock {
+        if let rest = self.stderrBuffer.flush() { self.stderrRing.append(Self.diagnosticLine(rest)) }
+      }
       self.finish()
     }
   }
@@ -324,9 +351,14 @@ public final class RPCConnection: @unchecked Sendable {
 
   /// Synchronously stop the process: close stdin, SIGTERM, wait up to `grace`
   /// seconds, then SIGKILL. Blocks the caller (meant for app termination).
-  public func terminateNow(grace: TimeInterval = 1.5) {
-    guard let p = stopWriting() else { return }
+  public func terminateNow(grace: TimeInterval = 1.5) { terminateNow(grace: grace, saying: nil) }
+
+  /// The process's exit status, or nil if it had to be killed.
+  @discardableResult
+  func terminateNow(grace: TimeInterval, saying last: String?) -> Int32? {
+    guard let p = stopWriting(saying: last) else { return nil }
     Self.stop(p, grace: grace)
+    return !p.isRunning && p.terminationReason == .exit ? p.terminationStatus : nil
   }
 
   private func closedError() -> Failure {
