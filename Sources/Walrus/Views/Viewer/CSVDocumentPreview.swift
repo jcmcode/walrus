@@ -111,8 +111,9 @@ struct CSVDocumentPreview: View {
   private func discuss(_ prompt: String) {
     let prompt = hasUnsavedEdits ? "This selection includes unsaved edits in the CSV preview.\n\n" + prompt : prompt
     // Looked at again: it may have been archived, or its worktree be gone, since.
-    if document != nil { found = documentThread }
-    if let thread = document != nil ? documentThread : thread {
+    let target = document != nil ? documentThread : thread
+    if document != nil { found = target }
+    if let thread = target {
       model.insertCSVSelection(prompt, in: thread.id)
       onDiscuss?(thread.id)
     } else {

@@ -7,14 +7,6 @@ enum FileSearchMode: String, CaseIterable {
   case contents = "Contents"
 }
 
-/// A request to show one line of a file: scroll to it and mark it. A new value (new `id`)
-/// for the same line scrolls again, which is what re-clicking a link should do.
-struct LineJump: Equatable {
-  let id = UUID()
-  let path: String
-  let line: Int
-}
-
 /// A search inside the files of one checkout. As with `FileSearch`, the request travels
 /// with its results so a late answer for another checkout or query is never shown.
 struct ContentSearch: Equatable, Sendable {

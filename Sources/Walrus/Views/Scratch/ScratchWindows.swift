@@ -1,6 +1,7 @@
 import AppKit
 import GhosttyTerminal
 import SwiftUI
+import UniformTypeIdentifiers
 import WalrusCore
 
 // Terminals and editors that aren't threads. They open as panes ("tabs") in the active
@@ -234,12 +235,13 @@ enum ScratchWindows {
     model.refreshStashedTerminals()  // store-only changes (an archived chat's terminals)
   }
 
-  static func chooseFiles(in directory: URL? = nil) -> [URL] {
+  static func chooseFiles(in directory: URL? = nil, contentTypes: [UTType]? = nil) -> [URL] {
     let panel = NSOpenPanel()
     panel.directoryURL = directory
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
     panel.allowsMultipleSelection = true
+    if let contentTypes { panel.allowedContentTypes = contentTypes }
     panel.prompt = "Open"
     return panel.runModal() == .OK ? panel.urls : []
   }
@@ -349,22 +351,23 @@ extension AppModel {
     openScratch(.editor(id: UUID(), path: target.path), title: target.lastPathComponent)
   }
 
+  private func placeScratch(_ id: UUID, terminal: Bool, in project: UUID) {
+    if terminal {
+      dockBesideActive(id, in: project)
+    } else {
+      showMainWindow()
+      selection = id
+    }
+  }
+
   /// Add a scratch pane to the active project's workspace (a window when there's no project).
   /// A terminal splits beside the active pane so the chat you were in stays on screen; a note or
   /// file takes the active pane's place like opening a thread.
   func openScratch(_ item: ScratchItem, title: String) {
     let project = activeProjectID
     ScratchStore.shared.add(ScratchEntry(item: item, projectID: project, title: title, windowed: project == nil))
-    if let project {
-      if item.isTerminal {
-        dockBesideActive(item.id, in: project)
-      } else {
-        showMainWindow()
-        selection = item.id
-      }
-    } else {
-      ScratchWindows.openWindow(for: item)
-    }
+    if let project { placeScratch(item.id, terminal: item.isTerminal, in: project) }
+    else { ScratchWindows.openWindow(for: item) }
   }
 
   /// Bring a terminal or note forward: its window, else its pane (switching project, and
@@ -403,12 +406,10 @@ extension AppModel {
       let command = await Task.detached(priority: .userInitiated) { Tmux.foregroundCommand(name, timeout: 0.5) }.value
       guard ScratchStore.shared.entry(id) != nil else { return }
       guard let command, !Tmux.isShell(command) else { return closeScratch(id) }
-      let alert = NSAlert()
-      alert.alertStyle = .warning
-      alert.messageText = "End the running process “\(command)”?"
-      alert.informativeText = "Closing this terminal ends its shell and everything running in it."
-      alert.addButton(withTitle: "End Terminal")
-      alert.addButton(withTitle: "Cancel")
+      let alert = NSAlert(
+        "End the running process “\(command)”?",
+        "Closing this terminal ends its shell and everything running in it.",
+        buttons: ["End Terminal", "Cancel"])
       if alert.runModal() == .alertFirstButtonReturn { closeScratch(id) }
     }
   }
@@ -463,12 +464,7 @@ extension AppModel {
       }
       ScratchStore.shared.update(id) { $0.projectID = project }
       // A terminal splits beside what's on screen, like a new one; a note takes the pane.
-      if entry.item.isTerminal {
-        self.dockBesideActive(id, in: project)
-      } else {
-        self.showMainWindow()
-        self.selection = id
-      }
+      self.placeScratch(id, terminal: entry.item.isTerminal, in: project)
     }
   }
 }
@@ -669,11 +665,7 @@ struct ScratchBar<Status: View, Controls: View>: View {
 
   private func barButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
     Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 10, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon(symbol, size: 10)
     }
     .buttonStyle(.plain)
     .opacity(hovered || active ? 1 : 0.45)
@@ -793,11 +785,7 @@ private struct ScratchTerminalView: View {
           // Like the terminal panel's bar: hand what the shell printed to the chat it belongs to.
           if owner != nil {
             Button { model.sendTerminalOutput(ofPane: id) } label: {
-              Image(systemName: "text.insert")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(Theme.textMuted)
-                .frame(width: 22, height: 20)
-                .contentShape(Rectangle())
+              paneBarIcon("text.insert", size: 10)
             }
             .buttonStyle(.plain)
             .help("Insert this terminal's recent output into the chat's message")
@@ -1266,7 +1254,7 @@ final class ScratchDocument {
     queuedText.map { !FileTextBuffer.matches(text, $0, csv: isCSV) } ?? isDirty
   }
   private var canSave: Bool { loaded && loadError == nil && !retired }
-  var isMarkdown: Bool { isNote || ["md", "markdown", "mdown", "mkd"].contains(url.pathExtension.lowercased()) }
+  var isMarkdown: Bool { isNote || FileReference.isMarkdown(url.path) }
   var title: String { isNote ? Self.noteTitle(text) : url.lastPathComponent }
 
   /// A note's first non-empty line, without heading marks.
@@ -1515,13 +1503,12 @@ struct ScratchEditorView: View {
     _mode = State(initialValue: path.map(CSVTable.isCSV) == true ? .preview : defaultMode)
   }
 
-  private var isCSV: Bool { CSVTable.isCSV(doc.url.path) }
   private var fileSymbol: String {
-    if isCSV { return "tablecells" }
+    if doc.isCSV { return "tablecells" }
     if doc.isNote { return "note.text" }
     return doc.isMarkdown ? "doc.text" : "chevron.left.forwardslash.chevron.right"
   }
-  private var effectiveMode: EditorMode { doc.isMarkdown || isCSV ? mode : .edit }
+  private var effectiveMode: EditorMode { doc.isMarkdown || doc.isCSV ? mode : .edit }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -1550,19 +1537,19 @@ struct ScratchEditorView: View {
       // Closed, not just hidden or moved: `closed` saves synchronously before tidying up.
       if ScratchStore.shared.entry(id) == nil { doc.closed() } else { doc.save() }
     }
-    .task(id: isCSV ? nil : doc.text) {
-      guard !isCSV, previewText != doc.text else { return }
+    .task(id: doc.isCSV ? nil : doc.text) {
+      guard !doc.isCSV, previewText != doc.text else { return }
       if effectiveMode != .edit { try? await Task.sleep(for: .milliseconds(150)) }
       if !Task.isCancelled { previewText = doc.text }
     }
     .onChange(of: doc.title) { _, t in ScratchStore.shared.update(id) { $0.title = t } }
-    .onChange(of: mode) { _, m in if !isCSV { lastMode = m.rawValue } }
+    .onChange(of: mode) { _, m in if !doc.isCSV { lastMode = m.rawValue } }
     .background {
       if context.takesShortcuts && (context.isWindow || !AppModel.shared.markdownPanelFocused) {
         Group {
           Button("Save") { doc.save() }.keyboardShortcut("s", modifiers: .command)
           Button("Save As") { saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
-          if doc.isMarkdown || isCSV {
+          if doc.isMarkdown || doc.isCSV {
             Button("Toggle Preview") { mode = mode == .edit ? .split : (mode == .split ? .preview : .edit) }
               .keyboardShortcut("p", modifiers: [.command, .shift])
           }
@@ -1584,23 +1571,11 @@ struct ScratchEditorView: View {
   }
 
   @ViewBuilder private var controls: some View {
-    if (doc.isMarkdown || isCSV) && doc.loadError == nil {
-      HStack(spacing: 2) {
-        ForEach(EditorMode.allCases, id: \.self) { m in
-          Button { mode = m } label: {
-            Image(systemName: m.symbol)
-              .font(.system(size: 10, weight: .medium))
-              .foregroundStyle(mode == m ? Theme.text : Theme.textMuted)
-              .frame(width: 22, height: 18)
-              .background(mode == m ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.corner(4)))
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .help(m.help + " (⇧⌘P)")
-        }
-      }
-      .padding(2)
-      .outlined(Theme.bg, radius: Theme.corner(5))
+    if (doc.isMarkdown || doc.isCSV) && doc.loadError == nil {
+      EditorModePicker(
+        modes: EditorMode.allCases, selection: mode, height: 18, iconWidth: 22,
+        symbol: \.symbol, help: { $0.help + " (⇧⌘P)" }
+      ) { mode = $0 }
     }
     Menu {
       Button("Save As…") { saveAs() }
@@ -1611,11 +1586,7 @@ struct ScratchEditorView: View {
         Button("Open in Default App") { NSWorkspace.shared.open(doc.url) }
       }
     } label: {
-      Image(systemName: "ellipsis")
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon("ellipsis")
     }
     .menuStyle(.borderlessButton)
     .menuIndicator(.hidden)
@@ -1625,11 +1596,7 @@ struct ScratchEditorView: View {
 
   @ViewBuilder private var content: some View {
     if let error = doc.loadError {
-      VStack(spacing: 6) {
-        Image(systemName: "exclamationmark.triangle").font(.system(size: 18)).foregroundStyle(Theme.textMuted)
-        Text(error).font(Theme.ui(12.5)).foregroundStyle(Theme.textMuted)
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      DocumentNotice(error)
     } else if !doc.loaded {
       // The file is read off the main thread; typing before it arrives would be overwritten.
       Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1638,12 +1605,12 @@ struct ScratchEditorView: View {
       HSplitView {
         if effectiveMode != .preview {
           PlainTextEditor(paneID: id, text: $doc.text, reloads: doc.reloads, focus: context.takesShortcuts,
-                          csvRevision: isCSV ? doc.textRevision : nil)
+                          csvRevision: doc.isCSV ? doc.textRevision : nil)
             .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
         }
         if effectiveMode != .edit {
           Group {
-            if isCSV {
+            if doc.isCSV {
               let projectID = ScratchStore.shared.entry(id)?.projectID
               CSVDocumentPreview(text: doc.text, revision: doc.textRevision, path: doc.url.path,
                                  project: model.projects.first { $0.id == projectID }, threadID: model.selection,
@@ -1819,6 +1786,45 @@ class ScratchTextView: NSTextView {
     return true
   }
 
+  /// Shared scroll and plain-text flags for both the note editor and `CodeEditorHost`.
+  func configurePlainText(in scroll: NSScrollView) {
+    scroll.hasVerticalScroller = true
+    scroll.drawsBackground = true
+    scroll.scrollerStyle = .overlay
+    scroll.autohidesScrollers = true
+    scroll.documentView = self
+    minSize = .zero
+    maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
+    isVerticallyResizable = true
+    isRichText = false
+    importsGraphics = false
+    allowsUndo = true
+    usesFindBar = true
+    isIncrementalSearchingEnabled = true
+    isAutomaticQuoteSubstitutionEnabled = false
+    isAutomaticDashSubstitutionEnabled = false
+    isAutomaticTextReplacementEnabled = false
+    isAutomaticSpellingCorrectionEnabled = false
+    isContinuousSpellCheckingEnabled = false
+    isAutomaticLinkDetectionEnabled = false
+  }
+
+  /// Colors shared by both editors; returns the active text color.
+  @discardableResult
+  func applyPlainTheme(in scroll: NSScrollView) -> NSColor {
+    let text = NSColor(Theme.text), bg = NSColor(Theme.bg), accent = NSColor(Theme.accent)
+    scroll.backgroundColor = bg
+    backgroundColor = bg
+    insertionPointColor = accent
+    selectedTextAttributes = [.backgroundColor: accent.withAlphaComponent(0.28)]
+    return text
+  }
+
+  func clearUndo() {
+    if let storage = textStorage { undoManager?.removeAllActions(withTarget: storage) }
+    undoManager?.removeAllActions(withTarget: self)
+  }
+
   /// Make the editor of pane `id` in `window` first responder (⌥⌘←/→, a click on its bar).
   /// A one-off walk of the window's views, so no registry has to track editors coming and going.
   @MainActor static func focus(_ id: UUID, in window: NSWindow?) {
@@ -1862,30 +1868,12 @@ struct PlainTextEditor: NSViewRepresentable {
 
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = NSScrollView()
-    scroll.hasVerticalScroller = true
-    scroll.drawsBackground = true
-    scroll.scrollerStyle = .overlay
-    scroll.autohidesScrollers = true
     let tv = ScratchTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
     tv.paneID = paneID
-    tv.minSize = .zero
-    tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-    tv.isVerticallyResizable = true
+    tv.configurePlainText(in: scroll)
     tv.isHorizontallyResizable = false
     tv.autoresizingMask = [.width]
     tv.textContainer?.widthTracksTextView = true
-    scroll.documentView = tv
-    tv.isRichText = false
-    tv.importsGraphics = false
-    tv.allowsUndo = true
-    tv.usesFindBar = true
-    tv.isIncrementalSearchingEnabled = true
-    tv.isAutomaticQuoteSubstitutionEnabled = false
-    tv.isAutomaticDashSubstitutionEnabled = false
-    tv.isAutomaticTextReplacementEnabled = false
-    tv.isAutomaticSpellingCorrectionEnabled = false
-    tv.isContinuousSpellCheckingEnabled = false
-    tv.isAutomaticLinkDetectionEnabled = false
     tv.onZoom = onZoom
     context.coordinator.settings = settings
     context.coordinator.fontName = fontName
@@ -1955,8 +1943,7 @@ struct PlainTextEditor: NSViewRepresentable {
       context.coordinator.restyle(tv)
       let len = (text as NSString).length
       tv.setSelectedRange(NSRange(location: min(selection.location, len), length: 0))
-      if reloaded, let storage = tv.textStorage { tv.undoManager?.removeAllActions(withTarget: storage) }
-      tv.undoManager?.removeAllActions(withTarget: tv)
+      if reloaded { tv.clearUndo() }
     }
     context.coordinator.apply(jump: lineJump, to: tv, follows: followsJumps)
   }
@@ -1994,9 +1981,7 @@ struct PlainTextEditor: NSViewRepresentable {
   }
 
   static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
-    guard let tv = scroll.documentView as? NSTextView else { return }
-    if let storage = tv.textStorage { tv.undoManager?.removeAllActions(withTarget: storage) }
-    tv.undoManager?.removeAllActions(withTarget: tv)
+    (scroll.documentView as? ScratchTextView)?.clearUndo()
   }
 
   /// Changes whenever the colors styled text uses change.
@@ -2005,12 +1990,8 @@ struct PlainTextEditor: NSViewRepresentable {
   /// (Re)apply theme colors; AppKit copies them, so a theme switch needs another pass.
   /// Compares against the color last applied, not `tv.textColor` (the first character's,
   /// which in styled markdown is a heading's accent).
-  private static func applyTheme(_ scroll: NSScrollView, _ tv: NSTextView, _ coordinator: Coordinator) {
-    let text = NSColor(Theme.text), bg = NSColor(Theme.bg), accent = NSColor(Theme.accent)
-    scroll.backgroundColor = bg
-    tv.backgroundColor = bg
-    tv.insertionPointColor = accent
-    tv.selectedTextAttributes = [.backgroundColor: accent.withAlphaComponent(0.28)]
+  private static func applyTheme(_ scroll: NSScrollView, _ tv: ScratchTextView, _ coordinator: Coordinator) {
+    let text = tv.applyPlainTheme(in: scroll)
     guard coordinator.appliedText != text else { return }
     coordinator.appliedText = text
     tv.typingAttributes[.foregroundColor] = text

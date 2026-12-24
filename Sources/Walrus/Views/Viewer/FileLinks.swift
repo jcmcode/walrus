@@ -67,18 +67,19 @@ enum FileLinkRewriter {
     return c.url
   }
 
-  /// The line the reference named (`Foo.swift:120`), carried beside the resolved path.
-  static func line(from url: URL) -> Int? {
+  private static func queryItem(_ name: String, from url: URL) -> String? {
     guard url.scheme == scheme else { return nil }
     return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
-      .first { $0.name == "line" }?.value.flatMap(Int.init)
+      .first { $0.name == name }?.value
+  }
+
+  /// The line the reference named (`Foo.swift:120`), carried beside the resolved path.
+  static func line(from url: URL) -> Int? {
+    queryItem("line", from: url).flatMap(Int.init)
   }
 
   static func absolutePath(from url: URL) -> String? {
-    guard url.scheme == scheme,
-      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
-    else { return nil }
-    return items.first { $0.name == "path" }?.value
+    queryItem("path", from: url)
   }
 
   /// Link verified paths while preserving any explicit markdown link around an image name.

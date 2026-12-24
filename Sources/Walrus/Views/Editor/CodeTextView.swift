@@ -95,13 +95,11 @@ final class CodeTextView: ScratchTextView {
   /// ⌘/ and ⌘[ ⌘] come here before the menu bar; ⌥↑ and ⌥↓ arrive as key presses.
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
     guard window?.firstResponder === self, event.type == .keyDown else { return super.performKeyEquivalent(with: event) }
-    if event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .control],
-      event.charactersIgnoringModifiers == "j"
-    {
+    let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+    if flags == [.command, .control], event.charactersIgnoringModifiers == "j" {
       host?.goToDefinition()
       return true
     }
-    let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
     if flags == [.command, .option], event.charactersIgnoringModifiers == "f" {
       host?.findAndReplace()
       return true
@@ -130,9 +128,7 @@ final class CodeTextView: ScratchTextView {
     if flags == .control, event.charactersIgnoringModifiers == "g" { return host?.onGoToLine?() ?? () }
     if flags == [.shift, .option], event.charactersIgnoringModifiers?.lowercased() == "f" { return host?.format() ?? () }
     if flags == .control, event.charactersIgnoringModifiers == "-" { return host?.goBack() ?? () }
-    if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .option, !hasMarkedText(),
-      event.keyCode == 126 || event.keyCode == 125
-    {
+    if flags == .option, !hasMarkedText(), event.keyCode == 126 || event.keyCode == 125 {
       return apply(CodeEditing.moveLines(in: ns, selection: selectedRange(), up: event.keyCode == 126))
     }
     super.keyDown(with: event)
@@ -354,7 +350,6 @@ final class CodeRuler: NSRulerView {
     let chars = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
     let first = index.line(at: min(chars.location, index.length)), last = index.line(at: min(NSMaxRange(chars), index.length))
     let caret = text.selectedRange().length > 0 || text.caretLine != nil ? index.lines(in: text.selectedRange()) : 0...0
-    let changes = text.changes
     let row = layout.defaultLineHeight(for: textFont) * lineHeight
     for line in first...max(first, last) {
       guard let box = text.lineFragments(index.range(ofLines: line...line), index: index) else { continue }
@@ -369,9 +364,7 @@ final class CodeRuler: NSRulerView {
         // Level with the first row's text when the line wraps.
         label.draw(at: NSPoint(x: bounds.width - size.width - 12, y: y + (row - size.height) / 2 + 1), withAttributes: attributes)
       }
-      guard let change = changes.first(where: {
-        $0.kind == .deleted ? $0.line(of: index.count) == line : $0.new.contains(line - 1)
-      }) else { continue }
+      guard let change = host.change(at: line) else { continue }
       let x = bounds.width - Self.markWidth - 2
       switch change.kind {
       case .added, .modified:

@@ -304,15 +304,10 @@ extension AppModel {
     return dock
   }
 
-  /// The workspace (not GitHub, a graph or a board) shows the panel.
-  private func revealWorkspace() {
-    leaveBoards()
-  }
-
   private func present(_ dock: MarkdownDock, focus: Bool = true) {
     columnPeek = false
     terminalFilled = false
-    revealWorkspace()
+    leaveBoards()
     if focus { dock.takeKeyboard() }
     guard !dock.visible else { return }
     withAnimation(Self.markdownAnimation) { dock.visible = true }
@@ -383,15 +378,8 @@ extension AppModel {
 
   /// A user-picked document may live outside the checkout.
   func choosePanelDocuments(contentTypes: [UTType] = MarkdownPanelActions.contentTypes) {
-    let panel = NSOpenPanel()
-    panel.directoryURL = (activeProject ?? newThreadTarget).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
-    panel.canChooseFiles = true
-    panel.canChooseDirectories = false
-    panel.allowsMultipleSelection = true
-    panel.allowedContentTypes = contentTypes
-    panel.prompt = "Open"
-    guard panel.runModal() == .OK else { return }
-    for url in panel.urls { openPanelDocument(url.path) }
+    let folder = (activeProject ?? newThreadTarget).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
+    for url in ScratchWindows.chooseFiles(in: folder, contentTypes: contentTypes) { openPanelDocument(url.path) }
   }
 
   /// ⇧⌘M: from the agents to the code and back.
@@ -589,9 +577,6 @@ extension AppModel {
   /// Drop what is remembered for checkouts no thread or project has any more, and for `removed`,
   /// a worktree that was just taken off disk. One still on screen goes with its next cleanup.
   func forgetCheckouts(removed: String? = nil) {
-    if let removed {
-      for dock in markdownDocks.values where dock.checkout == removed { dock.checkout = nil }
-    }
     let known = Set(threads.map(\.cwd) + projects.map(\.path) + markdownDocks.values.flatMap(\.visitedCheckouts))
     func gone(_ cwd: String) -> Bool {
       !known.contains(cwd) || removed.map { cwd == $0 || cwd.hasPrefix($0 + "/") } == true
@@ -723,13 +708,10 @@ extension AppModel {
 
   /// "Save changes?" as a sheet on the main window. `done(true)` once saved or discarded.
   private func confirmDiscard(_ doc: MarkdownDocument, done: @escaping (Bool) -> Void) {
-    let alert = NSAlert()
-    alert.messageText = "Save changes to \(doc.title)?"
-    alert.informativeText = "Your changes will be lost if you don't save them."
-    alert.addButton(withTitle: doc.isUntitled ? "Save…" : "Save")
-    alert.addButton(withTitle: "Cancel")
-    let discard = alert.addButton(withTitle: "Don't Save")
-    discard.hasDestructiveAction = true
+    let alert = NSAlert(
+      "Save changes to \(doc.title)?",
+      "Your changes will be lost if you don't save them.",
+      buttons: [doc.isUntitled ? "Save…" : "Save", "Cancel", "Don't Save"], destructive: 2)
     let window = mainWindow
     alert.run(on: window) { response in
       switch response {
@@ -746,33 +728,35 @@ extension AppModel {
   func confirmUnsavedMarkdownBeforeQuit() -> Bool {
     let dirty = markdownDocks.values.flatMap { $0.docs.filter(\.isDirty) }
     guard !dirty.isEmpty else { return true }
-    let alert = NSAlert()
-    alert.messageText = dirty.count == 1
-      ? "Save changes to \(dirty[0].title) before quitting?"
-      : "\(dirty.count) documents have unsaved changes"
-    alert.informativeText = "Your changes will be lost if you don't save them."
-    alert.addButton(withTitle: "Save")
-    alert.addButton(withTitle: "Cancel")
-    let discard = alert.addButton(withTitle: "Don't Save")
-    discard.hasDestructiveAction = true
+    let alert = NSAlert(
+      dirty.count == 1
+        ? "Save changes to \(dirty[0].title) before quitting?"
+        : "\(dirty.count) documents have unsaved changes",
+      "Your changes will be lost if you don't save them.",
+      buttons: ["Save", "Cancel", "Don't Save"], destructive: 2)
     switch alert.runModal() {
     case .alertFirstButtonReturn:
-      for doc in dirty {
-        var saved = false
-        // No window: the panel runs modally, so `done` is called before this returns.
-        MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
-        if !saved {
-          reveal(doc)
-          return false
-        }
-      }
-      return true
+      return saveDirty(dirty)
     case .alertThirdButtonReturn:
       return true
     default:
       if let first = dirty.first { reveal(first) }
       return false
     }
+  }
+
+  /// Saves `dirty` synchronously with no window (the panel runs modally). Reveals the first
+  /// document that fails or is cancelled and returns false.
+  private func saveDirty(_ dirty: [MarkdownDocument]) -> Bool {
+    for doc in dirty {
+      var saved = false
+      MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
+      if !saved {
+        reveal(doc)
+        return false
+      }
+    }
+    return true
   }
 
   /// Show the panel (and project) holding `doc`.
@@ -791,24 +775,13 @@ extension AppModel {
     guard let dock = markdownDocks[project] else { return true }
     let dirty = dock.docs.filter(\.isDirty)
     if !dirty.isEmpty {
-      let alert = NSAlert()
-      alert.messageText = dirty.count == 1
-        ? "Save changes to \(dirty[0].title)?"
-        : "Save changes to \(dirty.count) documents?"
-      alert.informativeText = "They were open in the document panel of the project you're removing."
-      alert.addButton(withTitle: "Save")
-      let discard = alert.addButton(withTitle: "Don't Save")
-      discard.hasDestructiveAction = true
-      if alert.runModal() == .alertFirstButtonReturn {
-        for doc in dirty {
-          var saved = false
-          MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
-          if !saved {
-            reveal(doc)
-            return false
-          }
-        }
-      }
+      let alert = NSAlert(
+        dirty.count == 1
+          ? "Save changes to \(dirty[0].title)?"
+          : "Save changes to \(dirty.count) documents?",
+        "They were open in the document panel of the project you're removing.",
+        buttons: ["Save", "Don't Save"], destructive: 1)
+      if alert.runModal() == .alertFirstButtonReturn, !saveDirty(dirty) { return false }
     }
     markdownDocks[project] = nil
     for doc in dock.docs { doc.close() }

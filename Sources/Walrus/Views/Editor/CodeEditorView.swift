@@ -228,28 +228,10 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   }
 
   private func configure() {
-    scroll.hasVerticalScroller = true
-    scroll.scrollerStyle = .overlay
-    scroll.autohidesScrollers = true
-    scroll.drawsBackground = true
-    scroll.documentView = text
+    text.configurePlainText(in: scroll)
     scroll.onTile = { [weak self] in self?.ask.placeSoon() }
-    text.minSize = .zero
-    text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
-    text.isVerticallyResizable = true
     text.textContainerInset = NSSize(width: 4, height: 8)
     text.onZoom = { [weak self] in self?.doc?.editorActions?.zoom($0) }
-    text.isRichText = false
-    text.importsGraphics = false
-    text.allowsUndo = true
-    text.usesFindBar = true
-    text.isIncrementalSearchingEnabled = true
-    text.isAutomaticQuoteSubstitutionEnabled = false
-    text.isAutomaticDashSubstitutionEnabled = false
-    text.isAutomaticTextReplacementEnabled = false
-    text.isAutomaticSpellingCorrectionEnabled = false
-    text.isContinuousSpellCheckingEnabled = false
-    text.isAutomaticLinkDetectionEnabled = false
     text.isAutomaticTextCompletionEnabled = false
     text.smartInsertDeleteEnabled = false
     ruler.host = self
@@ -283,10 +265,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   func move(into container: NSView) {
     completion.dismiss()
     let left = scroll.isAtLeft
-    scroll.removeFromSuperview()
-    scroll.frame = container.bounds
-    scroll.autoresizingMask = [.width, .height]
-    container.addSubview(scroll)
+    container.fill(with: scroll)
     ask.move(into: container)
     if left { scroll.scrollToLeft() }
   }
@@ -378,6 +357,24 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     return true
   }
 
+  /// The minimal range in `old` and matching slice of `next` that differ, kept off
+  /// UTF-16 surrogate pair boundaries.
+  static func changedRange(from old: NSString, to next: NSString) -> (range: NSRange, replacement: String) {
+    let common = min(old.length, next.length)
+    var start = 0
+    while start < common, old.character(at: start) == next.character(at: start) { start += 1 }
+    // Not between the halves of a character outside the basic plane.
+    if start > 0, UTF16.isLeadSurrogate(old.character(at: start - 1)) { start -= 1 }
+    var tail = 0
+    while tail < common - start, old.character(at: old.length - 1 - tail) == next.character(at: next.length - 1 - tail) {
+      tail += 1
+    }
+    if tail > 0, UTF16.isTrailSurrogate(next.character(at: next.length - tail)) { tail -= 1 }
+    let range = NSRange(location: start, length: old.length - start - tail)
+    let replacement = next.substring(with: NSRange(location: start, length: next.length - start - tail))
+    return (range, replacement)
+  }
+
   /// Replaces only what differs, so when an agent rewrites part of a file the user is
   /// reading, the caret and the scroll position stay where they were.
   private func install(_ new: String, revision: Int) {
@@ -388,23 +385,10 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
       view.hover.close()
     }
     shared.revision = revision
-    let old = text.string as NSString, next = new as NSString
-    var start = 0
-    let common = min(old.length, next.length)
-    if !first {
-      while start < common, old.character(at: start) == next.character(at: start) { start += 1 }
-      // Not between the halves of a character outside the basic plane.
-      if start > 0, UTF16.isLeadSurrogate(old.character(at: start - 1)) { start -= 1 }
-    }
-    var tail = 0
-    if !first {
-      while tail < common - start, old.character(at: old.length - 1 - tail) == next.character(at: next.length - 1 - tail) {
-        tail += 1
-      }
-      if tail > 0, UTF16.isTrailSurrogate(next.character(at: next.length - tail)) { tail -= 1 }
-    }
-    let range = NSRange(location: start, length: old.length - start - tail)
-    let replacement = next.substring(with: NSRange(location: start, length: next.length - start - tail))
+    let old = text.string as NSString
+    let (range, replacement) = first
+      ? (NSRange(location: 0, length: old.length), new)
+      : Self.changedRange(from: old, to: new as NSString)
     let places = views.map { (selection: $0.text.selectedRange(), origin: $0.scroll.contentView.bounds.origin) }
     shared.storage.replaceCharacters(
       in: range, with: NSAttributedString(string: replacement, attributes: text.typingAttributes))
@@ -541,10 +525,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     text.marksCaretLine = settings.highlightsLine
     text.unit = settings.unit(detected: shared.detectedUnit)
     text.tabWidth = settings.tabWidth
-    scroll.backgroundColor = NSColor(Theme.bg)
-    text.backgroundColor = NSColor(Theme.bg)
-    text.insertionPointColor = NSColor(Theme.accent)
-    text.selectedTextAttributes = [.backgroundColor: NSColor(Theme.accent).withAlphaComponent(0.28)]
+    text.applyPlainTheme(in: scroll)
     // A little smaller than the code, as it always was beside the default size.
     ruler.font = NSFont.monospacedDigitSystemFont(ofSize: max(8, settings.fontSize - 2), weight: .regular)
     ruler.showsNumbers = settings.lineNumbers
