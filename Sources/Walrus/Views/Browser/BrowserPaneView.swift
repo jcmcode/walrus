@@ -458,7 +458,7 @@ private struct TakeOverButton: View {
 
 /// The list the status line opens at the bottom of the pane.
 enum BrowserDrawer {
-  case console
+  case console, activity
 }
 
 private struct BrowserDrawerView: View {
@@ -470,6 +470,7 @@ private struct BrowserDrawerView: View {
     Group {
       switch drawer {
       case .console: BrowserConsoleList(page: page, close: close)
+      case .activity: BrowserActivityList(page: page, close: close)
       }
     }
     .frame(height: 170)
@@ -553,6 +554,48 @@ private struct BrowserConsoleList: View {
   }
 }
 
+/// What the agent did in this browser lately, and whether it worked.
+private struct BrowserActivityList: View {
+  @Environment(AppModel.self) private var model
+  let page: BrowserPage
+  let close: () -> Void
+
+  var body: some View {
+    VStack(spacing: 0) {
+      BrowserDrawerHeader(close: close) {
+        Text("Recent actions by \(model.config.agent(page.thread.agent)?.name ?? page.thread.agent)")
+          .font(Theme.ui(11, .medium)).foregroundStyle(Theme.textDim).lineLimit(1)
+      } actions: {
+      }
+      ScrollView {
+        LazyVStack(spacing: 0) {
+          ForEach(page.activityLog.entries) { entry in
+            BrowserDrawerRow(date: entry.date, text: Self.text(entry)) {
+              switch entry.state {
+              case .running: Circle().fill(Theme.accent).frame(width: 6, height: 6).frame(width: 12).accessibilityLabel("Running")
+              case .done: mark("checkmark", Theme.textFaint, "Done")
+              case .failed: mark("xmark", Theme.red, "Failed")
+              }
+            }
+          }
+        }
+        .padding(.vertical, 3)
+      }
+      .defaultScrollAnchor(.bottom)
+    }
+  }
+
+  private func mark(_ symbol: String, _ color: Color, _ label: String) -> some View {
+    Image(systemName: symbol).font(.system(size: 8.5, weight: .bold)).foregroundStyle(color).frame(width: 12)
+      .accessibilityLabel(label)
+  }
+
+  private static func text(_ entry: BrowserActivity) -> String {
+    if case .failed(let reason) = entry.state { return "\(entry.text): \(reason)" }
+    return entry.text
+  }
+}
+
 private struct BrowserDrawerRow<Mark: View>: View {
   let date: Date
   let text: String
@@ -590,30 +633,12 @@ private struct BrowserStatusLine: View {
     let errors = page.logLines(.errors)
     let messages = errors.isEmpty ? page.logLines(.all).count : 0
     HStack(spacing: 6) {
-      if page.takeOverPending {
-        ProgressView().controlSize(.mini).scaleEffect(0.7)
-        Text("Taking over once \(agentName) finishes \(page.activity?.text.lowercased() ?? "its current action")…")
-          .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.tail)
-      } else if page.isPicking {
-        Image(systemName: "cursorarrow.rays").font(.system(size: 9)).foregroundStyle(Theme.accent)
-        Text(page.pickTarget?.description ?? "Click an element to add it to the message. Esc cancels.")
-          .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.tail)
-      } else if page.userInControl {
-        Image(systemName: "hand.raised.fill").font(.system(size: 9)).foregroundStyle(Theme.accent)
-        Text("You're driving. The agent's actions are paused until you hand it back.")
-          .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1)
-      } else if let activity = page.activity {
-        Circle()
-          .fill(activity.failed ? Theme.red : page.busy ? Theme.accent : Theme.textFaint)
-          .frame(width: 6, height: 6)
-          .opacity(page.busy ? 1 : 0.8)
-        Text(agentName + ": " + activity.text + (activity.failed ? " (failed)" : ""))
-          .font(Theme.ui(11)).foregroundStyle(page.busy ? Theme.text : Theme.textMuted)
-          .lineLimit(1).truncationMode(.tail)
+      if page.activityLog.entries.isEmpty || page.isPicking {
+        doing
       } else {
-        Text((model.config.browserEnabled ? "\(agentName) can drive this browser too." : "Agents' browser tools are off in Settings.")
-          + (page.allowExternal ? "" : " Only local addresses open."))
-          .font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
+        Button { drawer = drawer == .activity ? nil : .activity } label: { doing.contentShape(Rectangle()) }
+          .buttonStyle(.plain)
+          .help(drawer == .activity ? "Hide recent actions" : "Show recent actions")
       }
       Spacer(minLength: 6)
       if !errors.isEmpty {
@@ -645,6 +670,36 @@ private struct BrowserStatusLine: View {
     .padding(.horizontal, 10)
     .frame(height: 24)
     .background(page.userInControl ? Theme.accent.opacity(0.12) : Theme.sidebar)
+  }
+
+  @ViewBuilder private var doing: some View {
+    HStack(spacing: 6) {
+      if page.takeOverPending {
+        ProgressView().controlSize(.mini).scaleEffect(0.7)
+        Text("Taking over once \(agentName) finishes \(page.activity?.text.lowercased() ?? "its current action")…")
+          .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.tail)
+      } else if page.isPicking {
+        Image(systemName: "cursorarrow.rays").font(.system(size: 9)).foregroundStyle(Theme.accent)
+        Text(page.pickTarget?.description ?? "Click an element to add it to the message. Esc cancels.")
+          .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.tail)
+      } else if page.userInControl {
+        Image(systemName: "hand.raised.fill").font(.system(size: 9)).foregroundStyle(Theme.accent)
+        Text("You're driving. The agent's actions are paused until you hand it back.")
+          .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1)
+      } else if let activity = page.activity {
+        Circle()
+          .fill(activity.failed ? Theme.red : page.busy ? Theme.accent : Theme.textFaint)
+          .frame(width: 6, height: 6)
+          .opacity(page.busy ? 1 : 0.8)
+        Text(agentName + ": " + activity.text + (activity.failed ? " (failed)" : ""))
+          .font(Theme.ui(11)).foregroundStyle(page.busy ? Theme.text : Theme.textMuted)
+          .lineLimit(1).truncationMode(.tail)
+      } else {
+        Text((model.config.browserEnabled ? "\(agentName) can drive this browser too." : "Agents' browser tools are off in Settings.")
+          + (page.allowExternal ? "" : " Only local addresses open."))
+          .font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
+      }
+    }
   }
 
   private var agentName: String { model.config.agent(page.thread.agent)?.name ?? page.thread.agent }

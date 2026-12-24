@@ -180,6 +180,7 @@ runSuites([
   ("browser.picked-element", browserPickedElementTests),
   ("browser.log", browserLogTests),
   ("browser.local-servers", localServerTests),
+  ("browser.activity", browserActivityTests),
   ("browser.older-builds", browserOlderBuildTests),
   ("browser.config", browserConfigTests),
   ("browser.relay", browserRelayTests),

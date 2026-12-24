@@ -3,13 +3,6 @@ import Observation
 import WalrusCore
 import WebKit
 
-/// What the agent did last, for the pane's activity line.
-public struct BrowserActivity: Equatable, Sendable {
-  public var text: String
-  public var date = Date()
-  public var failed = false
-}
-
 /// Viewport coordinates from the action itself let the pane mark its target even if the
 /// event handler immediately changes the DOM.
 public enum BrowserActionHighlight: Equatable {
@@ -46,7 +39,9 @@ public final class BrowserPage {
     // While an action runs, `run` does this once it ends instead (the pane holds input till then).
     didSet { if userInControl && !oldValue && !busy { endAgentScripts() } }
   }
-  public private(set) var activity: BrowserActivity?
+  /// What the agent did here lately.
+  public private(set) var activityLog = BrowserActivityLog()
+  public var activity: BrowserActivity? { activityLog.entries.last }
   public private(set) var actionHighlight: BrowserActionHighlight?
   @ObservationIgnored private var highlightExpiry: Task<Void, Never>?
   /// An agent call is running on this page.
@@ -339,7 +334,7 @@ public final class BrowserPage {
         self.userDialog = nil
         dismiss()
       }
-      self.activity = BrowserActivity(text: command.activity)
+      let activity = self.activityLog.start(command.activity)
       self.busy = true
       self.busyObserving = command.isObserving
       defer { self.busy = false }
@@ -356,7 +351,7 @@ public final class BrowserPage {
       if self.closed { return .error("The browser was closed.") }
       // The user took over while this call ran: now that it's done, nothing it started may go on.
       if self.userInControl { self.endAgentScripts() }
-      if reply.isError { self.activity = BrowserActivity(text: command.activity, failed: true) }
+      self.activityLog.finish(activity, reply)
       return reply
     }
     queueTail = task
@@ -743,7 +738,8 @@ public final class BrowserPage {
 
   /// Design snapshots show a page mid-action without an agent.
   package func stageForSnapshot(activity text: String, busy: Bool) {
-    activity = BrowserActivity(text: text)
+    let id = activityLog.start(text)
+    if !busy { activityLog.finish(id, BrowserReply(text: "")) }
     self.busy = busy
   }
 

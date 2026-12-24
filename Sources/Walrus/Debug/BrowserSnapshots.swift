@@ -87,6 +87,22 @@ enum BrowserSnapshots: SnapshotArea {
       BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false), drawer: .console)
     }
 
+    // What the agent did, a failure included.
+    var missed: BrowserReply?
+    Task {
+      missed = await m.browsers.perform(BrowserRequest(
+        thread: thread, command: .click(target: BrowserTarget(selector: "#pay", element: "Pay button"), double: false), allowExternal: false))
+    }
+    Snapshots.wait(upTo: 10, step: 0.01) { missed != nil }
+    _ = perform(.snapshot(target: nil), for: thread)
+    if !page.activityLog.entries.contains(where: \.failed) || page.activity?.state != .done {
+      print("FAIL snapshot browser: a failed action and the one after it should be listed")
+      Snapshots.record("browser activity list")
+    }
+    renderer.shot("browser-pane-activity", CGSize(width: 760, height: 560), settle: 0.3) {
+      BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false), drawer: .activity)
+    }
+
     // The empty address field, with what is listening on this Mac.
     let blank = BrowserPage(thread: thread)
     renderer.shot("browser-pane-servers", CGSize(width: 760, height: 400), settle: 0.3) {

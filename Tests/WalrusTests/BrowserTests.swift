@@ -650,6 +650,28 @@ func browserLogTests(_ t: T) throws {
   t.expect(ComposerSnippet.browserLog([], filter: .all, url: nil) == nil)
 }
 
+func browserActivityTests(_ t: T) throws {
+  var log = BrowserActivityLog()
+  let first = log.start("Opening localhost:3000")
+  t.eq(log.entries.map(\.state), [.running])
+  let second = log.start("Clicking Save")
+  log.finish(second, .error("button \"Save\" is covered by dialog.\nPage: Home"))
+  log.finish(first, BrowserReply(text: "Page: Home"))
+  // Each action keeps its own result, and a failure says why in one line.
+  t.eq(log.entries.map(\.text), ["Opening localhost:3000", "Clicking Save"])
+  t.eq(log.entries.map(\.state), [.done, .failed("button \"Save\" is covered by dialog.")])
+  t.eq(log.entries.map(\.failed), [false, true])
+
+  // Capped, newest kept; finishing one that was dropped changes nothing.
+  for i in 0..<(BrowserActivityLog.limit * 2) { _ = log.start("Action \(i)") }
+  t.eq(log.entries.count, BrowserActivityLog.limit)
+  t.eq(log.entries.last?.text, "Action \(BrowserActivityLog.limit * 2 - 1)")
+  let before = log
+  log.finish(first, .error("late"))
+  t.expect(log == before)
+  t.eq(Set(log.entries.map(\.id)).count, log.entries.count)
+}
+
 func localServerTests(_ t: T) throws {
   let fm = FileManager.default
   let dir = fm.temporaryDirectory.appendingPathComponent("walrus-servers-\(UUID().uuidString)")
