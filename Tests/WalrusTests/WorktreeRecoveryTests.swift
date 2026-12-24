@@ -231,6 +231,66 @@ func interruptedRemovalTests(_ t: T) throws {
   }
 }
 
+/// What the user or Git can change between an interrupted removal and its recovery.
+func rollbackConflictTests(_ t: T) throws {
+  let fm = FileManager.default
+  func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
+  func recover(_ repo: String) -> [Git.RemovalNotice] { Git.recoverWorktreeRemovals(projects: [repo]) }
+  func holders(_ repo: String) -> Int { Git.worktrees(repo).filter { $0.branch == "topic" }.count }
+
+  // The branch opened in another worktree, or in the main folder, while Git had forgotten this one.
+  for main in [false, true] {
+    try interrupted(.unregistered) { repo, path, parked, _ in
+      if main { try git(repo, ["switch", "-q", "topic"]) }
+      else { try git(repo, ["worktree", "add", "-q", repo + ".elsewhere", "topic"]) }
+      defer { try? fm.removeItem(atPath: repo + ".elsewhere") }
+      for _ in 0..<2 {
+        let notices = recover(repo)
+        t.expect(notices.contains { $0.reveal == parked && $0.message.contains("checked out at") }, "\(notices)")
+        t.eq(holders(repo), 1)
+        t.eq(read(parked + "/.env"), "local")
+      }
+      // It comes back by itself once the branch is free.
+      if main { try git(repo, ["switch", "-q", "main"]) } else { try git(repo, ["worktree", "remove", repo + ".elsewhere"]) }
+      _ = recover(repo)
+      t.eq(holders(repo), 1)
+      t.eq(read(path + "/.env"), "local")
+      t.eq(rev(path, ["show", ":readme"]), "staged")
+    }
+  }
+  // Commits made meanwhile would show up as staged deletions in the old checkout.
+  try interrupted(.unregistered) { repo, path, parked, _ in
+    let other = repo + ".elsewhere"
+    defer { try? fm.removeItem(atPath: other) }
+    try git(repo, ["worktree", "add", "-q", other, "topic"])
+    write(other, "new.txt", "new")
+    try git(other, ["add", "new.txt"])
+    try git(other, ["commit", "-qm", "new"])
+    try git(repo, ["worktree", "remove", other])
+    for _ in 0..<2 {
+      t.expect(recover(repo).contains { $0.reveal == parked && $0.message.contains("has changed") })
+      t.expect(!fm.fileExists(atPath: path) && read(parked + "/readme") == "edited")
+    }
+    // The chat isn't stuck: the branch comes back as it is now, with the old work on its own branch.
+    let result = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
+    t.eq(result.recoveryBranch, "walrus-wt-delete-1")
+    t.eq(read(path + "/new.txt"), "new")
+    t.eq(rev(path, ["status", "--porcelain"]), "")
+  }
+  // The path was used and removed again. Its notes belong to the newer checkout.
+  try interrupted(.unregistered) { repo, path, parked, _ in
+    try git(repo, ["worktree", "add", "-q", path, "topic"])
+    t.expect(recover(repo).contains { $0.reveal == parked })
+    write(path, "readme", "newer")
+    _ = try Git.removeWorktreeKeepingThreads(path: path).get()
+    t.expect(recover(repo).contains { $0.reveal == parked })
+    t.expect(!fm.fileExists(atPath: path))
+    t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges)
+    t.eq(read(path + "/readme"), "newer")
+    t.eq(read(parked + "/readme"), "edited")
+  }
+}
+
 /// Rollback drops the notes that say a subagent's checkout was removed. The one the user
 /// put in its place must not pass for the subagent's afterwards.
 func rollbackReplacementTests(_ t: T) throws {

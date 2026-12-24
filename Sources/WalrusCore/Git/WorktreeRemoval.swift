@@ -231,8 +231,24 @@ extension Git {
       }
     }
 
+    /// Notes belong to whoever removed a checkout at the path last. Recovery branch numbers
+    /// are never reused, and a clean checkout at the same commit has nothing else to tell apart.
+    private func notes() -> (exist: Bool, ours: Bool) {
+      for base in removedWorktreeRefBases(path) {
+        guard let head = commitID(main, base + "/head") else { continue }
+        let recovery = output(g(main, ["symbolic-ref", "--quiet", "--no-recurse", base + "/recovery"])).flatMap(recoveryBranch(fromNote:))
+        return (true, head == savedHead && recovery == branch)
+      }
+      return (false, false)
+    }
+
     mutating func dropNotes() throws(GitError) {
       guard wroteNotes else { return }
+      if separate == true, case let notes = notes(), notes.exist, !notes.ours {
+        wroteNotes = false
+        try record()
+        return
+      }
       guard let dir = output(g(main, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
         commonID.matches(dir), forgetRemovedWorktree(repo: main, refBases: removedWorktreeRefBases(path))
       else { throw GitError("Cannot clear the saved checkout notes in \(main). Check Git permissions and free space.") }
@@ -265,14 +281,7 @@ extension Git {
     private mutating func rebuildRegistration() throws(GitError) {
       guard rootID.matches(parked), let savedHead, let savedIndex, let backlink, !entryExists(admin),
         !entryExists(registration), !entryExists(path) else { throw GitError("Cannot verify the missing Git registration.") }
-      var head = savedHead
-      if let savedBranch {
-        guard commitID(main, "refs/heads/" + savedBranch) == savedHead,
-          !worktrees(main).contains(where: { $0.branch == savedBranch }) else {
-          throw GitError("The branch \(savedBranch) changed or is checked out elsewhere.")
-        }
-        head = "ref: refs/heads/" + savedBranch
-      }
+      let head = savedBranch.map { "ref: refs/heads/" + $0 } ?? savedHead
       let temp = common + "/walrus-removing-" + UUID().uuidString
       guard mkdir(temp, 0o700) == 0 else { throw removalError("Cannot prepare a registration at \(temp)") }
       do {
@@ -311,6 +320,23 @@ extension Git {
       }
     }
 
+    /// Git let go of the branch when its registration moved, so anyone can have used it since.
+    /// The old index over new commits would read as edits that undo them.
+    private mutating func checkBranch() throws(GitError) {
+      guard let savedHead else { throw GitError("This older record doesn’t say which commit was checked out. The checkout stays at \(parked).") }
+      guard let savedBranch else { return }
+      let trees = worktrees(main)
+      guard !trees.isEmpty else { throw GitError("Cannot read the worktrees of \(main).") }
+      if let other = trees.first(where: { $0.branch == savedBranch }) {
+        throw GitError("The branch \(savedBranch) is checked out at \(other.path). Switch that folder to another branch to restore this checkout. Its files stay at \(parked).")
+      }
+      guard commitID(main, "refs/heads/" + savedBranch) == savedHead else {
+        // It may never fit again. Free the path, so its chat can get a checkout of the new commits.
+        try separateRecord()
+        throw GitError("The branch \(savedBranch) has changed since. The old checkout stays at \(parked).")
+      }
+    }
+
     /// The path has another checkout. Mark it before its notes go: without them it could
     /// pass for an old subagent's, and be deleted with that chat.
     private mutating func yieldPath() throws(GitError) {
@@ -336,6 +362,10 @@ extension Git {
         try separateRecord()
         throw GitError("A different checkout now occupies \(path). Move it with Git before restoring the old one.")
       }
+      if separate == true, case let notes = notes(), notes.exist, !notes.ours {
+        throw GitError("A newer checkout was removed from \(path) and can be recreated there. The old one stays at \(parked).")
+      }
+      if !adminID.matches(admin) { try checkBranch() }
       let container = (admin as NSString).deletingLastPathComponent
       if !entryExists(container) && mkdir(container, 0o755) != 0 && errno != EEXIST {
         throw removalError("Cannot create \(container)")
