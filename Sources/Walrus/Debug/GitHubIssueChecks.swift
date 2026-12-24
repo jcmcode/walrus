@@ -57,6 +57,14 @@ enum GitHubIssueChecks {
     expect(kept?.absorb(GitHubIssueDraft(editing.latest!)) == [.title], "closing the sheet settled a clash")
     model.githubIssueDrafts.set(nil, project.id, issue: issue.number)
 
+    // Opening a draft with labels the account may no longer set keeps them.
+    let labeled = GitHubIssueEdit(draft: GitHubIssueDraft(title: "T", labels: ["bug"]))
+    model.githubIssueDrafts.set(labeled, project.id, issue: nil)
+    var reader = form
+    reader.canTriage = false
+    mounted(GitHubIssueRequest(project: project, preview: reader)) { _ in }
+    expect(model.githubIssueDrafts.edit(project.id, issue: nil) == labeled, "opening a draft dropped its labels")
+
     // A saved issue shows at once, selected, and its draft is gone.
     model.githubFeeds[project.id] = feed
     model.githubProject = project.id

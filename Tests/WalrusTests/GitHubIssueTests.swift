@@ -137,6 +137,8 @@ func githubIssueTests(_ t: T) throws {
   t.eq(typing.absorb(GitHubIssueDraft(title: "Z", body: "one")), [.title])
   t.eq(typing.draft.title, "A ")
   t.expect(!GitHubIssueEdit(original: GitHubIssueDraft(title: " padded ")).isChanged)
+  typing.draft.title = "My A"
+  t.eq(typing.absorb(GitHubIssueDraft(title: "A ", body: "one")), [])  // only whitespace changed there
   // CRLF from GitHub's own editor is no change.
   t.eq(GitHubIssueDraft(GitHubItem(kind: .issue, number: 1, title: "t", body: "a\r\nb")).body, "a\nb")
 

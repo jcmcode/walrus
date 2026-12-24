@@ -30,8 +30,19 @@ struct GitHubIssueSheet: View {
     return merged.absorb(theirs)
   }
 
+  /// What a save sends. Labels and people picked when this account could set them stay in the
+  /// draft but aren't sent: GitHub would drop them without a word.
+  private var outgoing: GitHubIssueEdit {
+    var out = edit
+    if form?.canTriage == false {
+      out.draft.labels = out.original.labels
+      out.draft.assignees = out.original.assignees
+    }
+    return out
+  }
+
   private var canSend: Bool {
-    !working && form != nil && !edit.draft.trimmedTitle.isEmpty && (item == nil || edit.isChanged)
+    !working && form != nil && !edit.draft.trimmedTitle.isEmpty && (item == nil || outgoing.isChanged)
   }
 
   var body: some View {
@@ -219,11 +230,6 @@ struct GitHubIssueSheet: View {
 
   private func show(_ form: GitHubIssueForm) {
     if let latest = form.latest { compare(with: latest) }
-    if !form.canTriage {
-      // A draft from when this account could. GitHub would drop them without a word.
-      edit.draft.labels = edit.original.labels
-      edit.draft.assignees = edit.original.assignees
-    }
     self.form = form
   }
 
@@ -237,7 +243,7 @@ struct GitHubIssueSheet: View {
     guard canSend, let repo = form?.repository, !Snapshots.isIsolatedRun else { return }
     let m = model
     let p = project
-    var sent = edit
+    var sent = outgoing
     // The sheet said this save replaces GitHub's text. A change after that still refuses.
     if !clash.isEmpty, let theirs { sent.keepMine(over: theirs) }
     let number = item?.number

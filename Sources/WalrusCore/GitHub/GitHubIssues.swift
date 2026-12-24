@@ -88,7 +88,7 @@ public struct GitHubIssueEdit: Codable, Equatable, Sendable {
     if draft.title == original.title {
       original.title = latest.title
       draft.title = latest.title
-    } else if latest.title == original.title || latest.title == draft.trimmedTitle {
+    } else if latest.trimmedTitle == original.trimmedTitle || latest.trimmedTitle == draft.trimmedTitle {
       original.title = latest.title
     } else {
       conflicts.append(.title)
