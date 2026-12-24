@@ -359,6 +359,7 @@ private struct PalettePanel: View {
       // palette. Ask until it has stayed for a moment, or for two seconds, as the find bar does.
       var held = 0
       for _ in 0..<40 where held < 4 {
+        guard model.showPalette else { return }
         held = focused ? held + 1 : 0
         if !focused { focused = true }
         do { try await Task.sleep(for: .milliseconds(50)) } catch { return }

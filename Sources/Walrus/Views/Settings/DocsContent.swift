@@ -56,7 +56,7 @@ struct DocTopic: Identifiable {
       DocEntry("Answer a permission prompt", "With the message box empty, press ⏎ to allow or ⎋ to deny. ⌥⌘⏎ always allows, when the agent offers that."),
       DocEntry("Send while the agent is working", "Press ⏎ to queue a follow-up. You can edit or remove queued messages, and some agents let you send one right away."),
       DocEntry("Attach files and reuse prompts", "Drop or paste files and images into a chat. Press ⌘↑ or ⌘↓ to bring back earlier prompts. Unsent drafts are saved, even if you quit."),
-      DocEntry("Mention a file or complete a command", "Type @ and part of a file name anywhere in your message, even in a new chat. Press Tab to fill in the path. Type / at the start to see commands Walrus knows for this agent."),
+      DocEntry("Mention a file or complete a command", "Type @ and part of a file name anywhere in your message, even in a new chat, but not in one on another device. Press Tab to fill in the path. Type / at the start to see commands Walrus knows for this agent."),
       DocEntry("Stop, retry, search or export", "Press ⌘. to stop. After a failed turn, click **Retry last message**, which may repeat work already done. ⌘F searches the chat, including command output and deleted lines. **Thread › Export Transcript…** saves it."),
       DocEntry("Chat also open in the Codex app?", "Keep going in Walrus. It continues in a copy with the full history, and the original stays in the Codex app. Later messages in one don't show up in the other."),
       DocEntry("Hand work to another agent", "Choose **Thread › Hand Off to Agent…**. Pick the agents and click **Prepare handoff**. Edit the summary, then click **Start thread**."),
@@ -116,7 +116,7 @@ struct DocTopic: Identifiable {
     DocTopic("Changes and Git", symbol: "plusminus", entries: [
       DocEntry("Review changes", "Press ⇧⌘D to see changed files and diffs. In a worktree, switch from **Working Tree** to **Branch** to see everything since it branched off."),
       DocEntry("Switch branch or worktree", "Click the folder name above the file list. Pick a worktree to look at its files, or a branch to switch this checkout to it. Walrus refuses while an agent is working there. A worktree made for a chat keeps its branch."),
-      DocEntry("Stage, discard and commit", "Stage or discard whole files or single hunks. Type a commit message, or click the sparkles button to have the chat’s agent write one, where that agent supports it."),
+      DocEntry("Stage, discard and commit", "Stage or discard whole files or single hunks. Type a commit message, or click the sparkles button to have the chat’s agent write one, where that agent supports it. **Stage All** and a commit of everything leave out skill copies Walrus added. If **Check the skill files** appears, it names skills to look at yourself."),
       DocEntry("Ask about a change", "Right-click a hunk and choose **Ask Agent About This Hunk**, or comment on a line. The text goes into the message box and is not sent until you send it."),
       DocEntry("Create a pull request", "Click **Branch** in the right-hand bar, then **Create Pull Request…**. Once it exists, **Checks** shows CI results and **Send Failures to Agent** adds the failing logs to your message. Needs the `gh` tool."),
       DocEntry("Merge a worktree branch", "Right-click the thread and choose **Merge Branch into Base…**. The review sheet shows what it does first. Your main checkout must be clean and on the base branch. It never pushes, and refuses if there are conflicts."),
