@@ -337,6 +337,7 @@ runSuites([
   ("codemap.calls", codeMapCallsTests),
   ("codemap.keypaths", codeMapKeyPathTests),
   ("codemap.values", codeMapValueOrCallTests),
+  ("codemap.settled", codeMapSettledTests),
   ("codemap.live", codeMapLiveTests),
   ("subagent-branch-cleanup", subagentBranchCleanupTests),
 ])
