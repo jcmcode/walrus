@@ -985,8 +985,12 @@ func sessionHostQueueTests(_ t: T) throws {
         parentThreadID: parent.thread.id, subagentDepth: 1)
       let child = client.sessionForDelivery!(info)!
       let file = Attachment(kind: .file, path: rig.script.path)
-      var back: [ReturnedPrompt] = [], accepted: [String] = []
-      child.onPromptsReturned = { _, prompts in back += prompts }
+      var back: [ReturnedPrompt] = [], accepted: [String] = [], explained: [Bool] = []
+      child.onPromptsReturned = { [unowned child] _, prompts in
+        back += prompts
+        explained.append(child.submissionNotice != nil)
+        child.submissionNotice = nil
+      }
       child.onSubmissionAccepted = { _, id in accepted.append(id) }
       child.send("sleep", attachments: [file], submission: "running")
       t.expect(rig.wait { accepted == ["running"] && child.status == .working && child.items.first?.awaitingSend != true })
@@ -994,12 +998,14 @@ func sessionHostQueueTests(_ t: T) throws {
       parent.cancel()
       t.eq(parent.stopCount, 1)
       t.eq(child.stopCount, 0)
-      child.send("late", attachments: [file], submission: "late")
       child.send("also late", attachments: [file])
+      child.send("late", attachments: [file], submission: "late")
       child.send("sleep", attachments: [file], submission: "running")  // repeat of the accepted send
       client.settle()
-      t.eq(back, [ReturnedPrompt(id: "late", text: "late", attachments: [file]),
-        ReturnedPrompt(text: "also late", attachments: [file])])
+      t.eq(back, [ReturnedPrompt(text: "also late", attachments: [file]),
+        ReturnedPrompt(id: "late", text: "late", attachments: [file])])
+      t.eq(explained, [true, false])  // a named prompt is back before its notice shows
+      t.expect(child.submissionNotice != nil)
       t.eq(accepted, ["running", "running"])
       t.expect(rig.wait { child.stopCount == 1 })
       t.eq(parent.stopCount, 1)  // its own Stop's reply did not count twice
@@ -1193,6 +1199,13 @@ func sessionHostQueueTests(_ t: T) throws {
       t.expect(rig.wait { s.status == .idle && s.items.contains { $0.kind == .assistant } })
       t.eq(accepted, [])
       t.expect(s.items.first { $0.kind == .user }?.id != "sub-old", "an older host names its own bubbles")
+      // Refused before it reaches the host: the window's own id still comes back with it.
+      var back: [ReturnedPrompt] = []
+      s.onPromptsReturned = { _, prompts in back += prompts }
+      s.checkoutChanging = { _ in true }
+      s.send("held", attachments: [], submission: "sub-held")
+      t.eq(back, [ReturnedPrompt(id: "sub-held", text: "held")])
+      s.checkoutChanging = { _ in false }
     }
 
     // The host dies (a crash) with a follow-up waiting behind a permission prompt. Its
