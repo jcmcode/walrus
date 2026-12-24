@@ -180,6 +180,7 @@ extension AppModel {
         worktreeRemoved(release, result, quiet: true)
       } else {
         worktreeEpoch += 1
+        worktreeChanges.refresh(project.id)
         forgetCheckouts(removed: row.id)
         if item.managedRoot == nil {
           postNotification(AppNotification(

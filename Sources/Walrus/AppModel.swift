@@ -139,6 +139,7 @@ final class AppModel {
     didSet {
       let indexed = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
       for id in threadsByID.keys where indexed[id] == nil {
+        worktreeChanges.note(old: threadsByID[id], new: nil)
         withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = nil }
       }
       // The id map already holds the previous records, so finding what changed compares one
@@ -146,6 +147,7 @@ final class AppModel {
       var changed: Set<UUID> = []
       for (id, thread) in indexed where threadsByID[id] != thread {
         changed.insert(id)
+        worktreeChanges.note(old: threadsByID[id], new: thread)
         withMutation(keyPath: \Self.[thread: id]) { threadsByID[id] = thread }
       }
       updateSidebarThreads()
@@ -560,7 +562,8 @@ final class AppModel {
   /// Resolved folders for menu wording only (see `resolvedForWording`).
   @ObservationIgnored var wordingPaths: [String: String] = [:]
   /// Counts finished removals and recreations, so a disk scan begun before one is dropped.
-  var worktreeEpoch = 0
+  @ObservationIgnored var worktreeEpoch = 0
+  let worktreeChanges = WorktreeChanges()
   /// Where "next thread needing attention" last landed and why (see `nextAttentionThread`).
   @ObservationIgnored var attentionJump: (thread: UUID, reason: ThreadNavigation.Attention)?
   var openFileRequest: FileOpenRequest?  // jump to a specific file in FilesPanel
@@ -2218,7 +2221,10 @@ final class AppModel {
       defer {
         Task { @MainActor [weak self] in
           self?.checkoutsBeingDeleted.subtract(leaving)
-          if !leaving.isEmpty { self?.worktreeEpoch += 1 }
+          if !leaving.isEmpty {
+            self?.worktreeEpoch += 1
+            for id in Set(deletion.threads.map(\.projectID)) { self?.worktreeChanges.refresh(id) }
+          }
         }
       }
       // A new worktree's setup still running would start a terminal after this sweep.

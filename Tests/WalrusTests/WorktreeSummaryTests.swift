@@ -308,6 +308,10 @@ func worktreePreflightTests(_ t: T) throws {
   try fm.createSymbolicLink(atPath: path + "/.env", withDestinationPath: repo + "/.env")
   t.expect(refusal(item)?.contains(".env") == true)
   try fm.removeItem(atPath: path + "/.env")
+  var lateConfig = item
+  lateConfig.processes = { dir in write(dir, ".env", "late"); return [] }
+  t.expect(!lateConfig.remove().isOK && fm.fileExists(atPath: path + "/.env"))
+  try fm.removeItem(atPath: path + "/.env")
   var nested = item
   nested.processes = { dir in
     guard Shell.run(["git", "init", "-q", "build/embedded"], cwd: dir).ok else { return nil }
@@ -319,4 +323,10 @@ func worktreePreflightTests(_ t: T) throws {
   let single = ListedWorktreeRemoval(row, repo: repo, managedRoot: nil)
   t.expect(refusal(single)?.contains("nested") == true)
   t.expect(!single.remove().isOK && fm.fileExists(atPath: build + "/embedded/.git"))
+  try fm.removeItem(atPath: build + "/embedded")
+  var lateNested = single
+  lateNested.processes = nested.processes
+  t.expect(!lateNested.remove().isOK && fm.fileExists(atPath: build + "/embedded/.git"))
+  try fm.removeItem(atPath: build + "/embedded")
+  t.expect(row.bytes == nil && item.remove().isOK && !fm.fileExists(atPath: path))
 }

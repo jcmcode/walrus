@@ -152,8 +152,10 @@ project, group, and worktree details. Click it to open that thread in its projec
 Expand **Worktrees** beside **Archived** in the Project sidebar to see each checkout’s
 approximate disk use and merge state. Click a row to open its newest chat. For conflicts,
 **Ask Agent to Resolve…** drafts a request you can edit before sending. **Remove All Merged…**
-lists clean, idle worktrees in the project’s worktree folder for review. Chats and branches
-stay. Removing a worktree deletes ignored files, including local config and build output.
+lists clean, idle worktrees in the project’s worktree folder for review. It skips checkouts
+with ignored local files it can’t match to the main checkout, such as a changed `.env`.
+Unsaved editor tabs block removal. Chats and branches stay. Removal deletes ignored files,
+including build output. Check the local files named in a single worktree’s confirmation.
 
 ## Handing a chat to another agent
 

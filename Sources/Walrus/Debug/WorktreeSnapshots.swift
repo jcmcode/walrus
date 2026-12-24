@@ -76,12 +76,53 @@ import WalrusCore
     let target = chats[1].id
     model.selection = chats[2].id
     model.insertIntoComposer("Keep my draft", thread: target, focus: false)
-    model.openWorktreeChat(target, inserting: plan.resolutionRequest)
+    facts.conflicts = []
+    if model.resolveWorktreeConflict(MergePlan(facts), chat: target)?.contains("no longer") == true,
+      model.drafts[target] == "Keep my draft", model.selection == chats[2].id {
+      print("PASS worktrees stale conflict feedback")
+    } else { Snapshots.record("FAIL worktrees stale conflict") }
+    _ = model.resolveWorktreeConflict(plan, chat: target)
     let draft = model.drafts[target] ?? ""
     if model.selection == target, draft.hasPrefix("Keep my draft"), draft.contains("Do not push."),
       model.existingSession(target)?.isBusy != true {
       print("PASS worktrees resolution opens chat and preserves draft")
     } else { Snapshots.record("FAIL worktrees resolution draft") }
+    var child = ThreadInfo(projectID: project.id, agent: "codex", cwd: rows[0].id,
+                           parentThreadID: chats[0].id, subagentDepth: 1)
+    child.archived = true
+    model.threads.append(child)
+    model.openWorktreeChat(child.id)
+    if model.threadInfo(for: chats[0].id)?.archived == false, model.threadInfo(for: child.id)?.archived == false,
+      SubagentNavigator.shared.ownerThreadID == chats[0].id {
+      print("PASS worktrees archived child and owner")
+    } else { Snapshots.record("FAIL worktrees archived child") }
+    SubagentNavigator.shared.close()
+
+    let changes = model.worktreeChanges
+    let before = changes.membership
+    let unrelated = UUID()
+    changes.repositories[project.id] = "atlas"
+    changes.repositories[unrelated] = "other"
+    let woke = DispatchSemaphore(value: 0)
+    withObservationTracking { _ = changes[project: project.id] } onChange: { woke.signal() }
+    let other = ThreadInfo(projectID: unrelated, agent: "codex", cwd: rows[0].id, isWorktree: true)
+    model.threads.append(other)
+    model.threads[model.threads.count - 1].title = "Updated title"
+    let added = changes.membership == before + 1
+    model.threads[model.threads.count - 1].cwd = rows[1].id
+    model.threads.removeLast()
+    changes.refresh(unrelated)
+    let first = WorktreeMeasurement(), second = WorktreeMeasurement()
+    withObservationTracking { _ = first.bytes } onChange: { woke.signal() }
+    second.bytes = 500
+    if added, changes.membership == before + 3, woke.wait(timeout: .now()) == .timedOut {
+      print("PASS worktrees cross-project membership, scoped counts and sizes")
+    } else { Snapshots.record("FAIL worktrees refresh scope") }
+    changes.repositories[unrelated] = "atlas"
+    changes.refresh(unrelated)
+    if woke.wait(timeout: .now()) == .success {
+      print("PASS worktrees shared repository refresh")
+    } else { Snapshots.record("FAIL worktrees shared repository refresh") }
     model.store.flush()
   }
 }

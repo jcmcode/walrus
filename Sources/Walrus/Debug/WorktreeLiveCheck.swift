@@ -72,6 +72,13 @@ enum WorktreeLiveCheck {
     model.projects = [project, linkedProject]
     if !model.isManagedWorktree(viaLinkedProject) { fail("a project opened through a symlink doesn't own its worktrees") }
     if !model.isManagedWorktree(viaLinkedPath) { fail("a worktree reached through a symlink isn't Walrus's") }
+    guard let reservation = model.reserveMerge(wt) else { fail("couldn't reserve a merge") }
+    if model.reserveMerge(viaLinkedPath.cwd) != nil || model.canMergeBranch(viaLinkedPath) {
+      fail("offered two merges for aliases of a checkout")
+    }
+    model.finishMerge(reservation)
+    if !model.canMergeBranch(viaLinkedPath) { fail("merge reservation didn't clear") }
+    print("PASS worktrees merge aliases")
     let folderThread = ThreadInfo(
       projectID: project.id, agent: "claude", title: "Folder", cwd: Git.worktreeFolder(repo: repo, root: "sibling"),
       isWorktree: true)
@@ -120,7 +127,9 @@ enum WorktreeLiveCheck {
     // The reservation comes immediately before agent shutdown. A failed activity
     // probe must return before either happens, even with no sessions loaded.
     row.managed = true
-    guard let registration = Git.linkedWorktrees(repo).first(where: { $0.path == wt }) else { fail("missing checkout") }
+    guard let registration = Git.linkedWorktrees(repo).first(where: {
+      Git.checkoutKey($0.path) == Git.checkoutKey(wt)
+    }) else { fail("missing checkout") }
     row.checkout = registration
     var blocked = ListedWorktreeRemoval(row, repo: repo, managedRoot: nil, terminalNames: model.terminalNames(in: row))
     blocked.processes = { _ in nil }

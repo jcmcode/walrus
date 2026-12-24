@@ -1,15 +1,23 @@
 import SwiftUI
 import WalrusCore
 
-/// Even in All Projects, only one background scan runs Git at a time. Size walks use
-/// a separate actor so a big build folder doesn't hold up other projects' counts.
-private actor WorktreeReader {
-  static let shared = WorktreeReader()
-  private var scans: [String: WorktreeScan] = [:]
+/// Counts have a separate lane so they never wait behind merge-tree or size walks.
+private actor WorktreeList {
+  static let shared = WorktreeList()
 
-  func list(_ repo: String) -> [GitWorktree] {
-    Task.isCancelled ? [] : Git.linkedWorktrees(repo)
+  func list(_ repo: String) -> (String?, [GitWorktree]) {
+    guard !Task.isCancelled else { return (nil, []) }
+    let trees = Git.worktrees(repo)
+    return (trees.first.map { Git.checkoutKey($0.path) }, Git.linkedWorktrees(repo, registrations: trees))
   }
+}
+
+/// Keep each project's cache on one of two readers, bounding concurrent Git calls
+/// even when many projects are visible.
+private actor WorktreeReader {
+  private static let readers = [WorktreeReader(), WorktreeReader()]
+  static func reader(for repo: String) -> WorktreeReader { readers[repo.hashValue.isMultiple(of: 2) ? 0 : 1] }
+  private var scans: [String: WorktreeScan] = [:]
 
   func inspect(_ repo: String, root: String, list: [GitWorktree], threads: [ThreadInfo]) -> [WorktreeSummary] {
     guard !Task.isCancelled else { return [] }
@@ -23,6 +31,11 @@ extension WorktreeSummary {
   }
 }
 
+/// Only the row reading this result redraws as its size arrives.
+@MainActor @Observable final class WorktreeMeasurement {
+  var bytes: Int64?
+}
+
 struct WorktreeSection: View {
   @Environment(AppModel.self) private var model
   let project: Project
@@ -31,7 +44,7 @@ struct WorktreeSection: View {
   @State private var rows: [WorktreeSummary] = []
   @State private var changed = Set<String>()
   @State private var turns = 0
-  @State private var measuring = false
+  @State private var measurements: [String: WorktreeMeasurement] = [:]
   @State private var checking = false
 
   init(project: Project, preview: (rows: [WorktreeSummary], open: Bool)? = nil) {
@@ -48,17 +61,14 @@ struct WorktreeSection: View {
     var checking: Bool
     var epoch: Int
     var root: String
-    var paths: [UUID: String]
+    var membership: Int
     var turns: Int
   }
 
   private var refresh: Refresh {
-    var paths: [UUID: String] = [:]
-    for thread in model.threads where thread.projectID == project.id && (thread.isWorktree || open) {
-      paths[thread.id] = thread.effectiveWorktreePath
-    }
-    return Refresh(open: open, checking: checking, epoch: model.worktreeEpoch, root: model.config.worktreeRoot,
-                   paths: paths, turns: turns)
+    Refresh(open: open, checking: checking, epoch: model.worktreeChanges[project: project.id],
+            root: open ? model.config.worktreeRoot : "", membership: open ? model.worktreeChanges.membership : 0,
+            turns: turns)
   }
 
   private var busy: Set<UUID> {
@@ -78,7 +88,8 @@ struct WorktreeSection: View {
               .padding(.leading, 7).frame(height: 37)
           }
           ForEach(rows.sorted { $0.precedes($1, working: working) }) { row in
-            WorktreeRow(project: project, row: row, busy: !working.isDisjoint(with: row.users), measuring: measuring)
+            WorktreeRow(project: project, row: row, busy: !working.isDisjoint(with: row.users),
+                        measurement: measurements[row.id])
           }
         }
       }
@@ -93,25 +104,30 @@ struct WorktreeSection: View {
     }
     .task(id: key, priority: .background) {
       guard !Snapshots.isIsolatedRun, !DemoData.isEnabled, !key.checking else { return }
-      let list = await WorktreeReader.shared.list(project.path)
+      let (repo, list) = await WorktreeList.shared.list(project.path)
       guard !Task.isCancelled else { return }
+      model.worktreeChanges.repositories[project.id] = repo
       count = list.count
       guard open, count > 0 else {
         if list != rows.map(\.checkout) { rows = [] }
         return
       }
-      measuring = true
-      let result = await WorktreeReader.shared.inspect(project.path, root: key.root, list: list, threads: model.threads)
+      let reader = WorktreeReader.reader(for: project.path)
+      var result = await reader.inspect(project.path, root: key.root, list: list, threads: model.threads)
       guard !Task.isCancelled else { return }
       rows = result
-      for (index, row) in result.enumerated() {
+      measurements = Dictionary(result.map { ($0.id, WorktreeMeasurement()) }, uniquingKeysWith: { first, _ in first })
+      for index in result.indices {
+        let row = result[index]
         guard !Task.isCancelled else { return }
         let size = await WorktreeSizes.shared.size(row.checkout, refresh: changed.contains(row.id))
         guard !Task.isCancelled else { return }
-        rows[index].bytes = size
+        result[index].bytes = size
+        measurements[row.id]?.bytes = size
       }
       changed.removeAll()
-      measuring = false
+      rows = result
+      measurements = [:]
     }
   }
 
@@ -147,20 +163,25 @@ struct WorktreeSection: View {
       Text("Worktrees").font(Theme.ui(11, .medium)).fixedSize()
       Text("\(count)").font(Theme.mono(10)).foregroundStyle(Theme.textFaint).fixedSize()
       Spacer(minLength: 0)
-      if rows.count == count, rows.allSatisfy({ $0.bytes != nil }) {
-        Text(WorktreeSummary.space(rows.reduce(0) { $0 + ($1.bytes ?? 0) }))
+      if rows.count == count, measurements.isEmpty {
+        Text(WorktreeSummary.totalBytes(rows).map(WorktreeSummary.space) ?? "Unknown")
           .font(Theme.ui(10)).foregroundStyle(Theme.textFaint).minimumScaleFactor(0.8)
       }
     }
   }
 
-  private var canClean: Bool { !checking && !measuring && rows.contains(where: \.merged) }
+  private var canClean: Bool { !checking && rows.contains(where: \.merged) }
 
   private func clean() {
     guard canClean else { return }
+    let candidates = rows.filter(\.merged).map { row in
+      var copy = row
+      copy.bytes = measurements[row.id]?.bytes ?? row.bytes
+      return copy
+    }
     checking = true
     Task {
-      await model.removeMergedWorktrees(rows.filter(\.merged), project: project)
+      await model.removeMergedWorktrees(candidates, project: project)
       checking = false
     }
   }
@@ -171,7 +192,8 @@ private struct WorktreeRow: View {
   let project: Project
   let row: WorktreeSummary
   let busy: Bool
-  let measuring: Bool
+  let measurement: WorktreeMeasurement?
+  @State private var resolutionMessage: String?
   @State private var hovered = false
 
   var body: some View {
@@ -184,7 +206,7 @@ private struct WorktreeRow: View {
             Text(row.name).font(Theme.ui(11.5)).truncationMode(.middle)
               .foregroundStyle(hovered ? Theme.text : Theme.textDim)
             Spacer(minLength: 0)
-            Text(row.bytes.map(WorktreeSummary.space) ?? (measuring ? "…" : "—"))
+            Text((measurement?.bytes ?? row.bytes).map(WorktreeSummary.space) ?? (measurement == nil ? "—" : "…"))
               .font(Theme.ui(10)).foregroundStyle(Theme.textFaint).fixedSize()
           }
           HStack(spacing: 4) {
@@ -207,7 +229,10 @@ private struct WorktreeRow: View {
     .padding(.horizontal, 7).frame(height: 37)
     .background(hovered ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
     .contentShape(Rectangle()).onHover { hovered = $0 }
-    .contextMenu { WorktreeRowMenu(row: row, remove: remove) }
+    .contextMenu { WorktreeRowMenu(project: project, row: row, remove: remove, resolutionMessage: $resolutionMessage) }
+    .alert("Ask Agent to Resolve", isPresented: Binding(
+      get: { resolutionMessage != nil }, set: { if !$0 { resolutionMessage = nil } }
+    )) { Button("OK") {} } message: { Text(resolutionMessage ?? "") }
   }
 
   private func remove() {
@@ -218,8 +243,10 @@ private struct WorktreeRow: View {
 
 private struct WorktreeRowMenu: View {
   @Environment(AppModel.self) private var model
+  let project: Project
   let row: WorktreeSummary
   let remove: () -> Void
+  @Binding var resolutionMessage: String?
 
   var body: some View {
     let chat = row.chat.flatMap(model.threadInfo(for:))
@@ -229,15 +256,15 @@ private struct WorktreeRowMenu: View {
         guard !Snapshots.isIsolatedRun else { return }
         Task {
           let plan = await Task.detached { Git.mergePlan(worktree: row.id) }.value
-          if let prompt = plan.resolutionRequest { model.openWorktreeChat(chat.id, inserting: prompt) }
-          model.worktreeEpoch += 1
+          resolutionMessage = model.resolveWorktreeConflict(plan, chat: chat.id)
+          model.worktreeChanges.refresh(project.id)
         }
       }
     }
     if let chat, model.canMergeBranch(chat) {
       Button("Merge Branch into Base…") { model.mergeThreadBranch(chat) }
     } else if chat == nil, row.checkout.branch != nil, row.problem == nil {
-      Button("Merge Branch into Base…") { model.mergeWorktree(at: row.id) }
+      Button("Merge Branch into Base…") { model.mergeWorktree(at: row.id, projectID: project.id) }
     }
     Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: row.id)]) }
     Divider()

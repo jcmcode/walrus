@@ -11,9 +11,11 @@ A thread owns its transcript and its branch. Its worktree is only a checkout of 
 
 ## Project sidebar
 
-Worktrees beside Archived counts linked registrations with one Git call. Expanding it reads status and ahead/behind counts, caches conflicting paths by both tips and measures allocated blocks one checkout at a time. The approximate total includes ignored files and can overcount shared APFS blocks. Click a row to open its newest chat. A conflict offers the same editable draft as the merge confirmation.
+Worktrees beside Archived counts linked registrations except the open checkout. Closed sections observe their own project. Open sections also track chat paths across projects, check status and ahead/behind counts, cache conflicting paths by both tips and measure allocated blocks one checkout at a time. Counts run independently of the two scan workers. An unknown size only affects the estimate. Click a row for its newest chat or draft a request to resolve a conflict.
 
-Remove All Merged requires a reachable branch tip with commit evidence in its branch reflog. Fresh branches, expired evidence and squash-only merges stay out. `ListedWorktreeRemoval` checks the confirmed registration, managed location, base, Git operations, files and running processes again. Bulk cleanup never kills terminals or forces removal. Explicit removal without a chat uses the same recovery and notes as thread removal. Run `walrus-tests worktree-sidebar` and snapshot `Worktree` for this section.
+Remove All Merged requires a reachable tip with a commit in the branch reflog. The last entry must be a commit or a completed rebase that kept work beyond its onto commit. Fresh branches, fast-forwards, expired evidence and squash-only merges stay out. Match paths with `Git.checkoutKey` and `containsCheckoutKey`, including project and editor paths. Derive the managed folder from the main checkout.
+
+`ListedWorktreeRemoval` checks registration, base, activity and full contents before shutdown and again afterward. The final fresh index and physical nested-repository walk follow terminal and process checks. Git cannot compare and remove atomically. Bulk never kills terminals or forces removal. Unsaved editor tabs block single and bulk removal. Single confirmations name ignored local files outside common build folders. Bulk skips unverified files (3 s Git listing, 128 KiB of names, 256 entries, 8 MiB comparison budget). Chatless removal uses the same recovery and notes as thread removal. Run `walrus-tests worktree-sidebar` and snapshot `Worktree` and `TerminalMode` with `WALRUS_WORKTREE_LIVE=1`.
 
 ## Removing a worktree (the thread stays)
 

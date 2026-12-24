@@ -9,6 +9,37 @@ import WalrusCore
 // that was there (`Git.removeWorktreeKeepingThreads`, `Git.recreateWorktree`). Deleting a
 // thread is the only thing that removes a transcript.
 
+/// A closed section observes only its own count. An open one also needs path changes
+/// from other projects, since a chat anywhere can share a checkout.
+@MainActor @Observable final class WorktreeChanges {
+  @ObservationIgnored private var counts: [UUID: Int] = [:]
+  @ObservationIgnored var repositories: [UUID: String] = [:]
+  private(set) var membership = 0
+
+  subscript(project id: UUID) -> Int {
+    access(keyPath: \Self.[project: id])
+    return counts[id, default: 0]
+  }
+
+  func refresh(_ project: UUID) {
+    func bump(_ id: UUID) {
+      withMutation(keyPath: \Self.[project: id]) { counts[id, default: 0] += 1 }
+    }
+    bump(project)
+    // A merge or removal from a sibling project changes both views of the same repo.
+    guard let repo = repositories[project] else { return }
+    for (id, other) in repositories where id != project && other == repo { bump(id) }
+  }
+
+  func note(old: ThreadInfo?, new: ThreadInfo?) {
+    guard old?.projectID != new?.projectID || old?.cwd != new?.cwd || old?.worktreePath != new?.worktreePath
+      || old?.isWorktree != new?.isWorktree || old?.isHidden != new?.isHidden else { return }
+    membership += 1
+    if let old, old.isWorktree { refresh(old.projectID) }
+    if let new, new.isWorktree, old?.projectID != new.projectID || old?.isWorktree != true { refresh(new.projectID) }
+  }
+}
+
 extension AppModel {
   /// Hidden tabs in another project can hold the only copy of an edit.
   func unsavedWorktreeMessage(_ path: String) -> String? {
@@ -92,7 +123,7 @@ extension AppModel {
   /// `Git.checkoutKey`, remembered until the next `refreshMissingWorktrees`. SwiftUI keeps a
   /// menu's view after the menu closes and evaluates it whenever any thread changes, so wording
   /// it must not resolve every thread's folder each time. Archiving itself never uses this.
-  private func resolvedForWording(_ path: String) -> String {
+  func resolvedForWording(_ path: String) -> String {
     if let known = wordingPaths[path] { return known }
     let resolved = Git.checkoutKey(path)
     wordingPaths[path] = resolved
@@ -320,6 +351,7 @@ extension AppModel {
   /// any recovery branch where uncommitted work was saved.
   func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {
     worktreeEpoch += 1
+    worktreeChanges.refresh(notice.thread.projectID)
     languageServers.stop(in: notice.thread.effectiveWorktreePath)
     refreshMissingWorktrees()
     forgetCheckouts(removed: notice.thread.effectiveWorktreePath)
@@ -351,6 +383,7 @@ extension AppModel {
     let ids = Set(release.users.map(\.id))
     worktreeWork.subtract(ids)
     worktreeEpoch += 1
+    for project in Set(release.users.map(\.projectID)) { worktreeChanges.refresh(project) }
     let owner = release.owner
     switch result {
     case .success(let saved):
@@ -423,6 +456,7 @@ extension AppModel {
       }.value
       worktreeWork.subtract(ids)
       worktreeEpoch += 1
+      worktreeChanges.refresh(project.id)
       switch result {
       case .success(let (info, token)):
         missingWorktrees.subtract(ids)

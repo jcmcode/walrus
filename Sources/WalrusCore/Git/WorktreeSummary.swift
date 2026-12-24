@@ -129,9 +129,9 @@ extension Git {
     containsCheckoutKey(folder, path, includingRoot: false)
   }
 
-  package static func linkedWorktrees(_ repo: String) -> [GitWorktree] {
+  package static func linkedWorktrees(_ repo: String, registrations: [GitWorktree]? = nil) -> [GitWorktree] {
     let project = checkoutKey(repo)
-    return worktrees(repo).dropFirst().filter { !$0.isBare && !containsCheckoutKey(checkoutKey($0.path), project) }
+    return (registrations ?? worktrees(repo)).dropFirst().filter { !$0.isBare && !containsCheckoutKey(checkoutKey($0.path), project) }
   }
 
   fileprivate static func inspectWorktree(_ row: inout WorktreeSummary, repo: String) throws(GitError) {

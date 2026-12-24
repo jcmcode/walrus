@@ -1,7 +1,7 @@
 import AppKit
 import WalrusCore
 
-/// Threads with a merge being planned, confirmed or run, so a second click can't start
+/// Checkouts with a merge being planned, confirmed or run, so a second click can't start
 /// another. An extension can't hold stored state, and nothing needs to observe this.
 @MainActor private var mergesInFlight: Set<String> = []
 
@@ -13,7 +13,8 @@ extension AppModel {
   /// (`finish_agent_worktree`), so only a user thread's own worktree is offered.
   func canMergeBranch(_ thread: ThreadInfo) -> Bool {
     // The merge is worked out in the thread's checkout, so it needs one.
-    thread.isWorktree && thread.parentThreadID == nil && !mergesInFlight.contains(thread.effectiveWorktreePath)
+    thread.isWorktree && thread.parentThreadID == nil
+      && (mergesInFlight.isEmpty || !mergesInFlight.contains(resolvedForWording(thread.effectiveWorktreePath)))
       && !missingWorktrees.contains(thread.id) && !worktreeWork.contains(thread.id)
   }
 
@@ -26,14 +27,21 @@ extension AppModel {
   /// instead. The outcome goes to the notification feed.
   func mergeThreadBranch(_ thread: ThreadInfo) {
     guard canMergeBranch(thread), !Snapshots.isIsolatedRun else { return }
-    mergeWorktree(at: thread.effectiveWorktreePath, thread: thread)
+    mergeWorktree(at: thread.effectiveWorktreePath, projectID: thread.projectID, thread: thread)
   }
 
-  func mergeWorktree(at cwd: String, thread: ThreadInfo? = nil) {
-    guard !Snapshots.isIsolatedRun, mergesInFlight.insert(cwd).inserted else { return }
+  func reserveMerge(_ cwd: String) -> String? {
+    let key = Git.checkoutKey(cwd)
+    return mergesInFlight.insert(key).inserted ? key : nil
+  }
+
+  func finishMerge(_ key: String) { mergesInFlight.remove(key) }
+
+  func mergeWorktree(at cwd: String, projectID: UUID, thread: ThreadInfo? = nil) {
+    guard !Snapshots.isIsolatedRun, let key = reserveMerge(cwd) else { return }
     let title = thread?.title ?? (cwd as NSString).lastPathComponent
     Task {
-      defer { mergesInFlight.remove(cwd) }
+      defer { finishMerge(key) }
       let read = { await Task.detached(priority: .userInitiated) { Git.mergePlan(worktree: cwd) }.value }
       var plan = await read()
       var changed = false
@@ -48,7 +56,7 @@ extension AppModel {
             mainRepo: confirmed.mainRepo, branch: confirmed.branch, base: confirmed.base, tip: confirmed.tip,
             baseTip: confirmed.baseTip)
         }.value
-        worktreeEpoch += 1
+        worktreeChanges.refresh(projectID)
         switch result {
         case .success:
           postNotification(
@@ -109,12 +117,26 @@ extension AppModel {
     return alert
   }
 
+  /// A stale menu can outlive the conflict. Explain that click locally and leave
+  /// the draft alone if the new plan no longer offers a resolution request.
+  func resolveWorktreeConflict(_ plan: MergePlan, chat: UUID) -> String? {
+    guard let prompt = plan.resolutionRequest else {
+      return plan.refusal ?? "Git no longer reports conflicts with \(plan.base)."
+    }
+    guard threadInfo(for: chat)?.isHidden == false else { return "This chat is no longer available." }
+    openWorktreeChat(chat, inserting: prompt)
+    return nil
+  }
+
   func openWorktreeChat(_ id: UUID, inserting text: String? = nil) {
     guard let thread = threadInfo(for: id), !thread.isHidden else { return }
     var owner = thread
     var seen = Set<UUID>()
     while let parent = owner.parentThreadID, seen.insert(owner.id).inserted,
-      let next = threadInfo(for: parent) { owner = next }
+      let next = threadInfo(for: parent) {
+      if owner.archived { unarchiveThread(owner) }
+      owner = next
+    }
     if owner.archived { unarchiveThread(owner) }
     if let text { insertIntoComposer(text, thread: id) }
     selection = owner.id
