@@ -443,7 +443,17 @@ func browserReplyTests(_ t: T) throws {
   t.expect(browserOnly.contains("browser_navigate") && !browserOnly.contains("spawn_agent"))
   t.expect(!SubagentSkill.instructions(enabledAgentsSummary: "claude").contains("browser_"))
   t.expect(SubagentSkill.skillMarkdown.contains("## Walrus Browser"))
-  for name in BrowserTools.names { t.expect(SubagentSkill.skillMarkdown.contains(name), name) }
+  // The guide describes every tool, and says what the code does with dialogs.
+  let guide = SubagentSkill.browserMarkdown
+  t.expect(SubagentSkill.skillMarkdown.contains(guide))
+  for name in BrowserTools.names { t.expect(guide.contains("`\(name)`"), "\(name) isn't in the guide") }
+  t.expect(!guide.contains("accepted automatically"), "dialogs are dismissed by default")
+  t.expect(guide.contains("`confirm` and `prompt` are dismissed by default") && guide.contains("`dialog: \"accept\"`"))
+  t.eq(BrowserDialogOutcome.answer(.confirm, message: "?", policy: nil).accepted, false)
+  // It names no tool that doesn't exist, and the instructions every session pays for stay short.
+  let named = guide.components(separatedBy: "`").filter { $0.hasPrefix("browser_") && $0 != "browser_*" }
+  t.eq(Set(named).subtracting(BrowserTools.names), [])
+  t.expect(SubagentSkill.browserInstructions.count <= 700, "\(SubagentSkill.browserInstructions.count) characters")
 }
 
 func browserConfigTests(_ t: T) throws {
