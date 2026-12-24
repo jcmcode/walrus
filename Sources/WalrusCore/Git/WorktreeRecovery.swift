@@ -56,11 +56,23 @@ extension Git {
     return job.id
   }
 
+  private static func releasable(_ path: String) -> RemovalJournal? {
+    guard let job = readRemoval(journalURL(path)), job.committed, job.cleanupFailed == true,
+      checkoutKey(job.path) == checkoutKey(path), !entryExists(path) else { return nil }
+    return job
+  }
+
+  /// Whether a new checkout has to wait. Leftovers of a finished removal, or a recreate that
+  /// made nothing yet, give way in `freshCheckout`.
+  static func removalHolds(_ path: String) -> Bool {
+    guard removalPending(path) else { return false }
+    return entryExists(journalURL(path).path) ? releasable(path) == nil : entryExists(path)
+  }
+
   /// Called with the original path lock held. Incomplete disposal of a committed
   /// checkout can continue independently of a new checkout at the old name.
   static func releaseCommittedPath(_ path: String) throws(GitError) {
-    guard var job = readRemoval(journalURL(path)), job.committed, job.cleanupFailed == true,
-      checkoutKey(job.path) == checkoutKey(path), !entryExists(path) else { return }
+    guard var job = releasable(path) else { return }
     try job.checkParents()
     if job.discardNotes == true { try job.dropNotes() }
     try job.separateRecord()

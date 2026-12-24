@@ -15,6 +15,8 @@ public enum Git {
   {
     let lock = try removalLock(path)
     defer { close(lock) }
+    try releaseCommittedPath(path)
+    _ = try finishRecreate(path)
     guard !removalPending(path) else { throw GitError("Removal pending at \(path).") }
     let existed = entryExists(path + "/.git")
     let result = try create()
@@ -76,7 +78,7 @@ public enum Git {
     guard rev.ok else { return .failure(fail(rev)) }
     let head = rev.stdout.trimmingCharacters(in: .newlines)
     let path = worktreePath(repo: repo, branch: branch, root: root)
-    guard !removalPending(path) else { return .failure(GitError("Removal pending at \(path).")) }
+    guard !removalHolds(path) else { return .failure(GitError("Removal pending at \(path).")) }
     guard !FileManager.default.fileExists(atPath: path) else {
       return .failure(GitError("The worktree destination already exists at \(path)."))
     }
@@ -115,7 +117,7 @@ public enum Git {
   ) -> Result<(worktree: NewWorktree, reused: Bool), GitError> {
     if let repo = mainWorktreePath(cwd) {
       let path = worktreePath(repo: repo, branch: branch, root: root)
-      guard !removalPending(path) else { return .failure(GitError("Removal pending at \(path).")) }
+      guard !removalHolds(path) else { return .failure(GitError("Removal pending at \(path).")) }
       let expected = ClientFS.canonical(path)
       if let w = worktrees(cwd).first(where: { $0.branch == branch && ClientFS.canonical($0.path) == expected }) {
         guard !w.removalInProgress else { return .failure(GitError("Removal pending at \(path). Check Worktrees for recovery options.")) }

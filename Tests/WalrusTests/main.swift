@@ -39,6 +39,7 @@ runSuites([
   ("removal-recreate.hook", recreateHookTests),
   ("removal-recreate.crash", recreateCrashTests),
   ("removal-rollback.moved", rollbackMovedBranchTests),
+  ("removal-released", releasedPathTests),
   ("removal-rollback.conflicts", rollbackConflictTests),
   ("removal-rollback.missing", rollbackMissingFolderTests),
   ("removal-rollback.replacement", rollbackReplacementTests),
