@@ -107,6 +107,8 @@ public final class SubagentCoordinator {
   /// in between and act on a checkout that is half gone.
   private var worktreeRemovals: [String: Set<UUID>] = [:]
   private var removalWaiters: [CheckedContinuation<Void, Never>] = []
+  /// Threads whose subagents `noteSessionCancelled` is stopping right now.
+  private var cancelling: Set<UUID> = []
   private var lastStopReason: [UUID: String] = [:]
   private var lastErrorMessage: [UUID: String] = [:]
   /// Callers can supply a walrus-mcp executable when automatic discovery is unavailable.
@@ -501,12 +503,29 @@ public final class SubagentCoordinator {
     checkWaiters(changedThread: threadID)
   }
 
+  /// Forget the spawns `threadID` has under way without stopping the subagents it already
+  /// has: its worktree is going, and those in another checkout can carry on.
+  public func dropPendingSpawns(of threadID: UUID) {
+    pendingSpawns.removeValue(forKey: threadID)
+    checkWaiters(changedThread: threadID)
+  }
+
   public func noteSessionCancelled(_ threadID: UUID) {
+    // Saved threads whose parents form a loop must not recurse forever.
+    guard cancelling.insert(threadID).inserted else { return }
+    defer { cancelling.remove(threadID) }
     // Also cancel active children when a parent thread is cancelled.
     pendingSpawns.removeValue(forKey: threadID)
     guard let host else { return }
     for child in host.childThreads(of: threadID) {
-      if let s = host.existingSession(child.id), s.isBusy { s.cancel() }
+      // A busy child's `onCancel` comes back here for its own children. One that ended its
+      // turn may still have started agents that run (or are being checked out) in the background.
+      // A prompt held back by a mode change leaves a session idle, and would run after the stop.
+      if let s = host.existingSession(child.id), s.isBusy || s.hasPendingPrompts {
+        s.cancel()
+      } else {
+        noteSessionCancelled(child.id)
+      }
     }
     checkWaiters(changedThread: threadID)
   }
@@ -550,7 +569,7 @@ public final class SubagentCoordinator {
     // Each stops at once; the group returns once every agent process has exited.
     await withTaskGroup(of: Void.self) { group in
       for (_, session) in sessions { group.addTask { @MainActor in await session.shutdownAndWait() } }
-      for id in ids { noteSessionCancelled(id) }
+      for id in ids { dropPendingSpawns(of: id) }
     }
     await WorktreeSetupRuns.cancelAndWait(ids)
     await waitForWorktreeRemovals(for: Set(ids))
@@ -583,6 +602,11 @@ public final class SubagentCoordinator {
     }
   }
 
+  /// Whether `spec`, spawned by `caller`, would get the subagent tools (`offersSubagentTools`).
+  private func canNest(_ spec: AgentSpec, below caller: SubagentCaller, config: WalrusConfig) -> Bool {
+    spec.canInvokeSubagents && caller.depth + 1 < config.subagentMaxDepth
+  }
+
   private func bridgeMeta(for caller: SubagentCaller) -> JSON {
     guard let host else { return ["enabledAgents": [], "canSpawn": false] }
     let thread = host.threadInfo(for: caller.threadID)
@@ -592,6 +616,7 @@ public final class SubagentCoordinator {
         "id": .string(spec.id),
         "name": .string(spec.name),
         "isSelf": .bool(spec.id == thread?.agent),
+        "canSpawnSubagents": .bool(canNest(spec, below: caller, config: host.config)),
         "modes": modes.ids,
         "defaultMode": modes.defaultMode,
       ]
@@ -670,6 +695,8 @@ public final class SubagentCoordinator {
           "id": .string(spec.id),
           "name": .string(spec.name),
           "is_self": .bool(spec.id == parent.agent),
+          // Whether it could orchestrate subagents of its own when spawned from here.
+          "can_spawn_subagents": .bool(canNest(spec, below: caller, config: host.config)),
           "modes": modes.ids,
           "default_mode": modes.defaultMode,
         ]
@@ -926,11 +953,22 @@ public final class SubagentCoordinator {
     let (host, parent) = try requireParent(caller)
     let idRaw = try requireChildID(args)
     let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
-    if let session = host.existingSession(child.id) {
-      if args["shutdown"]?.bool == true { session.shutdown() } else { session.cancel() }
+    let session = host.existingSession(child.id)
+    if let session, args["shutdown"]?.bool != true {
+      session.cancel()
+      checkWaiters(changedThread: child.id)
+    } else {
+      // Only `cancel` reports itself (`onCancel`), so stop the child's own subagents here.
+      session?.shutdown()
+      noteSessionCancelled(child.id)
     }
-    checkWaiters(changedThread: child.id)
-    return summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
+    var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
+    // Agents below may take a moment to stop; don't advise waiting for what was just cancelled.
+    if case .object(var o) = out {
+      o["note"] = nil
+      out = .object(o)
+    }
+    return out
   }
 
   private func handleSetAgentOptions(caller: SubagentCaller, args: JSON) async throws -> JSON {
@@ -1438,6 +1476,12 @@ public final class SubagentCoordinator {
     }
   }
 
+  /// Agents that haven't finished (working, or waiting for the user) anywhere below `threadID`.
+  private func runningDescendants(of threadID: UUID, host: any SubagentHost) -> Int {
+    ThreadInfo.subtree(rootedAt: threadID, in: host.allThreads())
+      .filter { $0.id != threadID && !isSettled($0.id) }.count
+  }
+
   private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true) -> JSON {
     let session = host.existingSession(thread.id)
     let state = Self.stateName(session)
@@ -1488,6 +1532,17 @@ public final class SubagentCoordinator {
       obj["effort"] = .string(effort)
     }
     if nestedCount > 0 { obj["nested_subagents"] = .int(nestedCount) }
+    let running = runningDescendants(of: thread.id, host: host)
+    if running > 0 {
+      obj["running_subagents"] = .int(running)
+      // Nothing wakes an orchestrator when its background subagents finish, so "idle" alone
+      // would read as all of the delegated work being done.
+      if state == "idle" {
+        obj["note"] = .string(
+          "It ended its turn before its own subagents finished (\(running) unfinished), so this output may be incomplete. "
+            + "Use send_to_agent to have it call wait_agents and report the results.")
+      }
+    }
     if let reason = lastStopReason[thread.id] { obj["stop_reason"] = .string(reason) }
     // The live session is authoritative: it clears its error on recovery (e.g. a
     // mode picked after a failed one), which never reaches the cached copy.

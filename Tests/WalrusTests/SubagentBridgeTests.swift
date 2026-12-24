@@ -68,6 +68,7 @@ private final class TestSubagentHost: SubagentHost {
       self?.coordinator.noteTurnError(info.id, message: msg)
     }
     s.onNeedsInput = { [weak self] info in self?.coordinator.noteNeedsInput(info.id) }
+    s.onCancel = { [weak self] in self?.coordinator.noteSessionCancelled(thread.id) }
     sessions[thread.id] = s
     return s
   }
@@ -1668,4 +1669,123 @@ func subagentIsolatedBridgeTests(_ t: T) throws {
   iso.cleanup()
   cleaned = true
   t.expect(!fm.fileExists(atPath: iso.directory.path))
+}
+
+/// An orchestrator hands work to a subagent that runs subagents of its own in the background.
+func subagentOrchestratorTests(_ t: T) throws {
+  // Agents are told whether the ones they spawn can nest further.
+  func told(_ depth: Int, _ limit: Int, _ agents: [String: Bool?]) -> String {
+    let listed: [JSON] = agents.sorted { $0.key < $1.key }.map { id, can in
+      can.map { ["id": .string(id), "canSpawnSubagents": .bool($0)] } ?? ["id": .string(id)]
+    }
+    return SubagentSkill.instructions(
+      enabledAgentsSummary: "x", meta: ["depth": .int(depth), "maxDepth": .int(limit), "enabledAgents": .array(listed)])
+  }
+  let top = told(0, 3, ["claude": true])
+  t.expect(top.contains("Each subagent can also spawn") && !top.contains("You are a subagent yourself"))
+  t.expect(told(1, 3, ["claude": true]).contains("You are a subagent yourself"))
+  t.expect(told(2, 3, ["claude": false]).contains("can't spawn Walrus subagents of their own"))
+  t.expect(told(0, 3, ["claude": false]).contains("can't spawn Walrus subagents of their own"))
+  t.expect(told(0, 3, ["claude": true, "worker": false]).contains("Only these agents can spawn Walrus subagents of their own: claude."))
+  // A host from before the per-agent flag: the depth alone decides.
+  t.expect(told(0, 3, ["claude": nil]).contains("Each subagent can also spawn"))
+  t.expect(told(0, 1, ["claude": nil]).contains("can't spawn Walrus subagents of their own"))
+
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else { return print("  (skipped: no python3)") }
+    defer { rig.cleanup() }
+    let iso = try IsolatedBridgeDir(prefix: "walrus-orch")
+    defer { iso.cleanup() }
+    let spec = AgentSpec(
+      id: "claude", name: "Claude", command: [rig.python, rig.script.path, rig.dir.appendingPathComponent("a.pid").path])
+    var worker = AgentSpec(id: "worker", name: "Worker", command: spec.command)
+    worker.canInvokeSubagents = false
+    let bridge = SubagentBridgeServer(socketPath: iso.socketPath, secretKey: SubagentBridgeServer.randomKey())
+    let coordinator = SubagentCoordinator(
+      bridge: bridge, helperPath: "/bin/echo", catalogURL: nil, stagingBaseDir: iso.stagingDir)
+    coordinator.installedCheck = { _ in true }
+    let host = TestSubagentHost(config: WalrusConfig(agents: [spec, worker], subagentMaxDepth: 3), coordinator: coordinator)
+    defer { host.shutdownAll() }
+    try bridge.start()
+
+    let root = ThreadInfo(projectID: UUID(), agent: "claude", title: "Root", cwd: rig.dir.path)
+    host.threads.append(root)
+
+    @MainActor func call(_ thread: ThreadInfo, _ tool: String, _ args: JSON = [:]) throws -> JSON {
+      let client = SubagentBridgeClient(
+        socketPath: iso.socketPath, token: bridge.register(threadID: thread.id, depth: thread.subagentDepth ?? 0))
+      try client.connect()
+      defer { client.close() }
+      let res = try bridgeCall(t, rig, client, tool, args)
+      t.eq(res["isError"]?.bool, false)
+      return try JSON.parse(Data((res["text"]?.string ?? "").utf8))
+    }
+    @MainActor func spawn(_ parent: ThreadInfo, _ prompt: String, wait: Bool) throws -> ThreadInfo {
+      let out = try call(parent, "spawn_agent", ["agent": "claude", "prompt": .string(prompt), "wait": .bool(wait)])
+      return host.threadInfo(for: UUID(uuidString: out["subagent_id"]?.string ?? "")!)!
+    }
+    @MainActor func canNest(_ thread: ThreadInfo) throws -> [Bool?] {
+      (try call(thread, "list_agents")["available_agents"]?.array ?? []).map { $0["can_spawn_subagents"]?.bool }
+    }
+    @MainActor func busy(_ thread: ThreadInfo) -> Bool { host.existingSession(thread.id)?.isBusy == true }
+
+    for stop: JSON in [[:], ["shutdown": true]] {
+      // The orchestrator ends its turn; the agents it started are still at work, two levels deep.
+      let orchestrator = try spawn(root, "hello", wait: true)
+      let lead = try spawn(orchestrator, "hello", wait: true)
+      let leaf = try spawn(lead, "hold", wait: false)
+      t.eq(leaf.subagentDepth, 3)
+      t.expect(rig.wait { host.existingSession(leaf.id)?.status == .working }, "leaf runs")
+      t.eq(try canNest(root), [true, false])
+      t.eq(try canNest(lead), [false, false])
+      t.eq(coordinator.mcpServers(for: lead).count, 1)
+      t.eq(coordinator.mcpServers(for: leaf).count, 0)
+
+      let id = JSON.string(orchestrator.id.uuidString)
+      let status = try call(root, "agent_status", ["subagent_id": id])
+      t.eq(status["status"]?.string, "idle")
+      t.eq(status["running_subagents"]?.int, 1)
+      t.expect(status["note"]?.string?.contains("wait_agents") == true)
+
+      // Stopping it reaches the leaf through agents that are themselves idle.
+      t.expect(!busy(orchestrator) && !busy(lead) && busy(leaf))
+      guard case .object(var args) = stop else { continue }
+      args["subagent_id"] = id
+      t.eq(try call(root, "cancel_agent", .object(args))["note"], nil)
+      t.expect(rig.wait { !busy(leaf) }, "leaf stops with its orchestrator")
+      let after = try call(root, "agent_status", ["subagent_id": id])
+      t.eq(after["running_subagents"], nil)
+      t.eq(after["note"], nil)
+    }
+
+    // Removing a worktree stops only the threads in it, not their subagents elsewhere.
+    let lead = try spawn(root, "hello", wait: true)
+    let leaf = try spawn(lead, "hold", wait: false)
+    t.expect(rig.wait { host.existingSession(leaf.id)?.status == .working }, "leaf runs")
+    var ready = false
+    Task { @MainActor in
+      _ = await coordinator.prepareWorktreeRemoval(ids: [root.id], requireIdle: true)
+      ready = true
+    }
+    t.expect(rig.wait { ready }, "removal prepared")
+    rig.wait(0.3) { false }
+    t.expect(busy(leaf), "a subagent in another checkout keeps working")
+
+    // A prompt held back by a mode change goes with the stop, though its session is idle.
+    let held = host.sessionForSubagent(lead)
+    held.setMode("slow")
+    held.send("count")
+    t.expect(!held.isBusy && held.hasPendingPrompts, "the prompt waits for the mode")
+    coordinator.noteSessionCancelled(root.id)
+    t.expect(!held.hasPendingPrompts)
+    t.expect(rig.wait { !busy(leaf) }, "leaf stops too")
+    rig.wait(1) { false }
+    t.expect(!held.items.contains { $0.text.hasPrefix("prompts=") }, "the held prompt never ran")
+
+    // A thread loop in saved state ends instead of recursing forever.
+    let a = UUID(), b = UUID()
+    host.threads.append(ThreadInfo(id: a, projectID: root.projectID, agent: "claude", cwd: rig.dir.path, parentThreadID: b))
+    host.threads.append(ThreadInfo(id: b, projectID: root.projectID, agent: "claude", cwd: rig.dir.path, parentThreadID: a))
+    coordinator.noteSessionCancelled(a)
+  }
 }

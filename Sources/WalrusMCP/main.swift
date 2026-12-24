@@ -85,6 +85,8 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
     tool(
       "spawn_agent",
       "Spawn a full interactive subagent session on any enabled Walrus agent (\(agents)). "
+        // Here too: some agents show the model tools but not the server's instructions.
+        + SubagentSkill.nestingSummary(meta) + " "
         + "Set wait=false to launch in the background and run multiple agents (including alongside your own native subagents) in parallel, then collect results with wait_agents.",
       required: ["agent", "prompt"],
       [
@@ -147,7 +149,10 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
       ]),
     tool(
       "cancel_agent",
-      "Cancel a running Walrus subagent's current turn (and optionally shut down its process).",
+      "Cancel a running Walrus subagent's current turn"
+        + (BridgeFeatures.advertised(in: meta).contains(BridgeFeatures.cancelDescendants)
+          ? " and everything its own subagents are running" : "")
+        + " (and optionally shut down its process).",
       required: ["subagent_id"],
       [
         "subagent_id": prop("The subagent_id to cancel."),
@@ -280,7 +285,7 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
     if meta == nil { startMetaRecovery() }
     let grants = BridgeFeatures.grants(meta)
     let instructions = SubagentSkill.instructions(
-      enabledAgentsSummary: formatAgentSummary(meta), subagents: grants.subagents, browser: grants.browser)
+      enabledAgentsSummary: formatAgentSummary(meta), subagents: grants.subagents, browser: grants.browser, meta: meta)
     reply([
       "protocolVersion": .string(proto),
       "capabilities": ["tools": ["listChanged": true], "prompts": [:]],

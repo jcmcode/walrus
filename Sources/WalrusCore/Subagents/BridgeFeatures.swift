@@ -14,9 +14,11 @@ public enum BridgeFeatures {
   public static let finishAgentWorktree = "finish_agent_worktree"
   /// The `browser_*` tools exist.
   public static let browser = "browser"
+  /// `cancel_agent` also stops the agents below the one it names.
+  public static let cancelDescendants = "cancel_descendants"
 
   /// Everything this build's coordinator supports (advertised in `bridge/meta`).
-  public static let all = [worktreeBaseChanges, finishAgentWorktree, browser]
+  public static let all = [worktreeBaseChanges, finishAgentWorktree, browser, cancelDescendants]
 
   /// Features a host advertised; a host from before this list existed advertises none.
   public static func advertised(in meta: JSON?) -> Set<String> {

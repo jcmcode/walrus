@@ -167,6 +167,7 @@ runSuites([
   ("markdown.links", markdownLinkTests),
   ("acp.subagents", subagentTests),
   ("subagents.bridge", subagentBridgeTests),
+  ("subagents.orchestrator", subagentOrchestratorTests),
   ("subagents.modes", subagentModeTests),
   ("subagents.catalog-writes", subagentCatalogWriteTests),
   ("subagents.bridge.transport", subagentBridgeTransportTests),
