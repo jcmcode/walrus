@@ -26,6 +26,11 @@ final class CodeMapModel {
   private(set) var history: [CodeMapPlace] = []
   /// The box whose connections stay lit.
   var selected: Int?
+  /// Counts the times the keyboard, or coming out of a box, chose one: the map scrolls to it. A
+  /// click must not, so choosing with the pointer only sets `selected`.
+  private(set) var reveals = 0
+  /// The box to scroll to, while it is still the chosen one.
+  private(set) var revealed: Int?
   /// The box under the pointer.
   var hovered: Int?
   var tests = false { didSet { if tests != oldValue { arrange() } } }
@@ -156,7 +161,7 @@ final class CodeMapModel {
 
   func back() {
     guard let last = history.popLast() else { return }
-    move(to: last)
+    move(to: last, selecting: place)
   }
 
   /// Out one level, with the box just left selected, so going in and out keeps its bearings.
@@ -212,8 +217,10 @@ final class CodeMapModel {
     let kept = selected.flatMap { scope.nodes.indices.contains($0) ? scope.nodes[$0] : nil }
     shown = new
     revision += 1
+    revealed = nil
     if let selecting {
       selected = scope.nodes.first { $0.side == .inside && $0.place == selecting }?.id
+      reveal()
     } else {
       selected = kept.flatMap { kept in scope.nodes.first { $0.place == kept.place && $0.side == kept.side }?.id }
     }
@@ -261,8 +268,14 @@ final class CodeMapModel {
     return out
   }
 
+  private func reveal() {
+    revealed = selected
+    reveals += 1
+  }
+
   /// The arrow keys, by where the boxes are.
   func move(_ direction: MoveCommandDirection) {
+    defer { reveal() }
     let spots = layout.spots
     guard let from = selected.flatMap({ spots[$0] }) else {
       selected = spots.min { ($0.value.column, $0.value.row) < ($1.value.column, $1.value.row) }?.key

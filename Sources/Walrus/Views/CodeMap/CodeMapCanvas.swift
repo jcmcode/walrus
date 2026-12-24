@@ -28,6 +28,7 @@ struct CodeMapCanvas: View {
           .frame(width: size.width, height: size.height, alignment: .topLeading)
           .scaleEffect(scale, anchor: .topLeading)
           .frame(width: size.width * scale, height: size.height * scale, alignment: .topLeading)
+          .background { CodeMapReveal(request: reveal, box: reveal == nil ? .zero : scaled(frame(model.selected ?? 0, widths), scale)) }
           .frame(minWidth: proxy.size.width, minHeight: proxy.size.height)
           .contentShape(Rectangle())
           .onTapGesture {
@@ -63,6 +64,10 @@ struct CodeMapCanvas: View {
   }
 
   private static let space = "code-map"
+
+  private var reveal: Int? { model.revealed != nil && model.revealed == model.selected ? model.reveals : nil }
+
+  private func scaled(_ r: CGRect, _ by: CGFloat) -> CGRect { CGRect(x: r.minX * by, y: r.minY * by, width: r.width * by, height: r.height * by) }
 
   /// The edge fades, and says what is past it, so lines don't seem to lead nowhere.
   private var more: some View {
@@ -118,12 +123,17 @@ struct CodeMapCanvas: View {
       origin: CGPoint(x: x(n % apartColumns, w), y: mapHeight + 34 + CGFloat(n / apartColumns) * (Self.boxHeight + Self.rowGap)), size: size)
   }
 
-  /// For checks: the middle of a box in the scroll view's content, which is centered when it is
-  /// smaller than the view.
+  /// For checks: a box in the scroll view's content, which is centered when it is smaller than
+  /// the view.
+  func rect(_ node: Int, in viewport: CGSize) -> CGRect {
+    let w = widths(viewport), size = contentSize(w), scale = model.zoom ?? w.fit
+    return scaled(frame(node, w), scale)
+      .offsetBy(dx: max(0, viewport.width - size.width * scale) / 2, dy: max(0, viewport.height - size.height * scale) / 2)
+  }
+
   func center(_ node: Int, in viewport: CGSize) -> CGPoint {
-    let w = widths(viewport), size = contentSize(w), scale = model.zoom ?? w.fit, box = frame(node, w)
-    return CGPoint(
-      x: box.midX * scale + max(0, viewport.width - size.width * scale) / 2, y: box.midY * scale + max(0, viewport.height - size.height * scale) / 2)
+    let box = rect(node, in: viewport)
+    return CGPoint(x: box.midX, y: box.midY)
   }
 
   // MARK: Drawing
