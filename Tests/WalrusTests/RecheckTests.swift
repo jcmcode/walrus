@@ -585,3 +585,65 @@ func branchInUseTests(_ t: T) throws {
     }
   }
 }
+
+/// The disk was erased, replaced or lost. Giving up only sets the record aside.
+func lostDiskTests(_ t: T) throws {
+  let fm = FileManager.default
+  for step in [Git.RemovalStep.notes, .moved, .committed] {
+    for copy in [false, true] {
+      try interrupted(step) { repo, path, _ in
+        let folder = repo + "/.git/worktree-removals", trees = repo + ".worktrees", real = repo + ".real"
+        defer { try? fm.removeItem(atPath: real) }
+        let record = URL(fileURLWithPath: folder + "/" + (try fm.contentsOfDirectory(atPath: folder).first { $0.hasSuffix(".json") }!))
+        let data = try Data(contentsOf: record)
+        // Another disk with a copy of the folders, or none at all.
+        var job = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        for field in ["rootID", "parentID"] {
+          var identity = job[field] as! [String: Any]
+          identity["volume"] = "00000000-0000-0000-0000-000000000000"
+          job[field] = identity
+        }
+        try JSONSerialization.data(withJSONObject: job).write(to: record)
+        try fm.moveItem(atPath: trees, toPath: real)
+        if copy { try fm.copyItem(atPath: real, toPath: trees) }
+        let locks = { rev(repo, ["worktree", "list", "--porcelain"]).components(separatedBy: "locked Walrus removal").count }
+        let before = locks()
+        guard let notice = Git.recoverWorktreeRemovals(projects: [repo]).first(where: \.diskMissing) else { return t.fail("\(step): not offered") }
+        t.expect(!notice.canDismiss && notice.message.contains("right disk"))
+        // Dismiss is for folders that are known to be gone. This needs its own confirmation.
+        t.expect(!Git.dismissRemoval(notice).isOK && Git.removalPending(path))
+        t.expect(Git.dismissRemoval(notice, givingUpDisk: true).isOK)
+        t.expect(!Git.removalPending(path))
+        t.expect(Git.recoverWorktreeRemovals(projects: [repo]).isEmpty)
+        t.eq(locks(), before)
+        t.eq(text(real + "/" + (step == .notes ? "topic" : try fm.contentsOfDirectory(atPath: real)[0]) + "/readme"), "edited")
+        if copy { t.eq(try fm.contentsOfDirectory(atPath: trees), try fm.contentsOfDirectory(atPath: real)) }
+        // The chat can go on in a new checkout, wherever Git let go of the old one.
+        if step != .notes {
+          if copy { try fm.removeItem(atPath: trees) }
+          try fm.createDirectory(atPath: trees, withIntermediateDirectories: false)
+          t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges, "\(step)")
+          t.eq(text(path + "/readme"), "edited")
+        }
+        // The disk is back after all, and with it the removal. A newer checkout is left alone.
+        let aside = try fm.contentsOfDirectory(atPath: folder).first { $0.hasSuffix(".dismissed") }!
+        try data.write(to: URL(fileURLWithPath: folder + "/" + aside))
+        let now = text(path + "/readme")
+        try? fm.moveItem(atPath: trees, toPath: repo + ".newer")
+        try fm.moveItem(atPath: real, toPath: trees)
+        if step != .notes { try? fm.moveItem(atPath: repo + ".newer/topic", toPath: path) }
+        try? fm.removeItem(atPath: repo + ".newer")
+        let returned = Git.recoverWorktreeRemovals(projects: [repo])
+        t.expect(!returned.isEmpty, "\(step): the removal didn't return")
+        t.eq(text(path + "/readme"), step == .notes ? "edited" : now, "\(step)")
+      }
+    }
+  }
+  // A disk that is there says nothing of the kind.
+  try interrupted(.moved) { repo, path, parked in
+    try fm.moveItem(atPath: parked, toPath: repo + ".rescue")
+    defer { try? fm.removeItem(atPath: repo + ".rescue") }
+    guard let notice = Git.recoverWorktreeRemovals(projects: [repo]).first else { return t.fail("not reported") }
+    t.expect(!notice.diskMissing && notice.canDismiss)
+  }
+}

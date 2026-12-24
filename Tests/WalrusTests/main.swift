@@ -42,6 +42,7 @@ runSuites([
   ("removal-recreate.crash", recreateCrashTests),
   ("removal-rollback.moved", rollbackMovedBranchTests),
   ("removal-released", releasedPathTests),
+  ("removal-lost-disk", lostDiskTests),
   ("removal-branch.crash", removedBranchTests),
   ("removal-branch.in-use", branchInUseTests),
   ("removal-stale-write", staleWriteTests),

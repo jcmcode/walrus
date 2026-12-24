@@ -8,11 +8,15 @@ extension Git {
     package let reveal: String?
     /// Set when the folders are gone and only the record is left (`Git.dismissRemoval`).
     package let record: String?
-    package var canDismiss: Bool { record != nil }
+    package var canDismiss: Bool { record != nil && !diskMissing }
+    /// The disk isn't connected, or another one is in its place.
+    package let diskMissing: Bool
     package var id: String { reveal ?? path }
 
-    package init(project: String?, path: String, message: String, reveal: String?, record: String? = nil) {
+    package init(project: String?, path: String, message: String, reveal: String?, record: String? = nil,
+                 diskMissing: Bool = false) {
       self.record = record
+      self.diskMissing = diskMissing
       self.project = project
       self.path = path
       self.message = message
@@ -30,8 +34,9 @@ extension Git {
 
   /// Forget an interrupted removal whose folder is gone. Only the record is set aside: no
   /// checkout, branch or note is touched. The identity is checked again under the lock, so a
-  /// folder that came back, or a disk that was connected, stays reported.
-  package static func dismissRemoval(_ notice: RemovalNotice) -> Result<Void, GitError> {
+  /// folder that came back, or a disk that was connected, stays reported. `givingUpDisk` is the
+  /// user's word that a missing disk is gone for good.
+  package static func dismissRemoval(_ notice: RemovalNotice, givingUpDisk: Bool = false) -> Result<Void, GitError> {
     do throws(GitError) {
       let changed = GitError("The folders changed. Choose Try Again.")
       guard let record = notice.record, let initial = readRemoval(URL(fileURLWithPath: record)) else { throw changed }
@@ -39,7 +44,8 @@ extension Git {
         throw GitError("Another process is handling \(initial.path).")
       }
       defer { close(fd) }
-      guard let job = readRemoval(URL(fileURLWithPath: record)), job.id == initial.id, job.canDismiss else { throw changed }
+      guard let job = readRemoval(URL(fileURLWithPath: record)), job.id == initial.id,
+        givingUpDisk ? job.diskMissing : job.canDismiss else { throw changed }
       try job.dismiss()
       return .success(())
     } catch { return .failure(error) }
@@ -160,7 +166,7 @@ extension Git {
         let dismiss = job.canDismiss && entryExists(job.recordURL.path)
         let message = job.remaining(error) + (dismiss ? " If it is gone for good, choose Dismiss. That only forgets the record." : "")
         notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: reveal,
-                                     record: dismiss ? job.recordURL.path : nil))
+                                     record: dismiss || job.diskMissing ? job.recordURL.path : nil, diskMissing: job.diskMissing))
       }
     }
 

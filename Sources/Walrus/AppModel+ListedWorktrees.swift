@@ -104,7 +104,7 @@ extension AppModel {
     } else { alert.informativeText += "\n\n" + text }
   }
 
-  private func confirmCleanup(_ alert: NSAlert, button: String) async -> Bool {
+  func confirmCleanup(_ alert: NSAlert, button: String) async -> Bool {
     guard let mainWindow else { return false }
     alert.alertStyle = .warning
     alert.addButton(withTitle: "Cancel")

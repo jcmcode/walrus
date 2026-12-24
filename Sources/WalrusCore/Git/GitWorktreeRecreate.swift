@@ -241,11 +241,18 @@ extension Git {
     return refs.allSatisfy { g(repo, ["update-ref", "--no-deref", "-d", $0]).ok }
   }
 
+  private static func setAsideRemoval(_ id: UUID) -> RemovalJournal? {
+    let files = (try? FileManager.default.contentsOfDirectory(at: removalDirectory, includingPropertiesForKeys: nil)) ?? []
+    guard let file = files.first(where: { $0.lastPathComponent.hasSuffix(".\(id).json.dismissed") }),
+      let data = try? Data(contentsOf: file), let job = try? JSONDecoder().decode(RemovalJournal.self, from: data) else { return nil }
+    return job.id == id ? job : nil
+  }
+
   /// True when the registration git keeps for the missing worktree whose `checkoutKey` is
   /// `key` holds nothing that clearing it would destroy: nothing staged (its index is
-  /// `head`'s tree), no submodule repositories and no unfinished merge, rebase, cherry-pick,
+  /// `head`'s tree, or the one in the notes), no submodule repositories and no unfinished merge, rebase, cherry-pick,
   /// revert or bisect.
-  private static func staleRegistrationIsClean(main: String, key: String, head: String) throws(GitError) -> Bool {
+  private static func staleRegistrationIsClean(main: String, key: String, head: String, saved: String?) throws(GitError) -> Bool {
     let common = try checked(g(main, ["rev-parse", "--path-format=absolute", "--git-common-dir"]))
     for id in (try? FileManager.default.contentsOfDirectory(atPath: common + "/worktrees")) ?? [] {
       let admin = common + "/worktrees/" + id
@@ -266,7 +273,8 @@ extension Git {
       guard lstat(admin + "/index", &info) == 0 else { return errno == ENOENT }  // never checked out: nothing staged
       guard info.st_mode & S_IFMT == S_IFREG else { return false }
       let index = try checked(gitWithIndex(admin + "/index", ["-C", main] + throwawayIndexConfig + ["write-tree"]))
-      return try index == checked(g(main, ["rev-parse", "--verify", "\(head)^{tree}"]))
+      let committed = try checked(g(main, ["rev-parse", "--verify", "\(head)^{tree}"]))
+      return index == saved || index == committed
     }
     return false
   }
@@ -303,6 +311,11 @@ extension Git {
       guard isFolder.boolValue else { throw GitError("\(parent) isn't a folder, so the worktree can't be recreated in it.") }
       guard let main = mainWorktreePath(repo) else { throw GitError("No Git repository at \(repo).") }
       let key = checkoutKey(path)
+      // The user gave up on the disk with the old checkout. Its registration, lock and all,
+      // makes room the way a removal does it, so it can still go back.
+      if let id = worktrees(main).dropFirst().first(where: { checkoutKey($0.path) == key })?.removalID, let job = setAsideRemoval(id) {
+        try job.parkRegistration()
+      }
       let registered = worktrees(main)
       // A folder deleted by hand leaves its registration behind, and git won't reuse the path.
       let stale = registered.dropFirst().first { checkoutKey($0.path) == key }
@@ -318,7 +331,7 @@ extension Git {
         // Clearing the registration deletes its index and its HEAD. A folder that was moved
         // rather than deleted may still own staged work or a detached commit there.
         guard stale.branch != nil, !stale.isDetached, let head = stale.head,
-          try staleRegistrationIsClean(main: main, key: key, head: head)
+          try staleRegistrationIsClean(main: main, key: key, head: head, saved: RemovalNotes(path, main: main).index)
         else {
           throw GitError(
             "Git still lists a worktree at \(stale.path), and it holds staged changes, a detached commit, "
@@ -364,7 +377,7 @@ extension Git {
       // repopulated. Git can reuse an absent, unlocked stale registration on add.
       if let stale {
         guard !entryExists(path), let head = stale.head, worktrees(main) == registered,
-          try staleRegistrationIsClean(main: main, key: key, head: head) else {
+          try staleRegistrationIsClean(main: main, key: key, head: head, saved: notes.index) else {
           throw GitError("The missing checkout or its registration changed. Try again.")
         }
       }

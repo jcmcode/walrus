@@ -282,6 +282,12 @@ extension Git {
       }
     }
 
+    /// What `unregister` does, for a removal that was given up on. Reversible in the same way.
+    func parkRegistration() throws(GitError) {
+      guard adminID.matches(admin), !entryExists(path) else { throw GitError("Cannot identify the registration at \(admin).") }
+      guard renamex_np(admin, registration, UInt32(RENAME_EXCL)) == 0 else { throw removalError("Cannot move the registration at \(admin)") }
+    }
+
     /// Each folder is either there, or its disk is and the folder isn't.
     func checkParents() throws(GitError) {
       guard parentID.volume != nil, commonID.volume != nil else {
@@ -432,9 +438,16 @@ extension Git {
       (try? checkParents()) != nil && !rootID.matches(parked) && (!rootID.matches(path) || commonID.vanished(from: common))
     }
 
-    /// Set the record aside and let Git's registration go. No checkout is touched.
+    /// The disk these folders were on isn't here. Only the user can know that it never will be.
+    var diskMissing: Bool {
+      guard parentID.volume != nil, commonID.volume != nil, !rootID.matches(parked), !rootID.matches(path) else { return false }
+      return !(parentID.matches(parent) || parentID.vanished(from: parent)) || !(commonID.matches(common) || commonID.vanished(from: common))
+    }
+
+    /// Set the record aside. No checkout is touched. Git's registration is let go too, unless
+    /// the checkout may still exist on a disk that isn't here.
     func dismiss() throws(GitError) {
-      try unlock()
+      if !diskMissing { try unlock() }
       guard renamex_np(recordURL.path, dismissedURL.path, UInt32(RENAME_EXCL)) == 0 else {
         throw removalError("Cannot dismiss the record for \(path)")
       }
