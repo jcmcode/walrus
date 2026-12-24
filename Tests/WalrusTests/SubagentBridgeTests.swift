@@ -848,6 +848,10 @@ func subagentBridgeTests(_ t: T) throws {
         baseCommand: "claude --session-id 'abc' 'fix bug'", spec: claudeSpec, thread: rootThread)
       t.expect(claudeCmd.hasPrefix("claude --plugin-dir "))
       t.expect(claudeCmd.hasSuffix(" --session-id 'abc' 'fix bug'"))
+      // An executable whose quoted path has a space keeps its options outside the quotes.
+      let spaced = coordinator.tuiLaunchCommand(
+        baseCommand: "'/Apps/My Tools/claude' --resume", spec: claudeSpec, thread: rootThread)
+      t.expect(spaced.hasPrefix("'/Apps/My Tools/claude' --plugin-dir ") && spaced.hasSuffix(" --resume"), spaced)
       let claudePlugin = stagingDir
         .appendingPathComponent(rootThread.id.uuidString.lowercased())
         .appendingPathComponent("claude-plugin")
@@ -1751,6 +1755,11 @@ func subagentOrchestratorTests(_ t: T) throws {
       t.expect(!busy(orchestrator) && !busy(lead) && busy(leaf))
       guard case .object(var args) = stop else { continue }
       args["subagent_id"] = id
+      // A blank id names nobody, not the only subagent there is.
+      let client = SubagentBridgeClient(socketPath: iso.socketPath, token: bridge.register(threadID: root.id, depth: 0))
+      defer { client.close() }
+      t.eq(try bridgeCall(t, rig, client, "cancel_agent", ["subagent_id": " "])["isError"]?.bool, true)
+      t.expect(busy(leaf))
       t.eq(try call(root, "cancel_agent", .object(args))["note"], nil)
       t.expect(rig.wait { !busy(leaf) }, "leaf stops with its orchestrator")
       let after = try call(root, "agent_status", ["subagent_id": id])

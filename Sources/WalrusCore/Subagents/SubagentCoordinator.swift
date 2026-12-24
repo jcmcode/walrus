@@ -292,8 +292,8 @@ public final class SubagentCoordinator {
   private static func insertAfterFirstToken(_ insertion: String, in command: String) -> String {
     let trimmed = command.trimmingCharacters(in: .whitespaces)
     guard !trimmed.isEmpty else { return command }
-    guard let space = trimmed.firstIndex(where: \.isWhitespace) else { return "\(trimmed) \(insertion)" }
-    return "\(trimmed[..<space]) \(insertion)\(trimmed[space...])"
+    let end = CommandLine.firstWordEnd(trimmed)
+    return "\(trimmed[..<end]) \(insertion)\(trimmed[end...])"
   }
 
   // MARK: - Session lifecycle notifications (forwarded from AppModel / host)
@@ -714,7 +714,7 @@ public final class SubagentCoordinator {
         }
         return .object(o)
       }
-    let children = host.childThreads(of: parent.id).map { summarizeChild($0, host: host) }
+    let children = host.childThreads(of: parent.id).map { JSON.object(summarizeChild($0, host: host)) }
     return [
       "available_agents": .array(available),
       "can_spawn": .bool(
@@ -836,24 +836,21 @@ public final class SubagentCoordinator {
         // Tracked, so deleting the child stops it; its result is read, so no status file is left.
         WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: name) { [weak self] update in
           NSLog("walrus: worktree setup for subagent %@: %@", name, update.lines.joined(separator: " | "))
-          await self?.reportWorktreeSetup(child, update)
+          await self?.host?.reportWorktreeSetup(
+            WorktreeSetupNotice(thread: child, lines: update.lines, isFailure: update.isFailure))
         }
       }
     }
     let session = host.sessionForSubagent(child)
     session.send(prompt)
 
-    guard wait else { return summarizeChild(child, host: host, includeOutput: false) }
+    guard wait else { return .object(summarizeChild(child, host: host, includeOutput: false)) }
     return await waitAndSummarize(child, host: host, timeout: timeout)
-  }
-
-  private func reportWorktreeSetup(_ child: ThreadInfo, _ update: WorktreeSetupRuns.Update) {
-    host?.reportWorktreeSetup(WorktreeSetupNotice(thread: child, lines: update.lines, isFailure: update.isFailure))
   }
 
   private func handleSendToAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
-    let idRaw = try requireChildID(args)
+    let idRaw = try Self.requiredString(args, "subagent_id")
     let message = try Self.requiredString(args, "message")
     let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
     let wait = args["wait"]?.bool ?? true
@@ -893,7 +890,7 @@ public final class SubagentCoordinator {
     session.send(message)
 
     guard wait else {
-      return summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
+      return .object(summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false))
     }
     return await waitAndSummarize(child, host: host, timeout: timeout)
   }
@@ -902,12 +899,11 @@ public final class SubagentCoordinator {
   private func waitAndSummarize(_ child: ThreadInfo, host: any SubagentHost, timeout: Double) async -> JSON {
     let timedOut = await waitUntilDone(threadIDs: [child.id], mode: .all, timeout: timeout)
     var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: true)
-    if timedOut, case .object(var o) = out {
-      o["timed_out"] = true
-      o["note"] = "Subagent is still running. Call wait_agents or agent_status to check back."
-      out = .object(o)
+    if timedOut {
+      out["timed_out"] = true
+      out["note"] = "Subagent is still running. Call wait_agents or agent_status to check back."
     }
-    return out
+    return .object(out)
   }
 
   private func handleWaitAgents(caller: SubagentCaller, args: JSON) async throws -> JSON {
@@ -927,7 +923,7 @@ public final class SubagentCoordinator {
     let timedOut = await waitUntilDone(
       threadIDs: Set(targets.map(\.id)), mode: mode, timeout: clampedTimeout(args["timeout_seconds"]))
     let results = targets.map { t in
-      summarizeChild(host.threadInfo(for: t.id) ?? t, host: host, includeOutput: true)
+      JSON.object(summarizeChild(host.threadInfo(for: t.id) ?? t, host: host, includeOutput: true))
     }
     return ["subagents": .array(results), "timed_out": .bool(timedOut)]
   }
@@ -937,22 +933,21 @@ public final class SubagentCoordinator {
     if let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty {
       let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
       var out = summarizeChild(child, host: host, includeOutput: true)
-      if let s = host.existingSession(child.id), s.isConnected, case .object(var o) = out {
-        var avail: [String: JSON] = [:]
-        Self.describeOptions(into: &avail, models: s.models, modes: s.modes, effort: s.effortSetting)
-        if !avail.isEmpty { o["available"] = .object(avail) }
-        out = .object(o)
+      if let s = host.existingSession(child.id), s.isConnected {
+        // Ids, the values the tools accept.
+        let offered = ["models": s.models, "modes": s.modes, "efforts": s.effortSetting?.choices ?? []]
+          .filter { !$0.value.isEmpty }
+        if !offered.isEmpty { out["available"] = .object(offered.mapValues { .array($0.map { .string($0.id) }) }) }
       }
-      return out
+      return .object(out)
     }
-    let all = host.childThreads(of: parent.id).map { summarizeChild($0, host: host, includeOutput: false) }
+    let all = host.childThreads(of: parent.id).map { JSON.object(summarizeChild($0, host: host, includeOutput: false)) }
     return ["subagents": .array(all)]
   }
 
   private func handleCancelAgent(caller: SubagentCaller, args: JSON) throws -> JSON {
     let (host, parent) = try requireParent(caller)
-    let idRaw = try requireChildID(args)
-    let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
+    let child = try resolveOwnedChild(Self.requiredString(args, "subagent_id"), parentID: parent.id, host: host)
     let session = host.existingSession(child.id)
     if let session, args["shutdown"]?.bool != true {
       session.cancel()
@@ -964,17 +959,13 @@ public final class SubagentCoordinator {
     }
     var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
     // Agents below may take a moment to stop; don't advise waiting for what was just cancelled.
-    if case .object(var o) = out {
-      o["note"] = nil
-      out = .object(o)
-    }
-    return out
+    out["note"] = nil
+    return .object(out)
   }
 
   private func handleSetAgentOptions(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
-    let idRaw = try requireChildID(args)
-    let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
+    let child = try resolveOwnedChild(Self.requiredString(args, "subagent_id"), parentID: parent.id, host: host)
     let model = Self.optionalString(args["model"])
     let effort = Self.optionalString(args["effort"])
     let requestedMode = Self.optionalString(args["mode"])
@@ -1008,16 +999,13 @@ public final class SubagentCoordinator {
     var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
     let note = session.isBusy ? "Applied; the turn already running may keep its previous settings."
       : session.isConnected ? nil : "Saved; applied and validated when the subagent next runs."
-    if let note, case .object(var o) = out {
-      o["note"] = .string(note)
-      out = .object(o)
-    }
-    return out
+    if let note { out["note"] = .string(note) }
+    return .object(out)
   }
 
   private func handleFinishAgentWorktree(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
-    let idRaw = try requireChildID(args)
+    let idRaw = try Self.requiredString(args, "subagent_id")
     guard let rawAction = args["action"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
       !rawAction.isEmpty
     else {
@@ -1402,13 +1390,6 @@ public final class SubagentCoordinator {
     throw CoordinatorError("No subagent found matching '\(idRaw)' for this thread.")
   }
 
-  private func requireChildID(_ args: JSON) throws -> String {
-    guard let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty else {
-      throw CoordinatorError("Missing required parameter 'subagent_id'.")
-    }
-    return idRaw
-  }
-
   private static func optionalString(_ j: JSON?) -> String? {
     let v = j?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
     return (v?.isEmpty == false) ? v : nil
@@ -1455,16 +1436,6 @@ public final class SubagentCoordinator {
     return id
   }
 
-  /// Offered models / modes / effort levels, as ids (the values the tools accept).
-  private static func describeOptions(
-    into o: inout [String: JSON], models: [SessionChoice], modes: [SessionChoice],
-    effort: SessionSetting?
-  ) {
-    if !models.isEmpty { o["models"] = .array(models.map { .string($0.id) }) }
-    if !modes.isEmpty { o["modes"] = .array(modes.map { .string($0.id) }) }
-    if let effort, !effort.choices.isEmpty { o["efforts"] = .array(effort.choices.map { .string($0.id) }) }
-  }
-
   private func clampedTimeout(_ j: JSON?) -> Double {
     let raw = j?.double ?? j?.int.map(Double.init) ?? defaultTimeoutSeconds
     return min(max(raw, 1), 1800)
@@ -1488,7 +1459,7 @@ public final class SubagentCoordinator {
       .filter { $0.id != threadID && !isSettled($0.id) }.count
   }
 
-  private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true) -> JSON {
+  private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true) -> [String: JSON] {
     let session = host.existingSession(thread.id)
     let state = Self.stateName(session)
 
@@ -1561,7 +1532,7 @@ public final class SubagentCoordinator {
     } else if !reply.isEmpty {
       obj["last_output_preview"] = .string(reply.count > 240 ? String(reply.prefix(237)) + "..." : reply)
     }
-    return .object(obj)
+    return obj
   }
 
   /// Items emitted during the latest turn (after the most recent user message).
@@ -1580,12 +1551,7 @@ public final class SubagentCoordinator {
   }
 
   private static func branchSlug(agent: String, role: String) -> String {
-    let cleaned = role.lowercased().map { ch -> Character in
-      (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "-"
-    }
-    let collapsed = String(cleaned).split(separator: "-").prefix(4).joined(separator: "-")
     let suffix = String(UUID().uuidString.prefix(6)).lowercased()
-    let base = collapsed.isEmpty ? "task" : collapsed
-    return "\(Git.subagentBranchPrefix)\(agent)-\(base)-\(suffix)"
+    return "\(Git.subagentBranchPrefix)\(agent)-\(RambleScheduler.slug(role, words: 4))-\(suffix)"
   }
 }

@@ -191,23 +191,10 @@ public enum SubagentSkill {
   ) throws -> URL {
     let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
     let pluginDir = sessionDir.appendingPathComponent("claude-plugin")
-    let manifestDir = pluginDir.appendingPathComponent(".claude-plugin")
-    let skillDir = pluginDir.appendingPathComponent("skills/\(skillName)")
-    let fm = FileManager.default
-    try fm.createDirectory(at: manifestDir, withIntermediateDirectories: true)
-    try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
-    chmod(sessionDir.path, 0o700)
-
-    let manifest: JSON = [
-      "name": "walrus",
-      "version": "0.1.0",
-      "description": "Walrus cross-agent subagents",
-    ]
-    try writeSecretFile(manifest.pretty, to: manifestDir.appendingPathComponent("plugin.json"), secret: false)
-
-    let mcpConfig = mcpServersFile(socketPath: socketPath, token: token, helperExecutable: helperExecutable)
-    try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent(".mcp.json"), secret: true)
-    try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
+    try stagePlugin(
+      pluginDir, in: sessionDir, manifestFile: ".claude-plugin/plugin.json",
+      manifest: ["name": "walrus", "version": "0.1.0", "description": "Walrus cross-agent subagents"],
+      mcpFile: ".mcp.json", socketPath: socketPath, token: token, helperExecutable: helperExecutable)
     return pluginDir
   }
 
@@ -219,24 +206,26 @@ public enum SubagentSkill {
   ) throws -> URL {
     let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
     let rootDir = sessionDir.appendingPathComponent("agy-workspace")
-    let pluginDir = rootDir.appendingPathComponent(".agents/plugins/walrus")
-    let skillDir = pluginDir.appendingPathComponent("skills/\(skillName)")
-    let fm = FileManager.default
-    try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
-    chmod(sessionDir.path, 0o700)
-
-    let manifest: JSON = ["name": "walrus"]
-    try writeSecretFile(manifest.pretty, to: pluginDir.appendingPathComponent("plugin.json"), secret: false)
-
-    let mcpConfig = mcpServersFile(socketPath: socketPath, token: token, helperExecutable: helperExecutable)
-    try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent("mcp_config.json"), secret: true)
-    try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
+    try stagePlugin(
+      rootDir.appendingPathComponent(".agents/plugins/walrus"), in: sessionDir, manifestFile: "plugin.json",
+      manifest: ["name": "walrus"], mcpFile: "mcp_config.json",
+      socketPath: socketPath, token: token, helperExecutable: helperExecutable)
     return rootDir
   }
 
-  /// The `mcpServers` file both plugin layouts use; it carries the token, so it's written `0600`.
-  private static func mcpServersFile(socketPath: String, token: String, helperExecutable: String) -> JSON {
-    [
+  /// What both plugin layouts hold. The MCP file carries the token, so it's written `0600`.
+  private static func stagePlugin(
+    _ pluginDir: URL, in sessionDir: URL, manifestFile: String, manifest: JSON, mcpFile: String,
+    socketPath: String, token: String, helperExecutable: String
+  ) throws {
+    let manifestURL = pluginDir.appendingPathComponent(manifestFile)
+    let skillDir = pluginDir.appendingPathComponent("skills/\(skillName)")
+    for dir in [manifestURL.deletingLastPathComponent(), skillDir] {
+      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    chmod(sessionDir.path, 0o700)
+    try writeSecretFile(manifest.pretty, to: manifestURL, secret: false)
+    let mcpConfig: JSON = [
       "mcpServers": [
         "walrus": [
           "command": .string(helperExecutable),
@@ -248,6 +237,8 @@ public enum SubagentSkill {
         ]
       ]
     ]
+    try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent(mcpFile), secret: true)
+    try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
   }
 
   /// Codex `-c` TOML override pairs injecting the `walrus` stdio MCP server per session.
