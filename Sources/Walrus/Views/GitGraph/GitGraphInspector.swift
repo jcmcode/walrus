@@ -17,7 +17,9 @@ struct GitCommitInspector: View {
   let copiedHash: Bool
   let onCopyHash: () -> Void
   let onJumpToCommit: (String) -> Void
-  let onShowCommands: () -> Void
+  /// For a commit no branch points at. A branch's own actions are in `GitBranchSection`.
+  let actions: [GitGraphAction]
+  let perform: (GitGraphAction) -> Void
   /// Starts over for each commit (the view is keyed by its hash).
   @State private var showsAllFiles = false
   @State private var showsAllBranches = false
@@ -46,6 +48,14 @@ struct GitCommitInspector: View {
           .foregroundStyle(Theme.textMuted)
           .fixedSize(horizontal: false, vertical: true)
         links(c)
+        if !actions.isEmpty {
+          ChipFlowLayout(spacing: 6, lineSpacing: 6) {
+            ForEach(actions) { action in
+              GitScreenButton(title: action.title, symbol: action.symbol) { perform(action) }
+            }
+          }
+          .padding(.top, 5)
+        }
       }
 
       if graph.isDetachedHead && c.isHead { detachedWarning }
@@ -156,14 +166,9 @@ struct GitCommitInspector: View {
   private var detachedWarning: some View {
     HStack(alignment: .firstTextBaseline, spacing: 8) {
       Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Theme.amber)
-      VStack(alignment: .leading, spacing: 5) {
-        Text("You're on this commit, not on a branch (detached HEAD). Create a branch before you commit, or the new work is easy to lose.")
-          .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
-          .fixedSize(horizontal: false, vertical: true)
-        Button("Show the command", action: onShowCommands)
-          .buttonStyle(.plain)
-          .font(Theme.ui(12, .medium)).foregroundStyle(Theme.accent)
-      }
+      Text("You're on this commit, not on a branch (detached HEAD). Create a branch before you commit, or the new work is easy to lose.")
+        .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+        .fixedSize(horizontal: false, vertical: true)
     }
     .padding(10)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -295,7 +300,8 @@ private struct CommitFileRow: View {
 
 // MARK: - Commands
 
-/// Commands for the selected commit. They are only ever copied, never run.
+/// Commands for the selected commit, to copy or to have typed in a terminal. Walrus never runs
+/// them: what it runs goes through the review sheet.
 struct GitCommandsInspector: View {
   let node: GitGraphNode
   let graph: GitGraphData
@@ -303,6 +309,7 @@ struct GitCommandsInspector: View {
   let copiedCommandID: String?
   @Binding var category: GitCommandSuggestion.Category?
   let onCopy: (GitCommandSuggestion) -> Void
+  let onOpenTerminal: (GitCommandSuggestion) -> Void
 
   var body: some View {
     let suggestions = GitGraphCommands.suggestions(
@@ -313,7 +320,7 @@ struct GitCommandsInspector: View {
         Text(node.commit.subject)
           .font(Theme.ui(12, .medium)).foregroundStyle(Theme.text)
           .lineLimit(1)
-        Text("Copy a command and run it yourself. Nothing runs from here.")
+        Text("Open in Terminal types the command for you. It runs when you press Return there.")
           .font(Theme.ui(11)).foregroundStyle(Theme.textMuted)
           .fixedSize(horizontal: false, vertical: true)
       }
@@ -330,7 +337,9 @@ struct GitCommandsInspector: View {
           VStack(alignment: .leading, spacing: 12) {
             if category == nil { SectionLabel(GitGraphWording.title(group)) }
             ForEach(items) { s in
-              GitCommandRow(suggestion: s, copied: copiedCommandID == s.id) { onCopy(s) }
+              GitCommandRow(suggestion: s, copied: copiedCommandID == s.id, onOpenTerminal: { onOpenTerminal(s) }) {
+                onCopy(s)
+              }
             }
           }
         } else if category != nil {
@@ -358,12 +367,12 @@ struct GitCommandsInspector: View {
   }
 }
 
-/// What a command does, the command, and a button that copies it.
+/// What a command does, the command, and buttons that copy it or type it in a terminal.
 struct GitCommandRow: View {
   let suggestion: GitCommandSuggestion
   let copied: Bool
+  let onOpenTerminal: () -> Void
   let onCopy: () -> Void
-  @State private var hover = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 5) {
@@ -378,28 +387,25 @@ struct GitCommandRow: View {
           Text("Changes the repository").font(Theme.ui(11)).foregroundStyle(Theme.amber).fixedSize()
         }
       }
-      HStack(alignment: .firstTextBaseline, spacing: 8) {
-        // Never cut short: a command has to be readable in full before it is copied.
+      VStack(alignment: .leading, spacing: 7) {
+        // Never cut short: a command has to be readable in full before it is used.
         Text(suggestion.command)
           .font(Theme.mono(11.5))
           .foregroundStyle(Theme.text)
           .textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity, alignment: .leading)
-        Button(action: onCopy) {
-          HStack(spacing: 4) {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 10))
-            Text(copied ? "Copied" : "Copy").font(Theme.ui(11, .medium))
-          }
-          .foregroundStyle(copied ? Theme.green : (hover ? Theme.text : Theme.textDim))
-          .fixedSize()
-          .contentShape(Rectangle())
+        HStack(spacing: 14) {
+          GitTextButton(
+            title: copied ? "Copied" : "Copy", symbol: copied ? "checkmark" : "doc.on.doc",
+            tint: copied ? Theme.green : nil, action: onCopy)
+            .accessibilityLabel(copied ? "Copied" : "Copy \(suggestion.command)")
+          GitTextButton(title: "Open in Terminal", symbol: "terminal", action: onOpenTerminal)
+            .help("Types the command in a new terminal. You run it.")
+            .accessibilityLabel("Open in Terminal: \(suggestion.command)")
         }
-        .buttonStyle(.plain)
-        .help("Copy command to clipboard")
-        .accessibilityLabel(copied ? "Copied" : "Copy \(suggestion.command)")
       }
-      .padding(.horizontal, 9).padding(.vertical, 6)
+      .padding(.horizontal, 9).padding(.vertical, 7)
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
       InlineCodeText(
         suggestion.explanation, baseFont: Theme.ui(11), monoFont: Theme.mono(10.5),
@@ -407,7 +413,6 @@ struct GitCommandRow: View {
       )
       .fixedSize(horizontal: false, vertical: true)
     }
-    .onHover { hover = $0 }
   }
 }
 
@@ -507,6 +512,30 @@ enum GitGraphWording {
       !node.reachableFromBranches.contains(main)
     else { return nil }
     return main
+  }
+
+  /// "2 commits that main doesn't have. main has 1 newer commit."
+  static func distance(_ branch: GitBranchSummary, main: String?) -> String? {
+    guard let main, !branch.isMain, let ahead = branch.aheadOfMain, let behind = branch.behindMain else { return nil }
+    let count = { (n: Int) in n == 1 ? "1 commit" : "\(n) commits" }
+    switch (ahead, behind) {
+    case (0, 0): return "Same as `\(main)`"
+    case (0, _): return "`\(main)` has everything here and \(count(behind)) more"
+    case (_, 0): return "\(count(ahead)) ahead of `\(main)`"
+    default: return "\(count(ahead)) ahead of `\(main)`, \(behind) behind"
+    }
+  }
+
+  /// Put in a chat's composer for the user to read and send.
+  static func finishRequest(_ operation: GitUnfinishedOperation) -> String {
+    var text = "A \(operation.name) is unfinished in this folder"
+    if let branch = operation.branch { text += " on `\(branch)`" }
+    text += "."
+    if !operation.conflicts.isEmpty {
+      text += " These files conflict:\n" + operation.conflicts.map { "- `\($0)`" }.joined(separator: "\n") + "\n"
+    }
+    return text + " Resolve what is left, keeping the intent of both sides, then finish the \(operation.name). "
+      + "Ask me if a choice isn't clear. Don't push."
   }
 
   static func branchHelp(_ b: GitBranchSummary, main: String?) -> String {

@@ -163,7 +163,7 @@ struct MarkdownPanel: View {
       VStack(spacing: 0) {
         MarkdownTabBar(dock: dock, showsChanges: changes != nil)
         if let changes {
-          DiffPanel(model: model.changes(in: changes.cwd), threadID: changes.id)
+          DiffPanel(model: model.changes(in: changes.cwd), threadID: changes.thread)
             .id(changes.cwd)
         } else if let doc = dock.selected {
           MarkdownDocumentPane(doc: doc, dock: dock, width: width - handle)
@@ -201,8 +201,7 @@ private struct EditorEmptyState: View {
       Image(systemName: "curlybraces").font(.system(size: 26, weight: .light)).foregroundStyle(Theme.textFaint)
       Text("Pick a file to read or edit").font(Theme.ui(13, .medium)).foregroundStyle(Theme.textDim)
       HStack(spacing: 8) {
-        // The palette and the side panel list a chat's checkout; without a chat there is none.
-        if model.chromeThread != nil {
+        if model.workPlace != nil {
           Button("Go to File…") { model.showPalette = true }.help("⌘P")
           Button("Browse Files") { model.showFiles() }.help("⇧⌘E")
           Button("Review Changes") { model.openInspector(.diff) }.help("⇧⌘D")
@@ -234,7 +233,7 @@ private struct MarkdownTabBar: View {
     let titles = EditorTabTitle.titles(docs.map { $0.url?.path ?? $0.title })
     VStack(spacing: 0) {
       HStack(spacing: 4) {
-        if let thread = model.chromeThread {
+        if let thread = model.workPlace {
           // Outside the scrolling tabs, so it is always in the same place. The count is the
           // window's own git poll; before that has an answer there is none.
           ChangesTab(count: git?.cwd == thread.cwd ? git?.summary?.changed ?? 0 : 0, selected: showsChanges) {
@@ -255,7 +254,7 @@ private struct MarkdownTabBar: View {
                 .onTapGesture(count: 2) { model.toggleMaximizedEditor() }
                 .accessibilityHidden(true)
             }
-            .padding(.horizontal, model.chromeThread == nil ? 6 : 0)
+            .padding(.horizontal, model.workPlace == nil ? 6 : 0)
             .frame(minWidth: tabsWidth)
           }
           .scrollIndicators(.never)
@@ -309,7 +308,7 @@ private struct MarkdownTabBar: View {
 
   private var openMenu: some View {
     Menu {
-      Button("Go to File… (⌘P)") { model.showPalette = true }.disabled(model.chromeThread == nil)
+      Button("Go to File… (⌘P)") { model.showPalette = true }.disabled(model.workPlace == nil)
       Button("New Markdown File") { model.newMarkdown() }
     } label: {
       Image(systemName: "plus")

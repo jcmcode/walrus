@@ -136,6 +136,7 @@ enum GitGraphSnapshots: SnapshotArea {
         ActivityRail(git: git, thread: thread)
       }
     }
+    renderOperations(r)
   }
 
   /// Fixture graph with linear `main`, 3 other branches (one merged, two active), tags, remotes & HEAD.

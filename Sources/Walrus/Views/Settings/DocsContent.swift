@@ -94,8 +94,9 @@ struct DocTopic: Identifiable {
       DocEntry("Stage, discard and commit", "Stage or discard whole files or single hunks. Type a commit message, or click the sparkles button to have the chat’s agent write one, where that agent supports it."),
       DocEntry("Ask about a change", "Right-click a hunk and choose **Ask Agent About This Hunk**, or comment on a line. The text goes into the message box and is not sent until you send it."),
       DocEntry("Create a pull request", "Click **Branch** in the right-hand bar, then **Create Pull Request…**. Once it exists, **Checks** shows CI results and **Send Failures to Agent** adds the failing logs to your message. Needs the `gh` tool."),
-      DocEntry("Merge a worktree branch", "Right-click the thread and choose **Merge Branch into Base…**. Your main checkout must be clean and on the base branch. It never pushes, and refuses if there are conflicts."),
+      DocEntry("Merge a worktree branch", "Right-click the thread and choose **Merge Branch into Base…**. The review sheet shows what it does first. Your main checkout must be clean and on the base branch. It never pushes, and refuses if there are conflicts."),
       DocEntry("Issues, PRs and branch graph", "Press ⇧⌘G for GitHub issues and pull requests, where you can create and edit issues, and **Assign to Agent…** starts work on one. Press ⇧⌘Y for the branch graph."),
+      DocEntry("Switch, merge and rebase", "Press ⇧⌘Y for the branch graph, then select a branch or right-click it. You can switch, create a branch or worktree, merge and rebase. A review sheet shows the history before and after, and nothing runs until you confirm. **Undo** takes back the last one. The Git command is there to copy or open in a terminal."),
       DocEntry("See how the code connects", "Press ⌥⌘Y for the code map. It shows what uses each folder, file, function or type, and what it uses. It reads Swift, TypeScript, JavaScript, Svelte and Vue, and never runs your code."),
     ]),
     DocTopic("Terminal", symbol: "terminal", entries: [

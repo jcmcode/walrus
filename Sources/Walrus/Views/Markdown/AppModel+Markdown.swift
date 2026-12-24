@@ -36,6 +36,11 @@ final class MarkdownDock {
   /// Only documents are open: no code, and no pictures or PDFs, which use all the room they get.
   var isProse: Bool { !docs.isEmpty && !docs.contains { $0.isCode || $0.isMedia } }
 
+  /// The checkout the user picked to work in, whatever chat is in front. Nil follows the chat.
+  var checkout: String?
+  /// Keep an external checkout's commit message and tree even after the pin moves.
+  @ObservationIgnored var visitedCheckouts = Set<String>()
+
   /// Move the keyboard into the panel, whatever it shows.
   func takeKeyboard() {
     focused = true
@@ -102,6 +107,7 @@ extension AppModel {
     let active = workspace.active
     // Another chat was picked beside the code: the split comes back, not the zoom of the old one.
     if let zoomed = workspace.zoomed, zoomed != active { toggleZoom(zoomed) }
+    dock.checkout = nil
     dock.visible = false
   }
 
@@ -277,9 +283,10 @@ extension AppModel {
 
   // MARK: The Changes tab
 
-  /// The chat whose changes the editor shows instead of a file. Without a chat in front there
-  /// is no checkout to show, and no tab.
-  func changesThread(in dock: MarkdownDock) -> ThreadInfo? { dock.showsChanges ? chromeThread : nil }
+  /// A checkout can have changes without a chat to receive comments.
+  func changesThread(in dock: MarkdownDock) -> (cwd: String, thread: UUID?)? {
+    dock.showsChanges ? workPlace : nil
+  }
 
   /// ⌘W in Code view, unless the chat beside the code has the keyboard (false): from the
   /// changes back to the files, else close the file, and with nothing open leave the code.
@@ -352,7 +359,10 @@ extension AppModel {
   /// Drop what is remembered for checkouts no thread or project has any more, and for `removed`,
   /// a worktree that was just taken off disk. One still on screen goes with its next cleanup.
   func forgetCheckouts(removed: String? = nil) {
-    let known = Set(threads.map(\.cwd) + projects.map(\.path))
+    if let removed {
+      for dock in markdownDocks.values where dock.checkout == removed { dock.checkout = nil }
+    }
+    let known = Set(threads.map(\.cwd) + projects.map(\.path) + markdownDocks.values.flatMap(\.visitedCheckouts))
     func gone(_ cwd: String) -> Bool {
       !known.contains(cwd) || removed.map { cwd == $0 || cwd.hasPrefix($0 + "/") } == true
     }
@@ -365,20 +375,56 @@ extension AppModel {
     }
   }
 
-  /// The checkout the column lists: that of the chat in front, else the project's folder.
-  var filesPlace: (cwd: String, thread: UUID?)? {
-    if let thread = chromeThread { return (thread.cwd, thread.id) }
+  /// The checkout being worked in: the one picked in Code view, else that of the chat in front,
+  /// else the project's folder. Files, Changes, Go to File and the terminal panel all read this,
+  /// so they can't disagree. `thread` is a chat working there, the one in front if it does.
+  var workPlace: (cwd: String, thread: UUID?)? {
+    let front = chromeThread
+    if showingCode, let picked = markdownDock?.checkout, picked != front?.cwd {
+      let there = threads.filter { $0.projectID == activeProjectID && $0.cwd == picked && !$0.archived && !$0.isHidden && !$0.isSubagent }
+      return (picked, there.max { $0.updated < $1.updated }?.id)
+    }
+    if let front { return (front.cwd, front.id) }
     return newThreadTarget.map { ($0.path, nil) }
+  }
+
+  /// Picking another checkout opens Code. Keep the original tab and its undo history,
+  /// even when the file has a counterpart (or is absent) on the other branch.
+  func chooseCheckout(_ path: String?, from root: String? = nil) {
+    guard let pid = markdownProjectID else { return }
+    let previous = root ?? workPlace?.cwd
+    let dock = dock(for: pid)
+    let prior = dock.isShown && !dock.showsChanges ? dock.selected : nil
+    dock.checkout = path == chromeThread?.cwd ? nil : path
+    if let path { dock.visitedCheckouts.insert(path) }
+    if !showingCode { showCode() }
+    guard let next = workPlace?.cwd, let previous, previous != next, let prior, let url = prior.url,
+      let relative = editorPath(url, in: previous) else { return }
+    let target = URL(fileURLWithPath: next).appendingPathComponent(relative)
+    var directory: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: target.path, isDirectory: &directory), !directory.boolValue,
+      Git.path(target.path, isInside: next), !Self.sameFile(url, target)
+    else { return }
+    openPanelDocument(target.path, project: pid, line: prior.isCode ? prior.caret.lines.lowerBound : prior.lineJump?.line,
+                      from: workPlace?.thread)
   }
 
   func showFiles() {
     guard !projects.isEmpty else { return }
+    if !showingCode, inspectorTab == .files {
+      showDiff = false
+      inspectorTab = .diff
+    }
     showsFiles = true
     showColumn()
   }
 
   /// ⇧⌘E: the files, and again for the chats (or, over the code, to put them away).
   func toggleFiles() {
+    // Closing the Files inspector remembers its side until another tab is chosen.
+    if !showingCode, workspace.root != nil, inspectorTab == .files, !agentsShowFiles {
+      return toggleInspector(.files)
+    }
     guard columnShown, showsFiles else { return showFiles() }
     if columnPeek { columnPeek = false } else { showsFiles = false }
   }

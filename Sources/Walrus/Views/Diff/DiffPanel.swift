@@ -75,7 +75,7 @@ struct DiffPanel: View {
     }
     .onAppear { model.appeared() }
     .onDisappear { model.disappeared() }
-    .onChange(of: threadID.map(appModel.worktreeUnavailable) ?? false, initial: true) { _, locked in
+    .onChange(of: appModel.checkoutLocked(cwd, thread: threadID), initial: true) { _, locked in
       if model.locked != locked { model.locked = locked }
     }
     .alert(

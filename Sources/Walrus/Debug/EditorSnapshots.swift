@@ -975,7 +975,8 @@ enum EditorSnapshots: SnapshotArea {
     m.newMarkdown()
     try expect(m.showingCode && m.chromeThread == nil, "code with no chat")
     m.openInspector(.diff)
-    try expect(m.markdownDock?.showsChanges == false, "no checkout, no changes")
+    try expect(m.changesShown && m.workPlace?.cwd == bare.path && m.workPlace?.thread == nil, "project changes without a chat")
+    m.toggleInspector(.diff)
     m.markdownDock?.expanded = true
     try expect(settles { !host.descendants(of: ComposerNSTextView.self).isEmpty }, "the new chat is mounted")
     m.openGitGraph(bare)
@@ -1270,7 +1271,10 @@ enum EditorSnapshots: SnapshotArea {
         m.codeShowsFiles = withFiles
         Snapshots.Renderer(dir: r.dir, model: m).shot(
           "layout-\(panes)\(withFiles ? "-files" : "")", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
-        if panes == 1, withFiles { glass(r, m, git) }
+        if panes == 1, withFiles {
+          glass(r, m, git)
+          FilesSnapshots.checkoutLayouts(r, m, project: project, chats: chats)
+        }
         if panes == 4, !withFiles {
           let shots = Snapshots.Renderer(dir: r.dir, model: m)
           // One of the others wants an answer while you are in the code.

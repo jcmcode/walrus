@@ -223,6 +223,8 @@ public struct GitGraphData: Equatable, Sendable {
   public var laneCount: Int
   public var commitCap: Int
   public var wasTruncated: Bool
+  /// A chat owns this folder and is recreated from its branch, so nothing may switch it.
+  public var keepsBranch = false
 
   public var workingTreeDirty: Int { stagedCount + unstagedCount + untrackedCount }
 

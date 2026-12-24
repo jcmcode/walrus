@@ -70,8 +70,23 @@ final class ChromeGitMonitor {
     var at = Date()
   }
 
+  /// The one polling for the window (SwiftUI builds and drops others), for the palette and
+  /// commands that have something to say in the status bar.
+  private(set) static weak var shown: ChromeGitMonitor?
+
   private(set) var cwd: String?
+  /// SwiftUI can display one frame of the old poll before the new watch task begins.
+  func summary(in directory: String?) -> GitSyncSummary? { directory == cwd ? summary : nil }
+
+  /// What can be done with the branch checked out in `directory`, as far as the poll knows.
+  func branchActions(in directory: String?) -> [GitBranchAction] {
+    guard let summary = summary(in: directory), !summary.detached else { return [] }
+    return GitBranchAction.actions(branch: summary.branch, main: mainBranch)
+  }
+
   var summary: GitSyncSummary?
+  /// The repository's main branch, read once per checkout. What can be merged where depends on it.
+  private(set) var mainBranch: String?
   var pr: PullRequest?
   /// "push" | "pull" | "fetch" while running.
   var busy: String?
@@ -105,9 +120,11 @@ final class ChromeGitMonitor {
   /// Poll loop; run from `.task(id: cwd)` so it cancels when the selection changes.
   func watch(_ cwd: String?) async {
     guard !Task.isCancelled, Snapshots.requested == nil else { return }  // snapshots inject sample state
+    Self.shown = self
     if cwd != self.cwd {
       self.cwd = cwd
       summary = nil
+      mainBranch = nil
       lastRaw = nil
       unchangedPolls = 0
       forcePRRefresh = false
@@ -117,6 +134,11 @@ final class ChromeGitMonitor {
     guard let cwd else { return }
     // Crossed panes don't need a git subprocess apiece during keyboard navigation.
     do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+    if mainBranch == nil {
+      let main = await Task.detached(priority: .utility) { Git.baseBranch(cwd) }.value
+      guard self.cwd == cwd, !Task.isCancelled else { return }
+      mainBranch = main
+    }
     while !Task.isCancelled {
       // An open DiffPanel on this checkout already polls it; reuse its result. Without a
       // shared summary yet (a panel's unchanged polls carry none), run our own once.
@@ -140,8 +162,12 @@ final class ChromeGitMonitor {
   }
 
   /// Sample state for design snapshots.
-  func preview(cwd: String, summary: GitSyncSummary?, pr: PullRequest?, message: Message? = nil) {
+  func preview(
+    cwd: String, summary: GitSyncSummary?, pr: PullRequest?, message: Message? = nil, mainBranch: String? = nil
+  ) {
+    Self.shown = self
     self.cwd = cwd
+    self.mainBranch = mainBranch
     self.summary = summary
     self.pr = pr
     self.message = message
@@ -198,10 +224,20 @@ final class ChromeGitMonitor {
           : Message(text: e.message, isError: true)
       }
       await refresh(cwd, force: true)
-      let shown = message
-      // An error is something to act on, so it stays longer than a confirmation.
-      try? await Task.sleep(for: .seconds(shown?.isError == true ? 15 : 6))
-      if message == shown { message = nil }
+      await expireMessage()
     }
+  }
+
+  /// Something that happened outside the monitor, in the same place as a push's result.
+  func show(_ text: String, isError: Bool) {
+    message = Message(text: text, isError: isError)
+    Task { await expireMessage() }
+  }
+
+  private func expireMessage() async {
+    let shown = message
+    // An error is something to act on, so it stays longer than a confirmation.
+    try? await Task.sleep(for: .seconds(shown?.isError == true ? 15 : 6))
+    if message == shown { message = nil }
   }
 }

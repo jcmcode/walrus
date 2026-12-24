@@ -58,6 +58,7 @@ scripts/bundle.sh [--install]     # build/Walrus.app
 | Handoffs, switching agents | [handoffs.md](agent-docs/handoffs.md) |
 | Shortcuts, panes, unread, notifications | [navigation-notifications.md](agent-docs/navigation-notifications.md) |
 | Saved state, workspace layout | [state-layout.md](agent-docs/state-layout.md) |
+| Branch graph, switching, merging, rebasing | [git-operations.md](agent-docs/git-operations.md) |
 | Diffs, merging, pull requests | [diff-landing.md](agent-docs/diff-landing.md) |
 | GitHub screen, creating and editing issues | [github.md](agent-docs/github.md) |
 | Install script, first-run setup | [setup.md](agent-docs/setup.md) |

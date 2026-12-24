@@ -1,107 +1,15 @@
 import AppKit
 import WalrusCore
 
-/// Threads with a merge being planned, confirmed or run, so a second click can't start
-/// another. An extension can't hold stored state, and nothing needs to observe this.
-@MainActor private var mergesInFlight: Set<UUID> = []
-
-/// Landing an agent's work: merging a thread's worktree branch into its base, and handing a
-/// failing CI run to the thread's agent. Every action here starts from a click, shows what
-/// it will do first, and never pushes.
+/// Landing an agent's work: which chats offer to merge their branch (the merge itself is
+/// reviewed in `AppModel+GitOperations.swift`), and handing work to a chat's composer.
 extension AppModel {
   /// Subagent worktrees branch off their parent's checkout and land through the parent
   /// (`finish_agent_worktree`), so only a user thread's own worktree is offered.
   func canMergeBranch(_ thread: ThreadInfo) -> Bool {
     // The merge is worked out in the thread's checkout, so it needs one.
-    thread.isWorktree && thread.parentThreadID == nil && !mergesInFlight.contains(thread.id)
+    thread.isWorktree && thread.parentThreadID == nil
       && !missingWorktrees.contains(thread.id) && !worktreeWork.contains(thread.id)
-  }
-
-  /// Sidebar › "Merge Branch into Base…". Reads the repository off the main thread, asks,
-  /// then merges in the main checkout. `Git.mergeIntoBase` keeps its refusals: the main
-  /// checkout must already be on the base, clean and not mid-operation, a conflict is
-  /// refused before it starts, and no branch is ever switched. What is merged is the commit
-  /// the alert described, onto the commit it described: if either (or anything else the
-  /// alert said) changed while it was open, the alert comes back with the new facts
-  /// instead. The outcome goes to the notification feed.
-  func mergeThreadBranch(_ thread: ThreadInfo) {
-    guard canMergeBranch(thread), !Snapshots.isIsolatedRun else { return }
-    mergesInFlight.insert(thread.id)
-    let cwd = thread.worktreePath ?? thread.cwd
-    Task {
-      defer { mergesInFlight.remove(thread.id) }
-      let read = { await Task.detached(priority: .userInitiated) { Git.mergePlan(worktree: cwd) }.value }
-      var plan = await read()
-      var changed = false
-      while true {
-        guard await confirmMerge(plan, changed: changed) else { return }
-        let confirmed = plan
-        plan = await read()
-        changed = true
-        guard plan.sameConfirmation(as: confirmed) else { continue }
-        let result = await Task.detached(priority: .userInitiated) {
-          Git.mergeIntoBase(
-            mainRepo: confirmed.mainRepo, branch: confirmed.branch, base: confirmed.base, tip: confirmed.tip,
-            baseTip: confirmed.baseTip)
-        }.value
-        switch result {
-        case .success:
-          postNotification(
-            AppNotification(
-              kind: .finished, title: thread.title, body: confirmed.successSummary, threadID: thread.id,
-              agent: thread.agent))
-        case .failure(let e) where e.sourceMoved || e.baseMoved:
-          // A commit landed on the branch or on the base between the re-read and the merge.
-          plan = await read()
-          continue
-        case .failure(let e) where e.landed:
-          // Merged as confirmed; only bringing the main checkout along went wrong.
-          postNotification(
-            AppNotification(
-              kind: .error, title: thread.title, body: Self.brief(e.message), threadID: thread.id, agent: thread.agent))
-        case .failure(let e):
-          let state = e.nothingChanged ? ", nothing changed" : ""
-          postNotification(
-            AppNotification(
-              kind: .error, title: thread.title,
-              body: "Not merged into '\(confirmed.base)'\(state): \(Self.brief(e.message))",
-              threadID: thread.id, agent: thread.agent))
-        }
-        return
-      }
-    }
-  }
-
-  /// The plan as a sheet on the main window. A plan that can't run only has OK, so the
-  /// reason is read before anything is tried. `changed` marks a second asking.
-  private func confirmMerge(_ plan: MergePlan, changed: Bool) async -> Bool {
-    let alert = NSAlert()
-    alert.messageText = plan.title
-    alert.informativeText =
-      (changed ? "The branch or the main checkout changed while this was open. Nothing was merged.\n\n" : "")
-      + plan.message
-    alert.alertStyle = plan.canMerge && !plan.worktreeDirty && !changed ? .informational : .warning
-    if plan.canMerge {
-      alert.addButton(withTitle: "Merge")
-      alert.addButton(withTitle: "Cancel")
-    } else {
-      alert.addButton(withTitle: "OK")
-    }
-    let response: NSApplication.ModalResponse
-    if let window = mainWindow, window.isVisible {
-      response = await alert.beginSheetModal(for: window)
-    } else {
-      response = alert.runModal()
-    }
-    return plan.canMerge && response == .alertFirstButtonReturn
-  }
-
-  /// Git's conflict output runs to many lines; the feed shows the first few.
-  private static func brief(_ message: String) -> String {
-    let lines = message.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-      .filter { !$0.isEmpty }
-    let text = lines.prefix(3).joined(separator: " ")
-    return text.count > 300 ? String(text.prefix(300)) + "…" : text
   }
 
   /// Puts `text` in the thread's composer and shows the thread. Nothing is sent: the

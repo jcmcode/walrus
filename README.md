@@ -36,6 +36,11 @@ A lightweight native macOS app for working with all your coding agents in one pl
   failing logs to the agent (PR + CI badge via `gh`), or merge a worktree branch into its base from
   the thread's context menu. Every step shows what it will do first. A merge never pushes, and a
   conflict is refused before your main checkout is touched (needs Git 2.38+).
+- **Branch graph.** ⇧⌘Y draws the repository's branches and merges, and works on them: switch or create a
+  branch, open one in its own worktree or remove it, merge, and rebase. One review sheet shows the history
+  before and after, whether `main` moves, which commits get rewritten, and conflicts before they happen.
+  **Undo** takes back the last one. Nothing is pushed. The Git command is always there to copy, or to open in a
+  terminal, typed and ready for you to run.
 - **Code view.** ⇧⌘M puts the editor beside one of your chats: files on the left, code in the
   middle, the agent on the right, with **Changes** as the editor's first tab. ⇧⌘⏎ gives the editor the
   whole window, and the status bar still says which agents are waiting for you.

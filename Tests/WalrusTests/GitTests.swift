@@ -1080,3 +1080,66 @@ func subagentWorktreeGitTests(_ t: T) throws {
     t.eq(decoded.effectiveWorktreePath, "/tmp/wt")
   }
 }
+
+func gitCheckoutTests(_ t: T) throws {
+  let repo = makeRepo()
+  defer { removeCheckout(repo) }
+  write(repo, "keep me", "one")
+  try git(repo, ["add", "."])
+  try git(repo, ["commit", "-qm", "one"])
+  try git(repo, ["branch", "topic"])
+  try git(repo, ["remote", "add", "origin", repo])
+  for name in ["topic", "other/feature", "-f"] {
+    try git(repo, ["update-ref", "refs/remotes/origin/" + name, "HEAD"])
+  }
+  try git(repo, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/topic"])
+  let first = try Git.checkouts(repo)
+  t.eq(first.branches.filter(\.remote).map(\.name).sorted(), ["origin/-f", "origin/other/feature"])
+  func refused(_ action: () throws -> Void, contains part: String = "") {
+    do { try action(); t.fail("expected a refusal") }
+    catch let error as GitError { t.expect(part.isEmpty || error.message.contains(part), error.message) }
+    catch { t.fail("\(error)") }
+  }
+  for name in ["-f", "a b", "@{-1}", "bad\0branch", "topic", "a..b"] {
+    refused { try Git.createBranch(repo, named: name, reviewed: first) }
+  }
+  let topic = first.branches.first { $0.name == "topic" }!
+  refused { try Git.switchBranch(repo, to: first.branches.first { $0.name == "origin/-f" }!, reviewed: first) }
+  for file in ["MERGE_HEAD", "rebase-apply", "CHERRY_PICK_HEAD", "BISECT_START"] {
+    write(repo, ".git/" + file, "main")
+    refused { try Git.switchBranch(repo, to: topic, reviewed: first) }
+    refused { try Git.createBranch(repo, named: "new", reviewed: first) }
+    try FileManager.default.removeItem(atPath: repo + "/.git/" + file)
+  }
+  t.eq(Git.currentBranch(repo), "main")
+  try Git.createBranch(repo, named: "修正/one", reviewed: first)
+  t.eq(Git.currentBranch(repo), "修正/one")
+  refused { try Git.switchBranch(repo, to: topic, reviewed: first) }
+  write(repo, "keep me", "two")
+  try git(repo, ["commit", "-qam", "two"])
+  let second = try Git.checkouts(repo)
+  write(repo, "keep me", "three")
+  refused({ try Git.switchBranch(repo, to: topic, reviewed: second) }, contains: "keep me")
+  t.eq(try String(contentsOfFile: repo + "/keep me", encoding: .utf8), "three")
+  t.eq(Git.currentBranch(repo), "修正/one")
+  write(repo, "keep me", "two")
+  write(repo, "unrelated", "stay")
+  try Git.switchBranch(repo, to: topic, reviewed: second)
+  t.eq(Git.currentBranch(repo), "topic")
+  t.eq(try String(contentsOfFile: repo + "/unrelated", encoding: .utf8), "stay")
+  try Git.switchBranch(repo, to: first.branches.first { $0.name == "origin/other/feature" }!, reviewed: Git.checkouts(repo))
+  t.eq(Git.currentBranch(repo), "other/feature")
+  t.eq(rev(repo, ["rev-parse", "--abbrev-ref", "@{u}"]), "origin/other/feature")
+  let shown = try Git.checkouts(repo)
+  t.expect(!shown.branches.contains { $0.name == "origin/other/feature" })
+  refused { try Git.createBranch(repo + "/gone", named: "missing", reviewed: shown) }
+  refused { _ = try Git.newWorktree(repo, repo: repo, root: "sibling", name: "-f", existing: nil, reviewed: shown) }
+  let other = try Git.newWorktree(repo, repo: repo, root: "sibling", name: "topic", existing: topic, reviewed: shown)
+  t.eq(Git.currentBranch(other.path), "topic")
+  t.expect(FreshWorktrees.claim(other.token, at: other.path))
+  refused({ try Git.switchBranch(repo, to: topic, reviewed: shown) }, contains: other.path)
+  let new = try Git.newWorktree(repo, repo: repo, root: "sibling", name: "fresh", existing: nil, reviewed: shown)
+  t.eq(new.start, shown.current.head)
+  t.expect(FreshWorktrees.claim(new.token, at: new.path))
+  t.eq(Git.currentBranch(repo), "other/feature")
+}

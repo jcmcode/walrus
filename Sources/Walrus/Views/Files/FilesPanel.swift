@@ -121,6 +121,9 @@ struct FilesPanel: View {
       guard !isStaticPreview else { return }
       await reloadFiles()
     }
+    .onChange(of: model.switchedCheckout?.revision) {
+      if model.switchedCheckout?.cwd == cwd { Task { await reloadFiles(force: true) } }
+    }
     .onChange(of: editorPath, initial: true) { _, path in
       guard state.lastEditorPath != path else { return }
       state.lastEditorPath = path
@@ -380,7 +383,7 @@ struct FilesPanel: View {
   }
 
   /// The thread's checkout is missing, or being removed or recreated: nothing is written there.
-  private var worktreeLocked: Bool { threadID.map(model.worktreeUnavailable) ?? false }
+  private var worktreeLocked: Bool { model.checkoutLocked(cwd, thread: threadID) }
 
   private func mention(_ relPath: String) {
     if let tid = threadID { model.insertIntoComposer("@\(relPath) ", thread: tid) }
@@ -440,34 +443,34 @@ private struct CheckoutLabel: View {
   @Environment(ChromeGitMonitor.self) private var git: ChromeGitMonitor?
   let cwd: String
   let threadID: UUID?
-  @State private var projectBranch: String?
+  @State private var switching = false
 
   var body: some View {
     let thread = threadID.flatMap(model.threadInfo(for:))
-    let branch = (git?.cwd == cwd ? git?.summary?.branch : nil) ?? (threadID == nil ? projectBranch : thread?.branch)
-    let worktree = thread?.isWorktree == true
+    let branch = (git?.cwd == cwd ? git?.summary?.branch : nil) ?? thread?.branch
+    let worktree = thread?.isWorktree == true || (model.markdownDock?.checkout == cwd && model.activeProject?.path != cwd)
     let help = [thread?.title, cwd, branch].compactMap { $0 }.joined(separator: "\n")
-    VStack(alignment: .leading, spacing: 3) {
-      Label((cwd as NSString).lastPathComponent, systemImage: worktree ? "square.stack.3d.up" : "folder")
-        .font(Theme.ui(12, .semibold))
-        .foregroundStyle(Theme.text)
-      if let branch, !branch.isEmpty {
-        Label(branch, systemImage: "arrow.triangle.branch")
-          .font(Theme.mono(10.5))
-          .foregroundStyle(Theme.textMuted)
+    Button { switching = true } label: {
+      HStack(spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
+          Label((cwd as NSString).lastPathComponent, systemImage: worktree ? "square.stack.3d.up" : "folder")
+            .font(Theme.ui(12, .semibold))
+            .foregroundStyle(Theme.text)
+          if let branch, !branch.isEmpty {
+            Label(branch, systemImage: "arrow.triangle.branch")
+              .font(Theme.mono(10.5))
+              .foregroundStyle(Theme.textMuted)
+          }
+        }
+        .lineLimit(1).truncationMode(.middle)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        Image(systemName: "chevron.up.chevron.down").font(.system(size: 10)).foregroundStyle(Theme.textMuted)
       }
+      .contentShape(Rectangle())
     }
-    .lineLimit(1).truncationMode(.middle)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .help(help)
-    .accessibilityElement(children: .combine)
-    .accessibilityHint(help)
-    .task(id: threadID) {
-      // Without a chat there is no chrome poll.
-      guard threadID == nil, !Snapshots.isIsolatedRun else { return }
-      let branch = await Task.detached(priority: .utility) { Git.currentBranch(cwd) }.value
-      if !Task.isCancelled { projectBranch = branch }
-    }
+    .buttonStyle(.plain)
+    .help("Switch checkout or branch\n" + help)
+    .popover(isPresented: $switching) { CheckoutSwitcher(cwd: cwd) }
   }
 }
 

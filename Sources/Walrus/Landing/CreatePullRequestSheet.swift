@@ -44,6 +44,8 @@ extension ChromeGitMonitor {
 /// What the rail's branch button offers while the branch has no pull request.
 struct BranchLandingMenu: View {
   let branch: String
+  var actions: [GitBranchAction] = []
+  var review: (GitOperation) -> Void = { _ in }
   let createPullRequest: () -> Void
   let showChanges: () -> Void
 
@@ -57,6 +59,9 @@ struct BranchLandingMenu: View {
       .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 5)
       Divider().padding(.bottom, 2)
       BranchLandingMenuItem(title: "Create Pull Request…", symbol: "arrow.triangle.pull", action: createPullRequest)
+      ForEach(actions) { action in
+        BranchLandingMenuItem(title: action.shortTitle, symbol: "arrow.triangle.merge") { review(action.operation) }
+      }
       BranchLandingMenuItem(title: "Show Changes", symbol: "plusminus", action: showChanges)
     }
     .padding(6)

@@ -126,9 +126,18 @@ public struct WorktreeRelease: Equatable, Sendable {
   /// Whether `other` works in the checkout at `root`: its folder is in it, or its own
   /// worktree is it or sits inside it. The second covers a thread whose `cwd` has moved
   /// elsewhere (a handoff, a nested worktree): removing `root` would still take its checkout.
-  package static func uses(_ other: ThreadInfo, root: String) -> Bool {
-    let root = Git.canonicalPath(root)
-    return uses(other) { path(Git.canonicalPath($0), isInside: root) }
+  package static func uses(
+    _ other: ThreadInfo, root: String, resolve: (String) -> String = Git.canonicalPath
+  ) -> Bool {
+    let root = resolve(root)
+    return uses(other) { path(resolve($0), isInside: root) }
+  }
+
+  /// Any chat, archived ones too, that would lose its folder with `root`.
+  package static func firstUser(
+    of root: String, in all: [ThreadInfo], resolve: (String) -> String = Git.canonicalPath
+  ) -> ThreadInfo? {
+    all.first { uses($0, root: root, resolve: resolve) }
   }
 
   private static func uses(_ other: ThreadInfo, inside: (String) -> Bool) -> Bool {
