@@ -166,6 +166,8 @@ struct ClosureParameter: Sendable {
   var label: String?
   /// Which of the arguments the closure is, where they have no labels.
   var argument: Int?
+  /// The labels of all of them, which say what the parameter there is.
+  var labels: [String]?
   var index: Int
   /// How many the closure takes: `{ i, x in }` takes a pair apart.
   var count: Int
@@ -193,6 +195,8 @@ struct ScannedReference: Sendable {
   var labels: [String]?
   /// What it is called with first, which tells overloads with the same labels apart.
   var first: ScannedValue?
+  /// And with after that, where it has a label. For `change { … }` what the closure returns.
+  var others: [(label: String, value: ScannedValue)] = []
   /// A label in `Foo(name: …)`: the property it sets, when `Foo` has no `init` of its own.
   var sets = false
   /// `rows.count == 3`: compared or asked for more, which a function that isn't called can't be.
@@ -235,6 +239,8 @@ struct ScanState {
   enum Result {
     case symbol(Int)
     case local(symbol: Int, name: String, index: Int)
+    /// A closure or a function inside another, which says itself.
+    case written(TypeName)
     case nobody
   }
   struct Scope {
@@ -253,6 +259,8 @@ struct ScanState {
     var result: Result?
     /// Where the `(` of the call a closure follows is, for the next closure of the same call.
     var call = -1
+    /// The mention of the function that a closure is given to with nothing else: `store.change { … }`.
+    var reference: Int?
   }
 
   let tokens: [CodeToken]
@@ -363,12 +371,12 @@ struct ScanState {
 
   mutating func refer(
     _ name: String, _ receiver: [ChainPart] = [], _ role: CodeLinkRole, at: Int, labels: [String]? = nil, first: ScannedValue? = nil,
-    from: Int? = nil, sets: Bool = false
+    others: [(label: String, value: ScannedValue)] = [], from: Int? = nil, sets: Bool = false
   ) {
     file.references.append(
       ScannedReference(
         from: from ?? owner, receiver: receiver, name: name, role: role, line: token(at).line, at: at, labels: labels, first: first,
-        sets: sets))
+        others: others, sets: sets))
   }
 
   /// Declares a name for the tokens it is visible in.

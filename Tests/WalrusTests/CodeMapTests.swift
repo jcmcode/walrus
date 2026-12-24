@@ -556,6 +556,155 @@ func codeMapValueOrCallTests(_ t: T) throws {
   t.expect(links(map, from: "Page.calls").contains("calls Grid.numberOfRows"), "\(links(map, from: "Page.calls"))")
 }
 
+/// What the source settles by itself, one step further away than where the name is.
+func codeMapSettledTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "Kit.swift": """
+    struct Reply { var sent = 0; func isSent() -> Bool { true }; static func error(_ s: String) -> Reply { Reply() }; static let none = Reply() }
+    struct Wrong { var sent = 0; static func error(_ s: String) -> Wrong { Wrong() }; static let none = Wrong() }
+    enum Outer {
+      struct Middle { struct Inner { var deep = 0 } }
+      enum Fault: Error { case lost }
+    }
+    struct Inner { var deep = 0 }
+    struct Options { var chats = 0; var name = "" }
+    enum Fix { case go(to: Reply, Wrong), plain }
+    enum Value {
+      case text(String), list([Value])
+      var text: String? { nil }
+      var short: Int { 0 }
+    }
+    struct Mark { static let frame = 1; var isWide = false }
+    struct Store {
+      func key(_ url: String) -> Wrong { Wrong() }
+      static func key(_ url: String) -> Reply { Reply() }
+      func open(_ path: String, in cwd: String) {}
+      func open(_ path: String, in id: UUID) {}
+      func change<T>(_ body: (Reply) -> (Bool, T)) -> Wrong? { nil }
+      func change(_ body: (Reply) -> Bool) -> Reply? { nil }
+      func run(_ body: (Reply) -> Void, done: ((Wrong) -> Void)? = nil) {}
+      var note: Reply?
+      func note(in place: String) -> Reply? { note }
+      let first, second: Reply
+      private var one = Reply(), two = Wrong()
+      func pair() { one.sent = 1; two.sent = 2 }
+      static let most = 1
+      func cut(most: Int = most) {}
+      func inner() { key("a").sent = 1 }
+      static func outer() { key("a").sent = 1 }
+    }
+    extension Store { func node(_ a: String) {} }
+    extension NSView { func fill(with other: Int) {} }
+    """,
+    "Use.swift": """
+    func deep(_ a: Outer.Middle.Inner) { _ = a.deep }
+    func fault(_ e: Error) { switch e { case let e as Outer.Fault: print(e)
+      default: break } }
+    func tried() throws -> Reply { return try .error("a") }
+    func either(_ a: Int) -> Reply { return a == 1 && a != 2 ? .none : .error("a") }
+    func set(_ a: Int) { let b: Reply = a == 1 ? .none : .error("a") }
+    func given(_ a: Int) { take(1, a == 1 ? .none : .error("a")) }
+    func take(_ a: Int, _ b: Reply) {}
+    func instead(_ a: Reply?) { let b = a ?? .none }
+    func boxed(_ a: Reply) { if a == (.none) { } }
+    func guarded(_ a: Int) -> Reply { guard a == 1 else { return .error("a") }; do { return .none } }
+    func said() { let a = { () -> Reply in return .none } }
+    func local() -> Wrong { func b() -> Reply { return .none }; return .error("a") }
+    func choice(_ a: Int) { let b = (a == 1 ? Reply() : nil) ?? Reply(); b.sent = 1 }
+    func filled() { func shot(_ a: String, height: Int, width: Int = 1, _ o: Options) {}
+      shot("a", height: 1, .init(chats: 1)) }
+    func carried() { let a = Fix.go(to: .none, .error("a")) }
+    func made() { _ = Value.text("a").short }
+    func asked(_ v: Value) { _ = v.text }
+    func mark() { Mark().frame(width: 1) }
+    func typeKey() { Store.key("a").sent = 1 }
+    func valueKey(_ s: Store) { s.key("a").sent = 1 }
+    func opened(_ s: Store, _ u: URL) { s.open("a", in: u.appendingPathComponent("b").path) }
+    func ident(_ s: Store, _ u: UUID) { s.open("a", in: u) }
+    func plainly(_ s: Store) { s.change { $0.isSent() }?.sent = 1 }
+    func paired(_ s: Store) { s.change { ($0.sent == 1, 1) }?.sent = 1 }
+    func ran(_ s: Store) { s.run { $0.sent = 1 } }
+    func noted(_ s: Store) { _ = s.note }
+    func notedIn(_ s: Store) { _ = s.note(in: "a") }
+    func listed(_ s: Store) { s.first.sent = 1; s.second.sent = 2 }
+    func closed(_ s: [Store]) { s.forEach { mark in mark.pair() } }
+    func keyed() { let mark = 1; let a = [mark: 2] }
+    func entry() { let a = [mark: 2] }
+    func mine(_ s: Store) { s.node("a") }
+    private extension Store { func node(_ a: String) {} }
+    """,
+    "Not.swift": """
+    func unknown(_ a: Int) { let b = a == 1 ? .none : .error("a") }
+    func shadow(_ a: Int) { let b: Int = who(a == 1 ? .none : .none) }
+    func apart(_ a: Int) -> Reply { let b = if a == 1 { .none } else { .none }
+      return Reply() }
+    func tuple(_ a: Int) { let b: Reply = who((.none, 1)) }
+    func before(_ a: Int) -> Reply { let c = 1
+      a == 1 ? .none : .none
+      return Reply() }
+    func guess(_ a: Foo) { a.fill() }
+    func theirs(_ s: Store) { s.node("a") }
+    """,
+  ])
+  func to(_ from: String, _ name: String, file: String = "Use.swift") -> [Int] {
+    let from = map.symbols.firstIndex { $0.name == from && map.files[$0.file].path == file && $0.parent != nil }!
+    return map.outgoing[from].map { map.links[$0] }.filter { map.symbols[$0.to].name == name }.map { map.symbols[$0.to].line }.sorted()
+  }
+  func has(_ from: String, _ wanted: String...) {
+    for one in wanted { t.expect(links(map, from: from).contains(one), "\(from) \(one): \(links(map, from: from))") }
+  }
+  // `A.B.C` is the last, and each of the others.
+  t.eq(to("deep", "Inner"), [4])
+  t.eq(to("deep", "deep"), [4])
+  has("deep", "uses Outer", "uses Outer.Middle")
+  has("fault", "uses Outer.Fault")
+  // `.x` behind `try`, in a ternary, after `??`, in brackets, and in blocks that are no closures.
+  for name in ["either", "set", "given", "guarded"] { t.expect(to(name, "none") + to(name, "error") == [1, 1], name) }
+  for name in ["instead", "boxed", "said"] { t.expect(to(name, "none") == [1], name) }
+  t.eq(to("tried", "error"), [1])
+  t.eq(to("local", "none") + to("local", "error"), [1, 2])
+  t.eq(to("choice", "sent"), [1])
+  // `.init(…)`, and what a case carries.
+  has("filled", "uses Options.chats")
+  t.eq(to("carried", "none") + to("carried", "error"), [1, 2])
+  // A case, not the property of its name. A constant of the type is nothing a value has.
+  t.expect(to("made", "text").isEmpty)
+  t.eq(to("made", "short"), [13])
+  t.eq(to("asked", "text"), [12])
+  t.expect(to("mark", "frame").isEmpty)
+  // Of the type or of a value.
+  t.eq(to("typeKey", "key") + to("typeKey", "sent"), [18, 1])
+  t.eq(to("valueKey", "key") + to("valueKey", "sent"), [17, 2])
+  t.eq(to("inner", "key", file: "Kit.swift") + to("inner", "sent", file: "Kit.swift"), [17, 2])
+  t.eq(to("outer", "key", file: "Kit.swift") + to("outer", "sent", file: "Kit.swift"), [18, 1])
+  // By a later argument, or by what the closure returns.
+  t.eq(to("opened", "open"), [19])
+  t.eq(to("ident", "open"), [20])
+  t.eq(to("plainly", "change"), [22])
+  t.eq(to("paired", "change"), [21])
+  t.eq(to("paired", "sent"), [1, 2])
+  t.eq(to("ran", "sent"), [1])
+  t.eq(to("noted", "note"), [24])
+  t.eq(to("notedIn", "note"), [25])
+  // Every name of one `let`, and a default, which is outside the parameters.
+  t.eq(to("listed", "first") + to("listed", "second") + to("listed", "sent"), [26, 26, 1])
+  t.eq(to("pair", "one", file: "Kit.swift") + to("pair", "two", file: "Kit.swift") + to("pair", "sent", file: "Kit.swift"), [27, 27, 1, 2])
+  t.eq(to("cut", "most", file: "Kit.swift"), [29])
+  // What a closure is given is its own name. A dictionary's key is a value.
+  t.expect(to("closed", "mark").isEmpty)
+  t.eq(to("closed", "pair"), [28])
+  t.expect(to("keyed", "mark").isEmpty)
+  t.eq(to("entry", "mark"), [20])
+  // What a file keeps to itself comes first there, and is nobody else's.
+  t.eq(to("mine", "node"), [35])
+  t.eq(to("theirs", "node", file: "Not.swift"), [34])
+  // Nothing says what these are.
+  for name in ["unknown", "shadow", "apart", "tuple", "before"] {
+    t.expect(to(name, "none", file: "Not.swift").isEmpty && to(name, "error", file: "Not.swift").isEmpty, name)
+  }
+  t.expect(to("guess", "fill", file: "Not.swift").isEmpty)
+}
+
 func codeMapScopeTests(_ t: T) throws {
   let map = CodeMap.read(sources: [
     "Sources/App/main.swift": "let shared = Page()\nshared.show()\nfunc usage() {}",
@@ -776,8 +925,13 @@ func codeMapBrokenTests(_ t: T) throws {
       let n: [KeyPath<A, B>] = [\\.o, \\A.p, \\.[0].q], r = s.sorted(using: [KeyPathComparator(\\.t)])
       func u() { let v = Dictionary(grouping: w, by: \\.x), y = z { a in return a }; b[keyPath: \\.c]; withMutation(keyPath: \\.d) {} } }
     """
+  let settled = """
+    private extension A.B.C { let a, b: D.E.F, c = 1, d: G = .h; static func e(f: Int = f, _ g: H...) -> X<Y>.Z { return try .i(a == 1 && !b ? .j : k ?? .l, m: (.n)) }
+      func o() { let p, q: R; let s: T = if a { .u } else if b { .v } else { .w }; x.y { @MainActor [z] a -> B? in guard c else { return .d }; do { return .e } } f: { $0 }
+        g(1, .init(h: [i: .j, k: .l ? .m : .n]), o: Self.p(q)) } }
+    """
   // Cut off anywhere, and with any piece of it missing.
-  for (name, text) in [("a.tsx", script), ("a.ts", script), ("a.svelte", "<script>\n\(script)\n</script>\n<A b={c}/>"), ("A.swift", swift), ("A.swift", paths)] {
+  for (name, text) in [("a.tsx", script), ("a.ts", script), ("a.svelte", "<script>\n\(script)\n</script>\n<A b={c}/>"), ("A.swift", swift), ("A.swift", paths), ("A.swift", settled)] {
     let bytes = Array(text.utf8)
     for n in 0...bytes.count {
       let cut = String(decoding: bytes[..<n], as: UTF8.self)
@@ -816,6 +970,8 @@ func codeMapBrokenTests(_ t: T) throws {
     ("A.swift", many("a.map { $0.b { ", 20_000)), ("A.swift", many("case let a: ", 40_000)), ("A.swift", many("let a = ", 40_000)),
     ("A.swift", "func f() { let s = 1\n" + many("{ s in s }\n", 15_000) + many("s.a\n", 15_000)), ("A.swift", many("if let a = b, ", 20_000)),
     ("A.swift", "let a = b" + many(" + b", 20_000)), ("A.swift", many("(a + ", 20_000)), ("A.swift", "f(" + many("a: \\.b, ", 20_000)),
+    ("A.swift", "let a = " + many("b == c ? .d : ", 20_000)), ("A.swift", "let " + many("a, ", 20_000)), ("A.swift", "struct A { let a = 1" + many(", b = 1", 20_000)),
+    ("A.swift", many("(.a, ", 10_000)), ("A.swift", many("a = if b { .c } else ", 10_000)), ("A.swift", "let a: " + many("A.", 20_000)),
     ("A.swift", many("a.locked { b in return a.locked { ", 10_000)), ("A.swift", (0..<300).map { "let a\($0) = a\($0 + 1) + a\($0 + 1)" }.joined(separator: "\n")),
     ("a.ts", many("(a) => ", 20_000)), ("a.ts", many("for (const a of (", 20_000)), ("a.ts", many("interface A { b: { ", 20_000)), ("a.ts", many("a = {b: ", 20_000)),
     ("a.ts", "function f() { const s = 1\n" + many("{ const s = 2 }\n", 15_000) + many("s.a\n", 15_000)),
