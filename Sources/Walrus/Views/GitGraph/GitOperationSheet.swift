@@ -246,7 +246,7 @@ struct GitOperationSheet: View {
           model.closeGitGraph()
           // The changes panel follows the folder being worked in, which may be another one.
           if model.workPlace?.cwd != path { model.chooseCheckout(path) }
-          model.openInspector(.diff)
+          model.openChanges()
         }
       case .instead(let other, let title):
         GitScreenButton(title: title) {

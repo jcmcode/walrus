@@ -13,8 +13,9 @@ struct SessionRail: View {
       return sections.isEmpty ? nil : (project: project, sections: sections)
     }
     VStack(spacing: 0) {
-      // With the column away this is the only thing to see that leads to the files.
-      if model.showingCode {
+      // With the column away this is the only thing to see that leads to the files. In Code view
+      // they are on the right, with a button there.
+      if !model.showingCode, !model.projects.isEmpty {
         ChromeIconButton(symbol: "folder", help: "Files (⇧⌘E)") { model.showFiles() }
           .accessibilityLabel("Files")
           .padding(.top, 6)

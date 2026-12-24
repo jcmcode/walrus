@@ -800,8 +800,11 @@ struct SidebarModeSwitch: View {
         model.showsThreadList = true
       }
       .help("Every project's open threads, newest first (⇧⌘K)")
-      SidebarModeButton(title: "Files", symbol: icons ? "folder" : nil, active: files) { model.showFiles() }
-        .help("Files in this checkout (⇧⌘E)")
+      // In Code view they are on the right.
+      if !model.showingCode {
+        SidebarModeButton(title: "Files", symbol: icons ? "folder" : nil, active: files) { model.showFiles() }
+          .help("Files in this checkout (⇧⌘E)")
+      }
     }
   }
 }

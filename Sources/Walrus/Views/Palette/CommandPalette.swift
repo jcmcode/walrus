@@ -591,13 +591,13 @@ private extension CommandPalette {
         id: "diff", category: "Actions",
         title: model.changesShown ? "Hide Changes & Diff" : "Show Changes & Diff",
         symbol: "plusminus", tint: Theme.green, shortcut: "⇧⌘D",
-        action: { [model] in model.toggleInspector(.diff) }))
+        action: { [model] in model.toggleChanges() }))
     }
     if !model.projects.isEmpty {
       out.append(
         PaletteItem(
           id: "files", category: "Actions",
-          title: (model.rightFilesShown || (model.columnShown && model.showsFiles)) ? "Hide Files" : "Show Files",
+          title: model.filesShown ? "Hide Files" : "Show Files",
           symbol: "folder", tint: Theme.blue, shortcut: "⇧⌘E",
           action: { [model] in model.toggleFiles() }))
     }
@@ -630,10 +630,6 @@ private extension CommandPalette {
         out.append(PaletteItem(
           id: "follow-chat", category: "Actions", title: "Follow the Chat’s Checkout",
           symbol: "pin.slash", action: { [model] in model.chooseCheckout(nil) }))
-      } else if !model.showingCode, model.offersInspector, model.workspace.root != nil {
-        out.append(PaletteItem(
-          id: "right-files", category: "Actions", title: "Show Files on the Right",
-          symbol: "sidebar.right", action: { [model] in model.openInspector(.files) }))
       }
     }
     if let p = model.gitGraphTargetProject {

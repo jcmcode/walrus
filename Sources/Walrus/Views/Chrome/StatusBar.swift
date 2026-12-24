@@ -100,7 +100,7 @@ struct StatusBar: View {
     }
     if let s = summary {
       if s.changed > 0 {
-        Button { model.toggleInspector(.diff) } label: {
+        Button { model.toggleChanges() } label: {
           HStack(spacing: 4) {
             Circle().fill(Theme.amber).frame(width: 5, height: 5)
             Text("\(s.changed) changed").foregroundStyle(Theme.textMuted)

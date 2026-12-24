@@ -268,7 +268,7 @@ extension AppModel {
   /// ending, a project switch) must not move the user out of the code; it goes through
   /// `focusComposer` and `focusPaneContent`, which do nothing while the panes are hidden.
   func revealPanes() {
-    columnPeek = false
+    peek = nil
     terminalFilled = false
     guard let dock = markdownDock, dock.isShown else { return }
     if dock.expanded { dock.expanded = false }
@@ -276,7 +276,7 @@ extension AppModel {
   }
 
   private func leaveCode(_ dock: MarkdownDock) {
-    columnPeek = false
+    peek = nil
     dock.focused = false
     dock.maximized = false
     let active = workspace.active
@@ -305,7 +305,9 @@ extension AppModel {
   }
 
   private func present(_ dock: MarkdownDock, focus: Bool = true) {
-    columnPeek = false
+    // A file picked from the list on the left: the list comes along to the right.
+    if showsFiles, columnShown { codeShowsFiles = true }
+    peek = nil
     terminalFilled = false
     leaveBoards()
     if focus { dock.takeKeyboard() }
@@ -404,7 +406,7 @@ extension AppModel {
     guard showingCode, let dock = markdownDock else { return }
     coverChat(dock) {
       dock.maximized.toggle()
-      columnPeek = false
+      peek = nil
     }
   }
 
@@ -485,14 +487,14 @@ extension AppModel {
 
   func splitEditor(_ edge: PaneEdge) {
     guard showingCode, let dock = markdownDock, dock.panes.canSplit else { return }
-    columnPeek = false
+    peek = nil
     terminalFilled = false
     dock.split(edge)
   }
 
   func stepEditorPane(by offset: Int) {
     guard showingCode, let dock = markdownDock else { return }
-    columnPeek = false
+    peek = nil
     terminalFilled = false
     dock.stepPane(offset)
   }
@@ -511,8 +513,8 @@ extension AppModel {
   /// Never the window, and nothing the editor covers.
   func closeInEditor() -> Bool {
     guard showingCode, let dock = markdownDock else { return false }
-    if columnPeek {  // lying over the file, which must not close behind it
-      columnPeek = false
+    if peek != nil {  // lying over the file, which must not close behind it
+      peek = nil
       return true
     }
     if !codeHidesPanes, MarkdownPanelHitArea.chatHoldsKeyboard { return false }
@@ -530,10 +532,11 @@ extension AppModel {
 
   // MARK: The left column
 
-  /// The column lists files. Agents and Code each remember their own.
+  /// The column lists files, which it only does outside Code view. Asking there for the chats
+  /// leaves what Agents goes back to alone.
   var showsFiles: Bool {
-    get { showingCode ? codeShowsFiles : agentsShowFiles }
-    set { if showingCode { codeShowsFiles = newValue } else { agentsShowFiles = newValue } }
+    get { !showingCode && agentsShowFiles }
+    set { if !showingCode { agentsShowFiles = newValue } }
   }
 
   /// The window has room for the column beside the content. Worked out from the two widths
@@ -543,22 +546,25 @@ extension AppModel {
   /// The widest the column can be dragged before it would have to give way.
   var widestColumn: CGFloat {
     LeftColumnGeometry.widest(
-      window: windowWidth, rail: Theme.railWidth, code: showingCode, chat: markdownDock?.expanded != true)
+      window: windowWidth, rail: Theme.railWidth, code: showingCode, chat: markdownDock?.expanded != true,
+      files: filesDocked ? filesWidth : 0)
   }
 
+  var columnDocked: Bool { sidebarVisible && columnFits && !editorMaximized }
+
   /// The column is on screen, beside the content or over it.
-  var columnShown: Bool { columnPeek || (sidebarVisible && columnFits && !editorMaximized) }
+  var columnShown: Bool { peek == .column || columnDocked }
 
   /// Bring the column into view: beside the content where it fits, else over it.
   func showColumn() {
     guard !columnShown else { return }
-    if columnFits, !editorMaximized { sidebarVisible = true } else { columnPeek = true }
+    if columnFits, !editorMaximized { sidebarVisible = true } else { peek = .column }
   }
 
   /// ⌃⌘S.
   func toggleColumn() {
-    if columnPeek {
-      columnPeek = false
+    if peek == .column {
+      peek = nil
     } else if columnShown {
       sidebarVisible = false
     } else {
@@ -652,23 +658,48 @@ extension AppModel {
 
   func showFiles() {
     guard !projects.isEmpty else { return }
-    if !showingCode, inspectorTab == .files {
-      showDiff = false
-      inspectorTab = .diff
+    guard showingCode else {
+      showsFiles = true
+      return showColumn()
     }
-    showsFiles = true
-    showColumn()
+    if filesFit, !editorMaximized {
+      peek = nil
+      codeShowsFiles = true
+    } else {
+      peek = .files
+    }
   }
 
-  /// ⇧⌘E: the files, and again for the chats (or, over the code, to put them away).
+  /// ⇧⌘E: the files, and again to put them away (in Agents, for the chats).
   func toggleFiles() {
-    // Closing the Files inspector remembers its side until another tab is chosen.
-    if !showingCode, offersInspector, workspace.root != nil, inspectorTab == .files, !agentsShowFiles {
-      return toggleInspector(.files)
+    guard filesShown else { return showFiles() }
+    if !showingCode {
+      showsFiles = false
+    } else if peek == .files {
+      peek = nil
+    } else {
+      codeShowsFiles = false
     }
-    guard columnShown, showsFiles else { return showFiles() }
-    if columnPeek { columnPeek = false } else { showsFiles = false }
   }
+
+  // MARK: Files on the right, in Code view
+
+  /// There is room for them beside the code and its chat. The column gives way first, so it
+  /// counts as the strip.
+  private var filesFit: Bool {
+    windowWidth == 0 || filesWidth <= LeftColumnGeometry.widestFiles(
+      window: windowWidth, rail: Theme.railWidth, chat: markdownDock?.expanded != true, column: SessionRail.width)
+  }
+  /// The widest they can be dragged without the column having to give way.
+  var widestFiles: CGFloat {
+    LeftColumnGeometry.widestFiles(
+      window: windowWidth, rail: Theme.railWidth, chat: markdownDock?.expanded != true,
+      column: columnDocked ? columnWidth : SessionRail.width)
+  }
+  /// They stand beside the code.
+  var filesDocked: Bool { showingCode && codeShowsFiles && filesFit && !editorMaximized }
+  /// The files are on screen, on whichever side this view has them.
+  var filesShown: Bool { showingCode ? filesDocked || peek == .files : showsFiles && columnShown }
 
   /// The keyboard is being moved into a pane (navigation, a composer focus request): the panel
   /// stays on screen but stops claiming ⌘S, ⇧⌘P, Esc and ⌘W, which `focused` decides and which

@@ -58,7 +58,7 @@ extension AppModel {
   func openTerminalPanel(addingTab: Bool = false) {
     guard let place = terminalPlace, terminalUnavailable(place) == nil else { return NSSound.beep() }
     if !TerminalPanelMarker.hasKeyboard { terminalFromEditor = MarkdownPanelHitArea.keyboardIsInside }
-    columnPeek = false
+    peek = nil
     terminalOpen = true
     let store = TerminalTabStore.shared
     if store.restores.failed.contains(place.owner) { store.cancelRestore(place.owner) }

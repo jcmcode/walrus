@@ -463,9 +463,9 @@ enum ThreadNavSnapshots: SnapshotArea {
     model.threadRenameRequest = model.selection
     shots.shot("threadnav-rename-from-files", CGSize(width: 1120, height: 580), settle: 0.5) { RootView() }
     check("rename leaves Files and opens the column over the editor",
-      model.threadRenameRequest == nil && model.columnPeek && !model.showsFiles && model.editorMaximized)
+      model.threadRenameRequest == nil && model.peek == .column && !model.showsFiles && model.editorMaximized)
     maximizeItem()?.action()
-    check("restore closes the overlay", !model.columnPeek && !model.editorMaximized)
+    check("restore closes the overlay", model.peek == nil && !model.editorMaximized)
     model.hideMarkdownPanel()
     model.showFiles()
     model.sidebarVisible = false

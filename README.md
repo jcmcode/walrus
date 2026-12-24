@@ -44,15 +44,15 @@ A lightweight native macOS app for working with all your coding agents in one pl
   before and after, whether `main` moves, which commits get rewritten, and conflicts before they happen.
   **Undo** takes back the last one. Nothing is pushed. The Git command is always there to copy, or to open in a
   terminal, typed and ready for you to run.
-- **Code view.** ⇧⌘M puts the editor beside one of your chats: files on the left, code in the
-  middle, the agent on the right, with **Changes** as the editor's first tab. ⇧⌘⏎ gives the editor the
+- **Code view.** ⇧⌘M puts the editor beside one of your chats: code in the middle, the
+  agent and then the files on its right, with **Changes** as the editor's first tab. ⇧⌘⏎ gives the editor the
   whole window, and the status bar still says which agents are waiting for you. Split it into up to four
   panes (⌘\), look at any worktree or switch branches from the Files header, and set its font, size and
   indentation in Settings › Editor.
 - **Ask about code.** Select lines in the editor and press ⌘L. Type a question or a change in the card that
   opens there, then ⏎ sends it to the chat beside the code, or ⌘⏎ to a new agent. The file, the lines and
   the right worktree go with it.
-- **Files.** ⇧⌘E lists the checkout in the left column and searches file names or contents. Pictures, PDFs
+- **Files.** ⇧⌘E lists the checkout, in the sidebar in Agents and on the right in Code, and searches file names or contents. Pictures, PDFs
   and SVGs open at full size in the editor, with zoom. File links in chat open at the line they name, ⌘-click opens a
   link in your editor, and **Open in Editor** uses the editor set in Settings › General.
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
@@ -272,7 +272,7 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⇧⌘T | Switch thread between Chat and the agent's Terminal UI |
 | ⇧⌘D | Toggle changes (a tab of the editor in Code view) |
 | ⌘. | Stop |
-| ⇧⌘E | Files in the left column / back to the chats |
+| ⇧⌘E | Show or hide Files (in the sidebar in Agents, on the right in Code) |
 | ⇧⌘M | Switch between Agents and Code |
 | ⌘1–9 | Jump to thread, in sidebar order |
 | ⌃Tab / ⌃⇧Tab | Next / previous thread (a text field other than the composer keeps the key) |

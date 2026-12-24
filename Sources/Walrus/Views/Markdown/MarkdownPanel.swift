@@ -122,7 +122,7 @@ struct EditorEmptyState: View {
     if model.workPlace != nil {
       Button("Go to File…") { model.paletteScope = .files }.help("⌘P")
       Button("Browse Files") { model.showFiles() }.help("⇧⌘E")
-      if model.offersInspector { Button("Review Changes") { model.openInspector(.diff) }.help("⇧⌘D") }
+      if model.offersInspector { Button("Review Changes") { model.openChanges() }.help("⇧⌘D") }
     } else {
       Button("Open File…") { model.choosePanelDocuments(contentTypes: [.item]) }
       Button("New Markdown File") { model.newMarkdown() }
@@ -464,7 +464,7 @@ struct MarkdownDocumentPane: View {
 
   /// The user is in the panel, with nothing over it that has the keyboard.
   private func takesKeyboard() -> Bool {
-    inUse && !model.columnPeek && !model.terminalFillsContent && !model.showPalette && model.mainWindow?.attachedSheet == nil
+    inUse && model.peek == nil && !model.terminalFillsContent && !model.showPalette && model.mainWindow?.attachedSheet == nil
   }
 
   private func save() {
@@ -810,7 +810,7 @@ struct MarkdownPanelFocus: NSViewRepresentable {
 
   let dock: MarkdownDock
   let areas: [Area]
-  /// The left column lies over the panel (`columnPeek`) and gets the clicks.
+  /// The left column or Files lies over the panel (`peek`) and gets the clicks.
   let covered: Bool
 
   func makeNSView(context: Context) -> FocusView { FocusView() }
@@ -954,6 +954,7 @@ enum MarkdownPanelHitArea {
   /// meaningful while that chat is on screen; one the editor covers lies under it.
   static var chatHoldsKeyboard: Bool {
     if paneHoldsKeyboard { return true }
+    if CodeFilesMarker.hasKeyboard { return false }
     guard let view, let window = view.window, let focused = FocusedRect.of(window) else { return false }
     let panel = view.convert(view.bounds, to: nil)
     return focused.midX > panel.maxX && focused.midY > panel.minY && focused.midY < panel.maxY

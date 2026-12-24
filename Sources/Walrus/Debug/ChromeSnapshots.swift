@@ -86,7 +86,7 @@ enum ChromeSnapshots: SnapshotArea {
       }
     }
 
-    m.openInspector(.diff)
+    m.openChanges()
     pr.shot("chrome-window-inspector", CGSize(width: 1440, height: 820), settle: 0.6) {
       window(git)
     }
@@ -126,15 +126,18 @@ enum ChromeSnapshots: SnapshotArea {
 
     m.windowWidth = 0  // not the narrow window just drawn, where the column would only peek
     m.newMarkdown()
-    precondition(m.showingCode && m.showsFiles)
+    precondition(m.showingCode && m.filesShown && !m.showsFiles)
     m.toggleFiles()
+    m.hideMarkdownPanel()
+    m.showCode()
+    precondition(m.showingCode && !m.filesShown)
     m.hideMarkdownPanel()
     m.showFiles()
     m.showCode()
-    precondition(m.showingCode && !m.showsFiles)
+    precondition(m.showingCode && m.filesShown && !m.showsFiles)
     m.hideMarkdownPanel()
     precondition(!m.showingCode && m.showsFiles)
-    print("PASS Agents and Code remember Files independently")
+    print("PASS Files moves to the right in Code and back to the left in Agents")
 
     // The project switcher is hidden. The project name must still appear above the chat.
     let checkout = tmp.appendingPathComponent("walrus")

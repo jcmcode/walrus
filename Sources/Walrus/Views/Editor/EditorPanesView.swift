@@ -55,7 +55,7 @@ struct EditorPanesView: View {
           dock: dock,
           areas: panes.panes.compactMap { pane in
             frames[pane.id].map { .init(pane: pane.id, frame: $0, editor: editor(of: pane)) }
-          }, covered: model.columnPeek || model.terminalFillsContent)
+          }, covered: model.peek != nil || model.terminalFillsContent)
           .padding(.trailing, -handle)
       }
     }

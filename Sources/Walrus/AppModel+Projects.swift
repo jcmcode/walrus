@@ -71,18 +71,20 @@ extension AppModel {
   /// View state, kept in UserDefaults like the collapsed projects. Isolated runs start closed.
   func restoreInspectorState() {
     guard let defaults = Self.viewDefaults else { return }
-    if let tab = defaults.string(forKey: Self.inspectorTabKey).flatMap(InspectorTab.init(rawValue:)) {
-      inspectorTab = tab
-    }
     inspectorWide = defaults.bool(forKey: Self.inspectorWideKey)
     showDiff = defaults.bool(forKey: Self.inspectorOpenKey)
-    if inspectorTab == .files && showDiff { agentsShowFiles = false }
+    // Files used to be a tab of this panel as well. Left open there, it is now the column's.
+    if defaults.string(forKey: Self.inspectorTabKey) == "files" {
+      if showDiff { agentsShowFiles = true }
+      showDiff = false
+      defaults.set(false, forKey: Self.inspectorOpenKey)
+    }
+    defaults.removeObject(forKey: Self.inspectorTabKey)
   }
 
   func saveInspectorState() {
     guard let defaults = Self.viewDefaults else { return }
     defaults.set(showDiff, forKey: Self.inspectorOpenKey)
-    defaults.set(inspectorTab.rawValue, forKey: Self.inspectorTabKey)
     defaults.set(inspectorWide, forKey: Self.inspectorWideKey)
   }
 }

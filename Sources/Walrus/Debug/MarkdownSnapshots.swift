@@ -270,7 +270,7 @@ enum MarkdownSnapshots: SnapshotArea {
     m.toggleMarkdownPanel()
     try expect(!m.showingCode, "the toggle goes back to the agents")
     m.toggleMarkdownPanel()
-    try expect(dock.isShown && dock.docs.isEmpty && m.showsFiles && m.columnShown, "code view offers the files")
+    try expect(dock.isShown && dock.docs.isEmpty && m.filesShown, "code view offers the files")
     m.newMarkdown()
     try expect(dock.isShown && dock.selected?.isUntitled == true, "a new document")
     m.toggleMarkdownPanel()

@@ -3,10 +3,9 @@ import SwiftUI
 import WalrusCore
 
 /// The rail on the window's right edge: the one place for the open chat's code and git. Every
-/// button has its name under its icon. Panels first (Changes with a changed-file count, except in
-/// Code view, GitHub, the branch graph), then the branch's pull request and checks, then sync. Push
-/// (Publish on a branch with no upstream) and Pull appear only when they apply. Panel buttons toggle the
-/// InspectorPanel to that tab.
+/// button has its name under its icon. Panels first (Changes with a changed-file count, or in
+/// Code view Files, then GitHub, the branch graph), then the branch's pull request and checks, then sync. Push
+/// (Publish on a branch with no upstream) and Pull appear only when they apply.
 struct ActivityRail: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
@@ -27,15 +26,14 @@ struct ActivityRail: View {
         ChatRailButton()
         divider
       }
-      // In Code view they are the editor's first tab.
-      if !model.showingCode, !elsewhere {
+      // In Code view the changes are the editor's first tab, and Files comes over from the left.
+      if model.showingCode {
+        FilesRailButton()
+      } else if !elsewhere {
         RailButton(
           "Changes", symbol: "plusminus", help: changesHelp(s), active: model.changesShown,
           badge: GitSyncSummary.badge(s?.changed ?? 0), badgeColor: Theme.amber
-        ) { model.toggleInspector(.diff) }
-        RailButton("Files", symbol: "folder", help: "Files on the right", active: model.rightFilesShown) {
-          model.toggleInspector(.files)
-        }
+        ) { model.toggleChanges() }
       }
       RailButton(
         "GitHub", symbol: "tray.full", help: githubHelp, active: model.githubProject != nil,
@@ -129,7 +127,7 @@ struct ActivityRail: View {
         active: branchMenu
       ) {
         // A detached HEAD has no branch to open a pull request from.
-        if s?.detached == false { branchMenu.toggle() } else { model.toggleInspector(.diff) }
+        if s?.detached == false { branchMenu.toggle() } else { model.toggleChanges() }
       }
       // Everything in the branch menu works from the checkout.
       .disabled(s == nil || locked)
@@ -150,7 +148,7 @@ struct ActivityRail: View {
           }
         } showChanges: {
           branchMenu = false
-          model.toggleInspector(.diff)
+          model.toggleChanges()
         }
       }
     }
@@ -196,6 +194,17 @@ struct ActivityRail: View {
     case .failing: return Theme.red
     case .pending: return Theme.amber
     case .none: return Theme.textDim
+    }
+  }
+}
+
+/// Shows and hides Files on the right in Code view.
+struct FilesRailButton: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    RailButton("Files", symbol: "folder", help: "Files in this checkout (⇧⌘E)", active: model.filesShown) {
+      withAnimation(Theme.snappy) { model.toggleFiles() }
     }
   }
 }

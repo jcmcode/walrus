@@ -457,7 +457,7 @@ struct GitGraphView: View {
         if g.workingTreeDirty > 0 {
           // The chat in front can be on another machine; this is the checkout here.
           let opens = appModel.offersInspector
-          Button { appModel.openInspector(.diff) } label: {
+          Button { appModel.openChanges() } label: {
             notice("\(g.workingTreeDirty) uncommitted",
               help: "Not in the graph until you commit." + (opens ? " Click to see the changes." : ""))
               .contentShape(Rectangle())

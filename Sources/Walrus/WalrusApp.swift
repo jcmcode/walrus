@@ -544,7 +544,7 @@ struct WalrusCommands: Commands {
       Button("Previous Editor Pane") { model.stepEditorPane(by: -1) }
         .keyboardShortcut(.leftArrow, modifiers: [.command, .control])
         .disabled(!model.canStepEditorPane)
-      Button("Toggle Diff") { model.toggleInspector(.diff) }
+      Button("Toggle Diff") { model.toggleChanges() }
         .keyboardShortcut("d", modifiers: [.command, .shift])
         .disabled(!model.offersInspector)
       Button("Toggle Files") { model.toggleFiles() }

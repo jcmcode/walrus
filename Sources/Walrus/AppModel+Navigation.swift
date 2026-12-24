@@ -145,11 +145,12 @@ extension AppModel {
   /// Files keeps the navigation order of the last chat list, but isn't itself that list.
   var threadsTabSelected: Bool { showsThreadList && !showsFiles }
 
-  /// ⇧⌘K always reaches Threads from Files, even when Threads was the last chat list.
+  /// ⇧⌘K always reaches Threads from Files or a hidden column, even when Threads was the last
+  /// chat list.
   func toggleThreadList() {
     guard !projects.isEmpty else { return }
     showMainWindow()
-    showsThreadList = !threadsTabSelected
+    showsThreadList = !(threadsTabSelected && columnShown)  // out of sight, it is asked for, not left
     showsFiles = false
     showColumn()
   }

@@ -115,7 +115,7 @@ enum CodeChatSnapshots: SnapshotArea {
     shot("closed-agents")
     m.showCode()
     try expect(closed(), "and the code is as it was")
-    m.openInspector(.diff)
+    m.openChanges()
     try expect(m.changesShown, "with its changes")
     dock.showsChanges = false
     m.bringBackChat()

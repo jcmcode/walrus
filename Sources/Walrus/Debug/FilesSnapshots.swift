@@ -249,20 +249,17 @@ extension FilesSnapshots {
     m.hideMarkdownPanel()
     m.showFiles()
     let state = m.filePanelState(for: repo)
-    m.openInspector(.files)
-    precondition(m.rightFilesShown && !m.showsFiles && m.filePanelState(for: repo) === state)
-    m.toggleFiles()
-    precondition(!m.rightFilesShown && !m.showsFiles)
-    m.toggleFiles()
-    precondition(m.rightFilesShown)
+    precondition(m.showsFiles && m.filesShown)
     for width in [1440, 1000] {
-      shots.shot("layout-agents-files-right-\(width)", CGSize(width: width, height: width == 1440 ? 860 : 640), settle: 0.8) {
+      shots.shot("layout-agents-files-\(width)", CGSize(width: width, height: width == 1440 ? 860 : 640), settle: 0.8) {
         RootView(git: git)
       }
     }
-    m.showFiles()
-    precondition(!m.rightFilesShown && m.showsFiles && m.filePanelState(for: repo) === state)
-    print("PASS Files moves between sides and remembers the last inspector tab")
+    m.showCode()
+    precondition(!m.showsFiles && m.codeShowsFiles && m.filePanelState(for: repo) === state)
+    m.hideMarkdownPanel()
+    precondition(m.showsFiles && m.filePanelState(for: repo) === state)
+    print("PASS Files changes sides with the view and keeps its state")
     let other = repo + ".worktrees/layout"
     func run(_ args: [String]) { precondition(Shell.run(["git", "-C", repo] + args).ok) }
     run(["worktree", "add", "-qb", "feature/layout", other])
@@ -281,19 +278,19 @@ extension FilesSnapshots {
     m.chooseCheckout(other)
     precondition(dock.docs.count == count + 1 && original.isDirty && dock.selected?.lineJump?.line == 3)
     precondition(m.checkoutDocuments(repo).contains(where: \.isDirty) && !m.checkoutDocuments(other).contains(where: \.isDirty))
-    m.openInspector(.diff)
+    m.openChanges()
     precondition(m.changesShown && m.changesThread(in: dock)?.cwd == other && m.changesThread(in: dock)?.thread == nil)
     precondition(git.summary(in: m.workPlace?.cwd) == nil)
     preview(other)
     precondition(git.summary(in: m.workPlace?.cwd)?.branch == "feature/layout")
-    m.toggleInspector(.diff)
+    m.toggleChanges()
     m.existingSession(chats[1].id)?.status = .working
     shots.shot("layout-code-switcher", CGSize(width: 1440, height: 860), settle: 1.4) {
-      RootView(git: git).overlay(alignment: .topLeading) {
+      RootView(git: git).overlay(alignment: .topTrailing) {
         CheckoutSwitcher(cwd: other)
           .clipShape(RoundedRectangle(cornerRadius: 12))
           .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.borderStrong))
-          .shadow(radius: 14).offset(x: 24, y: 136)
+          .shadow(radius: 14).offset(x: -(Theme.railWidth + 12), y: 90)
       }
     }
     let files = m.paletteFiles("Other")

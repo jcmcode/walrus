@@ -59,11 +59,12 @@ public enum MarkdownDockGeometry {
   }
 }
 
-/// Whether the left column (chats or files) stands beside the content or gives way to it.
+/// Whether the left column, and in Code view the files on the right, stand beside the content or
+/// give way to it.
 ///
-/// Code view needs room for the files, the code and a chat. When a window can't hold all three
-/// the column gives way, never the chat: it becomes the icon strip, and opens over the code
-/// when asked for (`AppModel.columnPeek`).
+/// Code view needs room for the column, the code, a chat and the files. When a window can't hold
+/// them all the column gives way first and becomes the icon strip, then the files, never the
+/// chat. Either opens over the code when asked for (`AppModel.peek`).
 public enum LeftColumnGeometry {
   public enum Place: Equatable, Sendable {
     /// Full width, beside the content.
@@ -84,9 +85,15 @@ public enum LeftColumnGeometry {
   }
 
   /// The widest a column can be and still leave that. No limit outside Code view.
-  public static func widest(window: CGFloat, rail: CGFloat, code: Bool, chat: Bool) -> CGFloat {
+  /// - Parameter files: the width the files take on the right, 0 without them.
+  public static func widest(window: CGFloat, rail: CGFloat, code: Bool, chat: Bool, files: CGFloat = 0) -> CGFloat {
     guard code else { return .greatestFiniteMagnitude }
-    return window - rail - comfortableEditor - (chat ? MarkdownDockGeometry.minimumWorkspace : 0)
+    return window - rail - files - comfortableEditor - (chat ? MarkdownDockGeometry.minimumWorkspace : 0)
+  }
+
+  /// The widest the files on the right can be beside a `column` that wide.
+  public static func widestFiles(window: CGFloat, rail: CGFloat, chat: Bool, column: CGFloat) -> CGFloat {
+    widest(window: window, rail: rail, code: true, chat: chat) - column
   }
 
   /// - Parameter wanted: the user has the column open.

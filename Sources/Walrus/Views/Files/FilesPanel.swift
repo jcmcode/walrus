@@ -147,8 +147,8 @@ struct FilesPanel: View {
         .font(Theme.ui(12))
         .foregroundStyle(Theme.text)
         .focused($searchFocused)
-        // Opened over the code, the column has the keyboard (`ColumnPeek`): typing finds a file.
-        .onAppear { if model.columnPeek { DispatchQueue.main.async { searchFocused = true } } }
+        // Opened over the code, it has the keyboard (`SidePeek`): typing finds a file.
+        .onAppear { if model.peek == .files { DispatchQueue.main.async { searchFocused = true } } }
       if !state.query.isEmpty {
         Button { state.query = "" } label: {
           Image(systemName: "xmark.circle.fill")

@@ -8,7 +8,6 @@ struct ProjectDialogs: ViewModifier {
 
   private struct InspectorState: Equatable {
     var open: Bool
-    var tab: AppModel.InspectorTab
     var wide: Bool
   }
 
@@ -137,7 +136,7 @@ struct ProjectDialogs: ViewModifier {
       } message: { project in
         Text("Only the name shown in Walrus changes. The folder stays at \(model.displayPlace(project)).")
       }
-      .onChange(of: InspectorState(open: model.showDiff, tab: model.inspectorTab, wide: model.inspectorWide)) {
+      .onChange(of: InspectorState(open: model.showDiff, wide: model.inspectorWide)) {
         model.saveInspectorState()
       }
       .onChange(of: model.editorTabsShape) { model.saveEditorTabs() }

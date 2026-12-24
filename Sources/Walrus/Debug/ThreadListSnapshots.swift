@@ -65,11 +65,11 @@ enum ThreadListSnapshots: SnapshotArea {
     model.sidebarVisible = false
     model.newMarkdown()  // Code view in a window with no room for the column
     model.showFiles()
-    model.columnPeek = false
+    model.peek = nil
     model.windowWidth = 900
-    check("Files replaces Threads without losing its order", !model.threadsTabSelected && model.showsThreadList)
+    check("In Code the column has Threads, not Files", model.threadsTabSelected && !model.showsFiles && !model.columnShown)
     model.toggleThreadList()
-    check("⇧⌘K reveals Threads over the strip even when already selected", model.threadsTabSelected && model.columnPeek)
+    check("⇧⌘K reveals Threads over the strip even when already selected", model.threadsTabSelected && model.peek == .column)
     model.store.flush()
   }
 }

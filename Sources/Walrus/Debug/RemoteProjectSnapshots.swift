@@ -356,9 +356,9 @@ enum RemoteProjectSnapshots: SnapshotArea {
     m.selection = chat.id
     m.showDiff = true
     check(m.inspectorPlace == nil, "a restored inspector stays closed")
-    m.toggleInspector(.diff)
-    m.openInspector(.diff)
-    check(m.showDiff && m.inspectorTab == .diff, "the shortcuts don't change the inspector")
+    m.toggleChanges()
+    m.openChanges()
+    check(m.showDiff, "the shortcuts don't change the inspector")
     m.selection = localChat.id
     check(m.inspectorPlace?.thread == localChat.id, "it is still open on a local chat")
     m.showDiff = false

@@ -398,11 +398,6 @@ final class AppModel {
   let browsers = BrowserManager()
 
   // Panels
-  enum InspectorTab: String, CaseIterable {
-    case diff, files
-    var title: String { self == .diff ? "Changes" : "Files" }
-    var symbol: String { self == .diff ? "plusminus" : "folder" }
-  }
   /// The terminal panel (`showTerminal`, `terminalFillsContent`). Not saved: a launch starts on the work.
   var terminalOpen = false
   var terminalFilled = false
@@ -413,8 +408,8 @@ final class AppModel {
   /// What each checkout can run, as last read (`refreshProjectCommands`).
   var projectCommands: [String: [ProjectCommand]] = [:]
   var savedCommandsEditor: SavedCommandsRequest?
+  /// The Changes panel on the right in Agents is open.
   var showDiff = false
-  var inspectorTab: InspectorTab = .diff
   /// Wide viewer mode: the inspector claims much more width (for reading rendered documents).
   var inspectorWide = false
   enum PaletteScope { case all, files }
@@ -651,12 +646,17 @@ final class AppModel {
   /// What fits follows from them (`columnFits`).
   var windowWidth: CGFloat = 0
   var columnWidth: CGFloat = Theme.sidebarDefaultWidth
-  /// The column is open over the content, until a file is picked or it is dismissed.
-  var columnPeek = false
-  /// What the column lists in each view: files, or the chats (`showsThreadList` says which).
+  /// The same for Files, on the right in Code view.
+  var filesWidth: CGFloat = Theme.sidebarDefaultWidth
+  /// A side with no room beside the content, open over it until something is picked or it is
+  /// dismissed. One at a time.
+  enum Peek { case column, files }
+  var peek: Peek?
+  /// Files has one place in each view: in Agents a list of the left column, in place of the chats…
   var agentsShowFiles = AppModel.viewDefaults?.bool(forKey: "agentsShowFiles") ?? false {
     didSet { Self.viewDefaults?.set(agentsShowFiles, forKey: "agentsShowFiles") }
   }
+  /// …and in Code a panel on the right, beside whatever the column lists.
   var codeShowsFiles = AppModel.viewDefaults?.object(forKey: "codeShowsFiles") as? Bool ?? true {
     didSet { Self.viewDefaults?.set(codeShowsFiles, forKey: "codeShowsFiles") }
   }
@@ -677,41 +677,32 @@ final class AppModel {
   var changesShown: Bool {
     if showingCode { return markdownDock?.panes.changesPane != nil && workPlace != nil }
     return githubProject == nil && gitGraphProject == nil && openRambleID == nil && !showingNewChat
-      && showDiff && inspectorTab == .diff
+      && showDiff
   }
 
-  var rightFilesShown: Bool {
-    showingWorkspace && !showingCode && offersInspector && workspace.root != nil && showDiff && inspectorTab == .files
-  }
-
-  func openInspector(_ tab: InspectorTab) {
+  func openChanges() {
     if refusesRemote(!offersInspector) { return }
     leaveBoards()
     terminalFilled = false
     if showingCode, let dock = markdownDock {
-      if tab == .files {
-        showFiles()
-      } else if let pane = dock.panes.changesPane {
+      if let pane = dock.panes.changesPane {
         dock.goToPane(pane)  // already on show there
       } else if workPlace != nil {
         dock.showsChanges = true
       }
     } else {
-      if tab == .files { agentsShowFiles = false }
-      inspectorTab = tab
       showDiff = true
     }
   }
 
-  func toggleInspector(_ tab: InspectorTab) {
+  func toggleChanges() {
     if refusesRemote(!offersInspector) { return }
     // In a pane other than the one in use, asking for the changes goes there: with little room
     // that pane isn't even on screen.
-    let shown = tab == .files ? rightFilesShown : changesShown
-    if shown, !showingCode || markdownDock?.showsChanges == true {
+    if changesShown, !showingCode || markdownDock?.showsChanges == true {
       if showingCode { markdownDock?.showsChanges = false } else { showDiff = false }
     } else {
-      openInspector(tab)
+      openChanges()
     }
   }
 
@@ -1324,7 +1315,7 @@ final class AppModel {
 
   /// The boards that temporarily replace the workspace give way to it.
   func leaveBoards() {
-    columnPeek = false  // it was open to find something, and this is it
+    peek = nil  // it was open to find something, and this is it
     githubProject = nil
     openRambleID = nil
     newChatProject = nil
@@ -1539,7 +1530,7 @@ final class AppModel {
   /// closed to leave the code alone.
   func switchProject(_ id: UUID) {
     guard let project = projects.first(where: { $0.id == id }) else { return }
-    columnPeek = false
+    peek = nil
     githubProject = nil
     if newChatProject != id { newChatProject = nil }
     closeGitGraph()
@@ -1703,7 +1694,7 @@ final class AppModel {
       showPalette = false
       return
     }
-    if !columnPeek, showTerminal, terminalFilled || TerminalPanelMarker.hasKeyboard {
+    if peek == nil, showTerminal, terminalFilled || TerminalPanelMarker.hasKeyboard {
       closeTerminalPanel()
       return
     }
