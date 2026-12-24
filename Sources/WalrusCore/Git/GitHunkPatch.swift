@@ -61,6 +61,14 @@ extension Git {
     return out
   }
 
+  private static func hunkRange(_ s: Substring) -> (start: Int, count: Int, short: Bool)? {
+    let n = s.dropFirst().split(separator: ",", omittingEmptySubsequences: false)
+    guard n.count == 1 || n.count == 2, let start = Int(n[0]), start >= 0 else { return nil }
+    guard n.count == 2 else { return (start, 1, true) }
+    guard let count = Int(n[1]), count >= 0 else { return nil }
+    return (start, count, false)
+  }
+
   /// `@@ -12,7 +14,8 @@ func x()` with the start line a hunk needs when it is applied without
   /// the hunks before it, which is what `git add -p` does for the hunks it leaves out.
   ///
@@ -76,20 +84,16 @@ extension Git {
     guard parts.count >= 4, parts[0] == "@@", parts[1].hasPrefix("-"), parts[2].hasPrefix("+"),
       parts[3] == "@@" || parts[3].hasPrefix("@@ ")
     else { return nil }
-    func range(_ s: Substring) -> (start: Int, count: Int, short: Bool)? {
-      let n = s.dropFirst().split(separator: ",", omittingEmptySubsequences: false)
-      guard n.count == 1 || n.count == 2, let start = Int(n[0]), start >= 0 else { return nil }
-      guard n.count == 2 else { return (start, 1, true) }
-      guard let count = Int(n[1]), count >= 0 else { return nil }
-      return (start, count, false)
-    }
-    guard var old = range(parts[1]), var new = range(parts[2]) else { return nil }
+    guard var old = hunkRange(parts[1]), var new = hunkRange(parts[2]) else { return nil }
     // An empty side names the line before it; a side with lines names its first line.
     func before(_ r: (start: Int, count: Int, short: Bool)) -> Int { r.count == 0 ? r.start : r.start - 1 }
-    func start(_ count: Int, after lines: Int) -> Int { count == 0 ? lines : lines + 1 }
     switch action {
-    case .stage: new.start = start(new.count, after: before(old))
-    case .unstage, .discard: old.start = start(old.count, after: before(new))
+    case .stage:
+      guard before(old) < Int.max || new.count == 0 else { return nil }
+      new.start = before(old) + (new.count == 0 ? 0 : 1)
+    case .unstage, .discard:
+      guard before(new) < Int.max || old.count == 0 else { return nil }
+      old.start = before(new) + (old.count == 0 ? 0 : 1)
     }
     func text(_ r: (start: Int, count: Int, short: Bool)) -> String {
       r.short ? "\(r.start)" : "\(r.start),\(r.count)"
@@ -225,13 +229,9 @@ extension Git {
     // `apply.*` settings are pinned for the same reason the diff's prefixes are.
     var args = [
       "-c", "apply.ignoreWhitespace=no", "-c", "apply.whitespace=nowarn", "-C", root,
-      "apply", "--whitespace=nowarn", "-p1",
+      "apply", "--whitespace=nowarn", "-p1", "--cached",
     ]
-    switch action {
-    case .stage: args += ["--cached"]
-    case .unstage: args += ["--cached", "-R"]
-    case .discard: args += ["-R"]
-    }
+    if action == .unstage { args.append("-R") }
     let r = Shell.runWithInput(exe, args + ["-"], input: patch, cwd: root, timeout: 30, env: Shell.gitEnvironment())
     if r.ok { return .success(()) }
     let e = fail(r)
@@ -304,11 +304,7 @@ extension Git {
   package static func reversedHunk(_ bytes: [UInt8], hunk: [[UInt8]], mapping: LineMapping) -> [UInt8]? {
     guard let header = hunk.first, let text = String(bytes: header, encoding: .utf8) else { return nil }
     let parts = text.split(separator: " ", maxSplits: 3, omittingEmptySubsequences: false)
-    guard parts.count >= 3, parts[2].hasPrefix("+") else { return nil }
-    let n = parts[2].dropFirst().split(separator: ",", omittingEmptySubsequences: false)
-    guard n.count == 1 || n.count == 2, let start = Int(n[0]), start >= 0 else { return nil }
-    let count = n.count == 2 ? Int(n[1]) : 1
-    guard let count, count >= 0 else { return nil }
+    guard parts.count >= 3, parts[2].hasPrefix("+"), let range = hunkRange(parts[2]) else { return nil }
     // The file's lines, each with its LF when it has one.
     var lines: [ArraySlice<UInt8>] = []
     var from = 0
@@ -317,54 +313,48 @@ extension Git {
       from = i + 1
     }
     if from < bytes.count { lines.append(bytes[from...]) }
-    let first = count == 0 ? start : start - 1
-    guard first >= 0, first + count <= lines.count else { return nil }
+    let first = range.count == 0 ? range.start : range.start - 1
+    guard first >= 0, range.count <= lines.count - first else { return nil }
     func usesCR(_ line: ArraySlice<UInt8>) -> Bool { line.count >= 2 && line.suffix(2).elementsEqual([13, 10]) }
     var cr = mapping == .crlf && (first > 0 ? usesCR(lines[first - 1]) : lines.indices.contains(first) && usesCR(lines[first]))
     var out: [UInt8] = []
     var cursor = first
-    let body = Array(hunk.dropFirst())
-    for (i, line) in body.enumerated() {
+    var removed = 0, replacements = 0
+    for i in hunk.indices.dropFirst() {
+      let line = hunk[i]
       guard let tag = line.first else { return nil }
       if tag == 92 { continue }  // "\ No newline at end of file", read with the line before it
-      let content = Array(line.dropFirst())
-      let noNewline = i + 1 < body.count && body[i + 1].first == 92
+      let content = line.dropFirst()
+      let noNewline = i + 1 < hunk.count && hunk[i + 1].first == 92
       switch tag {
       case 32, 43:  // context, or a line the working tree added
+        removed = 0
         guard cursor < lines.count else { return nil }
         let raw = lines[cursor]
         let hasLF = raw.last == 10
         guard hasLF != noNewline else { return nil }
-        var visible = Array(hasLF ? raw.dropLast() : raw)
+        var visible = hasLF ? raw.dropLast() : raw
         let lineCR = mapping == .crlf && hasLF && visible.last == 13 && content.last != 13
         if lineCR { visible.removeLast() }
         guard visible == content else { return nil }
-        cr = mapping == .crlf && lineCR
+        cr = lineCR
         if tag == 32 { out += raw }
         cursor += 1
       case 45:  // a line the working tree removed: put it back
-        var k = 0
-        var j = i - 1
-        while j >= 0, body[j].first == 45 || body[j].first == 92 {
-          if body[j].first == 45 { k += 1 }
-          j -= 1
+        // Count the following additions once per block, even for a whole-file rewrite.
+        if mapping == .crlf, removed == 0 {
+          let additions = hunk[i...].drop { $0.first == 45 || $0.first == 92 }
+          replacements = additions.prefix { $0.first == 43 || $0.first == 92 }.count { $0.first == 43 }
         }
-        var plus = 0
-        j = i + 1
-        while j < body.count, body[j].first == 45 || body[j].first == 92 { j += 1 }
-        while j < body.count, body[j].first == 43 || body[j].first == 92 {
-          if body[j].first == 43 { plus += 1 }
-          j += 1
-        }
-        var lineCR = cr
-        if mapping == .crlf, k < plus, cursor + k < lines.count { lineCR = usesCR(lines[cursor + k]) }
+        let lineCR = removed < replacements && cursor + removed < lines.count ? usesCR(lines[cursor + removed]) : cr
+        removed += 1
         out += content
         if !noNewline { out += lineCR ? [13, 10] : [10] }
       default:
         return nil
       }
     }
-    guard cursor == first + count else { return nil }
+    guard cursor == first + range.count else { return nil }
     return Array(lines[..<first].joined()) + out + Array(lines[cursor...].joined())
   }
 

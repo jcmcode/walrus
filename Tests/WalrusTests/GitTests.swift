@@ -104,7 +104,8 @@ func gitParserTests(_ t: T) throws {
   t.eq(d.hunks[1].lines[0].oldNo, 10)
   t.eq(d.hunks[1].lines[1].newNo, 11)
   t.expect(Git.parseDiff("Binary files a/x and b/x differ\n").isBinary)
-  t.expect(Git.parseDiff("").isEmpty)
+  t.eq(Git.parseDiff(""), ParsedDiff())
+  t.eq(Git.parseDiff("@@ -1 +\(Int.max) @@\n+line\n").rows.last?.newNo, 1)
   let crlf = Git.parseDiff("@@ -1 +1 @@\n-before\r\n+\u{301}after\r\n")
   t.eq(crlf.hunks.first?.lines, [
     DiffLine(kind: .del, text: "before", oldNo: 1, newNo: nil),

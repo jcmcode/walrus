@@ -29,7 +29,7 @@ public struct GitStatus: Equatable, Sendable {
   public var behind = 0
   public var files: [GitFileChange] = []
   /// Number of distinct dirty paths.
-  public var dirtyCount: Int { Set(files.map(\.path)).count }
+  public var dirtyCount: Int { Set(files.lazy.map(\.path)).count }
   public init() {}
   public var displayBranch: String { branch ?? (head.map { "(\($0))" } ?? "HEAD") }
 }
@@ -70,10 +70,9 @@ public struct ParsedDiff: Equatable, Sendable {
   public var isBinary = false
   public var added = 0
   public var removed = 0
-  public var isEmpty: Bool { hunks.isEmpty && !isBinary }
   /// Flat rows for rendering (hunk headers included).
   public var rows: [DiffLine] {
-    hunks.flatMap { [DiffLine(kind: .hunk, text: $0.header, oldNo: nil, newNo: nil)] + $0.lines }
+    hunks.flatMap { [DiffLine(kind: .hunk, text: $0.header)] + $0.lines }
   }
   public init() {}
 }
@@ -143,6 +142,9 @@ extension Git {
       if l.hasPrefix("@@") {
         if let c = cur { d.hunks.append(c) }
         (o, n) = hunkStart(l)
+        // Use the same fallback as an unreadable start, keeping the hunk index intact.
+        if o > Int.max - lines.count { o = 1 }
+        if n > Int.max - lines.count { n = 1 }
         cur = DiffHunk(header: String(l), lines: [])
       } else if l.hasPrefix("diff --git") {
         if let c = cur { d.hunks.append(c) }
@@ -150,15 +152,15 @@ extension Git {
       } else if cur == nil {
         if l.hasPrefix("Binary files") || l.hasPrefix("GIT binary patch") { d.isBinary = true }
       } else if l.unicodeScalars.first == "+" {
-        cur!.lines.append(DiffLine(kind: .add, text: String(l.unicodeScalars.dropFirst()), oldNo: nil, newNo: n))
+        cur!.lines.append(DiffLine(kind: .add, text: String(l.unicodeScalars.dropFirst()), newNo: n))
         n += 1
         d.added += 1
       } else if l.unicodeScalars.first == "-" {
-        cur!.lines.append(DiffLine(kind: .del, text: String(l.unicodeScalars.dropFirst()), oldNo: o, newNo: nil))
+        cur!.lines.append(DiffLine(kind: .del, text: String(l.unicodeScalars.dropFirst()), oldNo: o))
         o += 1
         d.removed += 1
       } else if l.hasPrefix("\\") {
-        cur!.lines.append(DiffLine(kind: .note, text: String(l), oldNo: nil, newNo: nil))
+        cur!.lines.append(DiffLine(kind: .note, text: String(l)))
       } else {
         cur!.lines.append(
           DiffLine(kind: .context, text: String(l.unicodeScalars.dropFirst()), oldNo: o, newNo: n))
@@ -211,30 +213,32 @@ extension Git {
 
   /// Parse `git diff --numstat -z` into path -> (added, removed). Binary files give (0, 0).
   public static func parseNumstat(_ out: String) -> [String: [Int]] {
-    var res: [String: [Int]] = [:]
-    let parts = out.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
-    var i = 0
-    while i < parts.count {
-      let f = parts[i].split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
-      i += 1
-      guard f.count == 3 else { continue }
-      let a = Int(f[0]) ?? 0, r = Int(f[1]) ?? 0
-      if f[2].isEmpty {  // rename: "\0old\0new\0"
-        if i + 1 < parts.count { res[parts[i + 1]] = [a, r] }
-        i += 2
-      } else {
-        res[String(f[2])] = [a, r]
-      }
+    parseRawNumstatZ(out, includesRaw: false).stats
+  }
+
+  /// A rename has an empty third field followed by two NUL-separated paths. The graph
+  /// distinguishes a binary file from zero changes, so leave the counts as text here.
+  static func numstatRow(_ token: Substring, rest: inout ArraySlice<Substring>)
+    -> (path: String, added: Substring, removed: Substring)?
+  {
+    let fields = token.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+    guard fields.count == 3 else { return nil }
+    var path = fields[2]
+    if path.isEmpty {
+      guard rest.popFirst() != nil, let destination = rest.popFirst() else { return nil }
+      path = destination
     }
-    return res
+    return (String(path), fields[0], fields[1])
   }
 }
 
 // MARK: - Commands
 
 extension Git {
-  private static func git(_ cwd: String, _ args: [String]) -> Shell.Result {
-    Shell.run(["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", cwd] + args)
+  /// Paths here come from Git's own output, so pass them literally. A file named
+  /// `*.txt` or `:(top)` must not be read as a pathspec pattern.
+  static func git(_ cwd: String, _ args: [String], timeout: TimeInterval = 30) -> Shell.Result {
+    Shell.run(["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", cwd] + args, timeout: timeout)
   }
 
   private static func result(_ r: Shell.Result) -> Result<Void, GitError> {
@@ -340,7 +344,7 @@ extension Git {
     fileDiff(cwd, change: GitFileChange(path: path, area: staged ? .staged : .unstaged, status: "M"))
   }
 
-  private static func changePaths(_ path: String, renamedFrom: String?) -> [String] {
+  static func changePaths(_ path: String, renamedFrom: String?) -> [String] {
     if let renamedFrom { return [renamedFrom, path] }
     return [path]
   }
@@ -379,8 +383,7 @@ extension Git {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
     // Commit hooks (linters, tests) often take longer than `Shell.run`'s 30 seconds; the
     // default would end the commit midway with only "exit 124" to show for it.
-    let r = Shell.run(
-      ["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", root, "commit", "-m", trimmed], timeout: 600)
+    let r = git(root, ["commit", "-m", trimmed], timeout: 600)
     if r.ok { return .success(r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) }
     if r.status == 124 { return .failure(GitError("git commit timed out (a commit hook may still be running)")) }
     let msg = [r.stderr, r.stdout]
