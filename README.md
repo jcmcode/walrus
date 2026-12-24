@@ -58,7 +58,8 @@ A lightweight native macOS app for working with all your coding agents in one pl
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
   errors into the thread's message, attach a screenshot of the page, or pick an element on it. Nothing is sent until you send it.
 - **Find what was said.** ⌘K also searches the messages of every chat, in all projects and archived
-  ones included, and opens the chat at the one you pick.
+  ones included, and opens the chat at the one you pick. For a chat in Terminal UI, it shows
+  the saved transcript and leaves the terminal running.
 - **Usage in the sidebar.** Claude limits (live from the agent), Codex limits (from its local
   session logs, checked at most once a minute in the background). Scheduled CLI probes wait
   until a Walrus window is visible.
@@ -152,7 +153,8 @@ Keep secrets in environment variables or headers. Click a server to edit or remo
 By default all agents in this project get it on their next chat or subagent start. You can
 pick agents, share across projects and switch it off per project. Separate projects can use
 the same server name. Walrus relays URLs for agents that only accept commands. Terminal UI
-supports Claude, Codex and Antigravity. For other agents, use Chat.
+supports Claude, Codex and Antigravity. For other agents, use Chat. If an entry is damaged,
+**Show File** reveals the list in Finder. Fix the entry and click **Reload**.
 
 Drop a skill folder, ZIP, `.skill` or Markdown file on **Skills** or choose **Add Skill…**. Review its
 files before adding it. Agents can run scripts. The skill starts in this project only.
@@ -175,7 +177,7 @@ The New Agent Session sheet remembers the model, effort and mode you last chose 
 names a new worktree's branch from your first message when you leave the name empty.
 
 The switch at the top of the sidebar moves between two views. **Project** is one project with its
-chats. **Sessions** (⇧⌘K) shows every project's sessions at once, and the sidebar lists your
+chats. **Threads** (⇧⌘K) shows every project's sessions at once, and the sidebar lists your
 projects so you can narrow it to one. An amber count on the switch says how many wait for you.
 
 See sessions as a board or as a list by project, and filter them by title, branch, agent or

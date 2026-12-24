@@ -333,14 +333,17 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
     reply(["tools": .array(tools)])
 
   case "prompts/list":
-    reply(["prompts": [["name": .string(SubagentSkill.skillName), "description": .string(SubagentSkill.skillDescription)]]])
+    let prompt = SubagentSkill.prompt(fetchMeta())
+    reply(["prompts": .array(prompt.map {
+      [["name": .string(SubagentSkill.skillName), "description": .string($0.description)]]
+    } ?? [])])
 
   case "prompts/get":
     let name = params["name"]?.string ?? ""
-    guard name == SubagentSkill.skillName else { return fail(RPCError.invalidParams, "Unknown prompt: \(name)") }
+    guard name == SubagentSkill.skillName, let prompt = SubagentSkill.prompt(fetchMeta()) else { return fail(RPCError.invalidParams, "Unknown prompt: \(name)") }
     reply([
-      "description": .string(SubagentSkill.skillDescription),
-      "messages": [["role": "user", "content": ["type": "text", "text": .string(SubagentSkill.skillMarkdown)]]],
+      "description": .string(prompt.description),
+      "messages": [["role": "user", "content": ["type": "text", "text": .string(prompt.text)]]],
     ])
 
   case "tools/call":

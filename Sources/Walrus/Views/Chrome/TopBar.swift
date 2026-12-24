@@ -412,10 +412,14 @@ struct SearchField: View {
         Image(systemName: "magnifyingglass")
           .font(.system(size: 11))
           .foregroundStyle(Theme.textMuted)
-        Text("Search chats, messages, files, commands")
-          .font(Theme.ui(11.5))
-          .foregroundStyle(hover ? Theme.textDim : Theme.textMuted)
-          .lineLimit(1)
+        ViewThatFits(in: .horizontal) {
+          Text("Search chats, messages, files").fixedSize()
+          Text("Search chats, messages").fixedSize()
+          Text("Search")
+        }
+        .font(Theme.ui(11.5))
+        .foregroundStyle(hover ? Theme.textDim : Theme.textMuted)
+        .lineLimit(1)
         Spacer(minLength: 4)
         KeyHint("⌘K")
       }

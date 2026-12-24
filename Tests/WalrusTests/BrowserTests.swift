@@ -355,7 +355,7 @@ func browserURLPolicyTests(_ t: T) throws {
     _ = try BrowserURLPolicy.resolve("example.com", allowExternal: false)
     t.fail("expected a refusal")
   } catch {
-    t.expect(error.localizedDescription.contains("Settings → Browser"))
+    t.expect(error.localizedDescription.contains("Settings › Browser"))
   }
 
   // Bare words aren't addresses: a clear refusal instead of a failed connection to `http://youtube/`.
@@ -854,6 +854,24 @@ func browserOlderBuildTests(_ t: T) throws {
     t.eq(BridgeFeatures.unsupported(tool: tool, arguments: [:], supported: Set(BridgeFeatures.all)), nil)
   }
   t.eq(BridgeFeatures.unsupported(tool: "browser_click", arguments: [:], supported: old), nil)
+
+  for features in [old, Set(BridgeFeatures.all), Set<String>()] {
+    let meta: JSON = ["browser": true, "features": .array(features.map(JSON.string))]
+    let instructions = SubagentSkill.instructions(enabledAgentsSummary: "test", browser: true, meta: meta)
+    let prompt = SubagentSkill.prompt(meta)?.text ?? ""
+    for text in [instructions, prompt] {
+      t.expect(text.contains("spawn_agent"))
+      t.eq(text.contains("browser_snapshot"), features.contains(BridgeFeatures.browser))
+      for name in added where name != "browser_scroll" || text == prompt {
+        t.eq(text.contains(name), features.contains(BridgeFeatures.browserPageTools))
+      }
+    }
+  }
+  let only: JSON = ["browser": true, "subagentTools": false, "features": ["browser"]]
+  let guide = SubagentSkill.prompt(only)?.text ?? ""
+  t.expect(guide.contains("browser_console") && !guide.contains("browser_network") && !guide.contains("spawn_agent"))
+  t.expect(SubagentSkill.prompt(nil) == nil)
+  t.expect(SubagentSkill.prompt(["browser": false, "features": ["browser"]])?.text.contains("browser_") == false)
 
   // A window from before a command answers it rather than leaving the agent waiting.
   let id = UUID()

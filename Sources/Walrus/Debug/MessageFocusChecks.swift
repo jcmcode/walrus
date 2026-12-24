@@ -70,6 +70,13 @@ struct MessageFocusChecks {
     let session = model.existingSession(hit.chat.id)
     let rows = session?.items.count
     let find = TranscriptCommands.shared.controller(for: hit.chat.id)?.find
+    if model.savedTranscript != nil, let host = window.contentView, let dir = Snapshots.requested,
+      let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+      host.cacheDisplay(in: host.bounds, to: image)
+      let url = dir.appendingPathComponent("palette-messages-terminal.png")
+      try? image.representation(using: .png, properties: [:])?.write(to: url)
+      print("snapshot \(url.path)")
+    }
     let before = find?.current
     if let press = Snapshots.keyDown("\r", code: 36, in: window) { editor.keyDown(with: press) }
     Snapshots.spin(0.3)
@@ -82,7 +89,7 @@ struct MessageFocusChecks {
 
   func run(
     project: Project, front: ThreadInfo, visible: ThreadInfo, archived: ThreadInfo, unified: ThreadInfo, child: ThreadInfo,
-    hit: (ThreadInfo, String) -> MessageSearch.Hit?
+    cold: ThreadInfo, hit: (ThreadInfo, String) -> MessageSearch.Hit?
   ) {
     // Off screen as well as invisible: a real sheet comes up over this window.
     let main = Snapshots.hiddenWindow(NSHostingView(rootView: RootView().environment(model)), size: CGSize(width: 1200, height: 800))
@@ -129,6 +136,32 @@ struct MessageFocusChecks {
     open("unified chat", unified)
 
     let sheet = { main.attachedSheet }
+    if let index = model.threads.firstIndex(where: { $0.id == cold.id }), let match = hit(cold, query) {
+      model.threads[index].terminalHandoff = true
+      model.openMessage(match, query: query)
+      let found = Snapshots.wait(upTo: 10, step: 0.02) {
+        guard let controller = TranscriptCommands.shared.controller(for: cold.id), let sheet = sheet() else { return false }
+        return controller.window === sheet && controller.find.currentMatch?.id == match.item
+      }
+      check("a restored Terminal UI result reads disk without loading an agent session",
+        found && model.existingSession(cold.id) == nil && model.selection == unified.id, "")
+      model.savedTranscript = nil
+      Snapshots.wait(upTo: 6, step: 0.02) { main.attachedSheet == nil }
+      model.threads[index].terminalHandoff = nil
+    } else { check("found: saved Terminal UI chat", false, "") }
+    let session = model.session(for: archived)
+    session.handedOff = true
+    if let found = hit(archived, query) {
+      pick("saved Terminal UI transcript", found, query, in: main, sheet: sheet)
+      let controller = TranscriptCommands.shared.controller(for: archived.id)
+      check("Terminal UI result shows the saved match without switching chats",
+        controller?.find.currentMatch?.id == found.item && controller?.window === main.attachedSheet
+          && session.handedOff && model.selection == unified.id && !session.isConnected, "")
+      model.savedTranscript = nil
+      check("closing the saved transcript preserves Terminal UI",
+        Snapshots.wait(upTo: 6, step: 0.02) { main.attachedSheet == nil } && session.handedOff, "")
+    } else { check("found: Terminal UI transcript", false, "") }
+    session.handedOff = false
     open("subagent sheet", child, sheet: sheet)
     check("an archived subagent is restored, in its sheet only",
       model.threadInfo(for: child.id)?.archived == false && !model.workspace.threadIDs.contains(child.id), "")
@@ -311,18 +344,22 @@ struct MessageFocusChecks {
     // ⌘P in the same palette: the same words name chats and messages, but no file.
     // A real checkout by now: until here, that its files can't be listed was part of the check.
     if let cwd = model.chromeThread?.cwd {
+      type("zzqx nothing says this")
+      watch(0.8)
+      check("the empty result has a file error", model.fileIndexErrors[cwd] != nil, "expected a missing checkout")
       let folder = URL(fileURLWithPath: cwd)
       try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
       for name in ["App.swift", "AppDelegate.swift", "README.md"] {
         try? Data().write(to: folder.appendingPathComponent(name))
       }
       _ = Shell.run(["git", "init", "-q", cwd])
-      var loaded = false
-      Task {
-        _ = await model.loadFileIndex(for: cwd, force: true)
-        loaded = true
-      }
-      Snapshots.wait(upTo: 5, step: 0.02) { loaded }
+      if let editor, let press = Snapshots.keyDown("\r", code: 36, in: window) { editor.keyDown(with: press) }
+      let loaded = Snapshots.wait(upTo: 10, step: 0.02) { model.fileIndex[cwd]?.contains("App.swift") == true }
+      check("Return retries the file listing without closing search",
+        loaded && model.showPalette && model.fileIndexErrors[cwd] == nil && editor?.string == "zzqx nothing says this",
+        "listed \(loaded), palette \(model.showPalette)")
+      type(query)
+      watch(0.6)
     }
     model.togglePalette(.files)
     watch(0.6)

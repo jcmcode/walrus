@@ -10,10 +10,14 @@ public enum SubagentSkill {
   public static let skillDescription =
     "Spawn, message, and coordinate other Walrus-configured AI coding agents (Claude, Codex, Antigravity, Grok, Cursor, or custom ACP agents) as full persistent subagent sessions, and test web UIs in the built-in Walrus browser (browser_* tools)."
 
-  public static let skillMarkdown: String = """
+  public static let skillMarkdown = subagentMarkdown + "\n\n" + browserMarkdown
+
+  private static let subagentMarkdown = subagentGuide(description: skillDescription)
+  private static func subagentGuide(description: String) -> String {
+    """
     ---
     name: walrus-subagents
-    description: \(skillDescription)
+    description: \(description)
     ---
 
     # Walrus Cross-Agent Subagents
@@ -76,9 +80,8 @@ public enum SubagentSkill {
          turn. Nothing wakes you when they finish, and your parent only sees your final reply.
        - An idle subagent with `running_subagents` stopped too early: use `send_to_agent` to have it
          wait for them and report. Cancelling a subagent also cancels everything below it.
-
-    \(browserMarkdown)
     """
+  }
 
   /// The browser section of the skill. Also what agents read when only the browser is on.
   /// Every statement here is a promise about the code: change it with the tool it describes.
@@ -139,17 +142,48 @@ public enum SubagentSkill {
       parts.append(subagentInstructions(
         enabledAgentsSummary: enabledAgentsSummary, nesting: nestingInstructions(meta)))
     }
-    if browser { parts.append(browserInstructions) }
+    if browser {
+      if meta == nil { parts.append(browserInstructions) }
+      else if let guide = browserGuide(meta, detailed: false) { parts.append(guide) }
+    }
     return parts.isEmpty ? "You are running inside Walrus (`walrus` MCP)." : parts.joined(separator: "\n\n")
   }
 
-  public static let browserInstructions = """
+  /// The packaged skill describes the whole app. A prompt served to a running
+  /// agent must only describe the browser tools its host and window can run.
+  public static func prompt(_ meta: JSON?) -> (description: String, text: String)? {
+    let grants = BridgeFeatures.grants(meta)
+    let browser = grants.browser ? browserGuide(meta, detailed: true) : nil
+    if !grants.subagents {
+      return browser.map { ("Test web UIs in the built-in Walrus browser.", $0) }
+    }
+    guard let browser else {
+      let description = "Spawn, message and coordinate Walrus subagents."
+      return (description, subagentGuide(description: description))
+    }
+    return (skillDescription, subagentMarkdown + "\n\n" + browser)
+  }
+
+  private static func browserGuide(_ meta: JSON?, detailed: Bool) -> String? {
+    let features = BridgeFeatures.advertised(in: meta)
+    guard features.contains(BridgeFeatures.browser) else { return nil }
+    guard features.contains(BridgeFeatures.browserPageTools) else { return basicBrowserInstructions + browserEnd }
+    return detailed ? browserMarkdown : browserInstructions
+  }
+
+  private static let basicBrowserInstructions = """
     You also have a built-in Walrus browser (`browser_*` tools): a private WebKit page the user \
     can watch in a pane. Use it to test web UIs you build: open the local dev server with \
     `browser_navigate`, read the page with `browser_snapshot` (prefer it to screenshots), act by \
     `ref` with `browser_click` / `browser_type` / `browser_press_key` / `browser_hover`, use \
-    `browser_wait_for` after actions that load, check `browser_console` and `browser_network` for \
-    errors, try `browser_resize` for phone layouts, take a `browser_screenshot` for visual \
+    `browser_wait_for` after actions that load, check `browser_console`
+    """
+
+  public static let browserInstructions = basicBrowserInstructions
+    + " and `browser_network` for errors, try `browser_resize` for phone layouts," + browserEnd
+
+  private static let browserEnd = """
+     and take a `browser_screenshot` for visual \
     checks, and `browser_close` when done. Only local addresses open unless the user allowed others.
     """
 

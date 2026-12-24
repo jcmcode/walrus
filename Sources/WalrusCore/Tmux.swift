@@ -81,7 +81,7 @@ public enum Tmux {
   /// `confDir` is required (no default) so tests can't write into `Paths.supportDir` by accident.
   public static func attachCommand(
     name: String, cwd: String, command: String? = nil, environment: [String: String] = [:],
-    socket: String = Tmux.socket, confDir: URL
+    socket: String = Tmux.socket, confDir: URL, attachOnly: Bool = false, mcp: MCPLaunch? = nil
   ) -> String {
     ensureConf(in: confDir)
     let tmux = "\(Shell.quote(Shell.which("tmux") ?? "tmux")) -L \(socket)"
@@ -93,7 +93,12 @@ public enum Tmux {
     // `-e` sets variables on this session only, never the server's global environment.
     let env = environment.sorted { $0.key < $1.key }.map { " -e " + Shell.quote($0.key + "=" + $0.value) }.joined()
     let new = "\(tmux) -f \(Shell.quote(confURL(in: confDir).path)) new-session -d -s \(Shell.quote(name))\(env)"
-    let run = (command?.isEmpty == false ? " " + Shell.quote(command!) : "") + " \\; " + options
+    // Only the successful new-session command can stamp this report. In
+    // particular a later attach must never update an older agent's server IDs.
+    var run = (command?.isEmpty == false ? " " + Shell.quote(command!) : "") + " \\; " + options
+    if let mcp, let data = try? JSONEncoder().encode(mcp) {
+      run += " \\; set-option -t \(target) @walrus-mcp " + Shell.quote(data.base64EncodedString())
+    }
     // Start at the terminal's size when it reports one. Ghostty can launch before the pane
     // is laid out (0 columns), which tmux rejects; then use tmux's default size, and the
     // attach below resizes the session to the pane.
@@ -101,7 +106,10 @@ public enum Tmux {
       "c=$(tput cols 2>/dev/null); l=$(tput lines 2>/dev/null);"
       + " if [ \"${c:-0}\" -gt 0 ] 2>/dev/null && [ \"${l:-0}\" -gt 0 ] 2>/dev/null;"
       + " then \(new) -x \"$c\" -y \"$l\"\(run); else \(new)\(run); fi"
-    return "cd \(Shell.quote(cwd)) && { \(tmux) has-session -t \(target) 2>/dev/null || { \(create); }; }"
+    // A known session may end between discovery and attach. Do not
+    // accidentally create an interactive shell in place of the agent.
+    let start = attachOnly ? "true" : "{ \(tmux) has-session -t \(target) 2>/dev/null || { \(create); }; }"
+    return "cd \(Shell.quote(cwd)) && \(start)"
       // A command that exited at once already took its session with it; end quietly so the
       // pane shows its "ended" state rather than Ghostty's launch-failure page.
       + " && { \(tmux) \(options) >/dev/null 2>&1; \(tmux) attach-session -t \(target) 2>/dev/null || true; }"
@@ -132,6 +140,29 @@ public enum Tmux {
 
   public static func hasSession(_ name: String, socket: String = Tmux.socket) -> Bool {
     Shell.run(["tmux", "-L", socket, "has-session", "-t", "=\(name)"]).ok
+  }
+
+  package enum TerminalMCP: Equatable, Sendable {
+    case launched(MCPLaunch)
+    case unknown
+
+    package func notice(for thread: ThreadInfo, servers: [SharedMCPServer]) -> String? {
+      switch self {
+      case .launched(let launch): return launch.notice(for: thread, servers: servers)
+      case .unknown: return "MCP Servers · Restart Terminal UI to use the current settings."
+      }
+    }
+  }
+
+  /// Nil while Ghostty hasn't started tmux yet. A live pre-report session
+  /// is different from an agent launched with an empty server list.
+  package static func terminalMCP(_ name: String, socket: String = Tmux.socket) -> TerminalMCP? {
+    let read = Shell.run(["tmux", "-L", socket, "show-options", "-qv", "-t", "=\(name)", "@walrus-mcp"], timeout: 3)
+    guard read.ok else { return nil }
+    guard let data = Data(base64Encoded: read.stdout.trimmingCharacters(in: .newlines)),
+      let report = try? JSONDecoder().decode(MCPLaunch.self, from: data)
+    else { return .unknown }
+    return .launched(report)
   }
 
   /// True when session `name` exists but its process has exited (a pane kept by remain-on-exit).

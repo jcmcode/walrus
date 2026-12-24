@@ -88,6 +88,15 @@ struct ProjectDialogs: ViewModifier {
       .onChange(of: staleWorktreeRequest) { _, stale in
         if stale { model.worktreeRemovalRequest = nil }
       }
+      .alert("Project kept", isPresented: Binding(
+        get: { model.projectPrompts.removalError != nil },
+        set: { if !$0 { model.projectPrompts.removalError = nil } })
+      ) {
+        Button("OK") {}
+      } message: {
+        Text("Walrus couldn’t update MCP Servers. Check the file and click Reload in the sidebar, then try removing the project again.\n\n"
+          + (model.projectPrompts.removalError ?? ""))
+      }
       .alert(
         "Rename Project",
         isPresented: Binding(

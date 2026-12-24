@@ -365,7 +365,7 @@ public enum BrowserRefs {
 /// prevents is the browser itself showing or driving other sites.
 public enum BrowserURLPolicy {
   public static var blockedHint: String {
-    "The Walrus browser only opens local addresses (\(localNames)). The user can allow other sites in Walrus Settings → Browser."
+    "The Walrus browser only opens local addresses (\(localNames)). The user can allow other sites in Walrus Settings › Browser."
   }
 
   /// How the allowed local names read in messages and Settings.

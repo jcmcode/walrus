@@ -13,7 +13,10 @@ the Walrus bridge and checks `mcpCapabilities.http`. Hidden sessions get none. A
 `sharedMCP` reads the same file on each launch. Older hosts continue without shared entries
 until replaced. Compare revision IDs in the optional `MCPLaunch` presentation or opt-in
 `host/tui` reply to show pending changes. A bad entry leaves valid servers usable and the
-list read-only until repaired and reloaded. Only names visible together must be unique.
+list read-only. **Show File** reveals it in Finder for repair and **Reload** rereads it.
+Only names visible together must be unique. Project removal verifies the complete list before
+closing documents or deleting threads. When the project index loaded without losses,
+**Clean Up Missing Projects…** offers to remove disconnected servers after rechecking the saved index.
 
 Command servers, HTTP servers with headers and all supported Terminal UI launches use
 `walrus-mcp --shared-mcp <id>`. The helper reads the private file, then replaces itself with the

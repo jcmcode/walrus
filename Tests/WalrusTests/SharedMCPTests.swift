@@ -45,6 +45,27 @@ func sharedMCPTests(_ t: T) throws {
   ] {
     t.expect((try? SharedMCPServer.imported(invalid, project: project)) == nil)
   }
+  var blank = MCPForm(SharedMCPServer(project: project))
+  t.expect(!blank.hasRequiredFields)
+  blank.server.command = "example"
+  blank.server.name = "  "
+  t.expect(!blank.hasRequiredFields)
+  blank.server.name = "docs"
+  t.expect(blank.hasRequiredFields)
+  blank.server.command = " \t"
+  t.expect(!blank.hasRequiredFields)
+  blank.http = true
+  blank.server.url = " "
+  t.expect(!blank.hasRequiredFields)
+  blank.server.url = servers[0].url
+  t.expect(blank.hasRequiredFields)
+  blank.server.agents = []
+  t.expect(!blank.hasRequiredFields)
+  blank.server.agents = ["claude"]
+  blank.server.fields = [.init()]
+  t.expect(!blank.hasRequiredFields)
+  blank.server.fields[0].key = "X-Example"
+  t.expect(blank.hasRequiredFields)
   var form = MCPForm(servers[1])
   form.http = true
   t.expect(form.draft.fields.isEmpty && form.draft.command.isEmpty && form.draft.arguments.isEmpty)
@@ -86,6 +107,10 @@ func sharedMCPTests(_ t: T) throws {
     switched.disabled.insert(project)
     let list = try store.replacing(global[1], with: switched, in: global)
     t.eq(list[1].id, global[1].id)
+    t.eq(SharedMCPStore.disconnected(in: list, projects: nil), [])
+    t.eq(SharedMCPStore.disconnected(in: list + [another], projects: [second]), [project])
+    t.expect((try? store.forgetting(second.id, in: [])) == nil, "stale empty list cannot authorize removal")
+    t.eq(try store.load(), list)
     let kept = try store.forgetting(project, in: list)
     t.eq(kept, [global[1]])
     t.eq(try store.replacing(global[1], with: nil, in: kept), [])
@@ -104,7 +129,14 @@ func sharedMCPTests(_ t: T) throws {
     t.eq(partial.servers, [s])
     t.expect(partial.warning?.contains("broken") == true && partial.warning?.contains("docs") == true)
     t.expect((try? store.replacing(s, with: nil, in: [s])) == nil)
+    t.expect((try? store.forgetting(project, in: partial.servers)) == nil)
+    t.expect((try? store.forgetting(second.id, in: partial.servers)) == nil, "a broken row could belong to this project")
     t.eq(try JSON.parse(Data(contentsOf: store.file)), damaged)
+    var other = another
+    other.name = "unrelated"
+    try store.save([other] + list)
+    t.eq(try store.forgetting(projects: [project], in: [other] + list), [other, global[1]])
+    t.eq(try store.load(), [other, global[1]])
     try Data("[{}]".utf8).write(to: store.file)
     t.expect((try? store.load()) == nil)
   }

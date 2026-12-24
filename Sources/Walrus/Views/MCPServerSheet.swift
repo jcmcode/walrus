@@ -35,17 +35,17 @@ struct MCPServerSheet: View {
       }
       VStack(alignment: .leading, spacing: 10) {
         HStack {
-          TextField("Server name", text: $form.server.name)
+          field("Name", "Server name", text: $form.server.name)
           Picker("Transport", selection: $form.http) {
             Text("Command").tag(false)
             Text("URL").tag(true)
           }.pickerStyle(.segmented).labelsHidden().frame(width: 172)
         }
         if http {
-          TextField("https://example.org/mcp", text: $form.server.url)
+          field("URL", "https://example.org/mcp", text: $form.server.url)
         } else {
-          TextField("Command", text: $form.server.command)
-          TextField("Arguments (quote spaces)", text: $form.arguments)
+          field("Command", "Program or path", text: $form.server.command)
+          field("Arguments", "Optional (quote spaces)", text: $form.arguments)
         }
         HStack {
           Text(http ? "Headers" : "Environment").font(Theme.ui(12, .semibold))
@@ -78,10 +78,10 @@ struct MCPServerSheet: View {
             Text("This Project").tag(Optional(project.id))
             Text("All Projects").tag(UUID?.none)
           }.pickerStyle(.segmented).labelsHidden().fixedSize()
-          if form.server.project != nil { Text(project.name).foregroundStyle(Theme.textMuted).lineLimit(1) }
+          if form.server.project != nil { Text("for \(project.name)").foregroundStyle(Theme.textMuted).lineLimit(1) }
         }
         if form.server.disabled.contains(project.id) {
-          Text("Turned off in \(project.name). You can enable it in the sidebar.")
+          Text("Turned off in \(project.name). You can turn it on in the sidebar.")
             .font(Theme.ui(11)).foregroundStyle(Theme.amber)
         }
         Toggle("All agents", isOn: Binding(get: { form.server.agents == nil }, set: { all in
@@ -117,19 +117,27 @@ struct MCPServerSheet: View {
               Button("Remove", role: .destructive) { save(nil) }
             }
         }
-        Button(testing ? "Testing…" : "Test", action: test).disabled(testing)
+        Button(testing ? "Testing…" : "Test", action: test).disabled(testing || !form.hasRequiredFields)
         if let tools { Text(tools == 1 ? "1 tool" : "\(tools) tools").foregroundStyle(Theme.green) }
         Spacer()
         Button("Cancel") { probe?.cancel(); dismiss() }.keyboardShortcut(.cancelAction)
         Button(original != nil ? "Save" : remaining.isEmpty ? "Add Server" : "Add & Next") {
           save(form.draft)
-        }.keyboardShortcut(.defaultAction).disabled(testing)
+        }.keyboardShortcut(.defaultAction).disabled(testing || !form.hasRequiredFields)
       }
     }
     .font(Theme.ui(12)).foregroundStyle(Theme.text)
     .padding(18).frame(width: 464).background(Theme.sidebar)
     .onDisappear { probe?.cancel() }
     .onChange(of: form.draft) { _, _ in error = nil; tools = nil }
+  }
+
+  private func field(_ title: String, _ prompt: String, text: Binding<String>) -> some View {
+    HStack(spacing: 8) {
+      Text(title).foregroundStyle(Theme.textDim).frame(width: 68, alignment: .leading)
+        .accessibilityHidden(true)
+      TextField(title, text: text, prompt: Text(prompt)).labelsHidden()
+    }
   }
 
   private func review(_ next: SharedMCPServer) {
@@ -148,7 +156,7 @@ struct MCPServerSheet: View {
 
   private func test() {
     guard !Snapshots.isIsolatedRun else { return }
-    guard checkURL() else { return }
+    guard form.hasRequiredFields else { return }
     tools = nil
     error = nil
     probe = Task { [draft = form.draft] in
@@ -158,18 +166,10 @@ struct MCPServerSheet: View {
     }
   }
 
-  private func checkURL() -> Bool {
-    if form.http && form.server.url.isEmpty {
-      error = "Enter an HTTP or HTTPS URL."
-      return false
-    }
-    return true
-  }
-
   private func save(_ value: SharedMCPServer?) {
-    guard value == nil || checkURL() else { return }
+    guard value == nil || form.hasRequiredFields else { return }
     do {
-      try model.sharedMCP.replace(original, with: value, threads: model.threads, projects: model.projects)
+      try model.sharedMCP.replace(original, with: value, projects: model.projects)
       if remaining.isEmpty { dismiss() } else { review(remaining.removeFirst()) }
     } catch { self.error = error.localizedDescription }
   }

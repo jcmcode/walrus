@@ -135,6 +135,9 @@ struct RootView: View {
       NewThreadSheet(project: project)
     }
     .modifier(ProjectDialogs())
+    .sheet(item: $model.savedTranscript, onDismiss: { TranscriptCommands.shared.userActed() }) { thread in
+      SavedTranscriptView(thread: thread)
+    }
     .sheet(item: Binding(get: { model.handoffDraft }, set: { if $0 == nil { model.dismissHandoff() } })) { draft in
       HandoffSheet(draft: draft)
     }

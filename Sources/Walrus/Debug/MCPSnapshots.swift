@@ -68,9 +68,28 @@ import WalrusCore
       shots.shot("mcp-reload", CGSize(width: Theme.sidebarDefaultWidth, height: 480)) {
         SidebarView(allProjectsOverride: false)
       }
+      model.removeProject(project)
+      guard model.projects.first?.id == project.id, model.threads.count == 2,
+        model.projectPrompts.removalError?.contains("broken") == true,
+        try JSON.parse(Data(contentsOf: store.file)) == entries
+      else { throw MCPProblem("project removed despite damaged MCP settings") }
+      print("PASS MCP damaged settings keep project and chats")
+      model.projectPrompts.removalError = nil
       try store.save([local, docs])
       settings.reload()
       guard settings.servers == [local, docs], settings.loadError == nil else { throw MCPProblem("reload failed") }
+      try settings.forget([project.id])
+      guard try store.load().count == 1, settings.servers.first?.disabled.isEmpty == true else {
+        throw MCPProblem("cleanup failed")
+      }
+      model.sharedMCP.loadError = nil
+      model.sharedMCP.completeProjectList = true
+      var disconnected = local
+      disconnected.project = UUID()
+      model.sharedMCP.servers = [disconnected, docs]
+      shots.shot("mcp-disconnected", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 480)) {
+        SidebarView(allProjectsOverride: false)
+      }
       print("PASS MCP partial load and repair")
     } catch { Snapshots.record("FAIL MCP partial load and repair") }
     local.name = "walrus"

@@ -99,7 +99,7 @@ enum MessageSearchSnapshots: SnapshotArea {
     }
     keys.release(front: front, visible: long, child: child) { thread, query in hits(query).first { $0.chat.id == thread.id } }
     for id in [archived.id, child.id] { model.existingSession(id)?.updateThread { $0.archived = true } }
-    keys.run(project: here, front: front, visible: long, archived: archived, unified: unified, child: child) { thread, query in
+    keys.run(project: here, front: front, visible: long, archived: archived, unified: unified, child: child, cold: other) { thread, query in
       hits(query).first { $0.chat.id == thread.id }
     }
   }

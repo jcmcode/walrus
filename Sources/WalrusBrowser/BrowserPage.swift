@@ -688,7 +688,7 @@ public final class BrowserPage {
 
   package func navigationBlocked(_ url: URL) {
     blockedURL = url
-    notice = "Blocked \(url.host ?? Self.shown(url)): only local addresses are allowed. Settings → Browser can allow other sites."
+    notice = "Blocked \(url.host ?? Self.shown(url)): only local addresses are allowed. Settings › Browser can allow other sites."
     log("navigation", "Blocked navigation to \(Self.shown(url)) (not a local address)")
   }
 
