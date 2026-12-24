@@ -15,6 +15,20 @@ private struct SessionHandoff: Codable {
   let sequence: Int
 }
 
+/// What a host is configured with: a change to anything else in a project isn't sent.
+private struct HostSettings: Equatable {
+  let config: WalrusConfig
+  let paths: [UUID: String]
+  /// The host runs a project's worktree setup for subagent worktrees.
+  let setups: [UUID: WorktreeSetup]
+
+  init(_ config: WalrusConfig, _ projects: [Project]) {
+    self.config = config
+    paths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
+    setups = Dictionary(projects.compactMap { p in p.worktreeSetup.map { (p.id, $0) } }, uniquingKeysWith: { first, _ in first })
+  }
+}
+
 /// The foreground app is the only consumer. Controls and delivery acknowledgements go out
 /// one at a time, in the order the main actor issued them, through `HostControlChannel`;
 /// neither they nor the idle wait hold the UI thread while the host is busy.
@@ -33,10 +47,7 @@ public final class SessionHostClient {
   public private(set) var closed = false
   /// The host was reported disconnected; `onFailure` is called only once.
   private var reportedFailure = false
-  private var lastConfig: WalrusConfig?
-  private var projectPaths: [UUID: String] = [:]
-  /// Sent with the paths: the host runs a project's worktree setup for subagent worktrees.
-  private var projectSetups: [UUID: WorktreeSetup] = [:]
+  private var lastSettings: HostSettings?
   public private(set) var bridgePath = ""
   package private(set) var hostBuild: String?
   /// What the attached host listed. Empty for a host from before the list, which also
@@ -298,57 +309,51 @@ public final class SessionHostClient {
 
   /// Launch needs the bridge path before it continues, so this one waits (bounded).
   public func configure(_ config: WalrusConfig, projects: [Project]) throws {
-    let paths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
-    let setups = Self.setups(projects)
-    guard lastConfig != config || projectPaths != paths || projectSetups != setups else { return }
+    let settings = HostSettings(config, projects)
+    guard lastSettings != settings else { return }
     bridgePath = try channel.call("host/config", params: ["config": try .packet(config),
       "projects": try .packet(projects)], timeout: Self.launchTimeout).string ?? ""
-    lastConfig = config
-    projectPaths = paths
-    projectSetups = setups
-  }
-
-  private static func setups(_ projects: [Project]) -> [UUID: WorktreeSetup] {
-    Dictionary(projects.compactMap { p in p.worktreeSetup.map { (p.id, $0) } }, uniquingKeysWith: { first, _ in first })
+    lastSettings = settings
   }
 
   /// Settings changes don't wait for the host. `completion` runs on the main actor once the
   /// host has applied the change (at once, with no error, when nothing changed).
   public func configureAsync(_ config: WalrusConfig, projects: [Project],
     completion: @escaping @MainActor (Error?) -> Void) {
-    let paths = Dictionary(projects.map { ($0.id, $0.path) }, uniquingKeysWith: { first, _ in first })
-    let setups = Self.setups(projects)
-    guard lastConfig != config || projectPaths != paths || projectSetups != setups else { return completion(nil) }
+    let settings = HostSettings(config, projects)
+    guard lastSettings != settings else { return completion(nil) }
     let params: [String: JSON]
     do { params = ["config": try .packet(config), "projects": try .packet(projects)] }
     catch { return completion(error) }
     // Assume it lands so an identical change isn't queued twice; a failure sends it again next time.
-    lastConfig = config
-    projectPaths = paths
-    projectSetups = setups
+    lastSettings = settings
     channel.submit("host/config", params: params, timeout: Self.controlTimeout, decode: { $0 }) { [weak self] result in
       switch result {
       case .success(let path):
         self?.bridgePath = path.string ?? ""
         completion(nil)
       case .failure(let error):
-        self?.lastConfig = nil
+        self?.lastSettings = nil
         completion(error)
       }
     }
   }
 
-  /// Fire-and-forget, but queued behind earlier controls, so it still reaches the host after them.
-  private func send(_ method: String, _ params: () throws -> [String: JSON]) {
-    guard !closed else { return }
+  /// Fire-and-forget, but queued behind earlier controls, so it still reaches the host after
+  /// them. `answered` runs once the host replied, or can't.
+  private func send(_ method: String, _ params: () throws -> [String: JSON],
+    answered: @escaping @MainActor () -> Void = {}) {
+    guard !closed else { return answered() }
     do {
       channel.submit(method, params: try params(), timeout: Self.controlTimeout, decode: { $0 }) { result in
         if case .failure(let error) = result {
           NSLog("walrus: session host %@ failed: %@", method, error.localizedDescription)
         }
+        answered()
       }
     } catch {
       NSLog("walrus: could not encode session host %@: %@", method, error.localizedDescription)
+      answered()
     }
   }
 
@@ -368,20 +373,8 @@ public final class SessionHostClient {
   @discardableResult
   public func forget(_ id: UUID) -> Task<Void, Never> {
     let (stopped, finish) = AsyncStream<Void>.makeStream()
-    let done = Task { for await _ in stopped {} }
-    guard !closed else { finish.finish(); return done }
-    do {
-      channel.submit("host/delete", params: ["id": try .packet(id)], timeout: Self.controlTimeout,
-        decode: { $0 }) { result in
-        if case .failure(let error) = result {
-          NSLog("walrus: session host host/delete failed: %@", error.localizedDescription)
-        }
-        finish.finish()
-      }
-    } catch {
-      finish.finish()
-    }
-    return done
+    send("host/delete", { ["id": try .packet(id)] }, answered: { finish.finish() })
+    return Task { for await _ in stopped {} }
   }
 
   /// Before the window removes a checkout whose threads stay: the host stops `ids`' agents

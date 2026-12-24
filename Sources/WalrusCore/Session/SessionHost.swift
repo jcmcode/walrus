@@ -11,8 +11,7 @@ struct SessionHostEndpoint: Codable {
 
   init() {
     id = UUID()
-    var rng = SystemRandomNumberGenerator()
-    key = Data((0..<32).map { _ in UInt8.random(in: .min ... .max, using: &rng) })
+    key = SubagentBridgeServer.randomKey()
   }
 
   var socket: String { "/tmp/walrus-session-\(id.uuidString).sock" }
@@ -137,9 +136,9 @@ final class SessionHost: SubagentHost {
     var journaled: [UUID: Set<String>] = [:]
     for entry in returned { if let id = entry.prompt.id { journaled[entry.thread.id, default: []].insert(id) } }
     for (thread, ids) in journaled {
-      let items = store.loadTranscript(thread)
-      let kept = items.filter { !($0.kind == .user && ids.contains($0.id)) }
-      if kept.count != items.count { store.saveTranscript(thread, kept) }
+      if let kept = ReturnedPrompt.withoutReturned(store.loadTranscript(thread), receipts: ids) {
+        store.saveTranscript(thread, kept)
+      }
     }
     store.flush()
     coordinator.host = self
@@ -294,14 +293,16 @@ final class SessionHost: SubagentHost {
   /// new ones, or on attach (`all`) every one still without a receipt. The window skips
   /// those it had already saved.
   private func returnsToSend(all: Bool) -> [PromptReturn] {
+    let out = Self.grouped(returned.filter { all || !$0.sent })
+    for i in returned.indices { returned[i].sent = true }
+    return out
+  }
+
+  private static func grouped(_ entries: [(thread: ThreadInfo, prompt: ReturnedPrompt, sent: Bool)]) -> [PromptReturn] {
     var out: [PromptReturn] = []
-    for i in returned.indices where all || !returned[i].sent {
-      returned[i].sent = true
-      if let last = out.indices.last, out[last].thread.id == returned[i].thread.id {
-        out[last].prompts.append(returned[i].prompt)
-      } else {
-        out.append(PromptReturn(thread: returned[i].thread, prompts: [returned[i].prompt]))
-      }
+    for entry in entries {
+      if let last = out.indices.last, out[last].thread.id == entry.thread.id { out[last].prompts.append(entry.prompt) }
+      else { out.append(PromptReturn(thread: entry.thread, prompts: [entry.prompt])) }
     }
     return out
   }
@@ -329,11 +330,7 @@ final class SessionHost: SubagentHost {
   /// could not be written or removed: it then still holds what it held before.
   @discardableResult
   private func saveReturns() -> Bool {
-    var out: [PromptReturn] = []
-    for entry in returned {
-      if let last = out.indices.last, out[last].thread.id == entry.thread.id { out[last].prompts.append(entry.prompt) }
-      else { out.append(PromptReturn(thread: entry.thread, prompts: [entry.prompt])) }
-    }
+    let out = Self.grouped(returned)
     do {
       if out.isEmpty {
         if FileManager.default.fileExists(atPath: returnsURL.path) { try FileManager.default.removeItem(at: returnsURL) }
@@ -632,12 +629,10 @@ final class SessionHost: SubagentHost {
     case "host/browserReply":
       browser.reply(try p["id"].required(UUID.self), try p["reply"].required(BrowserReply.self))
       return .null
-    case "host/offers":
-      return try .packet(config.availableAgents().map { coordinator.offer(for: $0) })
-    case "host/lookUpOptions":
+    case "host/offers", "host/lookUpOptions":
       // Only an enabled agent of the host's own config; the window sends no command to run.
-      let id = p["agent"]?.string
-      if let spec = config.availableAgents().first(where: { $0.id == id }) { await coordinator.lookUpOptions(for: spec) }
+      if method == "host/lookUpOptions", let id = p["agent"]?.string,
+        let spec = config.availableAgents().first(where: { $0.id == id }) { await coordinator.lookUpOptions(for: spec) }
       return try .packet(config.availableAgents().map { coordinator.offer(for: $0) })
     case "host/retireIfIdle":
       guard canRetire(after: ack) else { return false }
