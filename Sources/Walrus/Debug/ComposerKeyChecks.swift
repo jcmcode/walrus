@@ -73,6 +73,43 @@ enum ComposerKeyChecks {
     settle()
     press(tab, [])
     expect(tv.selectedRange().location == "🧪 @Sources/App.swift ".utf16.count, "exact match advances the caret")
+    // ACP passes command names through verbatim. Even a matching command with
+    // a tab in its name must leave the next token to the file popup.
+    let commands = s.commands
+    s.commands = [SessionChoice(id: "cmd", name: "cmd\t@Ap")]
+    tv.selectAll(nil)
+    tv.insertText("/cmd\t@Ap", replacementRange: tv.selectedRange())
+    settle()
+    press(tab, [])
+    expect(tv.string == "/cmd\t@Sources/App.swift ", "tab-separated mention: \(tv.string)")
+    s.commands = commands
+
+    // Exercise the row action directly. A key event would be intercepted by
+    // the input method before it reached the popup.
+    tv.selectAll(nil)
+    tv.insertText("@Ap ", replacementRange: tv.selectedRange())
+    tv.setSelectedRange(NSRange(location: 3, length: 0))
+    settle()
+    tv.setMarkedText("Ap", selectedRange: NSRange(location: 2, length: 0),
+      replacementRange: NSRange(location: 1, length: 2))
+    settle()
+    let caret = tv.selectedRange()
+    expect(tv.hasMarkedText() && tv.string == "@Ap " && caret.location == 3, "marked mention setup")
+    if let sync = tv.coordinator?.parent.sync {
+      expect(sync.cursor(in: tv.string) == caret.location, "marked mention caret is active")
+      var applied: String?
+      let popup = ComposerSuggestions(model: r.model, cwd: s.thread.cwd, text: tv.string, commands: [],
+        editor: sync, focused: true, apply: { applied = $0 }, resumeKey: { _ in false })
+      popup.completeMention("Sources/App.swift")
+      expect(applied == nil && sync.completion == nil, "file click replaced a marked mention")
+      popup.completeMention("Ap")
+      expect(tv.hasMarkedText() && tv.selectedRange() == caret, "exact match disturbed marked text")
+      tv.unmarkText()
+      popup.completeMention("Sources/App.swift")
+      expect(applied == "@Sources/App.swift ", "completion still blocked after unmarking")
+    } else {
+      failures.append("missing composer editor sync")
+    }
     tv.selectAll(nil)
     // Typing reaches the model's drafts, and through `didSet` the draft store.
     tv.insertText("my draft", replacementRange: tv.selectedRange())

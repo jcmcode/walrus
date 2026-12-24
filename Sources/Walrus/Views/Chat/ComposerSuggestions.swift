@@ -31,7 +31,7 @@ struct ComposerSuggestions: View {
 
   /// Commands matching the "/query" being typed.
   private var slashMatches: [SessionChoice] {
-    guard text.hasPrefix("/"), !text.contains(" "), !text.contains("\n") else { return [] }
+    guard text.hasPrefix("/"), !text.contains(where: { $0 == " " || $0 == "\n" || $0 == "\t" }) else { return [] }
     let q = text.dropFirst().lowercased()
     return commands.filter {
       q.isEmpty || $0.name.lowercased().trimmingPrefix("/").contains(q)
@@ -97,7 +97,7 @@ struct ComposerSuggestions: View {
     .onChange(of: awaitingMention) { _, waiting in
       guard !waiting, let pending = state.pending else { return }
       state.pending = nil
-      guard focused, pending.text == text, pending.cursor == cursor, pending.cwd == cwd else { return }
+      guard focused, !composing, pending.text == text, pending.cursor == cursor, pending.cwd == cwd else { return }
       if !resumeKey(pending.key), pending.key == .tab { NSApp.keyWindow?.selectNextKeyView(nil) }
     }
   }
@@ -127,12 +127,17 @@ struct ComposerSuggestions: View {
     return true
   }
 
+  /// Popup clicks bypass the editor's keyDown guard. Leave both the draft
+  /// and the selection to the input method until it commits or cancels.
+  private var composing: Bool { editor.textView?.hasMarkedText() == true }
+
   private func completeSlash(_ command: SessionChoice) {
+    guard !composing else { return }
     apply("/" + command.name.trimmingPrefix("/") + " ")
   }
 
-  private func completeMention(_ path: String?) {
-    guard let change = Mentions.replacing(in: text, cursor: cursor, with: path) else { return }
+  func completeMention(_ path: String?) {
+    guard !composing, let change = Mentions.replacing(in: text, cursor: cursor, with: path) else { return }
     // Accepting an already complete path before a space changes only the
     // selection. No text binding change will trigger an editor update.
     if change.text == text, let view = editor.textView, view.string == text {
