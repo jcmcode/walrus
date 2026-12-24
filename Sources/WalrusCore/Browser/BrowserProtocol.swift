@@ -60,6 +60,60 @@ public enum BrowserHistory: String, Codable, Sendable, CaseIterable {
   case back, forward, reload
 }
 
+/// The size a page is laid out at. A pane shows it scaled down to fit; `fit` follows the pane.
+/// Only the size changes: the user agent, pointer and pixel ratio stay a desktop browser's.
+public enum BrowserPageSize: Codable, Equatable, Hashable, Sendable {
+  case fit, phone, tablet, desktop
+  case custom(width: Int, height: Int)
+
+  public static let presets: [BrowserPageSize] = [.fit, .phone, .tablet, .desktop]
+  /// Sides an agent may ask for: smaller lays out nothing useful, larger only costs memory.
+  public static let sides = 200...4_000
+
+  /// `width` × `height`, as the preset of that size if there is one.
+  public init(width: Int, height: Int) {
+    let size = CGSize(width: width, height: height)
+    self = Self.presets.first { $0.size == size } ?? .custom(width: width, height: height)
+  }
+
+  public init?(preset name: String) {
+    guard let preset = Self.presets.first(where: { $0.name == name.lowercased() }) else { return nil }
+    self = preset
+  }
+
+  /// In CSS pixels; nil follows the pane.
+  public var size: CGSize? {
+    switch self {
+    case .fit: return nil
+    case .phone: return CGSize(width: 390, height: 844)
+    case .tablet: return CGSize(width: 820, height: 1180)
+    case .desktop: return CGSize(width: 1440, height: 900)
+    case .custom(let width, let height): return CGSize(width: width, height: height)
+    }
+  }
+
+  public var name: String {
+    switch self {
+    case .fit: return "fit"
+    case .phone: return "phone"
+    case .tablet: return "tablet"
+    case .desktop: return "desktop"
+    case .custom: return "custom"
+    }
+  }
+
+  /// `390×844`; nil when the pane decides.
+  public var dimensions: String? { size.map { "\(Int($0.width))×\(Int($0.height))" } }
+
+  /// Where the page goes in a pane, and how much it is scaled down: centered at the top, never enlarged.
+  public func placement(in pane: CGSize) -> (frame: CGRect, scale: CGFloat) {
+    guard let size, pane.width > 0, pane.height > 0 else { return (CGRect(origin: .zero, size: pane), 1) }
+    let scale = min(1, pane.width / size.width, pane.height / size.height)
+    let shown = CGSize(width: size.width * scale, height: size.height * scale)
+    return (CGRect(origin: CGPoint(x: ((pane.width - shown.width) / 2).rounded(.down), y: 0), size: shown), scale)
+  }
+}
+
 public enum BrowserLimits {
   public static let defaultWait: Double = 10
   public static let maxWait: Double = 60
@@ -90,6 +144,20 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
   case evaluate(String)
   case console(clear: Bool)
   case close
+  /// Bring `target` into view, or scroll by an amount in CSS pixels: the area `target` is in,
+  /// else the page.
+  case scroll(target: BrowserTarget?, dx: Double?, dy: Double?)
+  case resize(BrowserPageSize)
+  case requests(failedOnly: Bool)
+
+  /// Commands added after the first browser release. A window from before them can't even
+  /// decode the request, so the session host must not send it one (`BrowserRelay`).
+  public var isPageTool: Bool {
+    switch self {
+    case .scroll, .resize, .requests: return true
+    default: return false
+    }
+  }
 
   /// Only `browser_navigate` with a URL starts a browser; the rest need one open.
   public var opensBrowser: Bool {
@@ -102,7 +170,7 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
   /// element into view, so those don't count.
   public var isObserving: Bool {
     switch self {
-    case .snapshot, .waitFor: return true
+    case .snapshot, .waitFor, .requests: return true
     case .screenshot(let target): return target == nil
     case .console(let clear): return !clear
     default: return false
@@ -138,6 +206,13 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
     case .evaluate: return "Running JavaScript"
     case .console: return "Reading the console"
     case .close: return "Closing"
+    case .scroll(let target, let dx, let dy):
+      if dx == nil, dy == nil { return "Scrolling to \(target?.label ?? "the element")" }
+      return "Scrolling \(target?.label ?? "the page")"
+    case .resize(let size):
+      guard let dimensions = size.dimensions else { return "Fitting the page to its pane" }
+      return "Resizing the page to \(dimensions)"
+    case .requests: return "Reading network requests"
     }
   }
 
@@ -235,6 +310,38 @@ extension BrowserCommand {
       self = .console(clear: try flag("clear", default: false))
     case BrowserTools.close:
       self = .close
+    case BrowserTools.scroll:
+      func amount(_ key: String) throws -> Double? {
+        guard let raw = args[key], !raw.isNull else { return nil }
+        guard let v = raw.double, v.isFinite else { throw BrowserArgumentError("'\(key)' must be a number of pixels.") }
+        return min(max(v, -1_000_000), 1_000_000)
+      }
+      let target = try target(required: false), dx = try amount("dx"), dy = try amount("dy")
+      guard target != nil || dx != nil || dy != nil else {
+        throw BrowserArgumentError("Pass a 'ref' or 'selector' to bring into view, or 'dy' / 'dx' to scroll by that many pixels.")
+      }
+      self = .scroll(target: target, dx: dx, dy: dy)
+    case BrowserTools.resize:
+      let sides = BrowserPageSize.sides
+      func side(_ key: String) throws -> Int? {
+        guard let raw = args[key], !raw.isNull else { return nil }
+        guard let v = raw.double, v >= Double(sides.lowerBound), v <= Double(sides.upperBound) else {
+          throw BrowserArgumentError("'\(key)' must be \(sides.lowerBound) to \(sides.upperBound) pixels.")
+        }
+        return Int(v)
+      }
+      switch (string("preset"), try side("width"), try side("height")) {
+      case (let preset?, nil, nil):
+        guard let size = BrowserPageSize(preset: preset) else {
+          throw BrowserArgumentError("'preset' must be fit, phone, tablet or desktop.")
+        }
+        self = .resize(size)
+      case (nil, let width?, let height?): self = .resize(BrowserPageSize(width: width, height: height))
+      case (nil, _, _): throw BrowserArgumentError("Pass a 'preset' (fit, phone, tablet, desktop), or both 'width' and 'height'.")
+      default: throw BrowserArgumentError("Pass either 'preset' or 'width' and 'height', not both.")
+      }
+    case BrowserTools.network:
+      self = .requests(failedOnly: try flag("failed_only", default: true))
     default:
       throw BrowserArgumentError("Unknown Walrus browser tool: \(tool)")
     }
@@ -448,6 +555,40 @@ public struct BrowserReply: Codable, Equatable, Sendable {
     return (BrowserReply(text: out.joined(separator: "\n")), shown)
   }
 
+  /// `browser_network`'s reply, oldest first. Like the console's, it keeps the newest that fit.
+  public static func requests(
+    _ all: [BrowserRequestRecord], failedOnly: Bool, budget: Int = BrowserLimits.maxReplyChars - 500
+  ) -> BrowserReply {
+    let failed = all.filter(\.isFailure)
+    let listed = failedOnly ? failed : all
+    let total = "\(all.count) request\(all.count == 1 ? "" : "s") finished"
+    guard !listed.isEmpty else {
+      return BrowserReply(text: all.isEmpty ? "No fetch or XMLHttpRequest has finished." : "No failed requests (\(total)).")
+    }
+    var used = 0
+    let lines = listed.reversed().map { "[\(BrowserClock.time($0.date))] \($0.line)" }
+      .prefix { used += $0.count + 1; return used <= budget }
+    let omitted = listed.count - lines.count
+    return BrowserReply(text: (["\(total), \(failed.count) failed:"]
+      + (omitted > 0 ? ["(\(omitted) older not shown)"] : []) + lines.reversed()).joined(separator: "\n"))
+  }
+
+  /// `browser_scroll`'s first line for a scroll by an amount: how far it went and where it is
+  /// now, so an agent can tell the end of the page from a scroll that did nothing.
+  public static func scrolled(_ what: String, moved: CGPoint, at: CGPoint, end: CGPoint) -> String {
+    func axis(_ moved: CGFloat, _ at: CGFloat, _ end: CGFloat, _ forward: String, _ back: String) -> String? {
+      guard abs(moved) >= 1 else { return nil }
+      let edge = at >= end - 1 ? " (the end)" : at <= 0 ? " (the start)" : ""
+      return "\(Int(abs(moved).rounded())) px \(moved > 0 ? forward : back), now at \(Int(at.rounded())) of \(Int(end.rounded()))\(edge)"
+    }
+    let parts = [axis(moved.y, at.y, end.y, "down", "up"), axis(moved.x, at.x, end.x, "right", "left")].compactMap { $0 }
+    guard !parts.isEmpty else {
+      return "\(what) didn't scroll: it is at \(Int(at.y.rounded())) of \(Int(end.y.rounded())) down"
+        + " and \(Int(at.x.rounded())) of \(Int(end.x.rounded())) across."
+    }
+    return "Scrolled \(what) " + parts.joined(separator: "; ") + "."
+  }
+
   static func capped(_ text: String) -> String {
     guard text.count > BrowserLimits.maxReplyChars else { return text }
     return String(text.prefix(BrowserLimits.maxReplyChars))
@@ -517,6 +658,13 @@ public enum BrowserAdmission: Equatable, Sendable {
 @MainActor
 public protocol BrowserDriver: AnyObject {
   func perform(_ request: BrowserRequest) async -> BrowserReply
+  /// Whether it runs the commands of `BrowserCommand.isPageTool`; the session host's relay
+  /// may be in front of an older window that doesn't.
+  var supportsPageTools: Bool { get }
+}
+
+extension BrowserDriver {
+  public var supportsPageTools: Bool { true }
 }
 
 /// Tool names and the MCP schemas `walrus-mcp` lists.
@@ -533,7 +681,16 @@ public enum BrowserTools {
   public static let console = "browser_console"
   public static let close = "browser_close"
 
-  public static let names = [navigate, snapshot, screenshot, click, hover, type, pressKey, waitFor, evaluate, console, close]
+  public static let scroll = "browser_scroll"
+  public static let resize = "browser_resize"
+  public static let network = "browser_network"
+
+  public static let names = [
+    navigate, snapshot, screenshot, click, hover, type, pressKey, scroll, waitFor, resize, evaluate, console, network, close,
+  ]
+
+  /// The tools behind `BrowserCommand.isPageTool`, which an older host or window doesn't have.
+  public static let pageTools: Set<String> = [scroll, resize, network]
 
   public static func isBrowserTool(_ name: String) -> Bool { names.contains(name) }
 
@@ -547,6 +704,7 @@ public enum BrowserTools {
     case screenshot:
       return [arguments["ref"], arguments["selector"]].allSatisfy { $0 == nil || $0 == .null }
     case console: return arguments["clear"]?.bool != true
+    case network: return true
     default: return false
     }
   }
@@ -647,6 +805,13 @@ public enum BrowserTools {
           ["key": ["type": "string", "description": "Key name, optionally with modifiers joined by '+'."]], dialogProperties),
         required: ["key"]),
       tool(
+        scroll,
+        "Scroll. With 'ref' or 'selector' alone, brings that element into view. With 'dy' and/or 'dx', scrolls by that many pixels: the page, or the scrollable area the element is in. If the page itself doesn't scroll, its largest scrollable area does. Returns how far it moved and where the end is. Clicking and typing scroll to their element by themselves, so use this for content that loads as you scroll, or before a screenshot.",
+        properties: merged(targetProperties, [
+          "dy": ["type": "number", "description": "Pixels to scroll down (negative: up)."],
+          "dx": ["type": "number", "description": "Pixels to scroll right (negative: left)."],
+        ])),
+      tool(
         waitFor,
         "Wait until text appears on the page, text disappears, a CSS selector matches a visible element, or a number of seconds passes. Useful after actions that load data.",
         properties: [
@@ -655,6 +820,14 @@ public enum BrowserTools {
           "selector": ["type": "string", "description": "Wait until this CSS selector matches a visible element."],
           "seconds": ["type": "number", "description": "Just pause this long (max 60), instead of a condition."],
           "timeout_seconds": ["type": "number", "description": "Give up after this many seconds (default 10, max 60)."],
+        ]),
+      tool(
+        resize,
+        "Lay the page out at another size, to check a responsive design: a preset (phone 390×844, tablet 820×1180, desktop 1440×900, or fit, which follows the pane) or a width and height. It stays until changed and the user sees it too. Only the size changes: the page still sees a desktop browser with a mouse.",
+        properties: [
+          "preset": ["type": "string", "enum": ["fit", "phone", "tablet", "desktop"], "description": "A named size."],
+          "width": ["type": "number", "description": "Page width in CSS pixels (200 to 4000), with 'height', instead of a preset."],
+          "height": ["type": "number", "description": "Page height in CSS pixels (200 to 4000)."],
         ]),
       tool(
         evaluate,
@@ -668,6 +841,12 @@ public enum BrowserTools {
         "Read console messages, uncaught errors, failed resource loads, navigations and dialogs from the page since it opened (most recent last).",
         properties: [
           "clear": ["type": "boolean", "description": "Clear the messages after reading them (default false)."]
+        ]),
+      tool(
+        network,
+        "List the page's finished fetch and XMLHttpRequest calls since it opened (most recent last): method, URL without its query, status and duration. Failed ones only (no response, or a status of 400 and up) unless failed_only is false. Bodies and headers aren't recorded; requests from iframes and workers aren't seen.",
+        properties: [
+          "failed_only": ["type": "boolean", "description": "Only failed requests (default true); false lists all."]
         ]),
       tool(close, "Close your Walrus browser and its pane. Call it when you are done testing."),
     ]

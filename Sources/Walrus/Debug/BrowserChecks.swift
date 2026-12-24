@@ -18,6 +18,8 @@ enum BrowserChecks {
       return check(false, "the check page opens")
     }
     checkRequests(rig, page)
+    checkScroll(rig)
+    checkResize(rig, page)
   }
 
   static func check(_ ok: Bool, _ what: String) {
@@ -49,6 +51,41 @@ enum BrowserChecks {
     }
   }
 
+  // MARK: - Scroll and size
+
+  private static func checkScroll(_ rig: Rig) {
+    func scroll(_ target: String?, dx: Double? = nil, dy: Double? = nil, _ expected: String, _ what: String) {
+      let reply = rig.call(.scroll(target: target.map { BrowserTarget(selector: $0) }, dx: dx, dy: dy))
+      check(!reply.isError && reply.text.hasPrefix(expected), what + (reply.text.hasPrefix(expected) ? "" : ": \(reply.text)"))
+    }
+    _ = rig.call(.navigate(url: rig.base + "/long"))
+    scroll(nil, dy: 600, "Scrolled the page 600 px down, now at 600 of ", "the page scrolls by an amount")
+    rig.expect("scrollY", "600", "the page is where the reply says")
+    scroll("#row", dy: 50, "Scrolled region \"List\" 50 px down", "an element's own scrollable area scrolls")
+    rig.expect("scrollY", "600", "and the page behind it stays")
+    scroll("#end", "Scrolled button \"End\" into view", "an element comes into view")
+    rig.expect("const r = document.querySelector('#end').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight;",
+      "true", "it is inside the viewport")
+    scroll(nil, dy: -500, "Scrolled the page 500 px up", "a negative amount scrolls back")
+    scroll(nil, dy: 99_999, "Scrolled the page 500 px down", "the page scrolls to its end")
+    scroll(nil, dy: 600, "the page didn't scroll", "a scroll past the end says so")
+    _ = rig.call(.navigate(url: rig.base + "/shell"))
+    scroll(nil, dy: 300, "Scrolled main 300 px down", "an app that scrolls a panel scrolls that panel")
+    let missing = rig.call(.scroll(target: BrowserTarget(selector: "#nope"), dx: nil, dy: 10))
+    check(missing.isError && missing.text.contains("No element matches"), "a missing element is an error")
+  }
+
+  private static func checkResize(_ rig: Rig, _ page: BrowserPage) {
+    _ = rig.call(.navigate(url: rig.base + "/long"))
+    let phone = rig.call(.resize(.phone))
+    check(phone.text.hasPrefix("The page is now 390×844."), "a page with no pane resizes: \(phone.text.prefix(40))")
+    rig.expect("matchMedia('(max-width: 400px)').matches", "true", "media queries follow the size")
+    let shot = rig.call(.screenshot(target: nil))
+    let size = shot.image.flatMap(NSBitmapImageRep.init(data:)).map { "\($0.pixelsWide)×\($0.pixelsHigh)" }
+    check(size == "390×844", "a screenshot has the page's size: \(size ?? "none")")
+    check(rig.call(.resize(.fit)).text.hasPrefix("The page is now 1280×800 (following its pane)."), "fit goes back")
+  }
+
   // MARK: - Requests
 
   private static func checkRequests(_ rig: Rig, _ page: BrowserPage) {
@@ -58,7 +95,7 @@ enum BrowserChecks {
     let base = rig.base
 
     let reply = rig.call(.evaluate("(await fetch('/boom?token=s3cret', { method: 'post', body: 's3cret' })).status"))
-    check(reply.text.hasPrefix("500") && reply.text.contains("1 failed request:\n  POST \(base)/boom → 500"),
+    check(reply.text.hasPrefix("500") && reply.text.contains("1 failed request (browser_network shows all):\n  POST \(base)/boom → 500"),
       "an action's reply names the request that failed")
     rig.expect("(await fetch(new Request('/missing', { method: 'PUT' }))).status", "404", "fetch takes a Request")
     check(recorded("PUT \(base)/missing → 404"), "a Request's method and URL are recorded")
@@ -207,10 +244,25 @@ private final class CheckServer {
     case "/boom": send("500 Internal Server Error", "boom")
     case "/stream": send("200 OK", "first", length: 1_000, close: false)  // the rest never comes
     case "/slow": break
+    case "/long": send("200 OK", long, type: "text/html")
+    case "/shell": send("200 OK", shell, type: "text/html")
     case "/": send("200 OK", page, type: "text/html")
     default: send("404 Not Found", "missing")
     }
   }
+
+  private static let long = """
+    <!doctype html><html><head><title>Long</title><style>body { margin: 0; } </style></head><body>
+    <div style="height: 700px">Top</div>
+    <div role="region" aria-label="List" style="height: 100px; overflow: auto"><p id="row" style="height: 900px; margin: 0">Row</p></div>
+    <div style="height: 2000px">Middle</div><button id="end">End</button></body></html>
+    """
+
+  private static let shell = """
+    <!doctype html><html><head><title>Shell</title><style>html, body { margin: 0; height: 100%; overflow: hidden; }
+    aside { position: fixed; width: 100px; height: 200px; overflow: auto; } main { height: 100%; margin-left: 120px; overflow: auto; }
+    div { height: 3000px; }</style></head><body><aside><div>Side</div></aside><main><div>Main</div></main></body></html>
+    """
 
   private static let page = """
     <!doctype html><html><head><title>Checks</title></head><body><h1>Checks</h1></body></html>

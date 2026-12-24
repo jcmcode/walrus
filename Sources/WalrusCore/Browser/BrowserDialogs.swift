@@ -116,7 +116,7 @@ public enum BrowserEvents {
     }
     if !requests.isEmpty {
       let latest = requests.suffix(maxErrors).map { "  " + clip($0, 400) }.joined(separator: "\n")
-      out += "\n\n\(requests.count) failed request\(requests.count == 1 ? "" : "s"):\n" + latest
+      out += "\n\n\(requests.count) failed request\(requests.count == 1 ? "" : "s") (browser_network shows all):\n" + latest
     }
     return out
   }

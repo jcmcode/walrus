@@ -32,7 +32,7 @@ struct BrowserPaneView: View {
           Color.white.overlay(alignment: .top) { Image(nsImage: preview).resizable().aspectRatio(contentMode: .fit) }
             .clipped()
         } else {
-          WebViewHost(webView: page.webView)
+          WebViewHost(webView: page.webView, pageSize: page.pageSize)
         }
         BrowserActionOverlay(highlight: page.actionHighlight)
         if page.url == nil && !page.isLoading && preview == nil && Self.snapshotPreviews[page.id] == nil {
@@ -298,25 +298,58 @@ private struct NoticeStrip: View {
 /// back to offscreen life, where it keeps loading and answering the agent.
 private struct WebViewHost: NSViewRepresentable {
   let webView: WKWebView
+  let pageSize: BrowserPageSize
 
-  func makeNSView(context: Context) -> NSView {
-    let container = NSView()
-    attach(to: container)
-    return container
+  func makeNSView(context: Context) -> BrowserStage { BrowserStage() }
+
+  func updateNSView(_ stage: BrowserStage, context: Context) { stage.show(webView, at: pageSize) }
+
+  static func dismantleNSView(_ stage: BrowserStage, coordinator: ()) { stage.clear() }
+}
+
+/// Lays the web view out at the page's size and scales it down to fit. The scaling is a view's
+/// bounds, so AppKit converts pointer events and WebKit's own popups to page coordinates, and
+/// the web view still captures at full size.
+final class BrowserStage: NSView {
+  private let scaler = NSView()
+  private var pageSize = BrowserPageSize.fit
+
+  override var isFlipped: Bool { true }
+
+  init() {
+    super.init(frame: .zero)
+    addSubview(scaler)
   }
 
-  func updateNSView(_ container: NSView, context: Context) {
-    if webView.superview !== container { attach(to: container) }
+  required init?(coder: NSCoder) { nil }
+
+  func show(_ webView: WKWebView, at size: BrowserPageSize) {
+    pageSize = size
+    if webView.superview !== scaler {
+      clear()
+      webView.removeFromSuperview()
+      webView.autoresizingMask = [.width, .height]
+      place()
+      webView.frame = scaler.bounds
+      scaler.addSubview(webView)
+    } else {
+      place()
+    }
   }
 
-  static func dismantleNSView(_ container: NSView, coordinator: ()) {
-    for view in container.subviews { view.removeFromSuperview() }
+  func clear() {
+    for view in scaler.subviews { view.removeFromSuperview() }
   }
 
-  private func attach(to container: NSView) {
-    webView.removeFromSuperview()
-    webView.frame = container.bounds
-    webView.autoresizingMask = [.width, .height]
-    container.addSubview(webView)
+  override func setFrameSize(_ newSize: NSSize) {
+    super.setFrameSize(newSize)
+    place()
+  }
+
+  private func place() {
+    let placement = pageSize.placement(in: bounds.size)
+    scaler.frame = placement.frame
+    scaler.setBoundsSize(pageSize.size ?? placement.frame.size)
+    for view in scaler.subviews { view.frame = scaler.bounds }
   }
 }

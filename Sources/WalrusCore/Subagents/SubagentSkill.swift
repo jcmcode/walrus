@@ -85,9 +85,10 @@ public enum SubagentSkill {
     3. **Act by ref.** `browser_click`, `browser_type`, `browser_press_key` and `browser_hover` do what a user would. Each reply gives the page's title and URL and any dialog, popup, new console error or failed request.
     4. **Wait.** After something that loads, `browser_wait_for` a `text`, a `text_gone` or a visible `selector`. Prefer that to a fixed number of `seconds`.
     5. **Read again.** Take a new snapshot to confirm the result. Every snapshot replaces all refs, a scoped one too.
-    6. **Check for errors.** `browser_console` has messages, uncaught errors, failed resource loads, navigations and dialogs.
-    7. **Look.** `browser_screenshot` for layout and visual details: the viewport, or one element.
-    8. **Close.** `browser_close` when you are done.
+    6. **Check for errors.** `browser_console` has messages, uncaught errors, failed resource loads, navigations and dialogs. `browser_network` lists `fetch` and `XMLHttpRequest` calls that failed.
+    7. **Try other sizes.** `browser_resize` with `preset: "phone"` (or `tablet`, `desktop`, or a `width` and `height`), then look again. `fit` goes back to the pane's size.
+    8. **Look.** `browser_screenshot` for layout and visual details: the viewport, or one element.
+    9. **Close.** `browser_close` when you are done.
 
     ### Which tool
 
@@ -95,6 +96,7 @@ public enum SubagentSkill {
     - To fill a field, use `browser_type`: it replaces the value (`clear: false` appends) and `submit: true` presses Enter. On a `select` it picks the option whose label or value matches `text`. For checkboxes and buttons use `browser_click`.
     - For menus, tooltips and row actions that only appear on hover, use `browser_hover`, then take a snapshot.
     - For keyboard behaviour (Escape, Tab order, arrow keys), use `browser_press_key`. It goes to the focused element.
+    - For content that loads as you scroll, use `browser_scroll` with `dy`. With just a `ref` or `selector` it brings that element into view. Clicking and typing already scroll to their element.
     - For anything the page knows but doesn't show, use `browser_evaluate` (an expression, a function, or statements that `return`). Don't use it to click or type: it skips the checks that a user could.
 
     ### When something fails
@@ -104,13 +106,15 @@ public enum SubagentSkill {
     - **Could not connect:** the dev server isn't running or uses another port.
     - **Blocked navigation:** only local addresses (localhost, 127.0.0.1, [::1]; *.localhost on macOS 26+) open unless the user allowed other sites in Settings. Frames follow the same rule.
     - **A dialog was dismissed:** `confirm` and `prompt` are dismissed by default and the reply says so. If the flow needs a yes, repeat the action with `dialog: "accept"` (and `prompt_text` to answer a prompt). An `alert` is just closed.
-    - **The user has taken over:** your actions fail until they hand the page back. Snapshots, waiting, viewport screenshots and the console still work.
-    - **Nothing happened after an action:** read `browser_console`; an error there usually explains it.
+    - **The user has taken over:** your actions fail until they hand the page back. Snapshots, waiting, viewport screenshots, the console and the network list still work.
+    - **Nothing happened after an action:** read `browser_console` and `browser_network`; an error or failed request there usually explains it. Pass `failed_only: false` to see whether a request was sent at all.
 
     ### Limits
 
     - One page, no tabs: a link that opens a window loads in the same page. Downloads and file choosers are cancelled.
-    - Elements inside iframes don't get refs. Open the frame's own URL to work in it.
+    - Elements inside iframes don't get refs. Open the frame's own URL to work in it. Requests made by frames and workers aren't listed.
+    - `browser_resize` changes only the size: the page still sees a desktop browser with a mouse, not a touch device.
+    - There is no drag tool. If a flow needs dragging, say that you couldn't test it.
     - The profile is private and starts empty: no cookies or logins from the user's browsers. Sign in through the app's own UI if a test needs it.
     """
 
@@ -124,13 +128,12 @@ public enum SubagentSkill {
 
   public static let browserInstructions = """
     You also have a built-in Walrus browser (`browser_*` tools): a private WebKit page the user \
-    can watch in a Walrus pane. Use it to test web UIs you build: open the local dev server with \
-    `browser_navigate`, read the page with `browser_snapshot` (prefer it to screenshots), act on \
-    elements by their `ref` with `browser_click` / `browser_type` / `browser_press_key` (and \
-    `browser_hover` for hover-only menus and tooltips), use \
-    `browser_wait_for` after actions that load, check `browser_console` for errors, take a \
-    `browser_screenshot` for visual checks, and `browser_close` when done. Only local addresses \
-    open unless the user allowed other sites.
+    can watch in a pane. Use it to test web UIs you build: open the local dev server with \
+    `browser_navigate`, read the page with `browser_snapshot` (prefer it to screenshots), act by \
+    `ref` with `browser_click` / `browser_type` / `browser_press_key` / `browser_hover`, use \
+    `browser_wait_for` after actions that load, check `browser_console` and `browser_network` for \
+    errors, try `browser_resize` for phone layouts, take a `browser_screenshot` for visual \
+    checks, and `browser_close` when done. Only local addresses open unless the user allowed others.
     """
 
   static func subagentInstructions(enabledAgentsSummary: String) -> String {

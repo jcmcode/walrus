@@ -145,6 +145,47 @@ func browserProtocolTests(_ t: T) throws {
   t.eq(try parse("browser_console"), .console(clear: false))
   t.eq(try parse("browser_console", ["clear": true]), .console(clear: true))
   t.eq(try parse("browser_close"), .close)
+
+  // Scroll: an element into view, or an amount; zero and one axis are fine, nothing at all isn't.
+  t.eq(try parse("browser_scroll", ["dy": 600]), .scroll(target: nil, dx: nil, dy: 600))
+  t.eq(try parse("browser_scroll", ["ref": "e4"]), .scroll(target: BrowserTarget(ref: "e4"), dx: nil, dy: nil))
+  t.eq(
+    try parse("browser_scroll", ["selector": ".list", "dy": -80, "dx": .null]),
+    .scroll(target: BrowserTarget(selector: ".list"), dx: nil, dy: -80))
+  rejects("browser_scroll", [:], "'dy' / 'dx'")
+  rejects("browser_scroll", ["dy": "down"], "number of pixels")
+
+  // Resize: a preset or both sides, within reason.
+  t.eq(try parse("browser_resize", ["preset": "Phone"]), .resize(.phone))
+  t.eq(try parse("browser_resize", ["preset": "fit"]), .resize(.fit))
+  t.eq(try parse("browser_resize", ["width": 1024, "height": 600]), .resize(.custom(width: 1024, height: 600)))
+  t.eq(try parse("browser_resize", ["width": 390, "height": 844]), .resize(.phone))
+  rejects("browser_resize", [:], "preset")
+  rejects("browser_resize", ["width": 500], "both 'width' and 'height'")
+  rejects("browser_resize", ["preset": "watch"], "fit, phone, tablet or desktop")
+  rejects("browser_resize", ["preset": "phone", "width": 500], "not both")
+  rejects("browser_resize", ["width": 10, "height": 600], "200 to 4000")
+  rejects("browser_resize", ["width": .double(1e30), "height": 600], "200 to 4000")
+
+  t.eq(try parse("browser_network"), .requests(failedOnly: true))
+  t.eq(try parse("browser_network", ["failed_only": false]), .requests(failedOnly: false))
+
+  // The list only reads, so it is resent and works while the user drives. The others change what
+  // the user sees, and a scroll by an amount sent twice goes twice as far.
+  let scroll = BrowserCommand.scroll(target: nil, dx: nil, dy: 600)
+  t.expect(BrowserCommand.requests(failedOnly: true).isObserving)
+  t.expect(!scroll.isObserving && !BrowserCommand.resize(.phone).isObserving)
+  t.expect(BrowserTools.isRetrySafe("browser_network", arguments: [:]))
+  t.expect(!BrowserTools.isRetrySafe("browser_scroll", arguments: ["dy": 1]) && !BrowserTools.isRetrySafe("browser_resize", arguments: [:]))
+  for command in [scroll, .resize(.custom(width: 800, height: 600)), .requests(failedOnly: false)] {
+    t.expect(command.isPageTool && !command.opensBrowser && command.replyTimeout == 40)
+    t.eq(try JSONDecoder().decode(BrowserCommand.self, from: JSONEncoder().encode(command)), command)
+  }
+  t.expect(!BrowserCommand.console(clear: false).isPageTool && !BrowserCommand.close.isPageTool)
+  t.eq(scroll.activity, "Scrolling the page")
+  t.eq(BrowserCommand.scroll(target: BrowserTarget(ref: "e1", element: "Footer"), dx: nil, dy: nil).activity, "Scrolling to Footer")
+  t.eq(BrowserCommand.resize(.phone).activity, "Resizing the page to 390×844")
+  t.eq(BrowserCommand.resize(.fit).activity, "Fitting the page to its pane")
   rejects("browser_fly", [:], "Unknown Walrus browser tool")
 
   // Only navigation opens a browser; observing calls still work while the user drives.
@@ -453,7 +494,7 @@ func browserReplyTests(_ t: T) throws {
   // It names no tool that doesn't exist, and the instructions every session pays for stay short.
   let named = guide.components(separatedBy: "`").filter { $0.hasPrefix("browser_") && $0 != "browser_*" }
   t.eq(Set(named).subtracting(BrowserTools.names), [])
-  t.expect(SubagentSkill.browserInstructions.count <= 700, "\(SubagentSkill.browserInstructions.count) characters")
+  t.expect(SubagentSkill.browserInstructions.count <= 697, "\(SubagentSkill.browserInstructions.count) characters")
 }
 
 func browserNetworkTests(_ t: T) throws {
@@ -487,7 +528,101 @@ func browserNetworkTests(_ t: T) throws {
   // An action's reply names the requests that failed because of it, after its console errors.
   t.eq(
     BrowserEvents.summary(events: [], errors: ["boom"], requests: ["a", "b", "c", "d"]),
-    "\n\n1 console error (browser_console shows all):\n  boom\n\n4 failed requests:\n  b\n  c\n  d")
+    "\n\n1 console error (browser_console shows all):\n  boom\n\n4 failed requests (browser_network shows all):\n  b\n  c\n  d")
+}
+
+func browserPageSizeTests(_ t: T) throws {
+  t.eq(BrowserPageSize.presets.map(\.dimensions), [nil, "390×844", "820×1180", "1440×900"])
+  t.eq(BrowserPageSize(width: 820, height: 1180), .tablet)
+
+  // Fit fills the pane; anything else is centered at the top and scaled down until all of it shows.
+  let pane = CGSize(width: 700, height: 422)
+  t.eq(BrowserPageSize.fit.placement(in: pane).frame, CGRect(origin: .zero, size: pane))
+  let phone = BrowserPageSize.phone.placement(in: pane)
+  t.eq(phone.scale, 0.5)
+  t.eq(phone.frame, CGRect(x: 252, y: 0, width: 195, height: 422))
+  t.eq(BrowserPageSize.desktop.placement(in: CGSize(width: 720, height: 900)).scale, 0.5)
+  // A pane with room to spare doesn't enlarge the page, and an unlaid-out one doesn't divide by zero.
+  let roomy = BrowserPageSize.phone.placement(in: CGSize(width: 1000, height: 1000))
+  t.eq(roomy.scale, 1)
+  t.eq(roomy.frame, CGRect(x: 305, y: 0, width: 390, height: 844))
+  t.eq(BrowserPageSize.phone.placement(in: .zero).scale, 1)
+
+  // A scroll's reply tells the end of the page from a scroll that did nothing.
+  let end = CGPoint(x: 0, y: 2400)
+  t.eq(
+    BrowserReply.scrolled("the page", moved: CGPoint(x: 0, y: 600), at: CGPoint(x: 0, y: 600), end: end),
+    "Scrolled the page 600 px down, now at 600 of 2400.")
+  t.expect(
+    BrowserReply.scrolled("the page", moved: CGPoint(x: 0, y: 100), at: end, end: end).hasSuffix("now at 2400 of 2400 (the end)."))
+  t.expect(
+    BrowserReply.scrolled("the page", moved: CGPoint(x: 0, y: -600), at: .zero, end: end).contains("600 px up, now at 0 of 2400 (the start)"))
+  t.eq(
+    BrowserReply.scrolled("the page", moved: .zero, at: end, end: end),
+    "the page didn't scroll: it is at 2400 of 2400 down and 0 of 0 across.")
+
+  // browser_network: failures unless asked for everything, the newest kept when they don't all fit.
+  func request(_ id: Int, _ status: Int) -> BrowserRequestRecord {
+    BrowserRequestRecord(id: id, method: "GET", url: "http://localhost/\(id)", outcome: .status(status), milliseconds: 5)
+  }
+  let all = [request(1, 200), request(2, 500), request(3, 204)]
+  t.eq(BrowserReply.requests([], failedOnly: true).text, "No fetch or XMLHttpRequest has finished.")
+  t.eq(BrowserReply.requests([request(1, 200)], failedOnly: true).text, "No failed requests (1 request finished).")
+  let failed = BrowserReply.requests(all, failedOnly: true).text
+  t.expect(failed.hasPrefix("3 requests finished, 1 failed:\n[") && failed.contains("/2 → 500") && !failed.contains("/1 "), failed)
+  let every = BrowserReply.requests(all, failedOnly: false).text.split(separator: "\n").dropFirst()
+  t.eq(every.map { $0.hasSuffix("/1 → 200 (5 ms)") }, [true, false, false])
+  let many = BrowserReply.requests((1...200).map { request($0, 500) }, failedOnly: true, budget: 500).text
+  t.expect(many.contains("older not shown") && many.hasSuffix("/200 → 500 (5 ms)") && many.count < 700, many)
+}
+
+/// The app, its session host and walrus-mcp can be different builds: a tool one of them lacks is
+/// not listed, and calling it anyway fails at once with a reason.
+func browserOlderBuildTests(_ t: T) throws {
+  let added = ["browser_scroll", "browser_resize", "browser_network"]
+  t.eq(Set(added), BrowserTools.pageTools)
+
+  // An older host doesn't advertise them.
+  let old = Set(BridgeFeatures.offered(pageTools: false))
+  t.eq(BridgeFeatures.offered(pageTools: true), BridgeFeatures.all)
+  t.eq(old, Set(BridgeFeatures.all).subtracting([BridgeFeatures.browserPageTools]))
+  let listed = BridgeFeatures.filter(tools: BrowserTools.definitions, supported: old).compactMap { $0["name"]?.string }
+  t.eq(listed, BrowserTools.names.filter { !added.contains($0) })
+  for tool in added {
+    t.expect(BridgeFeatures.unsupported(tool: tool, arguments: [:], supported: old)?.hasPrefix("\(tool) isn't available yet") == true)
+    t.eq(BridgeFeatures.unsupported(tool: tool, arguments: [:], supported: Set(BridgeFeatures.all)), nil)
+  }
+  t.eq(BridgeFeatures.unsupported(tool: "browser_click", arguments: [:], supported: old), nil)
+
+  // A window from before a command answers it rather than leaving the agent waiting.
+  let id = UUID()
+  // Packets are base64 JSON.
+  func unpack<V: Decodable>(_ packet: JSON?, _ type: V.Type) throws -> V? {
+    try packet?.string.flatMap { Data(base64Encoded: $0) }.map { try JSONDecoder().decode(type, from: $0) }
+  }
+  let future = try JSONEncoder().encode(["id": id.uuidString, "request": "from the future"]).base64EncodedString()
+  let answer = SessionHostClient.unreadableReply(to: .string(future))
+  t.eq(try unpack(answer?["id"], UUID.self), id)
+  t.eq(try unpack(answer?["reply"], BrowserReply.self)?.isError, true)
+  t.expect(SessionHostClient.unreadableReply(to: .null) == nil)
+
+  // The host doesn't forward them to a window that never said it knows them.
+  MainActor.assumeIsolated {
+    let relay = BrowserRelay()
+    relay.supportsPageTools = false
+    let thread = ThreadInfo(projectID: UUID(), agent: "claude", cwd: "/tmp")
+    var envelope: BrowserEnvelope??
+    Task { envelope = .some(await relay.next(wait: 5)) }
+    t.expect(spin { relay.isAttached })
+    var reply: BrowserReply?
+    Task { reply = await relay.perform(BrowserRequest(thread: thread, command: .resize(.phone), allowExternal: false)) }
+    t.expect(spin(2) { reply != nil }, "the call must not wait for its timeout")
+    t.expect(reply?.isError == true && reply?.text.contains("restart Walrus") == true)
+    t.expect(envelope == nil, "nothing reached the old window")
+    Task { _ = await relay.perform(BrowserRequest(thread: thread, command: .snapshot(target: nil), allowExternal: false)) }
+    t.expect(spin { envelope != nil }, "the tools it does know still work")
+    relay.detach()
+  }
 }
 
 func browserConfigTests(_ t: T) throws {
@@ -799,15 +934,17 @@ func browserSessionHostTests(_ t: T) throws {
     config.browserEnabled = true
 
     let pages = FakeBrowser()
-    @MainActor func open(build: String) throws -> SessionHostClient {
+    @MainActor func open(build: String, windowFeatures: [String]? = nil) throws -> SessionHostClient {
       let gui = try SessionHostClient(helper: Bundle.main.executableURL!, store: store,
-        handoffs: rig.dir.appendingPathComponent("handoffs"), bridgePath: bridge, guiBuild: build)
+        handoffs: rig.dir.appendingPathComponent("handoffs"), bridgePath: bridge, guiBuild: build,
+        windowFeatures: windowFeatures)
       gui.browser = pages
       try gui.start()
       try gui.configure(config, projects: [project])
       return gui
     }
-    let gui = try open(build: "100")
+    // The first window is from before the page tools: the host offers and forwards only the rest.
+    let gui = try open(build: "100", windowFeatures: [])
     defer { try? gui.quit() }
     t.expect(!gui.bridgePath.isEmpty, "the bridge runs for the browser alone")
 
@@ -821,6 +958,16 @@ func browserSessionHostTests(_ t: T) throws {
       t.expect(rig.wait(15) { result != nil }, "\(tool) through the host timed out")
       return result
     }
+    @MainActor func features() -> Set<String> {
+      var meta: JSON?
+      Task { meta = try? await agent.request("bridge/meta", params: [:]) }
+      t.expect(rig.wait(15) { meta != nil }, "bridge/meta timed out")
+      return BridgeFeatures.advertised(in: meta)
+    }
+    t.expect(!features().contains(BridgeFeatures.browserPageTools) && features().contains(BridgeFeatures.browser))
+    let early = call("browser_resize", ["preset": "phone"])
+    t.expect(early?["isError"]?.bool == true && early?["text"]?.string?.contains("restart Walrus") == true)
+    t.eq(pages.requests.count, 0)
     pages.onRequest = { t.eq(try? gui.retireIfIdle(mirrorsIdle: true), false) }
     let opened = call("browser_navigate", ["url": "localhost:3000"])
     pages.onRequest = nil
@@ -834,6 +981,10 @@ func browserSessionHostTests(_ t: T) throws {
     let shot = call("browser_screenshot", [:])
     t.eq(shot.map(BrowserReply.mcpContent)?.last?["data"]?.string, FakeBrowser.png.base64EncodedString())
     t.eq(pages.requests.count, 2)
+    // The updated window took over the same host, and now they work.
+    t.expect(features().contains(BridgeFeatures.browserPageTools))
+    t.eq(call("browser_resize", ["preset": "phone"])?["isError"]?.bool, false)
+    t.eq(pages.requests.last?.command, .resize(.phone))
   }
 }
 

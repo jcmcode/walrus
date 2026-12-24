@@ -66,6 +66,10 @@ public final class BrowserPage {
   public private(set) var requests: [BrowserRequestRecord] = []
   public internal(set) var allowExternal = false
 
+  /// The size the page is laid out at, set by the user or the agent. The pane that shows the
+  /// page lays it out and scales it (`BrowserPageSize.placement`).
+  public private(set) var pageSize = BrowserPageSize.fit
+
   @ObservationIgnored private var delegate: BrowserWebDelegate?
   @ObservationIgnored private var observations: [NSKeyValueObservation] = []
   @ObservationIgnored private var queueTail: Task<BrowserReply, Never>?
@@ -234,6 +238,13 @@ public final class BrowserPage {
   /// Reload, or stop a load in progress.
   public func userReload() {
     if webView.isLoading { webView.stopLoading() } else if webView.url != nil { webView.reload() }
+  }
+
+  public func setPageSize(_ size: BrowserPageSize) {
+    guard size != pageSize else { return }
+    pageSize = size
+    // Without a pane there is nothing to fit, so the page goes back to the size it started at.
+    if webView.superview == nil { webView.setFrameSize(size.size ?? Self.defaultSize) }
   }
 
   // MARK: - Agent commands
@@ -430,6 +441,34 @@ public final class BrowserPage {
         console.map { (Self.format($0), $0.level == "error") }, clearing: clear)
       if clear { console.removeLast(shown) }
       return reply
+
+    case .scroll(let target, let dx, let dy):
+      let mark = consoleMark
+      let result = try await highlightedAction(
+        "return window.__walrus.scroll(target, dx, dy);",
+        ["target": target.map(Self.argument) ?? NSNull(), "dx": dx ?? NSNull(), "dy": dy ?? NSNull()])
+      await settle()
+      func point(_ key: String) -> CGPoint? {
+        guard let p = result?[key] as? [String: Any], let x = Self.number(p["x"]), let y = Self.number(p["y"]) else { return nil }
+        return CGPoint(x: x, y: y)
+      }
+      let what = result?["description"] as? String ?? target?.label ?? "the page"
+      var text = "Scrolled \(what) into view."
+      if let moved = point("moved"), let at = point("at"), let end = point("end") {
+        text = BrowserReply.scrolled(what, moved: moved, at: at, end: end)
+      }
+      return BrowserReply(text: text + "\n" + summary() + navigationNote() + consoleHint(since: mark))
+
+    case .resize(let size):
+      let mark = consoleMark
+      setPageSize(size)
+      await settle()
+      let seen = try await helper("return innerWidth + '×' + innerHeight;") as? String ?? "?"
+      let name = size.size == nil ? " (following its pane)" : ""
+      return BrowserReply(text: "The page is now \(seen)\(name).\n" + summary() + consoleHint(since: mark))
+
+    case .requests(let failedOnly):
+      return BrowserReply.requests(requests, failedOnly: failedOnly)
 
     case .close:
       return BrowserReply(text: "Closed.")
@@ -929,15 +968,8 @@ public final class BrowserPage {
   }
 
   static func format(_ entry: BrowserConsoleEntry) -> String {
-    let time = timeFormatter.string(from: entry.date)
-    return "[\(time)] \(entry.level): \(entry.text)"
+    "[\(BrowserClock.time(entry.date))] \(entry.level): \(entry.text)"
   }
-
-  private static let timeFormatter: DateFormatter = {
-    let f = DateFormatter()
-    f.dateFormat = "HH:mm:ss.SSS"
-    return f
-  }()
 
   /// JavaScript exceptions carry their message in userInfo; everything else has a description.
   static func message(for error: Error) -> String {

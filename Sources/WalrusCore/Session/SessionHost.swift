@@ -410,6 +410,7 @@ final class SessionHost: SubagentHost {
       }
       // Each window says what it reads. One from before the list gets the old behaviour.
       windowFeatures = Set(p["features"]?.array?.compactMap(\.string) ?? [])
+      browser.supportsPageTools = windowFeatures.contains(SessionHostFeature.browserPageTools.rawValue)
       for s in sessions.values { s.returnsUnsentPrompts = takesPrompts }
       // Prompts handed back while no window was attached, or to one that died before it
       // saved them, wait for this one. A window that can't take them gets the bubbles back.

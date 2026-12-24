@@ -568,6 +568,44 @@ enum BrowserScripts {
       return { description, point: { x, y } };
     };
 
+    // Bring `target` into view, or with an amount scroll the area it is in (the page without a target).
+    W.scroll = (target, dx, dy) => {
+      const el = target ? W.find(target) : null;
+      if (el && W.hidden(el)) throw notVisible(el, target);
+      if (dx === null && dy === null) {
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        return { description: W.describe(el), rect: viewportRect(el) };
+      }
+      const page = document.scrollingElement || document.documentElement;
+      // Whether a user could scroll it along an axis we were asked to move.
+      const scrolls = (n) => {
+        const s = getComputedStyle(n);
+        const can = (overflow, room) => room > 1 && (n === page ? overflow !== 'hidden' && overflow !== 'clip' : overflow === 'auto' || overflow === 'scroll');
+        return (!!dy && can(s.overflowY, n.scrollHeight - n.clientHeight)) || (!!dx && can(s.overflowX, n.scrollWidth - n.clientWidth));
+      };
+      let area = el;
+      while (area && !scrolls(area)) area = parentOf(area);
+      // App shells often keep the page still and scroll a panel: with no target, take the
+      // biggest one, which is where a user's wheel would be.
+      if (!el && scrolls(page)) area = page;
+      if (!el && !area) {
+        let most = 0;
+        for (const n of document.querySelectorAll('body *')) {
+          if (n.scrollHeight <= n.clientHeight && n.scrollWidth <= n.clientWidth) continue;
+          const size = n.clientWidth * n.clientHeight;
+          if (size > most && scrolls(n) && !W.hidden(n)) { most = size; area = n; }
+        }
+      }
+      area = area || page;
+      const x = area.scrollLeft, y = area.scrollTop;
+      area.scrollBy({ left: dx || 0, top: dy || 0, behavior: 'instant' });
+      return {
+        description: area === page ? 'the page' : W.describe(area),
+        moved: { x: area.scrollLeft - x, y: area.scrollTop - y }, at: { x: area.scrollLeft, y: area.scrollTop },
+        end: { x: Math.max(0, area.scrollWidth - area.clientWidth), y: Math.max(0, area.scrollHeight - area.clientHeight) },
+      };
+    };
+
     const setNative = (el, value) => {
       const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype
         : el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;

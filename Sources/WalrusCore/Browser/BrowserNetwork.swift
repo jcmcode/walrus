@@ -1,5 +1,17 @@
 import Foundation
 
+/// Times as the console and request lists show them.
+public enum BrowserClock {
+  private static let formatter: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "HH:mm:ss.SSS"
+    return f
+  }()
+
+  public static func time(_ date: Date) -> String { formatter.string(from: date) }
+}
+
 /// One finished `fetch` or `XMLHttpRequest`, as the page's hook reported it. It holds what
 /// explains a failure and nothing that could carry a secret: no bodies, headers or query strings.
 ///

@@ -34,6 +34,10 @@ public final class BrowserRelay: BrowserDriver {
   /// Overrides each command's own reply timeout (tests).
   public var replyTimeoutOverride: TimeInterval?
 
+  /// Whether the attached window knows `BrowserCommand.isPageTool` commands, as it said when it
+  /// attached. An older one drops a request it can't decode, and the agent would wait for nothing.
+  public var supportsPageTools = true
+
   public init() {}
 
   /// Whether a GUI is polling (or polled moments ago).
@@ -44,6 +48,9 @@ public final class BrowserRelay: BrowserDriver {
   public func perform(_ request: BrowserRequest) async -> BrowserReply {
     guard isAttached else {
       return .error("No Walrus window is open to show the browser. Ask the user to open Walrus, then try again.")
+    }
+    guard supportsPageTools || !request.command.isPageTool else {
+      return .error("The open Walrus window is from before this browser tool. Ask the user to restart Walrus, or use another browser tool.")
     }
     let timeout = replyTimeoutOverride ?? request.command.replyTimeout
     var request = request

@@ -603,7 +603,7 @@ public final class SubagentCoordinator {
       "maxDepth": .int(host.config.subagentMaxDepth),
       "canSpawn": .bool(subagentTools && !agents.isEmpty),
       "worktreePolicy": .string(host.config.subagentWorktreePolicy.rawValue),
-      "features": .array(BridgeFeatures.all.map { .string($0) }),
+      "features": .array(BridgeFeatures.offered(pageTools: browser?.supportsPageTools ?? true).map { .string($0) }),
       // Which tool families `walrus-mcp` lists for this caller (an unknown thread gets neither).
       "subagentTools": .bool(subagentTools),
       "browser": .bool(thread.map { offersBrowser(to: $0, config: host.config) } ?? false),
