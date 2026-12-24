@@ -1266,7 +1266,7 @@ final class ScratchDocument {
     queuedText.map { !FileTextBuffer.matches(text, $0, csv: isCSV) } ?? isDirty
   }
   private var canSave: Bool { loaded && loadError == nil && !retired }
-  var isMarkdown: Bool { isNote || ["md", "markdown", "mdown", "mkd"].contains(url.pathExtension.lowercased()) }
+  var isMarkdown: Bool { isNote || FileReference.isMarkdown(url.path) }
   var title: String { isNote ? Self.noteTitle(text) : url.lastPathComponent }
 
   /// A note's first non-empty line, without heading marks.
@@ -1515,13 +1515,12 @@ struct ScratchEditorView: View {
     _mode = State(initialValue: path.map(CSVTable.isCSV) == true ? .preview : defaultMode)
   }
 
-  private var isCSV: Bool { CSVTable.isCSV(doc.url.path) }
   private var fileSymbol: String {
-    if isCSV { return "tablecells" }
+    if doc.isCSV { return "tablecells" }
     if doc.isNote { return "note.text" }
     return doc.isMarkdown ? "doc.text" : "chevron.left.forwardslash.chevron.right"
   }
-  private var effectiveMode: EditorMode { doc.isMarkdown || isCSV ? mode : .edit }
+  private var effectiveMode: EditorMode { doc.isMarkdown || doc.isCSV ? mode : .edit }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -1550,19 +1549,19 @@ struct ScratchEditorView: View {
       // Closed, not just hidden or moved: `closed` saves synchronously before tidying up.
       if ScratchStore.shared.entry(id) == nil { doc.closed() } else { doc.save() }
     }
-    .task(id: isCSV ? nil : doc.text) {
-      guard !isCSV, previewText != doc.text else { return }
+    .task(id: doc.isCSV ? nil : doc.text) {
+      guard !doc.isCSV, previewText != doc.text else { return }
       if effectiveMode != .edit { try? await Task.sleep(for: .milliseconds(150)) }
       if !Task.isCancelled { previewText = doc.text }
     }
     .onChange(of: doc.title) { _, t in ScratchStore.shared.update(id) { $0.title = t } }
-    .onChange(of: mode) { _, m in if !isCSV { lastMode = m.rawValue } }
+    .onChange(of: mode) { _, m in if !doc.isCSV { lastMode = m.rawValue } }
     .background {
       if context.takesShortcuts && (context.isWindow || !AppModel.shared.markdownPanelFocused) {
         Group {
           Button("Save") { doc.save() }.keyboardShortcut("s", modifiers: .command)
           Button("Save As") { saveAs() }.keyboardShortcut("s", modifiers: [.command, .shift])
-          if doc.isMarkdown || isCSV {
+          if doc.isMarkdown || doc.isCSV {
             Button("Toggle Preview") { mode = mode == .edit ? .split : (mode == .split ? .preview : .edit) }
               .keyboardShortcut("p", modifiers: [.command, .shift])
           }
@@ -1584,7 +1583,7 @@ struct ScratchEditorView: View {
   }
 
   @ViewBuilder private var controls: some View {
-    if (doc.isMarkdown || isCSV) && doc.loadError == nil {
+    if (doc.isMarkdown || doc.isCSV) && doc.loadError == nil {
       HStack(spacing: 2) {
         ForEach(EditorMode.allCases, id: \.self) { m in
           Button { mode = m } label: {
@@ -1638,12 +1637,12 @@ struct ScratchEditorView: View {
       HSplitView {
         if effectiveMode != .preview {
           PlainTextEditor(paneID: id, text: $doc.text, reloads: doc.reloads, focus: context.takesShortcuts,
-                          csvRevision: isCSV ? doc.textRevision : nil)
+                          csvRevision: doc.isCSV ? doc.textRevision : nil)
             .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
         }
         if effectiveMode != .edit {
           Group {
-            if isCSV {
+            if doc.isCSV {
               let projectID = ScratchStore.shared.entry(id)?.projectID
               CSVDocumentPreview(text: doc.text, revision: doc.textRevision, path: doc.url.path,
                                  project: model.projects.first { $0.id == projectID }, threadID: model.selection,

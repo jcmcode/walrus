@@ -370,14 +370,12 @@ final class MarkdownDocument: Identifiable {
 
   private func accept(_ result: MediaRead) {
     loaded = true
-    if case .failed(let error, let gone) = result.content {
+    let viewer = media ?? MediaViewer(pdf: url.map { FileViewer.of($0.path) == .pdf } ?? false)
+    switch result.content {
+    case .failed(let error, let gone):
       missing = gone
       loadError = error
       return
-    }
-    let viewer = media ?? MediaViewer(pdf: url.map { FileViewer.of($0.path) == .pdf } ?? false)
-    switch result.content {
-    case .failed: return
     case .picture(let image): viewer.show(image, bytes: result.bytes)
     case .pdf(let pdf): viewer.show(pdf, bytes: result.bytes)
     }
@@ -528,6 +526,7 @@ final class MarkdownDocument: Identifiable {
   @discardableResult
   func write(to dest: URL) -> Bool {
     guard canSave else { return false }
+    let dest = dest.standardizedFileURL
     if let blocked = writeBlocker?(dest) {
       saveError = blocked
       return false
@@ -543,7 +542,7 @@ final class MarkdownDocument: Identifiable {
         saveError = "Its folder no longer exists. Use Save As to keep your edits."
         return false
       }
-      let expected = url == dest.standardizedFileURL ? savedTarget : nil
+      let expected = url == dest ? savedTarget : nil
       savedTarget = try ScratchFile.write(snapshot, to: dest, expectedTarget: expected)
     } catch {
       saveError = "Couldn't save: \(error.localizedDescription)"
@@ -554,10 +553,10 @@ final class MarkdownDocument: Identifiable {
     missing = false
     overriddenDisk = nil
     flagged = nil
-    let moved = url != dest.standardizedFileURL
+    let moved = url != dest
     if moved { onMoved?(self) }
     let wasCode = isCode
-    url = dest.standardizedFileURL
+    url = dest
     if wasCode, !isCode {
       // Its editor goes off screen for good, and `close()` won't know it had one. What it shows
       // holds the document, which holds it.
@@ -622,7 +621,8 @@ enum MarkdownPanelActions {
     if doc.saveWaiters != nil {
       // A blocking caller (quit) can't wait for the pending save; it reveals the document.
       if blocking { return done(false) }
-      return doc.saveWaiters?.append(done) ?? ()
+      doc.saveWaiters?.append(done)
+      return
     }
     doc.saveWaiters = [done]
     func finish(_ saved: Bool) {
