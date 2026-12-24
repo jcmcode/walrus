@@ -40,6 +40,8 @@ func codeMapLexerTests(_ t: T) throws {
 }
 
 func codeMapSwiftTests(_ t: T) throws {
+  try codeMapSwiftLocalsTests(t)
+  try codeMapSwiftValuesTests(t)
   let map = CodeMap.read(sources: [
     "Store.swift": """
     protocol Saving { func save(_ note: Note) }
@@ -81,15 +83,113 @@ func codeMapSwiftTests(_ t: T) throws {
   // A property with a known type is followed; a call on `self` finds the type's own.
   t.eq(links(map, from: "Store.save"), ["takes Note", "calls Disk.write", "calls Store.touch", "calls Store.save", "uses Store.disk", "uses Store.notes"])
   // An extension's members are the type's, across files, and types follow a loop's list.
-  t.eq(links(map, from: "Store.tidy"), ["calls Store.find", "calls Tag.normalized", "makes Note", "calls Store.save", "uses Note.tags"])
+  t.eq(links(map, from: "Store.tidy"), ["calls Store.find", "calls Tag.normalized", "makes Note", "calls Store.save", "uses Note.tags", "uses Note.title"])
   t.eq(links(map, from: "Store"), ["inherits Saving"])
-  t.eq(links(map, from: "Store.find"), ["returns Note", "uses Store.notes"])
+  t.eq(links(map, from: "Store.find"), ["returns Note", "uses Store.notes", "uses Note.title"])
   // Only a rare name is linked when what it is asked of isn't known, and it says so.
   t.eq(links(map, from: "NoteView.body"), ["calls Store.tidy", "uses NoteView.store", "calls Disk.unusualName?"])
   // Overloads are told apart by their first label.
   let saves = map.symbols.indices.filter { map.symbols[$0].name == "save" && map.title($0) == "Store.save" }
   let tidy = map.symbols.firstIndex { $0.name == "tidy" }!
   t.eq(Set(map.outgoing[tidy].map { map.links[$0].to }).intersection(saves).count, 2)
+}
+
+/// One name is many things in one function: each mention is of the one visible there.
+private func codeMapSwiftLocalsTests(_ t: T) throws {
+  let types = """
+    struct A { var a = 0; var next: B; func go() {} }
+    struct B { var b = 0; func go() {} }
+    struct C { var c = 0; var a: A?; var all: [B] = [] }
+    """
+  func uses(_ body: String, _ members: String = "") -> Set<String> {
+    let map = CodeMap.read(sources: ["T.swift": types, "F.swift": "struct F {\n var x: A\n var list: [A]\n \(members)\n func f() {\n\(body)\n }\n}"])
+    return links(map, from: "F.f").filter { !$0.hasPrefix("makes") && !$0.contains(" F.") }
+  }
+  // By order and by block.
+  t.eq(uses("let s = C()\n _ = s.c\n do { let s = B()\n _ = s.b }\n _ = s.all"), ["uses C.c", "uses B.b", "uses C.all"])
+  t.eq(uses("let s = A(next: B())\n s.go()\n let r = s.next\n r.go()"), ["calls A.go", "calls B.go", "uses A.next"])
+  // The value is read before the name hides it.
+  t.eq(uses("let x = x.next\n x.go()"), ["uses A.next", "calls B.go"])
+  t.eq(uses("let c = C()\n if let c = c.a { c.go() } else { _ = c.all }\n _ = c.c"), ["uses C.a", "calls A.go", "uses C.all", "uses C.c"])
+  t.eq(uses("let c = C()\n guard let a = c.a, a.a > 0, let b = Optional(a.next) else { return }\n a.go(); b.go()"),
+    ["uses C.a", "uses A.a", "uses A.next", "calls A.go"])
+  t.eq(uses("var y: C?\n guard let y else { return }\n _ = y.c"), ["uses C.c", "uses C"])
+  t.eq(uses("let a = C(), b = B()\n _ = a.c; _ = b.b"), ["uses C.c", "uses B.b"])
+  // Closures: what the function hands them, named or not.
+  t.eq(uses("list.forEach { x in x.next.go() }\n x.go()"), ["uses A.next", "calls B.go", "calls A.go"])
+  t.eq(uses("_ = list.map { $0.next }.filter { $0.b > 0 }"), ["uses A.next", "uses B.b"])
+  t.eq(uses("_ = list.map(\\.next).first?.b"), ["uses A.next", "uses B.b"])
+  t.eq(uses("for (n, x) in list.enumerated() { x.go() }"), ["calls A.go"])
+  t.eq(uses("each { $0.go() }\n each { one in one.go() }", "func each(_ body: (B) -> Void) {}"), ["calls B.go"])
+  t.eq(uses("onDone = { $0.go() }", "var onDone: (B) -> Void"), ["calls B.go"])
+  t.eq(uses("_ = list.first.flatMap { found($0) }?.c", "func found(_ a: A) -> C? { nil }"), ["uses C.c"])
+  t.eq(uses("_ = lock.withLock { x }.next.b", "let lock = NSLock()"), ["uses A.next", "uses B.b"])
+  // A word that is only sometimes a keyword, a label that looks like a statement.
+  t.eq(uses("let (one, two) = open()\n one.go(); _ = two.c", "func open() -> (A, C) { fatalError() }"), ["calls A.go", "uses C.c"])
+  t.eq(uses("x.go(for: 1, in: 2)\n list[0].go()"), ["calls A.go"])
+}
+
+private func codeMapSwiftValuesTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "Kit.swift": """
+    enum Pick { case one(Item), two(left: Item, right: Box), none }
+    struct Item { var id = 0 }
+    struct Box { var item: Item; var size = 0; static let shared = Box(item: Item()); static func make(_ n: Int) -> Box { .init(item: Item()) } }
+    struct Fail: Error { var why = "" }
+    enum Work {
+      static func box(named: String) -> Result<Box, Fail> { fatalError() }
+      static func show(_ box: Box) {}
+      static func show(_ item: Item) {}
+      static func show(all: [Item], limit: Int = Self.most()) {}
+      static func most() -> Int { 1 }
+      static func git(_ args: String...) {}
+    }
+    struct Table2 { subscript(row: Int) -> Item { Item() } }
+    extension Result { var isOK: Bool { true } }
+    extension View { func card(_ n: Int) -> some View { self } }
+    struct Shell { struct Result { var text = "" } }
+    """,
+    "Use.swift": """
+    func patterns(_ pick: Pick) {
+      switch pick {
+      case .one(let x): _ = x.id
+      case .two(_, let x) where x.size > 0: _ = x.item
+      default: break
+      }
+      if case .success(let x) = Work.box(named: "a") { _ = x.size } else { }
+      guard case .failure(let e) = Work.box(named: "a") else { return }
+      _ = e.why
+    }
+    func overloads(box: Box, item: Item) { Work.show(item) }
+    func more() { Work.git("a", "b", "c"); _ = Work.box(named: "").isOK }
+    func implicit() { let b: Box = .shared; Work.show(.make(1)); _ = b.size }
+    func decoded(d: Decoder2) throws { let b = try d.decode(Box.self, from: 1); _ = b.size }
+    func alias() { typealias W = Work; _ = W.most() }
+    func table(t: Table2) { _ = t[row: 1].id }
+    func views() { _ = Text("a").card(1); _ = "a".card(1) }
+    func cast(x: Any) { _ = (x as? Box)?.item.id }
+    func wrap() { _ = Task.detached { Work.most() }; other.isOK() }
+    """,
+  ])
+  t.eq(links(map, from: "patterns").subtracting(["takes Pick"]),
+    ["uses Item.id", "uses Box.size", "uses Box.item", "calls Work.box", "uses Fail.why", "uses Work"])
+  let show = map.symbols.indices.filter { map.title($0) == "Work.show" }
+  let from = map.symbols.firstIndex { $0.name == "overloads" }!
+  t.eq(map.outgoing[from].map { map.links[$0].to }.filter(show.contains), [show[1]])
+  t.eq(links(map, from: "more"), ["calls Work.git", "calls Work.box", "uses Result.isOK", "uses Work"])
+  t.expect(links(map, from: "implicit").isSuperset(of: ["uses Box.shared", "uses Box.size"]), "\(links(map, from: "implicit"))")
+  t.expect(links(map, from: "decoded").contains("uses Box.size"))
+  t.expect(links(map, from: "alias").contains("calls Work.most"))
+  t.eq(links(map, from: "table"), ["takes Table2", "calls Table2.subscript", "uses Item.id"])
+  // Nothing is a view but a view, and a name alone says so.
+  t.eq(links(map, from: "views"), ["calls View.card?"])
+  t.expect(links(map, from: "cast").isSuperset(of: ["uses Box.item", "uses Item.id"]))
+  // A property isn't what is called.
+  t.eq(links(map, from: "wrap"), ["calls Work.most", "uses Work"])
+  // What a default mentions is the function's.
+  t.eq(links(map, from: "Work.show"), ["takes Box", "takes Item", "calls Work.most"])
+  // A struct's own `init` is its properties.
+  t.expect(links(map, from: "Box.make").contains("uses Box.item"))
 }
 
 func codeMapScopeTests(_ t: T) throws {
@@ -157,6 +257,7 @@ func codeMapScopeTests(_ t: T) throws {
 }
 
 func codeMapScriptTests(_ t: T) throws {
+  try codeMapScriptLocalsTests(t)
   let map = CodeMap.read(sources: [
     "tsconfig.json": "{ // comments are allowed\n \"compilerOptions\": { \"paths\": { \"@/*\": [\"./src/*\"], }, }, }",
     "packages/db/package.json": "{\"name\": \"@acme/db\", \"exports\": {\".\": \"./dist/index.js\"}}",
@@ -197,13 +298,73 @@ func codeMapScriptTests(_ t: T) throws {
     """,
     "src/Button.tsx": "export const Button = memo(({ onClick }: Props) => <button onClick={onClick} />)\ntype Props = { onClick: () => void }",
   ])
-  t.eq(links(map, from: "App"), ["calls save", "uses reset", "calls Button", "calls pretty"])
+  t.eq(links(map, from: "App"), ["calls save", "uses reset", "calls Button", "calls pretty", "uses pretty"])
   t.eq(links(map, from: "save"), ["takes Row", "returns Row", "uses client", "calls Client.insert", "calls pretty"])
   // Its own `save` hides the module's.
   t.eq(links(map, from: "reset"), [])
   t.eq(links(map, from: "Client.insert"), ["takes Row", "calls Client.check"])
   t.eq(links(map, from: "connect"), ["returns Client", "makes Client"])
   t.eq(links(map, from: "Button"), ["takes Props"])
+}
+
+private func codeMapScriptLocalsTests(_ t: T) throws {
+  let map = CodeMap.read(sources: [
+    "kit.ts": """
+    export class A { next = new B(); go() {} }
+    export class B { go() {}; stop() {}; then(): this { return this } }
+    export interface Rig { a: A; make(): B; list: B[] }
+    export type Kind = (typeof KINDS)[number]
+    export const KINDS = ["x"] as const
+    export type Late = { kind: Kind }
+    export const one = 1, two = 2
+    export const setup = () => { const a = new A(); return { a, b: new B() } }
+    export async function load(): Promise<Rig> { return null as any }
+    export class Refused extends Error { status = 1 }
+    """,
+    "use.ts": """
+    import { A, B, Rig, Kind, Late, two, setup, load, Refused } from "./kit"
+    export function blocks() {
+      const s = new A()
+      s.go()
+      { const s = new B(); s.stop() }
+      for (const s of [new B()]) { s.go() }
+      return s.next
+    }
+    export function arrows(list: A[]) {
+      const f = (a: number): B => make(a)
+      f(1).stop()
+      list.map((x) => x.next).forEach((y) => y.stop())
+    }
+    export async function fields() {
+      const { a, make } = await load()
+      a.go()
+      make().stop()
+      const { b } = setup()
+      b.go()
+    }
+    export function hoisted() { if (late()) { return two } function late() { return 1 } }
+    export function first() { if (ready()) return 1 }
+    const ready = () => true
+    export async function lazy() { const { A: Z } = await import("./kit"); return new Z() }
+    export function other() { const a = 1, two = 2; return two }
+    export function caught(e: unknown) { if (e instanceof Refused && e.status) return (e as unknown as B).stop() }
+    export function chain() { const b = new B().then(); b.stop() }
+    export function defaults(x = ready(), k?: Kind) {}
+    export function typed(kinds: Map<string, Late>) { return kinds.get("a")!.kind }
+    """,
+  ])
+  t.eq(links(map, from: "blocks"), ["makes A", "makes B", "calls A.go", "calls B.stop", "calls B.go", "uses A.next"])
+  t.eq(links(map, from: "arrows"), ["takes A", "uses B", "calls B.stop", "uses A.next"])
+  t.eq(links(map, from: "fields"), ["calls load", "calls setup", "calls A.go", "calls B.stop", "calls B.go"])
+  t.eq(links(map, from: "hoisted"), ["uses two"])
+  t.eq(links(map, from: "first"), ["calls ready"])
+  t.eq(links(map, from: "lazy"), ["makes A"])
+  t.eq(links(map, from: "other"), [])
+  t.eq(links(map, from: "caught"), ["uses Refused", "uses Refused.status", "uses B", "calls B.stop"])
+  t.eq(links(map, from: "chain"), ["makes B", "calls B.then", "calls B.stop"])
+  t.eq(links(map, from: "defaults"), ["calls ready", "takes Kind"])
+  t.eq(links(map, from: "typed"), ["takes Late"])
+  t.eq(links(map, from: "Late"), ["holds Kind"])
 }
 
 /// Half-written and hostile files: agents write while the map reads, and one bad file must not
@@ -221,7 +382,11 @@ func codeMapBrokenTests(_ t: T) throws {
     const f = memo(function g(a: X): void { return <Select<Option> a="b" {...c}>it's {d}</Select> })
     export default async (a: A): Promise<B> => { for (const x of y) { x.b?.c() } }
     type U = { a: string } | Array<Foo>
-    interface I extends J { k(l: M): N }
+    interface I extends J { k(l: M): N; readonly o?: { p: Q[] }; [r: string]: S
+      t: Map<string, U> & V | null }
+    const w = (x: Y, { z = a() }: B): x is C => { for (const [k, v] of x.entries()) { if (k instanceof D) return (v as unknown as E).f } }
+    const g = xs.map((h, i) => ({ j: h.k, l })).filter(m => m.j!), n = o ? { p } : new Map<string, Q>()
+    function r(s = t(), ...u) { const { v: { w }, ...x } = await import("./y"); return y?.[0]?.(z) }
     """
   let swift = """
     @main struct A<T: B>: C, D where T: E { @Environment(F.self) private var f
@@ -229,6 +394,11 @@ func codeMapBrokenTests(_ t: T) throws {
       init?(_ l: M...) throws { guard let n = l.first?.o else { return nil } }
       func p<Q>(q r: @escaping (S) -> T = { _ in }) async throws -> (U, V)? { "\\(r("\\(1)"))" }
       subscript(w: X) -> Y { get { z[w] } } }
+    func m() { switch (a, b) { case (.c(let d), let .e(f, g: h)) where d.i > 0, .j(_, let d): d.k; case let e as N: break; default: l }
+      for case let (o, p?) in q.enumerated() where o > 0 { p.r[s: 1]?.t = .init(u: \\.v.w) }
+      guard let x, let y = x as? Z, case .success(let a1) = y.get() else { return }
+      let b1 = c1 ? nil : (d1, e: f1), g1 = [h1, i1].map { $0.j1 + $1 }, k1 = (0..<9).map { l1 in m1; return n1(l1) }
+      Button { o1 } label: { p1 in $q1.r1 }.s1(t1, u1: v1...) { $0 = .w1 } }
     extension A.B: C { case d(E), f; static func == (a: Self, b: Self) -> Bool { for (a, b) in c { a.d { $0 } } } }
     """
   // Cut off anywhere, and with any piece of it missing.
@@ -244,12 +414,32 @@ func codeMapBrokenTests(_ t: T) throws {
     }
   }
 
+  func many(_ s: String, _ n: Int) -> String { String(repeating: s, count: n) }
+  // Read off the main thread, where the stack is small.
+  let nested = (0..<300).map { "let a\($0) = f { a\($0 + 1).b { c in c.d(a\($0 + 2)) } }" }.reversed().joined(separator: "\n")
+  let script2 = (0..<300).map { "const a\($0) = f((x) => a\($0 + 1).b((c) => c.d(a\($0 + 2))))" }.joined(separator: "\n")
+  let statics = (0..<300).map { "static let a\($0) = T.f(T.a\($0 + 1)).map { $0.b(T.a\($0 + 1)) } ?? T.a\($0 + 1)" }.joined(separator: "\n")
+  let consts = (0..<300).map { "export const a\($0) = () => a\($0 + 1).map((x) => a\($0 + 1).b(x)).c" }.joined(separator: "\n")
+  let done = DispatchSemaphore(value: 0)
+  let small = Thread {
+    _ = CodeMap.read(sources: ["A.swift": "func z() {\n\(nested)\na0.b.c()\n}", "B.swift": many("f(a: { x in ", 400), "C.swift": many("func f(a: A = { ", 200),
+      "D.swift": "enum T {\n\(statics)\nstatic func f<X>(_ x: X) -> X { x }\n}\nfunc y() { T.a0.b.c() }"])
+    _ = CodeMap.read(sources: ["a.ts": "function z() {\n\(script2)\na0.b.c()\n}", "b.ts": many("f((x: { a: ", 400), "c.ts": many("function f(a = (", 200), "d.ts": consts])
+    done.signal()
+  }
+  small.stackSize = 512 * 1024
+  small.start()
+  t.expect(done.wait(timeout: .now() + 20) == .success, "a small stack is enough")
+
   // Deep and long enough to have overflowed the stack or taken minutes.
   let start = Date()
-  func many(_ s: String, _ n: Int) -> String { String(repeating: s, count: n) }
   for (name, text) in [
     ("A.swift", "let x: " + many("[", 30_000)), ("A.swift", many("(", 60_000)), ("A.swift", "let a = b" + many(".c()", 20_000)),
     ("a.ts", "function f(" + many("{a:", 20_000)), ("a.ts", many("(", 60_000)), ("a.ts", "const a = b" + many(".c()", 20_000)),
+    ("A.swift", many("a.map { $0.b { ", 20_000)), ("A.swift", many("case let a: ", 40_000)), ("A.swift", many("let a = ", 40_000)),
+    ("A.swift", "func f() { let s = 1\n" + many("{ s in s }\n", 15_000) + many("s.a\n", 15_000)), ("A.swift", many("if let a = b, ", 20_000)),
+    ("a.ts", many("(a) => ", 20_000)), ("a.ts", many("for (const a of (", 20_000)), ("a.ts", many("interface A { b: { ", 20_000)), ("a.ts", many("a = {b: ", 20_000)),
+    ("a.ts", "function f() { const s = 1\n" + many("{ const s = 2 }\n", 15_000) + many("s.a\n", 15_000)),
     ("a.tsx", "const a = " + many("<a>", 5_000)), ("a.tsx", many("const a = <b>{", 300)),
   ] { _ = CodeMap.read(sources: [name: text]) }
   // Files that pass on everything from each other.

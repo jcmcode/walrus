@@ -17,6 +17,8 @@ struct CodeMapBuilder {
   /// An extension's type.
   private var extended: [Int: Int] = [:]
   private var parents: [Int: [Int]] = [:]
+  /// The extensions of each type that isn't in the repository.
+  private var foreign: [String: Int] = [:]
   /// Members of anything, by name, for a receiver nobody can place.
   private var anywhere: [Bool: [String: [Int]]] = [:]
   private var fileByPath: [String: Int] = [:]
@@ -25,6 +27,11 @@ struct CodeMapBuilder {
   /// A script file's own top-level names, and what it imports.
   private var own: [[String: Int]] = []
   private var imported: [[String: (file: Int, name: String)]] = []
+  /// Most repositories have none, and most code is full of `[…]`.
+  private var hasSubscripts = false
+  /// Where each file's locals start among everybody's.
+  private var localBase: [Int] = []
+  private var known = StepCache()
 
   init(_ scanned: [(path: String, file: ScannedFile)], modules: ScriptModules) {
     self.scanned = scanned
@@ -36,13 +43,17 @@ struct CodeMapBuilder {
   mutating func build(into map: inout CodeMap) {
     for (f, entry) in scanned.enumerated() {
       base.append(symbols.count)
+      localBase.append(known.locals.count)
+      known.locals += Array(repeating: .new, count: entry.file.locals)
       fileByPath[entry.path] = f
       for var symbol in entry.file.symbols {
         symbol.parent = symbol.parent.map { $0 + base[f] }
+        hasSubscripts = hasSubscripts || symbol.name == "subscript"
         symbols.append(symbol)
         fileOf.append(f)
       }
     }
+    known.symbols = Array(repeating: .new, count: symbols.count)
     findPrograms()
     declareSwift()
     declareScripts()
@@ -52,6 +63,49 @@ struct CodeMapBuilder {
       }
     }
 
+    // Where the time goes, so it is shared out. How is fixed, not up to the machine: the order
+    // things are first asked in can decide what is found, and the same code has to give one map.
+    let parts = shares(12)
+    let found = LinkParts(count: parts.count)
+    DispatchQueue.concurrentPerform(iterations: parts.count) { n in
+      var one = self
+      one.known = StepCache(symbols: known.symbols.count, locals: known.locals.count)
+      one.exports = ExportCache()
+      found.set(n, one.links(of: parts[n]))
+    }
+    map.links = found.all.flatMap { $0 }
+
+    map.files = scanned.indices.map { f in
+      let end = f + 1 < base.count ? base[f + 1] : symbols.count
+      return CodeMap.File(
+        path: scanned[f].path, lines: scanned[f].file.lines, symbols: base[f]..<end, isTest: CodeMap.isTest(scanned[f].path))
+    }
+    map.symbols = symbols.indices.map { n in
+      let s = symbols[n]
+      return CodeMap.Symbol(
+        name: s.name == "default" ? (scanned[fileOf[n]].path as NSString).lastPathComponent : s.name, kind: s.kind, word: s.word,
+        file: fileOf[n], parent: s.parent, line: max(1, s.line), endLine: max(1, s.line, s.endLine), signature: s.signature)
+    }
+    map.index()
+  }
+
+  /// The files in runs with about as many mentions each.
+  private func shares(_ count: Int) -> [Range<Int>] {
+    let each = scanned.reduce(0) { $0 + $1.file.references.count } / count + 1
+    var out: [Range<Int>] = []
+    var start = 0, sum = 0
+    for f in scanned.indices {
+      sum += scanned[f].file.references.count
+      guard sum >= each || f == scanned.count - 1 else { continue }
+      out.append(start..<(f + 1))
+      (start, sum) = (f + 1, 0)
+    }
+    return out
+  }
+
+  /// Every link from these files, in order. Nothing outside them links from them, so parts can
+  /// be put one after the other.
+  private func links(of files: Range<Int>) -> [CodeMap.Link] {
     struct Key: Hashable {
       var from: Int
       var to: Int
@@ -59,12 +113,10 @@ struct CodeMapBuilder {
     }
     var links: [Key: CodeMap.Link] = [:]
     func link(_ from: Int, _ to: Int, _ role: CodeLinkRole, _ line: Int, _ certain: Bool) {
-      let key = Key(from: from, to: to, role: role)
-      if links[key] == nil { links[key] = CodeMap.Link(from: from, to: to, role: role, lines: [], certain: certain) }
-      if links[key]!.lines.last != line { links[key]!.lines.append(line) }
-      links[key]!.certain = links[key]!.certain || certain
+      links[Key(from: from, to: to, role: role), default: CodeMap.Link(from: from, to: to, role: role, lines: [], certain: certain)]
+        .add(line, certain)
     }
-    for f in scanned.indices {
+    for f in files {
       var reached: Set<Int> = []
       for r in scanned[f].file.references {
         let from = r.from + base[f]
@@ -80,30 +132,17 @@ struct CodeMapBuilder {
         link(base[f], base[to], .uses, i.line, true)
       }
     }
-
-    map.files = scanned.indices.map { f in
-      let end = f + 1 < base.count ? base[f + 1] : symbols.count
-      return CodeMap.File(
-        path: scanned[f].path, lines: scanned[f].file.lines, symbols: base[f]..<end, isTest: CodeMap.isTest(scanned[f].path))
-    }
-    map.symbols = symbols.indices.map { n in
-      let s = symbols[n]
-      return CodeMap.Symbol(
-        name: s.name == "default" ? (scanned[fileOf[n]].path as NSString).lastPathComponent : s.name, kind: s.kind, word: s.word,
-        file: fileOf[n], parent: s.parent, line: max(1, s.line), endLine: max(1, s.line, s.endLine), signature: s.signature)
-    }
     // A plain mention adds nothing where the same line already says more.
     for (key, plain) in links where key.role == .uses && isType(key.to) {
       let said = CodeLinkRole.allCases.filter { $0 != .uses }
         .flatMap { links[Key(from: key.from, to: key.to, role: $0)]?.lines ?? [] }
       if !said.isEmpty, Set(plain.lines).isSubset(of: said) { links[key] = nil }
     }
-    map.links = links.values.map { link in
+    return links.values.map { link in
       var link = link
       link.lines.sort()
       return link
     }.sorted { ($0.from, $0.to, $0.role.rawValue) < ($1.from, $1.to, $1.role.rawValue) }
-    map.index()
   }
 
   private func role(_ role: CodeLinkRole, to symbol: Int) -> CodeLinkRole {
@@ -160,12 +199,14 @@ struct CodeMapBuilder {
     for n in symbols.indices where symbols[n].kind == .type { types[symbols[n].name, default: []].append(n) }
     for n in symbols.indices where symbols[n].kind == .extension {
       let named = (types[symbols[n].name] ?? []).filter { isSwift(fileOf[$0]) }
-      if let type = named.first(where: { fileOf[$0] == fileOf[n] }) ?? named.first(where: { isTopLevel($0) }) ?? named.first {
+      // A nested type has to be named with its outer one, or it is another's: `Result`.
+      let inside = symbols[n].signature.contains("." + symbols[n].name)
+      if let type = named.first(where: { fileOf[$0] == fileOf[n] && (inside || isTopLevel($0)) }) ?? named.first(where: { isTopLevel($0) != inside })
+        ?? (inside ? named.first : nil) {
         extended[n] = type
       }
     }
     // One for all extensions of a type that isn't in the repository, so they see each other.
-    var foreign: [String: Int] = [:]
     for n in symbols.indices where symbols[n].kind == .extension && extended[n] == nil {
       if let first = foreign[symbols[n].name] { extended[n] = first } else {
         foreign[symbols[n].name] = n
@@ -220,11 +261,11 @@ struct CodeMapBuilder {
   }
   /// What each export leads to, misses too: files that pass on each other's exports would
   /// otherwise be searched along every path between them, for every mention.
-  private final class ExportCache { 
+  private final class ExportCache {
     var found: [Export: Int?] = [:]
     var modules: [Export: Int?] = [:]
   }
-  private let exports = ExportCache()
+  private var exports = ExportCache()
 
   /// The declaration a script file exports as `name`, through files that only pass it on.
   private func exported(_ name: String, from file: Int) -> Int? {
@@ -257,6 +298,14 @@ struct CodeMapBuilder {
 
   // MARK: Resolving
 
+  /// What a name is called with, which tells overloads apart.
+  private struct Call {
+    var labels: [String]
+    /// The first argument, and the declaration it is in.
+    var first: ScannedValue?
+    var from: Int
+  }
+
   private struct Hit {
     var symbol: Int
     var certain = true
@@ -276,53 +325,131 @@ struct CodeMapBuilder {
 
   private func resolve(_ r: ScannedReference, in file: Int) -> Hit? {
     let from = r.from + base[file]
+    let call = r.labels.map { Call(labels: $0, first: r.first, from: from) }
     if r.receiver.isEmpty {
-      return named(r.name, from: from, calls: r.role == .calls, labels: r.labels).map { Hit(symbol: $0) }
+      return named(r.name, from: from, at: r.at, call: call).map { Hit(symbol: $0) }
     }
-    if let namespace = namespace(r.receiver, in: file, from: from) { return exported(r.name, from: namespace).map { Hit(symbol: $0) } }
-    switch type(of: r.receiver, from: from) {
-    case .type(let type): return member(r.name, of: type, labels: r.labels).map { Hit(symbol: $0) }
-    case .outside: return nil
+    let isSubscript = r.name == "subscript"
+    if isSubscript, !hasSubscripts { return nil }
+    switch value(ScannedValue(chain: r.receiver, at: r.at), from: from) {
+    case .type(let type):
+      if r.sets {
+        guard symbols[type].word == "struct", !symbols[type].hasInit else { return nil }
+        return members[type]?[r.name]?.first { symbols[$0].kind == .value && !symbols[$0].isStatic }.map { Hit(symbol: $0) }
+      }
+      guard let hit = member(r.name, of: type, call: call) else { return nil }
+      // What the repository adds to `String` can share a name with what `String` has.
+      if symbols[type].kind == .extension, let labels = r.labels, spare(hit, labels) == nil { return nil }
+      // `.tool` is a case, not the property of the same name.
+      if implicit(r.receiver), !symbols[hit].isStatic { return nil }
+      return Hit(symbol: hit)
+    case .module(let to): return exported(r.name, from: to).map { Hit(symbol: $0) }
+    case .result:
+      return foreign["Result"].flatMap { member(r.name, of: $0, call: call) }.map { Hit(symbol: $0) }
+    case .outside(let name):
+      // `Text("a").card()`: what the repository adds to a type of the system's.
+      guard isSwift(file), !isSubscript, r.role == .calls, !implicit(r.receiver), name.map({ !Self.plain.contains($0) }) ?? true,
+        !Self.common.contains(r.name)
+      else { return nil }
+      let candidates = (anywhere[true]?[r.name] ?? []).filter { reaches($0, from: file) && callable($0, call: call) }
+      guard let parent = candidates.first.flatMap({ symbols[$0].parent }), symbols[parent].kind == .extension,
+        symbols[owning(parent)].kind == .extension, candidates.allSatisfy({ symbols[$0].parent.map(owning) == owning(parent) })
+      else { return nil }
+      return pick(candidates, call: call, near: file).map { Hit(symbol: $0, certain: false) }
+    case .list where isSwift(file):
+      return Self.lists.lazy.compactMap { foreign[$0].flatMap { member(r.name, of: $0, call: call) } }.first.map { Hit(symbol: $0) }
     case .unknown:
-      guard r.role == .calls, !Self.common.contains(r.name), !Self.elementNames.contains(r.name), !Self.sameNames.contains(r.name) else { return nil }
-      let candidates = (anywhere[isSwift(file)]?[r.name] ?? []).filter { reaches($0, from: file) }
-      guard candidates.count == 1, !isType(candidates[0]) else { return nil }
-      return Hit(symbol: candidates[0], certain: false)
+      guard !isSubscript, !r.sets, r.role == .calls, !implicit(r.receiver), !Self.common.contains(r.name), !Self.elementNames.contains(r.name),
+        !Self.sameNames.contains(r.name)
+      else { return nil }
+      let all = (anywhere[isSwift(file)]?[r.name] ?? []).filter { reaches($0, from: file) }
+      let candidates = all.filter { callable($0, call: call) }
+      guard let first = candidates.first else { return nil }
+      // Overloads in one type are as good as one. Script has no labels to tell others apart by.
+      guard isSwift(file) ? candidates.allSatisfy({ symbols[$0].parent.map(owning) == symbols[first].parent.map(owning) }) : all.count == 1
+      else { return nil }
+      return pick(candidates, call: call, near: file).map { Hit(symbol: $0, certain: false) }
+    default: return nil
     }
   }
 
-  /// `import * as db`: what `db.x` asks for is an export.
-  private func namespace(_ receiver: [ChainPart], in file: Int, from: Int) -> Int? {
-    guard receiver.count == 1, !isSwift(file), symbols[from].locals[receiver[0].name] == nil,
-      let (to, name) = imported[file][receiver[0].name], name == "*"
-    else { return nil }
-    return to
+  /// Whether a call by name alone can be of this: not a property of the same name as somebody
+  /// else's method, nor a function that takes other arguments.
+  private func callable(_ n: Int, call: Call?) -> Bool {
+    guard !isType(n) else { return false }
+    if ["var", "let", "property"].contains(symbols[n].word) {
+      if case .function = symbols[n].type { return true }
+      return symbols[n].word == "property" && symbols[n].kind == .function
+    }
+    guard isSwift(fileOf[n]), let labels = call?.labels else { return true }
+    return spare(n, labels) != nil
+  }
+
+  /// `.name`, where only the code around it says of what.
+  private func implicit(_ receiver: [ChainPart]) -> Bool {
+    guard receiver.count == 1, receiver[0].name.isEmpty else { return false }
+    switch receiver[0].value {
+    case .argument, .like, .returned: return true
+    default: return false
+    }
+  }
+
+  /// Types nothing is a view, or anything else a repository extends by its protocol.
+  private static let plain: Set<String> = [
+    "String", "Substring", "Character", "Int", "Double", "Float", "CGFloat", "Bool", "Data", "Date", "URL", "UUID", "TimeInterval",
+  ]
+
+  /// What `name` is inside a function at that place, if it is one of the function's own.
+  private func local(_ name: String, from: Int, at: Int) -> (local: ScannedLocal, owner: Int)? {
+    var scope: Int? = from
+    while let n = scope {
+      if let list = symbols[n].locals[name] {
+        // The last to start before it that hasn't ended is the innermost.
+        var low = 0, high = list.count
+        while low < high {
+          let middle = (low + high) / 2
+          if list[middle].visible.lowerBound <= at { low = middle + 1 } else { high = middle }
+        }
+        var next = low > 0 ? low - 1 : nil
+        while let k = next {
+          if list[k].visible.upperBound > at { return (list[k], n) }
+          next = list[k].outer
+        }
+      }
+      scope = symbols[n].parent
+    }
+    return nil
   }
 
   /// A name on its own.
-  private func named(_ name: String, from: Int, calls: Bool, labels: [String]?) -> Int? {
+  private func named(_ name: String, from: Int, at: Int, call: Call? = nil) -> Int? {
     let file = fileOf[from]
     guard isSwift(file) else {
-      if isLocal(name, from) { return nil }
+      if let (local, _) = local(name, from: from, at: at) {
+        if let symbol = local.symbol { return symbol + base[file] }
+        if local.same { return self.named(name, from: from, at: local.visible.lowerBound - 1, call: call) }
+        // `const { a } = await import("./b")`
+        guard let chain = local.value?.chain, chain.count == 2, case .module(let path) = chain[0].value, let to = module(path, from: file) else { return nil }
+        return exported(chain[1].name, from: to)
+      }
       if let symbol = own[file][name] { return symbol }
       // `import * as db` on its own says nothing yet: `db.save` does.
       guard let (to, name) = imported[file][name], name != "*" else { return nil }
       return exported(name, from: to)
     }
-    if name.first?.isUppercase == true, let type = swiftType(name, from: from) { return type }
-    if !calls, isLocal(name, from) { return nil }
+    if name.isCapitalized, let type = swiftType(name, from: from) { return type }
+    if let (local, _) = local(name, from: from, at: at) {
+      return local.same && local.value != nil ? named(name, from: from, at: local.value!.at, call: call) : nil
+    }
     // Outward through the types it is in, then the repository's own functions.
     var scope: Int? = from
     while let n = scope {
-      if isType(n), let hit = member(name, of: owning(n), labels: labels) { return hit }
+      if isType(n), let hit = member(name, of: owning(n), call: call) { return hit }
       scope = symbols[n].parent
     }
-    if isLocal(name, from) { return nil }
     let candidates = (globals[name] ?? []).filter { (!symbols[$0].hidden || fileOf[$0] == file) && reaches($0, from: file) }
-    return pick(candidates, labels: labels, near: file)
+    return pick(candidates, call: call, near: file)
   }
-
-  private func isLocal(_ name: String, _ from: Int) -> Bool { symbols[from].locals[name] != nil }
 
   private func swiftType(_ name: String, from: Int) -> Int? {
     guard let all = types[name]?.filter({ isSwift(fileOf[$0]) && reaches($0, from: fileOf[from]) }), !all.isEmpty else { return nil }
@@ -331,6 +458,7 @@ struct CodeMapBuilder {
     var scope: Int? = from
     while let n = scope {
       if isType(n), let inner = members[owning(n)]?[name]?.first(where: isType) { return inner }
+      if symbols[n].kind == .function, let inner = all.first(where: { symbols[$0].parent == n }) { return inner }
       scope = symbols[n].parent
     }
     if let here = all.first(where: { fileOf[$0] == file && isTopLevel($0) }) { return here }
@@ -340,143 +468,456 @@ struct CodeMapBuilder {
     return all.first { symbols[$0].kind == .extension }
   }
 
-  private func pick(_ candidates: [Int], labels: [String]?, near file: Int) -> Int? {
+  /// How many parameters a call with these labels leaves to their defaults, or nil if it can't be
+  /// of this. Every label given has to be there, in order.
+  private func spare(_ n: Int, _ given: [String]) -> Int? {
+    guard let declared = symbols[n].parameters else { return 0 }
+    var rest = declared[...]
+    var repeats = false
+    for label in given {
+      if repeats, label == "_" { continue }
+      guard let at = rest.firstIndex(where: { $0.label == label }) else { return nil }
+      repeats = rest[at].repeats
+      rest = rest[(at + 1)...]
+    }
+    return max(0, declared.count - given.count)
+  }
+
+  private func pick(_ candidates: [Int], call: Call?, near file: Int) -> Int? {
     guard candidates.count > 1 else { return candidates.first }
-    // Every label given has to be there, in order; defaults account for the rest.
-    let fitting = labels.map { given in
-      candidates.compactMap { n -> (symbol: Int, spare: Int)? in
-        guard let declared = symbols[n].labels else { return (n, 0) }
-        var rest = declared[...]
-        for label in given {
-          guard let at = rest.firstIndex(of: label) else { return nil }
-          rest = rest[(at + 1)...]
-        }
-        return (n, declared.count - given.count)
-      }
-    } ?? []
+    var fitting = call.map { call in candidates.compactMap { n in spare(n, call.labels).map { (symbol: n, spare: $0) } } } ?? []
+    if fitting.count > 1, let call, let first = call.first {
+      let given = value(first, from: call.from)
+      let same = fitting.filter { takes($0.symbol, given, label: call.labels.first) == true }
+      let rest = fitting.filter { takes($0.symbol, given, label: call.labels.first) != false }
+      if !same.isEmpty { fitting = same } else if !rest.isEmpty { fitting = rest }
+    }
     let fewest = fitting.map(\.spare).min()
     let from = fitting.isEmpty ? candidates : fitting.filter { $0.spare == fewest }.map(\.symbol)
     return from.first { fileOf[$0] == file } ?? from.first
   }
 
-  private func member(_ name: String, of type: Int, labels: [String]? = nil) -> Int? {
+  /// Whether a function takes this as its first argument. Nil when it can't be told.
+  private func takes(_ n: Int, _ given: Step, label: String?) -> Bool? {
+    guard let parameters = symbols[n].parameters, let first = parameters.first(where: { $0.label == label }) ?? parameters.first,
+      let type = first.type
+    else { return nil }
+    var wanted = step(type, from: n, at: 0, depth: 1)
+    if first.repeats, case .list(let one) = wanted { wanted = one }
+    switch (given, wanted) {
+    case (.unknown, _), (_, .unknown), (.outside(nil), _), (_, .outside(nil)): return nil
+    case (.type(let a), .type(let b)):
+      if a == b { return true }
+      var next = parents[a] ?? [], seen: Set<Int> = []
+      while let one = next.popLast() {
+        guard seen.insert(one).inserted else { continue }
+        if one == b { return true }
+        next += parents[one] ?? []
+      }
+      return false
+    case (.outside(let a), .outside(let b)): return a == b || (a == "Int" && ["Double", "CGFloat", "TimeInterval"].contains(b)) ? true : nil
+    case (.list, .list), (.map, .map), (.function, .function), (.parts, .parts), (.result, .result): return true
+    case (.type(let a), .outside(let b)): return symbols[a].name == b ? true : b.map { $0.count > 1 } == true ? false : nil
+    default: return false
+    }
+  }
+
+  private func member(_ name: String, of type: Int, call: Call? = nil) -> Int? {
     var next = [type]
     var seen: Set<Int> = [type]
     while let type = next.popLast() {
-      if let all = members[type]?[name], let hit = pick(all, labels: labels, near: fileOf[type]) { return hit }
+      if let all = members[type]?[name], let hit = pick(all, call: call, near: fileOf[type]) { return hit }
       for parent in (parents[type] ?? []).reversed() where seen.insert(parent).inserted { next.append(parent) }
     }
     return nil
   }
 
-  private enum Receiver {
+  // MARK: Following values
+
+  /// What an expression is, as far as the source says.
+  private indirect enum Step {
     case type(Int)
-    /// Known, and not declared here: a string, a framework's view.
-    case outside
+    case list(Step)
+    case map(Step, Step)
+    /// A tuple, or an object type written in place.
+    case parts([(name: String, step: Step)])
+    /// An object written out, in this declaration.
+    case object([(name: String, value: ScannedValue)], from: Int)
+    /// Its types are looked up in the declaration that writes them, at that place.
+    case function([TypeName?], TypeName?, from: Int, at: Int)
+    /// A script file, by `import * as`.
+    case module(Int)
+    case result(Step, Step)
+    /// Known, and not declared here: a string, a framework's view. With its name where it is written.
+    case outside(String?)
     case unknown
   }
 
+  /// Each value is followed once, however often it is mentioned.
+  private final class StepCache {
+    enum Entry {
+      case new, busy
+      case done(Step)
+    }
+    var symbols: [Entry] = []
+    var locals: [Entry] = []
+    init(symbols: Int = 0, locals: Int = 0) {
+      self.symbols = Array(repeating: .new, count: symbols)
+      self.locals = Array(repeating: .new, count: locals)
+    }
+  }
+
   private static let elementNames: Set<String> = [
-    "first", "last", "randomElement", "popLast", "removeLast", "removeFirst", "min", "max", "find", "pop", "shift", "at", "remove",
+    "first", "last", "randomElement", "popLast", "removeLast", "removeFirst", "min", "max", "find", "findLast", "pop", "shift", "at", "remove",
   ]
   private static let sameNames: Set<String> = [
     "filter", "sorted", "sort", "reversed", "reverse", "prefix", "suffix", "dropFirst", "dropLast", "slice", "values", "shuffled", "lazy",
+    "toSorted", "toReversed", "concat", "union", "intersection", "subtracting",
   ]
+  /// The system's types whose extensions a list has.
+  private static let lists = ["Array", "Collection", "Sequence"]
+  private static let deepest = 40
 
-  /// Follows `a.b.c` a step at a time through declared types.
-  private func type(of chain: [ChainPart], from: Int, depth: Int = 0) -> Receiver {
-    guard depth < 6, let head = chain.first else { return .unknown }
-    if head.name.isEmpty { return .unknown }
+  /// Follows `a.b.c` a step at a time.
+  private func value(_ value: ScannedValue, from: Int, depth: Int = 0) -> Step {
+    guard depth < Self.deepest, let head = value.chain.first else { return .unknown }
     var step: Step
-    if head.name == "self" {
-      guard let type = enclosingType(from) else { return .unknown }
-      step = .is(type)
+    if head.name.isEmpty {
+      step = start(head.value, at: value.at, from: from, depth: depth + 1)
+    } else if head.name == "self" {
+      step = enclosingType(from).map { .type($0) } ?? .unknown
     } else if head.name == "super" {
       guard let type = enclosingType(from) else { return .unknown }
-      guard let parent = parents[type]?.first else { return .outside }
-      step = .is(parent)
-    } else if let local = symbols[from].locals[head.name], !(head.call && isSwift(fileOf[from])) {
-      step = self.step(local.type, local.origin, from: from, depth: depth)
-    } else if let symbol = named(head.name, from: from, calls: head.call, labels: nil) {
-      step = self.step(into: symbol, depth: depth)
-    } else if head.name.first?.isUppercase == true {
-      step = .outside
+      step = parents[type]?.first.map { .type($0) } ?? .outside(nil)
     } else {
-      step = .unknown
+      step = name(head.name, from: from, at: value.at, call: head.labels.map { Call(labels: $0, from: from) }, depth: depth + 1)
     }
-    if head.element { step = step.element }
-    for part in chain.dropFirst() {
+    if head.call {
+      step = called(step, depth: depth)
+      // `useState(() => new Store())`
+      if case .returns(let one) = head.value {
+        let made = self.value(one, from: from, depth: depth + 1)
+        step = head.name == "useState" ? .parts([("", made)]) : head.name == "Task" ? .result(made, .unknown) : made
+      }
+    }
+    for part in value.chain.dropFirst() {
+      step = self.step(step, part, from: from, depth: depth + 1)
+      if part.call { step = called(step, depth: depth) }
+    }
+    return step
+  }
+
+  private func start(_ value: ChainValue?, at: Int, from: Int, depth: Int) -> Step {
+    switch value {
+    case .type(let type): return step(type, from: from, at: at, depth: depth)
+    case .of(let one): return self.value(one, from: from, depth: depth)
+    case .items(let one): return .list(self.value(one, from: from, depth: depth))
+    case .object(let entries): return .object(entries, from: from)
+    case .module(let path): return module(path, from: fileOf[from]).map { .module($0) } ?? .outside(nil)
+    case .parameter(let one): return parameter(one, from: from, depth: depth)
+    case .argument(let one): return argument(one, from: from, depth: depth)
+    case .like(let one): return self.value(one, from: from, depth: depth)
+    case .returned: return into(from, depth: depth)
+    case .returns, .path, nil: return .unknown
+    }
+  }
+
+  private func name(_ name: String, from: Int, at: Int, call: Call? = nil, depth: Int) -> Step {
+    let file = fileOf[from]
+    if !(isSwift(file) && name.isCapitalized), let (local, owner) = local(name, from: from, at: at) {
+      if let symbol = local.symbol { return into(symbol + base[file], depth: depth) }
+      let id = local.id + localBase[file]
+      guard let value = local.value else { return .unknown }
+      return once(\.locals, id) { self.value(value, from: owner, depth: depth) }
+    }
+    if !isSwift(file), own[file][name] == nil, let (to, name) = imported[file][name], name == "*" { return .module(to) }
+    if let symbol = named(name, from: from, at: at, call: call) { return into(symbol, depth: depth) }
+    return name.isCapitalized ? .outside(name) : .unknown
+  }
+
+  private func once(_ cache: ReferenceWritableKeyPath<StepCache, [StepCache.Entry]>, _ n: Int, _ find: () -> Step) -> Step {
+    switch known[keyPath: cache][n] {
+    case .done(let step): return step
+    case .busy: return .unknown  // Said in terms of itself.
+    case .new:
+      known[keyPath: cache][n] = .busy
+      let step = find()
+      known[keyPath: cache][n] = .done(step)
+      return step
+    }
+  }
+
+  /// What a declaration is, or what it returns.
+  private func into(_ symbol: Int, depth: Int) -> Step {
+    let s = symbols[symbol]
+    if s.kind == .file { return .unknown }
+    if isType(symbol), !(s.kind == .type && ["typealias", "type"].contains(s.word)) || s.type == nil { return .type(owning(symbol)) }
+    if case .parts = s.type, isType(symbol), !isSwift(fileOf[symbol]) { return .type(symbol) }
+    if s.name == "init", let type = enclosingType(symbol) { return .type(type) }
+    return once(\.symbols, symbol) {
+      if let type = s.type { return step(type, from: symbol, at: 0, depth: depth + 1) }
+      return s.origin.map { value($0, from: symbol, depth: depth + 1) } ?? .unknown
+    }
+  }
+
+  private func called(_ step: Step, depth: Int) -> Step {
+    guard case .function(_, let result, let from, let at) = step else { return step }
+    return result.map { self.step($0, from: from, at: at, depth: depth + 1) } ?? .unknown
+  }
+
+  /// What a written type is, where it is written.
+  private func step(_ type: TypeName, from: Int, at: Int, depth: Int) -> Step {
+    guard depth < Self.deepest else { return .unknown }
+    func inner(_ type: TypeName?) -> Step { type.map { step($0, from: from, at: at, depth: depth + 1) } ?? .unknown }
+    switch type {
+    case .list(let one): return .list(inner(one))
+    case .map(let key, let value): return .map(inner(key), inner(value))
+    case .parts(let parts): return .parts(parts.map { ($0.name, inner($0.type)) })
+    case .function(let given, let result): return .function(given, result, from: from, at: at)
+    case .value(let name): return self.name(name, from: from, at: at, depth: depth + 1)
+    case .result(let one, let failure): return .result(inner(one), inner(failure))
+    case .named("Self", _), .named("this", _): return enclosingType(from).map { .type($0) } ?? .unknown
+    case .named(let name, let outer):
+      var found: Int?
+      if let outer {
+        if !isSwift(fileOf[from]), let (to, all) = imported[fileOf[from]][outer], all == "*" {
+          found = exported(name, from: to)
+        } else if let type = named(outer, from: from, at: at), isType(type) {
+          found = members[owning(type)]?[name]?.first(where: isType)
+        }
+      } else {
+        found = named(name, from: from, at: at)
+      }
+      return found.flatMap { isType($0) ? into($0, depth: depth + 1) : nil } ?? .outside(name)
+    }
+  }
+
+  /// One step on: a member, one of a list, what a call with a closure returns.
+  private func step(_ step: Step, _ part: ChainPart, from: Int, depth: Int) -> Step {
+    guard depth < Self.deepest else { return .unknown }
+    let name = part.name
+    func result(of element: Step) -> Step {
+      switch part.value {
+      case .returns(let one): return value(one, from: from, depth: depth + 1)
+      case .path(let path): return path.reduce(element) { self.step($0, $1, from: from, depth: depth + 1) }
+      default: return .unknown
+      }
+    }
+    func flat(_ step: Step) -> Step {
+      if name == "flatMap", case .list = step { return step }
+      return .list(step)
+    }
+    let maps = ["map", "flatMap", "compactMap"].contains(name)
+
+    if name == "init" { return step }
+    if case .type(let type) = part.value, part.call {
+      // A generic function given `Foo.self` returns one, or a list of them.
+      var plain = part
+      plain.value = nil
+      let given = { self.step(type, from: from, at: 0, depth: depth + 1) }
+      switch called(self.step(step, plain, from: from, depth: depth + 1), depth: depth) {
+      case .outside(let name?) where name.count == 1: return given()
+      case .list(.outside(let name?)) where name.count == 1: return .list(given())
+      case .outside(nil), .unknown: return name.hasPrefix("decode") ? given() : .unknown
+      case let other: return other
+      }
+    }
+    if name.hasPrefix("[") {
       switch step {
-      case .unknown, .outside: break
-      case .holds:
-        if Self.elementNames.contains(part.name) { step = step.element } else if !Self.sameNames.contains(part.name) { step = .unknown }
-      case .is(let type):
-        if let symbol = member(part.name, of: type) { step = self.step(into: symbol, depth: depth) } else { step = .unknown }
+      case .list(let one): return one
+      case .map(let key, let value): return name != "[for]" ? value : .parts([("key", key), ("value", value)])
+      case .type(let type) where name != "[for]":
+        let labels = name == "[]" ? ["_"] : name.dropFirst().dropLast().split(separator: ":").map(String.init)
+        return member("subscript", of: type, call: Call(labels: labels, from: from)).map { into($0, depth: depth + 1) } ?? .unknown
+      case .outside: return .outside(nil)
+      default: return .unknown
       }
-      if part.element { step = step.element }
     }
+    if name.hasPrefix("."), name.count > 1 {
+      let choice = String(name.dropFirst())
+      if choice == "some" { return .parts([("", step)]) }
+      if case .result(let one, let failure) = step { return .parts([("", choice == "failure" ? failure : one)]) }
+      guard case .type(let type) = step, let carried = symbols[type].cases[choice] else { return .unknown }
+      return self.step(carried, from: type, at: 0, depth: depth + 1)
+    }
+
+    let call = part.labels.map { Call(labels: $0, from: from) }
     switch step {
-    case .is(let type): return .type(type)
-    case .outside, .holds: return .outside
-    case .unknown: return .unknown
-    }
-  }
-
-  private enum Step {
-    case `is`(Int)
-    /// A list of them.
-    case holds(Int)
-    case outside, unknown
-    var element: Step {
-      switch self {
-      case .holds(let type): .is(type)
-      case .is: .unknown
-      default: self
-      }
-    }
-  }
-
-  private func step(into symbol: Int, depth: Int) -> Step {
-    if isType(symbol) { return .is(owning(symbol)) }
-    if symbols[symbol].name == "init", let type = enclosingType(symbol) { return .is(type) }
-    return step(symbols[symbol].type, symbols[symbol].origin, from: symbol, depth: depth)
-  }
-
-  private func step(_ type: TypeName?, _ origin: [ChainPart]?, from: Int, depth: Int) -> Step {
-    if let type {
-      let name = type.name ?? type.element
-      guard let name else { return .outside }
-      if name == "Self", let own = enclosingType(from) { return type.name == nil ? .holds(own) : .is(own) }
-      guard let symbol = named(name, from: from, calls: false, labels: nil), isType(symbol) else { return .outside }
-      return type.name == nil ? .holds(owning(symbol)) : .is(owning(symbol))
-    }
-    guard var origin else { return .unknown }
-    let last = origin.count - 1
-    let element = origin[last].element
-    origin[last].element = false
-    let step = chainStep(origin, from: from, depth: depth + 1)
-    return element ? step.element : step
-  }
-
-  private func chainStep(_ chain: [ChainPart], from: Int, depth: Int) -> Step {
-    // The last part's list, if it is one, is worth keeping for `for x in list`.
-    guard depth < 6 else { return .unknown }
-    if chain.count == 1, let local = symbols[from].locals[chain[0].name], local.origin.map({ $0 != chain }) ?? true {
-      return step(local.type, local.origin, from: from, depth: depth)
-    }
-    if chain.count == 1 {
-      guard chain[0].name != "self" else { return enclosingType(from).map { .is($0) } ?? .unknown }
-      guard let symbol = named(chain[0].name, from: from, calls: true, labels: nil), symbol != from else {
-        return chain[0].name.first?.isUppercase == true ? .outside : .unknown
-      }
-      return step(into: symbol, depth: depth)
-    }
-    switch type(of: Array(chain.dropLast()), from: from, depth: depth) {
     case .type(let type):
-      guard let symbol = member(chain[chain.count - 1].name, of: type) else { return .unknown }
-      return step(into: symbol, depth: depth)
-    case .outside: return .unknown
-    case .unknown: return .unknown
+      if let symbol = member(name, of: type, call: call) { return into(symbol, depth: depth + 1) }
+      if let field = field(name, of: type) { return self.step(field.type, from: field.owner, at: 0, depth: depth + 1) }
+      if maps || name == "then" { return result(of: step) }
+      if symbols[type].cases[name] != nil { return step }
+      return symbols[type].kind == .extension ? .outside(nil) : .unknown
+    case .parts(let parts):
+      if let one = parts.first(where: { $0.name == name }) { return one.step }
+      if let n = Int(name), parts.indices.contains(n) { return parts[n].step }
+      return maps || name == "then" ? result(of: step) : .unknown
+    case .result(let one, let failure):
+      switch name {
+      case "get", "value": return one
+      case "map": return .result(result(of: one), failure)
+      case "flatMap": return result(of: one)
+      case "mapError": return .result(one, .unknown)
+      default: return foreign["Result"].flatMap { member(name, of: $0) }.map { into($0, depth: depth + 1) } ?? .outside(nil)
+      }
+    case .object(let entries, let owner):
+      let n = Int(name) ?? -1
+      return (entries.first { $0.name == name } ?? (entries.indices.contains(n) ? entries[n] : nil)).map { value($0.value, from: owner, depth: depth + 1) } ?? .unknown
+    case .module(let file):
+      if name == "then" { return result(of: step) }
+      return exported(name, from: file).map { into($0, depth: depth + 1) } ?? .unknown
+    case .list(let one):
+      if Self.elementNames.contains(name) || Int(name) != nil { return one }
+      if Self.sameNames.contains(name) { return step }
+      if maps { return flat(result(of: one)) }
+      if name == "enumerated" { return .list(.parts([("offset", .outside("Int")), ("element", one)])) }
+      return .unknown
+    case .map(let key, let value):
+      let pair = Step.parts([("key", key), ("value", value)])
+      switch name {
+      case "keys": return .list(key)
+      case "values": return .list(value)
+      case "get", "removeValue", "updateValue": return value
+      case "filter", "merging", "set": return step
+      case "mapValues": return .map(key, result(of: value))
+      case "sorted", "entries": return .list(pair)
+      default: return maps ? flat(result(of: pair)) : Self.elementNames.contains(name) ? pair : .unknown
+      }
+    case .outside, .unknown, .function:
+      // `lock.withLock { … }` is whatever the closure returns.
+      if !maps, case .returns = part.value {
+        return name == "detached" ? .result(result(of: .unknown), .unknown) : result(of: .unknown)
+      }
+      guard case .outside(let known) = step else { return .unknown }
+      // An optional string's, say: not a list's.
+      if known != nil, name == "map" || name == "flatMap" { return result(of: step) }
+      return .outside(nil)
     }
   }
+
+  /// A field of an interface or object type, which has no declaration of its own on the map.
+  private func field(_ name: String, of type: Int) -> (type: TypeName, owner: Int)? {
+    guard !isSwift(fileOf[type]) else { return nil }
+    var next = [type]
+    var seen: Set<Int> = [type]
+    while let type = next.popLast() {
+      if case .parts(let parts) = symbols[type].type, let found = parts.first(where: { $0.name == name })?.type { return (found, type) }
+      for parent in (parents[type] ?? []).reversed() where seen.insert(parent).inserted { next.append(parent) }
+    }
+    return nil
+  }
+
+  /// What a closure is given, by the function it is handed to.
+  private func parameter(_ p: ClosureParameter, from: Int, depth: Int) -> Step {
+    guard depth < Self.deepest, let last = p.callee.chain.last else { return .unknown }
+    if let first = p.first {
+      let list = value(first, from: from, depth: depth + 1)
+      return one(of: step(list, .each, from: from, depth: depth + 1), p, last.name, from: from, depth: depth)
+    }
+    if !p.assigned, last.name.lowercased() == "environment", let values = foreign["EnvironmentValues"] { return .type(values) }
+    if !p.assigned, p.callee.chain.count > 1 {
+      let receiver = value(ScannedValue(chain: Array(p.callee.chain.dropLast()), at: p.callee.at), from: from, depth: depth + 1)
+      switch receiver {
+      case .list(let element): return one(of: element, p, last.name, from: from, depth: depth)
+      case .map(let key, let value):
+        if ["mapValues", "compactMapValues", "merging", "merge"].contains(last.name) { return value }
+        if last.name == "forEach", !isSwift(fileOf[from]) { return p.index == 0 ? value : p.index == 1 ? key : .unknown }
+        return one(of: .parts([("key", key), ("value", value)]), p, last.name, from: from, depth: depth)
+      case .result(let one, let failure): return last.name == "mapError" ? failure : one
+      default: break
+      }
+      if ["map", "flatMap", "then"].contains(last.name), p.index == 0 {
+        // An optional's own, or a promise's.
+        if case .type(let type) = receiver, member(last.name, of: type) != nil {} else {
+          return p.count > 1 ? step(receiver, ChainPart(name: "0"), from: from, depth: depth + 1) : receiver
+        }
+      }
+    }
+    guard case .function(let given, _, let owner, let at) = argument(p, from: from, depth: depth) else { return .unknown }
+    guard given.indices.contains(p.index), let type = given[p.index] else { return .unknown }
+    return step(type, from: owner, at: at, depth: depth + 1)
+  }
+
+  /// What a call takes where this is given to it.
+  private func argument(_ p: ClosureParameter, from: Int, depth: Int) -> Step {
+    guard depth < Self.deepest, let last = p.callee.chain.last else { return .unknown }
+    if p.assigned { return value(p.callee, from: from, depth: depth + 1) }
+    let call = p.label.map { Call(labels: [$0], from: from) }
+    var function: Int?
+    var written: Step?
+    if last.name == "init" || p.callee.chain.count == 1, last.name.isEmpty || last.name == "init" {
+      if case .type(let type) = value(ScannedValue(chain: last.name == "init" ? Array(p.callee.chain.dropLast()) : p.callee.chain, at: p.callee.at), from: from, depth: depth + 1) { function = type }
+    } else if p.callee.chain.count == 1 {
+      function = named(last.name, from: from, at: p.callee.at, call: call)
+      if function == nil { written = name(last.name, from: from, at: p.callee.at, depth: depth + 1) }
+    } else {
+      switch value(ScannedValue(chain: Array(p.callee.chain.dropLast()), at: p.callee.at), from: from, depth: depth + 1) {
+      case .list(let element): return ["append", "insert", "contains", "firstIndex", "lastIndex", "push", "includes"].contains(last.name) ? element : .unknown
+      case .type(let type):
+        function = member(last.name, of: type, call: call)
+        if function == nil, let field = field(last.name, of: type) { written = step(field.type, from: field.owner, at: 0, depth: depth + 1) }
+      case .module(let file): function = exported(last.name, from: file)
+      default: return .unknown
+      }
+    }
+    if let written {
+      guard case .function(let given, _, let owner, let at) = written, let n = p.argument ?? given.indices.last, given.indices.contains(n), let type = given[n]
+      else { return .unknown }
+      return step(type, from: owner, at: at, depth: depth + 1)
+    }
+    guard var function else { return .unknown }
+    if isType(function) {
+      guard case .type(let type) = into(function, depth: depth + 1) else { return .unknown }
+      guard let made = members[type]?["init"]?.first(where: { handing($0, p) != nil }) else {
+        // Made from its properties: the one with the label, or the last that is a closure.
+        guard symbols[type].word == "struct", !symbols[type].hasInit, let own = members[type] else { return .unknown }
+        if let label = p.label { return own[label]?.first { symbols[$0].kind == .value }.map { into($0, depth: depth + 1) } ?? .unknown }
+        guard p.argument == nil else { return .unknown }
+        let closures = own.values.joined().filter { n in
+          if case .function = symbols[n].type { return symbols[n].kind == .value }
+          return false
+        }
+        return closures.max().map { into($0, depth: depth + 1) } ?? .unknown
+      }
+      function = made
+    }
+    if symbols[function].kind == .value, case .function(let given, _, let owner, let at) = into(function, depth: depth + 1) {
+      guard let n = p.argument ?? given.indices.last, given.indices.contains(n), let type = given[n] else { return .unknown }
+      return step(type, from: owner, at: at, depth: depth + 1)
+    }
+    return handing(function, p).map { step($0, from: function, at: 0, depth: depth + 1) } ?? .unknown
+  }
+
+  /// The parameter of a function that the closure is given as.
+  private func handing(_ function: Int, _ p: ClosureParameter) -> TypeName? {
+    guard let all = symbols[function].parameters else { return nil }
+    if let label = p.label { return all.first { $0.label == label }?.type }
+    if let argument = p.argument { return all.indices.contains(argument) ? all[argument].type : nil }
+    return all.last { if case .function = $0.type { return true } else { return false } }?.type ?? all.last?.type
+  }
+
+  /// What a function over a list gives its closure of `element`.
+  private func one(of element: Step, _ p: ClosureParameter, _ name: String, from: Int, depth: Int) -> Step {
+    if name == "reduce" { return p.index == 1 ? element : .unknown }
+    if ["sorted", "sort", "min", "max", "toSorted"].contains(name) { return element }
+    guard p.count > 1, isSwift(fileOf[from]) else { return p.index == 0 ? element : .unknown }
+    guard case .parts = element else { return .unknown }
+    return step(element, ChainPart(name: String(p.index)), from: from, depth: depth + 1)
+  }
+}
+
+extension CodeMap.Link {
+  fileprivate mutating func add(_ line: Int, _ certain: Bool) {
+    if lines.last != line { lines.append(line) }
+    self.certain = self.certain || certain
+  }
+}
+
+/// One slot per part, each written by one iteration.
+private final class LinkParts: @unchecked Sendable {
+  private let lock = NSLock()
+  private(set) var all: [[CodeMap.Link]]
+  init(count: Int) { all = Array(repeating: [], count: count) }
+  func set(_ n: Int, _ links: [CodeMap.Link]) { lock.withLock { all[n] = links } }
 }
