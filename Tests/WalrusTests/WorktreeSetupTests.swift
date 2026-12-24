@@ -483,8 +483,9 @@ func rambleSetupRecoveryTests(_ t: T) throws {
 
   // A retry that actually creates a new checkout gets normal setup, even after an earlier
   // git failure. Abandoning it before the setup claim revokes live and recovered tokens.
-  try git(repo, ["branch", "retry"])
+  try git(repo, ["worktree", "add", "-b", "retry", root + "/elsewhere"])
   t.expect((try? checkout("retry", other)) == nil)
+  try git(repo, ["worktree", "remove", root + "/elsewhere"])
   try git(repo, ["branch", "-d", "retry"])
   let fresh = try checkout("retry", other)
   t.expect(!fresh.reused)

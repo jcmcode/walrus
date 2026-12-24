@@ -149,23 +149,37 @@ extension Git {
       return prior
     }
 
-    /// A branch that goes with the checkout, as long as it is still at this commit.
+    /// A branch Walrus made, to delete with its checkout. A leftover branch does no harm and a
+    /// deleted one can, so it only goes when nothing has happened to it since (`log`).
     struct DoomedBranch: Codable {
       let name, tip: String
       /// Walrus made it for a checkout nobody used. Otherwise only a merged branch may go.
       let unused: Bool
+      /// Its reflog, with times. A branch that was deleted and made again has another one.
+      let log: String?
+
+      init?(_ name: String, in repo: String, unused: Bool) {
+        guard let tip = commitID(repo, "refs/heads/" + name) else { return nil }
+        (self.name, self.tip, self.unused, log) = (name, tip, unused, Self.log(name, in: repo))
+      }
+
+      private static func log(_ name: String, in repo: String) -> String? {
+        output(g(repo, ["reflog", "show", "--date=raw", "--format=%gd %H %gs", "refs/heads/" + name, "--"])).flatMap { $0.isEmpty ? nil : $0 }
+      }
+
+      /// False when it stays.
+      func delete(in repo: String) -> Bool {
+        let ref = "refs/heads/" + name
+        guard let log, Self.log(name, in: repo) == log, commitID(repo, ref) == tip, !isInUse(name, repo: repo) else { return false }
+        return unused ? g(repo, ["update-ref", "--no-deref", "-d", ref, tip]).ok : g(repo, ["branch", "-d", "--", name]).ok
+      }
     }
     var doomed: DoomedBranch?
 
-    /// Part of the committed removal, so a crash can't leave the branch in the way of a retry.
-    /// A branch that moved, is in use or isn't merged simply stays.
+    /// Part of the committed removal, so a crash doesn't leave a branch for every retry.
     private mutating func dropBranch() throws(GitError) {
       guard let branch = doomed else { return }
-      let ref = "refs/heads/" + branch.name
-      let trees = worktrees(main)
-      if !trees.isEmpty, commitID(main, ref) == branch.tip, !trees.contains(where: { $0.branch == branch.name }) {
-        _ = branch.unused ? g(main, ["update-ref", "--no-deref", "-d", ref, branch.tip]) : g(main, ["branch", "-d", "--", branch.name])
-      }
+      _ = branch.delete(in: main)
       doomed = nil
       try record()
     }

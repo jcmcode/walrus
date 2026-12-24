@@ -524,3 +524,64 @@ func outlivingGitTests(_ t: T) throws {
     } else { isBack(t, repo, path) }
   }
 }
+
+/// A leftover branch does no harm. Recovery deletes one only if it is surely unused and ours.
+func branchInUseTests(_ t: T) throws {
+  let fm = FileManager.default
+  func killed(_ action: String, _ body: (String) throws -> Void) throws {
+    try withRemoval { repo, _, _ in
+      let nonce = UUID().uuidString
+      write(repo + "/.git", "removal-test", nonce)
+      _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, action + "-committed"])
+      Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+      defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      t.expect(rev(repo, ["branch", "--list", "fresh"]) != "")
+      try body(repo)
+    }
+  }
+  func there(_ repo: String) -> Bool { rev(repo, ["branch", "--list", "fresh"]).contains("fresh") }
+  for action in ["remove-branch", "discard"] {
+    try killed(action) { repo in
+      _ = Git.recoverWorktreeRemovals()
+      t.expect(!there(repo), "\(action): not deleted at all")
+    }
+    for use in ["bisect", "rebase"] {
+      try killed(action) { repo in
+        let other = repo + ".other"
+        defer { try? fm.removeItem(atPath: other) }
+        try git(repo, ["worktree", "add", "-q", other, "fresh"])
+        if use == "bisect" {
+          try git(other, ["bisect", "start", "HEAD", "HEAD~1"])
+          try git(other, ["checkout", "-q", "--detach"])
+        } else {
+          _ = Shell.run(["git", "-C", other, "-c", "sequence.editor=printf 'break\\n' >", "rebase", "-i", "HEAD~1"])
+        }
+        t.expect(Git.worktrees(repo).contains { $0.path == other && $0.isDetached }, use)
+        _ = Git.recoverWorktreeRemovals()
+        t.expect(there(repo), "\(action), \(use)")
+        t.expect(Shell.run(["git", "-C", other] + (use == "bisect" ? ["bisect", "reset"] : ["rebase", "--abort"])).ok, use)
+      }
+    }
+    try killed(action) { repo in
+      let tip = rev(repo, ["rev-parse", "fresh"])
+      try git(repo, ["branch", "-D", "fresh"])
+      Thread.sleep(forTimeInterval: 1.1)
+      try git(repo, ["branch", "fresh", tip])
+      _ = Git.recoverWorktreeRemovals()
+      t.expect(there(repo), "\(action), remade")
+      // A launch that wants the name gets the next one, and finds it again.
+      let recovery = FreshWorktrees.Recovery(launchID: UUID(), stateURL: URL(fileURLWithPath: repo + "/.git/ramble/state.json"))
+      let first = try Git.addOrReuseWorktree(from: repo, newBranch: "fresh", root: "sibling", recovery: recovery).get()
+      t.expect(first.worktree.branch == "fresh-2" && !first.reused)
+      let again = try Git.addOrReuseWorktree(from: repo, newBranch: "fresh", root: "sibling", recovery: recovery).get()
+      t.expect(again.worktree.path == first.worktree.path && again.reused && again.worktree.branch == "fresh-2")
+      t.expect(there(repo))
+    }
+    // Without a reflog nothing says whose it is.
+    try killed(action) { repo in
+      try fm.removeItem(atPath: repo + "/.git/logs/refs/heads/fresh")
+      _ = Git.recoverWorktreeRemovals()
+      t.expect(there(repo), "\(action), no log")
+    }
+  }
+}

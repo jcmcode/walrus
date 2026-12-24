@@ -115,6 +115,8 @@ public enum Git {
   /// Only a checkout at the exact path Walrus would have made counts: a branch the user
   /// already has checked out elsewhere (their main checkout, their own worktree) is never
   /// handed to an autonomous agent; creation then fails on the branch and the card says so.
+  /// A branch nobody has checked out can be left from an earlier try, or be the user's. Either
+  /// way it is left alone, and this launch gets the next free name.
   package static func addOrReuseWorktree(
     from cwd: String, newBranch branch: String, root: String, recovery: FreshWorktrees.Recovery? = nil
   ) -> Result<(worktree: NewWorktree, reused: Bool), GitError> {
@@ -128,9 +130,24 @@ public enum Git {
         return .success((NewWorktree(repo: repo, path: w.path, branch: branch, head: w.head ?? "", freshToken: token), true))
       }
     }
+    var name = branch
+    if let repo = mainWorktreePath(cwd), commitID(repo, "refs/heads/" + branch) != nil, !isInUse(branch, repo: repo) {
+      for next in (2...9).map({ "\(branch)-\($0)" }) {
+        let path = worktreePath(repo: repo, branch: next, root: root)
+        if let w = worktrees(repo).first(where: { $0.branch == next && ClientFS.canonical($0.path) == ClientFS.canonical(path) }),
+          !w.removalInProgress, let token = recovery?.recover(at: path, branch: next) {
+          // The receipt says this very launch made it before it was interrupted.
+          return .success((NewWorktree(repo: repo, path: w.path, branch: next, head: w.head ?? "", freshToken: token), true))
+        }
+        if commitID(repo, "refs/heads/" + next) == nil, !entryExists(path) {
+          name = next
+          break
+        }
+      }
+    }
     // No checkout to retry. A fresh creation must supersede any abandoned receipt.
     recovery?.discard()
-    return addWorktree(from: cwd, newBranch: branch, root: root, recovery: recovery).map { ($0, false) }
+    return addWorktree(from: cwd, newBranch: name, root: root, recovery: recovery).map { ($0, false) }
   }
 
   package struct NewWorktree: Sendable, Equatable {
