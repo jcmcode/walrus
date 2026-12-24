@@ -101,6 +101,7 @@ struct SkillFiles {
     let mode: Int
   }
   var entries = [String: Entry]()
+  var links = [String: String]()
   private var size = 0
   private var explicit = Set<String>()
   private var spellings = [String: String]()
@@ -133,7 +134,43 @@ struct SkillFiles {
     }
   }
 
-  static func scan(_ folder: SkillFolder, importing: Bool = false) throws -> SkillFiles {
+  /// Resolve links only against the bounded, in-memory tree. Archive entries
+  /// never become filesystem links, and a wrapper cannot refer to its siblings.
+  func expanded() throws -> Self {
+    guard !links.isEmpty else { return self }
+    let unsafe = SkillProblem("A shortcut points outside this skill, is broken or leads back to itself.")
+    var result = Self()
+    let children = Dictionary(grouping: entries.keys) { ($0 as NSString).deletingLastPathComponent }
+    func emit(_ source: String, at path: String, depth: Int) throws {
+      guard depth < 64, let entry = entries[source] else { throw unsafe }
+      if let target = links[source] {
+        var parts = source.split(separator: "/").dropLast().map(String.init)
+        guard !target.hasPrefix("/"), !target.isEmpty else { throw unsafe }
+        for part in target.split(separator: "/") where part != "." {
+          if part == ".." {
+            guard parts.popLast() != nil else { throw unsafe }
+          } else { parts.append(String(part)) }
+        }
+        try emit(parts.joined(separator: "/"), at: path, depth: depth + 1)
+      } else {
+        try result.add(path, data: entry.data, mode: entry.mode)
+        for child in children[source] ?? [] {
+          try emit(child, at: path + "/" + (child as NSString).lastPathComponent, depth: depth + 1)
+        }
+      }
+    }
+    for name in children[""] ?? [] { try emit(name, at: name, depth: 0) }
+    return result
+  }
+
+  mutating func addLink(_ path: String, data: Data) throws {
+    guard data.count <= 4096, let target = String(data: data, encoding: .utf8), !target.contains("\0")
+    else { throw SkillProblem("Invalid shortcut at \(path).") }
+    try add(path, data: data, mode: 0)
+    if entries[path] != nil { links[path] = target }
+  }
+
+  static func scan(_ folder: SkillFolder, importing: Bool = false, expand: Bool = true) throws -> SkillFiles {
     var files = SkillFiles()
     func walk(_ current: SkillFolder, _ prefix: String) throws {
       for name in try current.names(limit: maxCount) {
@@ -147,12 +184,17 @@ struct SkillFiles {
         case S_IFREG:
           let bytes = try current.read(name, limit: maxSize - files.size)
           try files.add(path, data: bytes, mode: Int(s.st_mode & 0o111), importing: importing)
+        case S_IFLNK where importing:
+          var bytes = [UInt8](repeating: 0, count: 4097)
+          let count = readlinkat(current.fd, name, &bytes, bytes.count)
+          guard count > 0 else { throw skillIO(name) }
+          try files.addLink(path, data: Data(bytes.prefix(count)))
         default: throw SkillProblem("Links and special files are unsupported at \(path).")
         }
       }
     }
     try walk(folder, "")
-    return files
+    return try expand ? files.expanded() : files
   }
 
   var hash: String {

@@ -40,20 +40,23 @@ struct SkillZIP {
         try slice(offset + 30, length) == path, var name = String(data: path, encoding: .utf8)
       else { throw invalid }
       expanded += size
-      guard expanded <= SkillFiles.maxSize, size <= packed * 200, expanded <= bytes.count * 200
+      guard expanded <= SkillFiles.maxSize, size <= 3 * 1024 * 1024 || size <= packed * 200,
+        expanded <= 3 * 1024 * 1024 || expanded <= bytes.count * 200
       else { throw SkillProblem("The ZIP exceeds the size or compression limit.") }
       let folder = name.hasSuffix("/")
       if folder { name.removeLast() }
       let kind = mode & 0o170000
-      guard kind == 0 || kind == (folder ? 0o040000 : 0o100000), !folder || size == 0
-      else { throw SkillProblem("ZIP links and special files are unsupported.") }
+      let link = !folder && kind == 0o120000
+      guard link || kind == 0 || kind == (folder ? 0o040000 : 0o100000), !folder || size == 0
+      else { throw SkillProblem("ZIP special files are unsupported.") }
       let start = try offset + 30 + length + number(offset + 28)
       guard start + packed <= central else { throw invalid }
       let input = try slice(start, packed)
       let data = try method == 0 ? input : decompress(input, size)
       let crc = data.withUnsafeBytes { crc32(0, $0.bindMemory(to: UInt8.self).baseAddress, UInt32(data.count)) }
       guard data.count == size, try crc == number(cursor + 16, 4) else { throw invalid }
-      try files.add(name, data: folder ? nil : data, mode: mode & 0o111)
+      if link { try files.addLink(name, data: data) }
+      else { try files.add(name, data: folder ? nil : data, mode: mode & 0o111) }
       cursor += try 46 + length + number(cursor + 30) + number(cursor + 32)
     }
     guard cursor == end else { throw invalid }

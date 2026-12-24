@@ -281,8 +281,7 @@ public enum SubagentSkill {
     }
     guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
       let text = try? String(contentsOf: file, encoding: .utf8) else { return false }
-    return text == skillMarkdown || (text.hasPrefix("---\nname: walrus-subagents\n")
-      && text.contains("# Walrus Cross-Agent Subagents"))
+    return text == skillMarkdown
   }
 
   public static func isGlobalSkillInstalled(root: URL = defaultGlobalSkillsRoot) -> Bool {
@@ -297,39 +296,46 @@ public enum SubagentSkill {
     root: URL = defaultGlobalSkillsRoot, bundledFile: URL? = bundledSkillFile
   ) throws {
     let fm = FileManager.default
-    for base in roots(root) {
+    let bases = roots(root)
+    // Preflight both locations before changing either. A personal skill at
+    // one path must not be shadowed by a different version at the other.
+    func replaceable(_ dir: URL) throws -> Bool {
+      if let target = link(dir) { return bundled(target) }
+      var directory: ObjCBool = false
+      guard fm.fileExists(atPath: dir.path, isDirectory: &directory) else { return true }
+      guard directory.boolValue else { return false }
+      return try fm.contentsOfDirectory(atPath: dir.path).isEmpty || legacyFile(dir.appendingPathComponent("SKILL.md"))
+    }
+    for base in bases where try !replaceable(globalSkillDir(root: base)) { return }
+    for base in bases {
       let dir = globalSkillDir(root: base)
       let file = dir.appendingPathComponent("SKILL.md")
       try fm.createDirectory(at: base, withIntermediateDirectories: true)
+      guard try replaceable(dir) else { return }
       let previous = link(dir)
-      if let previous {
-        guard bundled(previous), let bundledFile,
-          previous != bundledFile.deletingLastPathComponent().path else { continue }
-      }
-      let directory = previous == nil && fm.fileExists(atPath: dir.path)
-      if directory {
-        let names = try fm.contentsOfDirectory(atPath: dir.path)
-        guard names.isEmpty || (names == ["SKILL.md"] && legacyFile(file)) else {
-          // An unrelated skill, or a legacy folder with additional user files.
-          continue
-        }
-      }
       guard let bundledFile else {
+        if previous != nil { continue }
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         if link(file) == nil { try writeSecretFile(skillMarkdown, to: file, secret: false) }
         continue
       }
-      // Codex requires a regular SKILL.md. Exchange the enclosing folder instead,
-      // so replacing the bundle on quit also updates the skill without a relaunch.
-      let staged = base.appendingPathComponent(".walrus-\(UUID())")
+      if previous == bundledFile.deletingLastPathComponent().path { continue }
+      // Keep any accompanying files outside discovery, even if they appeared
+      // during the swap. The staged path is already the permanent backup.
+      let backups = base.deletingLastPathComponent().appendingPathComponent("walrus-skill-backups")
+      try fm.createDirectory(at: backups, withIntermediateDirectories: true)
+      let staged = backups.appendingPathComponent(UUID().uuidString)
       try fm.createSymbolicLink(at: staged, withDestinationURL: bundledFile.deletingLastPathComponent())
-      let replacing = directory || previous != nil
+      let replacing = previous != nil || fm.fileExists(atPath: dir.path)
       guard renamex_np(staged.path, dir.path, UInt32(replacing ? RENAME_SWAP : RENAME_EXCL)) == 0 else {
         let error = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         unlink(staged.path)
         throw error
       }
-      if replacing { try removeOwned(staged) }
+      if replacing {
+        try removeOwned(staged)
+        _ = rmdir(staged.path)
+      }
     }
   }
 

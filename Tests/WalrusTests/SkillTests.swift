@@ -46,7 +46,9 @@ func skillImportTests(_ t: T) throws {
     try skillWrite(script, "#!/bin/sh\nexit 1", mode: 0o755)
     rejects(t) { _ = try SkillImport(url: script) }
     rejects(t) { _ = try SkillImport(url: folder) }
-    for text in [skillMarkdown("wrong"), "missing header", skillMarkdown("two-words", summary: "   "),
+    try skillWrite(file, skillMarkdown("wrong"))
+    t.eq(try SkillImport(url: folder).name, "wrong")
+    for text in ["missing header", skillMarkdown("two-words", summary: "   "),
       "---\nname: wrong\nname: two-words\ndescription: test\n---\n", skillMarkdown("two-words", summary: "[bad]")] {
       try skillWrite(file, text)
       rejects(t) { _ = try SkillImport(url: folder) }
@@ -84,7 +86,7 @@ func skillImportTests(_ t: T) throws {
       try value.write(to: archive)
       rejects(t) { _ = try SkillImport(url: archive) }
     }
-    try skillWrite(folder.appendingPathComponent("safe"), String(repeating: "a", count: 100000))
+    try skillWrite(folder.appendingPathComponent("safe"), String(repeating: "a", count: 4000000))
     rejects(t) { _ = try SkillImport(url: skillZip(folder, "SKILL.md", "safe")) }
     let handle = try FileHandle(forWritingTo: plain)
     try handle.truncate(atOffset: 33 * 1024 * 1024)

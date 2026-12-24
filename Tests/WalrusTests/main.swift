@@ -11,6 +11,10 @@ if CommandLine.arguments.dropFirst().first == "--mcp-exec-fixture" {
   try runMCPExecFixture()
 }
 
+if CommandLine.arguments.dropFirst().first == "--refresh-skills" {
+  try skillRefreshChild()
+}
+
 // Register suites here (one line each). Run: swift run walrus-tests [filter]
 runSuites([
   ("handoff.workspace", handoffWorkspaceTests),
@@ -22,6 +26,13 @@ runSuites([
   ("skills.safety", skillSafetyTests),
   ("skills.recovery", skillRecoveryTests),
   ("skills.host", skillHostTests),
+  ("skills.review.speed", skillSpeedTests),
+  ("skills.review.download", skillDownloadTests),
+  ("skills.review.damage", skillDamageTests),
+  ("skills.review.output", skillOutputTests),
+  ("skills.review.layout", skillLayoutTests),
+  ("skills.review.gitreview", skillGitReviewTests),
+  ("skills.review.volume", skillVolumeTests),
   ("skills.live", skillLiveTests),
   ("store", storeTests),
   ("state.tolerant-decode", stateTolerantDecodeTests),
