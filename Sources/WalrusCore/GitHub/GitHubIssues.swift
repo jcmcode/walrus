@@ -385,7 +385,7 @@ public enum GitHubIssues {
     o["createdAt"] = o["created_at"]
     o["updatedAt"] = o["updated_at"]
     o["state"] = (o["state"] as? String)?.uppercased()
-    return GitHubFetchImpl.item(o, kind: .issue)
+    return GitHubFeedFetcher.item(o, kind: .issue)
   }
 
   private static func object(_ json: String) -> [String: Any]? {

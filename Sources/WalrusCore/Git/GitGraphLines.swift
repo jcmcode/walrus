@@ -127,9 +127,8 @@ extension GitGraph {
 
   /// Name every commit's line. A branch on top of another shares its line, so a commit takes
   /// the nearest name at or above it rather than the one at the line's top.
-  static func nameLines(_ nodes: inout [GitGraphNode], mainBranch: String?) {
+  static func nameLines(_ nodes: inout [GitGraphNode], mainBranch: String?, rows: [String: Int]) {
     var names: [Int: String] = [:]
-    let rows = Dictionary(uniqueKeysWithValues: nodes.enumerated().map { ($1.commit.hash, $0) })
     for i in nodes.indices {
       let commit = nodes[i].commit
       let line = nodes[i].colorIndex

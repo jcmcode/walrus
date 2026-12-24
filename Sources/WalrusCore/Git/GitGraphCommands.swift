@@ -33,77 +33,6 @@ public struct GitCommandSuggestion: Equatable, Sendable, Identifiable {
 /// Generates plain-English explanations and safe git commands tailored to a selected
 /// commit node and the repository's current state.
 public enum GitGraphCommands {
-  /// Plain-English explanation of where `node` sits in the graph.
-  public static func explain(node: GitGraphNode, in graph: GitGraphData) -> String {
-    let commit = node.commit
-    let main = graph.mainBranch ?? "main"
-    let localBranch = commit.refs.first(where: { $0.kind == .local })?.name
-
-    if commit.isHead && graph.isDetachedHead {
-      return "HEAD is detached at `\(commit.shortHash)` — you are looking directly at a commit rather than a branch tip. Create a branch here before committing so new commits aren't orphaned."
-    }
-
-    if commit.isHead {
-      let branchDesc = graph.currentBranch.map { "`\($0)`" } ?? "`\(commit.shortHash)`"
-      let location = node.isOnMainSpine
-        ? "You are currently here (HEAD → \(branchDesc)) on the `\(main)` spine."
-        : "You are currently here (HEAD → \(branchDesc)), on an offshoot branch from `\(main)`."
-      if graph.workingTreeDirty > 0 {
-        return "\(location) You also have \(graph.workingTreeDirty) uncommitted working-tree change\(graph.workingTreeDirty == 1 ? "" : "s") sitting above this commit."
-      }
-      return "\(location) Your working tree is clean and matches this snapshot."
-    }
-
-    if commit.isMerge {
-      if node.isOnMainSpine {
-        return "Merge commit on `\(main)` that combines an offshoot branch back into the main line of history. Its first parent stays on `\(main)` while its second parent brings in the branch."
-      }
-      return "Merge commit with \(commit.parents.count) parents, combining two diverging lines of history into one snapshot."
-    }
-
-    if node.isOnMainSpine {
-      if let b = localBranch, b == main {
-        return "Latest commit on `\(main)` — the main spine of this repository."
-      }
-      return "Commit on the `\(main)` spine. Branches that fork below or above this point diverge from or build upon this history."
-    }
-
-    if let b = localBranch {
-      return "Tip of offshoot branch `\(b)`. Its commits stay isolated from `\(main)` until you merge or rebase it."
-    }
-
-    if let branch = node.reachableFromBranches.first(where: { $0 != main }) {
-      return "Commit on offshoot branch `\(branch)`, separate from the `\(main)` spine."
-    }
-
-    return "Historical commit on a diverged branch line."
-  }
-
-  /// One-line educational summary of the whole repository state.
-  public static func repoOverview(graph: GitGraphData) -> String {
-    switch graph.state {
-    case .notARepo:
-      return "This folder is not initialized as a Git repository yet."
-    case .emptyRepo:
-      let b = graph.currentBranch ?? "main"
-      return "Empty Git repository on unborn branch `\(b)` — no commits have been recorded yet."
-    case .error(let msg):
-      return msg
-    case .loaded:
-      let main = graph.mainBranch ?? "main"
-      let localCount = graph.branches.filter { !$0.isRemote }.count
-      if graph.isDetachedHead {
-        let short = graph.headHash.map { String($0.prefix(7)) } ?? "HEAD"
-        return "Detached HEAD at `\(short)` · \(localCount) local branch\(localCount == 1 ? "" : "es") · `\(main)` is the spine."
-      }
-      let cur = graph.currentBranch ?? main
-      let dirty = graph.workingTreeDirty > 0
-        ? " · \(graph.workingTreeDirty) uncommitted edit\(graph.workingTreeDirty == 1 ? "" : "s")"
-        : " · working tree clean"
-      return "Checked out `\(cur)` · \(localCount) local branch\(localCount == 1 ? "" : "es") · `\(main)` spine\(dirty)."
-    }
-  }
-
   /// Contextual command suggestions for the selected node.
   public static func suggestions(
     for node: GitGraphNode,
@@ -113,8 +42,6 @@ public enum GitGraphCommands {
     let commit = node.commit
     let short = safeCommitRef(commit.shortHash)
     let main = graph.mainBranch ?? "main"
-    let hasLocalMain = graph.branches.contains { !$0.isRemote && $0.name == main }
-    let hasMainInGraph = graph.branches.contains { $0.name == main }
     let qMain = shellQuote(main)
     let current = graph.currentBranch
     let isHead = commit.isHead
@@ -126,6 +53,8 @@ public enum GitGraphCommands {
     // Local branch names known in the graph (preserves slash names like `feat/login`).
     let localBranchNames = Set(graph.branches.filter { !$0.isRemote }.map(\.name))
     let remoteBranchNames = Set(graph.branches.filter(\.isRemote).map(\.name))
+    let hasLocalMain = localBranchNames.contains(main)
+    let hasMainInGraph = hasLocalMain || remoteBranchNames.contains(main)
     let branches = containingBranches ?? node.reachableFromBranches
     let offshootBranch: String? = {
       if let b = anyLocal, b != main { return b }

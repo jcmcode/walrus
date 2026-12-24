@@ -1,13 +1,15 @@
 import Foundation
 
-/// Branch naming, first-message prompts and worktree setup behind `GitHubAssign`.
-package enum GitHubAssignImpl {
+/// Branch naming, first-message prompts and worktree setup for GitHub items.
+public enum GitHubAssign {
   static let maxSlug = 40
   static let maxBody = 8000
 
   // MARK: Branch names
 
-  static func branchName(for item: GitHubItem) -> String {
+  /// Suggested branch for working on an item: a same-repo PR's head branch, "pr-<n>" for a fork
+  /// PR (or one with no usable head name), or "issue-<n>-<slug>".
+  public static func branchName(for item: GitHubItem) -> String {
     switch item.kind {
     case .pullRequest:
       // A fork's head name ("main", "develop", "fix") says nothing about this repo's branches.
@@ -28,19 +30,10 @@ package enum GitHubAssignImpl {
   package static func slug(_ title: String, max: Int = maxSlug) -> String {
     let folded = title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
       .lowercased()
-    var words: [String] = []
-    var cur = ""
-    for u in folded.unicodeScalars {
-      if u.isASCII, CharacterSet.alphanumerics.contains(u) {
-        cur.unicodeScalars.append(u)
-      } else if !cur.isEmpty {
-        words.append(cur)
-        cur = ""
-      }
-    }
-    if !cur.isEmpty { words.append(cur) }
+    let words = folded.unicodeScalars.split { !$0.isASCII || !CharacterSet.alphanumerics.contains($0) }
     var out = ""
-    for w in words {
+    for word in words {
+      let w = String(word)
       let next = out.isEmpty ? w : out + "-" + w
       if next.count <= max {
         out = next
@@ -50,23 +43,33 @@ package enum GitHubAssignImpl {
         break
       }
     }
-    while out.hasSuffix("-") { out.removeLast() }
     return out
   }
 
   // MARK: Prompts
 
-  static func prompt(for item: GitHubItem) -> String {
-    var lines: [String] = []
+  /// Default first message sent to the agent for this item.
+  public static func prompt(for item: GitHubItem) -> String {
+    let action = item.kind == .issue ? "Work on GitHub issue" : "Review/continue GitHub PR"
+    var lines = ["\(action) #\(item.number): \(item.title)"]
+    if !item.url.isEmpty { lines.append(item.url) }
+    if item.kind == .pullRequest {
+      if let head = item.headBranch {
+        lines.append("Branch: `\(head)` → `\(item.baseBranch ?? "default branch")`")
+      }
+      var status: [String] = []
+      if item.isDraft { status.append("draft") }
+      if let ci = item.ci, ci != .none { status.append("CI \(ci.rawValue)") }
+      if let rd = item.reviewDecision { status.append("review: \(rd.lowercased().replacingOccurrences(of: "_", with: " "))") }
+      if !status.isEmpty { lines.append("Status: \(status.joined(separator: ", "))") }
+    }
+    if !item.labels.isEmpty { lines.append("Labels: \(item.labels.joined(separator: ", "))") }
+    lines.append("")
     let body = truncatedBody(item.body)
+    if !body.isEmpty { lines += ["---", body, "---", ""] }
+    lines.append("Please:")
     switch item.kind {
     case .issue:
-      lines.append("Work on GitHub issue #\(item.number): \(item.title)")
-      if !item.url.isEmpty { lines.append(item.url) }
-      if !item.labels.isEmpty { lines.append("Labels: \(item.labels.joined(separator: ", "))") }
-      lines.append("")
-      lines.append(contentsOf: bodySection(body))
-      lines.append("Please:")
       lines.append("1. Investigate the codebase to understand the issue and its root cause.")
       lines.append("2. Implement a fix.")
       lines.append("3. Add or adjust tests that cover the change, and run them.")
@@ -76,20 +79,6 @@ package enum GitHubAssignImpl {
         "You can read the full discussion with `gh issue view \(item.number) --comments`. "
           + "Don't push or open a pull request unless I ask.")
     case .pullRequest:
-      lines.append("Review/continue GitHub PR #\(item.number): \(item.title)")
-      if !item.url.isEmpty { lines.append(item.url) }
-      if let head = item.headBranch {
-        lines.append("Branch: `\(head)` → `\(item.baseBranch ?? "default branch")`")
-      }
-      var status: [String] = []
-      if item.isDraft { status.append("draft") }
-      if let ci = item.ci, ci != .none { status.append("CI \(ci.rawValue)") }
-      if let rd = item.reviewDecision { status.append("review: \(rd.lowercased().replacingOccurrences(of: "_", with: " "))") }
-      if !status.isEmpty { lines.append("Status: \(status.joined(separator: ", "))") }
-      if !item.labels.isEmpty { lines.append("Labels: \(item.labels.joined(separator: ", "))") }
-      lines.append("")
-      lines.append(contentsOf: bodySection(body))
-      lines.append("Please:")
       lines.append(
         "1. Get context with `gh pr view \(item.number) --comments` and `gh pr diff \(item.number)`.")
       lines.append("2. Address any review feedback and failing checks.")
@@ -99,11 +88,6 @@ package enum GitHubAssignImpl {
       lines.append("Don't push or comment on the PR unless I ask.")
     }
     return lines.joined(separator: "\n")
-  }
-
-  private static func bodySection(_ body: String) -> [String] {
-    guard !body.isEmpty else { return [] }
-    return ["---", body, "---", ""]
   }
 
   static func truncatedBody(_ body: String) -> String {
@@ -116,9 +100,20 @@ package enum GitHubAssignImpl {
 
   /// Where the agent works: the folder, the branch in use, the receipt when the checkout was
   /// just made, and a commit the caller still has to fast-forward an existing worktree to.
-  typealias Workspace = (cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?, pendingUpdate: String?)
+  public typealias Workspace = (cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?, pendingUpdate: String?)
 
-  static func prepareWorkspace(
+  /// Prepare a working directory for the item. With `worktree == false` returns the repo path.
+  /// Issues: new worktree on `branch` (created from the default branch).
+  /// PRs: worktree checked out on the PR's current head (works for fork PRs too). An existing
+  /// local branch is only ever fast-forwarded; if it has diverged (local commits, or the PR was
+  /// force-pushed) a suffixed branch ("<branch>-2") is created instead.
+  /// Never returns the main checkout when `worktree` is true.
+  /// Returns the cwd and the branch name in use. Blocking; call off the main thread.
+  /// With `deferUpdate`, an existing worktree that is behind the PR is returned as it is,
+  /// with the commit to fast-forward it to in `pendingUpdate`: the caller marks the threads
+  /// that already work there first (a fork's code is about to arrive), then calls
+  /// `fastForward`.
+  public static func prepareWorkspace(
     repo: String, item: GitHubItem, branch: String, worktree: Bool, root: String, deferUpdate: Bool = false
   ) -> Result<Workspace, GitHubError> {
     // Without a worktree we never touch the user's checkout (no branch switch, no fetch).
@@ -151,6 +146,13 @@ package enum GitHubAssignImpl {
       }
       return preparePR(repo: repo, item: item, branch: branch, root: root, deferUpdate: deferUpdate)
     }
+  }
+
+  /// The update `prepareWorkspace(deferUpdate: true)` left for the caller: a fast-forward
+  /// only, refused rather than overwrite a local file, with no hooks run
+  /// (`Git.fastForwardWithoutHooks`). Blocking; call off the main thread.
+  public static func fastForward(_ worktree: String, to commit: String) -> Result<Void, GitHubError> {
+    Git.fastForwardWithoutHooks(worktree, to: commit).mapError { GitHubError($0.message) }
   }
 
   /// Scratch ref the PR head is fetched into (force-updated; never a branch).
@@ -240,16 +242,10 @@ package enum GitHubAssignImpl {
   /// Path of a linked worktree that has `branch` checked out. Never the user's own checkout
   /// (the main worktree, or `repo` itself). Spelled like `Git.addWorktree` when it's the same
   /// directory (git reports realpaths, e.g. /private/var/... for /var/...).
-  package static func existingWorktree(_ repo: String, _ branch: String, root: String = "sibling")
-    -> String?
-  {
-    existingWorktree(repo, branch, root: root, in: Git.worktrees(repo))
-  }
-
-  /// `existingWorktree` against a worktree list the caller already has.
-  package static func existingWorktree(_ repo: String, _ branch: String, root: String, in wts: [GitWorktree])
-    -> String?
-  {
+  package static func existingWorktree(
+    _ repo: String, _ branch: String, root: String = "sibling", in listed: [GitWorktree]? = nil
+  ) -> String? {
+    let wts = listed ?? Git.worktrees(repo)
     let mains = mainCheckouts(repo, wts)
     guard
       let found = wts.first(where: {
@@ -261,12 +257,8 @@ package enum GitHubAssignImpl {
   }
 
   /// Whether `branch` is checked out in the user's own checkout.
-  package static func isCheckedOutInMain(_ repo: String, _ branch: String) -> Bool {
-    isCheckedOutInMain(repo, branch, in: Git.worktrees(repo))
-  }
-
-  /// `isCheckedOutInMain` against a worktree list the caller already has.
-  package static func isCheckedOutInMain(_ repo: String, _ branch: String, in wts: [GitWorktree]) -> Bool {
+  package static func isCheckedOutInMain(_ repo: String, _ branch: String, in listed: [GitWorktree]? = nil) -> Bool {
+    let wts = listed ?? Git.worktrees(repo)
     let mains = mainCheckouts(repo, wts)
     return wts.contains { $0.branch == branch && mains.contains(Git.realPath($0.path)) }
   }
@@ -330,17 +322,15 @@ package enum GitHubAssignImpl {
   static func remoteFor(_ repo: String, url: String) -> String {
     let r = git(repo, ["remote", "-v"])
     var names: [String] = []
-    var matched: String?
     let slug = ownerRepo(fromPRURL: url)?.lowercased()
     for line in r.stdout.split(separator: "\n") {
       let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
       guard parts.count >= 2 else { continue }
-      if !names.contains(parts[0]) { names.append(parts[0]) }
-      if matched == nil, let slug, ownerRepo(fromRemote: parts[1])?.lowercased() == slug {
-        matched = parts[0]
+      names.append(parts[0])
+      if let slug, ownerRepo(fromRemote: parts[1])?.lowercased() == slug {
+        return parts[0]
       }
     }
-    if let matched { return matched }
     return ["upstream", "origin"].first { names.contains($0) } ?? names.first ?? "origin"
   }
 

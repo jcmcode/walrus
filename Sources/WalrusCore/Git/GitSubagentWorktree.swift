@@ -80,7 +80,7 @@ extension Git {
   public static func resolveCommit(_ cwd: String, ref: String = "HEAD") -> String? {
     let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else { return nil }
-    return output(g(cwd, ["rev-parse", "--verify", "--quiet", "\(trimmed)^{commit}"]))
+    return commitID(cwd, trimmed)
   }
 
   /// Create a linked git worktree for a subagent starting from `base` (default: parent's HEAD),
@@ -390,28 +390,23 @@ extension Git {
 
   /// Parse `git diff --name-status -z -M` output.
   static func parseNameStatusZ(_ raw: String) -> [WorktreeChangedFile] {
-    let tokens = raw.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
+    var tokens = raw.split(separator: "\0", omittingEmptySubsequences: false)[...]
     var out: [WorktreeChangedFile] = []
-    var i = 0
-    while i < tokens.count {
-      let status = tokens[i]
-      i += 1
+    while let status = tokens.popFirst() {
       guard !status.isEmpty else { continue }
-      let code = status.first
-      if code == "R" || code == "C" {
-        guard i + 1 < tokens.count else { break }
-        let orig = tokens[i]
-        let path = tokens[i + 1]
-        i += 2
-        out.append(WorktreeChangedFile(status: String(code!), path: path, origPath: orig))
-      } else {
-        guard i < tokens.count else { break }
-        let path = tokens[i]
-        i += 1
-        out.append(WorktreeChangedFile(status: status, path: path))
-      }
+      guard let file = changedFile(status: status, rest: &tokens) else { break }
+      out.append(file)
     }
     return out
+  }
+
+  static func changedFile(status: Substring, rest: inout ArraySlice<Substring>) -> WorktreeChangedFile? {
+    guard let first = rest.popFirst() else { return nil }
+    if let code = status.first, code == "R" || code == "C" {
+      guard let path = rest.popFirst() else { return nil }
+      return WorktreeChangedFile(status: String(code), path: String(path), origPath: String(first))
+    }
+    return WorktreeChangedFile(status: String(status), path: String(first))
   }
 
   /// Merge a child subagent's branch into the parent's own checkout (which may itself be a

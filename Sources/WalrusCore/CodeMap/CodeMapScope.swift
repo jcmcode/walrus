@@ -193,13 +193,14 @@ extension CodeMap {
     let inside = files(at: place, tests: tests)
     func each(_ files: [Int]) -> [Area] { files.map { Area(path: self.files[$0].path, files: [$0]) } }
     if place == .root, inside.count > 30 { return areas(tests: tests) }
+    if inside.count <= 30 { return each(inside) }
     let parts: [Area]
     switch place {
     case .area(let path, let loose): parts = self.parts(of: Area(path: path, loose: loose, files: inside))
     case .rest(let path, _): parts = self.parts(of: Area(path: path, files: inside))
     default: return []
     }
-    if inside.count <= 30 || parts.count < 2 { return each(inside) }
+    if parts.count < 2 { return each(inside) }
     return parts.flatMap { $0.loose || $0.files.count == 1 ? each($0.files) : [$0] }
   }
 
@@ -248,9 +249,8 @@ extension CodeMap {
     // Outside, the same boxes as the whole map's, so they are recognized.
     let insideCount = items.count
     if place != .root {
-      let own = Set(files(at: place, tests: tests))
       for area in areas(tests: tests) {
-        let rest = area.files.filter { !own.contains($0) }
+        let rest = area.files.filter { itemOf[$0] == nil }
         guard !rest.isEmpty else { continue }
         var shown = item(area)
         if rest.count < area.files.count {
@@ -360,8 +360,8 @@ extension CodeMap {
     let outside = inside..<items.count
     for item in strongest(outside, outOf, CodeMapScope.mostOutside) { before[item] = node(item, .before) }
     for item in strongest(outside, into, CodeMapScope.mostOutside) { after[item] = node(item, .after) }
-    scope.hiddenBefore = outside.filter { outOf[$0] > 0 }.count - before.count
-    scope.hiddenAfter = outside.filter { into[$0] > 0 }.count - after.count
+    scope.hiddenBefore = outside.count { outOf[$0] > 0 } - before.count
+    scope.hiddenAfter = outside.count { into[$0] > 0 } - after.count
 
     for (pair, value) in pairs.sorted(by: { ($0.key.from, $0.key.to) < ($1.key.from, $1.key.to) }) {
       let from = pair.from < inside ? nodeOf[pair.from] : before[pair.from]
@@ -378,7 +378,7 @@ extension CodeMap {
       back[edge.to, default: []].append(n)
     }
     for list in Array(out.values) + Array(back.values) {
-      for n in list.sorted(by: { scope.edges[$0].weight > scope.edges[$1].weight }).prefix(1) { scope.edges[n].isMain = true }
+      if let n = list.max(by: { scope.edges[$0].weight < scope.edges[$1].weight }) { scope.edges[n].isMain = true }
     }
     if ownFile {
       let few = scope.edges.count { scope.nodes[$0.from].side == .inside && scope.nodes[$0.to].side == .inside } <= 70
@@ -395,7 +395,9 @@ extension CodeMap {
   package func trail(to place: CodeMapPlace, tests asked: Bool) -> [CodeMapPlace] {
     if case .symbol(let path, _, _) = place { return trail(to: .file(path), tests: asked) + [place] }
     let tests = showsTests(place, asked)
-    guard place != .root, let some = files(at: place, tests: tests).first else { return [.root] }
+    guard place != .root else { return [.root] }
+    let inside = files(at: place, tests: tests)
+    guard let some = inside.first else { return [.root] }
     var out = [CodeMapPlace.root]
     while out.count < 20, let last = out.last, let box = boxes(in: last, tests: tests).first(where: { $0.files.contains(some) }) {
       let next = isFile(box) ? .file(box.path) : box.place
@@ -405,7 +407,7 @@ extension CodeMap {
       if isFile(box) { break }
     }
     // A folder no box stands for: under the last one that holds all of it.
-    let own = Set(files(at: place, tests: tests))
+    let own = Set(inside)
     return out.filter { $0 == .root || own.isSubset(of: files(at: $0, tests: tests)) } + [place]
   }
 

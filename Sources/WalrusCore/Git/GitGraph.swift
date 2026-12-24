@@ -92,8 +92,8 @@ public struct GitCommitDetail: Equatable, Sendable {
   public var files: [GitCommitFileStat]
   public var containingBranches: [String]
 
-  public var totalAdded: Int { files.compactMap(\.added).reduce(0, +) }
-  public var totalRemoved: Int { files.compactMap(\.removed).reduce(0, +) }
+  public var totalAdded: Int { files.lazy.compactMap(\.added).reduce(0, +) }
+  public var totalRemoved: Int { files.lazy.compactMap(\.removed).reduce(0, +) }
 
   public init(hash: String, files: [GitCommitFileStat] = [], containingBranches: [String] = []) {
     self.hash = hash
@@ -277,7 +277,7 @@ public enum GitGraph {
 
   /// Validate a git object ID (4..64 hex characters) so forged text can never look like an option or shell token.
   package static func isValidHash(_ s: String) -> Bool {
-    guard s.count >= 4, s.count <= 64 else { return false }
+    guard (4...64).contains(s.utf8.count) else { return false }
     return s.utf8.allSatisfy { b in
       (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
     }
@@ -320,13 +320,11 @@ public enum GitGraph {
 
       guard isValidHash(hash), seen.insert(hash).inserted else { continue }
       let shortHash = isValidHash(shortRaw) ? shortRaw : String(hash.prefix(7))
-      let parents = parentsRaw.isEmpty
-        ? []
-        : parentsRaw.split(separator: " ").map(String.init).filter(isValidHash)
+      let parents = parentsRaw.split(separator: " ").map(String.init).filter(isValidHash)
       let epoch = TimeInterval(epochStr) ?? 0
 
       let parsedDec = parseDecorations(decRaw, currentBranch: currentBranch)
-      let isHead = (headHash != nil && hash == headHash) || parsedDec.isHead
+      let isHead = hash == headHash || parsedDec.isHead
       // `for-each-ref` never lists HEAD itself, so only decorations can already carry it.
       var refs = refsByHash.map { $0[hash] ?? [] } ?? parsedDec.refs
       if isHead && currentBranch == nil && !refs.contains(where: { $0.kind == .head }) {
@@ -448,41 +446,23 @@ public enum GitGraph {
       i += 1
       guard !tok.isEmpty else { continue }
       let letter = String(tok.prefix(1))
-      if (letter == "R" || letter == "C") && i + 1 < nsTokens.count {
-        let oldPath = nsTokens[i]
-        let newPath = nsTokens[i + 1]
-        i += 2
-        if statusMap[newPath] == nil { order.append(newPath) }
-        statusMap[newPath] = (letter, oldPath)
-      } else if i < nsTokens.count {
-        let path = nsTokens[i]
-        i += 1
-        if statusMap[path] == nil { order.append(path) }
-        statusMap[path] = (letter, nil)
-      }
+      guard i < nsTokens.count else { break }
+      let rename = (letter == "R" || letter == "C") && i + 1 < nsTokens.count
+      let original = rename ? nsTokens[i] : nil
+      if rename { i += 1 }
+      let path = nsTokens[i]
+      i += 1
+      if statusMap[path] == nil { order.append(path) }
+      statusMap[path] = (letter, original)
     }
 
     var counts: [String: (Int?, Int?)] = [:]
-    let numTokens = numstat.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
-    var j = 0
-    while j < numTokens.count {
-      let entry = numTokens[j]
-      j += 1
-      let fields = entry.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
-      guard fields.count == 3 else { continue }
-      let addStr = String(fields[0]).trimmingCharacters(in: .whitespacesAndNewlines)
-      let delStr = String(fields[1]).trimmingCharacters(in: .whitespacesAndNewlines)
-      let added = addStr == "-" ? nil : Int(addStr)
-      let removed = delStr == "-" ? nil : Int(delStr)
-      let path: String
-      if fields[2].isEmpty {
-        guard j + 1 < numTokens.count else { break }
-        path = numTokens[j + 1]
-        j += 2
-      } else {
-        path = String(fields[2])
-      }
-      counts[path] = (added, removed)
+    var tokens = numstat.split(separator: "\0", omittingEmptySubsequences: false)[...]
+    while let token = tokens.popFirst() {
+      guard let row = Git.numstatRow(token, rest: &tokens) else { continue }
+      let path = row.path
+      counts[path] = (Int(row.added.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      Int(row.removed.trimmingCharacters(in: .whitespacesAndNewlines)))
       if statusMap[path] == nil { order.append(path) }
     }
 
@@ -513,9 +493,8 @@ public enum GitGraph {
     commitCap: Int = defaultCommitCap,
     wasTruncated: Bool = false
   ) -> GitGraphData {
-    let staged = status?.files.filter { $0.area == .staged }.count ?? 0
-    let unstaged = status?.files.filter { $0.area == .unstaged }.count ?? 0
-    let untracked = status?.files.filter { $0.area == .untracked }.count ?? 0
+    var counts: [GitFileChange.Area: Int] = [:]
+    for file in status?.files ?? [] { counts[file.area, default: 0] += 1 }
 
     // Deduplicate defensively so malformed caller data can never crash Dictionary creation.
     var seenHashes = Set<String>()
@@ -529,9 +508,9 @@ public enum GitGraph {
       currentBranch: currentBranch,
       headHash: headHash,
       isDetachedHead: isDetachedHead,
-      stagedCount: staged,
-      unstagedCount: unstaged,
-      untrackedCount: untracked,
+      stagedCount: counts[.staged] ?? 0,
+      unstagedCount: counts[.unstaged] ?? 0,
+      untrackedCount: counts[.untracked] ?? 0,
       commitCap: commitCap
     )
     guard !commits.isEmpty else { return data }
@@ -577,6 +556,7 @@ public enum GitGraph {
     // 3. Assign lanes row by row (top = newest, bottom = oldest).
     // Lane 0 is exclusively reserved for `mainSpineSet` whenever `mainSpineSet` is non-empty.
     let reserveLaneZero = !mainSpineSet.isEmpty
+    let start = reserveLaneZero ? 1 : 0
     var activeLanes: [String?] = reserveLaneZero ? [mainTipHash] : []
     var laneColors: [Int] = reserveLaneZero ? [0] : []
     var nextColorIndex = 1
@@ -584,7 +564,6 @@ public enum GitGraph {
     func allocateOffshootLane(expecting hash: String?) -> (lane: Int, color: Int) {
       let color = nextColorIndex
       nextColorIndex += 1
-      let start = reserveLaneZero ? 1 : 0
       if let idx = (start..<activeLanes.count).first(where: { activeLanes[$0] == nil }) {
         activeLanes[idx] = hash
         laneColors[idx] = color
@@ -612,16 +591,7 @@ public enum GitGraph {
           activeLanes[idx] = nil
         }
         activeLanes[0] = commit.parents.first.flatMap { mainSpineSet.contains($0) ? $0 : nil }
-        // Secondary parents (merged feature branches) get dedicated offshoot lanes when loaded.
-        for mergeParent in commit.parents.dropFirst()
-          where commitByHash[mergeParent] != nil && !mainSpineSet.contains(mergeParent)
-        {
-          if !activeLanes.dropFirst().contains(mergeParent) {
-            _ = allocateOffshootLane(expecting: mergeParent)
-          }
-        }
       } else {
-        let start = reserveLaneZero ? 1 : 0
         if let existing = (start..<activeLanes.count).first(where: { activeLanes[$0] == commit.hash }) {
           lane = existing
           color = laneColors[existing]
@@ -629,24 +599,20 @@ public enum GitGraph {
             activeLanes[idx] = nil
           }
         } else {
-          let fresh = allocateOffshootLane(expecting: commit.hash)
-          lane = fresh.lane
-          color = fresh.color
+          (lane, color) = allocateOffshootLane(expecting: commit.hash)
         }
 
         // Keep this offshoot lane reserved until its first parent is reached (even when
         // the parent is on `main` or shared with another branch), so no intermediate node
         // is placed on top of the vertical segment dropping down to that parent.
         activeLanes[lane] = commit.parents.first.flatMap { commitByHash[$0] != nil ? $0 : nil }
+      }
 
-        // Secondary parents inside an offshoot branch also reserve lanes if unclaimed and loaded.
-        for mergeParent in commit.parents.dropFirst()
-          where commitByHash[mergeParent] != nil && !mainSpineSet.contains(mergeParent)
-        {
-          if !(start..<activeLanes.count).contains(where: { activeLanes[$0] == mergeParent }) {
-            _ = allocateOffshootLane(expecting: mergeParent)
-          }
-        }
+      // Secondary parents get dedicated offshoot lanes when loaded and not already claimed.
+      for parent in commit.parents.dropFirst()
+        where commitByHash[parent] != nil && !mainSpineSet.contains(parent) && !activeLanes.dropFirst(start).contains(parent)
+      {
+        _ = allocateOffshootLane(expecting: parent)
       }
 
       if lane > maxLane { maxLane = lane }
@@ -661,19 +627,40 @@ public enum GitGraph {
 
     // 4. Compute which branches can reach each commit within the loaded DAG.
     let nodeIndexByHash = Dictionary(uniqueKeysWithValues: nodes.enumerated().map { ($1.commit.hash, $0) })
-    let reachableByHash = computeBranchReachability(
-      commits: commits,
-      commitByHash: commitByHash,
-      localTips: localTipByName,
-      remoteTips: remoteTipByName,
-      mainBranch: resolvedMain,
-      currentBranch: currentBranch
-    )
-    for i in nodes.indices {
-      nodes[i].reachableFromBranches = reachableByHash[nodes[i].commit.hash] ?? []
+    // A remote branch at the same commit as its local counterpart adds nothing.
+    var tips = localTipByName.map { (name: $0.key, tip: $0.value, remote: false) }
+    for (name, tip) in remoteTipByName where localTipByName[stripRemotePrefix(name)] != tip {
+      tips.append((name, tip, true))
+    }
+    tips.sort { a, b in
+      let aMain = a.name == resolvedMain, bMain = b.name == resolvedMain
+      if aMain != bMain { return aMain }
+      let aCur = a.name == currentBranch, bCur = b.name == currentBranch
+      if aCur != bCur { return aCur }
+      return a.name < b.name
     }
 
-    nameLines(&nodes, mainBranch: resolvedMain)
+    // Only report ahead/behind counts from the DAG when the graph isn't truncated,
+    // so we never display an undercounted number as exact.
+    let mainAncestors: Set<String> = (!wasTruncated ? mainTipHash : nil)
+      .map { ancestors(of: $0, in: commitByHash) } ?? []
+    var branchSummaries: [GitBranchSummary] = []
+    for (name, tip, remote) in tips {
+      let reachable = tip == mainTipHash && !mainAncestors.isEmpty ? mainAncestors : ancestors(of: tip, in: commitByHash)
+      for hash in reachable {
+        if let row = nodeIndexByHash[hash] { nodes[row].reachableFromBranches.append(name) }
+      }
+      var summary = GitBranchSummary(
+        name: name, tipHash: tip, isCurrent: !remote && name == currentBranch, isMain: name == resolvedMain,
+        isRemote: remote, colorIndex: nodeIndexByHash[tip].map { nodes[$0].colorIndex } ?? 0)
+      if !summary.isMain, !mainAncestors.isEmpty {
+        let shared = reachable.count(where: mainAncestors.contains)
+        summary.aheadOfMain = reachable.count - shared
+        summary.behindMain = mainAncestors.count - shared
+      }
+      branchSummaries.append(summary)
+    }
+    nameLines(&nodes, mainBranch: resolvedMain, rows: nodeIndexByHash)
 
     // 5. Build edges between every node and its parents, pre-sorted with main-spine edges on top.
     var edges: [GitGraphEdge] = []
@@ -701,40 +688,6 @@ public enum GitGraph {
       let bMain = b.fromLane == 0 && b.toLane == 0
       if aMain != bMain { return !aMain }
       return a.fromRow < b.fromRow
-    }
-
-    // 6. Build branch summaries for the legend / quick-jump bar.
-    // Only report ahead/behind counts from the DAG when the graph isn't truncated,
-    // so we never display an undercounted number as exact.
-    let mainAncestors: Set<String> = (!wasTruncated ? mainTipHash : nil)
-      .map { ancestors(of: $0, in: commitByHash) } ?? []
-    func makeSummary(name: String, tip: String, isRemote: Bool) -> GitBranchSummary {
-      let tipNode = nodeIndexByHash[tip].map { nodes[$0] }
-      let isMain = name == resolvedMain
-      let isCur = !isRemote && name == currentBranch
-      var ahead: Int?
-      var behind: Int?
-      if !isMain, !wasTruncated, !mainAncestors.isEmpty {
-        let branchAnc = ancestors(of: tip, in: commitByHash)
-        ahead = branchAnc.subtracting(mainAncestors).count
-        behind = mainAncestors.subtracting(branchAnc).count
-      }
-      return GitBranchSummary(
-        name: name,
-        tipHash: tip,
-        isCurrent: isCur,
-        isMain: isMain,
-        isRemote: isRemote,
-        colorIndex: tipNode?.colorIndex ?? 0,
-        aheadOfMain: ahead,
-        behindMain: behind
-      )
-    }
-
-    var branchSummaries = localTipByName.map { makeSummary(name: $0.key, tip: $0.value, isRemote: false) }
-    // A remote branch at the same commit as its local counterpart adds nothing.
-    for (name, tip) in remoteTipByName where localTipByName[stripRemotePrefix(name)] != tip {
-      branchSummaries.append(makeSummary(name: name, tip: tip, isRemote: true))
     }
 
     branchSummaries.sort { a, b in
@@ -783,36 +736,6 @@ public enum GitGraph {
       }
     }
     return visited
-  }
-
-  private static func computeBranchReachability(
-    commits: [GitGraphCommit],
-    commitByHash: [String: GitGraphCommit],
-    localTips: [String: String],
-    remoteTips: [String: String],
-    mainBranch: String?,
-    currentBranch: String?
-  ) -> [String: [String]] {
-    var orderedNames: [(name: String, tip: String)] = localTips.map { ($0.key, $0.value) }
-    // Include remote branches that either have no local counterpart or point to a different tip.
-    for (name, tip) in remoteTips where localTips[stripRemotePrefix(name)] != tip {
-      orderedNames.append((name, tip))
-    }
-    orderedNames.sort { a, b in
-      let aMain = a.name == mainBranch
-      let bMain = b.name == mainBranch
-      if aMain != bMain { return aMain }
-      let aCur = a.name == currentBranch
-      let bCur = b.name == currentBranch
-      if aCur != bCur { return aCur }
-      return a.name < b.name
-    }
-
-    var result: [String: [String]] = [:]
-    for (name, tip) in orderedNames {
-      for hash in ancestors(of: tip, in: commitByHash) { result[hash, default: []].append(name) }
-    }
-    return result
   }
 
   /// Strip `"origin/"` or another remote prefix from a remote-tracking branch name.
@@ -899,7 +822,7 @@ public enum GitGraph {
     // Newer commits on main can fill every row, and the branch that was asked for would be
     // missing. Then half the rows go to it. Topological order holds back a branch's ancestors
     // until the branch itself is listed, so none of the rows kept belong below the added ones.
-    if truncated, scoped != nil, let own = scoped?.first, case .branch = scope {
+    if truncated, let own = scoped?.first, case .branch = scope {
       let format = "--format=\(logFormat)"
       let ownRes = roGit(cwd, ["log", own, "--topo-order", "-n", "\(max(1, cap / 2))", "-z", format])
       let ownCommits = ownRes.ok
@@ -946,7 +869,7 @@ public enum GitGraph {
 
     let branchRes = roGit(cwd, ["branch", "--format=%(refname:short)", "--contains", hash])
     let branches = branchRes.ok
-      ? branchRes.stdout.split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+      ? branchRes.stdout.split(separator: "\n").map(String.init)
       : []
 
     return GitCommitDetail(hash: hash, files: files, containingBranches: branches)
