@@ -130,6 +130,13 @@ func githubIssueTests(_ t: T) throws {
   theirs.body = "mine"
   t.eq(edit.absorb(theirs), [])  // the same edit on both sides agrees
   t.expect(!edit.bodyChanged)
+  // A space typed while the issue loads is the start of a word, and a stray one is no change.
+  var typing = GitHubIssueEdit(original: base)
+  typing.draft.title = "A "
+  t.expect(!typing.isChanged)
+  t.eq(typing.absorb(GitHubIssueDraft(title: "Z", body: "one")), [.title])
+  t.eq(typing.draft.title, "A ")
+  t.expect(!GitHubIssueEdit(original: GitHubIssueDraft(title: " padded ")).isChanged)
   // CRLF from GitHub's own editor is no change.
   t.eq(GitHubIssueDraft(GitHubItem(kind: .issue, number: 1, title: "t", body: "a\r\nb")).body, "a\nb")
 
@@ -158,6 +165,41 @@ func githubIssueTests(_ t: T) throws {
   gh = saver(issueJSON())
   _ = GitHubIssues.save(change, number: 12, in: repo, run: gh.run)
   t.eq(gh.body()["body"] as? String, "")  // a description can be emptied
+  // Told of a clash, the next save replaces it, unless the text changed yet again.
+  change = GitHubIssueEdit(original: started)
+  change.draft.title = "Mine"
+  change.keepMine(over: GitHubIssueDraft(title: "Theirs", body: "Steps", labels: ["bug"], assignees: ["bob"]))
+  gh = saver(issueJSON(title: "Theirs"))
+  _ = GitHubIssues.save(change, number: 12, in: repo, run: gh.run)
+  t.eq(gh.body()["title"] as? String, "Mine")
+  gh = saver(issueJSON(title: "Theirs again"))
+  if case .conflict = GitHubIssues.save(change, number: 12, in: repo, run: gh.run) {} else { t.fail("third edit lost") }
+  t.eq(gh.writes.count, 0)
+  // Already as wanted: nothing to send.
+  gh = saver(issueJSON(title: "Mine"))
+  if case .saved = GitHubIssues.save(change, number: 12, in: repo, run: gh.run) {} else { t.fail("nothing to save") }
+  t.eq(gh.writes.count, 0)
+  change = GitHubIssueEdit(original: started)
+  change.draft.assignees = ["alice"]
+  gh = saver(issueJSON())
+  _ = GitHubIssues.save(change, number: 12, in: repo, run: gh.run)
+  t.eq(gh.body()["assignees"] as? [String], ["alice"])
+  // A transferred issue is never written at its old address.
+  for (asked, at) in [(7, repo), (12, GitHubRepository(host: "github.com", owner: "old", name: "app"))] {
+    gh = saver(issueJSON())
+    if case .failed(let e) = GitHubIssues.save(change, number: asked, in: at, run: gh.run) {
+      t.expect(e.message.contains("moved to acme/app #12"), e.message)
+    } else { t.fail("saved a transferred issue") }
+    t.eq(gh.writes.count, 0)
+  }
+  // The write itself fails, or its answer can't be read.
+  for (answer, says) in [(bad("", 124), "may already"), (ok("not json"), "accepted")] {
+    gh = FakeGH { $0.contains("PATCH") ? answer : ok(issueJSON()) }
+    if case .failed(let e) = GitHubIssues.save(change, number: 12, in: repo, run: gh.run) {
+      t.expect(e.message.contains(says), e.message)
+    } else { t.fail("failed write reported as saved") }
+    t.eq(gh.writes.count, 1)
+  }
   gh = FakeGH { _ in bad("gh: Not Found (HTTP 404)") }
   if case .failed = GitHubIssues.save(change, number: 12, in: repo, run: gh.run) {} else { t.fail("unreadable issue") }
   t.eq(gh.writes.count, 0)
@@ -179,6 +221,16 @@ func githubIssueTests(_ t: T) throws {
   t.eq(GitHubIssues.applying(saved, to: [pr, older]).map(\.title), ["Crash", "PR"])
   t.eq(GitHubIssues.applying(saved, to: []).map(\.number), [12])
   t.eq(GitHubIssues.applying(GitHubIssues.parse(issueJSON(state: "closed"))!, to: [pr, older]).map(\.number), [9])
+
+  // A save during a fetch outlives that fetch's result, and not the next one's.
+  let began = Date()
+  let writes = [(item: saved, at: began.addingTimeInterval(1))]
+  let during = GitHubIssues.merging(writes, into: [older], fetchStarted: began)
+  t.eq(during.items.map(\.title), ["Crash"])
+  t.eq(during.late.count, 1)
+  let after = GitHubIssues.merging(during.late, into: [older], fetchStarted: began.addingTimeInterval(2))
+  t.eq(after.items.map(\.title), ["Old"])
+  t.eq(after.late.count, 0)
 
   // MARK: drafts on disk
   let dir = scratchDir("issue-drafts")

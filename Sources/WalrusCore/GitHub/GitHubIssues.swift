@@ -72,7 +72,7 @@ public struct GitHubIssueEdit: Codable, Equatable, Sendable {
     self.draft = draft ?? original
   }
 
-  public var titleChanged: Bool { draft.trimmedTitle != original.title }
+  public var titleChanged: Bool { draft.trimmedTitle != original.trimmedTitle }
   public var bodyChanged: Bool { draft.body != original.body }
   public var labelsChanged: Bool { Set(draft.labels) != Set(original.labels) }
   public var assigneesChanged: Bool { Set(draft.assignees) != Set(original.assignees) }
@@ -84,7 +84,8 @@ public struct GitHubIssueEdit: Codable, Equatable, Sendable {
   @discardableResult
   public mutating func absorb(_ latest: GitHubIssueDraft) -> [Conflict] {
     var conflicts: [Conflict] = []
-    if !titleChanged {
+    // As typed, not trimmed: a space may be the start of the next word.
+    if draft.title == original.title {
       original.title = latest.title
       draft.title = latest.title
     } else if latest.title == original.title || latest.title == draft.trimmedTitle {
@@ -269,6 +270,11 @@ public enum GitHubIssues {
     let r = run(api(repo, "issues/\(number)"), nil)
     guard r.ok else { return .failure(failure(r, writing: false)) }
     guard let item = parse(r.stdout) else { return .failure(GitHubError("Couldn't read issue #\(number) from GitHub.")) }
+    // GitHub answers for a transferred issue with the one it became. Never write to the old address.
+    let now = GitHubRepository(url: item.url)
+    guard item.number == number, now?.slug.lowercased() == repo.slug.lowercased() else {
+      return .failure(GitHubError("This issue moved to \(now?.slug ?? "another repository") #\(item.number). Edit it there."))
+    }
     return .success(item)
   }
 
@@ -353,7 +359,7 @@ public enum GitHubIssues {
       // Rate limits and single sign-on are 403s too, and say what to do.
       let reason = s.lowercased()
       if reason.contains("must have") || reason.contains("not accessible") || reason.contains("forbidden") {
-        return GitHubError("Your GitHub account isn't allowed to change this.")
+        return GitHubError("Your GitHub account isn't allowed to \(writing ? "change" : "see") this.")
       }
     }
     if s.contains("HTTP 404") {
@@ -381,6 +387,15 @@ public enum GitHubIssues {
   }
 
   // MARK: The list
+
+  /// The result of a fetch that began at `started`, with the issues saved after that on top:
+  /// the fetch may have read them before the save. `late` is what the next fetch still needs.
+  public static func merging(
+    _ writes: [(item: GitHubItem, at: Date)], into items: [GitHubItem], fetchStarted started: Date
+  ) -> (items: [GitHubItem], late: [(item: GitHubItem, at: Date)]) {
+    let late = writes.filter { $0.at > started }
+    return (late.reduce(items) { applying($1.item, to: $0) }, late)
+  }
 
   /// `items` with `written` put in place of its older copy, or added. One that isn't open
   /// leaves, because the list only holds open ones.

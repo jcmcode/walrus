@@ -13,9 +13,7 @@ struct GitHubIssueSheet: View {
   @State private var loading = false
   @State private var working = false
   @State private var error: String?
-  /// What was also changed on GitHub. Saving replaces it, so the sheet says so first.
-  @State private var clash: [GitHubIssueEdit.Conflict] = []
-  /// The issue on GitHub that `clash` is about.
+  /// The issue as GitHub last returned it.
   @State private var theirs: GitHubIssueDraft?
   /// The text is an unsent draft from earlier.
   @State private var restored = false
@@ -24,6 +22,13 @@ struct GitHubIssueSheet: View {
 
   private var item: GitHubItem? { request.item }
   private var project: Project { request.project }
+
+  /// What was also changed on GitHub. Saving replaces it, so the sheet says so first.
+  private var clash: [GitHubIssueEdit.Conflict] {
+    guard let theirs else { return [] }
+    var merged = edit
+    return merged.absorb(theirs)
+  }
 
   private var canSend: Bool {
     !working && form != nil && !edit.draft.trimmedTitle.isEmpty && (item == nil || edit.isChanged)
@@ -96,12 +101,14 @@ struct GitHubIssueSheet: View {
     let colors = Dictionary(
       form.labels.compactMap { l in l.color.map { (l.name, $0) } }, uniquingKeysWith: { a, _ in a }
     ).merging(form.latest?.labelColors ?? [:]) { a, _ in a }
-    // What the issue already carries is always offered, even if the lists didn't load.
+    // What is on the issue or picked is always offered, even if the lists didn't load. Each
+    // name once: the pages of a list can overlap.
     func offered(_ listed: [String], _ current: [String]) -> [String] {
-      listed + current.filter { !listed.contains($0) }
+      var seen: Set<String> = []
+      return (listed + current).filter { seen.insert($0).inserted }
     }
-    let labels = offered(form.labels.map(\.name), edit.original.labels).map { (name: $0, color: colors[$0]) }
-    let people = offered(form.people, edit.original.assignees).map { (name: $0, color: String?.none) }
+    let labels = offered(form.labels.map(\.name), edit.original.labels + edit.draft.labels).map { (name: $0, color: colors[$0]) }
+    let people = offered(form.people, edit.original.assignees + edit.draft.assignees).map { (name: $0, color: String?.none) }
     return VStack(alignment: .leading, spacing: 10) {
       GitHubChoiceRow(title: "Labels", noun: "labels", choices: labels, selection: $edit.draft.labels) {
         GitHubLabelChip(name: $0, hex: colors[$0])
@@ -133,7 +140,6 @@ struct GitHubIssueSheet: View {
       ) {
         GitScreenButton(title: "Use GitHub's") {
           if let theirs { edit.useTheirs(theirs) }
-          clash = []
         }
         .help("Drop your \(what) and take the one on GitHub")
       }
@@ -213,12 +219,17 @@ struct GitHubIssueSheet: View {
 
   private func show(_ form: GitHubIssueForm) {
     if let latest = form.latest { compare(with: latest) }
+    if !form.canTriage {
+      // A draft from when this account could. GitHub would drop them without a word.
+      edit.draft.labels = edit.original.labels
+      edit.draft.assignees = edit.original.assignees
+    }
     self.form = form
   }
 
   private func compare(with latest: GitHubItem) {
     let latest = GitHubIssueDraft(latest)
-    clash = edit.absorb(latest)
+    edit.absorb(latest)
     theirs = latest
   }
 

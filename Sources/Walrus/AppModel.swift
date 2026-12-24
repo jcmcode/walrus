@@ -2060,6 +2060,7 @@ final class AppModel {
     githubFetchedLive.remove(project.id)
     githubCache.delete(project.id)
     githubWrites[project.id] = nil
+    if githubIssueEditor?.project.id == project.id { githubIssueEditor = nil }
     githubIssueDrafts.removeAll(project.id)
     if githubProject == project.id { closeGitHub() }
     if gitGraphProject == project.id { closeGitGraph() }
@@ -2708,9 +2709,9 @@ final class AppModel {
             notifyGitHub(c, project: name)
           }
         }
-        let late = githubWrites[id]?.filter { $0.at > started } ?? []
-        githubWrites[id] = late.isEmpty ? nil : late
-        feed.items = late.reduce(items) { GitHubIssues.applying($1.item, to: $0) }
+        let merged = GitHubIssues.merging(githubWrites[id] ?? [], into: items, fetchStarted: started)
+        githubWrites[id] = merged.late.isEmpty ? nil : merged.late
+        feed.items = merged.items
         feed.fetchedAt = Date()
         feed.error = nil
         feed.errorKind = nil
