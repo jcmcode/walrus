@@ -546,9 +546,10 @@ func skillQuitTests(_ t: T) throws {
     let f = try SkillFixture(base)
     try f.add()
     let row = try f.refresh()
-    let work = SkillWork(), release = DispatchSemaphore(value: 0)
-    let store = f.store
-    work.scan { release.wait() }
+    // Each has a signal of its own: under load the scan can start after the change below.
+    let work = SkillWork(), scan = DispatchSemaphore(value: 0), change = DispatchSemaphore(value: 0)
+    let store = f.store, scanned = DispatchSemaphore(value: 0)
+    work.scan { scan.wait(); scanned.signal() }
     work.change { try? store.choose(row, scope: nil) }
     let start = Date()
     t.expect(work.finishChanges(within: 3))
@@ -558,11 +559,12 @@ func skillQuitTests(_ t: T) throws {
     let next = SkillStore(directory: f.store.directory)
     t.expect(try next.refresh(projects: [f.project], threads: [])[f.project.id]?.contains { $0.source == nil } != true)
     t.expect(!f.has(f.repo, copyPath))
-    release.signal()
     // A change that can't finish doesn't hold up quitting.
-    work.change { release.wait() }
+    work.change { change.wait() }
     t.expect(!work.finishChanges(within: 0.05))
-    release.signal()
+    change.signal()
+    scan.signal()
+    t.expect(work.finishChanges(within: 10) && scanned.wait(timeout: .now() + 10) == .success, "something still waits")
   }
   // A scan that began before the change must not undo it.
   try withDirectory("overlap") { base in
