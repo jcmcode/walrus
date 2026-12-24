@@ -180,7 +180,7 @@ final class CodeMapModel {
 
   private func show(_ new: Shown, selecting: CodeMapPlace? = nil) {
     // The same box, under whatever number it has now.
-    let kept = selected.flatMap { scope.nodes.indices.contains($0) ? scope.nodes[$0] : nil }
+    let kept = selectedNode
     shown = new
     revision += 1
     if let selecting {

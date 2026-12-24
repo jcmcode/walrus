@@ -94,7 +94,7 @@ struct GitScreenButton: View {
 
   var body: some View {
     Button(action: action) {
-      Self.face(prominent: prominent, corners: corners, truncates: truncates) {
+      GitButtonFace(prominent: prominent, corners: corners, truncates: truncates) {
         HStack(spacing: 6) {
           if let symbol { Image(systemName: symbol).font(.system(size: 11, weight: .medium)) }
           Text(title).font(Theme.ui(12, prominent ? .semibold : .medium))
@@ -104,42 +104,66 @@ struct GitScreenButton: View {
     }
     .buttonStyle(.plain)
   }
+}
 
-  /// The button's look alone, for a menu's label.
-  static func face(
-    prominent: Bool, corners: Corners = .all, truncates: Bool = false, @ViewBuilder _ content: () -> some View
-  ) -> some View {
-    Face(prominent: prominent, corners: corners, truncates: truncates, content: content())
+/// The button's look alone, also for a menu's label.
+struct GitButtonFace<Content: View>: View {
+  let prominent: Bool
+  var corners = GitScreenButton.Corners.all
+  var truncates = false
+  @ViewBuilder let content: Content
+  @State private var hover = false
+  @Environment(\.isEnabled) private var enabled
+
+  var body: some View {
+    let leading = corners == .trailing ? 0 : Theme.radius
+    let trailing = corners == .leading ? 0 : Theme.radius
+    let shape = UnevenRoundedRectangle(
+      topLeadingRadius: leading, bottomLeadingRadius: leading, bottomTrailingRadius: trailing,
+      topTrailingRadius: trailing)
+    content
+      .lineLimit(1).truncationMode(.middle).fixedSize(horizontal: !truncates, vertical: true)
+      .foregroundStyle(!enabled ? Theme.textFaint : prominent ? Theme.onAccent : Theme.text)
+      .padding(.horizontal, corners == .trailing ? 8 : 11).frame(height: 28)
+      .background(fill, in: shape)
+      .overlay { if !(prominent && enabled) { shape.strokeBorder(Theme.border, lineWidth: 1) } }
+      .contentShape(shape)
+      .onHover { hover = $0 }
   }
 
-  private struct Face<Content: View>: View {
-    let prominent: Bool
-    let corners: Corners
-    let truncates: Bool
-    let content: Content
-    @State private var hover = false
-    @Environment(\.isEnabled) private var enabled
+  private var fill: Color {
+    guard enabled else { return Theme.raised }
+    if prominent { return Theme.accent.opacity(hover ? 0.88 : 1) }
+    return hover ? Theme.selected : Theme.raised
+  }
+}
 
-    var body: some View {
-      let leading = corners == .trailing ? 0 : Theme.radius
-      let trailing = corners == .leading ? 0 : Theme.radius
-      let shape = UnevenRoundedRectangle(
-        topLeadingRadius: leading, bottomLeadingRadius: leading, bottomTrailingRadius: trailing,
-        topTrailingRadius: trailing)
-      content
-        .lineLimit(1).truncationMode(.middle).fixedSize(horizontal: !truncates, vertical: true)
-        .foregroundStyle(!enabled ? Theme.textFaint : prominent ? Theme.onAccent : Theme.text)
-        .padding(.horizontal, corners == .trailing ? 8 : 11).frame(height: 28)
-        .background(fill, in: shape)
-        .overlay { if !(prominent && enabled) { shape.strokeBorder(Theme.border, lineWidth: 1) } }
-        .contentShape(shape)
-        .onHover { hover = $0 }
-    }
+/// Puts a request in a chat for its agent: a button for the one chat, a menu to pick from several.
+struct GitAskAgentButton: View {
+  let title: String
+  /// The help's opening words, such as "Puts the request".
+  let request: String
+  let chats: [ThreadInfo]
+  let ask: (ThreadInfo) -> Void
 
-    private var fill: Color {
-      guard enabled else { return Theme.raised }
-      if prominent { return Theme.accent.opacity(hover ? 0.88 : 1) }
-      return hover ? Theme.selected : Theme.raised
+  var body: some View {
+    if chats.count == 1, let chat = chats.first {
+      GitScreenButton(title: title, symbol: "text.bubble") { ask(chat) }
+        .help("\(request) in “\(chat.title)”. You send it.")
+    } else if !chats.isEmpty {
+      Menu {
+        ForEach(chats) { chat in Button(chat.title) { ask(chat) } }
+      } label: {
+        GitButtonFace(prominent: false) {
+          HStack(spacing: 6) {
+            Image(systemName: "text.bubble").font(.system(size: 11, weight: .medium))
+            Text(title).font(Theme.ui(12, .medium))
+            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+          }
+        }
+      }
+      .menuStyle(.button).buttonStyle(.plain).fixedSize()
+      .help("\(request) in the chat you pick. You send it.")
     }
   }
 }

@@ -209,24 +209,7 @@ struct GitUnfinishedBar: View {
       text: operation.name.prefix(1).uppercased() + operation.name.dropFirst() + " in progress · " + state,
       detail: count == 0 ? nil : operation.conflicts.formatted(.list(type: .and))
     ) {
-      if chats.count == 1, let chat = chats.first {
-        GitScreenButton(title: "Ask Agent", symbol: "text.bubble") { ask(chat) }
-          .help("Puts a request to finish it in “\(chat.title)”. You send it.")
-      } else if !chats.isEmpty {
-        Menu {
-          ForEach(chats) { chat in Button(chat.title) { ask(chat) } }
-        } label: {
-          GitScreenButton.face(prominent: false) {
-            HStack(spacing: 6) {
-              Image(systemName: "text.bubble").font(.system(size: 11, weight: .medium))
-              Text("Ask Agent").font(Theme.ui(12, .medium))
-              Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-            }
-          }
-        }
-        .menuStyle(.button).buttonStyle(.plain).fixedSize()
-        .help("Puts a request to finish it in the chat you pick. You send it.")
-      }
+      GitAskAgentButton(title: "Ask Agent", request: "Puts a request to finish it", chats: chats, ask: ask)
       GitScreenButton(title: "Open in Terminal", symbol: "terminal", action: openTerminal)
     }
   }

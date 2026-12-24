@@ -49,16 +49,14 @@ struct GitGraphPainter {
   let ghosts: Set<Int>
   let ghostColor: Color
 
-  @MainActor init(
-    graph: GitGraphData, rowHeight: CGFloat = GitGraphStyle.rowHeight, ghosts: Set<Int> = [], background: Color? = nil
-  ) {
+  @MainActor init(graph: GitGraphData, rowHeight: CGFloat = GitGraphStyle.rowHeight, ghosts: Set<Int> = []) {
     self.graph = graph
     self.ghosts = ghosts
     rowH = rowHeight
     ghostColor = Theme.textMuted
     spacing = GitGraphStyle.laneSpacing(for: graph.laneCount)
     height = CGFloat(graph.nodes.count) * rowHeight
-    bgColor = background ?? Theme.bg
+    bgColor = Theme.bg
     selectedBgColor = Theme.selected
     selectedRingColor = Theme.accent
     palette = (0...6).map { GitGraphStyle.laneColor($0) }
@@ -236,14 +234,14 @@ struct GitGraphCanvas: View {
   var body: some View {
     let width = GitGraphStyle.railWidth(for: graph.laneCount)
     let height = max(CGFloat(graph.nodes.count) * GitGraphStyle.rowHeight, 1)
-    let selected = selectedHash.flatMap { hash in graph.nodes.first { $0.commit.hash == hash } }
+    let selected = selectedHash.flatMap(graph.node)
 
     ZStack(alignment: .topLeading) {
-      GitGraphStaticLayer(graph: graph, showRemotes: showRemotes, themeKey: Self.themeKey).equatable()
+      GitGraphLayer(graph: graph, content: .all(showRemotes: showRemotes), themeKey: Self.themeKey).equatable()
         .opacity(selected == nil || graph.laneCount == 1 ? 1 : 0.42)
       if let selected {
-        GitGraphLineLayer(graph: graph, line: selected.colorIndex, themeKey: Self.themeKey).equatable()
-        GitGraphSelectionLayer(graph: graph, node: selected, themeKey: Self.themeKey).equatable()
+        GitGraphLayer(graph: graph, content: .line(selected.colorIndex), themeKey: Self.themeKey).equatable()
+        GitGraphLayer(graph: graph, content: .selection(selected), themeKey: Self.themeKey).equatable()
       }
     }
     .frame(width: width, height: height)
@@ -253,48 +251,36 @@ struct GitGraphCanvas: View {
   }
 }
 
-/// Every edge and every node, unselected. Equatable so a selection change in the parent never
-/// re-runs the draw closure.
-private struct GitGraphStaticLayer: View, Equatable {
+/// One layer of the drawing. Equatable, so a selection change in the parent never re-runs the
+/// draw closure of a layer that stays the same.
+private struct GitGraphLayer: View, Equatable {
+  enum Content: Equatable {
+    /// Every edge and every node, unselected.
+    case all(showRemotes: Bool)
+    /// One line at full strength, which stepping along it or moving the pointer down it doesn't
+    /// draw again.
+    case line(Int)
+    /// The selected node alone (halo and selected-row background), over its line.
+    case selection(GitGraphNode)
+  }
+
   let graph: GitGraphData
-  let showRemotes: Bool
+  let content: Content
   let themeKey: Int
 
   var body: some View {
     let painter = GitGraphPainter(graph: graph)
     Canvas { ctx, _ in
-      painter.drawGuides(showRemotes: showRemotes, ctx)
-      painter.drawEdges(graph.edges, ctx)
-      for node in graph.nodes { painter.drawNode(node, selected: false, ctx) }
+      switch content {
+      case .all(let showRemotes):
+        painter.drawGuides(showRemotes: showRemotes, ctx)
+        painter.drawEdges(graph.edges, ctx)
+        for node in graph.nodes { painter.drawNode(node, selected: false, ctx) }
+      case .line(let line): painter.drawLine(line, ctx)
+      case .selection(let node): painter.drawNode(node, selected: true, ctx)
+      }
     }
     .frame(width: GitGraphStyle.railWidth(for: graph.laneCount), height: max(painter.height, 1))
-  }
-}
-
-/// One line at full strength. Equatable, so stepping along a line or moving the pointer down it
-/// doesn't draw it again.
-private struct GitGraphLineLayer: View, Equatable {
-  let graph: GitGraphData
-  let line: Int
-  let themeKey: Int
-
-  var body: some View {
-    let painter = GitGraphPainter(graph: graph)
-    Canvas { ctx, _ in painter.drawLine(line, ctx) }
-      .frame(width: GitGraphStyle.railWidth(for: graph.laneCount), height: max(painter.height, 1))
-  }
-}
-
-/// The selected node alone (halo and selected-row background), over its line.
-private struct GitGraphSelectionLayer: View, Equatable {
-  let graph: GitGraphData
-  let node: GitGraphNode
-  let themeKey: Int
-
-  var body: some View {
-    let painter = GitGraphPainter(graph: graph)
-    Canvas { ctx, _ in painter.drawNode(node, selected: true, ctx) }
-      .frame(width: GitGraphStyle.railWidth(for: graph.laneCount), height: max(painter.height, 1))
   }
 }
 
@@ -333,10 +319,10 @@ struct GitGraphRailHover: View {
       if let spot, graph.nodes.indices.contains(spot.row) {
         let painter = GitGraphPainter(graph: graph)
         Group {
-          GitGraphLineLayer(graph: graph, line: spot.line, themeKey: GitGraphCanvas.themeKey).equatable()
+          GitGraphLayer(graph: graph, content: .line(spot.line), themeKey: GitGraphCanvas.themeKey).equatable()
           // Again on top, or the line would paint over its halo.
           if let selected {
-            GitGraphSelectionLayer(graph: graph, node: selected, themeKey: GitGraphCanvas.themeKey).equatable()
+            GitGraphLayer(graph: graph, content: .selection(selected), themeKey: GitGraphCanvas.themeKey).equatable()
           }
         }
         .allowsHitTesting(false)

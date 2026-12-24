@@ -526,12 +526,12 @@ final class DiffModel {
   /// every action then shows what is really there.
   func applyHunk(at index: Int, _ action: HunkAction) {
     guard let c = selected, let d = diff, let h = d.hunk(at: index) else { return }
-    let allowed: [HunkAction]
-    switch hunkOps(c, d) {
-    case .unstaged: allowed = [.stage, .discard]
-    case .staged: allowed = [.unstage]
-    case .none: allowed = []
-    }
+    let allowed: [HunkAction] =
+      switch hunkOps(c, d) {
+      case .unstaged: [.stage, .discard]
+      case .staged: [.unstage]
+      case .none: []
+      }
     guard allowed.contains(action), Git.hunkPatch(d.raw, hunk: h.ordinal) != nil else {
       error = "This hunk can't be changed on its own. Use the file's Stage, Unstage or Discard instead."
       return
@@ -549,14 +549,14 @@ final class DiffModel {
     mutate { Git.applyHunk($0, path: hunk.path, shown: hunk.shown, hunk: hunk.ordinal, action: .discard) }
   }
 
-  func commit(stageAllIfNone: Bool = false) {
+  func commit() {
     let msg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !msg.isEmpty, !committing, !locked, loaded else { return }
     let cwd = cwd
     let seen = status
     committing = true
     Task {
-      let res = await Task.detached { Git.commit(cwd, message: msg, reviewed: seen, stageAllIfNone: stageAllIfNone) }.value
+      let res = await Task.detached { Git.commit(cwd, message: msg, reviewed: seen, stageAllIfNone: true) }.value
       committing = false
       switch res {
       case .success:
@@ -876,7 +876,7 @@ private struct CommitBar: View {
           .lineLimit(1...3)
           .onKeyPress(keys: [.return], phases: .down) { press in
             if press.modifiers.contains(.command), canCommit {
-              model.commit(stageAllIfNone: true)
+              model.commit()
               return .handled
             }
             return .ignored
@@ -900,7 +900,7 @@ private struct CommitBar: View {
         }
         Spacer()
         Button {
-          model.commit(stageAllIfNone: true)
+          model.commit()
         } label: {
           HStack(spacing: 5) {
             Text(buttonTitle).font(Theme.ui(11, .semibold))
@@ -1044,7 +1044,7 @@ private struct FileRow: View {
     HStack(spacing: 6) {
       Text(String(change.status))
         .font(Theme.mono(10.5, .bold))
-        .foregroundStyle(statusColor(change.status))
+        .foregroundStyle(gitStatusColor(change.status))
         .frame(width: 14)
       Text(name)
         .font(Theme.ui(12, selected ? .medium : .regular))
@@ -1060,11 +1060,7 @@ private struct FileRow: View {
       if hover {
         rowButtons
       } else if let stat, stat[0] + stat[1] > 0 {
-        HStack(spacing: 4) {
-          if stat[0] > 0 { Text("+\(stat[0])").foregroundStyle(Theme.green) }
-          if stat[1] > 0 { Text("-\(stat[1])").foregroundStyle(Theme.red) }
-        }
-        .font(Theme.mono(10.5))
+        addedRemoved(stat[0], stat[1])
       }
     }
     .padding(.horizontal, 8)
@@ -1113,17 +1109,17 @@ private struct FileRow: View {
         .buttonStyle(.plain)
         .help("Mention @\(change.path) in chat")
       }
-      if readOnly || model.locked {
-        EmptyView()
-      } else if change.area == .staged {
-        icon("minus.circle", "Unstage", Theme.textDim) { model.unstage(change) }
-      } else {
-        icon("plus.circle", "Stage", Theme.green) { model.stage(change) }
-        icon(
-          "arrow.uturn.backward.circle",
-          change.area == .untracked ? "Delete file…" : "Discard…", Theme.red
-        ) {
-          model.pendingDiscard = change
+      if !readOnly && !model.locked {
+        if change.area == .staged {
+          icon("minus.circle", "Unstage", Theme.textDim) { model.unstage(change) }
+        } else {
+          icon("plus.circle", "Stage", Theme.green) { model.stage(change) }
+          icon(
+            "arrow.uturn.backward.circle",
+            change.area == .untracked ? "Delete file…" : "Discard…", Theme.red
+          ) {
+            model.pendingDiscard = change
+          }
         }
       }
       icon("square.and.pencil", "Open in editor", Theme.textMuted) {
@@ -1138,16 +1134,26 @@ private struct FileRow: View {
     }
     .buttonStyle(.plain).help(help)
   }
+}
 
-  private func statusColor(_ c: Character) -> Color {
-    switch c {
-    case "A", "?": Theme.green
-    case "D": Theme.red
-    case "R", "C": Theme.purple
-    case "U": Theme.amber
-    default: Theme.blue
-    }
+/// The color of a file's status letter, here and in a commit's file list.
+@MainActor func gitStatusColor(_ code: Character) -> Color {
+  switch code {
+  case "A", "?": Theme.green
+  case "D": Theme.red
+  case "R", "C": Theme.purple
+  case "U": Theme.amber
+  default: Theme.blue
   }
+}
+
+/// "+12 -3" for a file or its diff, leaving out a zero.
+@MainActor private func addedRemoved(_ added: Int, _ removed: Int) -> some View {
+  HStack(spacing: 4) {
+    if added > 0 { Text("+\(added)").foregroundStyle(Theme.green) }
+    if removed > 0 { Text("-\(removed)").foregroundStyle(Theme.red) }
+  }
+  .font(Theme.mono(10.5))
 }
 
 // MARK: - Diff viewer
@@ -1276,13 +1282,7 @@ private struct DiffViewer: View {
         .font(Theme.mono(11))
         .foregroundStyle(Theme.text)
         .lineLimit(1).truncationMode(.head)
-      if let d = model.diff, d.added + d.removed > 0 {
-        HStack(spacing: 4) {
-          if d.added > 0 { Text("+\(d.added)").foregroundStyle(Theme.green) }
-          if d.removed > 0 { Text("-\(d.removed)").foregroundStyle(Theme.red) }
-        }
-        .font(Theme.mono(10.5))
-      }
+      if let d = model.diff, d.added + d.removed > 0 { addedRemoved(d.added, d.removed) }
       Spacer(minLength: 4)
       if model.mode == .workingTree {
         Button {

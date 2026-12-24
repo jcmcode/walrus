@@ -219,15 +219,13 @@ struct GitOperationSheet: View {
       let more = around.chats.count - names.count
       let list = (names + (more > 0 ? ["\(more) more"] : [])).formatted(.list(type: .and))
       extra.append(.init(
-        id: "chats", label: "Chats", text: "\(list) \(around.chats.count == 1 ? "works" : "work") in this folder.",
-        important: false))
+        id: "chats", label: "Chats", text: "\(list) \(around.chats.count == 1 ? "works" : "work") in this folder."))
     }
     if let note = around.note {
-      extra.append(.init(id: "note", label: "Chat", text: note, important: false))
+      extra.append(.init(id: "note", label: "Chat", text: note))
     }
     if !around.unsaved.isEmpty {
-      extra.append(.init(
-        id: "unsaved", label: "Saves first", text: around.unsaved.formatted(.list(type: .and)), important: false))
+      extra.append(.init(id: "unsaved", label: "Saves first", text: around.unsaved.formatted(.list(type: .and))))
     }
     let index = plan.consequences.firstIndex { $0.topic == .files }.map { $0 + 1 } ?? rows.count
     rows.insert(contentsOf: extra, at: index)
@@ -287,23 +285,8 @@ struct GitOperationSheet: View {
         }
         if count > 6 { Text("and \(count - 6) more").font(Theme.ui(11)).foregroundStyle(Theme.textMuted) }
       }
-      if around.resolvers.count == 1, let chat = around.resolvers.first {
-        GitScreenButton(title: "Ask Agent to Resolve", symbol: "text.bubble") { ask(chat, plan) }
-          .help("Puts the request in “\(chat.title)”. You send it.")
-      } else if !around.resolvers.isEmpty {
-        Menu {
-          ForEach(around.resolvers) { chat in Button(chat.title) { ask(chat, plan) } }
-        } label: {
-          GitScreenButton.face(prominent: false) {
-            HStack(spacing: 6) {
-              Image(systemName: "text.bubble").font(.system(size: 11, weight: .medium))
-              Text("Ask Agent to Resolve").font(Theme.ui(12, .medium))
-              Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-            }
-          }
-        }
-        .menuStyle(.button).buttonStyle(.plain).fixedSize()
-        .help("Puts the request in the chat you pick. You send it.")
+      GitAskAgentButton(title: "Ask Agent to Resolve", request: "Puts the request", chats: around.resolvers) {
+        ask($0, plan)
       }
     }
   }
@@ -449,7 +432,7 @@ private struct GitConsequences: View {
     let id: String
     let label: String
     let text: String
-    let important: Bool
+    var important = false
   }
   let rows: [Row]
 
