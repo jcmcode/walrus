@@ -357,6 +357,11 @@ func removalTestWorker(_ args: [String]) -> Never {
     for line in Git.recoverWorktreeRemovals() { print(line) }
     exit(0)
   }
+  if args[2] == "aside" {
+    Git.asideCheckpoint = { _, _ in kill(getpid(), SIGKILL) }
+    print(Git.recoverWorktreeRemovals())
+    exit(3)
+  }
   if args[2].hasPrefix("recreate-") {
     Git.recreateCheckpoint = { reached in
       if args[2] == "recreate-" + reached.rawValue { kill(getpid(), SIGKILL) }

@@ -51,8 +51,10 @@ import WalrusCore
     model.worktreeChanges.pending = [Git.RemovalNotice(project: project.path, path: project.path + ".worktrees/topic",
       message: "Move the other folder aside, then choose Try Again.", reveal: project.path + ".worktrees"),
       Git.RemovalNotice(project: project.path, path: project.path + ".worktrees/deleted",
-        message: "If it is gone for good, choose Dismiss.", reveal: project.path, record: "synthetic")]
-    renderer.shot("worktrees-recovery", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 520)) { sidebar(false) }
+        message: "If it is gone for good, choose Dismiss.", reveal: project.path, record: "synthetic"),
+      Git.RemovalNotice(project: project.path, path: project.path + ".worktrees/on-a-disk",
+        message: "Check that the right disk is connected.", reveal: project.path + "-disk", record: "synthetic", diskMissing: true)]
+    renderer.shot("worktrees-recovery", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 560)) { sidebar(false) }
     model.worktreeChanges.pending = []
     var facts = MergePlan.Facts(worktree: rows[2].id, mainRepo: project.path)
     facts.branch = rows[2].name

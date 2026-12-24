@@ -316,7 +316,7 @@ extension Git {
   }
 
   /// Checked out somewhere, or about to be written by an operation. Unreadable counts as yes.
-  private static func isInUse(_ branch: String, repo: String) -> Bool {
+  static func isInUse(_ branch: String, repo: String) -> Bool {
     let checkouts = worktrees(repo)
     return checkouts.isEmpty || checkouts.contains { $0.branch?.caseInsensitiveCompare(branch) == .orderedSame }
       || isReservedByOperation(branch, repo: repo)

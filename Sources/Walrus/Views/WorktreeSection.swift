@@ -93,7 +93,9 @@ struct WorktreeSection: View {
               .foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
             HStack(spacing: 10) {
               Button("Try Again") { model.retryWorktreeRecovery() }.disabled(model.worktreeChanges.recovering)
-              if notice.canDismiss {
+              if notice.diskMissing {
+                Button("Disk Gone?") { model.giveUpOnDisk(notice) }.disabled(model.worktreeChanges.recovering)
+              } else if notice.canDismiss {
                 // The checkout is gone, so there is no folder to show.
                 Button("Dismiss") { model.dismissWorktreeRecovery(notice) }.disabled(model.worktreeChanges.recovering)
               } else if let item = notice.reveal {

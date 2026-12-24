@@ -80,14 +80,27 @@ extension AppModel {
   }
 
   /// The folder is gone and only its record keeps asking. Files are never touched here.
-  func dismissWorktreeRecovery(_ notice: Git.RemovalNotice) {
+  func dismissWorktreeRecovery(_ notice: Git.RemovalNotice, givingUpDisk: Bool = false) {
     guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
     Task {
-      let result = await Task.detached(priority: .utility) { Git.dismissRemoval(notice) }.value
+      let result = await Task.detached(priority: .utility) { Git.dismissRemoval(notice, givingUpDisk: givingUpDisk) }.value
       if case .failure(let error) = result {
         postNotification(AppNotification(kind: .error, title: "Couldn’t dismiss the removal", body: error.message))
       }
       retryWorktreeRecovery()
+    }
+  }
+
+  /// Connecting the disk is the normal way on, so this one asks first.
+  func giveUpOnDisk(_ notice: Git.RemovalNotice) {
+    guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
+    Task {
+      let alert = NSAlert()
+      alert.messageText = "Is the disk with “\((notice.path as NSString).lastPathComponent)” gone for good?"
+      alert.informativeText = "If it is only disconnected, cancel, connect it and choose Try Again. If it was erased, replaced or lost, "
+        + "Walrus can stop asking. No files are changed. If the disk does come back, so does this removal.\n\n" + notice.path
+      guard await confirmCleanup(alert, button: "Stop Asking") else { return }
+      dismissWorktreeRecovery(notice, givingUpDisk: true)
     }
   }
 
@@ -667,6 +680,8 @@ extension AppModel {
         if info.restoreFailed, info.recoveryBranch == nil, let commit = info.savedCommit {
           notes.append("Files there changed since, so the saved changes were not put back. They are in commit \(commit).")
         }
+        if let lock = info.leftoverLock { notes.append(Git.lockMessage(lock)) }
+        if !info.keptFolders.isEmpty { notes.append(Git.keptMessage(info.keptFolders)) }
         if let error = info.hookError { notes.append("The repository’s post-checkout hook failed: \(error)") }
         if !info.earlierBranches.isEmpty {
           notes.append("Changes saved before that were never put back. They are on \(info.earlierBranches.joined(separator: ", ")).")
