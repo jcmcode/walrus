@@ -265,6 +265,7 @@ final class AppModel {
   var selection: UUID? {
     get { workspace.active }
     set {
+      if let newValue { TranscriptCommands.shared.userActed(goingTo: newValue) }
       if newValue != nil { leaveBoards() }  // Picking a session returns to the workspace.
       guard let id = newValue, let projectID = paneProject(id),
         projects.contains(where: { $0.id == projectID })
@@ -306,7 +307,8 @@ final class AppModel {
   func focusComposer(_ id: UUID) {
     guard !codeHidesPanes else { return }  // see `revealPanes`
     releaseMarkdownFocus()
-    // A message being opened here leaves the keyboard to its find bar.
+    TranscriptCommands.shared.userActed(goingTo: id)
+    // Still claimed: this is a message being opened, which leaves the keyboard to its find bar.
     guard !TranscriptCommands.shared.claimsKeyboard(id) else { return }
     composerFocus = ComposerFocusRequest(thread: id)
   }
@@ -1469,6 +1471,7 @@ final class AppModel {
 
   /// A click inside a visible pane makes it active without moving keyboard focus.
   func activatePane(_ id: UUID) {
+    TranscriptCommands.shared.userActed(goingTo: id)
     guard workspace.active != id, workspace.threadIDs.contains(id) else { return }
     githubProject = nil
     newChatProject = nil
@@ -1514,6 +1517,7 @@ final class AppModel {
     guard !codeHidesPanes else { return }  // see `revealPanes`
     // The keyboard leaves the markdown panel, so its ⌘S / ⇧⌘P / Esc must stop winning.
     releaseMarkdownFocus()
+    TranscriptCommands.shared.userActed(goingTo: id)
     if let thread = threadInfo(for: id) {
       guard !TranscriptCommands.shared.claimsKeyboard(id) else { return }
       if let session = existingSession(id), OpenInTerminal.isTerminalUI(session) {

@@ -190,6 +190,7 @@ enum OpenInTerminal {
   }
 
   static func setTerminalUI(_ on: Bool, session: ThreadSession, model: AppModel) {
+    TranscriptCommands.shared.userActed(goingTo: session.thread.id)
     if on { open(session: session, model: model) } else { resumeHere(session: session, model: model) }
   }
 

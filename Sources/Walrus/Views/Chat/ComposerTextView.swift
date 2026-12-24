@@ -322,6 +322,11 @@ final class ComposerNSTextView: NSTextView {
   /// terminal (`WalrusTerminalView`): otherwise the keyboard stayed wherever it was before.
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { isEditable }
 
+  override func mouseDown(with event: NSEvent) {
+    TranscriptCommands.shared.userActed()
+    super.mouseDown(with: event)
+  }
+
   override func becomeFirstResponder() -> Bool {
     let ok = super.becomeFirstResponder()
     if ok { coordinator?.syncFocus(self) }

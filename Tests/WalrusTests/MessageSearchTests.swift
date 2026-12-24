@@ -457,20 +457,49 @@ func messageSearchScrubTests(_ t: T) throws {
     try db.run("SELECT block FROM folded_data") { if $0.data(0).range(of: marks[0]) != nil { left += 1 } }
     t.expect(left > 0, "the check can't see what FTS5 leaves")
 
-    // Another copy of the app is reading: nothing is half done, and the next pass finishes it.
+    // Another copy of the app is reading. Searches here go on meanwhile, though a pass is
+    // waiting for it; nothing is half done, and the next pass finishes it.
     let reader = try SQLiteFile(library.url.path)
     try reader.run("BEGIN")
     try reader.run("SELECT count(*) FROM message")
-    do {
-      try library.sync(others)
-      t.fail("deleted under a reader")
-    } catch {}
+    nonisolated(unsafe) var refused = false
+    let waited = DispatchSemaphore(value: 0)
+    let everyID = Set(others.map(\.id))
+    DispatchQueue.global().async {
+      do { try library.index.sync(library.store.threadsDir, chats: everyID) } catch { refused = true }
+      waited.signal()
+    }
+    Thread.sleep(forTimeInterval: 0.3)
+    var slowest = 0.0
+    for _ in 0..<20 {
+      let start = ProcessInfo.processInfo.systemUptime
+      t.eq(library.index.matchCount("ordinary words"), 1800)
+      slowest = max(slowest, ProcessInfo.processInfo.systemUptime - start)
+    }
+    t.expect(slowest < 1, "a search waited \(slowest) s")
+    waited.wait()
+    t.expect(refused, "deleted under a reader")
     try reader.run("COMMIT")
     // One edited before it is deleted, so older versions of its rows are about too.
     library.save(second, [said("1", "shorter 龘")])
     try library.sync(everyone)
 
     t.eq(try library.sync(others), 2)
+    // Gone for searches at once. Its traces are cleaned up after, by whoever gets to it: here
+    // the app has quit in between, and another copy is reading at first.
+    t.eq(library.index.matchCount("password"), 0)
+    t.expect(try inTables() > 0)
+    try reader.run("BEGIN")
+    try reader.run("SELECT count(*) FROM message")
+    let later = MessageIndex(library.url)
+    t.expect(later.needsCleaning())
+    let start = ProcessInfo.processInfo.systemUptime
+    t.expect(try !later.clean(), "cleaned under a reader")
+    t.expect(ProcessInfo.processInfo.systemUptime - start < 2, "waited for the reader")
+    try reader.run("COMMIT")
+    t.expect(later.needsCleaning())
+    t.expect(try later.clean())
+    t.expect(!later.needsCleaning())
     t.eq(try inTables(), 0)
     for mark in marks { t.expect(try !inFiles(mark), "text left behind") }
     for thread in [secret, second] { t.expect(try !inFiles(Data(thread.id.uuidString.utf8)), "its id is left") }
@@ -478,6 +507,13 @@ func messageSearchScrubTests(_ t: T) throws {
     // The rest is as it was, without reading any of it again.
     t.eq(library.index.matchCount("ordinary words"), 1800)
     t.eq(try library.sync(others), 0)
+
+    // A chat nothing was said in leaves nothing to clean, so the file isn't written again.
+    let silent = chat("silent")
+    library.save(silent, [ChatItem(id: "tool", kind: .tool, tool: ToolInfo(id: "tool", title: "Read", status: "completed"))])
+    t.eq(try library.sync(others + [silent]), 1)
+    t.eq(try library.sync(others), 1)
+    t.expect(!library.index.needsCleaning())
   }
 }
 
@@ -504,6 +540,30 @@ func messageSearchStoreTests(_ t: T) throws {
     }
     t.expect(spin(20) { reader.matchCount("turnips") == 58 * 40 }, "\(reader.matchCount("turnips"))")
     t.eq(reader.matchCount(gone.id.uuidString.lowercased()), 0)
+    MainActor.assumeIsolated { store.refresh(library.store.threadsDir, chats: Set(chats.dropFirst(2).map(\.id))) }
+  }
+  // Deleted one after another: cleaned up once, soon after the last.
+  try withDirectory("message-group") { dir in
+    let library = Library(dir)
+    let chats = (0..<12).map { chat("chat \($0)") }
+    for thread in chats { library.save(thread, [said("m", "turnips 龘 \(thread.id)")]) }
+    try library.sync(chats)
+    let store = MainActor.assumeIsolated {
+      MessageSearchStore(url: library.url, cleaning: (.milliseconds(600), .seconds(10)))
+    }
+    func traces() -> Bool { (try? Data(contentsOf: library.url).range(of: Data("龘".utf8))) != nil }
+    var cleanups = 0
+    for n in 1...8 {
+      MainActor.assumeIsolated { store.refresh(library.store.threadsDir, chats: Set(chats.dropFirst(n).map(\.id))) }
+      t.expect(spin(5) { MessageIndex(library.url).matchCount("turnips") == 12 - n })
+      if !MessageIndex(library.url).needsCleaning() { cleanups += 1 }
+    }
+    t.eq(cleanups, 0)
+    t.expect(spin(8) { !MessageIndex(library.url).needsCleaning() }, "never cleaned up")
+    // The other four still have the mark; without them nothing does.
+    t.expect(traces())
+    MainActor.assumeIsolated { store.refresh(library.store.threadsDir, chats: []) }
+    t.expect(spin(8) { !traces() }, "traces left")
   }
   // Two copies of the app starting with no index: neither empties the other's.
   for round in 0..<12 {
@@ -544,6 +604,23 @@ func messageSearchPaletteTests(_ t: T) throws {
     ("log", "Allow big files"), ("err", "Tweak the header for retina"), ("set", "Use the right theme"),
     ("fix", "Forward index"), ("retry", "Restart the tray"), ("newch", "Never watch"),
   ] { t.expect(!names(query, title), "\(query) → \(title)") }
+  // Words cut short, on their own and in a row.
+  for (query, title) in [
+    ("trm", "Show Terminal Drawer"), ("wrk", "Remove Worktree…"), ("wrk", "Recreate Worktree"),
+    ("msg", "Insert Terminal Output into Message"), ("msg", "MessageSearch.swift"), ("cfg", "config.json"),
+    ("cfg", "Sources/WalrusConfig.swift"), ("cfg", "Reload Terminal Config"), ("idx", "MessageIndex.swift"),
+    ("cmd", "CommandPalette.swift"), ("cmdpal", "CommandPalette.swift"), ("newtrm", "New Terminal"),
+    ("stgs", "Open Settings"), ("prj", "Switch to project walrus"),
+  ] { t.expect(names(query, title), "\(query) → \(title)") }
+  for (query, title) in [
+    ("log", "A longer lead"), ("set", "Keep the secret"), ("fix", "Flexible index"), ("trm", "Tweak the retry timer"),
+    ("cfg", "Cut figures"),
+  ] { t.expect(!names(query, title), "\(query) → \(title)") }
+  // Files named by the query are found behind any number that only have its letters.
+  let config = "Sources/App/Some/Deep/Folder/WalrusConfig.swift"
+  let many = (0..<120).map { "ac/bf/dg\($0)" } + [config]
+  t.expect(!FileIndex.matches(many, query: "cfg", limit: 8).contains { $0.path == config })
+  t.eq(PaletteFilter.files(in: many, query: "cfg", limit: 8).map(\.path), [config])
   t.expect(names("lg", "Allow big files"))  // two letters match as they always have
 
   // Rows stay put while the same search is repeated, and while the next one runs.
@@ -558,8 +635,9 @@ func messageSearchPaletteTests(_ t: T) throws {
   var results = MessageResults()
   results.take(hits([(0, "one lantern"), (1, "two lanterns")], "lantern"), for: "lantern")
   results.take(hits([(2, "new lantern"), (1, "two lanterns, lit")], "lantern"), for: "lantern")
-  t.eq(results.shown(for: "lantern").map(\.chat.id), [ids[0], ids[1], ids[2]])
-  t.eq(results.shown(for: "lantern")[1].snippet, "two lanterns, lit")
+  // The first one is gone (deleted, or edited): so is its row. The other stays above the new one.
+  t.eq(results.shown(for: "lantern").map(\.chat.id), [ids[1], ids[2]])
+  t.eq(results.shown(for: "lantern")[0].snippet, "two lanterns, lit")
   t.eq(results.shown(for: "lanterns").map(\.chat.id), [ids[1]])
   t.eq(results.shown(for: nil), [])
   results.take(hits([(3, "a lamp")], "lamp"), for: "lamp")
@@ -718,8 +796,7 @@ func messageSearchMeasure(_ t: T) throws {
         index.matchCount(query), times[10], times[19]))
     }
     let one = ids[0]
-    print(String(format: "measure: delete one chat and clean the file %.0f ms", try ms {
-      try index.sync(source, chats: Set(ids).subtracting([one]))
-    }))
+    print(String(format: "measure: delete one chat %.0f ms", try ms { try index.sync(source, chats: Set(ids).subtracting([one])) }))
+    print(String(format: "measure: clean the file of it %.0f ms", try ms { try index.clean() }))
   }
 }

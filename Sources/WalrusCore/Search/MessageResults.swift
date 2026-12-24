@@ -14,8 +14,8 @@ package struct MessageResults: Equatable, Sendable {
     return query == current ? hits : hits.compactMap { $0.matching(current) }
   }
 
-  /// Results of a search. One repeated because the index caught up leaves the rows already
-  /// shown where they are: the user may be about to press Return on one.
+  /// Results of a search. One repeated because the index caught up leaves the rows that still
+  /// match where they are: the user may be about to press Return on one.
   package mutating func take(_ found: [MessageSearch.Hit], for query: String, limit: Int = 8) {
     guard query == self.query else {
       self.query = query
@@ -24,6 +24,6 @@ package struct MessageResults: Equatable, Sendable {
     }
     let fresh = Dictionary(found.map { ($0.chat.id, $0) }, uniquingKeysWith: { first, _ in first })
     let shown = Set(hits.map(\.chat.id))
-    hits = Array((hits.map { fresh[$0.chat.id] ?? $0 } + found.filter { !shown.contains($0.chat.id) }).prefix(limit))
+    hits = Array((hits.compactMap { fresh[$0.chat.id] } + found.filter { !shown.contains($0.chat.id) }).prefix(limit))
   }
 }

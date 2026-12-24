@@ -56,6 +56,8 @@ struct CommandPalette: View {
   @State private var notes: [ScratchNotes.Note] = []
   /// Snapshots open the palette on this, since nothing can type in them.
   static var previewQuery = ""
+  /// Every height the footer has had, for a check that it never wraps.
+  static var footerHeights: Set<CGFloat> = []
 
   var body: some View {
     PaletteSearch(base: baseItems())
@@ -101,7 +103,7 @@ private struct PaletteSearch: View {
   private var fileSearch: FileSearch? {
     let q = query.trimmingCharacters(in: .whitespaces)
     guard !q.isEmpty, let cwd = model.selectedThread?.cwd else { return nil }
-    return FileSearch(cwd: cwd, paths: model.fileIndex[cwd] ?? [], query: q, limit: 8)
+    return FileSearch(cwd: cwd, paths: model.fileIndex[cwd] ?? [], query: q, limit: 8, named: !base.isEmpty)
   }
 
   private var items: [PaletteItem] {
@@ -146,7 +148,6 @@ private struct PaletteSearch: View {
         ))
       }
     }
-    if !base.isEmpty { scored.removeAll { $0.0.category == "Files" && !isNamed($0.0) } }
     // An empty file list because git failed is not "no match": say so, last.
     if scored.isEmpty, let cwd = model.selectedThread?.cwd, let failure = model.fileIndexErrors[cwd] {
       scored.append((
@@ -309,12 +310,14 @@ private struct PalettePanel: View {
             .buttonStyle(.plain)
             .help("Show the messages found")
           } else if model.selectedThread != nil {
-            Text("Type to search files, threads, messages & actions")
+            Text("Search files, threads, messages & actions")
               .font(Theme.mono(10))
               .foregroundStyle(Theme.textFaint)
+              .lineLimit(1)
           }
         }
         .padding(.horizontal, 12).padding(.vertical, 7)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { CommandPalette.footerHeights.insert($0.rounded()) }
         .background(Theme.sidebar)
       }
       .frame(width: 580)

@@ -25,7 +25,32 @@ final class TranscriptCommands {
   /// The chats that must leave the keyboard alone while a message is being opened: its own, and
   /// the one a subagent's sheet comes up over. Until the find field has it, Return would
   /// otherwise go to a composer and send what was left there.
+  ///
+  /// It is only against what opening the message itself sets off (the pane it selects, the
+  /// composers that appear). Whatever the user does next ends it.
   private var claim: (chats: Set<UUID>, made: TimeInterval)?
+  private var opening = false
+
+  /// Runs `body`, whose selections and focus requests are the message's and not the user's.
+  func opening(_ body: () -> Void) {
+    opening = true
+    body()
+    opening = false
+  }
+
+  /// The user selected a chat, clicked a composer or a pane, closed the sheet or left the
+  /// Terminal UI. `thread` is the chat they went to, if they did: a message still waiting to
+  /// be shown in another one is forgotten.
+  func userActed(goingTo thread: UUID? = nil) {
+    guard !opening else { return }
+    guard let claim else { return }
+    if let thread, !claim.chats.contains(thread) { request = nil }
+    self.claim = nil
+    // A bar on its way up shows the match, but no longer takes the keyboard.
+    for chat in claim.chats {
+      for entry in controllers[chat] ?? [] { entry.controller?.find.takesKeyboard = false }
+    }
+  }
 
   func claimsKeyboard(_ thread: UUID) -> Bool {
     guard let claim, claim.chats.contains(thread) else { return false }
@@ -42,7 +67,7 @@ final class TranscriptCommands {
     guard let request, request.thread == controller.thread else { return }
     self.request = nil
     guard ProcessInfo.processInfo.systemUptime - request.made < Self.requestLife else { return }
-    controller.show(request.item, query: request.query)
+    controller.show(request.item, query: request.query, focused: claimsKeyboard(request.thread))
   }
 
   /// Open the find bar on `query` at the message `item`: now if the chat is `mounted`, else
@@ -50,7 +75,7 @@ final class TranscriptCommands {
   func show(_ item: String, query: String, in thread: UUID, over root: UUID, mounted: Bool) {
     request = nil
     claim = ([thread, root], ProcessInfo.processInfo.systemUptime)
-    if mounted, let controller = controller(for: thread) { return controller.show(item, query: query) }
+    if mounted, let controller = controller(for: thread) { return controller.show(item, query: query, focused: true) }
     request = (thread, item, query, ProcessInfo.processInfo.systemUptime)
   }
 
@@ -234,19 +259,21 @@ final class TranscriptController {
 
   // MARK: Find
 
-  func openFind() {
+  func openFind(focused: Bool = true) {
+    find.takesKeyboard = focused
     if !find.open { find.open = true }
-    find.focusRequests += 1
+    if focused { find.focusRequests += 1 }
   }
 
-  /// Open the bar on `query` with the message `item` as its current match.
-  func show(_ item: String, query: String) {
+  /// Open the bar on `query` with the message `item` as its current match. Not `focused` when
+  /// the user has put the keyboard elsewhere since they picked it.
+  func show(_ item: String, query: String, focused: Bool) {
     // The bar searches when it opens and when its query changes. A second search would have
     // no target left and could settle on another match.
     let searches = !find.open || find.query != query
     target = (item, query)
     find.query = query
-    openFind()
+    openFind(focused: focused)
     if !searches { runSearch(moving: true) }
   }
 
@@ -372,6 +399,8 @@ final class TranscriptFind {
   var searching = false
   /// Bumped by ⌘F so an already open bar takes the keyboard again.
   var focusRequests = 0
+  /// Whether the bar takes the keyboard as it opens.
+  @ObservationIgnored var takesKeyboard = true
   private(set) var matches: [TranscriptSearch.Match] = []
   private(set) var current: Int?
 
@@ -582,17 +611,19 @@ struct TranscriptFindBar: View {
     )
     .shadow(color: Theme.shadow(0.3), radius: 8, y: 3)
     .onAppear {
-      focused = true
+      focused = find.takesKeyboard
       // Reopened with the last query still in the field.
       if !find.query.isEmpty { controller.runSearch(moving: true) }
     }
-    .onChange(of: find.focusRequests) { focused = true }
+    .onChange(of: find.focusRequests) { if find.takesKeyboard { focused = true } }
     .task(id: find.focusRequests) {
       // The palette and the pane this one replaced are still leaving, and SwiftUI drops the
-      // focus with them. Hold on to it until it has stayed for a moment.
+      // focus with them. Hold on to it until it has stayed for a moment, or for two seconds
+      // at most: a window the user has left may not give it at all.
       let commands = TranscriptCommands.shared
       var held = 0
-      while commands.claimsKeyboard(controller.thread), held < 4 {
+      for _ in 0..<40 where held < 4 {
+        guard commands.claimsKeyboard(controller.thread) else { return }
         held = focused ? held + 1 : 0
         if !focused { focused = true }
         do { try await Task.sleep(for: .milliseconds(50)) } catch { return }

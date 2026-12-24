@@ -7,7 +7,7 @@ import SQLite3
 package final class MessageIndex: @unchecked Sendable {
   /// Raise it when the tables or `MessageSearch.fold` change; an index of any other version
   /// is made again.
-  private static let version = 2
+  private static let version = 3
 
   private let url: URL
   /// Held for one query or one transcript's rows at a time, never while a transcript is read,
@@ -166,33 +166,59 @@ package final class MessageIndex: @unchecked Sendable {
     }
   }
 
-  /// Leaves nothing of `chats` in the file. Deleting rows doesn't do that by itself: FTS5 only
-  /// notes that they are gone and keeps their trigrams until it merges, and SQLite can leave
-  /// old copies in the unused parts of pages. So merge everything into one segment, which drops
-  /// them, then write the file again without its unused parts. FTS5's own `secure-delete` option
-  /// would cover the first half, but needs SQLite 3.42 and makes the table unreadable to older ones.
+  /// Takes `chats` out at once, for searches. If they had any messages, traces of those stay in
+  /// the file until `clean`, and the file itself remembers that they do.
   private func remove(_ chats: Set<UUID>) throws {
     try use { db in
-      do {
-        try db.transaction {
-          for id in chats {
-            try Self.erase(id, in: db)
-            // Stays until the file is clean: a pass cut short here has it to do again, and a
-            // chat that comes back meanwhile is read again.
-            try db.run("UPDATE source SET size=-1 WHERE chat=?", [.text(id.uuidString)])
-          }
-          try db.run("INSERT INTO folded(folded) VALUES('optimize')")
+      try db.transaction {
+        for id in chats {
+          try Self.erase(id, in: db)
+          var messages = 0
+          try db.run("SELECT changes()") { messages = $0.int(0) }
+          if messages > 0 { try db.run("INSERT OR IGNORE INTO unclean(chat) VALUES(?)", [.text(id.uuidString)]) }
+          try db.run("DELETE FROM source WHERE chat=?", [.text(id.uuidString)])
         }
-        try db.run("VACUUM")
-        try db.transaction {
-          for id in chats { try db.run("DELETE FROM source WHERE chat=?", [.text(id.uuidString)]) }
-        }
-      } catch let error as SQLiteFile.Failure where error.code != SQLITE_BUSY && error.code != SQLITE_LOCKED {
-        // No room to clean it (a full disk). The rest can be read again; the words must go.
-        open = nil
-        deleteFile()
-        throw error
       }
+    }
+  }
+
+  /// Deleted chats still have traces in the file, from now or from before the app last quit.
+  package func needsCleaning() -> Bool {
+    var count = 0
+    reading { db in try db.run("SELECT count(*) FROM unclean") { count = $0.int(0) } }
+    return count > 0
+  }
+
+  /// Leaves nothing of deleted chats in the file. Deleting rows doesn't do that by itself: FTS5
+  /// only notes that they are gone and keeps their trigrams until it merges, and SQLite can
+  /// leave old copies in the unused parts of pages. So merge everything into one segment, which
+  /// drops them, then write the file again without its unused parts. FTS5's own `secure-delete`
+  /// option would cover the first half, but needs SQLite 3.42 and makes the table unreadable to
+  /// older ones. It rewrites the whole file, so deletions are better cleaned up together.
+  ///
+  /// False when another copy of the app is using the file: nothing is lost, try again later.
+  @discardableResult
+  package func clean() throws -> Bool {
+    do {
+      try use(waiting: 0) { db in
+        var chats: [String] = []
+        try db.run("SELECT chat FROM unclean") { chats.append($0.text(0)) }
+        guard !chats.isEmpty else { return }
+        do {
+          try db.transaction { try db.run("INSERT INTO folded(folded) VALUES('optimize')") }
+          try db.run("VACUUM")
+          // Last, so a clean-up cut short is still to do.
+          try db.transaction { for chat in chats { try db.run("DELETE FROM unclean WHERE chat=?", [.text(chat)]) } }
+        } catch let error as SQLiteFile.Failure where !Self.isBusy(error) {
+          // No room to clean it (a full disk). The rest can be read again; the words must go.
+          open = nil
+          deleteFile()
+          throw error
+        }
+      }
+      return true
+    } catch let error as SQLiteFile.Failure where Self.isBusy(error) {
+      return false
     }
   }
 
@@ -213,6 +239,7 @@ package final class MessageIndex: @unchecked Sendable {
     let value = phrase ? "\"" + folded.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : folded
     var found: [UUID: [(id: Int, date: Date)]] = [:]
     reading { db in
+      found = [:]
       var ids: [String: UUID] = [:]
       try db.run(
         """
@@ -236,6 +263,7 @@ package final class MessageIndex: @unchecked Sendable {
   func messages(_ ids: [Int]) -> [MessageSearch.Message] {
     var found: [MessageSearch.Message] = []
     reading { db in
+      found = []
       let one = try db.prepare("SELECT item, date, text FROM message WHERE id=?")
       for id in ids {
         try db.run(one, [.int(id)]) { row in
@@ -274,7 +302,23 @@ package final class MessageIndex: @unchecked Sendable {
     }
   }
 
-  private func use(_ body: (SQLiteFile) throws -> Void) throws {
+  private static func isBusy(_ error: SQLiteFile.Failure) -> Bool {
+    error.code == SQLITE_BUSY || error.code == SQLITE_LOCKED
+  }
+
+  /// Another copy of the app has the file: wait for it `waiting` seconds, but without the lock,
+  /// which would keep this copy's searches waiting as well. `body` can run more than once.
+  private func use(waiting: TimeInterval = 3, _ body: (SQLiteFile) throws -> Void) throws {
+    let deadline = ProcessInfo.processInfo.systemUptime + waiting
+    while true {
+      do { return try useNow(body) } catch let error as SQLiteFile.Failure where Self.isBusy(error) {
+        guard ProcessInfo.processInfo.systemUptime < deadline else { throw error }
+        Thread.sleep(forTimeInterval: 0.02)
+      }
+    }
+  }
+
+  private func useNow(_ body: (SQLiteFile) throws -> Void) throws {
     try lock.withLock {
       // Deleted, or made again by another copy of the app: that one is the index now.
       if let open, FileID(url) != open.file { self.open = nil }
@@ -298,7 +342,7 @@ package final class MessageIndex: @unchecked Sendable {
       return db
     } catch {
       // Busy passes: another copy of the app is writing.
-      if (error as? SQLiteFile.Failure)?.code != SQLITE_BUSY { retryAt = now().addingTimeInterval(Self.retryAfter) }
+      if (error as? SQLiteFile.Failure).map(Self.isBusy) != true { retryAt = now().addingTimeInterval(Self.retryAfter) }
       throw error
     }
   }
@@ -344,6 +388,8 @@ package final class MessageIndex: @unchecked Sendable {
         CREATE TABLE source(chat TEXT PRIMARY KEY, seconds INTEGER NOT NULL, nanoseconds INTEGER NOT NULL,
           size INTEGER NOT NULL)
         """)
+      // Deleted chats the file has yet to be cleaned of (`clean`).
+      try db.run("CREATE TABLE unclean(chat TEXT PRIMARY KEY)")
       // Folded before it goes in, because the tokenizer on macOS 14 can't ignore accents.
       try db.run("CREATE VIRTUAL TABLE folded USING \(module)(text, tokenize='trigram case_sensitive 1')")
       try db.run("PRAGMA user_version=\(Self.version)")
@@ -381,6 +427,8 @@ package final class MessageIndex: @unchecked Sendable {
     fchmod(file, 0o600)
     close(file)
     let db = try SQLiteFile(url.path)
+    // Waiting is up to `use`, which lets go of the lock for it.
+    try db.run("PRAGMA busy_timeout=0")
     // Deleted text is overwritten, and never written to a temporary file on the way.
     try db.run("PRAGMA secure_delete=ON")
     try db.run("PRAGMA temp_store=MEMORY")

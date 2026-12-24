@@ -144,6 +144,91 @@ struct MessageFocusChecks {
     }
   }
 
+  /// The hold on the keyboard is only against what opening a message sets off. Whatever the
+  /// user does next gets the keyboard at once.
+  func release(front: ThreadInfo, visible: ThreadInfo, child: ThreadInfo, hit: (ThreadInfo, String) -> MessageSearch.Hit?) {
+    let main = Snapshots.hiddenWindow(NSHostingView(rootView: RootView().environment(model)), size: CGSize(width: 1200, height: 800))
+    let hideSheets = Self.hideSheets(over: main)
+    defer {
+      NotificationCenter.default.removeObserver(hideSheets)
+      SubagentNavigator.shared.close()
+      Snapshots.spin(0.6)
+      main.contentView = nil
+      main.close()
+    }
+    let commands = TranscriptCommands.shared
+    let query = "backoff"
+    guard let inVisible = hit(visible, query), let inChild = hit(child, query) else { return check("found: release", false, "") }
+    func composer(of thread: ThreadInfo) -> Bool {
+      Snapshots.wait(upTo: 3, step: 0.01) { main.firstResponder is ComposerNSTextView && model.selection == thread.id }
+    }
+    model.selection = visible.id
+    _ = model.placeThread(front.id, beside: visible.id, edge: .trailing)
+    Snapshots.spin(0.8)
+
+    /// Opens the message and acts in the same turn, before the find field can have the keyboard.
+    func act(_ name: String, _ hit: MessageSearch.Hit, _ action: () -> Void, gets thread: ThreadInfo) {
+      TranscriptCommands.shared.controller(for: hit.chat.id)?.closeFind()
+      Snapshots.spin(0.3)
+      model.openMessage(hit, query: query)
+      let held = commands.claimsKeyboard(hit.chat.root)
+      action()
+      check("released at once: \(name)", held && !commands.claimsKeyboard(hit.chat.root), "held before \(held)")
+      check("the composer gets the keyboard: \(name)", composer(of: thread), holder(main))
+      Snapshots.spin(0.6)
+      check("and keeps it: \(name)", main.firstResponder is ComposerNSTextView, holder(main))
+    }
+    act("another chat selected", inVisible, { model.selection = front.id }, gets: front)
+    act("the same chat's pane focused", inVisible, { model.focusPane(visible.id) }, gets: visible)
+    act("a composer clicked", inVisible, {
+      let editors = main.contentView?.descendants(of: ComposerNSTextView.self) ?? []
+      guard let editor = editors.min(by: { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX }) else { return }
+      // `NSTextView.mouseDown` follows the mouse until it goes up, so that has to be queued.
+      let point = editor.convert(NSPoint(x: 4, y: 4), to: nil)
+      func mouse(_ kind: NSEvent.EventType) -> NSEvent? {
+        NSEvent.mouseEvent(
+          with: kind, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+          windowNumber: main.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+      }
+      if let up = mouse(.leftMouseUp) { NSApp.postEvent(up, atStart: true) }
+      if let down = mouse(.leftMouseDown) { main.sendEvent(down) }
+    }, gets: visible)
+
+    // Closed before the subagent's transcript is up: its chat is usable straight away.
+    model.openMessage(inChild, query: query)
+    let held = commands.claimsKeyboard(visible.id)
+    SubagentNavigator.shared.close()
+    check("released at once: sheet closed", held && !commands.claimsKeyboard(visible.id), "held before \(held)")
+    Snapshots.spin(0.8)
+    model.focusPane(visible.id)
+    check("the composer gets the keyboard: sheet closed", composer(of: visible), holder(main))
+
+    // A chat in its Terminal UI has no find bar to pass the keyboard to.
+    model.selection = front.id
+    Snapshots.spin(0.3)
+    if let session = model.existingSession(visible.id) {
+      model.openMessage(inVisible, query: query)
+      let held = commands.claimsKeyboard(visible.id)
+      // Already a chat, so nothing is started: only the switch itself is what counts.
+      OpenInTerminal.setTerminalUI(false, session: session, model: model)
+      check("released at once: out of the Terminal UI", held && !commands.claimsKeyboard(visible.id), "held before \(held)")
+    }
+
+    // A window that won't give it the keyboard: it gives up, and stops asking.
+    commands.controller(for: visible.id)?.closeFind()
+    Snapshots.spin(0.3)
+    model.openMessage(inVisible, query: query)
+    let start = ProcessInfo.processInfo.systemUptime
+    var gaveUp: TimeInterval?
+    Snapshots.wait(upTo: 6, step: 0.005) {
+      main.makeFirstResponder(nil)
+      if !commands.claimsKeyboard(visible.id) { gaveUp = ProcessInfo.processInfo.systemUptime - start }
+      return gaveUp != nil
+    }
+    check("gives up on a window without the keyboard", gaveUp.map { $0 > 0.5 } == true, gaveUp.map { "after \($0) s" } ?? "still trying")
+    commands.controller(for: visible.id)?.closeFind()
+  }
+
   /// Typing in the real palette: the field stays where it is, Return waits for the messages,
   /// and the footer leads to the ones out of view.
   func palette(below query: String, in jitter: UUID, only: String, shots dir: URL) {
@@ -162,6 +247,7 @@ struct MessageFocusChecks {
     var editor: NSTextView? {
       (window.firstResponder as? NSTextView).flatMap { $0.isFieldEditor ? $0 : nil }
     }
+    CommandPalette.footerHeights = []
     guard Snapshots.wait(upTo: 3, step: 0.02, until: { editor != nil }), let field = editor?.delegate as? NSTextField
     else {
       return check("palette field has the keyboard", false, holder(window))
@@ -169,6 +255,12 @@ struct MessageFocusChecks {
     func type(_ text: String) {
       guard let editor else { return }
       editor.insertText(text, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+    }
+    func save(_ name: String) {
+      guard let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+      host.cacheDisplay(in: host.bounds, to: image)
+      try? image.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("\(name).png"))
+      print("snapshot \(dir.path)/\(name).png")
     }
     var places: Set<CGFloat> = []
     func watch(_ seconds: TimeInterval) {
@@ -178,6 +270,11 @@ struct MessageFocusChecks {
       }
     }
     watch(0.2)
+    // A chat that can be opened in a split: the footer is at its fullest.
+    type("reconnect race")
+    watch(0.5)
+    save("palette-messages-footer")
+    check("the footer never wraps", CommandPalette.footerHeights.count == 1, "\(CommandPalette.footerHeights.sorted())")
     type("zzqx")
     watch(0.6)
     type(only)
@@ -192,12 +289,6 @@ struct MessageFocusChecks {
     watch(0.8)
     check("the search field stays put", places.count == 1, "at \(places.sorted())")
 
-    func save(_ name: String) {
-      guard let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
-      host.cacheDisplay(in: host.bounds, to: image)
-      try? image.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("\(name).png"))
-      print("snapshot \(dir.path)/\(name).png")
-    }
     save("palette-messages-below")
     // The hint is at the right end of the footer, whose panel starts at a known height.
     guard let list = host.descendants(of: NSScrollView.self).first(where: { abs($0.bounds.width - 580) < 2 }) else { return check("palette has a list", false, "") }

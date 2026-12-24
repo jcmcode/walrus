@@ -7,8 +7,9 @@ package enum PaletteFilter {
   /// Shorter queries are abbreviations ("nt"), and match as loosely as they always have.
   package static let minimum = 3
 
-  /// Each word of the query is in `title` or `details`, or the query is spelled by the starts
-  /// of the title's words, in order: "newch" for "New chat in walrus".
+  /// Each word of the query is in `title` or `details`, or the query is spelled by the title's
+  /// words, in order, each giving its start or a short form: "newch" for "New chat in walrus",
+  /// "wrk" for "Remove Worktree", "cmdpal" for "CommandPalette.swift".
   package static func names(_ query: String, title: String, details: String = "") -> Bool {
     guard query.count >= minimum else { return true }
     let text = MessageSearch.fold(title + " " + details)
@@ -31,16 +32,45 @@ package enum PaletteFilter {
     return words
   }
 
+  /// People shorten a word by dropping vowels and whatever else they like from inside it: trm,
+  /// msg, cfg, idx. Three letters or more with no vowel after the first are read that way.
+  /// "log" and "set" aren't, so they don't find every "longer" and "secret".
+  private static func shortForms(of word: [Character], in query: [Character], from start: Int) -> [Int] {
+    guard let first = word.first, start < query.count, query[start] == first else { return [] }
+    var ends: [Int] = []
+    var at = start + 1
+    for character in word.dropFirst() where at < query.count && query[at] == character && !"aeiou".contains(character) {
+      at += 1
+      if at - start >= 3 { ends.append(at) }
+    }
+    return ends
+  }
+
+  /// The best files for a query typed among everything else. Looks well past `limit`, because
+  /// files that merely have the letters can score higher than the ones named.
+  package static func files(in paths: [String], query: String, limit: Int) -> [FileIndex.Match] {
+    Array(FileIndex.matches(paths, query: query, limit: 400).filter { names(query, title: $0.path) }.prefix(limit))
+  }
+
   private static func spells(_ query: [Character], with words: [[Character]]) -> Bool {
-    // How far into the query the words so far can have got.
+    // How far into the query the words so far can have got, and where one of them was given in
+    // full or as a short form. Only there can a short form start: after a mere piece of a word
+    // ("re" of "Restart", then "try" from "tray") it is chance again.
     var reached: Set<Int> = [0]
+    var whole: Set<Int> = [0]
     for word in words {
+      for start in whole {
+        let ends = shortForms(of: word, in: query, from: start)
+        reached.formUnion(ends)
+        whole.formUnion(ends)
+      }
       for start in reached {
         var at = start
-        for character in word {
+        for (offset, character) in word.enumerated() {
           guard at < query.count, query[at] == character else { break }
           at += 1
           reached.insert(at)
+          if offset == word.count - 1 { whole.insert(at) }
         }
       }
       if reached.contains(query.count) { return true }

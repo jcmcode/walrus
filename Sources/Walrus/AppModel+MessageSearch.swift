@@ -33,6 +33,10 @@ extension AppModel {
   /// opens over the chat it works for, as from its notification.
   func openMessage(_ hit: MessageSearch.Hit, query: String) {
     guard let root = threadInfo(for: hit.chat.root), let thread = threadInfo(for: hit.chat.id) else { return }
+    TranscriptCommands.shared.opening { show(hit, of: thread, over: root, query: query) }
+  }
+
+  private func show(_ hit: MessageSearch.Hit, of thread: ThreadInfo, over root: ThreadInfo, query: String) {
     let isRoot = thread.id == root.id
     let sheet = SubagentTarget.session(threadID: thread.id)
     let alreadyInSheet = !isRoot && SubagentNavigator.shared.path.last == sheet

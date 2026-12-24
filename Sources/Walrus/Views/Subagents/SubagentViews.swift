@@ -48,6 +48,7 @@ final class SubagentNavigator {
   func close() {
     path = []
     ownerThreadID = nil
+    TranscriptCommands.shared.userActed()
   }
 }
 
