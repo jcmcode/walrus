@@ -146,6 +146,15 @@ enum CodeMapSnapshots: SnapshotArea {
       shots.shot("code-map-\(name)", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: ChromeGitMonitor()) }
     }
     m.config = before
-    shots.shot("code-map-small-window", CGSize(width: 1000, height: 640), settle: 0.7) { RootView(git: ChromeGitMonitor()) }
+    // Five columns, which fit from the smallest window up, and six, which don't.
+    let six = CodeMapModel(cwd: cwd, map: map, at: .file("Sources/WalrusCore/Git/GitActions.swift"))
+    for (name, shown) in [("small-window", model), ("small-window-six", six)] {
+      m.codeMap = shown
+      for width in [1000, 1180, 1380] {
+        shots.shot("code-map-\(name)" + (width == 1000 ? "" : "-\(width)"), CGSize(width: width, height: width == 1000 ? 640 : 760), settle: 0.7) {
+          RootView(git: ChromeGitMonitor())
+        }
+      }
+    }
   }
 }

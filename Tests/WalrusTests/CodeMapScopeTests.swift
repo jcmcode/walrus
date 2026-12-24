@@ -90,3 +90,25 @@ func codeMapOutlineTests(_ t: T) throws {
   t.expect(boxes.contains { $0.title == "common" && $0.word != "helpers" })
   t.eq(Set(boxes.flatMap { jobs.symbols(at: $0.place, grouped) + [jobs.symbol(at: $0.place)].compactMap { $0 } }).count, 36)
 }
+
+/// Little room narrows the columns before it zooms out, and plenty changes nothing.
+func codeMapWidthsTests(_ t: T) throws {
+  for columns in 1...8 {
+    let wide = CodeMapWidths(columns: columns, viewport: 1080)
+    t.expect(wide.box == 200 && wide.gap == 50 && wide.margin == 26, "\(columns) columns with room are as wide as ever")
+    var last = CodeMapWidths(columns: columns, viewport: 300)
+    for viewport in stride(from: 301.0, through: 1600, by: 1) {
+      let w = CodeMapWidths(columns: columns, viewport: viewport)
+      t.expect(w.box >= 144 && w.box <= 200 && w.fit >= CodeMapWidths.smallest && w.fit <= 1)
+      t.expect(w.box >= last.box && w.box - last.box < 2 && abs(w.fit - last.fit) < 0.02, "\(columns) columns jump at \(viewport)")
+      // Only what can't be squeezed any more is zoomed out below 1080, and only for lack of room.
+      if w.box < 200 { t.expect(w.content * w.fit > viewport - 4, "\(columns) columns leave room unused at \(viewport)") }
+      last = w
+    }
+  }
+  // Five columns fit in the smallest window, and beside the details in the next.
+  for viewport in [572.0, 680, 770] {
+    let w = CodeMapWidths(columns: 5, viewport: viewport)
+    t.expect(w.content * w.fit <= viewport, "five columns don't fit in \(viewport)")
+  }
+}

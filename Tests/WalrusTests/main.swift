@@ -250,6 +250,7 @@ runSuites([
   ("codemap.script", codeMapScriptTests),
   ("codemap.scope", codeMapScopeTests),
   ("codemap.outline", codeMapOutlineTests),
+  ("codemap.widths", codeMapWidthsTests),
   ("codemap.broken", codeMapBrokenTests),
   ("codemap.files", codeMapFilesTests),
   ("codemap.live", codeMapLiveTests),

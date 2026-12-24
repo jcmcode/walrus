@@ -9,7 +9,7 @@ enum CodeMapInputChecks {
   static func run(_ app: AppModel, project: Project, map: CodeMap, function: CodeMapPlace) {
     var failures: [String] = []
     func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
-    let size = CGSize(width: 1000, height: 380)
+    var size = CGSize(width: 1000, height: 380)
     let characters: [UInt16: String] = [
       36: "\r", 53: "\u{1b}", 124: String(UnicodeScalar(NSRightArrowFunctionKey)!), 125: String(UnicodeScalar(NSDownArrowFunctionKey)!),
     ]
@@ -87,7 +87,8 @@ enum CodeMapInputChecks {
         return expect(false, "no box to click")
       }
       let place = mouse.scope.nodes[first.key].place
-      let p = CGPoint(x: 26 + 94, y: 43 + 50 + first.value.row * 58 + 23)
+      let at = CodeMapCanvas(model: mouse) {}.center(first.key, in: CGSize(width: size.width - 291, height: size.height - 43 - 29))
+      let p = CGPoint(x: at.x, y: at.y + 43)
       click(p, times: 1, in: w)
       expect(mouse.selected == first.key, "a click didn't select the box")
       Snapshots.spin(NSEvent.doubleClickInterval + 0.2)  // or this would be clicks two and three
@@ -96,6 +97,28 @@ enum CodeMapInputChecks {
       expect(mouse.selected == nil, "a double click left something selected inside")
       press(enter, in: w)
       expect(mouse.place == place, "Return with nothing selected went somewhere")
+    }
+
+    // Narrow, with no room for the details: the columns are narrower, and a click still finds the
+    // box drawn there, in every column. The arrows go through them in the same order.
+    let narrow = CodeMapModel(cwd: project.path, map: map, at: .file("Sources/WalrusCore/Session/ThreadSession.swift"))
+    size = CGSize(width: 680, height: 700)
+    mounted(narrow) { w in
+      for column in 0..<narrow.layout.columns {
+        guard let id = narrow.layout.spots.filter({ $0.value.column == column }).min(by: { $0.value.row < $1.value.row })?.key else { continue }
+        let at = CodeMapCanvas(model: narrow) {}.center(id, in: CGSize(width: size.width, height: size.height - 43 - 29))
+        expect(at.x < size.width, "column \(column) of a five-column map is off a narrow window")
+        Snapshots.spin(NSEvent.doubleClickInterval + 0.1)
+        click(CGPoint(x: at.x, y: at.y + 43), times: 1, in: w)
+        expect(narrow.selected == id, "a click missed column \(column) of a narrow map")
+      }
+      narrow.selected = nil
+      var passed: [Int] = []
+      for _ in 0..<narrow.layout.columns {
+        press(right, in: w)
+        if let column = narrow.selected.flatMap({ narrow.layout.spots[$0]?.column }) { passed.append(column) }
+      }
+      expect(passed == Array(0..<narrow.layout.columns), "the right arrow went through columns \(passed)")
     }
 
     // Switching to the branches and back stays in the same checkout.
