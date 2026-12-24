@@ -102,9 +102,7 @@ private struct PaletteSearch: View {
     let items = items
     guard let q = messageQuery else { return items }
     let messages = messageResults.shown(for: q).compactMap { model.paletteItem(for: $0, query: q) }
-    // The note that files couldn't be listed stands in for "no matches", so it waits for the
-    // messages like that does, and there may be some.
-    return items.first?.id == "f-error" && (searching || !messages.isEmpty) ? messages : items + messages
+    return items + messages
   }
 
   private var fileSearch: FileSearch? {
@@ -154,14 +152,6 @@ private struct PaletteSearch: View {
         ))
       }
     }
-    // An empty file list because git failed is not "no match": say so, last.
-    if scored.isEmpty, let cwd = model.workPlace?.cwd, let failure = model.fileIndexErrors[cwd] {
-      scored.append((
-        PaletteItem(id: "f-error", category: "Files", title: failure, symbol: "exclamationmark.triangle",
-          action: {}),
-        Int.min / 2
-      ))
-    }
     // Stable: equal scores keep their listed order.
     return scored.enumerated()
       .sorted { $0.element.1 != $1.element.1 ? $0.element.1 > $1.element.1 : $0.offset < $1.offset }
@@ -187,12 +177,17 @@ private struct PalettePanel: View {
   /// `onSubmit` from an earlier pass, which had the rows from before the messages arrived:
   /// Return then opened another row than the one highlighted.
   @State private var shown = ShownItems()
-  private final class ShownItems { var items: [PaletteItem] = [] }
+  private final class ShownItems {
+    var items: [PaletteItem] = []
+    var retryFolder: String?
+  }
   /// Where the first message row is in the list, once the list has made one.
   @State private var firstMessage: (id: String, y: CGFloat)?
   /// Goes up to bring the messages into view.
   @State private var messagesWanted = 0
   private static let messagesID = "messages"
+  private static let rowHeight: CGFloat = 32
+  private static let spacing: CGFloat = 2
   private static let listHeight: CGFloat = 390
   /// The panel at its tallest. Kept free for it, so the search field stays put as results
   /// come and go.
@@ -206,12 +201,15 @@ private struct PalettePanel: View {
   }
 
   private var listHeight: CGFloat {
-    min(Self.listHeight, CGFloat(max(items.count, 1)) * 34 + 34 + messagesHeight)
+    let stride = Self.rowHeight + Self.spacing
+    return min(Self.listHeight, CGFloat(max(items.count, 1) + 1) * stride + messagesHeight)
   }
 
   var body: some View {
     let index = index(in: items)
+    let failure = items.isEmpty && !searching ? model.workPlace.flatMap { model.fileIndexErrors[$0.cwd] } : nil
     let _ = (shown.items = items)
+    let _ = (shown.retryFolder = failure == nil ? nil : model.workPlace?.cwd)
     ZStack {
       Theme.scrim
         .ignoresSafeArea()
@@ -227,7 +225,13 @@ private struct PalettePanel: View {
             .font(Theme.ui(15))
             .foregroundStyle(Theme.text)
             .focused($focused)
-            .onSubmit { if let item = current { submit(item, split: Self.commandHeld) } }
+            .onSubmit {
+              if let item = current {
+                submit(item, split: Self.commandHeld)
+              } else if let cwd = shown.retryFolder, model.showPalette, model.workPlace?.cwd == cwd {
+                Task { _ = await model.loadFileIndex(for: cwd, force: true) }
+              }
+            }
           KeyHint("⎋")
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
@@ -236,14 +240,19 @@ private struct PalettePanel: View {
 
         ScrollViewReader { proxy in
           ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
+            LazyVStack(alignment: .leading, spacing: Self.spacing) {
               if items.isEmpty {
-                Text(query.isEmpty ? "No files" : "No matches for “\(query)”")
-                  .font(Theme.ui(12.5))
-                  .foregroundStyle(Theme.textMuted)
-                  .frame(maxWidth: .infinity)
-                  .padding(.vertical, 28)
-                  .opacity(searching ? 0 : 1)
+                VStack(spacing: 6) {
+                  Text(query.isEmpty ? "No files" : "No matches for “\(query)”")
+                    .font(Theme.ui(12.5)).foregroundStyle(Theme.textMuted)
+                    .lineLimit(1).truncationMode(.middle)
+                  if let failure {
+                    Label("Couldn’t list files in this folder.", systemImage: "exclamationmark.triangle")
+                      .font(Theme.ui(11)).foregroundStyle(Theme.amber).help(failure)
+                  }
+                }
+                .frame(maxWidth: .infinity).frame(height: listHeight - 12)
+                .opacity(searching ? 0 : 1)
               } else {
                 ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
                   if query.isEmpty && (i == 0 || items[i - 1].category != item.category) {
@@ -298,8 +307,14 @@ private struct PalettePanel: View {
 
         Hairline()
         HStack(spacing: 14) {
-          footerHint("↑↓", "navigate")
-          footerHint("⏎", "select")
+          if failure != nil {
+            footerHint("⏎", "retry file search")
+          } else if items.isEmpty {
+            footerHint("⎋", "close")
+          } else {
+            footerHint("↑↓", "navigate")
+            footerHint("⏎", "select")
+          }
           if items.indices.contains(index), items[index].split != nil {
             footerHint("⌘⏎", "split right")
           }
@@ -369,7 +384,7 @@ private struct PalettePanel: View {
   /// What the message rows need beyond an ordinary row's height, with their heading.
   private var messagesHeight: CGFloat {
     let count = items.reduce(0) { $1.message == nil ? $0 : $0 + 1 }
-    return count == 0 ? 0 : CGFloat(count) * (MessageMatchLabel.height + 2 - 34) + 26
+    return count == 0 ? 0 : CGFloat(count) * (MessageMatchLabel.height - Self.rowHeight) + 26
   }
 
   private func footerHint(_ key: String, _ label: String) -> some View {
@@ -411,7 +426,7 @@ private struct PalettePanel: View {
     }
     .opacity(item.dimmed ? 0.6 : 1)
     .padding(.horizontal, 10).padding(.vertical, 6.5)
-    .frame(height: item.message == nil ? nil : MessageMatchLabel.height)
+    .frame(height: item.message == nil ? Self.rowHeight : MessageMatchLabel.height)
     .background(selected ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
     .overlay(alignment: .leading) {
       if selected {

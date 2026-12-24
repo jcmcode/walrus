@@ -386,10 +386,12 @@ struct NewChatView: View {
           checkoutMenu
           Spacer(minLength: 0)
           if inWorktree {
-            Text("New branch named from your message")
-              .font(Theme.ui(11)).foregroundStyle(Theme.textFaint)
-              .lineLimit(1)
-              .layoutPriority(-1)
+            ViewThatFits(in: .horizontal) {
+              Text("New branch named from your message")
+                .font(Theme.ui(11)).foregroundStyle(Theme.textFaint).fixedSize()
+              Color.clear.frame(width: 0, height: 0)
+            }
+            .layoutPriority(-1)
           }
           agentSessionLink
         }

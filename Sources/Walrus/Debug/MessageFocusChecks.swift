@@ -311,18 +311,22 @@ struct MessageFocusChecks {
     // ⌘P in the same palette: the same words name chats and messages, but no file.
     // A real checkout by now: until here, that its files can't be listed was part of the check.
     if let cwd = model.chromeThread?.cwd {
+      type("zzqx nothing says this")
+      watch(0.8)
+      check("the empty result has a file error", model.fileIndexErrors[cwd] != nil, "expected a missing checkout")
       let folder = URL(fileURLWithPath: cwd)
       try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
       for name in ["App.swift", "AppDelegate.swift", "README.md"] {
         try? Data().write(to: folder.appendingPathComponent(name))
       }
       _ = Shell.run(["git", "init", "-q", cwd])
-      var loaded = false
-      Task {
-        _ = await model.loadFileIndex(for: cwd, force: true)
-        loaded = true
-      }
-      Snapshots.wait(upTo: 5, step: 0.02) { loaded }
+      if let editor, let press = Snapshots.keyDown("\r", code: 36, in: window) { editor.keyDown(with: press) }
+      let loaded = Snapshots.wait(upTo: 10, step: 0.02) { model.fileIndex[cwd]?.contains("App.swift") == true }
+      check("Return retries the file listing without closing search",
+        loaded && model.showPalette && model.fileIndexErrors[cwd] == nil && editor?.string == "zzqx nothing says this",
+        "listed \(loaded), palette \(model.showPalette)")
+      type(query)
+      watch(0.6)
     }
     model.togglePalette(.files)
     watch(0.6)
