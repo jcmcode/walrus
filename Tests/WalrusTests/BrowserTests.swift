@@ -621,6 +621,35 @@ func browserPickedElementTests(_ t: T) throws {
   t.expect(BrowserPickedElement(message: infinite) == nil)
 }
 
+func browserLogTests(_ t: T) throws {
+  let now = Date()
+  let console = [
+    BrowserConsoleEntry(id: 1, date: now, level: "navigation", text: "Navigated"),
+    BrowserConsoleEntry(id: 4, date: now, level: "error", text: "boom"),
+    BrowserConsoleEntry(id: 5, date: now, level: "log", text: "hi"),
+  ]
+  func request(_ id: Int, _ status: Int) -> BrowserRequestRecord {
+    BrowserRequestRecord(id: id, method: "GET", url: "http://localhost/\(id)", outcome: .status(status), milliseconds: 5)
+  }
+  let requests = [request(2, 500), request(3, 200)]
+  func ids(_ filter: BrowserLogFilter) -> [Int] {
+    BrowserLogLine.lines(console: console, requests: requests, filter: filter).map(\.id)
+  }
+  // In the order things happened. A failed request is an error; one that worked is only under Network.
+  t.eq(ids(.all), [1, 2, 4, 5])
+  t.eq(ids(.errors), [2, 4])
+  t.eq(ids(.network), [2, 3])
+
+  func snippet(_ filter: BrowserLogFilter) -> String? {
+    ComposerSnippet.browserLog(
+      BrowserLogLine.lines(console: console, requests: requests, filter: filter), filter: filter, url: "http://localhost/")
+  }
+  t.eq(snippet(.errors), "2 browser console errors on http://localhost/:\n```\nGET http://localhost/2 → 500 (5 ms)\nboom\n```\n\n")
+  t.expect(snippet(.network)?.hasPrefix("2 browser requests on http://localhost/:\n") == true)
+  t.expect(snippet(.all)?.contains("4 browser console messages") == true && snippet(.all)?.contains("\nlog: hi\n") == true)
+  t.expect(ComposerSnippet.browserLog([], filter: .all, url: nil) == nil)
+}
+
 /// The app, its session host and walrus-mcp can be different builds: a tool one of them lacks is
 /// not listed, and calling it anyway fails at once with a reason.
 func browserOlderBuildTests(_ t: T) throws {

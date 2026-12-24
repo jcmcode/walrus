@@ -3,17 +3,6 @@ import Observation
 import WalrusCore
 import WebKit
 
-public struct BrowserConsoleEntry: Identifiable, Equatable, Sendable {
-  public let id: Int
-  public let date: Date
-  /// `log`, `info`, `warn`, `error`, `debug`, or Walrus's own `navigation` and `dialog`.
-  public let level: String
-  public let text: String
-  /// Something the page did that the agent didn't ask for and can't otherwise see (a dialog,
-  /// a popup loaded here, an ignored download): the action's reply lists it.
-  public var notable = false
-}
-
 /// What the agent did last, for the pane's activity line.
 public struct BrowserActivity: Equatable, Sendable {
   public var text: String
@@ -721,6 +710,16 @@ public final class BrowserPage {
     let capped = Self.clipped(text, to: Self.maxConsoleText)
     console.append(BrowserConsoleEntry(id: nextConsoleID, date: Date(), level: level, text: capped, notable: notable))
     if console.count > Self.maxConsoleEntries { console.removeFirst(console.count - Self.maxConsoleEntries) }
+  }
+
+  public func logLines(_ filter: BrowserLogFilter) -> [BrowserLogLine] {
+    BrowserLogLine.lines(console: console, requests: requests, filter: filter)
+  }
+
+  /// The user cleared the pane's list; the agent's tools read the same one.
+  public func clearLog() {
+    console.removeAll()
+    requests.removeAll()
   }
 
   static let maxConsoleText = 4_000

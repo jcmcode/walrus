@@ -14,6 +14,14 @@ struct BrowserPaneView: View {
   var preview: NSImage? = nil
   /// Images for panes the snapshot workspace builds itself, by page id.
   static var snapshotPreviews: [UUID: NSImage] = [:]
+  @State private var drawer: BrowserDrawer?
+
+  init(page: BrowserPage, context: ScratchContext, preview: NSImage? = nil, drawer: BrowserDrawer? = nil) {
+    self.page = page
+    self.context = context
+    self.preview = preview
+    _drawer = State(initialValue: drawer)
+  }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -71,8 +79,12 @@ struct BrowserPaneView: View {
           Rectangle().strokeBorder(Theme.accent.opacity(0.85), lineWidth: 2).allowsHitTesting(false)
         }
       }
+      if let drawer {
+        Hairline()
+        BrowserDrawerView(page: page, drawer: drawer) { self.drawer = nil }
+      }
       Hairline()
-      BrowserStatusLine(page: page)
+      BrowserStatusLine(page: page, drawer: $drawer)
     }
     .background(Theme.bg)
     .onDisappear { page.setPicking(false) }
@@ -362,13 +374,139 @@ private struct TakeOverButton: View {
   }
 }
 
-/// What the agent is doing (or that the user has the wheel), and console errors at a glance.
+/// The list the status line opens at the bottom of the pane.
+enum BrowserDrawer {
+  case console
+}
+
+private struct BrowserDrawerView: View {
+  let page: BrowserPage
+  let drawer: BrowserDrawer
+  let close: () -> Void
+
+  var body: some View {
+    Group {
+      switch drawer {
+      case .console: BrowserConsoleList(page: page, close: close)
+      }
+    }
+    .frame(height: 170)
+    .background(Theme.bg)
+  }
+}
+
+/// A drawer's header: what it shows on the left, its actions and ✕ on the right.
+private struct BrowserDrawerHeader<Leading: View, Actions: View>: View {
+  let close: () -> Void
+  @ViewBuilder let leading: Leading
+  @ViewBuilder let actions: Actions
+
+  var body: some View {
+    HStack(spacing: 10) {
+      leading
+      Spacer(minLength: 6)
+      actions
+        .buttonStyle(.plain)
+        .font(Theme.ui(11))
+        .foregroundStyle(Theme.textDim)
+      Button(action: close) {
+        Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textMuted)
+          .frame(width: 18, height: 18).contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help("Close the list")
+      .accessibilityLabel("Close the list")
+    }
+    .padding(.leading, 10).padding(.trailing, 6)
+    .frame(height: 28)
+    .background(Theme.sidebar)
+  }
+}
+
+/// The page's console messages and requests. Rows have one fixed height, so the list can be
+/// lazy; the whole text is in the tooltip and the copy menu.
+private struct BrowserConsoleList: View {
+  @Environment(AppModel.self) private var model
+  let page: BrowserPage
+  let close: () -> Void
+  @State private var filter = BrowserLogFilter.all
+
+  var body: some View {
+    let lines = page.logLines(filter)
+    VStack(spacing: 0) {
+      BrowserDrawerHeader(close: close) {
+        Picker("Show", selection: $filter) {
+          ForEach(BrowserLogFilter.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+        .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+      } actions: {
+        Button("Insert into Chat") { model.sendConsole(of: page, filter: filter) }
+          .disabled(lines.isEmpty)
+          .help("Insert what is listed into the thread's message")
+        Button("Clear") { page.clearLog() }
+          .disabled(page.console.isEmpty && page.requests.isEmpty)
+          .help("Clear the console and requests, for the agent too")
+      }
+      if lines.isEmpty {
+        Text(filter == .network ? "No requests" : filter == .errors ? "No errors" : "No messages")
+          .font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        ScrollView {
+          LazyVStack(spacing: 0) {
+            ForEach(lines) { line in
+              BrowserDrawerRow(date: line.date, text: line.text) {
+                Text(line.level)
+                  .font(Theme.mono(10))
+                  .foregroundStyle(line.isError ? Theme.red : line.level == "warn" ? Theme.amber : Theme.textFaint)
+                  .frame(width: 66, alignment: .leading)
+              }
+            }
+          }
+          .padding(.vertical, 3)
+        }
+        .defaultScrollAnchor(.bottom)
+      }
+    }
+  }
+}
+
+private struct BrowserDrawerRow<Mark: View>: View {
+  let date: Date
+  let text: String
+  @ViewBuilder let mark: Mark
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Text(BrowserClock.time(date).prefix(8)).font(Theme.mono(10)).foregroundStyle(Theme.textFaint)
+      mark
+      Text(text.split(separator: "\n", maxSplits: 1).first ?? "")
+        .font(Theme.mono(10.5)).foregroundStyle(Theme.textDim)
+        .lineLimit(1).truncationMode(.tail)
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, 10)
+    .frame(height: 19)
+    .contentShape(Rectangle())
+    .help(text)
+    .contextMenu {
+      Button("Copy") {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+      }
+    }
+  }
+}
+
+/// What the agent is doing (or that the user has the wheel), and the console at a glance.
 private struct BrowserStatusLine: View {
   @Environment(AppModel.self) private var model
   let page: BrowserPage
+  @Binding var drawer: BrowserDrawer?
 
   var body: some View {
-    let errors = page.console.lazy.filter { $0.level == "error" }.count
+    let errors = page.logLines(.errors)
+    let messages = errors.isEmpty ? page.logLines(.all).count : 0
     HStack(spacing: 6) {
       if page.takeOverPending {
         ProgressView().controlSize(.mini).scaleEffect(0.7)
@@ -396,21 +534,30 @@ private struct BrowserStatusLine: View {
           .font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
       }
       Spacer(minLength: 6)
-      if errors > 0 {
-        Button {
-          model.sendConsoleErrors(of: page)
-        } label: {
+      if !errors.isEmpty {
+        Button { model.sendConsole(of: page) } label: {
+          Image(systemName: "text.insert").font(.system(size: 10, weight: .medium)).foregroundStyle(Theme.textDim)
+            .frame(width: 18, height: 20).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Insert into the thread's message:\n" + errors.suffix(5).map(\.text).joined(separator: "\n"))
+        .accessibilityLabel("Insert \(errors.count) console error\(errors.count == 1 ? "" : "s") into the thread's message")
+      }
+      if !errors.isEmpty || messages > 0 || !page.requests.isEmpty {
+        Button { drawer = drawer == .console ? nil : .console } label: {
           HStack(spacing: 3) {
-            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9))
-            Text("\(errors) console error\(errors == 1 ? "" : "s")").font(Theme.ui(10.5))
+            if errors.isEmpty {
+              Text(messages > 0 ? "\(messages) message\(messages == 1 ? "" : "s")" : "Console").font(Theme.ui(10.5))
+            } else {
+              Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9))
+              Text("\(errors.count) console error\(errors.count == 1 ? "" : "s")").font(Theme.ui(10.5))
+            }
           }
-          .foregroundStyle(Theme.amber)
+          .foregroundStyle(errors.isEmpty ? Theme.textMuted : Theme.amber)
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help("Insert into the thread's message:\n"
-          + page.console.filter { $0.level == "error" }.suffix(5).map(\.text).joined(separator: "\n"))
-        .accessibilityLabel("Insert \(errors) console error\(errors == 1 ? "" : "s") into the thread's message")
+        .help(drawer == .console ? "Hide the console" : "Show the console")
       }
     }
     .padding(.horizontal, 10)

@@ -129,6 +129,20 @@ public enum ComposerSnippet {
   /// The composer text for a page's console errors (oldest first), or nil when there are none.
   /// `url` is the page they came from; the newest `consoleErrors` are kept.
   public static func consoleErrors(_ errors: [String], url: String?) -> String? {
+    pageLog(errors, noun: "browser console error", short: "error", url: url)
+  }
+
+  /// The same for whichever of the page's messages or requests the pane's list is showing.
+  public static func browserLog(_ lines: [BrowserLogLine], filter: BrowserLogFilter, url: String?) -> String? {
+    switch filter {
+    case .errors: return consoleErrors(lines.map(\.text), url: url)
+    case .network: return pageLog(lines.map(\.text), noun: "browser request", short: "request", url: url)
+    case .all:
+      return pageLog(lines.map { "\($0.level): \($0.text)" }, noun: "browser console message", short: "message", url: url)
+    }
+  }
+
+  private static func pageLog(_ errors: [String], noun: String, short: String, url: String?) -> String? {
     let cleaned = errors.map { stripANSI($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
     guard !cleaned.isEmpty else { return nil }
     let shown = cleaned.suffix(consoleErrors).map { text -> String in
@@ -137,9 +151,9 @@ public enum ComposerSnippet {
     }
     var body = shown.joined(separator: "\n")
     let dropped = cleaned.count - shown.count
-    if dropped > 0 { body = "… (\(dropped) earlier error\(dropped == 1 ? "" : "s") not shown)\n" + body }
+    if dropped > 0 { body = "… (\(dropped) earlier \(short)\(dropped == 1 ? "" : "s") not shown)\n" + body }
     let page = url.flatMap { $0.isEmpty ? nil : " on \($0)" } ?? ""
     let n = cleaned.count
-    return fenced(body, title: "\(n) browser console error\(n == 1 ? "" : "s")\(page):")
+    return fenced(body, title: "\(n) \(noun)\(n == 1 ? "" : "s")\(page):")
   }
 }

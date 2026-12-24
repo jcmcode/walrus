@@ -242,10 +242,11 @@ extension AppModel {
     }
   }
 
-  /// Put the page's console errors, with its address, into its thread's composer.
-  func sendConsoleErrors(of page: BrowserPage) {
-    let errors = page.console.filter { $0.level == "error" }.map(\.text)
-    guard let text = ComposerSnippet.consoleErrors(errors, url: page.url?.absoluteString) else { return }
+  /// Put the page's console errors and failed requests (or whatever `filter` shows), with its
+  /// address, into its thread's composer.
+  func sendConsole(of page: BrowserPage, filter: BrowserLogFilter = .errors) {
+    guard let text = ComposerSnippet.browserLog(page.logLines(filter), filter: filter, url: page.url?.absoluteString)
+    else { return }
     insertSnippet(text, thread: page.thread.id)
   }
 

@@ -64,6 +64,8 @@ enum BrowserSnapshots: SnapshotArea {
     BrowserPaneView.snapshotPreviews[page.id] = wide
     defer { BrowserPaneView.snapshotPreviews[page.id] = nil }
     page.log("error", "Uncaught TypeError: Cannot read properties of undefined (reading 'percent') (checkout.js:42)")
+    page.log("log", "Cart loaded: 3 items")
+    page.log("warn", "Coupon input is uncontrolled")
     page.stageForSnapshot(activity: "Clicking Apply coupon button", busy: true)
 
     let renderer = Snapshots.Renderer(dir: r.dir, model: m)
@@ -79,6 +81,10 @@ enum BrowserSnapshots: SnapshotArea {
     BrowserPaneView.snapshotPreviews[page.id] = narrow
     renderer.shot("browser-pane", CGSize(width: 760, height: 560), settle: 0.3) {
       BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
+    }
+
+    renderer.shot("browser-pane-console", CGSize(width: 760, height: 560), settle: 0.3) {
+      BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false), drawer: .console)
     }
 
     // Picking an element: outlined under the pointer, named in the status line.
@@ -112,7 +118,7 @@ enum BrowserSnapshots: SnapshotArea {
     BrowserPaneView.snapshotPreviews[page.id] = narrow
 
     // The status line's error count and the toolbar's camera hand the page to the composer.
-    m.sendConsoleErrors(of: page)
+    m.sendConsole(of: page)
     if m.drafts[thread.id]?.contains("reading 'percent'") != true {
       print("snapshot browser: console errors should be offered to the thread's composer")
     }
