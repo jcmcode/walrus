@@ -382,7 +382,7 @@ struct ProjectCrumb: View {
   }
 }
 
-/// Faux search field: opens the command palette (threads, files, commands).
+/// Faux search field: opens the command palette (threads, messages, files, commands).
 struct SearchField: View {
   @Environment(AppModel.self) private var model
   @State private var hover = false
@@ -393,7 +393,7 @@ struct SearchField: View {
         Image(systemName: "magnifyingglass")
           .font(.system(size: 11))
           .foregroundStyle(Theme.textMuted)
-        Text("Search chats, files, commands")
+        Text("Search chats, messages, files, commands")
           .font(Theme.ui(11.5))
           .foregroundStyle(hover ? Theme.textDim : Theme.textMuted)
           .lineLimit(1)

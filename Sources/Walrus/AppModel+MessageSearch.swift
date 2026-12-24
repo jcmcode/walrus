@@ -3,10 +3,13 @@ import WalrusCore
 
 /// Finding what was said, from the command palette (`MessageSearchStore`).
 extension AppModel {
+  /// For a check with its own throwaway store.
+  static var indexesIsolatedRun = false
+
   /// Every minute and when the palette opens. That is often enough because open chats are
   /// searched as they are.
   func refreshMessageIndex() {
-    guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
+    guard !Snapshots.isIsolatedRun || Self.indexesIsolatedRun, !DemoData.isEnabled else { return }
     let chats = MessageSearch.chats(in: threads, project: nil).map(\.id)
     // A running chat is saved over and over. It is read once, when it is done.
     messageSearch.refresh(
@@ -25,14 +28,20 @@ extension AppModel {
     return await messageSearch.search(query, chats: chats, live: live)
   }
 
-  /// Show a found message in its chat, with the find bar open on the query. A subagent's
+  /// Show a found message in its chat, with the find bar open on the query and holding the
+  /// keyboard, so Return there steps through matches and can't send a draft. A subagent's
   /// opens over the chat it works for, as from its notification.
   func openMessage(_ hit: MessageSearch.Hit, query: String) {
-    guard let root = threadInfo(for: hit.chat.root), threadInfo(for: hit.chat.id) != nil else { return }
-    let isRoot = hit.chat.id == root.id
-    SubagentNavigator.shared.close()
-    TranscriptCommands.shared.show(hit.item, query: query, in: hit.chat.id, mounted: isRoot)
-    if root.archived { unarchiveThread(root) } else { selection = root.id }
-    if !isRoot { SubagentNavigator.shared.open(.session(threadID: hit.chat.id), owner: root.id) }
+    guard let root = threadInfo(for: hit.chat.root), let thread = threadInfo(for: hit.chat.id) else { return }
+    let isRoot = thread.id == root.id
+    let sheet = SubagentTarget.session(threadID: thread.id)
+    let alreadyInSheet = !isRoot && SubagentNavigator.shared.path.last == sheet
+    if !alreadyInSheet { SubagentNavigator.shared.close() }
+    TranscriptCommands.shared.show(
+      hit.item, query: query, in: thread.id, over: root.id, mounted: isRoot || alreadyInSheet)
+    if !isRoot, thread.archived { restoreThread(thread) }
+    if root.archived { restoreThread(root) }
+    selection = root.id
+    if !isRoot, !alreadyInSheet { SubagentNavigator.shared.open(sheet, owner: root.id) }
   }
 }

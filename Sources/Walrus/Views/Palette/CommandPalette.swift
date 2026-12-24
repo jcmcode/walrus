@@ -86,13 +86,16 @@ private struct PaletteSearch: View {
     return !base.isEmpty && MessageSearch.isSearchable(q) ? q : nil
   }
 
+  private var searching: Bool { messageQuery != nil && messageQuery != messageResults.query }
+
   /// Messages come last, so nothing above moves when they arrive.
   private var allItems: [PaletteItem] {
     let items = items
     guard let q = messageQuery else { return items }
     let messages = messageResults.shown(for: q).compactMap { model.paletteItem(for: $0, query: q) }
-    // The note that files couldn't be listed stands in for "no matches", and there are some.
-    return messages.isEmpty || items.first?.id != "f-error" ? items + messages : messages
+    // The note that files couldn't be listed stands in for "no matches", so it waits for the
+    // messages like that does, and there may be some.
+    return items.first?.id == "f-error" && (searching || !messages.isEmpty) ? messages : items + messages
   }
 
   private var fileSearch: FileSearch? {
@@ -107,12 +110,19 @@ private struct PaletteSearch: View {
 
     // "42" / "#42" → exact issue/PR number.
     let wantNumber = Int(q.hasPrefix("#") ? String(q.dropFirst()) : q)
+    // Beside messages, what merely has the query's letters somewhere is in the way. Chats still
+    // match as loosely as ever, and so do files when they are all that is searched.
+    func isNamed(_ item: PaletteItem) -> Bool {
+      base.isEmpty || item.agent != nil || (wantNumber != nil && item.number == wantNumber)
+        || PaletteFilter.names(q, title: item.title, details: item.subtitle + " " + item.searchText)
+    }
     var scored: [(PaletteItem, Int)] = base.compactMap { item in
       var text = item.title + " " + item.subtitle
       if !item.searchText.isEmpty { text += " " + item.searchText }
       guard var s = Fuzzy.score(q, in: text) else { return nil }
       s += 2 + item.bias
       if let n = wantNumber, item.number == n { s += 1000 }
+      guard isNamed(item) else { return nil }
       return (item, s)
     }
     // Also fuzzy-search files in the active thread's working directory
@@ -136,6 +146,7 @@ private struct PaletteSearch: View {
         ))
       }
     }
+    if !base.isEmpty { scored.removeAll { $0.0.category == "Files" && !isNamed($0.0) } }
     // An empty file list because git failed is not "no match": say so, last.
     if scored.isEmpty, let cwd = model.selectedThread?.cwd, let failure = model.fileIndexErrors[cwd] {
       scored.append((
@@ -151,9 +162,7 @@ private struct PaletteSearch: View {
   }
 
   var body: some View {
-    PalettePanel(
-      query: $query, items: allItems,
-      searching: messageQuery != nil && messageQuery != messageResults.query)
+    PalettePanel(query: $query, items: allItems, searching: searching)
       .fileSearch(fileSearch, results: $searchResults)
       .messageSearch(messageQuery, results: $messageResults)
   }
@@ -167,9 +176,35 @@ private struct PalettePanel: View {
   let searching: Bool
   @State private var selectedID: String?
   @FocusState private var focused: Bool
+  /// The rows as last drawn, for the key handlers. SwiftUI can go on calling the text field's
+  /// `onSubmit` from an earlier pass, which had the rows from before the messages arrived:
+  /// Return then opened another row than the one highlighted.
+  @State private var shown = ShownItems()
+  private final class ShownItems { var items: [PaletteItem] = [] }
+  /// Where the first message row is in the list, once the list has made one.
+  @State private var firstMessage: (id: String, y: CGFloat)?
+  /// Goes up to bring the messages into view.
+  @State private var messagesWanted = 0
+  private static let messagesID = "messages"
+  private static let listHeight: CGFloat = 390
+  /// The panel at its tallest. Kept free for it, so the search field stays put as results
+  /// come and go.
+  private static let height = listHeight + 76
+
+  /// How many messages were found, while none of them is in view.
+  private var messagesBelow: Int {
+    guard let first = items.first(where: { $0.message != nil }) else { return 0 }
+    if let firstMessage, firstMessage.id == first.id, firstMessage.y < listHeight - 24 { return 0 }
+    return items.reduce(0) { $1.message == nil ? $0 : $0 + 1 }
+  }
+
+  private var listHeight: CGFloat {
+    min(Self.listHeight, CGFloat(max(items.count, 1)) * 34 + 34 + messagesHeight)
+  }
 
   var body: some View {
-    let index = selectedID.flatMap { id in items.firstIndex { $0.id == id } } ?? 0
+    let index = index(in: items)
+    let _ = (shown.items = items)
     ZStack {
       Theme.scrim
         .ignoresSafeArea()
@@ -180,12 +215,12 @@ private struct PalettePanel: View {
           Image(systemName: "magnifyingglass")
             .font(.system(size: 14, weight: .medium))
             .foregroundStyle(Theme.accent)
-          TextField("Jump to thread, file, issue or PR, or run a command…", text: $query)
+          TextField("Jump to thread, message, file, issue or PR, or run a command…", text: $query)
             .textFieldStyle(.plain)
             .font(Theme.ui(15))
             .foregroundStyle(Theme.text)
             .focused($focused)
-            .onSubmit { if items.indices.contains(index) { submit(items[index], split: Self.commandHeld) } }
+            .onSubmit { if let item = current { submit(item, split: Self.commandHeld) } }
           KeyHint("⎋")
         }
         .padding(.horizontal, 14).padding(.vertical, 12)
@@ -215,6 +250,14 @@ private struct PalettePanel: View {
                       .padding(.horizontal, 10)
                       .padding(.top, i == 0 ? 4 : 10)
                       .padding(.bottom, 2)
+                      .id(Self.messagesID)
+                      .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.messagesID)).maxY } action: {
+                        firstMessage = (item.id, $0)
+                      }
+                      .onDisappear {
+                        // Above the list it was scrolled past, and the rest are in view.
+                        if firstMessage?.id == item.id, let y = firstMessage?.y, y > 0 { firstMessage = nil }
+                      }
                   }
                   row(item, selected: i == index)
                     .id(item.id)
@@ -233,9 +276,16 @@ private struct PalettePanel: View {
             }
             .padding(6)
           }
-          .frame(height: min(390, CGFloat(max(items.count, 1)) * 34 + 34 + messagesHeight))
+          .coordinateSpace(name: Self.messagesID)
+          .frame(height: listHeight)
           .onChange(of: index) { _, i in
             if i < items.count { proxy.scrollTo(items[i].id) }
+          }
+          .onChange(of: messagesWanted) {
+            // The list only guesses how tall the rows it hasn't made are, so the first scroll can
+            // fall short. By the next pass it has made them.
+            proxy.scrollTo(Self.messagesID, anchor: .top)
+            DispatchQueue.main.async { proxy.scrollTo(Self.messagesID, anchor: .top) }
           }
         }
 
@@ -247,8 +297,19 @@ private struct PalettePanel: View {
             footerHint("⌘⏎", "split right")
           }
           Spacer()
-          if model.selectedThread != nil {
-            Text("Type to search files, threads & actions")
+          let below = messagesBelow
+          if below > 0 {
+            Button {
+              selectedID = items.first { $0.message != nil }?.id
+              messagesWanted += 1
+              focused = true
+            } label: {
+              Text(below == 1 ? "1 message ↓" : "\(below) messages ↓").font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+            }
+            .buttonStyle(.plain)
+            .help("Show the messages found")
+          } else if model.selectedThread != nil {
+            Text("Type to search files, threads, messages & actions")
               .font(Theme.mono(10))
               .foregroundStyle(Theme.textFaint)
           }
@@ -261,16 +322,17 @@ private struct PalettePanel: View {
       .clipShape(RoundedRectangle(cornerRadius: Theme.corner(12)))
       .surfaceGlass(.popover, in: RoundedRectangle(cornerRadius: Theme.corner(12)))
       .shadow(color: Theme.floatShadow(0.5), radius: 28, y: 12)
+      .frame(height: Self.height, alignment: .top)
       .padding(.bottom, 64)
     }
     .onAppear { focused = true }
     .onChange(of: query) { _, _ in selectedID = nil }
     .onKeyPress(.downArrow) {
-      moveSelection(to: index + 1)
+      moveSelection(by: 1)
       return .handled
     }
     .onKeyPress(.upArrow) {
-      moveSelection(to: index - 1)
+      moveSelection(by: -1)
       return .handled
     }
     .onKeyPress(.escape) {
@@ -278,19 +340,18 @@ private struct PalettePanel: View {
       return .handled
     }
     .onKeyPress(.return, phases: .down) { press in
-      guard press.modifiers == .command, items.indices.contains(index), items[index].split != nil
-      else { return .ignored }
-      submit(items[index], split: true)
+      guard press.modifiers == .command, let item = current, item.split != nil else { return .ignored }
+      submit(item, split: true)
       return .handled
     }
     .onKeyPress(characters: CharacterSet(charactersIn: "nj"), phases: .down) { press in
       guard press.modifiers == .control else { return .ignored }
-      moveSelection(to: index + 1)
+      moveSelection(by: 1)
       return .handled
     }
     .onKeyPress(characters: CharacterSet(charactersIn: "pk"), phases: .down) { press in
       guard press.modifiers == .control else { return .ignored }
-      moveSelection(to: index - 1)
+      moveSelection(by: -1)
       return .handled
     }
   }
@@ -353,9 +414,19 @@ private struct PalettePanel: View {
     .contentShape(Rectangle())
   }
 
-  private func moveSelection(to index: Int) {
-    guard !items.isEmpty else { return }
-    selectedID = items[min(max(0, index), items.count - 1)].id
+  private func index(in items: [PaletteItem]) -> Int {
+    selectedID.flatMap { id in items.firstIndex { $0.id == id } } ?? 0
+  }
+
+  /// The highlighted row, for a key pressed now.
+  private var current: PaletteItem? {
+    let index = index(in: shown.items)
+    return shown.items.indices.contains(index) ? shown.items[index] : nil
+  }
+
+  private func moveSelection(by step: Int) {
+    guard !shown.items.isEmpty else { return }
+    selectedID = shown.items[min(max(0, index(in: shown.items) + step), shown.items.count - 1)].id
   }
 
   private func close() { model.showPalette = false }

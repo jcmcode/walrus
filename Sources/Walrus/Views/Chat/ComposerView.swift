@@ -205,6 +205,8 @@ struct ComposerView: View {
       // Another composer of this thread edited the draft: show it. Not this one's own edits.
       editor.adopt = { [self] in reloadDraft() }
       model.composerPeers.join(session.thread.id, editor)
+      // A message being opened here: Return belongs to the find bar, not to the draft.
+      if TranscriptCommands.shared.claimsKeyboard(session.thread.id) { focused = false }
     }
     .onDisappear {
       model.composerPeers.leave(session.thread.id, editor)

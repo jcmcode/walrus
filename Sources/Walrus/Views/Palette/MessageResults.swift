@@ -1,28 +1,15 @@
 import SwiftUI
 import WalrusCore
 
-/// The command palette's message matches, kept with the query they are for.
-struct MessageResults {
-  var query = ""
-  var hits: [MessageSearch.Hit] = []
-
-  /// While the next search runs, the rows that still match stay, so typing on doesn't make
-  /// the list blink.
-  func shown(for current: String?) -> [MessageSearch.Hit] {
-    guard let current else { return [] }
-    return query == current ? hits : hits.filter { MessageSearch.range(of: current, in: $0.snippet) != nil }
-  }
-}
-
 /// What a message row shows besides its chat's title.
 struct MessageMatch {
   let snippet: AttributedString
   let detail: String
 
-  init(_ hit: MessageSearch.Hit, query: String, project: String?) {
+  init(_ hit: MessageSearch.Hit, project: String?) {
     var text = AttributedString(hit.snippet)
     text.foregroundColor = Theme.textMuted
-    if let found = MessageSearch.range(of: query, in: hit.snippet), let range = Range(found, in: text) {
+    if let range = Range(hit.match, in: text) {
       text[range].foregroundColor = Theme.text
       text[range].font = Theme.ui(11.5, .semibold)
     }
@@ -73,7 +60,7 @@ extension AppModel {
       id: "m-" + thread.id.uuidString, category: "Messages", title: thread.title,
       symbol: AgentStyle.symbol(thread.agent), agent: thread.agent, tint: AgentStyle.color(thread.agent),
       dimmed: hit.chat.archived,
-      message: MessageMatch(hit, query: query, project: project(for: thread)?.name),
+      message: MessageMatch(hit, project: project(for: thread)?.name),
       action: { [self] in openMessage(hit, query: query) })
   }
 }
@@ -101,7 +88,7 @@ private struct MessageSearching: ViewModifier {
       .onAppear { model.refreshMessageIndex() }
       .task(id: Request(query: query, revision: model.messageSearch.revision)) {
         guard let query else {
-          if !results.hits.isEmpty || !results.query.isEmpty { results = MessageResults() }
+          if results != MessageResults() { results = MessageResults() }
           return
         }
         if results.query != query {
@@ -109,7 +96,7 @@ private struct MessageSearching: ViewModifier {
         }
         let hits = await model.searchMessages(query)
         guard !Task.isCancelled else { return }
-        results = MessageResults(query: query, hits: hits)
+        results.take(hits, for: query)
       }
   }
 }

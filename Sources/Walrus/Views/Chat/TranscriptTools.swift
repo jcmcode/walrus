@@ -22,6 +22,21 @@ final class TranscriptCommands {
   /// never came up (it is in its Terminal UI) doesn't open its find bar much later.
   private static let requestLife: TimeInterval = 15
 
+  /// The chats that must leave the keyboard alone while a message is being opened: its own, and
+  /// the one a subagent's sheet comes up over. Until the find field has it, Return would
+  /// otherwise go to a composer and send what was left there.
+  private var claim: (chats: Set<UUID>, made: TimeInterval)?
+
+  func claimsKeyboard(_ thread: UUID) -> Bool {
+    guard let claim, claim.chats.contains(thread) else { return false }
+    return ProcessInfo.processInfo.systemUptime - claim.made < Self.requestLife
+  }
+
+  /// The find field of `thread` has the keyboard, or has closed.
+  func releaseKeyboard(_ thread: UUID) {
+    if claim?.chats.contains(thread) == true { claim = nil }
+  }
+
   func register(_ controller: TranscriptController) {
     controllers[controller.thread] = others(than: controller) + [Weak(controller: controller)]
     guard let request, request.thread == controller.thread else { return }
@@ -30,10 +45,11 @@ final class TranscriptCommands {
     controller.show(request.item, query: request.query)
   }
 
-  /// Open the find bar on `query` at the message `item`: now if the chat is `mounted` in a
-  /// pane, else when its transcript appears.
-  func show(_ item: String, query: String, in thread: UUID, mounted: Bool) {
+  /// Open the find bar on `query` at the message `item`: now if the chat is `mounted`, else
+  /// when its transcript appears. `root` is the chat whose pane it is in or comes up over.
+  func show(_ item: String, query: String, in thread: UUID, over root: UUID, mounted: Bool) {
     request = nil
+    claim = ([thread, root], ProcessInfo.processInfo.systemUptime)
     if mounted, let controller = controller(for: thread) { return controller.show(item, query: query) }
     request = (thread, item, query, ProcessInfo.processInfo.systemUptime)
   }
@@ -237,6 +253,7 @@ final class TranscriptController {
   func closeFind() {
     target = nil
     guard find.open else { return }
+    TranscriptCommands.shared.releaseKeyboard(thread)
     stopSearch()
     find.open = false
     find.searching = false
@@ -570,6 +587,18 @@ struct TranscriptFindBar: View {
       if !find.query.isEmpty { controller.runSearch(moving: true) }
     }
     .onChange(of: find.focusRequests) { focused = true }
+    .task(id: find.focusRequests) {
+      // The palette and the pane this one replaced are still leaving, and SwiftUI drops the
+      // focus with them. Hold on to it until it has stayed for a moment.
+      let commands = TranscriptCommands.shared
+      var held = 0
+      while commands.claimsKeyboard(controller.thread), held < 4 {
+        held = focused ? held + 1 : 0
+        if !focused { focused = true }
+        do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+      }
+      commands.releaseKeyboard(controller.thread)
+    }
     .onChange(of: find.query) { controller.runSearch(moving: true) }
     .onChange(of: rowCount) { controller.refresh() }
   }

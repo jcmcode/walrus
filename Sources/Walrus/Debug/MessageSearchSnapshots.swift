@@ -14,7 +14,7 @@ enum MessageSearchSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-messages-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: tmp) }
-    let here = Project(name: "walrus", path: tmp.appendingPathComponent("walrus").path)
+    var here = Project(name: "walrus", path: tmp.appendingPathComponent("walrus").path)
     let there = Project(name: "agent-sdk", path: tmp.appendingPathComponent("agent-sdk").path)
     func thread(_ project: Project, _ agent: String, _ title: String, days: Double, parent: UUID? = nil) -> ThreadInfo {
       var t = ThreadInfo(projectID: project.id, agent: agent, title: title, cwd: project.path, parentThreadID: parent)
@@ -27,10 +27,16 @@ enum MessageSearchSnapshots: SnapshotArea {
     var archived = thread(here, "claude", "Old networking notes with a title long enough to be cut off by its details", days: 40)
     archived.archived = true
     let other = thread(there, "agy", "Add streaming diff benchmarks", days: 3)
+    let unified = thread(here, "claude", "One chat, any agent", days: 2)
+    here.setUnified(unified, true)
+    // Enough titles to push the messages out of view.
+    let titled = (1...14).map { thread(there, "codex", "Tune jitter, part \($0)", days: 5) }
+    let removed = Project(name: "old-project", path: tmp.appendingPathComponent("old-project").path)
+    let doomed = thread(removed, "claude", "In a project to be removed", days: 9)
 
     let model = Snapshots.scratchModel(in: tmp)
-    model.projects = [here, there]
-    model.threads = [front, long, child, archived, other]
+    model.projects = [here, there, removed]
+    model.threads = [front, long, child, archived, other, unified, doomed] + titled
     model.selection = front.id
 
     func items(_ count: Int, for t: ThreadInfo, with found: [Int: String]) -> [ChatItem] {
@@ -49,6 +55,8 @@ enum MessageSearchSnapshots: SnapshotArea {
       ]),
       child.id: items(120, for: child, with: [9: "The jitter is missing: every client would retry with exponential backoff at the same moment."]),
       archived.id: items(90, for: archived, with: [7: "Écrit en 2024 : exponential backoff « à la main », voir la note."]),
+      unified.id: items(80, for: unified, with: [5: "A second backoff, and no more than that.", 60: "The backoff is final."]),
+      doomed.id: items(2, for: doomed, with: [1: "Forget the periwinkle."]),
       other.id: items(4, for: other, with: [3: "Benchmarks retry\n\n- with exponential backoff\n- three times"]),
     ]
     for (id, rows) in saved { model.store.saveTranscript(id, rows) }
@@ -73,7 +81,25 @@ enum MessageSearchSnapshots: SnapshotArea {
     }
     CommandPalette.previewQuery = ""
 
+    // Removing a project takes its chats' words with it, at once.
+    AppModel.indexesIsolatedRun = true
+    let index = MessageIndex(MessageIndex.url(beside: model.store.stateURL, isolated: true)!)
+    let had = index.matchCount("periwinkle")
+    if let project = model.projects.first(where: { $0.id == removed.id }) { model.removeProject(project) }
+    check("removing a project clears the index",
+      had == 1 && Snapshots.wait(upTo: 5, step: 0.02) { index.matchCount("periwinkle") == 0 })
+    AppModel.indexesIsolatedRun = false
+
+    let keys = MessageFocusChecks(model: model) { check($0, $1, $2) }
+    keys.palette(below: "jitter", in: child.id, only: "exponential backoff", shots: r.dir)
     opening(model, front: front, long: long, child: child, archived: archived, hits: backoff)
+
+    for id in [archived.id, child.id] {
+      model.existingSession(id)?.updateThread { $0.archived = true }
+    }
+    keys.run(project: here, front: front, visible: long, archived: archived, unified: unified, child: child) { thread, query in
+      hits(query).first { $0.chat.id == thread.id }
+    }
   }
 
   /// Pick results in a mounted window and look at where the transcript ends up.

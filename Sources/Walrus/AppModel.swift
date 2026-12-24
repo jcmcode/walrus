@@ -306,6 +306,8 @@ final class AppModel {
   func focusComposer(_ id: UUID) {
     guard !codeHidesPanes else { return }  // see `revealPanes`
     releaseMarkdownFocus()
+    // A message being opened here leaves the keyboard to its find bar.
+    guard !TranscriptCommands.shared.claimsKeyboard(id) else { return }
     composerFocus = ComposerFocusRequest(thread: id)
   }
   var lastAgent: String?
@@ -317,9 +319,9 @@ final class AppModel {
   @ObservationIgnored private var readinessTask: Task<Void, Never>?
   /// The single usage monitor (cheap to create; started at launch).
   @ObservationIgnored let usageMonitor: UsageMonitor
-  /// Tokens and API-price cost per agent, model and project (Settings > Usage).
   /// Finds messages for the command palette (`AppModel+MessageSearch`).
   @ObservationIgnored let messageSearch: MessageSearchStore
+  /// Tokens and API-price cost per agent, model and project (Settings > Usage).
   @ObservationIgnored let tokenUsage = TokenUsageStore(url: Snapshots.isIsolatedRun ? nil : TokenUsageStore.defaultURL)
   /// Banked usage resets per agent, read on demand by the expanded usage panel.
   /// Isolated runs get no providers so they never start a real agent.
@@ -1513,6 +1515,7 @@ final class AppModel {
     // The keyboard leaves the markdown panel, so its ⌘S / ⇧⌘P / Esc must stop winning.
     releaseMarkdownFocus()
     if let thread = threadInfo(for: id) {
+      guard !TranscriptCommands.shared.claimsKeyboard(id) else { return }
       if let session = existingSession(id), OpenInTerminal.isTerminalUI(session) {
         TerminalCache.shared.states[OpenInTerminal.sessionName(thread)]?.requestFocus()
       } else {
@@ -1622,6 +1625,12 @@ final class AppModel {
   }
 
   func unarchiveThread(_ thread: ThreadInfo) {
+    restoreThread(thread)
+    selection = thread.id
+  }
+
+  /// Unarchive without opening it: a subagent is shown over its chat, not in a pane.
+  func restoreThread(_ thread: ThreadInfo) {
     for member in ThreadInfo.subtree(rootedAt: thread.id, in: threads) { browsers.reinstate(thread: member.id) }
     if let s = sessions[thread.id] {
       s.updateThread { $0.archived = false }
@@ -1644,7 +1653,6 @@ final class AppModel {
         spaces.attach(entry.id, to: thread.id, in: thread.projectID, focus: false)
       }
     }
-    selection = thread.id
   }
 
   private func updateSidebarThreads() {
@@ -2035,6 +2043,7 @@ final class AppModel {
     newChatErrors[project.id] = nil
     forgetCheckouts()
     persist()
+    refreshMessageIndex()
   }
 
   @discardableResult
