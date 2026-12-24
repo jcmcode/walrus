@@ -190,6 +190,7 @@ ungrouped session to create a group, and drag a group’s heading to reposition 
 | ⌘N / ⇧⌘N | New chat / new agent session |
 | ⌘O | Add project |
 | ⌘K | Command palette |
+| ⌘P | Go to File in the active chat’s checkout. Switch between files and all commands with ⌘P and ⌘K. |
 | ⇧⌘K | All open threads / back to the project |
 | ⌘T | New terminal beside the current chat (a project terminal without one) |
 | ⌘J | Toggle terminal drawer |

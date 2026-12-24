@@ -366,7 +366,17 @@ final class AppModel {
   var inspectorTab: InspectorTab = .diff
   /// Wide viewer mode: the inspector claims much more width (for reading rendered documents).
   var inspectorWide = false
-  var showPalette = false
+  enum PaletteScope { case all, files }
+  var paletteScope: PaletteScope?
+  var showPalette: Bool {
+    get { paletteScope != nil }
+    set { paletteScope = newValue ? .all : nil }
+  }
+
+  func togglePalette(_ scope: PaletteScope) {
+    if !showPalette { showMainWindow() }
+    paletteScope = paletteScope == scope ? nil : scope
+  }
   /// Presents the Cross-Agent Subagents setup flow (first-run or reopened from Settings / ⌘K).
   var showSubagentSetup = false
   /// The "Set Up Walrus" checklist of tools the app needs on this Mac (`SetupSheet`).
@@ -1800,6 +1810,11 @@ final class AppModel {
   /// first probe finishes, every enabled agent counts so pickers never start empty.
   var availableAgents: [AgentSpec] {
     config.availableAgents { installedAgentIDs?.contains($0.id) ?? true }
+  }
+
+  func previewFiles(_ files: [String], in cwd: String) {
+    guard Snapshots.isIsolatedRun else { return }
+    fileIndex[cwd] = files
   }
 
   /// Snapshot-only: pretend these agents are installed.

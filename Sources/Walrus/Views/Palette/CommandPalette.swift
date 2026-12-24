@@ -54,13 +54,13 @@ struct CommandPalette: View {
   @State private var notes: [ScratchNotes.Note] = []
 
   var body: some View {
-    PaletteSearch(base: baseItems())
+    PaletteSearch(base: model.paletteScope == .files ? [] : baseItems())
       .task {
         guard !Snapshots.isIsolatedRun else { return }
         notes = await ScratchNotes.recent()
       }
-      .onAppear {
-        if let t = model.selectedThread, model.fileIndex[t.cwd] == nil {
+      .task(id: model.chromeThread?.cwd) {
+        if let t = model.chromeThread, model.fileIndex[t.cwd] == nil {
           model.refreshFileIndex(for: t.cwd)
         }
       }
@@ -76,13 +76,13 @@ private struct PaletteSearch: View {
 
   private var fileSearch: FileSearch? {
     let q = query.trimmingCharacters(in: .whitespaces)
-    guard !q.isEmpty, let cwd = model.selectedThread?.cwd else { return nil }
+    guard !q.isEmpty, let cwd = model.chromeThread?.cwd else { return nil }
     return FileSearch(cwd: cwd, paths: model.fileIndex[cwd] ?? [], query: q, limit: 8)
   }
 
   private var items: [PaletteItem] {
     let q = query.trimmingCharacters(in: .whitespaces)
-    if q.isEmpty { return base.filter { !$0.needsQuery } }
+    if q.isEmpty && model.paletteScope != .files { return base.filter { !$0.needsQuery } }
 
     // "42" / "#42" → exact issue/PR number.
     let wantNumber = Int(q.hasPrefix("#") ? String(q.dropFirst()) : q)
@@ -95,9 +95,10 @@ private struct PaletteSearch: View {
       return (item, s)
     }
     // Also fuzzy-search files in the active thread's working directory
-    if let request = fileSearch {
-      let cwd = request.cwd
-      for hit in searchResults.matches(for: request) {
+    if let cwd = model.chromeThread?.cwd {
+      let hits = q.isEmpty ? FileIndex.matches(model.fileIndex[cwd] ?? [], query: "", limit: 8, showInitial: true)
+        : searchResults.matches(for: fileSearch)
+      for hit in hits {
         let path = hit.path
         let name = (path as NSString).lastPathComponent
         let dir = (path as NSString).deletingLastPathComponent
@@ -116,7 +117,7 @@ private struct PaletteSearch: View {
       }
     }
     // An empty file list because git failed is not "no match": say so, last.
-    if scored.isEmpty, let cwd = model.selectedThread?.cwd, let failure = model.fileIndexErrors[cwd] {
+    if scored.isEmpty, let cwd = model.chromeThread?.cwd, let failure = model.fileIndexErrors[cwd] {
       scored.append((
         PaletteItem(id: "f-error", category: "Files", title: failure, symbol: "exclamationmark.triangle",
           action: {}),
@@ -154,7 +155,7 @@ private struct PalettePanel: View {
           Image(systemName: "magnifyingglass")
             .font(.system(size: 14, weight: .medium))
             .foregroundStyle(Theme.accent)
-          TextField("Jump to thread, file, issue or PR, or run a command…", text: $query)
+          TextField(model.paletteScope == .files ? "Go to File…" : "Jump to thread, file, issue or PR, or run a command…", text: $query)
             .textFieldStyle(.plain)
             .font(Theme.ui(15))
             .foregroundStyle(Theme.text)
@@ -170,7 +171,7 @@ private struct PalettePanel: View {
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
               if items.isEmpty {
-                Text("No matches for “\(query)”")
+                Text(query.isEmpty ? "No files" : "No matches for “\(query)”")
                   .font(Theme.ui(12.5))
                   .foregroundStyle(Theme.textMuted)
                   .frame(maxWidth: .infinity)
@@ -214,8 +215,8 @@ private struct PalettePanel: View {
             footerHint("⌘⏎", "split right")
           }
           Spacer()
-          if model.selectedThread != nil {
-            Text("Type to search files, threads & actions")
+          if model.chromeThread != nil {
+            Text(model.paletteScope == .files ? "Type to search files" : "Type to search files, threads & actions")
               .font(Theme.mono(10))
               .foregroundStyle(Theme.textFaint)
           }
@@ -232,6 +233,7 @@ private struct PalettePanel: View {
     }
     .onAppear { focused = true }
     .onChange(of: query) { _, _ in selectedID = nil }
+    .onChange(of: model.paletteScope) { selectedID = nil }
     .onKeyPress(.downArrow) {
       moveSelection(to: index + 1)
       return .handled

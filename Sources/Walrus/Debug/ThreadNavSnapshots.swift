@@ -309,6 +309,15 @@ enum ThreadNavSnapshots: SnapshotArea {
           && model.terminalOutputTarget?.id == chat.id)
       model.notifyFinished(chat)
       check("no notice for a chat watched from its terminal", !model[unread: chat.id])
+      model.togglePalette(.files)
+      check("Go to File uses the focused terminal’s chat", model.paletteScope == .files
+        && model.chromeThread?.id == chat.id && model.selectedThread == nil)
+      model.togglePalette(.all)
+      check("⌘K switches an open file palette", model.paletteScope == .all)
+      model.togglePalette(.files)
+      check("⌘P switches an open command palette", model.paletteScope == .files)
+      model.togglePalette(.files)
+      check("same palette shortcut closes", !model.showPalette)
       // ⇧⌘J walks on from the chat's own terminal exactly as from the chat itself.
       if let terminal {
         var same = true
