@@ -2,6 +2,8 @@
 
 Read this before changing what archiving, deleting or "Remove Worktree…" do to a checkout.
 
+For cleanup, subtract only the exact checkout-relative files and links in `SkillStore.verifiedPlacedFiles(in:)` from ignored files. Recheck before removal. A script’s output or an uncertain receipt must keep the checkout. Setup’s `checkedPaths(in:)` skips entire folders and is unsafe for cleanup.
+
 A thread owns its transcript and its branch. Its worktree is only a checkout of that branch: it can be removed to free disk space and recreated later, and the thread stays the whole time. Deleting a thread is the only thing that removes a transcript.
 
 ## Where things live

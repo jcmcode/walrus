@@ -170,11 +170,11 @@ struct SkillFiles {
     if entries[path] != nil { links[path] = target }
   }
 
-  static func scan(_ folder: SkillFolder, importing: Bool = false, expand: Bool = true) throws -> SkillFiles {
+  static func scan(_ folder: SkillFolder, importing: Bool = false, expand: Bool = true, excluding: (String) -> Bool = { _ in false }) throws -> SkillFiles {
     var files = SkillFiles()
     func walk(_ current: SkillFolder, _ prefix: String) throws {
       for name in try current.names(limit: maxCount) {
-        if importing && skip(name) { continue }
+        if (importing && skip(name)) || excluding(prefix + name) { continue }
         guard let s = try current.info(name) else { throw SkillProblem("Files changed during review.") }
         let path = prefix + name
         switch s.st_mode & S_IFMT {

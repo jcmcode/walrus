@@ -22,6 +22,18 @@ package struct SkillScope: Codable, Equatable, Sendable {
   }
 
   package func enabled(_ id: UUID) -> Bool { all != projects.contains(id) }
+  package func visibility(_ project: Project, projects: [Project]) -> String? {
+    let root = project.path + "/"
+    let children = projects.filter { $0.path.hasPrefix(root) && !enabled($0.id) }
+    if enabled(project.id) && !children.isEmpty {
+      return "Also visible in " + children.map(\.name).joined(separator: ", ") + ". Agents can read parent folders."
+    }
+    if !enabled(project.id), let parent = projects.first(where: { root.hasPrefix($0.path + "/") && enabled($0.id) }) {
+      return "Also visible here from \(parent.name). Agents can read parent folders."
+    }
+    return nil
+  }
+
   package mutating func set(_ id: UUID, _ enabled: Bool) {
     if enabled != all { projects.insert(id) } else { projects.remove(id) }
   }
@@ -73,7 +85,26 @@ struct SkillState {
   private var extra = Object()
   private var unknownScopes = Object()
   private var unknownCopies = [Any]()
-  var protected = Set<String>()
+  private var scopeFields = [String: Object]()
+  private var copyFields = [String: Object]()
+  var saved = [SavedSkill]()
+  var layouts = [String: SkillLayout]()
+  var removed = [String: SkillStamp]()
+
+  func unreadable(_ name: String) -> Bool { unknownScopes[name] != nil }
+  func uncertain(_ path: String) -> Bool {
+    unknownCopies.contains { raw in
+      guard let value = (raw as? Object)?["path"] as? String else { return true }
+      return SkillFolder.absolute(value) == path
+    }
+  }
+
+  mutating func select(_ name: String, _ choice: SkillScope?) {
+    unknownScopes[name] = nil
+    scopes[name] = choice
+    if choice != nil { removed[name] = nil }
+  }
+
   var partial: Bool { !unknownScopes.isEmpty || !unknownCopies.isEmpty }
 
   init() {}
@@ -86,17 +117,26 @@ struct SkillState {
       guard let saved = saved as? [String: [String]] else { throw error }
       outputs = saved
     }
+    func read<T: Decodable>(_ key: String, _ fallback: T) -> T {
+      guard let raw = values[key], JSONSerialization.isValidJSONObject(raw), let bytes = try? JSONSerialization.data(withJSONObject: raw),
+        let result = try? JSONDecoder().decode(T.self, from: bytes) else { return fallback }
+      values[key] = nil
+      return result
+    }
+    saved = read("saved", saved)
+    layouts = read("layouts", layouts)
+    removed = read("removed", removed)
     extra = values
     struct Scope: Decodable { var all: Bool?; var projects: Set<UUID>? }
     for (name, raw) in rawScopes {
       if let object = raw as? Object, !object.isEmpty,
-        object.keys.allSatisfy({ $0 == "all" || $0 == "projects" }),
-        !object.values.contains(where: { $0 is NSNull }),
+        object["all"] != nil || object["projects"] != nil,
+        !(object["all"] is NSNull), !(object["projects"] is NSNull),
         let data = try? JSONSerialization.data(withJSONObject: object),
         let scope = try? JSONDecoder().decode(Scope.self, from: data) {
+        scopeFields[name] = object.filter { !["all", "projects"].contains($0.key) }
         scopes[name] = SkillScope(all: scope.all ?? false, projects: scope.projects ?? [])
       } else {
-        protected.insert(name)
         unknownScopes[name] = raw
       }
     }
@@ -105,12 +145,11 @@ struct SkillState {
         let data = try? JSONSerialization.data(withJSONObject: object),
         let copy = try? JSONDecoder().decode(SkillCopy.self, from: data),
         SkillImport.valid(copy.name), copy.path.hasPrefix("/"),
-        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(copy)) as? Object,
-        (encoded as NSDictionary).isEqual(to: object) {
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(copy)) as? Object {
         copies.append(copy)
+        copyFields[copy.key] = object.filter { encoded[$0.key] == nil && !($0.value is NSNull) }
       } else {
         unknownCopies.append(raw)
-        if let name = (raw as? Object)?["name"] as? String { protected.insert(name) }
       }
     }
   }
@@ -119,9 +158,19 @@ struct SkillState {
     var values = extra
     let encoder = JSONEncoder()
     var all = try JSONSerialization.jsonObject(with: encoder.encode(scopes)) as? Object ?? [:]
+    for (name, fields) in scopeFields {
+      if let object = all[name] as? Object { all[name] = fields.merging(object) { _, new in new } }
+    }
     for (key, value) in unknownScopes { all[key] = value }
     values["scopes"] = all
-    values["copies"] = (try JSONSerialization.jsonObject(with: encoder.encode(copies)) as? [Any] ?? []) + unknownCopies
+    var records = try JSONSerialization.jsonObject(with: encoder.encode(copies)) as? [Object] ?? []
+    for (index, copy) in copies.enumerated() {
+      if let fields = copyFields[copy.key] { records[index].merge(fields) { old, _ in old } }
+    }
+    values["copies"] = (records as [Any]) + unknownCopies
+    if values["layouts"] == nil { values["layouts"] = try JSONSerialization.jsonObject(with: encoder.encode(layouts)) }
+    if values["saved"] == nil { values["saved"] = try JSONSerialization.jsonObject(with: encoder.encode(saved)) }
+    if values["removed"] == nil { values["removed"] = try JSONSerialization.jsonObject(with: encoder.encode(removed)) }
     values["outputs"] = outputs
     return try JSONSerialization.data(withJSONObject: values)
   }
@@ -147,7 +196,13 @@ package struct SkillStore: Sendable {
   /// launches and the window can prepare different worktrees independently.
   func withLock<T>(_ name: String, _ body: () throws -> T) throws -> T {
     let root = try SkillFolder(directory.path)
-    let lock = openat(root.fd, name, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+    // Darwin can return ENOENT when two processes first create the same lock.
+    var lock: Int32 = -1
+    for _ in 0..<8 {
+      lock = openat(root.fd, name, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
+      if lock >= 0 || errno != ENOENT { break }
+      usleep(1000)
+    }
     guard lock >= 0 else { throw skillIO("Skills") }
     defer { close(lock) }
     let until = ProcessInfo.processInfo.systemUptime + 1.8
@@ -220,7 +275,7 @@ package struct SkillStore: Sendable {
       try locked { state in
         var scope = state.scopes[item.name] ?? SkillScope()
         scope.set(project, true)
-        state.scopes[item.name] = scope
+        state.select(item.name, scope)
         try save(state)
       }
     }
@@ -250,8 +305,17 @@ package struct SkillStore: Sendable {
       guard row.source == nil, try fingerprint(row.name) == row.hash else {
         throw SkillProblem("The skill changed. Review it again.")
       }
+      // Keep a short-lived manifest until removal has reconciled even if
+      // all previous receipts were lost and a script left extra files.
+      var removal: SkillStamp?
+      if scope == nil, let hash = row.hash, let folder = try? SkillFolder(library.path),
+        let info = try folder.info(row.name) {
+        let files = try? SkillFiles.scan(SkillFolder(row.name, in: folder.fd), importing: true)
+        if let files, files.hash != hash { throw SkillProblem("The original changed. Review it again.") }
+        removal = SkillStamp(info, hash: hash, files: files?.manifest)
+      }
       try locked { state in
-        guard state.scopes[row.name] == row.scope else { throw SkillProblem("The selection changed. Review it again.") }
+        guard state.scopes[row.name] == row.scope || state.unreadable(row.name) else { throw SkillProblem("The selection changed. Review it again.") }
         if scope == nil, row.hash != nil {
           let base = try SkillFolder(directory.path)
           let library = try SkillFolder("skills", in: base.fd)
@@ -260,7 +324,8 @@ package struct SkillStore: Sendable {
           guard renameatx_np(library.fd, row.name, backups.fd, dest, UInt32(RENAME_EXCL)) == 0
           else { throw skillIO(row.name) }
         }
-        state.scopes[row.name] = scope
+        state.select(row.name, scope)
+        if scope == nil { state.removed[row.name] = removal }
         try save(state)
       }
     }
@@ -269,20 +334,49 @@ package struct SkillStore: Sendable {
   package func resolve(_ issue: SkillIssue, row: SkillRow, keep: Bool) throws {
     try checkoutLock(issue.path) {
       let changed = SkillProblem("The copy changed. Review it again.")
+      if issue.output {
+        guard let saved = try locked({ $0.saved.first { $0.location == issue.path && $0.edited && $0.name == row.name } }),
+          let expected = issue.edit else { throw changed }
+        let files = try SkillFiles.edited(saved.folder(), placed: nil)
+        guard files.hash == expected else { throw changed }
+        try withLock("skills-library.lock") {
+          guard try fingerprint(row.name) == row.hash else { throw changed }
+          var output: SavedSkill?
+          if keep {
+            try publish(SkillImport(files, folder: row.name), replacing: row.hash)
+            // Keep the script output available when promoting a saved edit.
+            var info = stat()
+            let folder = try saved.folder()
+            guard fstat(folder.fd, &info) == 0 else { throw changed }
+            let remaining = SavedSkill(name: saved.name, project: saved.project, checkout: saved.checkout,
+              location: saved.location, edited: false, stamp: SkillStamp(info, hash: files.hash, files: files.manifest))
+            if try !remaining.restored(to: nil) { output = remaining }
+          }
+          try locked { state in
+            if keep && row.hash == nil { state.select(row.name, SkillScope()) }
+            state.saved.removeAll { $0 == saved }
+            if let output { state.saved.append(output) }
+            try save(state)
+          }
+        }
+        return
+      }
       let receipt = try locked { $0.copies.first { $0.path == issue.path && $0.name == row.name } }
       guard let expected = issue.edit, let old = receipt?.copy else { throw changed }
       let checkout = try SkillCheckout(issue.path)
       let folder = try checkout.parent(".agents", create: false)
       guard try checkout.git?.tracked(row.name, shared: checkout.shared()) != true,
         let info = try folder?.info(row.name), old.owns(info), let folder else { throw changed }
-      let files = try SkillFiles.placed(in: SkillFolder(row.name, in: folder.fd), stamp: old)
-      guard files.hash == expected else { throw changed }
+      let directory = try SkillFolder(row.name, in: folder.fd)
+      let placed = try SkillFiles.placed(in: directory, stamp: old)
+      guard placed.hash == expected else { throw changed }
+      let files = try keep ? SkillFiles.edited(directory, placed: old.files) : placed
       try withLock("skills-library.lock") {
         guard try fingerprint(row.name) == row.hash else { throw changed }
         if keep { try publish(SkillImport(files, folder: row.name), replacing: row.hash) }
         try locked { state in
           guard let i = state.copies.firstIndex(where: { $0 == receipt }) else { throw changed }
-          state.copies[i].copy = SkillStamp(info, hash: expected, files: files.manifest)
+          state.copies[i].copy = SkillStamp(info, hash: files.hash, files: files.manifest)
           try save(state)
         }
       }
@@ -294,10 +388,18 @@ package struct SkillStore: Sendable {
     return try withLock("skills-\(key).lock", body)
   }
 
-  /// Cleanup must keep uncertain files. Setup must skip uncertain files.
-  package func verifiedPaths(in path: String) -> [String] { (try? checkedPaths(in: path)) ?? [] }
+  /// Only live skills and links. Setup also skips private generation folders.
+  package func verifiedPaths(in path: String) -> [String] {
+    ((try? checkedPaths(in: path)) ?? []).filter { !$0.hasPrefix(".agents/.walrus-") }
+  }
 
-  package func checkedPaths(in path: String) throws -> [String] {
+  /// For worktree cleanup only. Exact checkout-relative files and links whose
+  /// contents still match. Never exempt a directory or a script's output.
+  package func verifiedPlacedFiles(in path: String) -> [String] {
+    (try? checkedPaths(in: path, filesOnly: true)) ?? []
+  }
+
+  package func checkedPaths(in path: String, filesOnly: Bool = false) throws -> [String] {
     let path = Git.canonicalPath(path)
     if access(directory.path, F_OK) != 0 {
       if errno == ENOENT { return [] }
@@ -309,13 +411,19 @@ package struct SkillStore: Sendable {
       return []
     }
     return try checkoutLock(path) {
-      let copies = try locked { state in
-        guard !state.partial else { throw SkillProblem("Some skill settings could not be read.") }
-        return state.copies.filter { $0.path == path }
+      let (copies, layout) = try locked { state in
+        guard !state.uncertain(path) else { throw SkillProblem("Some skill settings could not be read.") }
+        return (state.copies.filter { $0.path == path }, state.layouts[path])
       }
-      guard !copies.isEmpty else { return [] }
+      guard !copies.isEmpty || layout != nil else { return [] }
       let checkout = try SkillCheckout(path)
-      return try copies.flatMap { try checkout.verified($0) }
+      var links = try layout?.verified(in: checkout) ?? []
+      if !filesOnly, let id = layout?.history {
+        let dir = ".agents/.walrus-" + id.uuidString
+        if let (parent, leaf) = try? checkout.root.parent(of: dir), let info = try parent.info(leaf),
+          layout?.folders[dir]?.owns(info) == true { links.append(dir) }
+      }
+      return try links + copies.flatMap { try checkout.verified($0, filesOnly: filesOnly) }
     }
   }
 }

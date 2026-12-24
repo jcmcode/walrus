@@ -90,8 +90,9 @@ func skillSafetyTests(_ t: T) throws {
     try f.fm.moveItem(at: f.copy, to: base.appendingPathComponent("moved"))
     try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo"))
     try f.store.choose(row, scope: SkillScope())
-    t.expect(!(try f.refresh()).issues.isEmpty)
-    t.expect(f.fm.fileExists(atPath: f.copy.path))
+    t.expect(try f.refresh().issues.isEmpty)
+    t.expect(!f.fm.fileExists(atPath: f.copy.path))
+    t.expect(f.fm.fileExists(atPath: base.path + "/moved/SKILL.md"))
     t.eq(f.store.verifiedPaths(in: f.repo.path), [])
   }
   try withDirectory("managed") { base in

@@ -60,6 +60,8 @@ struct DocTopic: Identifiable {
       DocEntry("Hand work to another agent", "Choose **Thread › Hand Off to Agent…**. Pick the agents and click **Prepare handoff**. Edit the summary, then click **Start thread**."),
     ]),
     DocTopic("Projects and threads", symbol: "folder", entries: [
+      DocEntry("Share an agent skill", "Drop a folder, ZIP, .skill or Markdown file on **Skills** in **Project**. Review the files first. Agents can run included scripts. Right-click a skill for **Choose Projects…**. A project inside another folder can also use that folder’s skills."),
+      DocEntry("Switch off a skill", "Use its switch in **Skills**, then start a new chat. **Show Saved Files** opens edited copies and script output. **Keep As Original** shares your edits with selected projects. Script output returns when you switch the skill on again."),
       DocEntry("Switch projects", "Use the project switcher at the top of the sidebar, ⌃1 to ⌃9, or ⇧⌘] and ⇧⌘[. Agents in other projects keep running."),
       DocEntry("See all your threads", "**Project** shows one project’s chats. **Threads** lists open threads from every project, newest first. Press ⇧⌘K to switch between them."),
       DocEntry("Organize threads", "In **Project**, right-click a thread to **Pin** it or **Move to Group**. Drag a group’s header to move the group."),

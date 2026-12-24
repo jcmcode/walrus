@@ -1,9 +1,34 @@
 import Foundation
 
+/// Timeout delivery must not wait for a free Git worker thread.
+private final class SkillDeadline: @unchecked Sendable {
+  private let lock = NSLock()
+  private var waiter: CheckedContinuation<Void, Never>?
+  private var done = false
+
+  init(_ waiter: CheckedContinuation<Void, Never>) { self.waiter = waiter }
+  func finish() {
+    lock.withLock {
+      done = true
+      waiter?.resume()
+      waiter = nil
+    }
+  }
+  func expire(_ notice: () -> Void) {
+    lock.withLock {
+      guard !done else { return }
+      waiter?.resume()
+      waiter = nil
+      notice()
+    }
+  }
+}
+
 extension SkillStore {
   package var notices: URL { directory.appendingPathComponent("skill-notices") }
 
   private func warn(_ id: UUID, _ message: String) {
+    if warning(for: id) == message { return }
     do {
       let root = try SkillFolder(directory.path)
       _ = try SkillFolder("skill-notices", in: root.fd, create: true)
@@ -19,26 +44,34 @@ extension SkillStore {
   /// The independent worker still finishes any journalled changes safely.
   package func prepareLaunch(_ thread: ThreadInfo, project: Project) async {
     await withCheckedContinuation { continuation in
-      let gate = DispatchSemaphore(value: 0)
-      DispatchQueue.global(qos: .userInitiated).async {
-        defer { gate.signal() }
-        do { try beforeLaunch(thread, project: project) }
-        catch { warn(project.id, error.localizedDescription) }
+      let gate = SkillDeadline(continuation)
+      let timer = Task.detached(priority: .high) {
+        do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+        gate.expire { warn(project.id, "The chat started before skills were ready. Start a new chat to use them.") }
       }
       DispatchQueue.global(qos: .userInitiated).async {
-        let timeout = gate.wait(timeout: .now() + 2) == .timedOut
-        continuation.resume()
-        if timeout { warn(project.id, "The chat started before Walrus could finish checking skills.") }
+        do {
+          try beforeLaunch(thread, project: project)
+          gate.finish()
+          timer.cancel()
+          if warning(for: project.id)?.hasPrefix("The chat started") == true { clearWarning(project.id) }
+        } catch {
+          warn(project.id, error.localizedDescription)
+          gate.finish()
+          timer.cancel()
+        }
       }
     }
+  }
+
+  private func clearWarning(_ id: UUID) {
+    guard warning(for: id) != nil, let parent = try? SkillFolder(notices.path) else { return }
+    _ = unlinkat(parent.fd, id.uuidString, 0)
   }
 
   package func beforeLaunch(_ thread: ThreadInfo, project: Project) throws {
     guard !thread.isHidden, thread.projectID == project.id,
       FileManager.default.fileExists(atPath: stateURL.path) else { return }
-    if warning(for: project.id) != nil {
-      try? FileManager.default.removeItem(at: notices.appendingPathComponent(project.id.uuidString))
-    }
     let rows = try refresh(projects: [project], threads: [thread], launch: thread)
     if let problem = rows[project.id]?.flatMap(\.issues).first(where: { !$0.output }) {
       warn(project.id, problem.message)
@@ -55,8 +88,8 @@ extension SkillStore {
     var state = try locked { state in
       if launch == nil, complete || !removed.isEmpty {
         let previous = state.scopes
-        state.scopes = state.scopes.filter { names.contains($0.key) || state.protected.contains($0.key) }
-        for name in state.scopes.keys where !state.protected.contains(name) {
+        state.scopes = state.scopes.filter { names.contains($0.key) }
+        for name in state.scopes.keys {
           if complete { state.scopes[name]?.projects.formIntersection(ids) }
           else { state.scopes[name]?.projects.subtract(removed) }
         }
@@ -99,7 +132,7 @@ extension SkillStore {
       }
       for project in projects {
         guard let path = paths[project.id] else { continue }
-        if state.scopes.values.contains(where: { $0.enabled(project.id) }) || state.copies.contains(where: { $0.project == project.id }),
+        if !state.scopes.isEmpty || !state.removed.isEmpty || state.copies.contains(where: { $0.project == project.id }),
           let git = try? checkout(path).git {
           let managed = Git.canonicalPath(Git.worktreeFolder(repo: project.path, root: worktreeRoot)) + "/"
           for tree in siblings(git) where tree.path.hasPrefix(managed) && !tree.isPrunable {
@@ -113,52 +146,32 @@ extension SkillStore {
       }
     }
 
-    // Git shares its exclude file. An unrecorded skill anywhere in the
-    // repository takes precedence, even in a worktree Walrus didn't create.
-    var conflicts = [String: SkillIssue]()
-    func group(_ git: SkillGit, _ name: String) -> String { git.common + "\0" + git.prefix + name }
-    func conflict(_ git: SkillGit, _ name: String) throws -> SkillIssue? {
-      let key = group(git, name)
-      if let issue = conflicts[key] { return issue }
-      let list = siblings(git)
-      guard !list.isEmpty else { throw SkillProblem("Couldn’t check the other worktrees.") }
-      for tree in list where !tree.isBare {
-        let path = git.prefix.isEmpty ? tree.path : tree.path + "/" + String(git.prefix.dropLast())
-        guard FileManager.default.fileExists(atPath: path) else { continue }
-        let receipt = state.copies.first { $0.name == name && $0.path == path }
-        do {
-          // At launch the sibling checks need only directory identities.
-          // Refresh additionally checks every index, including sparse paths.
-          if launch != nil && path != git.path {
-            if try SkillCheckout(path, inspect: false).foreign(name, receipt: receipt) {
-              conflicts[key] = SkillIssue(path, "An existing skill takes precedence in another worktree.")
+    if launch == nil {
+      for (path, layout) in state.layouts where locations[path] == nil && (complete || removed.contains(layout.project)) {
+        locations[path] = layout.project
+      }
+      // Git reports the new path after worktree move. Only adopt a sibling
+      // that already holds a copy, never populate an unrelated worktree.
+      for (common, list) in trees {
+        let receipts = state.copies.filter { $0.common == common && $0.prefix == "" }
+        for tree in list where !tree.isBare && locations[tree.path] == nil {
+          guard let target = try? SkillCheckout(tree.path, inspect: false),
+            let agents = try? target.parent(".agents", create: false) else { continue }
+          for receipt in receipts {
+            if let info = try? agents.info(receipt.name), receipt.copy?.owns(info) == true {
+              locations[tree.path] = receipt.project
               break
             }
-            continue
           }
-          let other = try checkout(path)
-          guard other.git?.common == git.common else { throw SkillProblem("Another repository owns this folder.") }
-          let tracked = try other.git?.tracked(name, shared: other.shared()) == true
-          if try tracked || (other.foreign(name, receipt: receipt)) {
-            let message = tracked ? "Git already tracks this skill." : "An existing skill takes precedence."
-            conflicts[key] = SkillIssue(path, message + " Walrus leaves this name visible to Git in all worktrees.")
-            break
-          }
-        } catch {
-          conflicts[key] = SkillIssue(path, error.localizedDescription)
-          break
         }
       }
-      return conflicts[key]
     }
-    var reviewed = Set<String>()
     var rows = [UUID: [SkillRow]]()
     let all = names.union(state.copies.map(\.name)).union(state.outputs.keys)
+      .union(state.saved.map(\.name)).union(state.removed.keys)
     let ordered = locations.sorted { $0.key < $1.key }
     let referenced = Set(threads.filter(\.isWorktree).map { Git.canonicalPath($0.effectiveWorktreePath) }).union(paths.values)
     for name in all.sorted() {
-      if let launch, state.scopes[name]?.enabled(launch.projectID) != true,
-        !state.copies.contains(where: { $0.name == name && locations[$0.path] != nil }) { continue }
       let url = library.appendingPathComponent(name)
       var item: SkillImport?
       var problem: String?
@@ -175,52 +188,80 @@ extension SkillStore {
       }
       let scope = state.scopes[name]
       var issues = [UUID: [SkillIssue]]()
-      if !state.protected.contains(name), SkillImport.valid(name) {
-        for (path, id) in ordered {
-          var existing = state.copies.first { $0.name == name && $0.path == path }
-          let enabled = ids.contains(id) && scope?.enabled(id) == true
-          guard existing != nil || enabled else { continue }
-          if scope == nil && names.contains(name) { continue }
+      var conflicts = [String: SkillIssue]()
+      var reviewed = Set<String>()
+      var withdraw = [String: SkillGit]()
+      let previous = state.copies.filter { $0.name == name }.compactMap(\.copy)
+      func key(_ git: SkillGit) -> String { git.common + "\0" + git.prefix }
+      func receipt(_ state: SkillState, _ path: String) -> SkillCopy? {
+        state.copies.first { $0.name == name && $0.path == path }
+      }
+      func note(_ issue: SkillIssue, _ id: UUID) {
+        if !issues[id, default: []].contains(where: { $0.id == issue.id }) {
+          issues[id, default: []].append(issue)
+        }
+      }
+      // Only a positive finding about this name can pause other checkouts.
+      // Never hold two checkout locks, or a settings lock during Git or a scan.
+      func collision(_ git: SkillGit) throws -> SkillIssue? {
+        let group = key(git)
+        guard reviewed.insert(group).inserted else { return conflicts[group] }
+        let list = siblings(git)
+        guard !list.isEmpty else { throw SkillProblem("Couldn’t check the other worktrees.") }
+        for tree in list where !tree.isBare {
+          let path = git.prefix.isEmpty ? tree.path : tree.path + "/" + String(git.prefix.dropLast())
+          guard FileManager.default.fileExists(atPath: path) else { continue }
+          do {
+            let fast = launch != nil && path != git.path
+            let other = try fast ? SkillCheckout(path, inspect: false) : checkout(path)
+            guard fast || other.git?.common == git.common else { continue }
+            let tracked = try other.git?.tracked(name, shared: other.shared()) == true
+            var current = receipt(state, path) ?? SkillCopy(project: UUID(), path: path, name: name)
+            var foreign = false
+            if !tracked, try !other.recognize(&current, original: item?.contents, removed: state.removed[name], previous: previous) {
+              foreign = try checkoutLock(path) {
+                let latest = try locked { $0 }
+                var fresh = receipt(latest, path) ?? SkillCopy(project: current.project, path: path, name: name)
+                return try !other.recognize(&fresh, original: item?.contents, removed: latest.removed[name], previous: previous)
+              }
+            }
+            if tracked || foreign {
+              let message = tracked ? "Git already tracks this skill." : "An existing skill takes precedence."
+              conflicts[group] = SkillIssue(path, message + " Walrus pauses this name across the repository.")
+              break
+            }
+          } catch {
+            // A sibling can still be creating its parents. Diagnose any
+            // persistent obstruction under that checkout's lock below.
+            continue
+          }
+        }
+        return conflicts[group]
+      }
 
-          func record(_ current: SkillCopy?) throws {
-            guard existing != current else { return }
-            try locked { latest in
-              guard latest.scopes[name] == scope, !latest.protected.contains(name),
-                latest.copies.first(where: { $0.name == name && $0.path == path }) == existing else {
-                throw SkillProblem("Skills changed during refresh. Try again.")
-              }
-              latest.copies.removeAll { $0.name == name && $0.path == path }
-              if let current { latest.copies.append(current) }
-              if let outputs = current?.output {
-                latest.outputs[name] = Array(Set((latest.outputs[name] ?? []) + outputs)).sorted()
-              }
-              try save(latest)
-              state = latest
-              existing = current
-            }
-          }
-          func forget(_ receipt: SkillCopy, force: Bool = false) throws {
-            if let common = receipt.common, FileManager.default.fileExists(atPath: common) {
-              try withLock("skills-exclude.lock") {
-                let needed = try locked { latest in
-                  latest.copies.contains {
-                    $0.name == name && $0.common == common && $0.prefix == receipt.prefix && $0.path != path
-                  }
-                }
-                if force || !needed {
-                  let git = SkillGit(path: path, common: common, prefix: receipt.prefix ?? "", metadata: try SkillFolder(common))
-                  try git.exclude(name, enabled: false)
-                }
-              }
-            }
-            if receipt.retired?.isEmpty != false { try record(nil) }
-          }
+      if SkillImport.valid(name), !state.unreadable(name), scope != nil || !names.contains(name) {
+        for (path, id) in ordered {
+          let enabled = ids.contains(id) && scope?.enabled(id) == true
+          let recorded = receipt(state, path)
+          guard recorded != nil || enabled || (scope != nil || state.removed[name] != nil)
+            && (try? SkillCheckout(path, inspect: false).parent(".agents", create: false)?.info(name)) != nil else { continue }
           do {
             guard FileManager.default.fileExists(atPath: path) else {
-              if let receipt = existing, !referenced.contains(path), let common = receipt.common,
+              if let old = recorded, !referenced.contains(path), let common = old.common,
                 let list = trees[common], !list.isEmpty, !list.contains(where: { $0.path == path }),
                 access(path, F_OK) != 0, errno == ENOENT {
-                try forget(receipt)
+                try checkoutLock(path) {
+                  state = try locked { latest in
+                    latest.copies.removeAll { $0 == old }
+                    latest.layouts[path] = nil
+                    try save(latest)
+                    return latest
+                  }
+                }
+                if let metadata = try? SkillFolder(common) {
+                  let git = SkillGit(path: path, common: common, prefix: old.prefix ?? "", metadata: metadata)
+                  withdraw[key(git)] = git
+                }
               }
               continue
             }
@@ -230,71 +271,181 @@ extension SkillStore {
                 throw SkillProblem("This worktree no longer belongs to the project.")
               }
             }
-            var collision: SkillIssue?
-            if let git = target.git, enabled || existing != nil {
-              let key = group(git, name)
-              if !reviewed.contains(key) {
-                _ = try conflict(git, name)
-                reviewed.insert(key)
-              }
-              collision = conflicts[key]
-              if let collision, enabled, !issues[id, default: []].contains(where: { $0.id == collision.id }) {
-                issues[id, default: []].append(collision)
-              }
+            let conflict = try target.git.flatMap { try collision($0) }
+            if let conflict, enabled {
+              note(conflict, id)
+              if launch != nil { continue }
             }
-            if enabled && problem != nil && collision == nil { continue }
-            let desired = enabled && collision == nil ? item?.contents : nil
-            guard desired != nil || existing != nil else { continue }
+            if enabled && problem != nil && conflict == nil { continue }
+            let desired = enabled && conflict == nil ? item?.contents : nil
             try checkoutLock(path) {
-              var receipt = existing ?? SkillCopy(project: id, path: path, name: name)
-              do {
-                if let issue = try target.reconcile(&receipt, desired: desired, store: self, launch: launch != nil, save: record) {
-                  issues[id, default: []].append(issue)
-                  if issue.edit != nil { return }
+              state = try locked { $0 }
+              guard state.scopes[name] == scope, !state.unreadable(name) else { return }
+              var existing = receipt(state, path)
+              var current = existing ?? SkillCopy(project: id, path: path, name: name)
+              if enabled { current.project = id }
+              let tracked = try target.git?.tracked(name, shared: target.shared(), removing: desired == nil) == true
+              if !tracked {
+                let ours = try target.recognize(&current, original: item?.contents, removed: state.removed[name], previous: previous)
+                if !ours && existing == nil { return }
+              }
+              if desired == nil && existing == nil && current.copy == nil { return }
+              if let git = target.git, desired == nil { withdraw[key(git)] = git }
+              func record(_ next: SkillCopy?) throws {
+                guard existing != next else { return }
+                let additions = (next?.output ?? []).compactMap { location -> SavedSkill? in
+                  guard let folder = try? SkillFolder(location) else { return nil }
+                  var info = stat()
+                  guard fstat(folder.fd, &info) == 0 else { return nil }
+                  return SavedSkill(name: name, project: next?.project ?? id, checkout: path, location: location,
+                    edited: next?.editPaths?.contains(location) == true, stamp: SkillStamp(info, hash: "", files: [:]))
                 }
-                if desired == nil { try forget(receipt, force: collision != nil) }
+                try locked { latest in
+                  // Save a completed filesystem step even if the user toggled
+                  // the scope during it. The queued refresh needs its receipt.
+                  guard receipt(latest, path) == existing,
+                    existing != nil || next == nil || latest.scopes[name] == scope
+                  else { throw SkillProblem("The skill changed. Try again.") }
+                  latest.copies.removeAll { $0.name == name && $0.path == path }
+                  if let next { latest.copies.append(next) }
+                  for saved in additions where !latest.saved.contains(saved) { latest.saved.append(saved) }
+                  try save(latest)
+                  state = latest
+                  existing = next
+                }
+              }
+              let restore = state.saved.filter { $0.checkout == path && $0.name == name && !$0.edited }
+              do {
+                if let issue = try target.reconcile(&current, desired: desired, store: self, restoring: restore, save: record),
+                  issue.edit != nil || conflict == nil { note(issue, id) }
+                if desired == nil && current.retired?.isEmpty != false {
+                  if let git = target.git {
+                    current.common = git.common
+                    current.prefix = git.prefix
+                    current.withdrawn = true
+                    try record(current)
+                  } else { try record(nil) }
+                }
+                if desired != nil, !restore.isEmpty, let parent = try target.parent(".agents", create: false),
+                  let live = try? SkillFolder(name, in: parent.fd) {
+                  let cleared = restore.filter { (try? $0.restored(to: live)) == true }
+                  if !cleared.isEmpty {
+                    state = try locked { latest in
+                      latest.saved.removeAll { cleared.contains($0) }
+                      try save(latest)
+                      return latest
+                    }
+                  }
+                }
               } catch {
-                if receipt.copy == nil && receipt.link == nil && receipt.pending == nil && receipt.staging == nil {
-                  try forget(receipt)
+                if current.copy == nil && current.link == nil && current.pending == nil && current.staging == nil {
+                  try record(nil)
+                  if let git = target.git { withdraw[key(git)] = git }
                 }
                 throw error
               }
             }
+          } catch { note(SkillIssue(path, error.localizedDescription), id) }
+        }
+      }
+      // Publication saves intent before acquiring the exclude lock. A new
+      // placement either has a receipt here, or must re-add the rules first.
+      if launch == nil {
+        for git in withdraw.values {
+          let list = trees[git.common] ?? []
+          guard !list.isEmpty else { continue }
+          let unrecorded = list.contains { tree in
+            guard !tree.isBare else { return false }
+            let path = git.prefix.isEmpty ? tree.path : tree.path + "/" + String(git.prefix.dropLast())
+            guard let other = try? checkout(path), other.git?.common == git.common,
+              (try? other.git?.tracked(name, shared: other.shared())) != true else { return false }
+            var match = SkillCopy(project: UUID(), path: path, name: name)
+            _ = try? other.recognize(&match, original: item?.contents, removed: state.removed[name], previous: previous)
+            return match.copy != nil
+          }
+          func belongs(_ copy: SkillCopy) -> Bool {
+            copy.name == name && copy.common == git.common && copy.prefix == git.prefix
+          }
+          do {
+            try withLock("skills-exclude.lock") {
+              let needed = try locked { latest in
+                latest.copies.contains { belongs($0) && $0.withdrawn != true }
+              }
+              if !unrecorded && !needed { try git.exclude(name, enabled: false) }
+              state = try locked { latest in
+                let count = latest.copies.count
+                latest.copies.removeAll { belongs($0) && $0.withdrawn == true && $0.copy == nil &&
+                  $0.link == nil && $0.staging == nil && $0.retired == nil }
+                if count != latest.copies.count { try save(latest) }
+                return latest
+              }
+            }
           } catch {
-            issues[id, default: []].append(SkillIssue(path, error.localizedDescription))
+            if let id = locations[git.path] { note(SkillIssue(git.path, error.localizedDescription), id) }
           }
         }
       }
-      let saved = (state.outputs[name] ?? []).filter { FileManager.default.fileExists(atPath: $0) }
-      for project in projects where names.contains(name) || issues[project.id] != nil || !saved.isEmpty {
+      if launch == nil, complete, let pending = state.removed[name], issues.isEmpty,
+        !state.copies.contains(where: { $0.name == name }) {
+        try locked { latest in
+          if latest.removed[name] == pending {
+            latest.removed[name] = nil
+            try save(latest)
+          }
+        }
+      }
+      for project in projects {
+        let outputs = state.saved.filter { $0.name == name && ($0.project == project.id ||
+          ($0.edited && complete && !ids.contains($0.project))) }
         var row = SkillRow(name, url: url, summary: item?.summary ?? "", hash: hash, scope: scope)
         row.issues = issues[project.id] ?? []
         if let problem { row.issues.append(SkillIssue(url.path, problem)) }
-        for output in saved { row.issues.append(SkillIssue(output, "Saved files from this skill", output: true)) }
-        rows[project.id, default: []].append(row)
+        if let scope, let message = scope.visibility(project, projects: projects) {
+          row.issues.append(SkillIssue(project.path, message))
+        }
+        for output in outputs {
+          guard let folder = try? output.folder() else { continue }
+          if output.edited {
+            let digest = (try? SkillFiles.edited(folder, placed: nil).hash) ?? "unreadable"
+            row.issues.append(SkillIssue(output.location, "Saved edited copy", edit: digest, output: true))
+          } else if (try? SkillFiles.meaningful(folder)) != false {
+            row.issues.append(SkillIssue(output.location, "Saved files from this skill", output: true))
+          }
+        }
+        // Old output records didn't contain a project. Keep them accessible
+        // without multiplying the row across the sidebar.
+        if project.id == projects.first?.id {
+          for path in state.outputs[name] ?? [] where FileManager.default.fileExists(atPath: path) {
+            row.issues.append(SkillIssue(path, "Saved files from this skill", output: true))
+          }
+        }
+        if names.contains(name) || !row.issues.isEmpty { rows[project.id, default: []].append(row) }
       }
     }
-    // Claude falls back to the main checkout's .claude/skills if this
-    // directory is absent. An empty directory opts a linked project out.
-    // Only touch known Walrus locations, never arbitrary Git siblings.
-    if !state.copies.isEmpty {
-      for (path, id) in ordered where ids.contains(id) {
-        guard let root = try? SkillFolder(path), let marker = try? root.info(".git"),
-          marker.st_mode & S_IFMT == S_IFREG, let target = try? checkout(path),
-          let git = target.git, git.prefix.isEmpty, let first = siblings(git).first,
-          !first.isBare, first.path != path, state.copies.contains(where: {
-            $0.path == first.path && $0.common == git.common && $0.copy != nil && state.scopes[$0.name]?.enabled(id) != true
-          }) else { continue }
-        do {
-          if try target.shared() { _ = try target.parent(".agents", create: true) }
-          else { _ = try target.parent(".claude", create: true) }
-        } catch { warn(id, "Claude may also see the main checkout’s skills. " + error.localizedDescription) }
-      }
+    var warnings = [UUID: String]()
+    for (path, id) in ordered {
+      guard !state.copies.isEmpty || state.layouts[path] != nil,
+        let target = try? checkout(path) else { continue }
+      var main: String?
+      if let git = target.git, git.prefix.isEmpty, let first = siblings(git).first,
+        !first.isBare, first.path != path { main = first.path }
+      if main == nil && state.layouts[path] == nil { continue }
+      do {
+        let warning = try checkoutLock(path) {
+          let known = try locked { latest in
+            Set(latest.copies.filter { $0.path == main && ($0.copy != nil || $0.link != nil) }.map(\.name))
+          }
+          return try finishLayout(target, project: id, main: main, active: ids.contains(id), known: known)
+        }
+        if let warning { warnings[id] = warning }
+      } catch { warnings[id] = "Check the skill folders. " + error.localizedDescription }
     }
-    if state.partial {
-      for project in projects {
-        warn(project.id, "Some skill settings couldn’t be read. Walrus left those entries untouched.")
+    for project in projects {
+      if state.partial && (state.uncertain(paths[project.id] ?? "") || names.contains(where: state.unreadable)) {
+        warnings[project.id] = "Some skill settings couldn’t be read. Choose projects again for any affected skill."
       }
+      if let warning = warnings[project.id] { warn(project.id, warning) }
+      else { clearWarning(project.id) }
     }
     if launch == nil {
       let personal = home.map { Self.discovered($0, source: "Home", owned: []) } ?? []

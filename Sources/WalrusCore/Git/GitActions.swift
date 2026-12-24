@@ -1281,7 +1281,7 @@ extension Git {
       }
       if let checkout = trees.first(where: { $0.path == target }) {
         guard checkout.branch == wt.branch, checkout.head == wt.head, !checkout.isLocked else { throw kept }
-        let owned = skills?.verifiedPaths(in: wt.path) ?? []
+        let owned = skills?.verifiedPlacedFiles(in: wt.path) ?? []
         let exclusions = owned.map { ":(exclude,literal)" + $0 }
         let ignored = try checked(g(wt.path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--"] + exclusions))
         guard ignored.isEmpty, try worktreeMatchesHead(wt.path, head: wt.head),
