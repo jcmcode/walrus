@@ -54,17 +54,13 @@ struct RambleView: View {
               selectedPane = .conversation
             }
             .frame(width: compact ? nil : min(460, max(260, proxy.size.width * 0.35)))
-            .opacity(showConversation ? 1 : 0)
             .disabled(!showConversation)
-            .allowsHitTesting(showConversation)
-            .accessibilityHidden(!showConversation)
+            .shown(showConversation)
             if !compact { Hairline(vertical: true) }
             RambleBoard(ramble: ramble, busy: busy)
               .frame(maxWidth: .infinity, maxHeight: .infinity)
-              .opacity(showBoard ? 1 : 0)
               .disabled(!showBoard)
-              .allowsHitTesting(showBoard)
-              .accessibilityHidden(!showBoard)
+              .shown(showBoard)
           }
         }
       }
@@ -140,7 +136,7 @@ private struct RambleHeader: View {
 
   /// Choose the project this ramble targets; locked (plain subtitle) once planning starts.
   private var projectPicker: some View {
-    let name = model.projects.first { $0.id == ramble.projectID }?.name ?? "Project"
+    let name = model.project(ramble.projectID)?.name ?? "Project"
     return Menu {
       ForEach(model.projects) { p in
         Button {
@@ -165,7 +161,7 @@ private struct RambleHeader: View {
   }
 
   private var subtitle: String {
-    let project = model.projects.first { $0.id == ramble.projectID }?.name ?? ""
+    let project = model.project(ramble.projectID)?.name ?? ""
     let n = ramble.visibleTasks.count
     guard n > 0 else { return "\(project) · Ramble" }
     return "\(project) · \(n) task\(n == 1 ? "" : "s") · \(ramble.startedCount) started"

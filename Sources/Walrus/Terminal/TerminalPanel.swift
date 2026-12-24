@@ -21,9 +21,7 @@ struct TerminalPanelHost<Content: View>: View {
         content
           .frame(width: proxy.size.width, height: open ? max(0, proxy.size.height - height) : proxy.size.height)
           .frame(maxHeight: .infinity, alignment: .top)
-          .opacity(filled ? 0 : 1)
-          .allowsHitTesting(!filled)
-          .accessibilityHidden(filled)
+          .shown(!filled)
         if mounted || open {
           TerminalPanel(open: open, filled: filled, height: height) { asked in
             live = TerminalPanelGeometry.height(asked, viewport: proxy.size.height)
@@ -37,9 +35,7 @@ struct TerminalPanelHost<Content: View>: View {
           // Hidden, it keeps its size and is clipped away, so its shells aren't resized.
           .frame(height: open ? nil : 0, alignment: .top)
           .clipped()
-          .opacity(open ? 1 : 0)
-          .allowsHitTesting(open)
-          .accessibilityHidden(!open)
+          .shown(open)
         }
       }
     }
@@ -282,37 +278,33 @@ struct TerminalPanelMarker: NSViewRepresentable {
     view.model = model
   }
 
-  final class MarkerView: NSView {
+  final class MarkerView: EventMonitorView {
     var open = false
     weak var model: AppModel?
-    private var monitor: Any?
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
-      if TerminalPanelMarker.current === self, window == nil { TerminalPanelMarker.current = nil }
-      guard window != nil else { return }
-      TerminalPanelMarker.current = self
-      monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-        guard let self, event.window === self.window else { return event }
-        if self.contains(event) {
-          // The monitor runs first, so this is where the keyboard was before the click.
-          if !TerminalPanelMarker.hasKeyboard { self.model?.terminalFromEditor = MarkdownPanelHitArea.keyboardIsInside }
-        } else {
-          TerminalCache.shared.forgetFocus()  // a shell still starting doesn't call them back
-        }
-        return event
+      if window != nil {
+        TerminalPanelMarker.current = self
+      } else if TerminalPanelMarker.current === self {
+        TerminalPanelMarker.current = nil
       }
     }
 
-    func contains(_ event: NSEvent) -> Bool {
-      open && event.window === window && !isHiddenOrHasHiddenAncestor
-        && visibleBounds.contains(convert(event.locationInWindow, from: nil))
+    override func observe(_ event: NSEvent) -> NSEvent? {
+      guard event.window === window else { return event }
+      if contains(event) {
+        // The monitor runs first, so this is where the keyboard was before the click.
+        if !TerminalPanelMarker.hasKeyboard { model?.terminalFromEditor = MarkdownPanelHitArea.keyboardIsInside }
+      } else {
+        TerminalCache.shared.forgetFocus()  // a shell still starting doesn't call them back
+      }
+      return event
     }
 
-    deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
+    func contains(_ event: NSEvent) -> Bool {
+      open && isUnder(event)
+    }
   }
 
   @MainActor fileprivate static weak var current: MarkerView?

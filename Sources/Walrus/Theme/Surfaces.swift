@@ -116,6 +116,11 @@ extension View {
       .overlay(RoundedRectangle(cornerRadius: radius).stroke(stroke, lineWidth: 1))
   }
 
+  /// Keeps a view mounted but unseen: no clicks, and nothing for VoiceOver.
+  func shown(_ shown: Bool) -> some View {
+    opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
+  }
+
   /// Just the glass half of `themedSurface` (draws nothing for flat themes or non-glass
   /// roles). Use with `.background(role.fill, in: shape)` when the glass must sit outside a
   /// clip or overlay.
@@ -183,17 +188,13 @@ struct WindowSurface: View {
 }
 
 private struct WindowBackdrop: NSViewRepresentable {
-  var material: NSVisualEffectView.Material = .underWindowBackground
-
   func makeNSView(context: Context) -> NSVisualEffectView {
     let v = NSVisualEffectView()
     v.blendingMode = .behindWindow
     v.state = .followsWindowActiveState
-    v.material = material
+    v.material = .underWindowBackground
     return v
   }
 
-  func updateNSView(_ v: NSVisualEffectView, context: Context) {
-    v.material = material
-  }
+  func updateNSView(_ v: NSVisualEffectView, context: Context) {}
 }
