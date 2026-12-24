@@ -1758,7 +1758,14 @@ func subagentOrchestratorTests(_ t: T) throws {
       // A blank id names nobody, not the only subagent there is.
       let client = SubagentBridgeClient(socketPath: iso.socketPath, token: bridge.register(threadID: root.id, depth: 0))
       defer { client.close() }
-      t.eq(try bridgeCall(t, rig, client, "cancel_agent", ["subagent_id": " "])["isError"]?.bool, true)
+      for (tool, args) in [
+        ("cancel_agent", ["subagent_id": " "]), ("agent_status", ["subagent_id": " "]),
+        ("wait_agents", ["subagent_ids": [""]]),
+      ] as [(String, JSON)] {
+        t.expect(try bridgeCall(t, rig, client, tool, args)["isError"]?.bool == true, tool)
+      }
+      let unknown = try bridgeCall(t, rig, client, "cancel_agent", ["subagent_id": " bogus "])
+      t.expect(unknown["text"]?.string?.contains("matching ' bogus '") == true, "quoted as it was given")
       t.expect(busy(leaf))
       t.eq(try call(root, "cancel_agent", .object(args))["note"], nil)
       t.expect(rig.wait { !busy(leaf) }, "leaf stops with its orchestrator")

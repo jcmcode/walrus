@@ -291,9 +291,7 @@ public final class SubagentCoordinator {
 
   private static func insertAfterFirstToken(_ insertion: String, in command: String) -> String {
     let trimmed = command.trimmingCharacters(in: .whitespaces)
-    guard !trimmed.isEmpty else { return command }
-    let end = CommandLine.firstWordEnd(trimmed)
-    return "\(trimmed[..<end]) \(insertion)\(trimmed[end...])"
+    return trimmed.isEmpty ? command : CommandLine.inserting(insertion, afterFirstWordOf: trimmed)
   }
 
   // MARK: - Session lifecycle notifications (forwarded from AppModel / host)
@@ -850,7 +848,7 @@ public final class SubagentCoordinator {
 
   private func handleSendToAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
-    let idRaw = try Self.requiredString(args, "subagent_id")
+    let idRaw = try requireChildID(args)
     let message = try Self.requiredString(args, "message")
     let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
     let wait = args["wait"]?.bool ?? true
@@ -947,7 +945,7 @@ public final class SubagentCoordinator {
 
   private func handleCancelAgent(caller: SubagentCaller, args: JSON) throws -> JSON {
     let (host, parent) = try requireParent(caller)
-    let child = try resolveOwnedChild(Self.requiredString(args, "subagent_id"), parentID: parent.id, host: host)
+    let child = try resolveOwnedChild(requireChildID(args), parentID: parent.id, host: host)
     let session = host.existingSession(child.id)
     if let session, args["shutdown"]?.bool != true {
       session.cancel()
@@ -965,7 +963,7 @@ public final class SubagentCoordinator {
 
   private func handleSetAgentOptions(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
-    let child = try resolveOwnedChild(Self.requiredString(args, "subagent_id"), parentID: parent.id, host: host)
+    let child = try resolveOwnedChild(requireChildID(args), parentID: parent.id, host: host)
     let model = Self.optionalString(args["model"])
     let effort = Self.optionalString(args["effort"])
     let requestedMode = Self.optionalString(args["mode"])
@@ -1005,7 +1003,7 @@ public final class SubagentCoordinator {
 
   private func handleFinishAgentWorktree(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
-    let idRaw = try Self.requiredString(args, "subagent_id")
+    let idRaw = try requireChildID(args)
     guard let rawAction = args["action"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
       !rawAction.isEmpty
     else {
@@ -1386,8 +1384,17 @@ public final class SubagentCoordinator {
     let needle = idRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if let uuid = UUID(uuidString: needle), let hit = children.first(where: { $0.id == uuid }) { return hit }
     let prefixHits = children.filter { $0.id.uuidString.lowercased().hasPrefix(needle) }
-    if prefixHits.count == 1 { return prefixHits[0] }
+    // A blank prefix matches every id, so it would name an only subagent.
+    if !needle.isEmpty, prefixHits.count == 1 { return prefixHits[0] }
     throw CoordinatorError("No subagent found matching '\(idRaw)' for this thread.")
+  }
+
+  /// As the caller wrote it, for errors; `resolveOwnedChild` trims it.
+  private func requireChildID(_ args: JSON) throws -> String {
+    guard let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty else {
+      throw CoordinatorError("Missing required parameter 'subagent_id'.")
+    }
+    return idRaw
   }
 
   private static func optionalString(_ j: JSON?) -> String? {
