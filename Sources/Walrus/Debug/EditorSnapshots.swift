@@ -2202,6 +2202,11 @@ enum EditorSnapshots: SnapshotArea {
           m.closeReader()
           m.showCode()
           shots.shot("layout-empty", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
+          m.toggleMaximizedEditor()
+          m.markdownDock?.split(.trailing)
+          shots.shot("layout-empty-split-maximized", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
+          m.markdownDock.map { $0.dissolvePane($0.panes.focused) }
+          m.toggleMaximizedEditor()
           m.openInCode("README.md", in: chats[0].id)
           m.showDiff = false
           shots.shot("layout-document", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }

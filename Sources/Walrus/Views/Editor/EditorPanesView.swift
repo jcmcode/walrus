@@ -99,7 +99,7 @@ private struct EditorPaneView: View {
       } else if let doc = dock.doc(pane.selected) {
         MarkdownDocumentPane(doc: doc, dock: dock, pane: pane.id, width: size.width).id(doc.id)
       } else {
-        EditorEmptyState()
+        EditorEmptyState(inUse: dock.panes.focused == pane.id)
       }
     }
   }
