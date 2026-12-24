@@ -763,10 +763,8 @@ private struct BrowserStatusLine: View {
       if page.activityLog.entries.isEmpty || page.isPicking {
         doing
       } else {
-        Button { drawer = drawer == .activity ? nil : .activity } label: { doing.contentShape(Rectangle()) }
-          .buttonStyle(.plain)
-          .help(drawer == .activity ? "Hide recent actions" : "Show recent actions")
-          .accessibilityValue(drawer == .activity ? "Expanded" : "Collapsed")
+        drawerButton(.activity, title: "recent actions") { doing }
+          .accessibilityLabel("Recent actions. \(status())")
           .accessibilityHint("Lists the agent's recent actions")
       }
       Spacer(minLength: 6)
@@ -780,7 +778,7 @@ private struct BrowserStatusLine: View {
         .accessibilityLabel("Insert \(errors) console error\(errors == 1 ? "" : "s") into the thread's message")
       }
       if !page.logBook.isEmpty {
-        Button { drawer = drawer == .console ? nil : .console } label: {
+        drawerButton(.console, title: "the console") {
           HStack(spacing: 3) {
             if errors == 0 {
               Text(messages > 0 ? "\(messages) message\(messages == 1 ? "" : "s")" : "Console").font(Theme.ui(10.5))
@@ -790,11 +788,8 @@ private struct BrowserStatusLine: View {
             }
           }
           .foregroundStyle(errors == 0 ? Theme.textMuted : Theme.amber)
-          .contentShape(Rectangle())
+          .fixedSize()
         }
-        .buttonStyle(.plain)
-        .help(drawer == .console ? "Hide the console" : "Show the console")
-        .accessibilityValue(drawer == .console ? "Expanded" : "Collapsed")
         .accessibilityHint("Lists the page's console messages and requests")
       }
     }
@@ -803,33 +798,59 @@ private struct BrowserStatusLine: View {
     .background(page.userInControl ? Theme.accent.opacity(0.12) : Theme.sidebar)
   }
 
-  @ViewBuilder private var doing: some View {
+  private func drawerButton(_ target: BrowserDrawer, title: String, @ViewBuilder label: () -> some View) -> some View {
+    let open = drawer == target
+    return Button { drawer = open ? nil : target } label: {
+      HStack(spacing: 4) {
+        label()
+        Image(systemName: open ? "chevron.down" : "chevron.up")
+          .font(.system(size: 8, weight: .semibold))
+          .foregroundStyle(open ? Theme.accent : Theme.textMuted)
+          .accessibilityHidden(true)
+      }
+      .padding(.horizontal, 5).frame(height: 20)
+      .background(open ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: 4))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help((open ? "Hide " : "Show ") + title)
+    .accessibilityValue(open ? "Expanded" : "Collapsed")
+  }
+
+  private func status(compact: Bool = false) -> String {
+    if page.takeOverPending {
+      return "Taking over once \(agentName) finishes \(page.activity?.text.lowercased() ?? "its current action")…"
+    }
+    if page.isPicking { return page.pickTarget?.description ?? BrowserPickerView.instructions }
+    if page.userInControl { return "You're driving. The agent's actions are paused until you hand it back." }
+    if let activity = page.activity {
+      return (compact ? "" : agentName + ": ") + activity.text + (activity.failed ? " (failed)" : "")
+    }
+    return (model.config.browserEnabled ? "\(agentName) can drive this browser too." : "Agents' browser tools are off in Settings.")
+      + (page.allowExternal ? "" : " Only local addresses open.")
+  }
+
+  private var doing: some View {
     HStack(spacing: 6) {
       if page.takeOverPending {
         ProgressView().controlSize(.mini).scaleEffect(0.7)
-        Text("Taking over once \(agentName) finishes \(page.activity?.text.lowercased() ?? "its current action")…")
-          .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.tail)
       } else if page.isPicking {
         Image(systemName: "cursorarrow.rays").font(.system(size: 9)).foregroundStyle(Theme.accent)
-        Text(page.pickTarget?.description ?? BrowserPickerView.instructions)
-          .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1).truncationMode(.tail)
       } else if page.userInControl {
         Image(systemName: "hand.raised.fill").font(.system(size: 9)).foregroundStyle(Theme.accent)
-        Text("You're driving. The agent's actions are paused until you hand it back.")
-          .font(Theme.ui(11)).foregroundStyle(Theme.textDim).lineLimit(1)
       } else if let activity = page.activity {
         Circle()
           .fill(activity.failed ? Theme.red : page.busy ? Theme.accent : Theme.textFaint)
           .frame(width: 6, height: 6)
           .opacity(page.busy ? 1 : 0.8)
-        Text(agentName + ": " + activity.text + (activity.failed ? " (failed)" : ""))
-          .font(Theme.ui(11)).foregroundStyle(page.busy ? Theme.text : Theme.textMuted)
-          .lineLimit(1).truncationMode(.tail)
-      } else {
-        Text((model.config.browserEnabled ? "\(agentName) can drive this browser too." : "Agents' browser tools are off in Settings.")
-          + (page.allowExternal ? "" : " Only local addresses open."))
-          .font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
       }
+      ViewThatFits(in: .horizontal) {
+        Text(status()).fixedSize()
+        Text(status(compact: true)).lineLimit(1)
+      }
+      .font(Theme.ui(11))
+      .foregroundStyle(page.takeOverPending || page.isPicking || page.userInControl
+        ? Theme.textDim : page.busy ? Theme.text : Theme.textMuted)
     }
   }
 

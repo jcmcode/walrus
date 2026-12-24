@@ -355,7 +355,7 @@ func browserURLPolicyTests(_ t: T) throws {
     _ = try BrowserURLPolicy.resolve("example.com", allowExternal: false)
     t.fail("expected a refusal")
   } catch {
-    t.expect(error.localizedDescription.contains("Settings → Browser"))
+    t.expect(error.localizedDescription.contains("Settings › Browser"))
   }
 
   // Bare words aren't addresses: a clear refusal instead of a failed connection to `http://youtube/`.
