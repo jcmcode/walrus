@@ -125,6 +125,7 @@ struct NewThreadSheet: View {
                   Text(spec.name)
                     .font(Theme.ui(12.5, active ? .semibold : .regular))
                     .foregroundStyle(active ? Theme.text : Theme.textDim)
+                    .lineLimit(1).minimumScaleFactor(0.8)  // five agents leave little room each
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 9)

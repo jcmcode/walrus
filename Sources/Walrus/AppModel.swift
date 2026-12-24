@@ -484,10 +484,7 @@ final class AppModel {
   @ObservationIgnored var newChatAttachments: [UUID: [Attachment]] = [:] {
     didSet {
       guard !takingNewChatAttachments else { return }
-      let referenced = Set(
-        newChatAttachments.values.flatMap { $0.map(\.path) }
-          + draftAttachments.values.flatMap { $0.map(\.path) })
-      var seen = referenced
+      var seen = Set((Array(newChatAttachments.values) + draftAttachments.values).joined().map(\.path))
       let removed = oldValue.values.joined().filter { seen.insert($0.path).inserted }
       guard !removed.isEmpty else { return }
       Task.detached(priority: .utility) { for a in removed { AttachmentStaging.discard(a) } }
@@ -2594,10 +2591,7 @@ final class AppModel {
     // Memory-only new-chat attachments aren't persisted across launches: clean up their
     // staged copies synchronously before the process exits.
     let savedTrayPaths = Set(draftAttachments.values.flatMap { $0.map(\.path) })
-    let unsentNewChat = newChatAttachments.values.flatMap { $0 }
-    takingNewChatAttachments = true
-    newChatAttachments.removeAll()
-    takingNewChatAttachments = false
+    let unsentNewChat = newChatAttachments.keys.flatMap { takeNewChatAttachments(for: $0) }
     for a in unsentNewChat where !savedTrayPaths.contains(a.path) { AttachmentStaging.discard(a) }
     // Pages are ephemeral: don't save their panes into the layouts.
     browsers.closeAll()
