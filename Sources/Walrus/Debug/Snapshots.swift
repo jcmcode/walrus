@@ -103,13 +103,19 @@ enum Snapshots {
     try body(dir)
   }
 
+  private struct GitFailure: LocalizedError, CustomStringConvertible {
+    let message: String
+    var errorDescription: String? { message }
+    var description: String { message }
+  }
+
   /// Runs git in `dir` with a fixed fixture identity and disabled hooks/signing.
   @discardableResult
   static func git(_ dir: String, _ args: [String]) throws -> String {
     let r = Shell.run(
       ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
        "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null"] + args, cwd: dir)
-    guard r.ok else { throw GitError("git \(args.joined(separator: " ")): \(r.stderr)") }
+    guard r.ok else { throw GitFailure(message: "git \(args.joined(separator: " ")): \(r.stderr)") }
     return r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 

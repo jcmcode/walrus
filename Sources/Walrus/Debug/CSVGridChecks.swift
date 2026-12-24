@@ -9,7 +9,8 @@ enum CSVGridChecks {
   static func run() {
     let size = CGSize(width: 440, height: 220)
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-csv-grid-\(UUID())")
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+    catch { fail("could not create a scratch project: \(error)") }
     defer { try? FileManager.default.removeItem(at: dir) }
     let model = Snapshots.scratchModel(in: dir)
     let project = Project(name: "Market", path: dir.path)
