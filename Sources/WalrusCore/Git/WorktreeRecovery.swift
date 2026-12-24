@@ -45,6 +45,20 @@ extension Git {
     } catch { return .failure(error) }
   }
 
+  /// An atomic write goes to a second file first, named after the record, and a kill can leave
+  /// it behind. Every record is written under its lock, so with the lock held nobody is
+  /// writing, and a file with exactly such a name was never finished.
+  private static func discardStaleWrite(_ file: URL) {
+    let name = file.lastPathComponent
+    guard let range = name.range(of: #"^[0-9a-f]{20}\.(json|recreating|[0-9A-F-]{36}\.json)(\.retry)?\.sb-[0-9a-f]{8}-[A-Za-z0-9]{6}$"#,
+                                 options: .regularExpression), range == name.startIndex..<name.endIndex else { return }
+    var info = stat()
+    guard lstat(file.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(), info.st_nlink == 1,
+      let fd = try? openRemovalLock(record: removalDirectory.path + "/" + name.prefix(20) + ".json") else { return }
+    defer { close(fd) }
+    _ = unlink(file.path)
+  }
+
   /// A dismissed removal stays quiet until its folder turns up again. Then it is recovered
   /// like any other, but gives way to whatever has used the path since.
   private static func reviveDismissed(_ file: URL) -> UUID? {
@@ -106,6 +120,7 @@ extension Git {
       let cause = ((error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError)?.localizedDescription
       problem(removalDirectory.path, "Cannot read recovery records. " + (cause ?? error.localizedDescription))
     }
+    files.forEach(discardStaleWrite)
     for file in files where file.pathExtension == "dismissed" {
       if let id = reviveDismissed(file) { known.insert(id) }
       if entryExists(file.deletingPathExtension().path) { files.append(file.deletingPathExtension()) }

@@ -239,3 +239,28 @@ func removedBranchTests(_ t: T) throws {
     t.expect(!fm.fileExists(atPath: path) && rev(repo, ["branch", "--list", "fresh"]) != "")
   }
 }
+
+/// Foundation's atomic write leaves its second file behind when it is killed.
+func staleWriteTests(_ t: T) throws {
+  let fm = FileManager.default
+  try interrupted(.moved) { repo, path, _ in
+    let folder = repo + "/.git/worktree-removals"
+    let record = try fm.contentsOfDirectory(atPath: folder).first { $0.hasSuffix(".json") }!
+    let stale = [record, record + ".retry", String(record.dropLast(5)) + ".\(UUID()).json", String(record.dropLast(5)) + ".recreating"]
+      .map { $0 + ".sb-78413b6f-5iVWns" }
+    let others = ["notes.json.sb-78413b6f-5iVWns", record + ".sb-78413b6f-5iVWns.txt", record + ".sb-backup", record + ".copy"]
+    for name in stale + others { write(folder, name, "x") }
+    try fm.createDirectory(atPath: folder + "/" + record + ".sb-00000000-folder", withIntermediateDirectories: false)
+    func left() throws -> Set<String> { Set(try fm.contentsOfDirectory(atPath: folder)) }
+    // A write that is still going has the lock.
+    let lock = open(folder + "/" + record + ".lock", O_RDWR | O_EXLOCK | O_NONBLOCK | O_CLOEXEC)
+    t.expect(lock >= 0)
+    _ = Git.recoverWorktreeRemovals()
+    t.expect(try left().isSuperset(of: stale))
+    close(lock)
+    _ = Git.recoverWorktreeRemovals()
+    t.expect(try left().isDisjoint(with: stale))
+    t.expect(try left().isSuperset(of: others + [record + ".sb-00000000-folder"]))
+    t.expect(!Git.removalPending(path) && text(path + "/readme") == "edited")
+  }
+}
