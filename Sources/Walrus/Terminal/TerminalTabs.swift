@@ -12,29 +12,44 @@ final class TerminalTabStore {
   private let directory = Snapshots.isIsolatedRun ? nil : Paths.supportDir.appendingPathComponent("terminal-tabs")
   private let writes = DispatchQueue(label: "walrus.terminal-tabs", qos: .utility)
 
+  private(set) var restores = TerminalDrawer.Restores()
+
+  func requestRestore(_ id: UUID, addingTab: Bool = false) {
+    guard drawers[id] == nil else { return }
+    restores.begin(id, addingTab: addingTab)
+  }
+
+  func cancelRestore(_ id: UUID) { restores.cancel(id) }
+
   /// Wait for the private socket before mounting any panes. Otherwise a default
   /// pane could recreate a first tab that the user closed before quitting.
-  func prepare(_ thread: ThreadInfo, model: AppModel) async {
-    let id = thread.id
-    guard drawers[id] == nil else { return }
-    guard let file = directory?.appendingPathComponent(id.uuidString + ".json") else {
-      drawers[id] = TerminalDrawer(thread: id)
-      return
+  func prepare(_ request: TerminalDrawer.Restores.Request, model: AppModel) async {
+    let id = request.thread
+    guard restores.pending[id] == request, !model.worktreeUnavailable(id) else { return }
+    let result: TerminalDrawer?
+    if let file = directory?.appendingPathComponent(id.uuidString + ".json") {
+      result = await Task.detached { [writes] in
+        // A previous checkout's deletion must finish before the new one reads.
+        let data = writes.sync { try? Data(contentsOf: file) }
+        return request.restore(data: data, sessions: Tmux.checkedSessions())
+      }.value
+    } else {
+      result = request.restore(data: nil, sessions: [])
     }
-    let drawer = await Task.detached {
-      TerminalDrawer.restore(thread: id, data: try? Data(contentsOf: file), sessions: Tmux.sessions())
-    }.value
-    guard !Task.isCancelled, drawers[id] == nil, model.isAvailable(id) else { return }
-    drawers[id] = drawer
-    save(id)
+    guard !Task.isCancelled, model.isAvailable(id), !model.worktreeUnavailable(id) else { return }
+    finish(request, drawer: result)
+  }
+
+  func finish(_ request: TerminalDrawer.Restores.Request, drawer: TerminalDrawer?) {
+    guard let drawer = restores.finish(request, drawer: drawer) else { return }
+    drawers[request.thread] = drawer
+    save(request.thread)
   }
 
   private func save(_ id: UUID) {
-    guard let directory else { return }
-    let drawer = drawers[id]
+    guard let directory, let drawer = drawers[id] else { return }
     writes.async {
       let file = directory.appendingPathComponent(id.uuidString + ".json")
-      guard let drawer else { try? FileManager.default.removeItem(at: file); return }
       try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
       try? JSONEncoder().encode(drawer).write(to: file, options: .atomic)
     }
@@ -53,14 +68,20 @@ final class TerminalTabStore {
   }
 
   func select(_ tabID: UUID, for thread: ThreadInfo, model: AppModel) {
+    guard drawers[thread.id]?.tabs.contains(where: { $0.id == tabID }) == true else { return }
     drawers[thread.id]?.active = tabID
     save(thread.id)
   }
 
   @discardableResult
-  func addTab(for thread: ThreadInfo, model: AppModel) -> TerminalTabItem {
+  func addTab(for thread: ThreadInfo, model: AppModel) -> TerminalTabItem? {
     let id = thread.id
-    let item = drawers[id, default: TerminalDrawer(thread: id)].add(thread: id)
+    guard !model.worktreeUnavailable(id) else { return nil }
+    guard let item = drawers[id]?.add(thread: id) else {
+      // The palette can ask for a tab before the drawer has ever been shown.
+      requestRestore(id, addingTab: true)
+      return nil
+    }
     save(id)
     return item
   }
@@ -92,7 +113,10 @@ final class TerminalTabStore {
 
   func removeAll(for threadID: UUID) -> [String] {
     let names = drawers.removeValue(forKey: threadID)?.tabs.map(\.sessionName) ?? []
-    save(threadID)
+    cancelRestore(threadID)
+    if let file = directory?.appendingPathComponent(threadID.uuidString + ".json") {
+      writes.async { try? FileManager.default.removeItem(at: file) }
+    }
     return names
   }
 }
@@ -108,10 +132,24 @@ struct TerminalTabs: View {
   private var store: TerminalTabStore { .shared }
 
   var body: some View {
+    let request = visible && !model.worktreeUnavailable(thread.id) ? store.restores.pending[thread.id] : nil
     Group {
-      if store.ready(thread.id) { drawer } else { Color.clear }
+      if store.ready(thread.id) {
+        drawer
+      } else if store.restores.failed.contains(thread.id) {
+        HStack(spacing: 10) {
+          Text("Couldn’t check terminal sessions.").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+          Button("Retry") { store.requestRestore(thread.id) }
+          Button("Hide") { model.closeTerminalDrawer(thread.id) }
+        }
+        .controlSize(.small)
+      } else {
+        Text("Checking terminal sessions…").font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+      }
     }
-    .task(id: thread.id) { await store.prepare(thread, model: model) }
+    .task(id: request) {
+      if let request { await store.prepare(request, model: model) }
+    }
   }
 
   private var drawer: some View {

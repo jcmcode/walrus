@@ -395,6 +395,8 @@ extension AppModel {
     let ids = Set((WorktreeRelease(thread: owner, in: threads, projects: projects)?.users ?? [owner]).map(\.id))
       .union([thread.id])
     worktreeWork.formUnion(ids)
+    // A checkout lost outside Walrus may still have a drawer lookup in flight.
+    for id in ids { closeTerminalDrawer(id) }
     Task {
       let result = await Task.detached {
         Git.recreateWorktree(repo: project.path, path: root, branch: branch).map { ($0, FreshWorktrees.note(root)) }

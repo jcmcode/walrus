@@ -193,7 +193,7 @@ enum TerminalFocusChecks {
     // window (`PaneMouseFocus.checkFocus`), and an isolated run never has one.
 
     click(point(view(drawerName)))
-    let added = TerminalTabStore.shared.addTab(for: chat, model: model)  // the drawer's +
+    guard let added = TerminalTabStore.shared.addTab(for: chat, model: model) else { fail("couldn't add a drawer tab") }
     names.append(added.sessionName)
     let tabReady = Snapshots.wait(upTo: 10, step: 0.05) {
       view(added.sessionName)?.window === window && Tmux.hasSession(added.sessionName) && holder() == added.sessionName

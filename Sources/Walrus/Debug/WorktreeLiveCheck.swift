@@ -89,7 +89,11 @@ enum WorktreeLiveCheck {
     }
     // Something still running in the checkout: the removal is refused, and nothing it only
     // stopped is forgotten (the drawer's tabs stay registered).
-    TerminalTabStore.shared.addTab(for: thread, model: model)
+    let store = TerminalTabStore.shared
+    store.requestRestore(thread.id)
+    guard let initial = store.restores.pending[thread.id] else { fail("missing initial drawer request") }
+    store.finish(initial, drawer: initial.restore(data: nil, sessions: []))
+    store.addTab(for: thread, model: model)
     let tabs = TerminalTabStore.shared.sessionNames(for: thread.id)
     if tabs.count != 2 { fail("the drawer didn't register its tabs") }
     func sleeper() -> Process {
@@ -109,6 +113,8 @@ enum WorktreeLiveCheck {
     if !fm.fileExists(atPath: wt) || !model.missingWorktrees.isEmpty { fail("a worktree with a process in it was removed") }
     if TerminalTabStore.shared.sessionNames(for: thread.id) != tabs { fail("a refused removal forgot the drawer's tabs") }
 
+    store.requestRestore(child.id)
+    guard let old = store.restores.pending[child.id] else { fail("missing child drawer request") }
     model.removeWorktree(for: thread)
     wait("removal never finished") { model.missingWorktrees == [thread.id, child.id] && model.worktreeWork.isEmpty }
     if fm.fileExists(atPath: wt) { fail("the folder is still there") }
@@ -117,8 +123,11 @@ enum WorktreeLiveCheck {
     if model.worktreeRelease(for: thread) != nil { fail("a removed worktree offers removal again") }
     if !TerminalTabStore.shared.sessionNames(for: thread.id).isEmpty { fail("a removed worktree's drawer tabs are still registered") }
 
+    if store.restores.pending[child.id] != nil { fail("removal kept a drawer lookup alive") }
     model.recreateWorktree(for: child)
     wait("recreation never finished") { model.missingWorktrees.isEmpty && model.worktreeWork.isEmpty }
+    store.finish(old, drawer: old.restore(data: nil, sessions: []))
+    if store.ready(child.id) { fail("a late drawer lookup survived recreation") }
     if read(wt + "/base.txt") != "edited\n" || read(wt + "/untracked.txt") != "new\n" {
       fail("uncommitted work didn't come back")
     }

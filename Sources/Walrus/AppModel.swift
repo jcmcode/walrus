@@ -351,15 +351,22 @@ final class AppModel {
     var symbol: String { "plusminus" }
   }
   private(set) var terminalThreads = Set<UUID>()
-  func closeTerminalDrawer(_ thread: UUID) { terminalThreads.remove(thread) }
+  func closeTerminalDrawer(_ thread: UUID) {
+    terminalThreads.remove(thread)
+    TerminalTabStore.shared.cancelRestore(thread)
+  }
   var showTerminal: Bool {
     get { selection.map(terminalThreads.contains) ?? false }
     set {
       guard let selection else { return }
       // No shell in a folder that isn't there: tmux would start it in the home folder.
       if newValue, missingWorktrees.contains(selection) || worktreeWork.contains(selection) { return NSSound.beep() }
-      if newValue { revealPanes() }
-      if newValue { terminalThreads.insert(selection) } else { terminalThreads.remove(selection) }
+      if newValue {
+        revealPanes()
+        if terminalThreads.insert(selection).inserted { TerminalTabStore.shared.requestRestore(selection) }
+      } else {
+        closeTerminalDrawer(selection)
+      }
     }
   }
   var showDiff = false
@@ -1575,7 +1582,7 @@ final class AppModel {
     }
     if closeInEditor() { return }
     if let thread = DrawerFocusMarker.focusedDrawer(in: main), terminalThreads.contains(thread) {
-      terminalThreads.remove(thread)
+      closeTerminalDrawer(thread)
       return
     }
     guard showingWorkspace, workspace.threadIDs.count > 1 else {
@@ -1600,7 +1607,7 @@ final class AppModel {
     spaces.remove(thread: thread) {
       project(for: thread).flatMap { mostRecentThread(in: $0)?.id }
     }
-    terminalThreads.remove(thread.id)
+    closeTerminalDrawer(thread.id)
     if let index = projects.firstIndex(where: { $0.id == thread.projectID }) {
       projects[index].threadOrder?.removeAll { $0 == thread.id }
     }

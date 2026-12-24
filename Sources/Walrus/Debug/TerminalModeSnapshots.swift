@@ -21,7 +21,30 @@ enum TerminalModeSnapshots: SnapshotArea {
     }
 
     let store = TerminalTabStore.shared
-    let tab = store.addTab(for: thread, model: r.model)
+    func request() -> WalrusCore.TerminalDrawer.Restores.Request {
+      store.requestRestore(thread.id)
+      guard let request = store.restores.pending[thread.id] else { Snapshots.fail("missing drawer request") }
+      return request
+    }
+    let stale = request()
+    r.model.closeTerminalDrawer(thread.id)
+    let reopened = request()
+    store.finish(stale, drawer: stale.restore(data: nil, sessions: []))
+    store.select(thread.id, for: thread, model: r.model)
+    store.finish(reopened, drawer: reopened.restore(data: nil, sessions: nil))
+    guard !store.ready(thread.id), store.restores.failed.contains(thread.id) else {
+      Snapshots.fail("a closed drawer or failed lookup mounted a shell")
+    }
+    r.shot("terminal-drawer-retry", CGSize(width: 500, height: 120)) {
+      TerminalTabs(thread: thread)
+    }
+    r.model.closeTerminalDrawer(thread.id)
+    let retry = request()
+    store.finish(retry, drawer: retry.restore(data: nil, sessions: []))
+    guard let tab = store.addTab(for: thread, model: r.model) else { Snapshots.fail("drawer retry failed") }
+    store.select(UUID(), for: thread, model: r.model)
+    guard store.activeID(for: thread, model: r.model) == tab.id else { Snapshots.fail("selected a missing tab") }
+    print("ok drawer retry and selection")
     store.rename(tab.id, to: "Tests", for: thread, model: r.model)
     r.shot("terminal-drawer", CGSize(width: 760, height: 140)) {
       TerminalTabs(thread: thread)

@@ -18,7 +18,8 @@ A lightweight native macOS app for working with all your coding agents in one pl
 - **Real terminals underneath.** ⌘T (or the top bar's terminal button) opens a terminal beside the
   current chat, in its directory; it belongs to that chat, leaving the screen with it and coming back
   in the same arrangement. ⌘J toggles a terminal drawer under the chat. Its live tabs keep their
-  names and selection across restarts. Terminals are embedded
+  names and selection across restarts. If Walrus can’t check which sessions are running, click
+  **Retry** or reopen the drawer. Terminals are embedded
   (libghostty, themed to match Walrus; no Ghostty install needed, or opt into your own Ghostty config
   in Settings › Terminal) and backed by tmux on a private `walrus` socket, so they survive restarts.
   Each chat pane has a "Chat | Terminal UI" switch (⇧⌘T) that swaps the chat for the agent's own TUI,

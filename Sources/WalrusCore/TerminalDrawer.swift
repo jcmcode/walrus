@@ -9,6 +9,50 @@ package struct TerminalDrawer: Codable, Sendable {
     package let sessionName: String
   }
 
+  /// Every opening owns its lookup. A late result can't write through a close,
+  /// worktree removal or a second opening, even when the thread ID hasn't changed.
+  package struct Restores {
+    package struct Request: Equatable, Sendable {
+      fileprivate let id = UUID()
+      package let thread: UUID
+      fileprivate let addingTab: Bool
+
+      package func restore(data: Data?, sessions: [String]?) -> TerminalDrawer? {
+        guard let sessions else { return nil }
+        var drawer = TerminalDrawer.restore(thread: thread, data: data, sessions: sessions)
+        if addingTab { drawer.add(thread: thread) }
+        return drawer
+      }
+    }
+
+    package private(set) var pending: [UUID: Request] = [:]
+    package private(set) var failed: Set<UUID> = []
+
+    package init() {}
+
+    @discardableResult
+    package mutating func begin(_ thread: UUID, addingTab: Bool = false) -> Request {
+      let request = Request(thread: thread, addingTab: addingTab)
+      failed.remove(thread)
+      pending[thread] = request
+      return request
+    }
+
+    package mutating func cancel(_ thread: UUID) {
+      pending[thread] = nil
+      failed.remove(thread)
+    }
+
+    /// Only a successful, current lookup may mount shells or replace the saved file.
+    package mutating func finish(_ request: Request, drawer: TerminalDrawer?) -> TerminalDrawer? {
+      let thread = request.thread
+      guard pending[thread] == request else { return nil }
+      pending[thread] = nil
+      if drawer == nil { failed.insert(thread) }
+      return drawer
+    }
+  }
+
   package var tabs: [Tab]
   package var active: UUID
 
@@ -28,6 +72,7 @@ package struct TerminalDrawer: Codable, Sendable {
     active = thread
   }
 
+  @discardableResult
   package mutating func add(thread: UUID) -> Tab {
     let id = UUID()
     // A label can be reused after a close. The underlying session never should be.
