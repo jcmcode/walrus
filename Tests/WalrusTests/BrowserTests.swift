@@ -66,6 +66,14 @@ func browserProtocolTests(_ t: T) throws {
     t.eq(tool["inputSchema"]?["type"]?.string, "object")
     t.expect((tool["description"]?.string?.count ?? 0) > 20)
   }
+  // Settings lists the tools from the same table: every one has its own short, plain line, which
+  // stays out of what agents get.
+  t.eq(BrowserTools.all.map(\.name), BrowserTools.names)
+  t.eq(Set(BrowserTools.all.map(\.summary)).count, BrowserTools.names.count)
+  for tool in BrowserTools.all {
+    t.expect((3...60).contains(tool.summary.count) && !tool.summary.contains("_"), tool.summary)
+    t.eq(Set(tool.definition.object?.keys.map { $0 } ?? []), ["name", "description", "inputSchema"])
+  }
   t.expect(BrowserTools.isBrowserTool("browser_click"))
   t.expect(!BrowserTools.isBrowserTool("spawn_agent"))
 

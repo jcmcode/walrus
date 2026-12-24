@@ -667,6 +667,17 @@ extension BrowserDriver {
   public var supportsPageTools: Bool { true }
 }
 
+/// One browser tool: what the agent is told, and what the user is told it can do.
+public struct BrowserTool: Identifiable, Sendable {
+  public let name: String
+  /// A few plain words for Settings. It isn't sent to agents, whose clients may show a tool's
+  /// title in place of the name Walrus recognizes its own tools by.
+  public let summary: String
+  public let definition: JSON
+
+  public var id: String { name }
+}
+
 /// Tool names and the MCP schemas `walrus-mcp` lists.
 public enum BrowserTools {
   public static let navigate = "browser_navigate"
@@ -742,18 +753,24 @@ public enum BrowserTools {
     groups.reduce(into: [:]) { $0.merge($1) { a, _ in a } }
   }
 
-  private static func tool(_ name: String, _ description: String, properties: [String: JSON] = [:], required: [String] = [])
-    -> JSON
-  {
+  private static func tool(
+    _ name: String, summary: String, _ description: String, properties: [String: JSON] = [:], required: [String] = []
+  ) -> BrowserTool {
     var schema: [String: JSON] = ["type": "object", "properties": .object(properties)]
     if !required.isEmpty { schema["required"] = .array(required.map { .string($0) }) }
-    return ["name": .string(name), "description": .string(description), "inputSchema": .object(schema)]
+    return BrowserTool(
+      name: name, summary: summary,
+      definition: ["name": .string(name), "description": .string(description), "inputSchema": .object(schema)])
   }
 
-  public static var definitions: [JSON] {
+  /// Every tool as `walrus-mcp` lists it.
+  public static var definitions: [JSON] { all.map(\.definition) }
+
+  public static var all: [BrowserTool] {
     [
       tool(
         navigate,
+        summary: "Open a page, go back or forward, and reload",
         "Open a URL in your own Walrus browser (a WebKit page the user can watch in a Walrus pane), or go back, forward or reload. Use it to check web UIs you are building, e.g. a dev server at http://localhost:3000. Only local addresses open unless the user has allowed other sites. Waits for the page to load and returns its title and URL. The browser has a fresh private profile (no cookies from the user's browsers).",
         properties: merged([
           "url": ["type": "string", "description": "URL to open. 'localhost:5173/path' gets http:// added."],
@@ -764,6 +781,7 @@ public enum BrowserTools {
         ], dialogProperties)),
       tool(
         snapshot,
+        summary: "Read the page’s text, controls and field values",
         "Read the current page as an accessibility-style outline: roles, names, values and states, with a ref (e.g. [ref=e12]) on each element you can act on. Prefer this over screenshots to find elements and check text. Take a new snapshot after the page changes; old refs stop working. On big pages, pass a 'selector' (e.g. 'main', '#content', 'form') or a 'ref' to outline only that element and its contents. A scoped snapshot still replaces all refs, so refs outside the scope stop working too.",
         properties: [
           "ref": [
@@ -777,20 +795,24 @@ public enum BrowserTools {
         ]),
       tool(
         screenshot,
+        summary: "Take a picture of the page or part of it",
         "Capture a PNG of the visible part of the page, or of one element (pass its ref or selector). Use it to check layout and visual details a snapshot can't show. The image is also saved to a temporary file whose path is returned.",
         properties: targetProperties),
       tool(
         click,
+        summary: "Click and double-click",
         "Click an element: scrolls it into view, moves the pointer onto it (as browser_hover does) and dispatches pointer, mouse and click events at its center. Fails if another element covers it. Elements inside iframes aren't reachable. Returns the page title and URL afterwards (a click can navigate), plus any dialog, popup or download it caused. confirm()/prompt() dialogs are dismissed unless you pass dialog: 'accept'.",
         properties: merged(targetProperties, [
           "double_click": ["type": "boolean", "description": "Double-click instead (default false)."]
         ], dialogProperties)),
       tool(
         hover,
+        summary: "Move the pointer over something",
         "Move the pointer over an element without clicking, to reveal hover-only UI such as menus, tooltips and row actions: scrolls it into view and moves a pointer to its center, firing pointer and mouse over/enter/move events (and out/leave on what it leaves) and applying CSS :hover styles. The hover lasts until another hover or click moves the pointer, or the user's own mouse crosses the page; the user's real cursor isn't moved. Fails if another element covers it. Take a browser_snapshot afterwards to see what appeared.",
         properties: targetProperties),
       tool(
         type,
+        summary: "Type into fields and pick options",
         "Type text into an input, textarea, contenteditable element or select (picks the option whose label or value matches). Without ref/selector, types into the focused element. Replaces the current value unless clear=false.",
         properties: merged(targetProperties, [
           "text": ["type": "string", "description": "Text to enter. An empty string clears the field."],
@@ -800,12 +822,14 @@ public enum BrowserTools {
         required: ["text"]),
       tool(
         pressKey,
+        summary: "Press keys",
         "Press a key on the focused element: Enter, Escape, Tab, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space or a single character, optionally with modifiers like 'Shift+Tab' or 'Meta+a'.",
         properties: merged(
           ["key": ["type": "string", "description": "Key name, optionally with modifiers joined by '+'."]], dialogProperties),
         required: ["key"]),
       tool(
         scroll,
+        summary: "Scroll",
         "Scroll. With 'ref' or 'selector' alone, brings that element into view. With 'dy' and/or 'dx', scrolls by that many pixels: the page, or the scrollable area the element is in. If the page itself doesn't scroll, its largest scrollable area does. Returns how far it moved and where the end is. Clicking and typing scroll to their element by themselves, so use this for content that loads as you scroll, or before a screenshot.",
         properties: merged(targetProperties, [
           "dy": ["type": "number", "description": "Pixels to scroll down (negative: up)."],
@@ -813,6 +837,7 @@ public enum BrowserTools {
         ])),
       tool(
         waitFor,
+        summary: "Wait for something to appear or go away",
         "Wait until text appears on the page, text disappears, a CSS selector matches a visible element, or a number of seconds passes. Useful after actions that load data.",
         properties: [
           "text": ["type": "string", "description": "Wait until this text is visible on the page."],
@@ -823,6 +848,7 @@ public enum BrowserTools {
         ]),
       tool(
         resize,
+        summary: "Change the page’s size, to check phone and tablet layouts",
         "Lay the page out at another size, to check a responsive design: a preset (phone 390×844, tablet 820×1180, desktop 1440×900, or fit, which follows the pane) or a width and height. It stays until changed and the user sees it too. Only the size changes: the page still sees a desktop browser with a mouse.",
         properties: [
           "preset": ["type": "string", "enum": ["fit", "phone", "tablet", "desktop"], "description": "A named size."],
@@ -831,6 +857,7 @@ public enum BrowserTools {
         ]),
       tool(
         evaluate,
+        summary: "Run JavaScript in the page",
         "Run JavaScript in the page and return the result as JSON text. Pass an expression ('document.title', which may 'await'), a function ('() => [...document.links].length'), or statements that 'return' their result. Runs with the page's own globals, also on pages whose CSP forbids eval.",
         properties: merged(
           ["script": ["type": "string", "description": "JavaScript expression, function, or function body."]],
@@ -838,17 +865,19 @@ public enum BrowserTools {
         required: ["script"]),
       tool(
         console,
+        summary: "Read the page’s console",
         "Read console messages, uncaught errors, failed resource loads, navigations and dialogs from the page since it opened (most recent last).",
         properties: [
           "clear": ["type": "boolean", "description": "Clear the messages after reading them (default false)."]
         ]),
       tool(
         network,
+        summary: "See the requests a page made, without their contents",
         "List the page's finished fetch and XMLHttpRequest calls since it opened (most recent last): method, URL without its query, status and duration. Failed ones only (no response, or a status of 400 and up) unless failed_only is false. Bodies and headers aren't recorded; requests from iframes and workers aren't seen.",
         properties: [
           "failed_only": ["type": "boolean", "description": "Only failed requests (default true); false lists all."]
         ]),
-      tool(close, "Close your Walrus browser and its pane. Call it when you are done testing."),
+      tool(close, summary: "Close the browser", "Close your Walrus browser and its pane. Call it when you are done testing."),
     ]
   }
 }

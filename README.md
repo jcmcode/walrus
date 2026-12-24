@@ -43,7 +43,7 @@ A lightweight native macOS app for working with all your coding agents in one pl
   open at the line they name, ⌘-click opens a
   link in your editor, and **Open in Editor** uses the editor set in Settings › General.
 - **Pass things to the agent.** Insert a terminal's recent output or a browser page's console
-  errors into the thread's message, or attach a screenshot of the page. Nothing is sent until you send it.
+  errors into the thread's message, attach a screenshot of the page, or pick an element on it. Nothing is sent until you send it.
 - **Usage in the sidebar.** Claude limits (live from the agent), Codex limits (from its local
   session logs).
 - Notifications that say what happened, with **Allow Once** / **Deny** on the banner when it shows

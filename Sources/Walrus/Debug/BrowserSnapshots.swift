@@ -182,7 +182,7 @@ enum BrowserSnapshots: SnapshotArea {
       BrowserPaneView(page: page, context: .pane(active: false, multiple: true, zoomed: false))
     }
 
-    renderer.shot("browser-settings", CGSize(width: 660, height: 600), settle: 0.3) {
+    renderer.shot("browser-settings", CGSize(width: 660, height: 960), settle: 0.3) {
       BrowserSettings()
     }
     page.userInControl = false
