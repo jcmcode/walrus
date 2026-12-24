@@ -313,8 +313,10 @@ extension CodeMap {
 
   /// The names it doesn't go by, which say best what else is in it.
   private func others(than n: Int, in part: CodeMapOutline.Part) -> String {
-    let names = part.symbols.filter { $0 != n }.map { symbols[$0].name }
-    return names.allSatisfy { $0 == symbols[n].name } ? "\(part.symbols.count) of this name" : "and " + names.joined(separator: ", ")
+    // Each name once: overloads would only push the rest out of sight.
+    var seen: Set<String> = [symbols[n].name]
+    let names = part.symbols.map { symbols[$0].name }.filter { seen.insert($0).inserted }
+    return names.isEmpty ? "\(part.symbols.count) of this name" : "and " + names.joined(separator: ", ")
   }
 
   private func fileScope(_ file: Int, _ place: CodeMapPlace, _ outline: CodeMapOutline, tests: Bool, all: Bool) -> CodeMapScope {
