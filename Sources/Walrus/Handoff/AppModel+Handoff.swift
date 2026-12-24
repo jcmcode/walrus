@@ -60,6 +60,7 @@ extension AppModel {
   func canHandOff(_ source: ThreadInfo) -> Bool {
     // The brief's new thread would start in a checkout that is missing or on its way out.
     !source.isHidden && source.terminalHandoff != true && !worktreeUnavailable(source.id)
+      && !isRemote(source)  // the summarizer and the workspace both need its checkout
   }
 
   func openHandoff(_ source: ThreadInfo) {

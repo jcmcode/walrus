@@ -29,14 +29,14 @@ struct ChatSwitcher: View {
         Menu {
           ChatPaneMenu(id: model.workspace.active)
         } label: {
-          icon("ellipsis")
+          paneBarIcon("ellipsis")
         }
         .menuStyle(.button).buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Hand off, stop, close or archive this chat")
         .accessibilityLabel("Chat actions")
-        Button { model.toggleChatBesideEditor() } label: { icon("sidebar.right") }
+        Button { model.toggleChatBesideEditor() } label: { paneBarIcon("sidebar.right") }
           .buttonStyle(.plain)
           .help("Hide the chat. Its button on the right brings it back.")
           .accessibilityLabel("Hide Chat")
@@ -58,14 +58,6 @@ struct ChatSwitcher: View {
     .frame(height: 22)
     .background(Theme.bg, in: RoundedRectangle(cornerRadius: Theme.radius))
     .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
-  }
-
-  private func icon(_ symbol: String) -> some View {
-    Image(systemName: symbol)
-      .font(.system(size: 10.5, weight: .semibold))
-      .foregroundStyle(Theme.textMuted)
-      .frame(width: 22, height: 20)
-      .contentShape(Rectangle())
   }
 
   /// What closing does to a pane, in one or two words.
@@ -92,6 +84,8 @@ private struct ChatSwitcherTab: View {
     let title = ChatSwitcher.title(id, in: model)
     let status = model.existingSession(id)?.status ?? .idle
     let unread = !active && model[unread: id]
+    let device = thread.flatMap(model.deviceLabel)
+    let place = device.map { " on \($0)" } ?? ""
     HStack(spacing: 3) {
       Button { model.focusPane(id) } label: {
         HStack(spacing: 5) {
@@ -110,13 +104,19 @@ private struct ChatSwitcherTab: View {
               .frame(maxWidth: 210, alignment: .leading)
               .fixedSize()
           }
+          if let device, showsTitle {
+            DeviceMarkLabel(name: device, size: 10, color: active ? Theme.textDim : Theme.textMuted, limit: 12)
+          } else if device != nil {
+            Image(systemName: DeviceBadge.symbol).font(.system(size: 8.5)).foregroundStyle(Theme.textMuted)
+              .accessibilityHidden(true)
+          }
         }
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .help(active ? title : "Show “\(title)” beside the code (⌥⌘→ steps through them)")
-      .accessibilityLabel(unread ? "\(title), unread" : title)
+      .help(active ? title + place : "Show “\(title)”\(place) beside the code (⌥⌘→ steps through them)")
+      .accessibilityLabel(unread ? "\(title)\(place), unread" : title + place)
       .accessibilityValue(status == .needsInput ? "Waiting for you" : status == .working ? "Working" : status == .error ? "Error" : "")
       .accessibilityAddTraits(active ? .isSelected : [])
       if showsTitle {

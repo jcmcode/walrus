@@ -212,6 +212,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     return .terminateLater
   }
 
+  /// Agents on devices aren't part of the question: whatever is answered, they go on.
+  private static func awayNote(_ count: Int) -> String {
+    guard count > 0 else { return "" }
+    return "\n\n" + (count == 1 ? "An agent working on another device keeps" : "\(count) agents working on other devices keep")
+      + " running either way. Reopen Walrus to see what \(count == 1 ? "it" : "they") did."
+  }
+
   @MainActor
   private func confirmQuit(_ model: AppModel) -> NSApplication.TerminateReply {
     guard model.confirmUnsavedMarkdownBeforeQuit() else {
@@ -220,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
     let busy = model.quitBusyCount
     guard busy > 0 else { return .terminateNow }
+    let away = model.deviceBusyCount
     let alert = NSAlert()
     alert.messageText = busy == 1 ? "An agent is still working" : "\(busy) agents are still working"
     let reply: NSApplication.TerminateReply
@@ -231,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         They keep running for \(minutes) minutes after Walrus quits, so you can reopen or update \
         Walrus without interrupting them. If Walrus isn't reopened by then, they stop. \
         Terminals keep running in tmux.
-        """
+        """ + Self.awayNote(away)
       alert.addButton(withTitle: "Quit")
       alert.addButton(withTitle: "Stop Agents and Quit")
       alert.addButton(withTitle: "Cancel")
@@ -243,7 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       default: reply = .terminateCancel
       }
     } else {
-      alert.informativeText = "Quitting stops them. Terminals keep running in tmux."
+      alert.informativeText = "Quitting stops them. Terminals keep running in tmux." + Self.awayNote(away)
       alert.addButton(withTitle: "Quit")
       alert.addButton(withTitle: "Cancel")
       reply = alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
@@ -359,12 +367,18 @@ struct WalrusCommands: Commands {
       .disabled(model.projects.isEmpty)
       Button("New Ramble") {
         model.showMainWindow()
-        if let p = model.newThreadTarget { model.newRamble(in: p) }
+        if let p = model.rambleTarget { model.newRamble(in: p) }
       }
       .keyboardShortcut("b", modifiers: [.command, .shift])
-      .disabled(model.projects.isEmpty)
+      .disabled(model.rambleTarget == nil)
       Button("Add Project…") { ProjectPicker.present(model) }
         .keyboardShortcut("o")
+      if model.config.remoteDevicesEnabled {
+        Button("Add Remote Project…") {
+          model.showMainWindow()
+          model.showAddRemoteProject = true
+        }
+      }
       Divider()
       // ⌘T: a terminal that belongs to the focused chat, split beside it (a project terminal
       // without one; a tab in a popped-out terminal window).
@@ -388,7 +402,7 @@ struct WalrusCommands: Commands {
         model.showMainWindow()
         model.newMarkdown()
       }
-      .disabled(model.projects.isEmpty)
+      .disabled(model.projects.isEmpty || !model.offersCode)
       Button("Open Markdown File…") {
         model.showMainWindow()
         model.choosePanelDocuments()
@@ -427,7 +441,7 @@ struct WalrusCommands: Commands {
     }
     CommandMenu("Project") {
       ForEach(Array(model.projects.prefix(9).enumerated()), id: \.element.id) { i, p in
-        Toggle(p.name, isOn: Binding(get: { model.activeProjectID == p.id }, set: { _ in model.switchProject(p.id) }))
+        Toggle(model.menuName(p), isOn: Binding(get: { model.activeProjectID == p.id }, set: { _ in model.switchProject(p.id) }))
           .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .control)
       }
       if !model.projects.isEmpty { Divider() }
@@ -444,6 +458,17 @@ struct WalrusCommands: Commands {
       }
       .disabled(model.projects.isEmpty)
       Button("Add Project…") { ProjectPicker.present(model) }
+      if model.config.remoteDevicesEnabled {
+        Button("Add Remote Project…") {
+          model.showMainWindow()
+          model.showAddRemoteProject = true
+        }
+        Button("Copies on Devices…") {
+          model.showMainWindow()
+          model.copiesEditor = model.activeProject
+        }
+        .disabled(model.activeProject.map(model.offersCopies) != true)
+      }
     }
     CommandMenu("Thread") {
       Button("Command Palette") {
@@ -462,6 +487,13 @@ struct WalrusCommands: Commands {
         if let doc = model.askableDocument { model.openEditorTask(doc) }
       }
       .disabled(model.askableDocument == nil)
+      if let thread = model.selectedThread, model.canBringBranchHere(thread) || model.bringingBranch.contains(thread.id) {
+        Button("Bring Branch to This Mac…") {
+          model.showMainWindow()
+          model.bringBranchHere(thread)
+        }
+        .disabled(!model.canBringBranchHere(thread))
+      }
       if let thread = model.selectedThread, model.offersAgentSwitching(thread) {
         Button("Switch Agent…") {
           if let thread = model.selectedThread {
@@ -493,7 +525,7 @@ struct WalrusCommands: Commands {
         // Going back to chat always works; a TUI can't start for an archived thread or one
         // whose agent can't (its worktree missing or being removed, among others).
         .disabled(model.selectedThread.map { t in
-          !inTUI && (t.archived || model.unavailableAgentMessage(for: t) != nil)
+          !inTUI && (t.archived || model.isRemote(t) || model.unavailableAgentMessage(for: t) != nil)
         } ?? true)
       Button("Focus Next Pane") { if !model.showPalette { model.cyclePane(by: 1) } }
         .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
@@ -519,6 +551,7 @@ struct WalrusCommands: Commands {
         .disabled(!model.canStepEditorPane)
       Button("Toggle Diff") { model.toggleInspector(.diff) }
         .keyboardShortcut("d", modifiers: [.command, .shift])
+        .disabled(!model.offersInspector)
       Button("Toggle Files") { model.toggleFiles() }
         .keyboardShortcut("e", modifiers: [.command, .shift])
       Button(model.showingCode ? "Show Agents" : "Show Code") {
@@ -526,7 +559,7 @@ struct WalrusCommands: Commands {
         model.toggleMarkdownPanel()
       }
         .keyboardShortcut("m", modifiers: [.command, .shift])
-        .disabled(model.projects.isEmpty)
+        .disabled(model.projects.isEmpty || !model.offersCode)
       Button("Toggle Browser") { model.toggleBrowser() }
         .keyboardShortcut("o", modifiers: [.command, .shift])
         .disabled(model.browserThread == nil)
@@ -551,10 +584,10 @@ struct WalrusCommands: Commands {
         }
       }
       .keyboardShortcut("y", modifiers: [.command, .shift])
-      .disabled(model.projects.isEmpty)
+      .disabled(model.gitGraphTargetProject == nil)
       Button("Code Map") { model.toggleCodeMap(model.gitGraphTargetProject) }
         .keyboardShortcut("y", modifiers: [.command, .option])
-        .disabled(model.projects.isEmpty)
+        .disabled(model.gitGraphTargetProject == nil)
       ThreadNavigationCommands(model: model)
       if model.statusFeatureOn {
         Button(StatusFeature.name) {

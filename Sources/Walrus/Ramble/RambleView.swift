@@ -99,7 +99,7 @@ private struct RambleHeader: View {
           .font(Theme.ui(13.5, .semibold))
           .onSubmit(commitTitle)
           .frame(maxWidth: 360, alignment: .leading)
-        if ramble.canRetarget && model.projects.count > 1 {
+        if ramble.canRetarget && model.localProjects.count > 1 {
           projectPicker
         } else {
           Text(subtitle)
@@ -138,7 +138,7 @@ private struct RambleHeader: View {
   private var projectPicker: some View {
     let name = model.project(ramble.projectID)?.name ?? "Project"
     return Menu {
-      ForEach(model.projects) { p in
+      ForEach(model.localProjects) { p in
         Button {
           model.retargetRamble(ramble.id, to: p.id)
         } label: {

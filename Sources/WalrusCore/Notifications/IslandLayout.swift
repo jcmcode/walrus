@@ -115,7 +115,6 @@ package struct IslandLayout: Equatable {
     mode: IslandDisplayMode,
     previousID: UInt32? = nil
   ) -> IslandScreen? {
-    guard !screens.isEmpty else { return nil }
     func autoChoice() -> IslandScreen? {
       screens.first(where: { $0.hasValidNotch && $0.isBuiltIn })
         ?? screens.first(where: \.hasValidNotch)
@@ -147,8 +146,7 @@ package struct IslandLayout: Equatable {
 
   /// Preferred viewport height of the scrollable rows area (capped at 4 visible rows).
   package static func rowsAreaHeight(for rows: [IslandActivity.Row]) -> CGFloat {
-    guard !rows.isEmpty else { return rowHeight }
-    return rows.prefix(4).reduce(0) { $0 + height(for: $1) }
+    totalRowsHeight(for: Array(rows.prefix(4)))
   }
 
   /// The menu-bar areas beside the camera housing, when they describe a usable notch.
@@ -204,8 +202,7 @@ package struct IslandLayout: Equatable {
     let notchEarReserve: CGFloat = cutout > 0 ? 26 : 0
     expandedWidth = min(available, max(424 + notchEarReserve, cutout + 240 + notchEarReserve))
     let activePeek = activity.activePeek
-    let isPermissionPeek: Bool
-    if case .permission = activePeek { isPermissionPeek = true } else { isPermissionPeek = false }
+    let isPermissionPeek = activity.permissionPeek != nil
     if isPermissionPeek {
       peekWidth = min(available, cutout > 0 ? max(396 + notchEarReserve, cutout + 216 + notchEarReserve) : 396)
     } else {

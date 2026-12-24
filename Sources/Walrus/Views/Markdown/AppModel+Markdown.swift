@@ -304,15 +304,10 @@ extension AppModel {
     return dock
   }
 
-  /// The workspace (not GitHub, a graph or a board) shows the panel.
-  private func revealWorkspace() {
-    leaveBoards()
-  }
-
   private func present(_ dock: MarkdownDock, focus: Bool = true) {
     columnPeek = false
     terminalFilled = false
-    revealWorkspace()
+    leaveBoards()
     if focus { dock.takeKeyboard() }
     guard !dock.visible else { return }
     withAnimation(Self.markdownAnimation) { dock.visible = true }
@@ -329,7 +324,8 @@ extension AppModel {
   /// tab already open on it. When `line` is given, scroll to and mark that 1-based line
   /// (switching out of Preview to Code view when needed; re-clicking scrolls again).
   func openPanelDocument(_ path: String, project: UUID? = nil, line: Int? = nil, from thread: UUID? = nil) {
-    guard let pid = project ?? markdownProjectID else {
+    // A file of this Mac picked while a remote project is active gets a pane or app of its own.
+    guard let pid = project ?? markdownProjectID, projects.first(where: { $0.id == pid })?.isRemote != true else {
       let url = URL(fileURLWithPath: path)
       if CSVTable.isCSV(path) { openInEditor(url) } else { NSWorkspace.shared.open(url) }
       return
@@ -370,7 +366,7 @@ extension AppModel {
 
   /// A new, unsaved markdown document. Save asks where, starting in the project folder.
   func newMarkdown() {
-    guard let pid = markdownProjectID else { return }
+    guard let pid = markdownProjectID, !refusesRemote(!offersCode) else { return }
     let dock = dock(for: pid)
     let folder = projects.first { $0.id == pid }.map { URL(fileURLWithPath: $0.path, isDirectory: true) }
     let title = MarkdownNaming.untitledTitle(taken: dock.docs.filter(\.isUntitled).map(\.title))
@@ -383,15 +379,8 @@ extension AppModel {
 
   /// A user-picked document may live outside the checkout.
   func choosePanelDocuments(contentTypes: [UTType] = MarkdownPanelActions.contentTypes) {
-    let panel = NSOpenPanel()
-    panel.directoryURL = (activeProject ?? newThreadTarget).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
-    panel.canChooseFiles = true
-    panel.canChooseDirectories = false
-    panel.allowsMultipleSelection = true
-    panel.allowedContentTypes = contentTypes
-    panel.prompt = "Open"
-    guard panel.runModal() == .OK else { return }
-    for url in panel.urls { openPanelDocument(url.path) }
+    let folder = (offersCode ? newThreadTarget : nil).map { URL(fileURLWithPath: $0.path, isDirectory: true) }
+    for url in ScratchWindows.chooseFiles(in: folder, contentTypes: contentTypes) { openPanelDocument(url.path) }
   }
 
   /// ⇧⌘M: from the agents to the code and back.
@@ -401,7 +390,7 @@ extension AppModel {
 
   /// Code view, with the project's files listed when there is nothing open to show.
   func showCode() {
-    guard let pid = markdownProjectID else { return }
+    guard let pid = markdownProjectID, !refusesRemote(!offersCode) else { return }
     let dock = dock(for: pid)
     present(dock)
     if dock.docs.isEmpty, chromeThread != nil { showFiles() }
@@ -510,9 +499,10 @@ extension AppModel {
 
   // MARK: The Changes tab
 
-  /// A checkout can have changes without a chat to receive comments.
+  /// A checkout can have changes without a chat to receive comments. None beside a chat on a
+  /// device: its changes are there.
   func changesThread(in dock: MarkdownDock) -> (cwd: String, thread: UUID?)? {
-    dock.showsChanges ? workPlace : nil
+    dock.showsChanges && offersInspector ? workPlace : nil
   }
 
   /// ⌘W in Code view, unless the chat beside the code has the keyboard (false): from the
@@ -589,9 +579,6 @@ extension AppModel {
   /// Drop what is remembered for checkouts no thread or project has any more, and for `removed`,
   /// a worktree that was just taken off disk. One still on screen goes with its next cleanup.
   func forgetCheckouts(removed: String? = nil) {
-    if let removed {
-      for dock in markdownDocks.values where dock.checkout == removed { dock.checkout = nil }
-    }
     let known = Set(threads.map(\.cwd) + projects.map(\.path) + markdownDocks.values.flatMap(\.visitedCheckouts))
     func gone(_ cwd: String) -> Bool {
       !known.contains(cwd) || removed.map { cwd == $0 || cwd.hasPrefix($0 + "/") } == true
@@ -615,6 +602,9 @@ extension AppModel {
   /// The checkout being worked in: the one picked in Code view, else that of the chat in front,
   /// else the project's folder. Files, Changes, Go to File and the terminal panel all read this,
   /// so they can't disagree. `thread` is a chat working there, the one in front if it does.
+  ///
+  /// Always a folder on this Mac. Beside a chat on a device it is the project's checkout here,
+  /// which Files then says (`filesElsewhere`), and nil for a project that has none.
   var workPlace: (cwd: String, thread: UUID?)? {
     let front = chromeThread
     _ = markdownDock?.settled
@@ -622,8 +612,20 @@ extension AppModel {
       let there = threads.filter { $0.projectID == activeProjectID && $0.cwd == picked && !$0.archived && !$0.isHidden && !$0.isSubagent }
       return (picked, there.max { $0.updated < $1.updated }?.id)
     }
-    if let front { return (front.cwd, front.id) }
-    return newThreadTarget.map { ($0.path, nil) }
+    if let front, !isRemote(front) { return (front.cwd, front.id) }
+    return newThreadTarget.flatMap { $0.isRemote ? nil : ($0.path, nil) }
+  }
+
+  /// Said above the Files column when the chat in front, or the project, is on another machine:
+  /// what is listed (or missing) isn't what the agent is working on.
+  var filesElsewhere: String? {
+    let device: String
+    if let thread = chromeThread, isRemote(thread) { device = deviceName(thread) }
+    else if chromeThread == nil, let project = newThreadTarget, project.isRemote { device = deviceName(project) }
+    else { return nil }
+    return workPlace == nil
+      ? "The files are on \(device). Walrus can’t list them yet; ask the agent about them."
+      : "This chat works on \(device). These are the files on this Mac."
   }
 
   /// Picking another checkout opens Code. Keep the original tab and its undo history,
@@ -661,7 +663,7 @@ extension AppModel {
   /// ⇧⌘E: the files, and again for the chats (or, over the code, to put them away).
   func toggleFiles() {
     // Closing the Files inspector remembers its side until another tab is chosen.
-    if !showingCode, workspace.root != nil, inspectorTab == .files, !agentsShowFiles {
+    if !showingCode, offersInspector, workspace.root != nil, inspectorTab == .files, !agentsShowFiles {
       return toggleInspector(.files)
     }
     guard columnShown, showsFiles else { return showFiles() }
@@ -723,13 +725,10 @@ extension AppModel {
 
   /// "Save changes?" as a sheet on the main window. `done(true)` once saved or discarded.
   private func confirmDiscard(_ doc: MarkdownDocument, done: @escaping (Bool) -> Void) {
-    let alert = NSAlert()
-    alert.messageText = "Save changes to \(doc.title)?"
-    alert.informativeText = "Your changes will be lost if you don't save them."
-    alert.addButton(withTitle: doc.isUntitled ? "Save…" : "Save")
-    alert.addButton(withTitle: "Cancel")
-    let discard = alert.addButton(withTitle: "Don't Save")
-    discard.hasDestructiveAction = true
+    let alert = NSAlert(
+      "Save changes to \(doc.title)?",
+      "Your changes will be lost if you don't save them.",
+      buttons: [doc.isUntitled ? "Save…" : "Save", "Cancel", "Don't Save"], destructive: 2)
     let window = mainWindow
     alert.run(on: window) { response in
       switch response {
@@ -746,33 +745,35 @@ extension AppModel {
   func confirmUnsavedMarkdownBeforeQuit() -> Bool {
     let dirty = markdownDocks.values.flatMap { $0.docs.filter(\.isDirty) }
     guard !dirty.isEmpty else { return true }
-    let alert = NSAlert()
-    alert.messageText = dirty.count == 1
-      ? "Save changes to \(dirty[0].title) before quitting?"
-      : "\(dirty.count) documents have unsaved changes"
-    alert.informativeText = "Your changes will be lost if you don't save them."
-    alert.addButton(withTitle: "Save")
-    alert.addButton(withTitle: "Cancel")
-    let discard = alert.addButton(withTitle: "Don't Save")
-    discard.hasDestructiveAction = true
+    let alert = NSAlert(
+      dirty.count == 1
+        ? "Save changes to \(dirty[0].title) before quitting?"
+        : "\(dirty.count) documents have unsaved changes",
+      "Your changes will be lost if you don't save them.",
+      buttons: ["Save", "Cancel", "Don't Save"], destructive: 2)
     switch alert.runModal() {
     case .alertFirstButtonReturn:
-      for doc in dirty {
-        var saved = false
-        // No window: the panel runs modally, so `done` is called before this returns.
-        MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
-        if !saved {
-          reveal(doc)
-          return false
-        }
-      }
-      return true
+      return saveDirty(dirty)
     case .alertThirdButtonReturn:
       return true
     default:
       if let first = dirty.first { reveal(first) }
       return false
     }
+  }
+
+  /// Saves `dirty` synchronously with no window (the panel runs modally). Reveals the first
+  /// document that fails or is cancelled and returns false.
+  private func saveDirty(_ dirty: [MarkdownDocument]) -> Bool {
+    for doc in dirty {
+      var saved = false
+      MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
+      if !saved {
+        reveal(doc)
+        return false
+      }
+    }
+    return true
   }
 
   /// Show the panel (and project) holding `doc`.
@@ -791,24 +792,13 @@ extension AppModel {
     guard let dock = markdownDocks[project] else { return true }
     let dirty = dock.docs.filter(\.isDirty)
     if !dirty.isEmpty {
-      let alert = NSAlert()
-      alert.messageText = dirty.count == 1
-        ? "Save changes to \(dirty[0].title)?"
-        : "Save changes to \(dirty.count) documents?"
-      alert.informativeText = "They were open in the document panel of the project you're removing."
-      alert.addButton(withTitle: "Save")
-      let discard = alert.addButton(withTitle: "Don't Save")
-      discard.hasDestructiveAction = true
-      if alert.runModal() == .alertFirstButtonReturn {
-        for doc in dirty {
-          var saved = false
-          MarkdownPanelActions.save(doc, in: nil, blocking: true, tidy: true) { saved = $0 }
-          if !saved {
-            reveal(doc)
-            return false
-          }
-        }
-      }
+      let alert = NSAlert(
+        dirty.count == 1
+          ? "Save changes to \(dirty[0].title)?"
+          : "Save changes to \(dirty.count) documents?",
+        "They were open in the document panel of the project you're removing.",
+        buttons: ["Save", "Don't Save"], destructive: 1)
+      if alert.runModal() == .alertFirstButtonReturn, !saveDirty(dirty) { return false }
     }
     markdownDocks[project] = nil
     for doc in dock.docs { doc.close() }

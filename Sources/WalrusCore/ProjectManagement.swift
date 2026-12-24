@@ -14,12 +14,18 @@ public struct ProjectRemovalSummary: Equatable, Sendable {
   /// Distinct worktree checkouts the project's threads were using.
   public var worktrees = 0
   public var rambles = 0
+  /// The project itself is on a device.
+  public var isRemote = false
+  /// Threads working on a device, whose worktrees there stay too.
+  public var onDevices = 0
 
   public init(project: Project, threads all: [ThreadInfo], rambles: Int = 0, isRunning: (ThreadInfo) -> Bool) {
     var paths: Set<String> = []
+    isRemote = project.isRemote
     for thread in all where thread.projectID == project.id {
       if isRunning(thread) { running += 1 }
       if thread.isWorktree { paths.insert(thread.effectiveWorktreePath) }
+      if thread.isRemote, !project.isRemote { onDevices += 1 }
       guard !thread.isHidden else { continue }
       if thread.isSubagent {
         subagents += 1
@@ -48,10 +54,14 @@ public struct ProjectRemovalSummary: Equatable, Sendable {
     }
     // Everything saved on the project record, plus what `AppModel.removeProject` drops beside it.
     parts.append(
-      "Its Status report and settings, sidebar groups and pins, board, pane layout, worktree setup and cached "
-        + "GitHub data go with it.")
+      isRemote
+        ? "Its Status report and settings, sidebar groups and pins, board and pane layout go with it."
+        : "Its Status report and settings, sidebar groups and pins, board, pane layout, worktree setup and cached "
+          + "GitHub data go with it.")
     if rambles > 0 { parts.append("\(count(rambles, "ramble")) \(rambles == 1 ? "is" : "are") removed too.") }
     if running > 0 { parts.append("\(count(running, "running agent")) \(running == 1 ? "is" : "are") stopped.") }
+    if isRemote { return (parts + ["The folder on the device isn’t touched."]).joined(separator: " ") }
+    if onDevices > 0 { parts.append("Its copies on devices, and the worktrees and branches there, stay too.") }
     parts.append(
       worktrees > 0
         ? "The project folder and \(count(worktrees, "worktree")) stay on disk, with their branches and files."
@@ -94,9 +104,9 @@ public enum NewThreadBranch {
   /// so the sheet can still create the worktree. An empty message has no branch.
   public static func derived(from message: String, existing: [String], fallbackID: String = "") -> String? {
     let line = message.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-    var base = GitHubAssignImpl.slug(line)
+    var base = GitHubAssign.slug(line)
     if base.isEmpty, !line.trimmingCharacters(in: .whitespaces).isEmpty {
-      let id = GitHubAssignImpl.slug(fallbackID)
+      let id = GitHubAssign.slug(fallbackID)
       if !id.isEmpty { base = "thread-\(id)" }
     }
     guard !base.isEmpty else { return nil }

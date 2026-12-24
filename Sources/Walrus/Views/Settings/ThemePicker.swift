@@ -48,14 +48,16 @@ struct ThemePicker: View {
 
 // MARK: - Cards
 
-/// Shared selection chrome: a ring in the accent plus a check badge.
+/// Shared selection chrome: the preview's shape, a ring in the accent plus a check badge.
 private struct SelectionChrome: ViewModifier {
   let selected: Bool
   let hovering: Bool
-  let radius: CGFloat
+  private let radius: CGFloat = 8
 
   func body(content: Content) -> some View {
     content
+      .aspectRatio(16 / 10, contentMode: .fit)
+      .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
       .overlay {
         RoundedRectangle(cornerRadius: radius, style: .continuous)
           .strokeBorder(Theme.text.opacity(hovering ? 0.32 : 0.16), lineWidth: 1)
@@ -94,9 +96,7 @@ private struct ThemeCard: View {
     Button(action: action) {
       VStack(alignment: .leading, spacing: 7) {
         ThemeMock(palette: palette, accent: accent ?? palette.defaultAccent)
-          .aspectRatio(16 / 10, contentMode: .fit)
-          .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-          .modifier(SelectionChrome(selected: selected, hovering: hovering, radius: 8))
+          .modifier(SelectionChrome(selected: selected, hovering: hovering))
 
         HStack(spacing: 4) {
           ThemeCardName(name: palette.name, selected: selected)
@@ -108,10 +108,8 @@ private struct ThemeCard: View {
       .contentShape(Rectangle())
     }
     .themeCardButton(hovering: $hovering, selected: selected)
-    .accessibilityElement(children: .ignore)
     .accessibilityLabel("\(palette.name) theme")
     .accessibilityHint(palette.tagline)
-    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
     .help(palette.tagline)
   }
 }
@@ -161,18 +159,14 @@ private struct SystemThemeCard: View {
           mock(.walrus)
           mock(.daylight).mask(DiagonalHalf())
         }
-        .aspectRatio(16 / 10, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .modifier(SelectionChrome(selected: selected, hovering: hovering, radius: 8))
+        .modifier(SelectionChrome(selected: selected, hovering: hovering))
         ThemeCardName(name: "Match System", selected: selected).padding(.horizontal, 2)
       }
       .contentShape(Rectangle())
     }
     .themeCardButton(hovering: $hovering, selected: selected)
-    .accessibilityElement(children: .ignore)
     .accessibilityLabel("Match System theme")
     .help("Follows macOS: Walrus when it's dark, Daylight when it's light.")
-    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
   }
 
   /// Only the half showing the active appearance carries the live accent.
@@ -184,11 +178,13 @@ private struct SystemThemeCard: View {
 }
 
 extension View {
-  /// Plain button chrome with the cards' hover and selection animations.
+  /// Plain button chrome with the cards' hover and selection animations, read as one button.
   fileprivate func themeCardButton(hovering: Binding<Bool>, selected: Bool) -> some View {
     buttonStyle(.plain)
       .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering.wrappedValue = h } }
       .animation(.easeOut(duration: 0.15), value: selected)
+      .accessibilityElement(children: .ignore)
+      .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
   }
 }
 
@@ -470,24 +466,21 @@ struct ThemeSurfaceControls: View {
   var body: some View {
     LabeledContent { tintControls } label: { SettingLabel(.surfaceTint) }
       .setting(.surfaceTint)
-    Picker(selection: Binding(
-      get: { Theme.palette.material },
-      set: { material in
-        let original = ThemePalette.resolve(model.config.appearance).material
-        model.config.currentSurface.material = material == original ? nil : material
-      }
-    )) {
+    SettingPicker(
+      .windowMaterial,
+      reduceTransparency && Theme.isGlass ? "Reduce Transparency is on in macOS, so the window stays solid." : nil,
+      selection: Binding(
+        get: { Theme.palette.material },
+        set: { material in
+          let original = ThemePalette.resolve(model.config.appearance).material
+          model.config.currentSurface.material = material == original ? nil : material
+        })
+    ) {
       ForEach(WindowMaterial.allCases, id: \.self) { material in
         Text(material.rawValue.capitalized).tag(material)
       }
-    } label: {
-      SettingLabel(
-        .windowMaterial,
-        reduceTransparency && Theme.isGlass
-          ? "Reduce Transparency is on in macOS, so the window stays solid." : nil)
     }
     .pickerStyle(.segmented)
-    .setting(.windowMaterial)
     .task(id: draftTint) {
       guard draftTint != nil else { return }
       do { try await Task.sleep(for: .milliseconds(160)) } catch { return }

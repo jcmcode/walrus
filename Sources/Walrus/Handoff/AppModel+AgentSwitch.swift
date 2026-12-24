@@ -28,10 +28,13 @@ extension AppModel {
   /// agent sessions keep the agent they started with.
   func offersAgentSwitching(_ thread: ThreadInfo) -> Bool { isUnified(thread) }
 
+  /// The agents `thread` could continue on, its own included: those on the machine it runs on.
+  func switchChoices(_ thread: ThreadInfo) -> [AgentSpec] { availableAgents(for: thread) }
+
   /// A visible thread whose session can change agents now, with somewhere to switch to.
   func canSwitchAgent(_ thread: ThreadInfo) -> Bool {
     guard offersAgentSwitching(thread), !thread.isHidden, !thread.isSubagent, thread.terminalHandoff != true, !thread.archived,
-      availableAgents.contains(where: { $0.id != thread.agent })
+      switchChoices(thread).contains(where: { $0.id != thread.agent })
     else { return false }
     // An unopened thread has no session yet; opening it for the switch is fine.
     return existingSession(thread.id)?.canSwitchAgent ?? (sessionHost?.supports(.agentSwitch) ?? true)
@@ -46,7 +49,7 @@ extension AppModel {
     if thread.archived { return "Restore this thread to switch agents." }
     if thread.isHidden { return "This helper session keeps its agent." }
     if thread.terminalHandoff == true { return "Switch back to Chat to change agents." }
-    if !availableAgents.contains(where: { $0.id != thread.agent }) { return "No other agent is turned on and installed." }
+    if !switchChoices(thread).contains(where: { $0.id != thread.agent }) { return "No other agent is turned on and installed." }
     if let s = existingSession(thread.id), s.status == .working || s.status == .needsInput || s.hasPendingPrompts {
       return "Stop or finish the current turn and queued messages to switch agents."
     }
@@ -62,8 +65,8 @@ extension AppModel {
 
   /// Opens the sheet with the first other agent selected (palette and menu entry points).
   func openAgentSwitch(_ thread: ThreadInfo) {
-    let fallback = availableAgents.first { $0.id != thread.agent && $0.id == lastAgent }
-      ?? availableAgents.first { $0.id != thread.agent }
+    let others = switchChoices(thread).filter { $0.id != thread.agent }
+    let fallback = others.first { $0.id == lastAgent } ?? others.first
     guard let fallback else { return }
     requestAgentSwitch(thread, to: fallback.id)
   }
@@ -79,12 +82,15 @@ extension AppModel {
     let marker = thread.pendingAgentHandoff
     let fromName = agentName(request.from)
     let toName = agentName(request.to)
+    // As the session writes it: the folder on the device, not its anchor here.
+    var described = thread
+    described.cwd = folder(of: thread)
     request.previewTask = Task {
-      let context = await Task.detached(priority: .userInitiated) { () -> AgentHandoff.Context? in
+      let context = await Task.detached(priority: .userInitiated) { [described] () -> AgentHandoff.Context? in
         let all = (try? live ?? store.loadTranscriptIfPresent(thread.id)) ?? []
         let rows = marker.flatMap { id in all.firstIndex { $0.id == id } }.map { Array(all[..<$0]) } ?? all
         let first = marker.flatMap { id in all.first { $0.id == id }?.agentSwitch?.fromName }
-        return AgentHandoff.context(items: rows, thread: thread, from: first ?? fromName, to: toName)
+        return AgentHandoff.context(items: rows, thread: described, from: first ?? fromName, to: toName)
       }.value
       guard !Task.isCancelled, agentSwitchRequest === request else { return }
       request.preview = context
@@ -115,7 +121,7 @@ extension AppModel {
   /// calls this directly, without the sheet. Returns why it didn't switch, or nil.
   @discardableResult
   func switchAgent(_ thread: ThreadInfo, to agent: String, model: String?) -> String? {
-    guard let spec = availableAgents.first(where: { $0.id == agent }), spec.enabled else {
+    guard let spec = switchChoices(thread).first(where: { $0.id == agent }), spec.enabled else {
       return "\(agentName(agent)) is turned off or isn’t installed."
     }
     guard canSwitchAgent(thread) else { return agentSwitchBlocker(thread) ?? "The thread can’t switch agents right now." }

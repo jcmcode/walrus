@@ -29,22 +29,25 @@ struct PaletteItem: Identifiable {
 }
 
 /// Subsequence fuzzy matcher: higher is better, nil = no match.
-enum Fuzzy {
-  static func score(_ query: String, in text: String) -> Int? {
-    if query.isEmpty { return 0 }
-    let q = Array(query.lowercased())
-    let t = Array(text.lowercased())
+private enum Fuzzy {
+  static func score(_ query: [Character], in text: String) -> Int? {
     var qi = 0
     var score = 0
-    var prev = -2
-    for (i, c) in t.enumerated() where qi < q.count && c == q[qi] {
-      score += 1
-      if i == prev + 1 { score += 3 }  // consecutive
-      if i == 0 || (!t[i - 1].isLetter && !t[i - 1].isNumber) { score += 4 }  // word start
-      prev = i
-      qi += 1
+    var length = 0
+    var previous: Character = " "
+    var lastMatch = -2
+    for c in text.lowercased() {
+      if qi < query.count, c == query[qi] {
+        score += 1
+        if length == lastMatch + 1 { score += 3 }  // consecutive
+        if !previous.isLetter && !previous.isNumber { score += 4 }  // word start
+        lastMatch = length
+        qi += 1
+      }
+      previous = c
+      length += 1
     }
-    return qi == q.count ? score - t.count / 8 : nil
+    return qi == query.count ? score - length / 8 : nil
   }
 }
 
@@ -91,11 +94,12 @@ private struct PaletteSearch: View {
     if q.isEmpty { return base.filter { !$0.needsQuery } }
 
     // "42" / "#42" → exact issue/PR number.
-    let wantNumber = Int(q.hasPrefix("#") ? String(q.dropFirst()) : q)
+    let wantNumber = Int(q.trimmingPrefix("#"))
+    let characters = Array(q.lowercased())
     var scored: [(PaletteItem, Int)] = base.compactMap { item in
       var text = item.title + " " + item.subtitle
       if !item.searchText.isEmpty { text += " " + item.searchText }
-      guard var s = Fuzzy.score(q, in: text) else { return nil }
+      guard var s = Fuzzy.score(characters, in: text) else { return nil }
       s += 2 + item.bias
       if let n = wantNumber, item.number == n { s += 1000 }
       return (item, s)
@@ -123,16 +127,12 @@ private struct PaletteSearch: View {
     }
     // An empty file list because git failed is not "no match": say so, last.
     if scored.isEmpty, let cwd = model.workPlace?.cwd, let failure = model.fileIndexErrors[cwd] {
-      scored.append((
-        PaletteItem(id: "f-error", category: "Files", title: failure, symbol: "exclamationmark.triangle",
-          action: {}),
-        Int.min / 2
-      ))
+      return [PaletteItem(id: "f-error", category: "Files", title: failure, symbol: "exclamationmark.triangle",
+        action: {})]
     }
     // Stable: equal scores keep their listed order.
-    return scored.enumerated()
-      .sorted { $0.element.1 != $1.element.1 ? $0.element.1 > $1.element.1 : $0.offset < $1.offset }
-      .map(\.element.0)
+    scored.sort { $0.1 > $1.1 }
+    return scored.map(\.0)
   }
 
   var body: some View {
@@ -362,24 +362,28 @@ private extension CommandPalette {
     var out: [PaletteItem] = []
     // The active project's threads first; picking another project's thread switches to it.
     let active = model.activeProjectID
+    let projectNames = Dictionary(model.projects.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+    func subtitle(_ t: ThreadInfo) -> String {
+      let device = model.deviceLabel(t).map { " on \($0)" } ?? ""
+      let branch = t.branch.map { " · \($0)" } ?? ""
+      return "\(projectNames[t.projectID] ?? "") · \(model.agentName(t.agent))\(device)\(branch)"
+    }
+
     let threads = model.threads.filter { !$0.archived && !$0.isHidden }.sorted {
       ($0.projectID == active) != ($1.projectID == active) ? $0.projectID == active : $0.updated > $1.updated
     }
     for t in threads {
-      let proj = model.project(for: t)?.name ?? ""
-      let agent = model.config.agent(t.agent)?.name ?? t.agent
-      let branchSuffix = t.branch.map { " · \($0)" } ?? ""
+      let device = model.deviceLabel(t)
       out.append(
         PaletteItem(
           id: "t-" + t.id.uuidString,
           category: "Threads",
           title: t.title,
-          subtitle: "\(proj) · \(agent)\(branchSuffix)",
+          subtitle: subtitle(t),
           symbol: Theme.agentSymbol(t.agent),
           agent: t.agent,
-          tint: Theme.agentColor(t.agent),
           status: model.status(of: t),
-          searchText: t.linkedItem.map { "#\($0.number)" } ?? "",
+          searchText: [t.linkedItem.map { "#\($0.number)" }, device].compactMap { $0 }.joined(separator: " "),
           // The thread already working on #N outranks the bare item for "#N".
           number: t.linkedItem?.number,
           action: { [model] in model.selection = t.id },
@@ -388,12 +392,10 @@ private extension CommandPalette {
 
     // Archived threads stay out of the empty list; a query finds them and Enter restores one.
     for t in model.archivedThreads {
-      let proj = model.project(for: t)?.name ?? ""
-      let agent = model.config.agent(t.agent)?.name ?? t.agent
       out.append(
         PaletteItem(
           id: "ta-" + t.id.uuidString, category: "Archived",
-          title: t.title, subtitle: "Archived · \(proj) · \(agent)\(t.branch.map { " · \($0)" } ?? "")",
+          title: t.title, subtitle: "Archived · \(subtitle(t))",
           symbol: "archivebox", agent: t.agent, searchText: "archived restore",
           needsQuery: true, bias: -2, dimmed: true,
           action: { [model] in model.unarchiveThread(t) }))
@@ -401,7 +403,7 @@ private extension CommandPalette {
 
     for (i, p) in model.projects.enumerated() where p.id != active {
       let activity = model.projectActivity[p.id] ?? ProjectActivity()
-      var detail = [(p.path as NSString).abbreviatingWithTildeInPath]
+      var detail = [model.displayPlace(p)]
       if activity.needsInput > 0 { detail.append("\(activity.needsInput) waiting") }
       if activity.running > 0 { detail.append("\(activity.running) running") }
       out.append(
@@ -446,12 +448,13 @@ private extension CommandPalette {
       for command in ProjectCommands.git { run(command.line, source: command.source) }
       for line in kept.recent { run(line, source: "Recent") }
     }
-    out.append(
+    if model.offersInspector { out.append(
       PaletteItem(
         id: "diff", category: "Actions",
         title: model.changesShown ? "Hide Changes & Diff" : "Show Changes & Diff",
         symbol: "plusminus", tint: Theme.green, shortcut: "⇧⌘D",
         action: { [model] in model.toggleInspector(.diff) }))
+    }
     if !model.projects.isEmpty {
       out.append(
         PaletteItem(
@@ -489,7 +492,7 @@ private extension CommandPalette {
         out.append(PaletteItem(
           id: "follow-chat", category: "Actions", title: "Follow the Chat’s Checkout",
           symbol: "pin.slash", action: { [model] in model.chooseCheckout(nil) }))
-      } else if !model.showingCode && model.workspace.root != nil {
+      } else if !model.showingCode, model.offersInspector, model.workspace.root != nil {
         out.append(PaletteItem(
           id: "right-files", category: "Actions", title: "Show Files on the Right",
           symbol: "sidebar.right", action: { [model] in model.openInspector(.files) }))
@@ -533,7 +536,7 @@ private extension CommandPalette {
           action: { [model] in model.openAgentSwitch(source) }))
     }
     out += model.transcriptPaletteItems()
-    if let p = model.newThreadTarget {
+    if let p = model.rambleTarget {
       out.append(
         PaletteItem(
           id: "ramble-new", category: "Actions",
@@ -556,7 +559,7 @@ private extension CommandPalette {
           action: { [model] in model.openStatus() }))
     }
     for d in model.rambles where !d.archived {
-      let proj = model.projects.first { $0.id == d.projectID }?.name ?? ""
+      let proj = projectNames[d.projectID] ?? ""
       out.append(
         PaletteItem(
           id: "ramble-" + d.id.uuidString, category: "Rambles",
@@ -599,7 +602,7 @@ private extension CommandPalette {
             action: { [model] in model.worktreeRemovalRequest = t.id }))
       }
     }
-    if let t = model.selectedThread, !t.archived, model.unavailableAgentMessage(for: t) == nil {
+    if let t = model.selectedThread, !t.archived, !model.isRemote(t), model.unavailableAgentMessage(for: t) == nil {
       let inTUI = model.existingSession(t.id)?.handedOff == true
       let agent = model.resolvedSpec(t.agent).name
       out.append(
@@ -628,7 +631,7 @@ private extension CommandPalette {
           symbol: "text.insert", tint: Theme.accent, searchText: "shell output paste send",
           action: { [model] in model.sendTerminalOutput(of: t) }))
     }
-    for p in model.projects {
+    for p in model.localProjects {
       let feed = model.githubFeeds[p.id]
       let counts = feed.map { "\($0.issues.count) issues · \($0.pullRequests.count) PRs" } ?? ""
       out.append(
@@ -651,7 +654,7 @@ private extension CommandPalette {
     }
     out += githubItems()
 
-    if let owner = model.companionOwner, !model.worktreeUnavailable(owner.id) {
+    if let owner = model.companionOwner, model.canOpenTerminal(in: owner) {
       out.append(
         PaletteItem(
           id: "scratch-term", category: "Actions",
@@ -701,6 +704,29 @@ private extension CommandPalette {
         title: "Add Project…",
         symbol: "folder.badge.plus", shortcut: "⌘O",
         action: { [model] in ProjectPicker.present(model) }))
+    if let p = model.activeProject, model.offersCopies(of: p) {
+      out.append(
+        PaletteItem(
+          id: "copies", category: "Actions", title: "Copies on Devices…", subtitle: "Run \(p.name)’s chats on another machine",
+          symbol: DeviceBadge.symbol, searchText: "ssh server remote run on",
+          action: { [model] in model.copiesEditor = p }))
+    }
+    if let thread = model.selectedThread, model.canBringBranchHere(thread) {
+      out.append(
+        PaletteItem(
+          id: "bring-branch", category: "Actions", title: "Bring Branch to This Mac…",
+          subtitle: "\(thread.branch ?? "") from \(model.deviceName(thread))",
+          symbol: "arrow.down.to.line", searchText: "merge fetch device pull",
+          action: { [model] in model.bringBranchHere(thread) }))
+    }
+    if model.config.remoteDevicesEnabled {
+      out.append(
+        PaletteItem(
+          id: "add-remote", category: "Actions",
+          title: "Add Remote Project…",
+          symbol: "server.rack", searchText: "ssh device server remote",
+          action: { [model] in model.showAddRemoteProject = true }))
+    }
     out.append(
       PaletteItem(
         id: "settings", category: "Actions",
@@ -720,7 +746,7 @@ private extension CommandPalette {
           PaletteItem(
             id: id + p.id.uuidString,
             category: "New Chat",
-            title: unified ? "New chat in \(p.name)" : "New agent session in \(p.name)",
+            title: unified ? "New chat in \(model.menuName(p))" : "New agent session in \(model.menuName(p))",
             subtitle: unified ? "Pick and switch the agent and model in the chat" : "Pick the agent first",
             symbol: unified ? "square.and.pencil" : "plus.bubble",
             tint: Theme.accent,
@@ -735,7 +761,7 @@ private extension CommandPalette {
   /// an exact "#N" still jumps straight to the item.
   func githubItems() -> [PaletteItem] {
     var out: [PaletteItem] = []
-    for p in model.projects {
+    for p in model.localProjects {
       guard let feed = model.githubFeeds[p.id] else { continue }
       for item in feed.items where item.state.uppercased() == "OPEN" {
         let isPR = item.kind == .pullRequest

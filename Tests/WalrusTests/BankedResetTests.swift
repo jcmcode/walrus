@@ -118,8 +118,6 @@ func bankedResetTests(_ t: T) throws {
   t.eq(defaults["agy"]?.canRead, false)
   t.expect(defaults["claude"]?.reason?.contains("/limit-reset") == true)
   t.expect(defaults["agy"]?.reason?.contains("/usage") == true)
-  t.eq(BankedResetSupport.readOnly(reason: "x").canRead, true)
-  t.eq(BankedResetSupport.readOnly(reason: "x").canApply, false)
 }
 
 /// The store: reads never spend, and apply only accepts the confirmation it issued.

@@ -165,10 +165,13 @@ package enum TokenLogs {
   /// Counts are never negative, and a wild one must not overflow the sums.
   private static func int(_ v: Any?) -> Int { min(max(0, (v as? NSNumber)?.intValue ?? 0), 1_000_000_000) }
 
-  private static func date(_ v: Any?) -> Date? {
-    guard let s = v as? String else { return nil }
-    return (try? Date(s, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+  static func parseISO8601(_ s: String) -> Date? {
+    (try? Date(s, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
       ?? (try? Date(s, strategy: Date.ISO8601FormatStyle()))
+  }
+
+  private static func date(_ v: Any?) -> Date? {
+    (v as? String).flatMap(parseISO8601)
   }
 }
 

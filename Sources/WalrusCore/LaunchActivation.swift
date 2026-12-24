@@ -160,11 +160,7 @@ public enum AgentShims {
 
   /// The same pin as `codex … -c` arguments, for Codex's own TUI.
   public static func codexFlags(path: String) -> [String] {
-    ["-c", codexPathKey + "=" + tomlString(path)]
-  }
-
-  static func tomlString(_ s: String) -> String {
-    "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    ["-c", codexPathKey + "=" + SubagentSkill.tomlString(path)]
   }
 
   /// `path` with the shim directory first (unchanged if the shims can't be written).

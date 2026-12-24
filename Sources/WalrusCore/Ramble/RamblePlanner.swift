@@ -445,11 +445,11 @@ public enum RambleScheduler {
     return !ramble.pendingRevision && !kept.isEmpty && kept.allSatisfy { $0.status == .started && $0.dispatched }
   }
 
-  public static func slug(_ text: String) -> String {
+  public static func slug(_ text: String, words: Int = 5) -> String {
     let cleaned = text.lowercased().map { ch -> Character in
       (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "-"
     }
-    let s = String(cleaned).split(separator: "-").prefix(5).joined(separator: "-")
+    let s = String(cleaned).split(separator: "-").prefix(words).joined(separator: "-")
     return s.isEmpty ? "task" : s
   }
 }

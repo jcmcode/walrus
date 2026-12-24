@@ -12,6 +12,7 @@ struct EditorFilePlace {
   /// `chat` works in another checkout, so it doesn't see this file. By checkout rather than
   /// folder: a chat may run in a subfolder of the one the file is in.
   func isOutside(_ chat: ThreadInfo) -> Bool {
+    if chat.isRemote { return true }  // on another machine altogether
     // A chat can work in a worktree that isn't recorded as its own (`editorSource`).
     guard chat.isWorktree else { return !Git.path(chat.cwd, isInside: root) }
     let theirs = chat.effectiveWorktreePath
@@ -224,10 +225,7 @@ extension AppModel {
 
   func askFailed(_ why: String) {
     if Snapshots.isIsolatedRun { return print("ask failed: \(why)") }
-    let alert = NSAlert()
-    alert.messageText = "Nothing was sent"
-    alert.informativeText = why
-    alert.run(on: mainWindow) { _ in }
+    NSAlert("Nothing was sent", why).run(on: mainWindow)
   }
 
   /// Bring the chat something was just sent to into view, unless it is: from a maximized editor

@@ -117,14 +117,19 @@ package struct CodeMap: Sendable {
     let foreign: Set<String> = ["node_modules", "Pods", "vendor", ".build", ".next"]
     let own = listing.files.filter { foreign.isDisjoint(with: $0.split(separator: "/").dropLast().map(String.init)) }
     var other: [Language: Int] = [:]
-    for path in own where !reads(path) {
+    var code: [String] = []
+    for path in own {
+      if reads(path) {
+        code.append(path)
+        continue
+      }
       let language = Language.detect(path: path)
       if [.python, .rust, .go, .c, .java, .kotlin, .csharp, .php, .ruby].contains(language) { other[language, default: 0] += 1 }
     }
     map.unread = other.map { (language: $0.key, files: $0.value) }.sorted { ($0.files, $1.language.rawValue) > ($1.files, $0.language.rawValue) }
 
-    let code = own.filter(reads).sorted()
-    let paths = Array(code.prefix(largestMap))
+    code.sort()
+    let paths = code.prefix(largestMap)
     let results = ScanResults(count: paths.count)
     DispatchQueue.concurrentPerform(iterations: paths.count) { n in
       guard !cancelled(), let data = contents(paths[n], in: cwd), let text = String(data: data, encoding: .utf8) else { return }

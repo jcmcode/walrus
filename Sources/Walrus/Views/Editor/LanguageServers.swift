@@ -331,7 +331,7 @@ extension AppModel {
   func restoreEditorTabs(_ saved: [UUID: EditorTabs]) {
     // A project missing from a state file that couldn't be read in full may be back next time.
     unrestoredTabs = saved.filter { id, _ in !projects.contains { $0.id == id } }
-    for (id, tabs) in saved where markdownDocks[id] == nil && projects.contains(where: { $0.id == id }) {
+    for (id, tabs) in saved where markdownDocks[id] == nil && localProjects.contains(where: { $0.id == id }) {
       let dock = MarkdownDock()
       let docs = tabs.tabs.map { tab in
         let doc = makeDocument(URL(fileURLWithPath: tab.path), mode: .preview)
@@ -344,19 +344,18 @@ extension AppModel {
       dock.visible = tabs.visible
       dock.expanded = tabs.expanded
       dock.widthFraction = tabs.width
-      var folder: ObjCBool = false
-      if let checkout = tabs.checkout, FileManager.default.fileExists(atPath: checkout, isDirectory: &folder), folder.boolValue {
+      func existingFolder(_ path: String?) -> String? {
+        var isDir: ObjCBool = false
+        return path.flatMap { FileManager.default.fileExists(atPath: $0, isDirectory: &isDir) && isDir.boolValue ? $0 : nil }
+      }
+      if let checkout = existingFolder(tabs.checkout) {
         dock.checkout = checkout
         dock.visitedCheckouts.insert(checkout)
       }
       if let closed = tabs.closed {
         if tabs.visible, spaces.layout(for: id).root == nil {
           let chat = closed.chat.flatMap(threadInfo(for:)).flatMap { $0.projectID == id && !$0.archived ? $0 : nil }
-          var isFolder: ObjCBool = false
-          let checkout = closed.checkout.flatMap {
-            FileManager.default.fileExists(atPath: $0, isDirectory: &isFolder) && isFolder.boolValue ? $0 : nil
-          }
-          dock.restoreClosed(chat: chat, checkout: checkout)
+          dock.restoreClosed(chat: chat, checkout: existingFolder(closed.checkout))
         } else {
           dock.expanded = false  // a chat opened after all: it is no longer closed, nor hidden
         }

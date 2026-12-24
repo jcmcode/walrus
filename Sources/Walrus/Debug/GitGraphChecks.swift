@@ -30,10 +30,7 @@ enum GitGraphChecks {
       let x = GitGraphStyle.leftPadding + CGFloat(lane) * GitGraphStyle.laneSpacing(for: graph.laneCount)
       let y = 82 + (CGFloat(row) + 0.5) * GitGraphStyle.rowHeight
       for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-        guard let e = NSEvent.mouseEvent(
-          with: type, location: NSPoint(x: x, y: size.height - y), modifierFlags: [],
-          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
-          eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0) else { return }
+        guard let e = Snapshots.mouse(type, at: NSPoint(x: x, y: size.height - y), in: window) else { return }
         window.sendEvent(e)
       }
       Snapshots.spin(0.3)
@@ -61,9 +58,7 @@ enum GitGraphChecks {
 
     // A real load: narrowing to one branch lands on its latest commit, and back shows all.
     let repo = tmp.appendingPathComponent("repo").path
-    func git(_ args: String...) {
-      _ = Shell.run(["git", "-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com"] + args)
-    }
+    func git(_ args: String...) { _ = try? Snapshots.git(repo, args) }
     _ = Shell.run(["git", "init", "-q", "-b", "main", repo])
     git("commit", "-q", "--allow-empty", "-m", "base")
     for branch in ["one", "two"] {

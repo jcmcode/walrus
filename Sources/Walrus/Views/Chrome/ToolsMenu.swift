@@ -28,6 +28,7 @@ struct ToolsList: View {
       SectionLabel("Plan").padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 2)
       row("Ramble", "Think out loud, approve tasks", symbol: "waveform", key: "⇧⌘B",
           active: model.openRambleID != nil) { model.toggleRamble() }
+        .disabled(model.rambleTarget == nil)
       if model.statusFeatureOn {
         row(StatusFeature.name, "What's left to do in this project", symbol: StatusFeature.symbol, key: "⇧⌘U") {
           model.openStatus()
@@ -43,6 +44,7 @@ struct ToolsList: View {
           model.openGitHub(p)
         }
       }
+      .disabled(model.githubTargetProject == nil)
       row("Branch Graph", "Branches, commits and merges", symbol: "point.topleft.down.to.point.bottomright.curvepath",
           key: "⇧⌘Y", active: model.branchGraphShown) {
         if model.branchGraphShown {
@@ -51,16 +53,18 @@ struct ToolsList: View {
           model.openGitGraph(p)
         }
       }
+      .disabled(model.gitGraphTargetProject == nil)
       row("Code Map", "How files, functions and types connect", symbol: "map", key: "⌥⌘Y", active: model.codeMapShown) {
         model.toggleCodeMap(model.gitGraphTargetProject)
       }
+      .disabled(model.gitGraphTargetProject == nil)
     }
     .padding(8)
     .frame(width: 310)
   }
 
   private func row(
-    _ title: String, _ detail: String, symbol: String, key: String? = nil, active: Bool = false,
+    _ title: String, _ detail: String, symbol: String, key: String, active: Bool = false,
     action: @escaping () -> Void
   ) -> some View {
     ToolsRow(title: title, detail: detail, symbol: symbol, key: key, active: active) {
@@ -75,10 +79,11 @@ private struct ToolsRow: View {
   let title: String
   let detail: String
   let symbol: String
-  let key: String?
+  let key: String
   let active: Bool
   let action: () -> Void
   @State private var hover = false
+  @Environment(\.isEnabled) private var enabled
 
   var body: some View {
     Button(action: action) {
@@ -93,14 +98,16 @@ private struct ToolsRow: View {
           Text(detail).font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
         }
         Spacer(minLength: 6)
-        if let key { KeyHint(key) }
+        KeyHint(key)
       }
       .padding(.horizontal, 8).padding(.vertical, 5)
-      .background(hover ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
+      .background(hover && enabled ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
       .contentShape(Rectangle())
+      .opacity(enabled ? 1 : 0.5)
     }
     .buttonStyle(.plain)
     .onHover { hover = $0 }
+    .help(enabled ? "" : "Works in projects on this Mac")
     .accessibilityAddTraits(active ? .isSelected : [])
   }
 }

@@ -19,15 +19,6 @@ func fileTreeTests(_ t: T) throws {
   t.eq(FileTree.ancestors("a/b/c.txt"), ["a", "a/b"])
   t.eq(FileTree.filter(["src/main.swift", "docs/x.md", "m_a_i_n.txt"], query: "main").first, "src/main.swift")
   t.eq(FileTree.filter(["a"], query: "").count, 0)
-  let b = FileTree.badges([
-    GitFileChange(path: "src/a.swift", area: .unstaged, status: "M"),
-    GitFileChange(path: "new.txt", area: .untracked, status: "?"),
-    GitFileChange(path: "src/n.swift", area: .staged, status: "A"),
-  ])
-  t.eq(b["src/a.swift"], "M")
-  t.eq(b["new.txt"], "?")
-  t.eq(b["src/n.swift"], "A")
-  t.eq(b["src"], "•")
 }
 
 func syntaxTests(_ t: T) throws {

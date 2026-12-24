@@ -69,7 +69,7 @@ struct TopBar: View {
         }
         .frame(height: Theme.topBarHeight)
 
-        if !collapsedSearch, let w = layout.searchWidth {
+        if let w = layout.searchWidth {
           SearchField()
             .frame(width: w)
             .position(x: layout.searchCenterX, y: Theme.topBarHeight / 2)
@@ -135,7 +135,7 @@ struct TopBar: View {
     } else if let p = model.newChatProject.flatMap({ id in model.projects.first { $0.id == id } })
       ?? (model.config.unifiedByDefault && model.workspace.root == nil && !model.codeHidesPanes ? model.newThreadTarget : nil)
     {
-      crumb(p.name, detail: "New chat", symbol: "square.and.pencil")
+      crumb(p.name, detail: p.isRemote ? "New chat on \(model.deviceName(p))" : "New chat", symbol: "square.and.pencil")
     } else if let t = model.chromeThread {
       // Only the sidebar's Project tab names the active project. A dragged sidebar has a
       // fractional width, which can leave the room a rounding error short.
@@ -152,7 +152,7 @@ struct TopBar: View {
     } else if let p = model.activeProject {
       HStack(spacing: 8) {
         ProjectCrumb(project: p)
-        Text((p.path as NSString).abbreviatingWithTildeInPath)
+        Text(model.displayPlace(p))
           .font(Theme.mono(11)).foregroundStyle(Theme.textMuted).lineLimit(1).truncationMode(.head)
       }
     } else {
@@ -226,7 +226,7 @@ struct TopBar: View {
         active: hasTerminal, size: Self.button, iconSize: 13.5
       ) { model.newTerminal() }
       // No new terminal in a chat's folder that is missing or on its way out.
-      .disabled(model.activeProjectID == nil || (!focusesTerminal && owner.map { model.worktreeUnavailable($0.id) } == true))
+      .disabled(model.activeProjectID == nil || (!focusesTerminal && owner.map(model.canOpenTerminal) == false))
       let browserThread = model.browserThread
       ChromeIconButton(
         symbol: "globe", help: "Browser (⇧⌘O): a page you and this thread's agent share",
@@ -258,6 +258,7 @@ struct ViewSwitch: View {
 
   var body: some View {
     let code = model.showingCode
+    let offered = model.offersCode
     let unsaved = !code && model.markdownDock?.hasUnsaved == true
     HStack(spacing: 0) {
       side("Agents", symbol: "bubble.left.and.bubble.right", on: model.showingWorkspace && !code, help: "Your agents (⇧⌘M)") {
@@ -265,7 +266,9 @@ struct ViewSwitch: View {
         model.hideMarkdownPanel()
       }
       side("Code", symbol: "curlybraces", on: code, dot: unsaved,
-           help: unsaved ? "Code: unsaved changes (⇧⌘M)" : "Code, with one chat beside it (⇧⌘M)") { model.showCode() }
+           help: !offered ? "Code works in projects on this Mac" : unsaved ? "Code: unsaved changes (⇧⌘M)" : "Code, with one chat beside it (⇧⌘M)") { model.showCode() }
+        .disabled(!offered)
+        .opacity(offered ? 1 : 0.5)
     }
     .padding(2)
     .frame(width: Self.width(labels: labels), height: 26)
@@ -323,7 +326,7 @@ struct ThreadTitleCluster: View {
   let session: ThreadSession?
   var branch: String?
   @State private var switching = false
-  var room: CGFloat = .infinity
+  let room: CGFloat
 
   var body: some View {
     let showModel = room >= 470
@@ -344,7 +347,16 @@ struct ThreadTitleCluster: View {
       agentBadge(showModel: showModel)
         .fixedSize()
         .layoutPriority(3)
-      if let b = branchName, let place {
+      // Kept in a narrow bar, shortened: nothing else by the title says the chat isn't on this Mac.
+      if thread.isRemote { DeviceBadge(thread: thread, limit: room >= 430 ? 22 : 12).layoutPriority(2) }
+      if thread.isRemote {
+        // Its branch is on the device, where nothing here can switch it.
+        if room >= 430, let b = thread.branch {
+          ChromeChip(text: Self.middleTruncate(b, 22), symbol: "arrow.triangle.branch", mono: true, color: Theme.textDim)
+            .fixedSize()
+            .help("Branch \(b) · \(model.displayPlace(thread))")
+        }
+      } else if let b = branchName, let place {
         Button { switching = true } label: {
           ChromeChip(
             text: Self.middleTruncate(b, 22),
@@ -367,7 +379,7 @@ struct ThreadTitleCluster: View {
   }
 
   private func agentBadge(showModel: Bool) -> some View {
-    let name = model.config.agent(thread.agent)?.name ?? thread.agent
+    let name = model.agentName(thread.agent)
     let modelName = session.flatMap { s in
       s.currentModel.map { m in s.models.first { $0.id == m }?.name ?? m }
     }
@@ -385,6 +397,7 @@ struct ThreadTitleCluster: View {
 
 /// Active project name with its accent dot (top bar breadcrumb).
 struct ProjectCrumb: View {
+  @Environment(AppModel.self) private var model
   let project: Project
 
   var body: some View {
@@ -397,7 +410,7 @@ struct ProjectCrumb: View {
         .frame(maxWidth: 110, alignment: .leading)
         .fixedSize()  // a short name takes only its own width
     }
-    .help("\(project.name) · \((project.path as NSString).abbreviatingWithTildeInPath) — ⇧⌘] next project")
+    .help("\(project.name) · \(model.displayPlace(project)) — ⇧⌘] next project")
   }
 }
 

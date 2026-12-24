@@ -77,21 +77,18 @@ public struct BrowserDialogOutcome: Equatable, Sendable {
     switch kind {
     case .alert:
       return BrowserDialogOutcome(accepted: true, text: nil, note: "\(call) was closed")
-    case .confirm:
-      if accept { return BrowserDialogOutcome(accepted: true, text: nil, note: "\(call) was accepted") }
+    case .confirm where accept:
+      return BrowserDialogOutcome(accepted: true, text: nil, note: "\(call) was accepted")
+    case .prompt where accept:
+      let answer = policy?.promptText ?? defaultText ?? ""
       return BrowserDialogOutcome(
-        accepted: false, text: nil,
-        note: "\(call) was dismissed" + (policy == nil ? " (the default; repeat the action with dialog: \"accept\" to accept it)" : ""))
-    case .prompt:
-      if accept {
-        let answer = policy?.promptText ?? defaultText ?? ""
-        return BrowserDialogOutcome(
-          accepted: true, text: answer, note: "\(call) was answered with \"\(BrowserEvents.clip(answer, 200))\"")
-      }
+        accepted: true, text: answer, note: "\(call) was answered with \"\(BrowserEvents.clip(answer, 200))\"")
+    case .confirm, .prompt:
+      let retry = kind == .confirm ? "to accept it" : "and prompt_text to answer it"
       return BrowserDialogOutcome(
         accepted: false, text: nil,
         note: "\(call) was dismissed"
-          + (policy == nil ? " (the default; repeat the action with dialog: \"accept\" and prompt_text to answer it)" : ""))
+          + (policy == nil ? " (the default; repeat the action with dialog: \"accept\" \(retry))" : ""))
     }
   }
 }

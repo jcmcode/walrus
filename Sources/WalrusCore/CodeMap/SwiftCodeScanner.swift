@@ -30,11 +30,7 @@ struct SwiftCodeScanner {
 
   private mutating func run() {
     while i < s.tokens.count { next() }
-    while let scope = s.scopes.popLast(), !s.scopes.isEmpty { end(scope, line: s.file.lines) }
-  }
-
-  private mutating func end(_ scope: ScanState.Scope, line: Int) {
-    s.file.symbols[scope.symbol].endLine = max(s.file.symbols[scope.symbol].endLine, line)
+    while s.scopes.count > 1 { s.closeScope(line: s.file.lines) }
   }
 
   private mutating func next() {
@@ -67,28 +63,15 @@ struct SwiftCodeScanner {
       s.scopes.append(.init(symbol: s.owner, declares: false, chain: s.chain))
       s.chain = nil
     case "}":
-      guard s.scopes.count > 1, let scope = s.scopes.popLast() else { return }
       // A bracket left open inside a scope can't reach past it.
-      end(scope, line: t.line)
-      s.chain = scope.chain.map(called) ?? [.unknown]
-    case "(":
-      s.chains.append(s.chain)
-      s.chain = nil
-    case ")":
-      s.chain = s.chains.popLast().flatMap { $0 }.map(called) ?? [.unknown]
-    case "[":
-      s.chains.append(s.chain)
-      s.chain = nil
-    case "]":
-      s.chain = s.chains.popLast().flatMap { $0 }.map { parts in
-        var parts = parts
-        parts[parts.count - 1].element = true
-        return parts
-      } ?? [.unknown]
+      s.closeScope(line: t.line)
+    case "(", "[", ")", "]":
+      s.bracket(t)
     case ".", "?.": break  // The next word asks something of `chain`.
     case "?", "!":
       if t.spaced { s.chain = nil }
-    case "@": attribute()
+    case "@":
+      if s.token(i + 1).kind == .word { i += 1 }
     case "#":
       // #if, #available(…), #Preview: a name of the compiler's.
       if s.token(i + 1).isWord("Preview") { s.file.previews = true }
@@ -96,17 +79,6 @@ struct SwiftCodeScanner {
       s.chain = nil
     default: s.chain = nil
     }
-  }
-
-  private func called(_ parts: [ChainPart]) -> [ChainPart] {
-    var parts = parts
-    if !parts.isEmpty { parts[parts.count - 1].call = true }
-    return parts
-  }
-
-  private mutating func attribute() {
-    guard s.token(i + 1).kind == .word else { return }
-    i += 1
   }
 
   /// `{ a, b in`, `{ [weak self] (a: Foo) -> Bar in`: the names a closure is given.
@@ -283,13 +255,6 @@ struct SwiftCodeScanner {
     return false
   }
 
-  private func isStatic(_ at: Int) -> Bool {
-    (1...6).contains { back in
-      let t = s.token(at - back)
-      return (t.isWord("static") || t.isWord("class")) && (1..<|back).allSatisfy { s.token(at - $0).kind == .word }
-    }
-  }
-
   private mutating func type(_ t: CodeToken) {
     let start = i
     i += 1
@@ -300,7 +265,7 @@ struct SwiftCodeScanner {
       name = s.token(i + 1).text
       i += 2
     }
-    i = max(i, s.closingAngle(i))
+    i = s.closingAngle(i)
     let symbol = s.add(
       ScannedSymbol(name: name, kind: t.text == "extension" ? .extension : .type, word: t.text, parent: s.owner, line: t.line,
         endLine: t.line, hidden: isHidden(start)))
@@ -334,7 +299,7 @@ struct SwiftCodeScanner {
     } else {
       symbol = s.add(
         ScannedSymbol(name: name, kind: .function, word: t.text, parent: s.owner, line: t.line, endLine: t.line,
-          hidden: isHidden(start), isStatic: isStatic(start) || t.text == "init"))
+          hidden: isHidden(start)))
     }
     i = s.closingAngle(i)
     var given: [(name: String, type: TypeName?)] = []
@@ -343,7 +308,7 @@ struct SwiftCodeScanner {
       let list = parameters(i + 1, end - 1)
       if !nested { s.file.symbols[symbol].labels = list.map(\.label) }
       given = list.map { ($0.name, $0.type) }
-      types((i + 1)..<|max(i + 1, end - 1), role: .takes, from: symbol, parameters: true)
+      types((i + 1)..<|(end - 1), role: .takes, from: symbol)
       i = end
     }
     while s.token(i).isWord("async") || s.token(i).isWord("throws") || s.token(i).isWord("rethrows") {
@@ -397,15 +362,16 @@ struct SwiftCodeScanner {
     let symbol = member
       ? s.add(
         ScannedSymbol(name: name, kind: .value, word: t.text, parent: s.owner, line: t.line, endLine: t.line,
-          hidden: isHidden(start), isStatic: isStatic(start)))
+          hidden: isHidden(start)))
       : s.owner
-    // `@Environment(AppModel.self) private var model` names its type in the attribute.
-    if member || s.token(i).is(":") == false { type = environmentType(before: start) }
     if s.token(i).is(":") {
       let end = typeEnd(i + 1)
       type = typeName((i + 1)..<|end)
       types((i + 1)..<|end, role: member ? .holds : .uses, from: symbol)
       i = end
+    } else {
+      // `@Environment(AppModel.self) private var model` names its type in the attribute.
+      type = environmentType(before: start)
     }
     let origin = s.token(i).is("=") && type == nil ? expression(i + 1) : nil
     guard member else {
@@ -491,7 +457,7 @@ struct SwiftCodeScanner {
     return p
   }
 
-  private mutating func types(_ range: Range<Int>, role: CodeLinkRole, from: Int, parameters: Bool = false) {
+  private mutating func types(_ range: Range<Int>, role: CodeLinkRole, from: Int) {
     var p = range.lowerBound
     while p < range.upperBound {
       let t = s.token(p)
@@ -520,11 +486,11 @@ struct SwiftCodeScanner {
       // `[Foo]`, and a dictionary holds its values.
       var from = p + 1
       let end = s.closing(p) - 1
-      for q in from..<|max(from, end) where s.token(q).is(":") { from = q + 1 }
+      for q in from..<|end where s.token(q).is(":") { from = q + 1 }
       return TypeName(element: typeName(from..<|end, depth: depth + 1)?.name)
     }
     if t.is("("), s.token(s.closing(p)).is("?") || s.closing(p) >= range.upperBound {
-      let inner = (p + 1)..<|max(p + 1, s.closing(p) - 1)
+      let inner = (p + 1)..<|(s.closing(p) - 1)
       return inner.contains { s.token($0).is(",") || s.token($0).is("->") } ? nil : typeName(inner, depth: depth + 1)
     }
     guard t.kind == .word, p < range.upperBound else { return nil }

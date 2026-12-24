@@ -30,6 +30,8 @@ struct SessionPresentation: Codable, Equatable {
   var hostStopCount: Int?
   /// The queued ids "Send now" can steer into the running turn.
   var steerableIDs: [String]?
+  /// The connection to the thread's device is down for now.
+  var offline: Bool?
 
   @MainActor init(_ s: ThreadSession) {
     thread = s.thread
@@ -56,6 +58,7 @@ struct SessionPresentation: Codable, Equatable {
     pendingRetry = s.hasPendingPrompts && s.queued.isEmpty ? true : nil
     hostStopCount = s.stopCount
     steerableIDs = s.steerableIDs.isEmpty ? nil : s.steerableIDs
+    offline = s.isOffline ? true : nil
   }
 }
 
@@ -213,7 +216,6 @@ final class HostedThreadSession: ThreadSession {
   private var pendingSends = 0
   override var hasPendingPrompts: Bool { pendingSends > 0 || !remote.queued.isEmpty || remote.pendingRetry }
   override var hasUniquePromptIDs: Bool { client.supports(.uniquePromptIDs) }
-  override func hostLists(_ feature: SessionHostFeature) -> Bool { client.supports(feature) }
   override func returnsSaved(_ ids: [String], confirmed: @escaping @MainActor () -> Void) {
     client.acknowledgeReturns(ids, confirmed: confirmed)
   }
@@ -290,6 +292,20 @@ final class HostedThreadSession: ThreadSession {
     prepare: @escaping @MainActor () -> Void = {},
     applied: @escaping @MainActor (SessionDelivery) -> Void = { _ in },
     failed: @escaping @MainActor (Error) -> String? = { _ in nil }) {
+    // Known here already, and an older host might run a thread it can't place on this Mac.
+    if case .unavailable(let reason) = route {
+      switch action {
+      case .connect, .send, .retry, .switchAgent:
+        prepare()
+        let error = HostControlChannel.NotSent(RemoteError(message: reason))
+        let message = failed(error) ?? reason
+        status = .error
+        lastError = message
+        onError?(thread, message)
+        return
+      default: break
+      }
+    }
     let shown = hostHasSession ? nil : items
     let sending: Bool
     switch action {
@@ -314,68 +330,56 @@ final class HostedThreadSession: ThreadSession {
     connecting = true
     perform(.connect, prepare: { [weak self] in self?.connecting = false })
   }
+  override var namesSubmissions: Bool { client.supports(.submissionIDs) }
+
+  override func send(_ text: String, attachments: [Attachment]) { send(text, attachments, named: nil) }
+  override func send(_ text: String, attachments: [Attachment], submission: String) {
+    // Goes back under its id even when the host doesn't name submissions.
+    if returnIfChangingCheckout(text, attachments, id: submission) { return }
+    send(text, attachments, named: namesSubmissions ? submission : nil)
+  }
+
   /// The composer has already let go of the prompt, so it is held here until the host
   /// takes it. One the host never got (or refused) goes back to the composer like any
   /// unsent prompt. One whose fate is unknown (written, then the link dropped) goes back
   /// too, but saying so: it may also be in the transcript once the host is back, and
   /// whether to send it again is the user's call. Nothing here resends it.
-  override func send(_ text: String, attachments: [Attachment]) {
-    if returnIfChangingCheckout(text, attachments) { return }
-    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
-    submissionNotice = nil
-    perform(.send(text, attachments), params: attachmentCheck(attachments), applied: { [weak self] batch in
-      if let reason = batch.submissionRefusal, let self {
-        submissionNotice = reason
-        onPromptsReturned?(thread, [ReturnedPrompt(text: text, attachments: attachments)])
-      }
-    }, failed: { [weak self] error in
-      guard let self else { return nil }
-      let reached = HostControlChannel.reachedHost(error)
-      if reached == true { return nil }
-      onPromptsReturned?(thread, [ReturnedPrompt(text: text, attachments: attachments)])
-      return HostControlChannel.unsentNotice(error, reached: reached)
-    })
-  }
-
-  override var namesSubmissions: Bool { client.supports(.submissionIDs) }
-
-  /// The composer checks stopCount immediately before sending. The host may already have
-  /// stopped this session while its delivery is still in flight. Older hosts ignore this.
-  private func attachmentCheck(_ attachments: [Attachment]) -> [String: JSON] {
-    attachments.isEmpty ? [:] : ["ifHostStopCount": .int(hostStopCount)]
-  }
-
-  /// As `send`, with the window's outbox in on it. The host names the bubble `submission`,
+  ///
+  /// With `submission`, the window's outbox is in on it. The host names the bubble after it,
   /// so the prompt goes back to the composer under that id whatever happens: here when the
   /// host never got it or its reply was lost, and from the host if it queued it and later
   /// hands it back. Whichever comes second is skipped (`DraftStore.hasTakenReturn`), so the
   /// draft holds it once. A reply that lists it is the host's word that it is queued.
-  override func send(_ text: String, attachments: [Attachment], submission: String) {
+  private func send(_ text: String, _ attachments: [Attachment], named submission: String?) {
     if returnIfChangingCheckout(text, attachments, id: submission) { return }
-    guard namesSubmissions else { return send(text, attachments: attachments) }
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else {
-      onSubmissionAccepted?(thread, submission)  // nothing to keep
+      if let submission { onSubmissionAccepted?(thread, submission) }  // nothing to keep
       return
     }
     let back = [ReturnedPrompt(id: submission, text: text, attachments: attachments)]
     submissionNotice = nil
-    var params = attachmentCheck(attachments)
-    params["submission"] = .string(submission)
+    // The composer checks stopCount immediately before sending. The host may already have
+    // stopped this session while its delivery is still in flight. Older hosts ignore this.
+    var params: [String: JSON] = attachments.isEmpty ? [:] : ["ifHostStopCount": .int(hostStopCount)]
+    params["submission"] = submission.map(JSON.string)
     perform(.send(text, attachments), params: params, applied: { [weak self] batch in
       guard let self else { return }
-      if batch.accepted?.contains(submission) == true {
+      if let submission, batch.accepted?.contains(submission) == true {
         onSubmissionAccepted?(thread, submission)
-      } else {
+      } else if submission != nil {
         // Answered without queueing it (a Terminal UI thread says so in its transcript).
         onPromptsReturned?(thread, back)
         if let reason = batch.submissionRefusal { submissionNotice = reason }
+      } else if let reason = batch.submissionRefusal {
+        submissionNotice = reason
+        onPromptsReturned?(thread, back)
       }
     }, failed: { [weak self] error in
       guard let self else { return nil }
       let reached = HostControlChannel.reachedHost(error)
       if reached == true {
         // Answered, but unreadably: it was taken as before, and the bubble will show.
-        onSubmissionAccepted?(thread, submission)
+        if let submission { onSubmissionAccepted?(thread, submission) }
         return nil
       }
       onPromptsReturned?(thread, back)
@@ -506,6 +510,7 @@ final class HostedThreadSession: ThreadSession {
     if remote.queued != s.queued { remote.queued = s.queued }
     if remote.queuedIDs != s.queuedIDs { remote.queuedIDs = s.queuedIDs }
     if remote.steerableIDs != (s.steerableIDs ?? []) { remote.steerableIDs = s.steerableIDs ?? [] }
+    if isOffline != (s.offline == true) { isOffline = s.offline == true }
     if remote.pendingRetry != (s.pendingRetry == true) { remote.pendingRetry = s.pendingRetry == true }
     if remote.pid != s.pid { remote.pid = s.pid }
     let retryID = client.supports(.retry) ? s.retryItemID : nil

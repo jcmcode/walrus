@@ -116,9 +116,6 @@ package struct BannerTickets {
   /// Whether a banner that can answer `prompt` is out for the session.
   package func isLive(session: UUID, prompt: PermissionPrompt) -> Bool { live[session]?.prompt == prompt }
 
-  /// The session's banner is gone or no longer wanted: its ticket is dead.
-  package mutating func revoke(session: UUID) { live[session] = nil }
-
   /// The session now asks `current` (nil: nothing). A ticket for any other prompt is dead;
   /// one for this prompt stays.
   package mutating func sync(session: UUID, current: PermissionPrompt?) {

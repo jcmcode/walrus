@@ -23,6 +23,33 @@ private func attempt(_ operation: GitOperation, _ dir: String) -> Result<GitOper
 }
 
 func gitOperationReviewTests(_ t: T) throws {
+  // A project opened in a subfolder isn't left without it by a switch.
+  do {
+    let dir = makeRepo()
+    defer { removeCheckout(dir) }
+    try save(dir, ["base": "0\n"], "base")
+    try git(dir, ["branch", "without"])
+    try FileManager.default.createDirectory(atPath: dir + "/pkg", withIntermediateDirectories: true)
+    try save(dir, ["pkg/a": "0\n"], "package")
+    t.expect(rev(dir, ["ls-files"]).contains("pkg/a"))
+    let plan = Git.planOperation(.switchBranch(.init("without")), cwd: dir)
+    if case .success = Git.runOperation(plan, repo: dir + "/pkg", root: "sibling") { t.fail("removed the project's folder") }
+    t.eq(rev(dir, ["branch", "--show-current"]), "main")
+    if case .failure(let e) = Git.runOperation(plan, repo: dir, root: "sibling") { t.fail("\(e)") }
+    // Nor by looking at a commit from before it, or branching off there; nor another project's.
+    try git(dir, ["switch", "-q", "main"])
+    let before = rev(dir, ["rev-parse", "without"])
+    for operation in [GitOperation.checkoutCommit(before), .newBranch(name: "early", start: before)] {
+      let plan = Git.planOperation(operation, cwd: dir)
+      if case .success = Git.runOperation(plan, repo: dir + "/pkg", root: "sibling") { t.fail("\(operation) removed the project's folder") }
+      if case .success = Git.runOperation(plan, repo: dir, root: "sibling", projects: [dir + "/pkg"]) {
+        t.fail("\(operation) removed another project's folder")
+      }
+      t.expect(FileManager.default.fileExists(atPath: dir + "/pkg/a"))
+      t.eq(rev(dir, ["branch", "--show-current"]), "main")
+    }
+  }
+
   func repo(_ body: (String) throws -> Void) throws {
     let dir = makeRepo()
     defer { removeCheckout(dir) }

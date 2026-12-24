@@ -73,7 +73,6 @@ private struct WorkspaceCoveredKey: EnvironmentKey {
 /// The editor panel: its panes, or in too small an area the one in use, and the edge it shares
 /// with the chat.
 struct MarkdownPanel: View {
-  @Environment(AppModel.self) private var model
   let dock: MarkdownDock
   let mode: MarkdownDockGeometry.Mode
   let width: CGFloat
@@ -123,7 +122,7 @@ struct EditorEmptyState: View {
     if model.workPlace != nil {
       Button("Go to File…") { model.showPalette = true }.help("⌘P")
       Button("Browse Files") { model.showFiles() }.help("⇧⌘E")
-      Button("Review Changes") { model.openInspector(.diff) }.help("⇧⌘D")
+      if model.offersInspector { Button("Review Changes") { model.openInspector(.diff) }.help("⇧⌘D") }
     } else {
       Button("Open File…") { model.choosePanelDocuments(contentTypes: [.item]) }
       Button("New Markdown File") { model.newMarkdown() }
@@ -160,7 +159,7 @@ struct MarkdownTabBar: View {
     VStack(spacing: 0) {
       HStack(spacing: 4) {
         if alone, dock.panes.count > 1 { EditorPaneNumbers(dock: dock).padding(.leading, 6) }
-        if hasChanges, let thread = model.workPlace {
+        if hasChanges, model.offersInspector, let thread = model.workPlace {
           // Outside the scrolling tabs, so it is always in the same place. The count is the
           // window's own git poll; before that has an answer there is none.
           ChangesTab(count: git?.cwd == thread.cwd ? git?.summary?.changed ?? 0 : 0, selected: showsChanges) {
@@ -184,7 +183,7 @@ struct MarkdownTabBar: View {
                 .onTapGesture(count: 2) { model.toggleMaximizedEditor() }
                 .accessibilityHidden(true)
             }
-            .padding(.horizontal, hasChanges && model.workPlace != nil ? 0 : 6)
+            .padding(.horizontal, hasChanges && model.workPlace != nil && model.offersInspector ? 0 : 6)
             .frame(minWidth: tabsWidth)
           }
           .scrollIndicators(.never)
@@ -251,11 +250,7 @@ struct MarkdownTabBar: View {
         EditorPaneCommands(dock: dock, pane: pane.id)
       }
     } label: {
-      Image(systemName: "plus")
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon("plus")
     }
     .menuStyle(.button).buttonStyle(.plain)
     .menuIndicator(.hidden)
@@ -266,11 +261,7 @@ struct MarkdownTabBar: View {
 
   private var splitMenu: some View {
     Menu { EditorPaneCommands(dock: dock, pane: pane.id) } label: {
-      Image(systemName: "rectangle.split.2x1")
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon("rectangle.split.2x1")
     }
     .menuStyle(.button).buttonStyle(.plain)
     .menuIndicator(.hidden)
@@ -283,11 +274,7 @@ struct MarkdownTabBar: View {
     _ symbol: String, help: String, keys: String? = nil, action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon(symbol)
     }
     .buttonStyle(.plain)
     .help(keys.map { "\(help) (\($0))" } ?? help)
@@ -585,14 +572,11 @@ struct MarkdownDocumentPane: View {
   /// Reload drops unsaved edits, so ask first when there are any.
   private func confirmReload() {
     guard doc.isDirty else { return doc.reloadFromDisk() }
-    let alert = NSAlert()
-    alert.messageText = "Reload \(doc.title) from disk?"
-    alert.informativeText = "Your unsaved changes will be lost."
-    alert.addButton(withTitle: "Cancel")
-    let reload = alert.addButton(withTitle: "Reload")
-    reload.hasDestructiveAction = true
     let doc = doc
-    alert.run(on: model.mainWindow) { if $0 == .alertSecondButtonReturn { doc.reloadFromDisk() } }
+    NSAlert(
+      "Reload \(doc.title) from disk?", "Your unsaved changes will be lost.",
+      buttons: ["Cancel", "Reload"], destructive: 1
+    ).run(on: model.mainWindow) { if $0 == .alertSecondButtonReturn { doc.reloadFromDisk() } }
   }
 
   private func errorBanner(_ error: String) -> some View {
@@ -652,10 +636,11 @@ private struct MarkdownToolbar: View {
         Text(doc.isDirty ? "Not saved" : "New file").font(Theme.ui(11)).foregroundStyle(doc.isDirty ? Theme.amber : Theme.textMuted)
       } else {
         if let place, let chat = model.chromeThread, place.isOutside(chat) {
-          ChromeChip(text: "Other checkout", symbol: "square.stack.3d.up", color: Theme.amber)
+          ChromeChip(text: model.isRemote(chat) ? "On this Mac" : "Other checkout", symbol: "square.stack.3d.up", color: Theme.amber)
             .fixedSize()
             .help(
-              "“\(chat.title)” works in another checkout than this file, which is in \(place.branch ?? "the project folder"): "
+              model.deviceLabel(chat).map { "“\(chat.title)” runs on \($0). This file is on this Mac." }
+                ?? "“\(chat.title)” works in another checkout than this file, which is in \(place.branch ?? "the project folder"): "
                 + (place.root as NSString).abbreviatingWithTildeInPath)
         } else if let branch = place?.branch {
           ChromeChip(text: ThreadTitleCluster.middleTruncate(branch, 22), symbol: "square.stack.3d.up", mono: true, color: Theme.textDim)
@@ -705,9 +690,7 @@ private struct MarkdownToolbar: View {
   @ViewBuilder private var mentionButton: some View {
     if let chat = model.chromeThread, let url = doc.url {
       Button { model.insertIntoComposer("@\(model.editorPath(url, in: chat.cwd) ?? url.path) ", thread: chat.id) } label: {
-        Image(systemName: "at").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.accent)
-          .frame(width: 22, height: 20)
-          .contentShape(Rectangle())
+        paneBarIcon("at", size: 11, color: Theme.accent)
       }
       .buttonStyle(.plain)
       .help("Mention in “\(chat.title)”")
@@ -753,16 +736,30 @@ private struct MarkdownToolbar: View {
         Button("Reload from Disk", action: reload)
       }
     } label: {
-      Image(systemName: "ellipsis")
-        .font(.system(size: 10.5, weight: .semibold))
-        .foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon("ellipsis")
     }
     .menuStyle(.borderlessButton)
     .menuIndicator(.hidden)
     .fixedSize()
     .help("More")
+  }
+}
+
+func paneBarIcon(_ symbol: String, size: CGFloat = 10.5, color: Color = Theme.textMuted) -> some View {
+  Image(systemName: symbol)
+    .font(.system(size: size, weight: .semibold))
+    .foregroundStyle(color)
+    .frame(width: 22, height: 20)
+    .contentShape(Rectangle())
+}
+
+extension NSView {
+  /// Reparents `child` to fill this view's bounds and resize with it.
+  func fill(with child: NSView) {
+    child.removeFromSuperview()
+    child.frame = bounds
+    child.autoresizingMask = [.width, .height]
+    addSubview(child)
   }
 }
 

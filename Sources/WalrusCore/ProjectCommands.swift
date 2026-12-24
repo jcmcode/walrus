@@ -144,11 +144,6 @@ public enum ProjectCommands {
       return stat(path + "/" + name, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
     }
 
-    func hasFolder(_ name: String) -> Bool {
-      var directory: ObjCBool = false
-      return FileManager.default.fileExists(atPath: path + "/" + name, isDirectory: &directory) && directory.boolValue
-    }
-
     /// The first of `names` that is there, with its text; nil when it is too big to be written
     /// by hand.
     func text(_ names: String...) -> (name: String, text: String)? {

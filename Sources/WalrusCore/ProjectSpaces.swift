@@ -21,9 +21,6 @@ public struct ProjectSpaces: Equatable, Sendable {
 
   public func layout(for project: UUID) -> WorkspaceLayout { layouts[project] ?? WorkspaceLayout() }
 
-  /// Every thread shown in any project's layout, background projects included.
-  public var allThreadIDs: Set<UUID> { Set(layouts.values.flatMap(\.threadIDs)) }
-
   /// Every pane any layout can still show: visible ones plus companions stashed with an
   /// off-screen owner. A terminal outside this set is unreachable from the workspace.
   public var allPaneIDs: Set<UUID> { Set(layouts.values.flatMap { $0.threadIDs + $0.stashedIDs }) }
@@ -56,10 +53,8 @@ public struct ProjectSpaces: Equatable, Sendable {
     _ thread: UUID, of project: UUID, beside target: UUID, edge: PaneEdge?,
     ownerRelated: (_ target: UUID, _ owner: UUID) -> Bool = { _, _ in false }
   ) -> Bool {
-    guard let active, project == active, var layout = layouts[active] else { return false }
-    guard layout.place(thread, beside: target, edge: edge, ownerRelated: ownerRelated) else { return false }
-    layouts[active] = layout
-    return true
+    guard project == active else { return false }
+    return layouts[project]?.place(thread, beside: target, edge: edge, ownerRelated: ownerRelated) ?? false
   }
 
   /// Dock `thread` along a whole side of the active project's workspace (see
@@ -68,10 +63,8 @@ public struct ProjectSpaces: Equatable, Sendable {
     _ thread: UUID, of project: UUID, edge: PaneEdge,
     ownerRelated: (_ pane: UUID, _ owner: UUID) -> Bool = { _, _ in false }
   ) -> Bool {
-    guard let active, project == active, var layout = layouts[active] else { return false }
-    guard layout.placeAtEdge(thread, edge: edge, ownerRelated: ownerRelated) else { return false }
-    layouts[active] = layout
-    return true
+    guard project == active else { return false }
+    return layouts[project]?.placeAtEdge(thread, edge: edge, ownerRelated: ownerRelated) ?? false
   }
 
   /// Show a pane the app opened by itself (an agent's browser) in `project`'s own layout,

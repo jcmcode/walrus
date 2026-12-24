@@ -55,9 +55,7 @@ enum CSVGridChecks {
     {
       let cell = grid.frameOfCell(atColumn: column, row: row)
       let location = grid.convert(NSPoint(x: cell.midX, y: cell.midY), to: nil)
-      guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: shift ? .shift : [],
-        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
-        eventNumber: 0, clickCount: 1, pressure: 1)
+      guard let event = Snapshots.mouse(type, at: location, in: window, modifiers: shift ? .shift : [], pressure: 1)
       else { fail("could not create mouse event") }
       guard let parent = grid.superview, let target = grid.hitTest(parent.convert(location, from: nil))
       else { fail("cell did not receive the mouse hit") }

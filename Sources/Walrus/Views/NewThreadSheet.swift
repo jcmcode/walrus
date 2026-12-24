@@ -12,10 +12,12 @@ struct NewThreadSheet: View {
   /// Picks are kept per agent so switching agents never carries or loses another agent's choices.
   @State private var launches: [String: ThreadLaunchOptions] = [:]
 
-  private var offer: AgentOffer? { (previewOffers ?? offers)?.first { $0.id == agent } }
+  /// Nil for a device: what this Mac's agents offer says nothing about the ones there.
+  private var offer: AgentOffer? { elsewhere ? nil : (previewOffers ?? offers)?.first { $0.id == agent } }
   /// An agent untouched in this sheet starts from what was last used with it in this project.
   private var launch: ThreadLaunchOptions {
-    (launches[agent] ?? model.rememberedLaunch(agent: agent, in: project.id) ?? .init()).normalized(for: offer)
+    if elsewhere { return .init() }
+    return (launches[agent] ?? model.rememberedLaunch(agent: agent, in: project.id) ?? .init()).normalized(for: offer)
   }
   private func updateLaunch(_ f: (inout ThreadLaunchOptions) -> Void) {
     var l = launch
@@ -32,12 +34,30 @@ struct NewThreadSheet: View {
   @State private var error: String?
   @State private var working = false
   /// Open the new thread in Walrus chat or straight in the agent's own terminal UI.
-  @AppStorage("newThreadTerminalUI") private var terminalUI = false
+  @AppStorage("newThreadTerminalUI") private var prefersTerminalUI = false
+  /// The remembered choices don't reach a project on a device: its TUI and Git are there.
+  private var terminalUI: Bool { prefersTerminalUI && !elsewhere && !staysChat }
+  /// A message was written for a remote project, where only Chat is offered. Moving to a local
+  /// one mustn't bring back a Terminal UI that can't take it: Create would drop the message.
+  @State private var staysChat = false
+  private var isolates: Bool { newWorktree && !elsewhere }
+  /// The project's copy to run on, when it isn't this Mac.
+  @State private var copyID: UUID?
+  private var target: DeviceCopy? { model.copies(of: project).first { $0.id == copyID } }
+  private var elsewhere: Bool { project.isRemote || target != nil }
+  @State private var hasEdits = false
+  @State private var includesEdits = false
+  /// Snapshots start on a copy.
+  var previewCopy: UUID?
   @FocusState private var messageFocused: Bool
 
+  private var enabledAgents: [AgentSpec] {
+    target.map { model.availableAgents(on: $0.device) } ?? model.availableAgents(in: project)
+  }
+
   private var agent: String {
-    if let selectedAgent, model.availableAgents.contains(where: { $0.id == selectedAgent }) { return selectedAgent }
-    return model.preferredAgent(for: project)
+    if let selectedAgent, enabledAgents.contains(where: { $0.id == selectedAgent }) { return selectedAgent }
+    return model.preferredAgent(for: project, on: target?.device)
   }
 
   private var trimmedBranch: String { branch.trimmingCharacters(in: .whitespaces) }
@@ -50,11 +70,11 @@ struct NewThreadSheet: View {
   private var worktreeBranch: String { trimmedBranch.isEmpty ? derivedBranch ?? "" : trimmedBranch }
 
   private var canCreate: Bool {
-    !working && !agent.isEmpty && !(newWorktree && worktreeBranch.isEmpty)
+    !working && !agent.isEmpty && !((isolates || target != nil) && worktreeBranch.isEmpty)
   }
 
   private var worktreePreviewPath: String? {
-    guard newWorktree, !worktreeBranch.isEmpty else { return nil }
+    guard isolates, !worktreeBranch.isEmpty else { return nil }
     let safe = worktreeBranch.replacingOccurrences(of: "/", with: "__")
     let base = Git.worktreeFolder(repo: project.path, root: model.config.worktreeRoot)
     return ((base + "/" + safe) as NSString).abbreviatingWithTildeInPath
@@ -98,24 +118,28 @@ struct NewThreadSheet: View {
         // Agent selector cards
         VStack(alignment: .leading, spacing: 6) {
           SectionLabel("Agent")
-          if model.availableAgents.isEmpty {
+          if enabledAgents.isEmpty {
             // No agent to pick is otherwise a blank row over a dead Create button.
             VStack(alignment: .leading, spacing: 8) {
-              Text("No coding agent is installed and turned on. Install one (Claude Code, Codex, Antigravity, Cursor or Grok), or turn one on in Settings › Agents.")
+              Text(model.noAgentMessage(in: project, on: target?.device))
                 .font(Theme.ui(11.5))
                 .foregroundStyle(Theme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
-              Button {
-                dismiss()
-                model.showSetup = true
-              } label: {
-                Text("Set Up Walrus…").font(Theme.ui(11.5, .semibold)).foregroundStyle(Theme.accent)
+              if elsewhere {
+                DevicesSettingsButton(title: "Open Settings…")
+              } else {
+                Button {
+                  dismiss()
+                  model.showSetup = true
+                } label: {
+                  Text("Set Up Walrus…").font(Theme.ui(11.5, .semibold)).foregroundStyle(Theme.accent)
+                }
+                .buttonStyle(.plain)
               }
-              .buttonStyle(.plain)
             }
           }
           HStack(spacing: 8) {
-            ForEach(model.availableAgents) { spec in
+            ForEach(enabledAgents) { spec in
               let active = agent == spec.id
               let tint = Theme.agentColor(spec.id)
               Button { selectedAgent = spec.id } label: {
@@ -138,7 +162,7 @@ struct NewThreadSheet: View {
           }
         }
 
-        if !terminalUI { optionsSection }
+        if !terminalUI, !enabledAgents.isEmpty { optionsSection }
 
         // Project selector
         VStack(alignment: .leading, spacing: 6) {
@@ -148,12 +172,12 @@ struct NewThreadSheet: View {
               .font(.system(size: 11.5))
               .foregroundStyle(Theme.blue)
             Picker("", selection: $project) {
-              ForEach(model.projects) { Text($0.name).tag($0) }
+              ForEach(model.projects) { Text(model.menuName($0)).tag($0) }
             }
             .labelsHidden()
             .pickerStyle(.menu)
             Spacer()
-            Text((project.path as NSString).abbreviatingWithTildeInPath)
+            Text(model.displayPath(project))
               .font(Theme.mono(10.5))
               .foregroundStyle(Theme.textFaint)
               .lineLimit(1).truncationMode(.head)
@@ -162,8 +186,10 @@ struct NewThreadSheet: View {
           .outlined(Theme.panel, radius: Theme.radius)
         }
 
+        if !model.copies(of: project).isEmpty { placeSection }
+
         // Worktree toggle + branch
-        VStack(alignment: .leading, spacing: 8) {
+        if !elsewhere { VStack(alignment: .leading, spacing: 8) {
           Toggle(isOn: $newWorktree) {
             HStack(spacing: 6) {
               Image(systemName: "arrow.triangle.branch")
@@ -179,19 +205,7 @@ struct NewThreadSheet: View {
 
           if newWorktree {
             VStack(alignment: .leading, spacing: 6) {
-              TextField(derivedBranch ?? "Branch name (optional with a first message)", text: $branch)
-                .textFieldStyle(.plain)
-                .font(Theme.mono(12))
-                .foregroundStyle(Theme.text)
-                .padding(.horizontal, 10).padding(.vertical, 7)
-                .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
-
-              if let derivedBranch {
-                Text("New branch “\(derivedBranch)”, named from the first message")
-                  .font(Theme.ui(10.5))
-                  .foregroundStyle(Theme.textMuted)
-                  .lineLimit(1).truncationMode(.middle)
-              }
+              branchField
 
               if !existingBranches.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -219,21 +233,22 @@ struct NewThreadSheet: View {
               }
             }
           }
-        }
+        } }
 
         // Interface
-        VStack(alignment: .leading, spacing: 6) {
+        if !elsewhere { VStack(alignment: .leading, spacing: 6) {
           SectionLabel("Open in")
           HStack(spacing: 6) {
             interfaceOption("Chat", symbol: "bubble.left", detail: "Walrus chat", selected: !terminalUI) {
-              terminalUI = false
+              staysChat = false
+              prefersTerminalUI = false
             }
             interfaceOption(
               "Terminal UI", symbol: "terminal",
               detail: "\(model.config.agent(agent)?.name ?? "Agent")'s own TUI", selected: terminalUI
-            ) { terminalUI = true }
+            ) { staysChat = false; prefersTerminalUI = true }
           }
-        }
+        } }
 
         // First prompt
         VStack(alignment: .leading, spacing: 6) {
@@ -318,9 +333,13 @@ struct NewThreadSheet: View {
     .interactiveDismissDisabled(working)
     .onAppear {
       messageFocused = true
+      if let previewCopy { (copyID, hasEdits) = (previewCopy, true) }
       loadBranches()
     }
-    .onChange(of: project.id) {
+    .onChange(of: project) { old, new in
+      guard old.id != new.id else { return }
+      staysChat = (old.isRemote || staysChat || copyID != nil) && !new.isRemote && !firstMessage.isEmpty
+      copyID = nil
       selectedAgent = nil
       // Picks made for the old project would otherwise override the new project's remembered
       // launch (`launch` prefers `launches`), so start each agent from the new defaults.
@@ -328,6 +347,49 @@ struct NewThreadSheet: View {
       loadBranches()
     }
     .task(id: terminalUI) { await loadOffers() }
+    .task(id: target?.id) {
+      guard target != nil, !Snapshots.isIsolatedRun else { return }
+      let path = project.path
+      hasEdits = await Task.detached(priority: .utility) { Git.isDirty(path) }.value
+    }
+  }
+
+  /// This Mac, or one of the project's copies on devices.
+  private var placeSection: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      SectionLabel("Run on")
+      Picker("Run on", selection: Binding(get: { target?.id }, set: { new in
+        // As when leaving a remote project: a message written for Chat isn't dropped.
+        staysChat = new == nil && copyID != nil && !firstMessage.isEmpty
+        copyID = new
+      })) {
+        Text("This Mac").tag(UUID?.none)
+        ForEach(model.copies(of: project)) { Text($0.device.displayName).tag(Optional($0.id)) }
+      }
+      .pickerStyle(.menu).labelsHidden().fixedSize()
+      if let target {
+        branchField
+        Text("In a new worktree of \(target.copy.location.path)")
+          .font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted).lineLimit(1).truncationMode(.middle)
+        if hasEdits { DeviceEditsToggle(device: target.device.displayName, includes: $includesEdits) }
+      }
+    }
+  }
+
+  @ViewBuilder private var branchField: some View {
+    TextField(derivedBranch ?? "Branch name (optional with a first message)", text: $branch)
+      .textFieldStyle(.plain)
+      .font(Theme.mono(12))
+      .foregroundStyle(Theme.text)
+      .padding(.horizontal, 10).padding(.vertical, 7)
+      .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
+
+    if let derivedBranch {
+      Text("New branch “\(derivedBranch)”, named from the first message")
+        .font(Theme.ui(10.5))
+        .foregroundStyle(Theme.textMuted)
+        .lineLimit(1).truncationMode(.middle)
+    }
   }
 
   /// Model / effort / mode and the agent's other settings, from what this agent advertised on an earlier session.
@@ -368,7 +430,11 @@ struct NewThreadSheet: View {
           }
         }
       } else {
-        Text("Model, effort, mode and other settings appear here once this agent has run a session. Default for now.")
+        Text(
+          elsewhere
+            ? "Uses the agent’s defaults on \(target?.device.displayName ?? model.deviceName(project)). You can change them in the chat once it has started."
+            : "Model, effort, mode and other settings appear here once this agent has run a session. Default for now.")
+          .fixedSize(horizontal: false, vertical: true)
           .font(Theme.ui(11))
           .foregroundStyle(Theme.textFaint)
       }
@@ -446,11 +512,46 @@ struct NewThreadSheet: View {
   }
 
   private func loadBranches() {
+    guard !project.isRemote else { return existingBranches = [] }
     let targetID = project.id
     let path = project.path
     Task {
       let list = await Task.detached(priority: .utility) { Git.branches(path) }.value
-      if project.id == targetID { existingBranches = list }
+      if project.id == targetID { existingBranches = list + model.deviceBranches(of: project) }
+    }
+  }
+
+  private func create(on target: DeviceCopy, agent ag: String, message msg: String, launch opts: ThreadLaunchOptions) {
+    let p = project, m = model
+    let typed = trimmedBranch, fallbackID = fallbackBranchID
+    let edits = hasEdits && includesEdits
+    let taken = m.deviceBranches(of: p)
+    if taken.contains(typed) {
+      error = "Another chat of this project already works on “\(typed)” on a device. Pick another branch name."
+      return
+    }
+    working = true
+    error = nil
+    m.preparingThreadWorkspaces += 1
+    Task {
+      defer { m.preparingThreadWorkspaces -= 1 }
+      let branch = await Task.detached {
+        typed.isEmpty ? NewThreadBranch.derived(from: msg, existing: Git.branches(p.path) + taken, fallbackID: fallbackID) ?? "" : typed
+      }.value
+      // A name the user typed is used as it is, or refused.
+      let result = await m.placeOnDevice(
+        target, project: p, branch: branch, spare: typed.isEmpty ? "\(branch)-\(fallbackID)" : branch, includingEdits: edits)
+      working = false
+      switch result {
+      case .failure(let e): error = e.message
+      case .success(let placement):
+        guard let current = m.projects.first(where: { $0.id == p.id }) else {
+          error = await m.discard(placement, on: target) ?? "The project was removed."
+          return
+        }
+        m.startThread(in: current, agent: ag, firstMessage: msg, launch: opts, placement: placement)
+        dismiss()
+      }
     }
   }
 
@@ -459,13 +560,14 @@ struct NewThreadSheet: View {
     let ag = agent
     let msg = promptDisabled ? "" : firstMessage
     let tui = terminalUI
-    let wt = newWorktree
+    let wt = isolates
     let typed = trimmedBranch
     let fallbackID = fallbackBranchID
     let root = model.config.worktreeRoot
     let opts = launch
     // Without an offer the picks were never shown, so there is nothing new to remember.
     if !tui, offer != nil { model.rememberLaunch(opts, agent: ag, in: p.id) }
+    if let target { return create(on: target, agent: ag, message: msg, launch: opts) }
     guard wt else {
       model.startThread(in: p, agent: ag, firstMessage: msg, terminalUI: tui, launch: opts)
       dismiss()

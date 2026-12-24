@@ -79,6 +79,83 @@ func spin(_ timeout: TimeInterval = 5, until done: () -> Bool) -> Bool {
   return done()
 }
 
+/// Shared in-memory `SubagentHost` double for bridge, browser, worktree and removal suites.
+@MainActor
+final class FakeSubagentHost: SubagentHost {
+  var config: WalrusConfig
+  var threads: [ThreadInfo] = []
+  var sessions: [UUID: ThreadSession] = [:]
+  var projects: [String] = []
+  var projectRecords: [Project] = []
+  var removed: [WorktreeRemovedNotice] = []
+  var setup: (setup: WorktreeSetup, source: String)?
+  var notices: [WorktreeSetupNotice] = []
+  var coordinator: SubagentCoordinator?
+  var onExistingSessionLookup: ((ThreadSession) -> Void)?
+  var onNewSession: ((ThreadSession, ThreadInfo) -> Void)?
+
+  init(config: WalrusConfig, coordinator: SubagentCoordinator? = nil, projects: [String] = [],
+       setup: (setup: WorktreeSetup, source: String)? = nil) {
+    self.config = config
+    self.coordinator = coordinator
+    self.projects = projects
+    self.setup = setup
+    coordinator?.host = self
+  }
+
+  func threadInfo(for id: UUID) -> ThreadInfo? { threads.first { $0.id == id } }
+  func childThreads(of parentID: UUID) -> [ThreadInfo] {
+    threads.filter { $0.parentThreadID == parentID }.sorted { $0.created < $1.created }
+  }
+  func allThreads() -> [ThreadInfo] { threads }
+  func projectPaths() -> [String] { projects }
+  func subagentProjects() -> [Project] { projectRecords }
+  func storeRemoteSubagent(_ thread: ThreadInfo) { threads.append(thread) }
+  func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) { removed.append(notice) }
+  func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? { setup }
+  func reportWorktreeSetup(_ notice: WorktreeSetupNotice) { notices.append(notice) }
+
+  func createSubagentThread(
+    parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
+    branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
+    worktreeBaselineSHA: String?, model: String?, mode: String?, settings: [String: String]?
+  ) -> ThreadInfo {
+    var child = ThreadInfo(
+      projectID: parent.projectID, agent: agent, title: title, cwd: cwd,
+      branch: branch, isWorktree: isWorktree, worktreePath: worktreePath,
+      worktreeBaseSHA: worktreeBaseSHA, worktreeBaselineSHA: worktreeBaselineSHA,
+      parentThreadID: parent.id, subagentDepth: (parent.subagentDepth ?? 0) + 1,
+      subagentRole: role)
+    child.model = model
+    child.mode = mode
+    child.settings = settings
+    threads.append(child)
+    return child
+  }
+
+  func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession {
+    if let s = sessions[thread.id] {
+      onExistingSessionLookup?(s)
+      return s
+    }
+    guard let spec = config.agent(thread.agent) else {
+      preconditionFailure("FakeSubagentHost: unknown agent \(thread.agent)")
+    }
+    let s = ThreadSession(thread: thread, spec: spec)
+    onNewSession?(s, thread)
+    sessions[thread.id] = s
+    return s
+  }
+
+  func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
+
+  func shutdownAll() {
+    for s in sessions.values { s.terminateNow(grace: 0.5) }
+    coordinator?.bridge.stop()
+    coordinator?.flushCatalog()
+  }
+}
+
 func runSuites(_ suites: [(String, (T) throws -> Void)]) -> Never {
   let filter = CommandLine.arguments.dropFirst().first
   var failed = 0

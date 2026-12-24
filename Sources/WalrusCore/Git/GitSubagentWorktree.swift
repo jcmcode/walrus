@@ -80,7 +80,7 @@ extension Git {
   public static func resolveCommit(_ cwd: String, ref: String = "HEAD") -> String? {
     let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else { return nil }
-    return output(g(cwd, ["rev-parse", "--verify", "--quiet", "\(trimmed)^{commit}"]))
+    return commitID(cwd, trimmed)
   }
 
   /// Create a linked git worktree for a subagent starting from `base` (default: parent's HEAD),
@@ -156,7 +156,7 @@ extension Git {
 
   /// Snapshot parent's working tree in a throwaway index (never mutating parent's real index or
   /// files) and commit any delta as a baseline commit on the child worktree's branch.
-  private static func carryParentChanges(
+  static func carryParentChanges(
     parentTopLevel: String, parentHeadSHA: String, baseSHA: String,
     mode: WorktreeChangesMode
   ) -> Result<String?, GitError> {
@@ -390,28 +390,23 @@ extension Git {
 
   /// Parse `git diff --name-status -z -M` output.
   static func parseNameStatusZ(_ raw: String) -> [WorktreeChangedFile] {
-    let tokens = raw.split(separator: "\0", omittingEmptySubsequences: false).map(String.init)
+    var tokens = raw.split(separator: "\0", omittingEmptySubsequences: false)[...]
     var out: [WorktreeChangedFile] = []
-    var i = 0
-    while i < tokens.count {
-      let status = tokens[i]
-      i += 1
+    while let status = tokens.popFirst() {
       guard !status.isEmpty else { continue }
-      let code = status.first
-      if code == "R" || code == "C" {
-        guard i + 1 < tokens.count else { break }
-        let orig = tokens[i]
-        let path = tokens[i + 1]
-        i += 2
-        out.append(WorktreeChangedFile(status: String(code!), path: path, origPath: orig))
-      } else {
-        guard i < tokens.count else { break }
-        let path = tokens[i]
-        i += 1
-        out.append(WorktreeChangedFile(status: status, path: path))
-      }
+      guard let file = changedFile(status: status, rest: &tokens) else { break }
+      out.append(file)
     }
     return out
+  }
+
+  static func changedFile(status: Substring, rest: inout ArraySlice<Substring>) -> WorktreeChangedFile? {
+    guard let first = rest.popFirst() else { return nil }
+    if let code = status.first, code == "R" || code == "C" {
+      guard let path = rest.popFirst() else { return nil }
+      return WorktreeChangedFile(status: String(code), path: String(path), origPath: String(first))
+    }
+    return WorktreeChangedFile(status: String(status), path: String(first))
   }
 
   /// Merge a child subagent's branch into the parent's own checkout (which may itself be a
@@ -420,7 +415,8 @@ extension Git {
   /// collects the conflicted file list and aborts the merge so the parent checkout stays clean
   /// and recoverable.
   public static func mergeWorktreeBranch(
-    intoParentCWD parentCWD: String, branch: String, childWorktreePath: String, subagentID: String
+    intoParentCWD parentCWD: String, branch: String, childWorktreePath: String?, subagentID: String,
+    expectedHead: String? = nil
   ) -> Result<WorktreeMergeOutcome, GitError> {
     guard let parentRoot = topLevel(parentCWD) else {
       return .failure(GitError("Parent working directory '\(parentCWD)' is not inside a git repository."))
@@ -430,7 +426,7 @@ extension Git {
         GitError("Parent checkout is on a detached HEAD; check out a branch before merging."))
     }
 
-    if FileManager.default.fileExists(atPath: childWorktreePath),
+    if let childWorktreePath, FileManager.default.fileExists(atPath: childWorktreePath),
       topLevel(childWorktreePath) != nil
     {
       if let pMain = mainWorktreePath(parentRoot), let cMain = mainWorktreePath(childWorktreePath),
@@ -447,9 +443,12 @@ extension Git {
       }
     }
 
-    guard resolveCommit(parentRoot, ref: "refs/heads/\(branch)") != nil else {
+    guard let tip = resolveCommit(parentRoot, ref: "refs/heads/\(branch)") else {
       return .failure(GitError("Subagent branch '\(branch)' does not exist in this repository."))
     }
+    // A device fetch verified this exact commit. Don't merge a later local writer's work.
+    if let expectedHead, tip != expectedHead { return .failure(GitError("The fetched branch moved. Inspect it again.")) }
+    let source = expectedHead ?? "refs/heads/\(branch)"
     // Same list `workingTreeForRemoval` refuses on: a clean tree mid cherry-pick, revert
     // or rebase would otherwise get a merge commit in the middle of that operation.
     for op in inProgressOperations {
@@ -465,7 +464,7 @@ extension Git {
         GitError("Parent checkout ('\(parentBranch)') has \(dirty). Commit or stash them before merging."))
     }
 
-    let ahead = commitsAhead(parentRoot, base: "HEAD", branch: "refs/heads/\(branch)")
+    let ahead = commitsAhead(parentRoot, base: "HEAD", branch: source)
     if ahead == 0 {
       return .success(
         .alreadyUpToDate(parentPath: parentRoot, parentBranch: parentBranch, childBranch: branch))
@@ -475,7 +474,7 @@ extension Git {
     // parent checkout ever holding conflict markers that other agents working there
     // could see, or that `merge --abort` would reset over their concurrent edits.
     let dryRun = g(
-      parentRoot, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", "refs/heads/\(branch)"],
+      parentRoot, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", source],
       timeout: 120)
     if dryRun.status == 1 {
       let conflicted = dryRun.stdout.split(separator: "\n", omittingEmptySubsequences: true)
@@ -487,7 +486,7 @@ extension Git {
           aborted: true))
     }
     // `refs/heads/` so a same-named tag can't be merged instead.
-    let r = g(parentRoot, ["merge", "--no-ff", "--no-edit", "refs/heads/\(branch)"], timeout: 120)
+    let r = g(parentRoot, ["merge", "--no-ff", "--no-edit", source], timeout: 120)
     let outSummary = (r.stderr + r.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
     if r.ok {
       let mergeSHA = resolveCommit(parentRoot, ref: "HEAD") ?? ""

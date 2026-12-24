@@ -44,7 +44,7 @@ struct TranscriptView: View {
             VStack(alignment: .leading, spacing: 0) {
               ForEach(rows[page]) { row in
                 TranscriptMessageRow(
-                  row: row, agentID: session.spec.id, cwd: cwd,
+                  row: row, cwd: cwd,
                   live: busy && row.id == lastID, threadID: threadID, disclosures: disclosures)
                   .equatable()
                   .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptSpace.page(page.lowerBound))) } action: { frame in
@@ -88,7 +88,7 @@ struct TranscriptView: View {
           agentID: session.spec.id,
           name: session.spec.name,
           unified: model.isUnified(session.thread),
-          cwd: cwd,
+          folder: model.displayPlace(session.thread),
           setupNote: session.installingAdapter ? "Setting up \(session.spec.name)…" : nil,
           onSuggest: { prompt in
             model.insertIntoComposer(prompt, thread: session.thread.id)
@@ -120,7 +120,7 @@ struct TranscriptView: View {
 
   @ViewBuilder private func footer(rows: [TranscriptRow]) -> some View {
     if let p = permission {
-      PermissionCard(prompt: p) { id in
+      PermissionCard(prompt: p, device: model.deviceLabel(session.thread)) { id in
         if DemoData.isEnabled { demoPermission = nil } else { session.respond(promptID: p.id, optionID: id) }
       }
       .padding(.top, 16)
@@ -226,16 +226,14 @@ private struct TranscriptMessageRow: View, Equatable {
   /// `row` is a reference whose item is updated in place, so the item is copied here to
   /// tell an edited row from an unchanged one.
   let item: ChatItem
-  let agentID: String
   let cwd: String
   let live: Bool
   let threadID: UUID
   let disclosures: TranscriptDisclosures
 
-  init(row: TranscriptRow, agentID: String, cwd: String, live: Bool, threadID: UUID, disclosures: TranscriptDisclosures) {
+  init(row: TranscriptRow, cwd: String, live: Bool, threadID: UUID, disclosures: TranscriptDisclosures) {
     self.row = row
     item = row.item
-    self.agentID = agentID
     self.cwd = cwd
     self.live = live
     self.threadID = threadID
@@ -244,13 +242,13 @@ private struct TranscriptMessageRow: View, Equatable {
 
   static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.row === rhs.row && lhs.item == rhs.item && lhs.live == rhs.live && lhs.cwd == rhs.cwd
-      && lhs.agentID == rhs.agentID && lhs.threadID == rhs.threadID && lhs.disclosures === rhs.disclosures
+      && lhs.threadID == rhs.threadID && lhs.disclosures === rhs.disclosures
   }
 
   var body: some View {
     // Built here from the model and the thread id, as for `openFile`: a stored closure
     // would make every row compare unequal.
-    ChatItemView(item: item, agentID: agentID, cwd: cwd, live: live, disclosures: disclosures,
+    ChatItemView(item: item, cwd: cwd, live: live, disclosures: disclosures,
       onReuse: { [model, threadID] in model.insertIntoComposer($0, thread: threadID) }
     ) { [model, threadID] path in
       model.openFile(path, in: threadID)
@@ -273,7 +271,7 @@ private struct TranscriptMessageRow: View, Equatable {
 private struct TranscriptActivity: View {
   let last: TranscriptRow?
   let agentID: String
-  var started: Date? = nil
+  let started: Date?
 
   var body: some View {
     if showsIndicator(last?.item) {
@@ -295,13 +293,14 @@ struct EmptyTranscript: View {
   let agentID: String
   let name: String
   /// The unified chat shows Walrus, not the agent, as the chat's identity.
-  var unified = false
-  let cwd: String
+  let unified: Bool
+  /// Where the agent works, as shown.
+  let folder: String
   /// One-time setup in progress (e.g. installing the agent's adapter).
-  var setupNote: String? = nil
-  var onSuggest: (String) -> Void = { _ in }
+  let setupNote: String?
+  let onSuggest: (String) -> Void
 
-  private let suggestions: [(icon: String, label: String, prompt: String)] = [
+  private static let suggestions: [(icon: String, label: String, prompt: String)] = [
     ("map", "Explain codebase", "Give me a concise overview of the architecture and entry points in this repository."),
     ("checkmark.shield", "Review changes", "Review my current uncommitted git changes and flag any bugs or edge cases."),
     ("hammer", "Run tests", "Run the test suite and summarize any failures."),
@@ -350,7 +349,7 @@ struct EmptyTranscript: View {
   }
 
   private var path: some View {
-    Text((cwd as NSString).abbreviatingWithTildeInPath)
+    Text(folder)
       .font(Theme.mono(11))
       .foregroundStyle(Theme.textMuted)
       .lineLimit(1).truncationMode(.middle)
@@ -401,9 +400,9 @@ struct EmptyTranscript: View {
   /// All chips when they fit the width, otherwise as many as do.
   private var chips: some View {
     ViewThatFits(in: .horizontal) {
-      chipRow(suggestions)
-      chipRow(Array(suggestions.prefix(2)))
-      chipRow(Array(suggestions.prefix(1)))
+      chipRow(Self.suggestions)
+      chipRow(Array(Self.suggestions.prefix(2)))
+      chipRow(Array(Self.suggestions.prefix(1)))
     }
   }
 
@@ -431,6 +430,8 @@ struct EmptyTranscript: View {
 /// prompt lands it collapses and the composer settles at the bottom.
 struct EmptyComposerFooter: View {
   let empty: Bool
+  /// The agent is on another device: its files can't be mentioned, and ⌘T isn't its shell.
+  var remote = false
 
   var body: some View {
     Color.clear
@@ -450,9 +451,9 @@ struct EmptyComposerFooter: View {
 
   private var hints: some View {
     HStack(spacing: 14) {
-      hint("@", "mention file")
+      if !remote { hint("@", "mention file") }
       hint("/", "commands")
-      hint("⌘T", "terminal")
+      if !remote { hint("⌘T", "terminal") }
     }
   }
 
@@ -465,7 +466,7 @@ struct EmptyComposerFooter: View {
 }
 
 struct WorkingIndicator: View {
-  var agentColor: Color = Theme.accent
+  let agentColor: Color
   /// When the turn started. Nil (no elapsed time) from a session host that doesn't report it.
   var started: Date? = nil
   var body: some View {
@@ -490,7 +491,7 @@ struct WorkingIndicator: View {
 struct Shimmer: View {
   let text: String
   /// Both callers sit in a `Theme.ui(12)` row.
-  var size: CGFloat = 12
+  private let size: CGFloat = 12
 
   var body: some View {
     PulsingText(text: text, font: Self.font(size), color: NSColor(Theme.textMuted))
@@ -572,7 +573,6 @@ struct Shimmer: View {
 
 struct ChatItemView: View {
   let item: ChatItem
-  var agentID: String = "claude"
   var cwd: String? = nil
   var live = false
   var disclosures: TranscriptDisclosures?
@@ -581,17 +581,19 @@ struct ChatItemView: View {
   var onOpenFile: ((String) -> Void)? = nil
 
   var body: some View {
+    // Paths in a remote chat are its device's, so none opens. Attachments were picked here.
+    let remote = cwd.map(RemoteAnchor.isAnchor) ?? false
     switch item.kind {
     case .user:
       UserBubble(text: item.text, date: item.date, attachments: item.attachments ?? [],
-                 onOpenImage: onOpenFile, onReuse: onReuse)
+                 onOpenImage: remote ? FileActions.openAttachment : onOpenFile, onReuse: onReuse)
     case .assistant:
       AssistantMessage(id: item.id, text: item.text, date: item.date, worked: item.worked)
     case .thought:
       ThoughtView(text: item.text, live: live, disclosure: disclosures?[item.id] ?? RowDisclosure())
     case .tool:
       if let t = item.tool {
-        ToolRow(tool: t, cwd: cwd, onOpenFile: onOpenFile, disclosure: disclosures?[item.id] ?? RowDisclosure())
+        ToolRow(tool: t, cwd: cwd, onOpenFile: remote ? nil : onOpenFile, disclosure: disclosures?[item.id] ?? RowDisclosure())
       }
     case .plan:
       PlanCard(entries: item.plan ?? [])
@@ -612,7 +614,11 @@ struct ChatItemView: View {
       Text(item.text)
         .font(Theme.mono(10.5))
         .foregroundStyle(Theme.textMuted)
-        .fixedSize()
+        .multilineTextAlignment(.center)
+        // Notices can quote an agent's error of any length. They must wrap: text at its ideal
+        // width would widen the whole transcript and push every message out of view.
+        .fixedSize(horizontal: false, vertical: true)
+        .layoutPriority(1)
       Hairline()
     }
     .padding(.vertical, 2)
@@ -663,8 +669,8 @@ enum MessageActions {
 private struct UserBubble: View {
   let text: String
   let date: Date
-  var attachments: [Attachment] = []
-  var onOpenImage: ((String) -> Void)? = nil
+  let attachments: [Attachment]
+  let onOpenImage: ((String) -> Void)?
   var onReuse: ((String) -> Void)? = nil
   @State private var hover = false
   @State private var copied = false
@@ -724,12 +730,33 @@ private struct UserBubble: View {
   }
 }
 
+struct MessageCopyButton: View {
+  let text: String
+  let iconSize: CGFloat
+  @Binding var copied: Bool
+
+  var body: some View {
+    Button {
+      NSPasteboard.copyText(text)
+      copied = true
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: iconSize))
+        Text(copied ? "Copied" : "Copy").font(Theme.ui(iconSize + 1))
+      }
+      .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+    }
+    .buttonStyle(.plain)
+  }
+}
+
 private struct AssistantMessage: View {
   let id: String
   let text: String
   let date: Date
   /// Seconds the turn took, on its last reply.
-  var worked: TimeInterval? = nil
+  let worked: TimeInterval?
   @State private var hover = false
   @State private var copied = false
 
@@ -737,19 +764,8 @@ private struct AssistantMessage: View {
     VStack(alignment: .leading, spacing: 5) {
       MarkdownView(text: text, messageID: id, selectableProse: true).equatable().textSelection(.enabled)
       HStack(spacing: 8) {
-        Button {
-          NSPasteboard.copyText(text)
-          copied = true
-          DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-        } label: {
-          HStack(spacing: 4) {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: 9.5))
-            Text(copied ? "Copied" : "Copy").font(Theme.ui(10.5))
-          }
-          .foregroundStyle(copied ? Theme.green : Theme.textMuted)
-        }
-        .buttonStyle(.plain)
-        .help("Copy entire message")
+        MessageCopyButton(text: text, iconSize: 9.5, copied: $copied)
+          .help("Copy entire message")
         Text(date, format: .dateTime.hour().minute())
           .font(Theme.mono(9.5))
           .foregroundStyle(Theme.textFaint)

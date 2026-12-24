@@ -120,18 +120,23 @@ while True:
             chunk(sid, "a=%s,7=%s" % (got.get("a"), got.get("7")))
             reply(m["id"], {"stopReason": "end_turn"})
         elif text == "hold":
+            later = []  # settings asked for mid-turn are answered once it is over
             while True:
                 r = json.loads(sys.stdin.readline())
                 if r.get("method") == "session/cancel":
                     reply(m["id"], {"stopReason": "cancelled"}); break
+                if r.get("method") == "session/set_mode": later.append(r)
                 if r.get("method") != "_session/steering": continue
                 said = r["params"]["prompt"][0].get("text", "")
                 if said == "refuse":
                     send({"jsonrpc": "2.0", "id": r["id"], "error": {"code": -32000, "message": "not now"}})
                     chunk(sid, "held")
                 else:
+                    if "--replay" in sys.argv:
+                        with open(pidfile + ".history", "a") as f: f.write(json.dumps(r["params"]["prompt"]) + "\n")
                     reply(r["id"], {"outcome": "injected"}); chunk(sid, "steered=%s" % said)
                 reply(m["id"], {"stopReason": "end_turn"}); break
+            for r in later: mode = r["params"]["modeId"]; reply(r["id"], {})
         elif text == "drip":
             chunk(sid, "drip one "); time.sleep(1.0); chunk(sid, "drip two")
             reply(m["id"], {"stopReason": "end_turn"})
@@ -182,9 +187,7 @@ final class FakeAgentRig {
   /// Spin the main run loop until `cond` holds or `timeout` passes.
   @discardableResult
   func wait(_ timeout: TimeInterval = 10, _ cond: () -> Bool) -> Bool {
-    let deadline = Date().addingTimeInterval(timeout)
-    while !cond() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-    return cond()
+    spin(timeout, until: cond)
   }
 
   static func alive(_ pid: Int32?) -> Bool {

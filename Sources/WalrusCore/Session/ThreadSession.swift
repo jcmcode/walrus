@@ -168,7 +168,9 @@ public class ThreadSession {
   /// The follow-up being steered into the running turn. Out of the queue but not yet known
   /// to be the agent's: a Stop or a lost connection before it is written puts it back
   /// with the queue (`dropQueue`, `resetConnection`).
-  private var steering: QueuedMessage?
+  private var steering: QueuedMessage? {
+    didSet { if steering == nil { (steerWritten, steerReceived) = (false, false) } }
+  }
   /// `steering` is on the writer, so the agent may have it whatever happens next.
   @ObservationIgnored private var steerWritten = false
   /// Bumped by every Stop this process applies (`cancelTurn`), including one the session
@@ -205,9 +207,6 @@ public class ThreadSession {
   /// answer held outside the session, such as a notification banner's, is safe to deliver
   /// late. False only for a session host from before that.
   public var hasUniquePromptIDs: Bool { true }
-  /// Whether whatever runs this session lists `feature`. An in-process session is this
-  /// build, which has them all.
-  package func hostLists(_ feature: SessionHostFeature) -> Bool { true }
   /// Nobody reads a subagent's or a hidden helper's composer, so theirs are dropped as before.
   private var returnsPrompts: Bool { returnsUnsentPrompts && !thread.isSubagent && !thread.isHidden }
   /// The prompt of the turn in flight (written to the agent or not yet).
@@ -215,8 +214,18 @@ public class ThreadSession {
   /// The prompt of a turn that started but was provably never written to the agent (its
   /// attachments were still being prepared).
   private var unsentActive: QueuedMessage? { turnActive && !promptSent ? activeMessage : nil }
+  /// The prompt handed to a device's link that the device hasn't confirmed, and what to note
+  /// when it does. Always nil for an agent here, whose pipe is delivery enough.
+  @ObservationIgnored private var awaitingReceipt: (id: String, delivered: () -> Void)?
+  @ObservationIgnored private var steerReceived = false
+  /// The agent on a device was told to end while it couldn't be reached. `thread.remoteTurn`
+  /// stays, in case the turn is found running after all, but nobody has to wait for it.
+  @ObservationIgnored package private(set) var endRequested = false
   /// The prompt a failure interrupted, kept for `retry()`. Its bubble stays in the transcript.
-  @ObservationIgnored private var failedPrompt: QueuedMessage?
+  /// Without one there is nothing for `retryItemID` to offer.
+  @ObservationIgnored private var failedPrompt: QueuedMessage? {
+    didSet { if failedPrompt == nil, retryItemID != nil { retryItemID = nil } }
+  }
   /// The error row `retry()` answers: the view offers Retry under it while it is the last
   /// row. Nil when there is nothing to resend, and always nil from an older session host.
   public internal(set) var retryItemID: String?
@@ -234,6 +243,10 @@ public class ThreadSession {
   /// messages are held (so they can't run in a less restrictive mode) until the
   /// user picks a mode that the agent accepts.
   public internal(set) var modeRestoreFailed = false
+  /// The connection to the thread's device is down and being made again. The agent works on.
+  public internal(set) var isOffline = false
+  /// Snapshots only.
+  public func previewOffline(_ offline: Bool) { isOffline = offline }
   /// A subagent's requested model / config option wasn't available on connect,
   /// so its queued task was dropped and reported (see `reapplyPreferences`).
   @ObservationIgnored private var preferencesFailed = false
@@ -291,6 +304,9 @@ public class ThreadSession {
   /// the project from Walrus's own folder). Read-only sessions also lose client writes.
   @ObservationIgnored public var extraReadRoots: [String] = []
 
+  /// Where the agent runs. Unknown for a remote thread until `configurePermissions`.
+  @ObservationIgnored public private(set) lazy var route = SessionRoute.resolve(thread, project: nil, config: WalrusConfig())
+
   @ObservationIgnored private var agent: ACPAgent?
   @ObservationIgnored private var sessionID: String?
   @ObservationIgnored private var connectTask: Task<Void, Never>?
@@ -341,13 +357,26 @@ public class ThreadSession {
   }
 
   /// Both the bundled host and direct sessions must enforce the same planner and subagent policy.
-  public func configurePermissions(config: WalrusConfig, projectPath: String?) {
+  /// Also places the session: `route` says which machine its agent runs on from the next
+  /// connect. Until this is called a remote thread has nowhere to run.
+  public func configurePermissions(config: WalrusConfig, project: Project?) {
+    let route = SessionRoute.resolve(thread, project: project, config: config)
+    let moved = !route.sameEndpoint(as: self.route)
+    self.route = route
+    // Never keep talking to a machine the user has pointed the device away from.
+    if moved {
+      cancelComposerFileCheck()  // nor send it what was meant for the other one
+      if agent != nil || connectTask != nil {
+        if turnActive { appendItem(ChatItem(kind: .info, text: "Stopped: this chat’s device was changed or turned off.")) }
+        if case .unavailable = route { shutdown(deferred: false) } else { shutdown() }
+      }
+    }
     // Every session starts in the agent's own auto mode unless the user picked another.
     preferAutoMode = !thread.isHidden
     autoApprovePermissions = thread.isSubagent && config.subagentAutoApprove && !hasRestrictiveMode
     preferReadOnlyMode = thread.isHidden
     autoApproveWalrusTools = !preferReadOnlyMode
-    extraReadRoots = preferReadOnlyMode ? projectPath.map { [$0] } ?? [] : []
+    extraReadRoots = preferReadOnlyMode ? project.map { [$0.path] } ?? [] : []
   }
 
   // MARK: - Subagents
@@ -446,10 +475,7 @@ public class ThreadSession {
 
   /// Send a user message. Starts the agent process / session lazily; messages
   /// sent while connecting or mid-turn are queued and sent in order.
-  public func send(_ text: String) { send(text, attachments: []) }
-
-  /// Send a user message with attached files / images.
-  public func send(_ text: String, attachments: [Attachment]) { submit(text, attachments: attachments, id: nil) }
+  public func send(_ text: String, attachments: [Attachment] = []) { submit(text, attachments: attachments, id: nil) }
 
   /// Whether `send(_:attachments:submission:)` is worth calling: the window then keeps the
   /// prompt in its outbox (`DraftStore`) until the session host says it queued it. Only a
@@ -524,7 +550,6 @@ public class ThreadSession {
     if needsConnect { connect() }  // before appending, so a load replay keeps this message
     // A new message supersedes the failed one: Retry would run that one after this, out of order.
     failedPrompt = nil
-    if retryItemID != nil { retryItemID = nil }
     var bubble = ChatItem(id: id ?? UUID().uuidString, kind: .user, text: trimmed,
       attachments: attachments.isEmpty ? nil : attachments)
     bubble.awaitingSend = true
@@ -580,7 +605,6 @@ public class ThreadSession {
     }
     if let failed = failedPrompt, failed.id == id, !failed.sent {
       failedPrompt = nil
-      retryItemID = nil
       removeBubbles([failed])
       flushItems()
       return true
@@ -666,7 +690,6 @@ public class ThreadSession {
     else { return }
     let msg = queue.remove(at: i)
     steering = msg
-    steerWritten = false
     // Out of the queue, so no longer hidden: placed where the agent will read it in the same
     // step, never shown back where it was queued.
     moveToEnd(msg.id)
@@ -678,24 +701,15 @@ public class ThreadSession {
       guard let encoder = a.promptEncoder else { return self.unsteer(msg, stops) }
       // As for a turn: a file that is gone (or a mount that doesn't answer) is never sent
       // as a dead link. Checked again just before the write.
-      if await self.steerFilesGone(msg) {
-        guard current() else { return }
-        return self.unsteer(msg, stops, note: "an attachment can't be found")
-      }
+      var missing = await self.missingFiles(msg)
       guard current() else { return }
-      let request: RPCConnection.PreparedRequest
-      let digests: [Data]?
-      if msg.attachments.isEmpty {
-        request = encoder.encodeSteer(sid, blocks: [["type": "text", "text": .string(msg.text)]])
-        digests = nil
-      } else {
-        let caps = a.promptCapabilities
-        let name = a.agentInfo?["name"]?.string
-        (request, digests) = await Task.detached(priority: .userInitiated) {
-          let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
-          return (encoder.encodeSteer(sid, blocks: blocks), PromptReplay.digests(blocks, agentName: name))
-        }.value
-        guard current() else { return }
+      if !missing.isEmpty { return self.unsteer(msg, stops, note: "an attachment can't be found") }
+      let (request, digests, linked) = await self.prepare(msg, for: a) { encoder.encodeSteer(sid, blocks: $0, item: msg.id) }
+      guard current() else { return }
+      if case .remote(let device, _) = a.route, !linked.isEmpty {
+        // It can't go later either: back to the composer alone, and the queue stays.
+        self.appendItem(ChatItem(kind: .info, text: "Not sent: " + Self.unsendable(linked, to: device)))
+        return self.unsteer(msg, -1)
       }
       // Below anything streamed while its files were read, then on disk as being handed
       // over before it is, as a turn's prompt is.
@@ -705,11 +719,9 @@ public class ThreadSession {
         guard current() else { return }
         guard written else { return self.unsteer(msg, stops, note: "the transcript couldn't be saved") }
       }
-      if await self.steerFilesGone(msg) {
-        guard current() else { return }
-        return self.unsteer(msg, stops, note: "an attachment can't be found")
-      }
+      missing = await self.missingFiles(msg)
       guard current() else { return }
+      if !missing.isEmpty { return self.unsteer(msg, stops, note: "an attachment can't be found") }
       let sent = a.send(request)
       guard sent.accepted else { return self.unsteer(msg, stops) }
       self.steerWritten = true
@@ -720,7 +732,6 @@ public class ThreadSession {
         switch outcome {
         case .injected:
           self.steering = nil
-          self.steerWritten = false
           self.markWritten(msg.id)
           self.reducer.breakMerge()
           self.pump()
@@ -738,18 +749,34 @@ public class ThreadSession {
         // The connection failed after the write: shown as sent, as a turn's prompt is.
         guard current() else { return }
         self.steering = nil
-        self.steerWritten = false
         self.markWritten(msg.id)
       }
     }
   }
 
-  /// Whether `msg` names a file that can't be read now (`DraftStore.probeAvailable`, which
-  /// is bounded, so a stalled mount counts as missing).
-  private func steerFilesGone(_ msg: QueuedMessage) async -> Bool {
-    guard !msg.attachments.isEmpty else { return false }
-    guard let found = await DraftStore.probeAvailable(msg.attachments) else { return true }
-    return found.contains(false)
+  /// `msg`'s files that can't be read now, checked off the main actor
+  /// (`DraftStore.probeAvailable`, bounded, so a stalled mount can't freeze the sessions). A
+  /// check that doesn't answer counts them all as missing.
+  private func missingFiles(_ msg: QueuedMessage) async -> [Attachment] {
+    guard !msg.attachments.isEmpty else { return [] }  // without leaving the main actor
+    guard let found = await DraftStore.probeAvailable(msg.attachments) else { return msg.attachments }
+    return zip(msg.attachments, found).filter { !$0.1 }.map(\.0)
+  }
+
+  /// `msg`'s prompt as the request `encode` makes of its blocks, and its attachments'
+  /// fingerprints and the names of any only linked, which a device can't open. Reading and encoding attachments is slow: off the main thread, so the
+  /// caller checks for a Stop meanwhile, which withdraws the prompt before it is written.
+  private func prepare(
+    _ msg: QueuedMessage, for a: ACPAgent, encode: @escaping @Sendable ([JSON]) -> RPCConnection.PreparedRequest
+  ) async -> (RPCConnection.PreparedRequest, digests: [Data]?, linked: [String]) {
+    if msg.attachments.isEmpty { return (encode([["type": "text", "text": .string(msg.text)]]), nil, []) }
+    let caps = a.promptCapabilities
+    let name = a.agentInfo?["name"]?.string
+    let elsewhere = a.route != .local
+    return await Task.detached(priority: .userInitiated) {
+      let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps, elsewhere: elsewhere)
+      return (encode(blocks), PromptReplay.digests(blocks, agentName: name), PromptBuilder.linkedNames(blocks))
+    }.value
   }
 
   /// A steer the agent didn't take. After a Stop (`stops` is out of date) it goes back to
@@ -759,7 +786,6 @@ public class ThreadSession {
   private func unsteer(_ msg: QueuedMessage, _ stops: Int, note: String? = nil) {
     guard steering?.id == msg.id else { return }
     steering = nil
-    steerWritten = false
     markDispatched(msg.id, false)
     if stops != cancels {
       let after = queue
@@ -921,9 +947,15 @@ public class ThreadSession {
     }
   }
 
-  /// Queued prompts dropped the old way (bubbles kept, as cancelled) no longer wait.
-  private func settleKept(_ ids: [String]) {
-    for id in ids { markWritten(id) }
+  /// The device may or may not have the prompt `id`: the connection went before it said. It
+  /// is shown as not sent, which its text survives, and marked so that the next `session/load`
+  /// decides (`replayAlignment`). Back in the composer it could be there twice.
+  private func settleUncertain(_ id: String) {
+    flushStream()
+    guard let i = items.lastIndex(where: { $0.id == id && $0.awaitingSend == true }) else { return }
+    var row = items[i]
+    row.dispatched = true
+    items = Array(items[..<i]) + (Self.settleOrphanedQueue([row]) ?? [row]) + items[(i + 1)...]
   }
 
   /// Snapshots only: a waiting queue and a failed turn, without starting an agent.
@@ -958,7 +990,6 @@ public class ThreadSession {
       !checkoutChanging(thread.cwd)
     else { return }
     failedPrompt = nil
-    retryItemID = nil
     let needsConnect = agent == nil && connectTask == nil
     if needsConnect { connect() }
     msg.isRetry = true
@@ -981,16 +1012,16 @@ public class ThreadSession {
     let unsent = ((first.map { [$0] } ?? []) + steered + queue).filter { !$0.isRetry }
     queue.removeAll()
     guard !unsent.isEmpty else { return }
-    guard !thread.isSubagent, !thread.isHidden else { return settleKept(unsent.map(\.id)) }
-    if returnsUnsentPrompts {
+    if returnsPrompts {
       removeBubbles(unsent)
       onPromptsReturned?(thread, unsent.map(\.returned))
-    } else if marksUnsentPrompts {
+    } else if marksUnsentPrompts, !thread.isSubagent, !thread.isHidden {
       // Still in the transcript, but under a line that says the agent never got them.
       removeBubbles(unsent)
       putBack(unsent.map(\.returned))
     } else {
-      settleKept(unsent.map(\.id))
+      // Dropped the old way: bubbles kept, as cancelled, and no longer waiting.
+      for msg in unsent { markWritten(msg.id) }
     }
   }
 
@@ -1013,7 +1044,6 @@ public class ThreadSession {
     var failed = active
     // An earlier failure's prompt is not what this error interrupted.
     failedPrompt = nil
-    if retryItemID != nil { retryItemID = nil }
     if clearingQueue {
       if failed == nil, returnsPrompts, !queue.isEmpty { failed = queue.removeFirst() }
       dropQueue()
@@ -1037,13 +1067,18 @@ public class ThreadSession {
     if turnActive {
       if promptSent, let a = agent, let sid = sessionID {
         dropQueue()
+        // Written while its device was out of reach: taken back rather than sent there later.
+        if isOffline {
+          if let waiting = awaitingReceipt { a.withdraw(waiting.id) }
+          if let s = steering, steerWritten, !steerReceived { a.withdraw(s.id) }
+        }
         a.cancel(sid)
       } else {
         turnDropped = true  // not sent yet: never send it
         // The agent never got this one either, so it goes back with the queue.
         dropQueue(first: returnsPrompts ? activeMessage : nil)
         // Kept as a bubble, cancelled, where nothing takes it back.
-        if !returnsPrompts, let kept = activeMessage { settleKept([kept.id]) }
+        if !returnsPrompts, let kept = activeMessage { markWritten(kept.id) }
         activeMessage = nil
       }
       // The turn can run on for a while after Stop: save the transcript without the
@@ -1382,6 +1417,7 @@ public class ThreadSession {
     let gen = generation
     preConnectIDs = Set(items.map(\.id))
     lastError = nil
+    endRequested = false
     setStatus(.starting)
     connectTask = Task { await self.establish(gen) }
   }
@@ -1392,17 +1428,25 @@ public class ThreadSession {
   }
 
   /// Stop the agent process (non-blocking: SIGTERM now, SIGKILL later if needed).
-  public func shutdown() {
+  public func shutdown() { shutdown(deferred: true) }
+
+  /// `deferred`: see `ACPAgent.stop`.
+  private func shutdown(deferred: Bool) {
     for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
     let a = agent
     // A turn still preparing its attachments never reached the agent: it goes back with
     // the queue instead of staying behind as a bubble that looks sent.
     let unsent = unsentActive
+    // Ended there with it, so nothing is left to come back to. Offline that isn't known yet.
+    let ended = !isOffline, uncertain = awaitingReceipt?.id
     resetConnection()
-    a?.stop()
+    if let uncertain { settleUncertain(uncertain) }
+    a?.stop(deferred: deferred)
+    if a != nil, a?.route != .local {
+      if !ended { endRequested = true } else if thread.remoteTurn == true { updateThread { $0.remoteTurn = nil } }
+    }
     dropQueue(first: unsent)
     failedPrompt = nil
-    if retryItemID != nil { retryItemID = nil }
     if status != .error { setStatus(.idle) }
     flushItems()
   }
@@ -1410,10 +1454,27 @@ public class ThreadSession {
   /// `shutdown`, then return once the agent process has exited (or was killed after
   /// `grace`). Unlike `terminate`, the queue goes back the way `shutdown` sends it, since
   /// the thread stays (its worktree is about to be removed).
-  package func shutdownAndWait(grace: TimeInterval = 1.5) async {
+  /// False when the agent is on a device that didn't confirm its end: it may still write there.
+  @discardableResult
+  package func shutdownAndWait(grace: TimeInterval = 1.5) async -> Bool {
     let a = agent
+    if a?.route != .local, a != nil {
+      // `shutdown` would close the link before its answer could be waited for.
+      let unsent = unsentActive, uncertain = awaitingReceipt?.id
+      resetConnection()
+      if let uncertain { settleUncertain(uncertain) }
+      let ended = await a?.terminate(grace: grace) ?? true
+      if !ended { endRequested = true } else if thread.remoteTurn == true { updateThread { $0.remoteTurn = nil } }
+      dropQueue(first: unsent)
+      failedPrompt = nil
+      if retryItemID != nil { retryItemID = nil }
+      if status != .error { setStatus(.idle) }
+      flushItems()
+      return ended
+    }
     shutdown()
     await a?.terminate(grace: grace)
+    return !endRequested
   }
 
   /// Stop the agent process synchronously: SIGTERM, wait up to `grace` seconds,
@@ -1421,7 +1482,7 @@ public class ThreadSession {
   /// (`applicationWillTerminate`), where async cleanup would never run.
   public func terminateNow(grace: TimeInterval = 1.5) {
     let a = agent
-    let unsent = unsentActive
+    let unsent = unsentActive  // one a device may have stays marked, for the next launch
     resetConnection()
     // Back to the composer when something takes them (`onPromptsReturned` saves the draft
     // before it returns); otherwise the bubbles stay, as they always did.
@@ -1463,6 +1524,8 @@ public class ThreadSession {
   public var canSwitchAgent: Bool {
     !handedOff && !thread.isSubagent && !thread.isHidden && status != .working
       && status != .needsInput && !hasPendingPrompts
+      // On a device a turn may be running that is only found out about while connecting.
+      && !(thread.isRemote && (status == .starting || isOffline || thread.remoteTurn == true))
   }
 
   /// Continue this thread with another agent. The transcript stays as it is, with a row
@@ -1475,8 +1538,6 @@ public class ThreadSession {
     guard canSwitchAgent, newSpec.id != thread.agent else { return false }
     let from = spec
     shutdown()
-    failedPrompt = nil
-    if retryItemID != nil { retryItemID = nil }
     var note = AgentSwitchNote(from: from.id, fromName: from.name, to: newSpec.id, toName: newSpec.name)
     // Switching again before anything was sent: the newest switch is the one that counts,
     // and the context still runs up to the first one, which never went out.
@@ -1602,9 +1663,11 @@ public class ThreadSession {
     isConnected = false
     steeringSupported = false
     if let s = steering {
+      let (written, received) = (steerWritten, steerReceived)
       steering = nil
-      defer { steerWritten = false }
-      if steerWritten {
+      if written, route != .local, !received {
+        settleUncertain(s.id)
+      } else if written {
         // The agent may have taken it before the connection went: shown as sent, like a
         // turn's prompt.
         markWritten(s.id)
@@ -1614,9 +1677,11 @@ public class ThreadSession {
       }
     }
     installingAdapter = false
+    if isOffline { isOffline = false }
     replay = nil
     turnActive = false
     promptSent = false
+    awaitingReceipt = nil
     turnDropped = false
     activeMessage = nil
     if turnStarted != nil { turnStarted = nil }
@@ -1628,15 +1693,19 @@ public class ThreadSession {
 
   private func establish(_ gen: Int) async {
     let spec = self.spec
+    let route = self.route
     var started: ACPAgent?
     func stale() -> Bool { gen != generation || Task.isCancelled }
     do {
       guard !stale() else { return }
       // A folder that is gone fails here, before any adapter install: installing would take
       // minutes (or fail on its own) only to end in the same refusal.
-      if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
+      if case .unavailable(let reason) = route { throw RemoteError(message: reason) }
+      // Another device's folder and adapter are checked there, by the launch script.
+      let isLocal = route == .local
+      if isLocal, let missing = thread.missingFolderMessage { throw OptionsError(missing) }
       let dir = adapterInstallDir
-      let needsInstall = await Task.detached { AdapterInstaller.needsInstall(spec, dir: dir) }.value
+      let needsInstall = !isLocal ? false : await Task.detached { AdapterInstaller.needsInstall(spec, dir: dir) }.value
       guard !stale() else { return }
       if needsInstall {
         // Direct reporting sessions share adapters with the host and must not race its installer.
@@ -1656,11 +1725,58 @@ public class ThreadSession {
 
       // Again: the folder can go while the adapter installs. Starting a process in a folder
       // that is gone fails with "The file doesn't exist".
-      if let missing = thread.missingFolderMessage { throw OptionsError(missing) }
-      let a = ACPAgent(spec: spec, cwd: thread.cwd)
+      if isLocal, let missing = thread.missingFolderMessage { throw OptionsError(missing) }
+      let a = ACPAgent(spec: spec, cwd: thread.cwd, route: route)
+      a.slot = thread.id.uuidString
+      a.onOffline = { [weak self] off in
+        guard let self, gen == self.generation, self.isOffline != off else { return }
+        self.isOffline = off
+      }
+      a.onReceived = { [weak self, weak a] item in
+        guard let self, let a, self.agent === a else { return }
+        if self.steering?.id == item { self.steerReceived = true }
+        guard let waiting = self.awaitingReceipt, waiting.id == item else { return }
+        self.awaitingReceipt = nil
+        waiting.delivered()
+        self.updateThread { $0.remoteTurn = true }
+      }
+      a.onWithdrawn = { [weak self, weak a] item in
+        guard let self, let a, self.agent === a else { return }
+        if let s = self.steering, s.id == item {
+          self.steerWritten = false
+          return self.unsteer(s, -1)  // back to the composer; the turn goes on to its Stop
+        }
+        guard self.turnActive, self.awaitingReceipt?.id == item,
+          let msg = self.activeMessage else { return }
+        self.awaitingReceipt = nil
+        self.turnActive = false
+        self.promptSent = false
+        self.activeMessage = nil
+        self.turnStarted = nil
+        self.markDispatched(msg.id, false)
+        self.dropQueue(first: msg)
+        self.flushItems()
+        self.setStatus(.idle)
+        self.pump()
+      }
+      a.onAdoptedTurnEnd = { [weak self, weak a] result in
+        guard let self, let a, self.agent === a, self.turnActive else { return }
+        switch result {
+        case .success(let r): self.turnEnded(r.stopReason)
+        case .failure(let error):
+          self.turnActive = false
+          self.promptSent = false
+          self.fail(error, fatal: false)
+        }
+      }
+      a.onInstalling = { [weak self] on in
+        guard let self, gen == self.generation, self.installingAdapter != on else { return }
+        self.installingAdapter = on
+      }
       a.allowWrites = !preferReadOnlyMode
       a.extraReadRoots = extraReadRoots
-      a.mcpServers = mcpServersProvider?() ?? []
+      // The walrus MCP is a program and a socket on this Mac.
+      a.mcpServers = isLocal ? mcpServersProvider?() ?? [] : []
       a.onTrace = onTrace
       a.onUpdate = { [weak self, weak a] sid, update in
         guard let self, let a, self.agent === a else { return }
@@ -1688,6 +1804,8 @@ public class ThreadSession {
 
       var setup: ACPSessionSetup
       var isNew = false
+      // A turn was running on the device when Walrus last had the connection.
+      let wasAway = !isLocal && thread.remoteTurn == true
       if let sid = thread.acpSessionID, a.supportsLoad {
         sessionID = sid
         replay = TranscriptReducer()
@@ -1711,8 +1829,25 @@ public class ThreadSession {
           // Chunks queued while waiting aren't in `items` yet, and the `items =` below would
           // drop them.
           flushStream()
-          let cache = items.filter { preConnectIDs.contains($0.id) }
+          var cache = items.filter { preConnectIDs.contains($0.id) }
           if cache != sampled { aligned = Self.replayAlignment(cache: cache, replay: replayed) }
+          // It ended meanwhile. The cache has its beginning and the replay all of it.
+          if wasAway, setup.runningTurn == nil, let open = Self.reopeningLastTurn(cache) {
+            let whole = Self.replayAlignment(cache: open.items, replay: replayed)
+            if whole.sent.contains(open.id) {
+              cache = open.items
+              // Below the reply that has just been completed, what was never sent.
+              aligned = (whole.tail + open.unsent.filter { row in
+                // Unless it was: one the device never confirmed can be in what it tells now.
+                row.kind != .user || row.dispatched != true || !whole.tail.contains {
+                  $0.kind == .user && $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    == row.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+              }, whole.sent)
+              // A heading with nothing left under it.
+              if aligned.tail.last.map({ $0.kind == .info && $0.text == Self.notSentHeader }) == true { aligned.tail.removeLast() }
+            }
+          }
           let tail = items.filter { !preConnectIDs.contains($0.id) }
           let (extra, sent) = aligned
           if !extra.isEmpty || !sent.isEmpty {
@@ -1744,11 +1879,16 @@ public class ThreadSession {
       publishOptions(refreshCatalog: true)
       isConnected = true
       let statusRequest = thread.isStatusAgent == true ? thread : nil
+      // First: an agent in the middle of a turn may not answer about settings until it ends.
+      if let running = setup.runningTurn { adopt(running, on: a) }
       await reapplyPreferences(agent: a, session: setup.sessionID, gen: gen)
       guard !stale() else { return a.stop() }
       if let statusRequest { try verifyStatusPreferences(statusRequest) }
       connectTask = nil
-      if modeRestoreFailed || preferencesFailed {
+      if turnActive {
+        flushItems()  // an adopted turn, whose end does the rest
+      } else if modeRestoreFailed || preferencesFailed {
+        if thread.remoteTurn == true { updateThread { $0.remoteTurn = nil } }  // it ended, whatever else is wrong
         // A follow-up sent while the preferences were being applied would sit
         // in the queue (and hang the parent's wait); a user thread's queue is
         // deliberately held until a mode is picked.
@@ -1758,6 +1898,11 @@ public class ThreadSession {
         onError?(thread, lastError ?? "")
       } else {
         setStatus(.idle)
+        if wasAway, setup.runningTurn == nil {
+          updateThread { $0.remoteTurn = nil }
+          flushItems()
+          if !isNew { onTurnEnd?(thread, "end_turn") }
+        }
         flushItems()
         pump()
       }
@@ -1769,6 +1914,50 @@ public class ThreadSession {
       connectTask = nil
       fail(error, fatal: true)
     }
+  }
+
+  /// Rows of a cached transcript that aren't part of the turn above them.
+  private nonisolated static func standsAlone(_ item: ChatItem) -> Bool {
+    item.awaitingSend == true || item.unsent == true || (item.kind == .info && item.text == notSentHeader)
+  }
+
+  /// `items` with the last turn cut back to its prompt, marked as one whose fate the replay
+  /// decides (`replayAlignment`): if it has the prompt, its whole reply follows.
+  /// `unsent` are rows below it that were never part of a turn.
+  package nonisolated static func reopeningLastTurn(_ items: [ChatItem])
+    -> (items: [ChatItem], id: String, unsent: [ChatItem])? {
+    guard let i = items.lastIndex(where: { $0.kind == .user && !standsAlone($0) }) else { return nil }
+    var out = Array(items[...i])
+    out[i].unsent = true
+    out[i].dispatched = true
+    return (out, items[i].id, items[(i + 1)...].filter(standsAlone))
+  }
+
+  /// Rows never sent that were above the adopted turn's output while it ran.
+  @ObservationIgnored private var belowAdoptedTurn: [String] = []
+
+  /// Joins a turn that has been running on the device without us: the transcript goes back
+  /// to its prompt, and the device sends everything since.
+  private func adopt(_ running: ACPSessionSetup.RunningTurn, on a: ACPAgent) {
+    flushStream()
+    if let id = running.item, let i = items.lastIndex(where: { $0.id == id }) {
+      var kept = Array(items[...i])
+      kept[i].awaitingSend = nil
+      // The device tells the steered ones again, as part of the turn.
+      let alone = items[(i + 1)...].filter { Self.standsAlone($0) && !running.steers.contains($0.id) }
+      items = Self.confirmingSent([id], in: kept) + alone
+      belowAdoptedTurn = alone.map(\.id)
+    }
+    reducer.breakMerge()
+    turnActive = true
+    promptSent = true
+    turnDropped = false
+    turnStarted = running.started ?? Date()
+    lastError = nil
+    setStatus(.working)
+    flushItems()
+    if thread.remoteTurn != true { updateThread { $0.remoteTurn = true } }
+    a.resumeRunningTurn()
   }
 
   /// Drop the task: a preference or read-only mode it depends on couldn't be applied.
@@ -2035,7 +2224,6 @@ public class ThreadSession {
     turnDropped = false
     activeMessage = msg
     failedPrompt = nil
-    if retryItemID != nil { retryItemID = nil }
     turnStarted = Date()
     lastError = nil
     flushStream()
@@ -2044,15 +2232,14 @@ public class ThreadSession {
     let gen = generation
     // A Retry's prompt already reached this agent once; the handoff went with it then.
     let handoff = msg.isRetry && msg.sent ? nil : handoffSource(before: msg.id)
-    let thread = self.thread
+    var thread = self.thread
+    if case .remote(_, let path) = a.route { thread.cwd = path }  // the folder the handoff names
     let toName = spec.name
     Task {
       if self.turnStopped(gen, a) { return }
       do {
         if await self.filesGone(msg, gen, a) { return }
         guard let encoder = a.promptEncoder else { throw RPCConnection.Failure.notRunning }
-        let request: RPCConnection.PreparedRequest
-        let digests: [Data]?
         var context: AgentHandoff.Context?
         if let handoff {
           // Bounded, but it walks the whole transcript: off the main thread.
@@ -2064,19 +2251,12 @@ public class ThreadSession {
         // The handoff is its own block ahead of the user's. Replays strip it again
         // (`AgentHandoff.strip`), so fingerprints cover only the user's blocks.
         let lead: [JSON] = context.map { [["type": "text", "text": .string($0.text + "\n\n")]] } ?? []
-        if msg.attachments.isEmpty {
-          request = encoder.encode(sid, blocks: lead + [["type": "text", "text": .string(msg.text)]])
-          digests = nil
-        } else {
-          // Reading and encoding attachments is slow: off the main thread, and a Stop
-          // meanwhile withdraws the prompt before it is written.
-          let caps = a.promptCapabilities
-          let name = a.agentInfo?["name"]?.string
-          (request, digests) = await Task.detached(priority: .userInitiated) {
-            let blocks = PromptBuilder.blocks(text: msg.text, attachments: msg.attachments, caps: caps)
-            return (encoder.encode(sid, blocks: lead + blocks), PromptReplay.digests(blocks, agentName: name))
-          }.value
-          if self.turnStopped(gen, a) { return }
+        let (request, digests, linked) = await self.prepare(msg, for: a) {
+          encoder.encode(sid, blocks: lead + $0, item: msg.id)
+        }
+        if self.turnStopped(gen, a) { return }
+        if case .remote(let device, _) = a.route, !linked.isEmpty {
+          return self.refuseBeforeSend(msg, reason: Self.unsendable(linked, to: device))
         }
         // On disk as being handed over before it is: a crash from here on leaves a row a
         // later replay can confirm, not one that says the agent never got it.
@@ -2099,10 +2279,15 @@ public class ThreadSession {
         if sent.accepted {
           self.pendingSubmissions[msg.id]?.written = true
           self.promptSent = true
-          self.activeMessage?.sent = true
-          self.markWritten(msg.id)
-          if msg.isRetry, msg.sent { self.noteResent(msg.id, digests: digests) }
-          if let handoff { self.handoffDelivered(handoff.marker, context) }
+          let delivered = {
+            self.activeMessage?.sent = true
+            self.markWritten(msg.id)
+            if msg.isRetry, msg.sent { self.noteResent(msg.id, digests: digests) }
+            if let handoff { self.handoffDelivered(handoff.marker, context) }
+          }
+          // Until a device confirms it, the row stays marked as being handed over, so if we
+          // quit first the next launch asks the agent's own history whether it arrived.
+          if a.route == .local { delivered() } else { self.awaitingReceipt = (msg.id, delivered) }
         } else {
           self.markDispatched(msg.id, false)
         }
@@ -2128,15 +2313,11 @@ public class ThreadSession {
     return true
   }
 
-  /// Checks `msg`'s files off the main actor (`DraftStore.probeAvailable`, bounded, so a
-  /// stalled mount can't freeze the sessions); a check that doesn't answer counts as
-  /// missing. True when the turn stops here: the files are gone (the prompt is refused,
+  /// True when the turn stops here: some of `msg`'s files are missing (the prompt is refused,
   /// see `refuseBeforeSend`), it was stopped meanwhile, or the connection was replaced.
   private func filesGone(_ msg: QueuedMessage, _ gen: Int, _ a: ACPAgent) async -> Bool {
-    guard !msg.attachments.isEmpty else { return false }
-    let found = await DraftStore.probeAvailable(msg.attachments)
+    let missing = await missingFiles(msg)
     if turnStopped(gen, a) { return true }
-    let missing = found.map { zip(msg.attachments, $0).filter { !$0.1 }.map(\.0) } ?? msg.attachments
     guard !missing.isEmpty else { return false }
     let names = missing.map(\.name).joined(separator: ", ")
     refuseBeforeSend(msg, reason: "\(names) can't be found. Reconnect its volume, or remove it to send without it.")
@@ -2189,12 +2370,17 @@ public class ThreadSession {
     default: appendItem(ChatItem(kind: .info, text: "Stopped: \(stopReason)."))
     }
     // Follow-ups still waiting were hidden while it ran: below its reply now, in queue order.
+    if !belowAdoptedTurn.isEmpty {
+      let below = Set(belowAdoptedTurn)
+      belowAdoptedTurn = []
+      items = items.filter { !below.contains($0.id) } + items.filter { below.contains($0.id) }
+    }
     let waiting = queue.filter { !$0.isRetry }.map(\.id)
     if !waiting.isEmpty { moveToTail(waiting) }
     reducer.breakMerge()
     flushItems()
     // Record activity at turn boundaries so session lists can read the index without watching streaming rows.
-    if !thread.isHidden { updateThread { _ in } }
+    if !thread.isHidden { updateThread { $0.remoteTurn = nil } }
     setStatus(.idle)
     onTurnEnd?(thread, stopReason)
     pump()
@@ -2237,13 +2423,12 @@ public class ThreadSession {
   /// adds after the cache (turns continued in the agent's own TUI), and `sent` the cached
   /// rows shown as never sent that the replay shows the agent did get.
   ///
-  /// The cache is authoritative for what it has; turns are lined up by user-message text,
-  /// as `TranscriptReducer.mergeReplay` does, with these differences. A row marked `unsent`
-  /// (or still `awaitingSend`) was never a turn and is left out, unless it was `dispatched`:
-  /// its process died while handing it to the agent, so it may or may not be a turn, and it
-  /// is one exactly when the replay has it there. A prompt Retry sent again (`resent`) may
-  /// be in the agent's history once per attempt or only once, so each cached turn takes
-  /// one copy of its prompt plus up to that many more.
+  /// The cache is authoritative for what it has; turns are lined up by user-message text.
+  /// A row marked `unsent` (or still `awaitingSend`) was never a turn and is left out,
+  /// unless it was `dispatched`: its process died while handing it to the agent, so it may
+  /// or may not be a turn, and it is one exactly when the replay has it there. A prompt
+  /// Retry sent again (`resent`) may be in the agent's history once per attempt or only
+  /// once, so each cached turn takes one copy of its prompt plus up to that many more.
   ///
   /// The copies are chosen for the whole cache at once: taking every copy a turn may have,
   /// turn by turn, would let a retried "continue" take a later, real "continue" as its copy
@@ -2498,7 +2683,8 @@ public class ThreadSession {
       if let used, contextUsed != used { contextUsed = used }
       if let size, contextSize != size { contextSize = size }
     case .rateLimits(let gauges):
-      for g in gauges { UsageHub.shared.report(agent: spec.id, gauge: g) }
+      // The account signed in on another device can be a different one.
+      if route == .local { for g in gauges { UsageHub.shared.report(agent: spec.id, gauge: g) } }
     case .title(let t):
       // Only replace a title we generated (never one the user typed).
       let title = Self.title(from: t)
@@ -2572,11 +2758,17 @@ public class ThreadSession {
   private func handleExit(_ status: Int32, _ tail: [String]) {
     // Invalidates the in-flight prompt/connect/setters, so this is the one error report.
     let active = activeMessage
+    let wasConnected = isConnected
     resetConnection()
     let failed = holdForRetry(active, clearingQueue: true)
     var msg = "\(spec.name) exited unexpectedly (status \(status))."
-    let t = tail.suffix(6).joined(separator: "\n")
-    if !t.isEmpty { msg += "\n" + t }
+    if case .remote(let device, _) = route {
+      msg = RemoteError.explain(status: status, stderr: tail, device: device).message
+      if wasConnected, !msg.contains("another Walrus") { msg += "\nYour next message reconnects and picks up the conversation." }
+    } else {
+      let t = tail.suffix(6).joined(separator: "\n")
+      if !t.isEmpty { msg += "\n" + t }
+    }
     showError(msg, retrying: failed)
     flushItems()
     setStatus(.error)
@@ -2615,17 +2807,18 @@ public class ThreadSession {
   }
 
   private func fail(_ error: Error, fatal: Bool) {
-    var msg = Self.describe(error)
+    var msg = explainingSignIn(Self.describe(error))
     let tail = agent?.stderrTail ?? []
     if case RPCConnection.Failure.exited = error {
       // already includes stderr
-    } else if !tail.isEmpty {
+    } else if !tail.isEmpty, !(error is RemoteError) {
       msg += "\n" + tail.suffix(5).joined(separator: "\n")
     }
     declinePermissions()
     let active = activeMessage
     activeMessage = nil
     if turnStarted != nil { turnStarted = nil }
+    if !fatal, thread.remoteTurn == true { updateThread { $0.remoteTurn = nil } }
     if fatal {
       let a = agent
       resetConnection()
@@ -2669,6 +2862,10 @@ public class ThreadSession {
     return true
   }
 
+  private static func unsendable(_ names: [String], to device: RemoteDevice) -> String {
+    "\(names.joined(separator: ", ")) can't be sent to \(device.displayName). Only images and text files go with a message to another device."
+  }
+
   private func reportSetterError(_ what: String, _ error: Error) {
     showError("Couldn't change \(what): \(Self.describe(error))")
     flushItems()
@@ -2682,6 +2879,17 @@ public class ThreadSession {
     case let e as AdapterInstaller.InstallError: return e.description
     default: return error.localizedDescription
     }
+  }
+
+  /// `message`, with what to do when an agent on a device isn't signed in there.
+  private func explainingSignIn(_ message: String) -> String {
+    guard case .remote(let device, _) = route,
+      message.range(of: #"auth[a-z_ ]*(required|failed|error)|not (logged|signed) in|log ?in|unauthorized|api key"#,
+        options: [.regularExpression, .caseInsensitive]) != nil
+    else { return message }
+    let cli = CommandLine.split(spec.tuiCommand ?? spec.id).first ?? spec.id
+    let login = (device.port.map { "-p \($0) " } ?? "") + device.destination
+    return message + "\n\(spec.name) may not be signed in on \(device.displayName). In Terminal, run: ssh -t \(login) \(cli)\nSign in there, then try again."
   }
 
   private func appendItem(_ item: ChatItem) {
@@ -2704,8 +2912,7 @@ public class ThreadSession {
     }
     guard !change.edits.isEmpty else { return }
     withMutation(keyPath: \.items) {
-      for i in change.edits.keys.sorted() {
-        guard let item = change.edits[i] else { continue }
+      for (i, item) in change.edits.sorted(by: { $0.key < $1.key }) {
         if i < rows.count {
           reducer.replacePresentationItem(item, at: i)
           updateRow(item, at: i)

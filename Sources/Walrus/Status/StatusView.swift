@@ -72,7 +72,7 @@ struct StatusView: View {
         .font(.system(size: 14))
         .foregroundStyle(Theme.accent)
       VStack(alignment: .leading, spacing: 1) {
-        Text("\(StatusFeature.name) · \(current.name)")
+        Text("\(StatusFeature.name) · \(model.menuName(current))")
           .font(Theme.ui(13, .semibold))
           .foregroundStyle(Theme.text)
           .lineLimit(1)
@@ -324,6 +324,7 @@ struct StatusView: View {
             .font(Theme.ui(12.5, .semibold))
             .foregroundStyle(target == nil ? Theme.textMuted : Theme.text)
             .lineLimit(1)
+          if let info, !current.isRemote { DeviceMark(thread: info) }
           if let tag = unavailable?.tag, knownTitle != nil {
             Text(tag)
               .font(Theme.ui(10))
@@ -638,7 +639,7 @@ struct StatusProjectRow: View {
             .foregroundStyle(Theme.textMuted)
             .rotationEffect(.degrees(expanded ? 90 : 0))
           VStack(alignment: .leading, spacing: 2) {
-            Text(project.name).lineLimit(1)
+            Text(model.menuName(project)).lineLimit(1)
             Text(Self.line(status, isOn: isOn, running: running))
               .font(Theme.ui(11))
               .foregroundStyle(isOn && !running && status?.lastError != nil ? Theme.red : Theme.textMuted)

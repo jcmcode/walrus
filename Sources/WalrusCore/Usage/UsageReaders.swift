@@ -113,10 +113,8 @@ public enum UsageReaders {
       guard let w = v as? [String: Any] else { continue }
       let label: String
       switch k {
-      case "five_hour": label = "5h"
-      case "seven_day": label = "7d"
       case "spend_limit": label = "spend"
-      case let k where k.hasPrefix("seven_day_"): label = UsageMerge.normalizeLabel(k)
+      case "five_hour", "seven_day", _ where k.hasPrefix("seven_day_"): label = UsageMerge.normalizeLabel(k)
       default: continue
       }
       guard let pct = ["used_percentage", "used_percent", "utilization", "percent"].lazy.compactMap({ percent(w[$0]) }).first
@@ -144,7 +142,7 @@ public enum UsageReaders {
     return Date(timeIntervalSince1970: seconds)
   }
 
-  private static func epoch(_ t: Double) -> Date? { date(seconds: t > 1e11 ? t / 1000 : t) }
+  static func epoch(_ t: Double) -> Date? { date(seconds: t > 1e11 ? t / 1000 : t) }
 
   private static func percent(_ value: Any?) -> Double? {
     guard let n = num(value), (0...100).contains(n) else { return nil }
@@ -160,12 +158,7 @@ public enum UsageReaders {
   }
 
   static func stamp(_ v: Any?) -> Date? {
-    guard let s = v as? String else { return nil }
-    let f = ISO8601DateFormatter()
-    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let d = f.date(from: s) { return d }
-    f.formatOptions = [.withInternetDateTime]
-    return f.date(from: s)
+    (v as? String).flatMap(TokenLogs.parseISO8601)
   }
 }
 

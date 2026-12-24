@@ -15,14 +15,11 @@ struct IslandSettings: View {
           isOn: $model.config.island.enabled)
       }
       SettingsSection {
-        Picker(selection: $model.config.island.display) {
+        SettingPicker(.islandDisplay, selection: $model.config.island.display) {
           Text("Built-in notch (or primary)").tag(IslandDisplayMode.auto)
           Text("Primary display").tag(IslandDisplayMode.primary)
           Text("Active display").tag(IslandDisplayMode.active)
-        } label: {
-          SettingLabel(.islandDisplay)
         }
-        .setting(.islandDisplay)
         SettingToggle(.islandPermissions, isOn: $model.config.island.showPermissionPeek)
         SettingToggle(.islandFinished, isOn: $model.config.island.showCompletions)
         SettingToggle(.islandIdle, isOn: $model.config.island.showWhenIdle)

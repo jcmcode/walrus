@@ -307,8 +307,9 @@ extension AppModel {
       live[info.id] = (permission == nil ? session.status : .needsInput, permission?.tool?.title)
     }
     let store = self.store
+    let place = project.isRemote ? displayPlace(project) : project.path
     let read = Task.detached(priority: .utility) { [live] in
-      StatusDigest.readCaches(projectName: project.name, projectPath: project.path, threads: infos, live: live,
+      StatusDigest.readCaches(projectName: project.name, projectPath: place, threads: infos, live: live,
         limit: settings.maxThreads, modified: store.transcriptModified, load: store.loadTranscriptIfPresent,
         isCancelled: { Task.isCancelled })
     }

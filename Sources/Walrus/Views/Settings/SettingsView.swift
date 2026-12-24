@@ -30,7 +30,7 @@ struct SettingsView: View {
       SettingsSidebar(tab: tab, query: $query) { tab, hit in
         savedTab = tab
         navigator.doc = hit?.doc
-        if let setting = hit?.setting { navigator.reveal(setting) }
+        if let setting = hit?.setting { navigator.target = setting }
       }
       .padding(.top, Theme.topBarHeight)
       .padding(.leading, glass ? Theme.floatingInset : 0)
@@ -79,6 +79,7 @@ struct SettingsView: View {
     case .notifications: NotificationSettings()
     case .island: IslandSettings()
     case .agents: AgentsSettings()
+    case .devices: DevicesSettings()
     case .subagents: SubagentsSettings()
     case .ramble: RambleSettings()
     case .status: StatusSettingsTab()

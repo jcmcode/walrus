@@ -77,7 +77,6 @@ public struct GitSyncSummary: Equatable, Sendable {
   /// Push is meaningful with local commits, or on a branch that has never been pushed.
   public var canPush: Bool { !detached && (ahead > 0 || !hasUpstream) }
   public var canPull: Bool { !detached && hasUpstream && behind > 0 }
-  public var canCommit: Bool { changed > 0 }
 
   /// "↑2 ↓1", "↑2", "" (in sync), "unpublished" (no upstream) or "detached".
   public var syncLabel: String {

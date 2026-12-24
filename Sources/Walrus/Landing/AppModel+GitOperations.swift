@@ -208,6 +208,14 @@ extension AppModel {
 
     if case .removeWorktree(let path) = operation {
       languageServers.stop(in: path)
+      // Its own terminals, opened while no chat worked there, would keep it from going. Only
+      // those at a prompt: something running in one refuses the removal below, by name.
+      await Task.detached {
+        for name in Tmux.folderSessions(in: path) where Tmux.foregroundCommand(name).map(Tmux.isShell) == true {
+          Tmux.kill(name)
+        }
+      }.value
+      await waitForLanguageServers(in: path)
       if let running = await CheckoutProcesses.waitUntilEmpty(path) { return .failed(running) }
       if let reason = stillClear() { return .failed(reason) }
     }
@@ -226,8 +234,9 @@ extension AppModel {
 
     var changed = plan.checkout
     if case .removeWorktree(let path) = operation, Git.path(changed, isInside: path) { changed = project.path }
+    let folders = projects.map(\.path)
     let result = await Task.detached(priority: .userInitiated) {
-      Git.runOperation(plan, repo: project.path, root: root)
+      Git.runOperation(plan, repo: project.path, root: root, projects: folders)
     }.value
     switch result {
     case .failure(.changed):

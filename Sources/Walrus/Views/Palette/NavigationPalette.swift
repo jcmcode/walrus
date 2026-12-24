@@ -37,7 +37,7 @@ enum NavigationPalette {
         subtitle: thread.title, symbol: "globe", tint: Theme.blue, shortcut: "⇧⌘O", search: "toggle web page"
       ) { model.toggleBrowser() }
     }
-    if !model.projects.isEmpty {
+    if !model.projects.isEmpty, model.offersCode {
       add(
         "markdown", model.showingCode ? "Show Agents" : "Show Code",
         symbol: "curlybraces", shortcut: "⇧⌘M", search: "toggle editor view split code markdown md document plan file"

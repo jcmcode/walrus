@@ -152,7 +152,7 @@ func notificationTextTests(_ t: T) throws {
   t.eq(summary(edit), .init(body: "Codex needs approval: File NOTES.md", complete: false))
   t.expect(!summary(run("curl example.com", kind: "fetch")).complete)
   t.expect(!summary(run("swift test", kind: nil)).complete)
-  t.eq(NotificationText.needsInput(agent: "Claude", permission: titled("Edit Sources/App.swift", kind: "edit")),
+  t.eq(NotificationText.permission(agent: "Claude", permission: titled("Edit Sources/App.swift", kind: "edit")).body,
     "Claude needs approval: Edit Sources/App.swift")
 
   // Several lines are never shown as one command, and never get one-click answers.
@@ -276,11 +276,9 @@ func notificationTextTests(_ t: T) throws {
   kids.add(AppNotification(kind: .needsInput, title: "t", body: "B 1", threadID: th, threadEvent: true, sessionID: childB))
   kids.add(AppNotification(kind: .needsInput, title: "t", body: "A 2", threadID: th, threadEvent: true, sessionID: childA))
   t.eq(kids.items.map(\.body), ["A 2", "B 1", "own"])
-  t.expect(kids.markRead(thread: th, session: childA))
-  t.expect(!kids.markRead(thread: th, session: childA))
+  for n in kids.items where n.sessionID == childA { kids.markRead(n.id) }
   t.eq(kids.items.filter { !$0.read }.map(\.body), ["B 1", "own"])
   t.eq(kids.unreadThreadIDs, [th])
-  t.expect(!kids.markRead(thread: childB, session: childB))  // filed under the owner, not the child
   kids.markRead(thread: th)
   t.eq(kids.unread, 0)
 
@@ -292,6 +290,37 @@ func notificationTextTests(_ t: T) throws {
   t.eq(old.items.count, 1)
   t.expect(old.items.first?.threadEvent == nil && old.items.first?.sessionID == nil)
   t.eq(try JSONDecoder().decode(NotificationFeed.self, from: JSONEncoder().encode(kids)), kids)
+}
+
+/// A banner about an agent on another machine names it, and Allow Once still only sits beside a
+/// banner that shows everything.
+func deviceNotificationTextTests(_ t: T) throws {
+  func summary(_ command: String, on device: String?, subagent: Bool = false, cwd: String = "/srv/app")
+    -> NotificationText.PermissionSummary {
+    let input = try! JSONSerialization.data(withJSONObject: ["command": command, "cwd": cwd])
+    return NotificationText.permission(
+      agent: "Codex",
+      permission: PermissionPrompt(
+        id: "1", tool: ToolInfo(id: "t", title: command, kind: "execute", rawInput: String(decoding: input, as: UTF8.self)), options: []),
+      subagent: subagent, device: device, threadCWD: "/srv/app", sessionCWD: "/srv/app")
+  }
+  t.eq(summary("swift test", on: nil), .init(body: "Codex wants to run: swift test", complete: true))
+  t.eq(summary("swift test", on: "Build box"), .init(body: "Codex on Build box wants to run: swift test", complete: true))
+  t.eq(summary("swift test", on: "Build box", subagent: true).body, "Codex subagent on Build box wants to run: swift test")
+  t.eq(summary("ls", on: "Build box", cwd: "/etc").body, "Codex on Build box wants to run in /etc: ls")
+  // The name takes room from the command, and one that doesn't fit is not approved from a banner.
+  let long = String(repeating: "x", count: NotificationText.bodyLimit - "Codex wants to run: ".count)
+  t.expect(summary(long, on: nil).complete)
+  let cut = summary(long, on: "Build box")
+  t.expect(!cut.complete && cut.body.count == NotificationText.bodyLimit && cut.body.hasPrefix("Codex on Build box wants to run: "), cut.body)
+  // The device's name is free text.
+  t.eq(NotificationText.named("Codex", on: String(repeating: "n", count: 60)).count, "Codex on ".count + NotificationText.maxDeviceName)
+  t.eq(NotificationText.named("Codex", on: "Build\u{202E}\n box"), "Codex on Build box")
+  t.eq(NotificationText.named("Codex", on: "\u{200B}"), "Codex on another device")
+  t.eq(NotificationText.finished(agent: "Codex", device: "Build box", items: []), "Codex on Build box finished")
+  t.eq(NotificationText.error(agent: "Codex", device: "Build box", message: "No space left"), "Codex on Build box error: No space left")
+  t.expect(NotificationText.error(agent: "Codex", device: "Build box", message: String(repeating: "long ", count: 80)).count
+    <= NotificationText.bodyLimit)
 }
 
 func bannerPayloadTests(_ t: T) throws {
@@ -429,7 +458,7 @@ func bannerPayloadTests(_ t: T) throws {
   t.expect(tickets.redeem(session: sub, ticket: gone, optionID: "a1", current: nil) == nil)
   // A new prompt for the session kills the old ticket even if no banner replaces it.
   let revoked = tickets.issue(session: sub, prompt: asked)
-  tickets.revoke(session: sub)
+  tickets.sync(session: sub, current: escalated)
   t.expect(tickets.redeem(session: sub, ticket: revoked, optionID: "a1", current: asked) == nil)
   // A ticket is only ever issued for a prompt with quick answers, but check redeem alone too.
   let ambiguous = tickets.issue(session: sub, prompt: twoAllows)
@@ -541,9 +570,6 @@ func notificationStateTests(_ t: T) throws {
   t.eq(loaded.usage.check(snap(96, reset: now.addingTimeInterval(9 * 3600)), now: now.addingTimeInterval(2 * 3600)).count, 1)
 
   t.expect(loaded.isMuted(a) && loaded.isMuted(b))
-  t.expect(loaded.prune(keeping: [a]))
-  t.expect(!loaded.prune(keeping: [a]))
-  t.expect(loaded.isMuted(a) && !loaded.isMuted(b))
   t.expect(loaded.setMuted(false, thread: a))
   t.expect(!loaded.setMuted(false, thread: a))
 

@@ -148,9 +148,9 @@ private struct PaletteRow: View {
     var icon = model.config.appIcon
     if id == AppIconSettings.customPalette, icon.palette != id {
       let look = AppIconLook(icon, accentHex: model.config.accentHex)
-      icon.background = look.background.first.map(ColorHex.string) ?? icon.background
-      icon.backgroundEnd = look.background.count > 1 ? ColorHex.string(look.background[1]) : ""
-      icon.ink = ColorHex.string(look.ink)
+      icon.background = look.background.first?.hexString ?? icon.background
+      icon.backgroundEnd = look.background.count > 1 ? look.background[1].hexString : ""
+      icon.ink = look.ink.hexString
       icon.glow = look.glow
     }
     icon.palette = id
@@ -184,11 +184,12 @@ private struct PaletteSwatch: View {
 private struct CustomIconColors: View {
   @Environment(AppModel.self) private var model
 
-  static let backgroundTints: [UInt32] = [
-    0x121212, 0x2C2C2E, 0xF5F5F7, 0x0A2540, 0x1565C0, 0x6E56CF, 0xD63E78, 0xE8502E, 0xE39B1B, 0x2E7D4F, 0x0F766E,
+  static let backgroundTints = [
+    "#121212", "#2C2C2E", "#F5F5F7", "#0A2540", "#1565C0", "#6E56CF", "#D63E78", "#E8502E", "#E39B1B", "#2E7D4F",
+    "#0F766E",
   ]
-  static let inkTints: [UInt32] = [
-    0xFFFFFF, 0xFFF3E6, 0x121212, 0x16324D, 0x7CFFB2, 0x7CD4FF, 0xFF8FB8, 0xFFD976, 0xC3B5FF,
+  static let inkTints = [
+    "#FFFFFF", "#FFF3E6", "#121212", "#16324D", "#7CFFB2", "#7CD4FF", "#FF8FB8", "#FFD976", "#C3B5FF",
   ]
 
   var body: some View {
@@ -197,7 +198,7 @@ private struct CustomIconColors: View {
     Toggle("Gradient", isOn: Binding(
       get: { !model.config.appIcon.backgroundEnd.isEmpty },
       set: { on in
-        model.config.appIcon.backgroundEnd = on ? ColorHex.string(Self.darker(model.config.appIcon.background)) : ""
+        model.config.appIcon.backgroundEnd = on ? Self.darker(model.config.appIcon.background).hexString : ""
       }))
     if !model.config.appIcon.backgroundEnd.isEmpty {
       colorRow("Gradient end", hex: $model.config.appIcon.backgroundEnd, tints: Self.backgroundTints)
@@ -208,23 +209,23 @@ private struct CustomIconColors: View {
     }
   }
 
-  private func colorRow(_ label: String, hex: Binding<String>, tints: [UInt32]) -> some View {
+  private func colorRow(_ label: String, hex: Binding<String>, tints: [String]) -> some View {
     LabeledContent(label) {
       HStack(spacing: 6) {
         ForEach(tints, id: \.self) { tint in
-          let active = hex.wrappedValue.caseInsensitiveCompare(ColorHex.string(tint)) == .orderedSame
-          Button { hex.wrappedValue = ColorHex.string(tint) } label: {
-            Circle().fill(Color(hex: tint)).frame(width: 16, height: 16)
+          let active = hex.wrappedValue.caseInsensitiveCompare(tint) == .orderedSame
+          Button { hex.wrappedValue = tint } label: {
+            Circle().fill(Color(hexString: tint) ?? .black).frame(width: 16, height: 16)
               .overlay(Circle().strokeBorder(Theme.text.opacity(0.15), lineWidth: 1))
               .overlay(Circle().strokeBorder(active ? Theme.text.opacity(0.75) : .clear, lineWidth: 1.5).padding(-3))
               .padding(3)
           }
           .buttonStyle(.plain)
-          .accessibilityLabel(ColorHex.string(tint))
+          .accessibilityLabel(tint)
         }
         ColorPicker(label, selection: Binding(
           get: { Color(hexString: hex.wrappedValue) ?? .black },
-          set: { hex.wrappedValue = ColorHex.string($0) }
+          set: { hex.wrappedValue = $0.hexString }
         ), supportsOpacity: false)
         .labelsHidden()
       }
@@ -234,15 +235,5 @@ private struct CustomIconColors: View {
   private static func darker(_ hex: String) -> Color {
     let base = NSColor(Color(hexString: hex) ?? .black).usingColorSpace(.sRGB) ?? .black
     return Color(nsColor: base.blended(withFraction: 0.4, of: .black) ?? base)
-  }
-}
-
-enum ColorHex {
-  static func string(_ hex: UInt32) -> String { String(format: "#%06X", hex & 0xFFFFFF) }
-
-  static func string(_ color: Color) -> String {
-    guard let c = NSColor(color).usingColorSpace(.sRGB) else { return "#000000" }
-    func byte(_ v: CGFloat) -> UInt32 { UInt32((min(1, max(0, v)) * 255).rounded()) }
-    return string(byte(c.redComponent) << 16 | byte(c.greenComponent) << 8 | byte(c.blueComponent))
   }
 }

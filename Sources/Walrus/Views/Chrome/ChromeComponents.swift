@@ -6,16 +6,13 @@ import WalrusCore
 /// flat, 4pt radius, hover fill, accent tint when active, optional count badge.
 struct ChromeIconButton: View {
   let symbol: String
-  var help: String = ""
+  let help: String
   var active = false
   var badge: String = ""
   var badgeColor: Color = Theme.accent
-  var tint: Color?
   var size: CGFloat = 26
   var iconSize: CGFloat = 12.5
   var busy = false
-  /// Drawn instead of the SF Symbol (a custom mark), in the button's foreground color.
-  var glyph: AnyView? = nil
   let action: () -> Void
   @State private var hover = false
   @Environment(\.isEnabled) private var enabled
@@ -27,11 +24,6 @@ struct ChromeIconButton: View {
       ZStack {
         if busy {
           ProgressView().controlSize(.mini).scaleEffect(0.8)
-        } else if let glyph {
-          glyph
-            .foregroundStyle(foreground)
-            .scaleEffect(springy && hover ? 1.06 : 1)
-            .animation(springy ? .spring(duration: 0.18, bounce: 0.18) : nil, value: hover)
         } else {
           Image(systemName: symbol)
             .font(.system(size: iconSize, weight: .regular))
@@ -57,7 +49,6 @@ struct ChromeIconButton: View {
 
   private var foreground: Color {
     if !enabled { return Theme.textFaint }
-    if let tint { return tint }
     if active { return Theme.accent }
     return hover ? Theme.text : Theme.textDim
   }
@@ -66,7 +57,7 @@ struct ChromeIconButton: View {
 /// Tiny count badge (mono, square-ish, no capsule).
 struct ChromeBadge: View {
   let text: String
-  var color: Color = Theme.accent
+  let color: Color
 
   var body: some View {
     Text(text)
@@ -78,20 +69,16 @@ struct ChromeBadge: View {
   }
 }
 
-/// Flat metadata chip: optional leading dot or symbol, mono or UI text, hairline border.
+/// Flat metadata chip: symbol, mono or UI text, hairline border.
 struct ChromeChip: View {
   let text: String
-  var symbol: String?
-  var dot: Color?
+  let symbol: String
   var mono = false
   var color: Color = Theme.textDim
 
   var body: some View {
     HStack(spacing: 5) {
-      if let dot { Circle().fill(dot).frame(width: 6, height: 6) }
-      if let symbol {
-        Image(systemName: symbol).font(.system(size: 9.5)).foregroundStyle(Theme.textMuted)
-      }
+      Image(systemName: symbol).font(.system(size: 9.5)).foregroundStyle(Theme.textMuted)
       Text(text)
         .font(mono ? Theme.mono(11) : Theme.ui(11.5, .medium))
         .foregroundStyle(color)
@@ -134,8 +121,8 @@ struct ChromeDragArea: NSViewRepresentable {
 /// a view body so a theme switch re-runs `updateNSView`.
 struct WindowChrome: NSViewRepresentable {
   @Binding var fullScreen: Bool
-  var glass = Theme.isGlass
-  var background = Theme.bg
+  let glass: Bool
+  let background: Color
 
   func makeNSView(context: Context) -> ChromeView {
     let v = ChromeView()

@@ -32,6 +32,12 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
   public internal(set) var unifiedThreads: [UUID]?
   /// Commands the user saved or last ran from the terminal panel's Run menu. Older indexes omit it.
   public var terminalCommands: TerminalCommands?
+  /// Where the project is when that isn't this Mac; `path` is then an empty `RemoteAnchor`.
+  /// Older indexes omit it.
+  public internal(set) var remote: RemoteLocation?
+  /// Copies of this local project's repository on devices, where its threads can also run.
+  /// Older indexes omit it.
+  public internal(set) var copies: [RemoteCopy]?
 
   public init(id: UUID = UUID(), name: String, path: String) {
     self.id = id
@@ -61,6 +67,9 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     worktreeSetup = field(.worktreeSetup, WorktreeSetup.self)
     unifiedThreads = field(.unifiedThreads, [UUID].self)
     terminalCommands = field(.terminalCommands, TerminalCommands.self)
+    // Losing this can't turn the project into a local one: its path is still an anchor.
+    remote = field(.remote, RemoteLocation.self)
+    copies = c.lossyArray(RemoteCopy.self, forKey: .copies, in: "project", decoder: decoder)
   }
 }
 
@@ -81,6 +90,13 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
   /// Commit SHA marking the child's starting baseline after any carried-over parent changes
   /// (equals `worktreeBaseSHA` when no changes were carried). Older indexes omit it.
   public var worktreeBaselineSHA: String?
+  /// The worktree on its device this thread works in, made for it from the project's copy
+  /// there. `cwd` is then the copy's anchor, and `branch` the worktree's branch. Nil for a
+  /// thread in the copy itself. Older indexes omit it.
+  public var remotePath: String?
+  /// A turn was running on the device when Walrus last saw it: the agent goes on without us,
+  /// so the next launch reconnects to it. Older indexes omit it.
+  public var remoteTurn: Bool?
   public var acpSessionID: String?  // set once the agent created/loaded a session
   /// True while the agent's terminal UI owns the conversation. Older indexes omit it.
   public var terminalHandoff: Bool?
@@ -208,16 +224,6 @@ public enum ThreadStatus: String, Codable, Sendable {
   case working  // turn in progress
   case needsInput  // waiting on a permission decision
   case error
-
-  public var symbol: String {
-    switch self {
-    case .idle: "○"
-    case .starting: "◌"
-    case .working: "●"
-    case .needsInput: "◆"
-    case .error: "▲"
-    }
-  }
 }
 
 // MARK: - Transcript

@@ -27,7 +27,7 @@ package enum DecodeLosses {
 
 /// Decodes to nothing for any value, which is what advances an unkeyed container past an
 /// element that failed to decode (a failed `decode` leaves the index where it was).
-private struct SkippedElement: Decodable {
+struct SkippedElement: Decodable {
   init(from decoder: Decoder) throws {}
 }
 

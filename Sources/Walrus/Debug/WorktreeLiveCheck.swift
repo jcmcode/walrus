@@ -20,10 +20,7 @@ enum WorktreeLiveCheck {
       exit(EXIT_FAILURE)
     }
     func git(_ cwd: String, _ args: [String]) {
-      let r = Shell.run(
-        ["git", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "-c", "commit.gpgsign=false"]
-          + args, cwd: cwd)
-      if !r.ok { fail("git \(args.joined(separator: " ")): \(r.stderr)") }
+      do { try Snapshots.git(cwd, args) } catch { fail("\(error)") }
     }
     func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
     func wait(_ what: String, _ done: () -> Bool) {

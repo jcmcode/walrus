@@ -174,15 +174,10 @@ func tmuxPromptTests(_ t: T) throws {
   }
   func prompt() -> Tmux.Prompt { Tmux.prompt(name, in: inside, socket: socket) }
   func settles(_ done: (Tmux.Prompt) -> Bool) -> Bool {
-    for _ in 0..<100 {
-      if done(prompt()) { return true }
-      usleep(50_000)
-    }
-    return false
+    spin(5) { done(prompt()) }
   }
   func exists(_ file: String) -> Bool {
-    for _ in 0..<60 where !FileManager.default.fileExists(atPath: inside + "/" + file) { usleep(50_000) }
-    return FileManager.default.fileExists(atPath: inside + "/" + file)
+    spin(3) { FileManager.default.fileExists(atPath: inside + "/" + file) }
   }
   t.eq(Tmux.prompt("nope", in: inside, socket: socket), .missing)
   var found: Tmux.InputLine?
@@ -253,11 +248,7 @@ func tmuxHalfTypedTests(_ t: T) throws {
   }
   func prompt() -> Tmux.Prompt { Tmux.prompt(name, in: dir, socket: socket) }
   func settles(_ done: (Tmux.Prompt) -> Bool) -> Bool {
-    for _ in 0..<120 {
-      if done(prompt()) { return true }
-      usleep(50_000)
-    }
-    return false
+    spin(6) { done(prompt()) }
   }
   func keys(_ keys: String...) {
     for key in keys {
@@ -297,6 +288,6 @@ func tmuxHalfTypedTests(_ t: T) throws {
   keys("x")
   t.expect(settles { $0 == .editing(empty) }, "back: \(prompt())")
   t.expect(Tmux.type("touch ran", into: name, in: dir, empty: empty, execute: true, socket: socket), "then it runs")
-  for _ in 0..<60 where !FileManager.default.fileExists(atPath: dir + "/ran") { usleep(50_000) }
+  spin(3) { FileManager.default.fileExists(atPath: dir + "/ran") }
   t.expect(FileManager.default.fileExists(atPath: dir + "/ran") && !FileManager.default.fileExists(atPath: dir + "/joined"))
 }

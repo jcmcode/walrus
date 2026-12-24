@@ -126,9 +126,7 @@ func editorLSPClientTests(_ t: T) throws {
     let script = dir.appendingPathComponent("server.py")
     try fakeServer.write(to: script, atomically: true, encoding: .utf8)
     func wait(_ what: String, _ done: () -> Bool) {
-      let limit = Date().addingTimeInterval(10)
-      while !done(), Date() < limit { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
-      t.expect(done(), what)
+      t.expect(spin(10, until: done), what)
     }
     MainActor.assumeIsolated {
       let client = LanguageServerClient(command: [python, script.path], root: dir, cwd: "/")

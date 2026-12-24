@@ -288,14 +288,17 @@ package enum FileContentSearch {
 
     var results = Results()
     var buffer: [UInt8] = []
+    // One past the cap tells "exactly the cap" from "more exist".
+    let readLimit = limit == .max ? limit : limit + 1
     var total = 0
     let output = readOutput(
       of: pid, from: fd, chunkSize: 64 * 1024, deadline: Date().addingTimeInterval(timeout), cancel: cancel
     ) { chunk in
       total += chunk.count
       buffer.append(contentsOf: chunk)
-      // One past the cap tells "exactly the cap" from "more exist".
-      let parsed = parse(buffer, complete: false, limit: limit + 1 - results.hits.count)
+      // No complete record yet. Avoid rescanning a long line for every chunk.
+      guard chunk.contains(0x0A) else { return total <= maxOutputBytes }
+      let parsed = parse(buffer, complete: false, limit: readLimit - results.hits.count)
       results.hits.append(contentsOf: parsed.hits)
       buffer.removeFirst(parsed.consumed)
       return results.hits.count <= limit && total <= maxOutputBytes
@@ -304,7 +307,7 @@ package enum FileContentSearch {
       results.truncated = true
       kill(-pid, SIGTERM)
     } else if !buffer.isEmpty, !output.toldToStop {
-      results.hits.append(contentsOf: parse(buffer, complete: true, limit: limit + 1 - results.hits.count).hits)
+      results.hits.append(contentsOf: parse(buffer, complete: true, limit: readLimit - results.hits.count).hits)
     }
     close(fd)
     // Detach from `cancel` before reaping `pid` so a late cancel can never signal a reused pid.

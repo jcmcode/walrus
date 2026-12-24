@@ -1,7 +1,7 @@
 import Foundation
 
-/// `gh issue list` / `gh pr list` fetching and parsing behind `GitHubFeedFetcher`.
-package enum GitHubFetchImpl {
+/// `gh issue list` / `gh pr list` fetching and parsing.
+public enum GitHubFeedFetcher {
   static let issueFields = [
     "number", "title", "body", "url", "state", "author", "labels", "assignees",
     "createdAt", "updatedAt",
@@ -63,7 +63,8 @@ package enum GitHubFetchImpl {
     }
   }
 
-  static func fetch(repo: String, limit: Int) -> Result<[GitHubItem], GitHubError> {
+  /// Open issues and PRs for the repo at `repo` (a local path). Blocking; call off the main thread.
+  public static func fetch(repo: String, limit: Int = 100) -> Result<[GitHubItem], GitHubError> {
     guard Shell.which("gh") != nil else { return .failure(GitHubErrors.ghMissing) }
     let n = String(max(1, limit))
     let calls: [[String]] = [
@@ -75,11 +76,9 @@ package enum GitHubFetchImpl {
     var results = [Shell.Result?](repeating: nil, count: calls.count)
     let group = DispatchGroup()
     for (i, args) in calls.enumerated() {
-      group.enter()
-      DispatchQueue.global(qos: .utility).async {
+      DispatchQueue.global(qos: .utility).async(group: group) {
         let r = Shell.run(args, cwd: repo, timeout: 30)
         lock.withLock { results[i] = r }
-        group.leave()
       }
     }
     group.wait()
@@ -122,6 +121,16 @@ package enum GitHubFetchImpl {
   }
 
   // MARK: Parsing
+
+  /// Parse `gh issue list --json <issueFields>` output.
+  public static func parseIssues(_ json: String) -> [GitHubItem] {
+    parse(json, kind: .issue)
+  }
+
+  /// Parse `gh pr list --json <prFields>` output.
+  public static func parsePullRequests(_ json: String) -> [GitHubItem] {
+    parse(json, kind: .pullRequest)
+  }
 
   static func parse(_ json: String, kind: GitHubItem.Kind) -> [GitHubItem] {
     guard let arr = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [[String: Any]]
@@ -230,6 +239,6 @@ package enum GitHubErrors {
     {
       return offline
     }
-    return GitHubError(GitHubAssignImpl.firstLine(stderr) ?? "GitHub request failed.")
+    return GitHubError(GitHubAssign.firstLine(stderr) ?? "GitHub request failed.")
   }
 }

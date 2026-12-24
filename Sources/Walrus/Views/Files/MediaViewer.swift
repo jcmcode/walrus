@@ -140,12 +140,7 @@ final class MediaViewer {
 
   func copyPicture() { picture?.copy(nil) }
 
-  func move(into container: NSView) {
-    view.removeFromSuperview()
-    view.frame = container.bounds
-    view.autoresizingMask = [.width, .height]
-    container.addSubview(view)
-  }
+  func move(into container: NSView) { container.fill(with: view) }
 
   /// ⌘+, ⌘− and ⌘0, only while the keyboard is in `view`: elsewhere they size the text.
   fileprivate static func zoom(for event: NSEvent, in view: NSView) -> Zoom? {
@@ -480,9 +475,7 @@ struct MediaControls: View {
 
   private func button(_ symbol: String, _ help: String, action: @escaping () -> Void) -> some View {
     Button(action: action) {
-      Image(systemName: symbol).font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Theme.textMuted)
-        .frame(width: 22, height: 20)
-        .contentShape(Rectangle())
+      paneBarIcon(symbol, size: 9.5)
     }
     .buttonStyle(.plain)
     .help(help)

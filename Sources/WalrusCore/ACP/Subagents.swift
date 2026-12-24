@@ -293,11 +293,7 @@ extension TranscriptReducer {
   // MARK: Queries
 
   /// All subagents in `items`, depth-first in launch order.
-  public static func subagents(in items: [ChatItem], depth: Int = 0) -> [SubagentEntry] {
-    subagents(in: items[...], depth: depth)
-  }
-
-  private static func subagents(in items: ArraySlice<ChatItem>, depth: Int = 0) -> [SubagentEntry] {
+  public static func subagents(in items: some Collection<ChatItem>, depth: Int = 0) -> [SubagentEntry] {
     var out: [SubagentEntry] = []
     for item in items {
       guard let t = item.tool, let sa = t.subagent else { continue }
@@ -308,13 +304,9 @@ extension TranscriptReducer {
   }
 
   /// Subagents worth showing in the strip: any still running, plus those launched
-  /// (at top level) since the last user message.
-  public static func recentSubagents(in items: [ChatItem]) -> [SubagentEntry] {
-    let start = (items.lastIndex(where: { $0.kind == .user }) ?? -1) + 1
-    return recentSubagents(in: items, startingAt: start)
-  }
-
-  static func recentSubagents(in items: [ChatItem], startingAt start: Int) -> [SubagentEntry] {
+  /// (at top level) since the last user message (or `startingAt`).
+  public static func recentSubagents(in items: [ChatItem], startingAt start: Int? = nil) -> [SubagentEntry] {
+    let start = start ?? (items.lastIndex(where: { $0.kind == .user }) ?? -1) + 1
     let recent = subagents(in: items[start...])
     if start == 0 { return recent }
     let recentIDs = Set(recent.map(\.id))

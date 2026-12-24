@@ -41,6 +41,14 @@ private func formatAgentSummary(_ meta: JSON?) -> String {
     let suffix = a["isSelf"]?.bool == true ? " (your harness)" : ""
     return "\(id) (\(name)\(suffix))"
   }
+  if let devices = meta?["devices"]?.array, !devices.isEmpty {
+    let local = parts.isEmpty ? "none" : parts.joined(separator: ", ")
+    let boxes = devices.map { device in
+      let ids = device["agents"]?.array?.compactMap(\.string) ?? []
+      return "\(device["name"]?.string ?? "device") (\(ids.isEmpty ? "no agents found" : ids.joined(separator: ", ")))"
+    }
+    return "on this Mac, \(local). On devices, " + boxes.joined(separator: ", ")
+  }
   return parts.isEmpty ? "none (no agents are available as subagents)" : parts.joined(separator: ", ")
 }
 
@@ -74,20 +82,30 @@ private func tool(_ name: String, _ description: String, required: [JSON] = [], 
 
 private func buildTools(_ meta: JSON?) -> [JSON] {
   let agents = formatAgentSummary(meta)
-  let agentIDs: [JSON] = (meta?["enabledAgents"]?.array ?? []).compactMap { $0["id"] }
+  var agentIDs: [JSON] = (meta?["enabledAgents"]?.array ?? []).compactMap { $0["id"] }
+  let devices = meta?["devices"]?.array ?? []
+  var deviceProps: [String: JSON] = [:]
+  let deviceHelp = devices.isEmpty ? "" :
+    " Choose a device for its tools or extra compute. It gets an isolated worktree without local services or ignored files such as .env. Ask it to commit, then use finish_agent_worktree merge to fetch and merge its work."
+  if !devices.isEmpty {
+    for id in devices.flatMap({ $0["agents"]?.array ?? [] }) where !agentIDs.contains(id) { agentIDs.append(id) }
+    deviceProps["device"] = prop(
+      "Optional device ID or name from list_agents. Pick an agent listed there. Always uses a new worktree. Device agents can’t spawn subagents.")
+  }
   let subagentID = prop("The subagent_id returned by spawn_agent or list_agents.")
 
   return [
     tool(
       "list_agents",
-      "List enabled Walrus agents, their known models, effort levels, modes and default spawn mode, plus subagents already spawned from this thread.",
+      "List enabled Walrus agents, their known models, effort levels, modes and default spawn mode, plus subagents already spawned from this thread."
+        + (devices.isEmpty ? "" : " Includes devices and the agent IDs available on each."),
       [:]),
     tool(
       "spawn_agent",
       "Spawn a full interactive subagent session on any enabled Walrus agent (\(agents)). "
         // Here too: some agents show the model tools but not the server's instructions.
         + SubagentSkill.nestingSummary(meta) + " "
-        + "Set wait=false to launch in the background and run multiple agents (including alongside your own native subagents) in parallel, then collect results with wait_agents.",
+        + "Set wait=false to launch in the background and run multiple agents (including alongside your own native subagents) in parallel, then collect results with wait_agents." + deviceHelp,
       required: ["agent", "prompt"],
       [
         "agent": prop(
@@ -106,7 +124,7 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
           oneOf: ["none", "tracked", "all"]),
         "wait": prop("If true (default), wait for the subagent's turn to finish and return its reply. If false, return immediately with subagent_id so you can run agents in parallel.", type: "boolean"),
         "timeout_seconds": prop("Maximum seconds to wait when wait=true (default 600, max 1800).", type: "number"),
-      ]),
+      ].merging(deviceProps) { value, _ in value }),
     tool(
       "send_to_agent",
       "Send a follow-up message to an existing Walrus subagent session, continuing its conversation with full context.",
@@ -160,7 +178,7 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
       ]),
     tool(
       "finish_agent_worktree",
-      "Inspect, merge, or clean up a subagent's git worktree created with workspace='worktree'. 'inspect' lists commits and changed files since baseline plus uncommitted edits. 'merge' merges the subagent's branch into your own checkout (requires the subagent to be idle with all changes committed and your checkout clean; on conflict, reports conflicting files and aborts cleanly so nothing is broken). 'remove' removes the worktree directory while keeping its branch (saves any uncommitted edits to a walrus-wt-delete branch; refuses if the subagent is busy or another live thread uses that checkout).",
+      "Inspect, merge, or clean up a subagent's git worktree created with workspace='worktree'\(devices.isEmpty ? "" : " or a device"). 'inspect' lists commits and changed files since baseline plus uncommitted edits. 'merge' merges the subagent's branch into your own checkout (requires the subagent to be idle with all changes committed and your checkout clean; on conflict, reports conflicting files and aborts cleanly so nothing is broken). 'remove' removes the worktree directory while keeping its branch (saves any uncommitted edits to a walrus-wt-delete branch; refuses if the subagent is busy or another live thread uses that checkout).",
       required: ["subagent_id", "action"],
       [
         "subagent_id": prop("The subagent_id returned by spawn_agent or list_agents (must be a direct worktree subagent of this thread)."),
@@ -193,6 +211,8 @@ do {
     Shell.dropInheritedRepositoryVariables()
     try MainActor.assumeIsolated { try SessionHostClient.runHelper() }
     exit(0)
+  case ["--device-link"]:
+    RemoteLink.run()
   case ["--print-global-skill"]:
     try FileHandle.standardOutput.write(contentsOf: Data(SubagentSkill.skillMarkdown.utf8))
     exit(0)
@@ -323,12 +343,13 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
     workQueue.async {
       defer { inFlight.leave() }
       // Only calls that depend on a newer host feature pay for the extra meta round trip.
-      if name == "finish_agent_worktree" || name == "spawn_agent" || BrowserTools.isBrowserTool(name),
-        let meta = fetchMeta(),
-        let reason = BridgeFeatures.unsupported(
-          tool: name, arguments: arguments, supported: BridgeFeatures.advertised(in: meta))
-      {
-        return toolError("Error: \(reason)")
+      if name == "finish_agent_worktree" || name == "spawn_agent" || BrowserTools.isBrowserTool(name) {
+        let meta = fetchMeta()
+        if meta != nil || (name == "spawn_agent" && arguments["device"] != nil && arguments["device"] != .null),
+          let reason = BridgeFeatures.unsupported(
+            tool: name, arguments: arguments, supported: BridgeFeatures.advertised(in: meta)) {
+          return toolError("Error: \(reason)")
+        }
       }
       do {
         let res = try client.requestSync(

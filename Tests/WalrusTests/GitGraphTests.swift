@@ -230,7 +230,6 @@ func gitGraphCommandTests(_ t: T) throws {
   let detNode = detachedGraph.nodes[0]
   let detCmds = GitGraphCommands.suggestions(for: detNode, in: detachedGraph)
   t.expect(detCmds.map(\.command).contains("git switch -c save-work"))
-  t.expect(GitGraphCommands.explain(node: detNode, in: detachedGraph).lowercased().contains("detached"))
 
   // Shell quoting and option-like ref protection
   t.eq(GitGraphCommands.shellQuote("feat/login-2"), "feat/login-2")

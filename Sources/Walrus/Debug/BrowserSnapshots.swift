@@ -202,14 +202,16 @@ enum BrowserSnapshots: SnapshotArea {
     page.webView.frame = CGRect(origin: .zero, size: size)
     page.webView.loadHTMLString(html, baseURL: URL(string: "http://localhost:5173/checkout"))
     let deadline = Date().addingTimeInterval(5)
-    repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } while page.webView.isLoading && Date() < deadline
+    // Run one turn before checking isLoading so navigation has started, and keep a single 10 s deadline overall.
+    Snapshots.spin(0.05)
+    Snapshots.wait(upTo: max(0, deadline.timeIntervalSinceNow), step: 0.05) { !page.webView.isLoading }
     var image: NSImage?
     var done = false
     page.webView.takeSnapshot(with: WKSnapshotConfiguration()) { img, _ in
       image = img
       done = true
     }
-    while !done && Date() < deadline.addingTimeInterval(5) { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    Snapshots.wait(upTo: max(0, deadline.addingTimeInterval(5).timeIntervalSinceNow), step: 0.05) { done }
     return image
   }
 

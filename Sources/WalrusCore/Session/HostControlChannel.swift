@@ -146,7 +146,8 @@ package final class HostControlChannel: @unchecked Sendable {
   /// What a send that failed with `error` tells the user once its prompt is back in the
   /// composer (`reached` from `reachedHost`).
   package static func unsentNotice(_ error: Error, reached: Bool?) -> String {
-    let reason = error.localizedDescription
+    var reason = error.localizedDescription
+    if reason.hasSuffix(".") { reason.removeLast() }
     return reached == false
       ? "Not sent: \(reason). Your message is back in the composer."
       : "\(reason). The session host may have received your message before the connection "

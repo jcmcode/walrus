@@ -75,7 +75,7 @@ struct CSVDocumentPreview: View {
       get: { newChatPrompt != nil }, set: { if !$0 { newChatPrompt = nil } }
     ), titleVisibility: .visible, presenting: newChatPrompt) { prompt in
       if let project {
-        ForEach(model.availableAgents) { agent in
+        ForEach(model.availableAgents(in: project)) { agent in
           Button("New chat with \(agent.name)") {
             startingChat = true
             Task {
@@ -105,14 +105,15 @@ struct CSVDocumentPreview: View {
   }
 
   private var canDiscuss: Bool {
-    !startingChat && (thread != nil || (project != nil && model.sessionHostError == nil && !model.availableAgents.isEmpty))
+    !startingChat && (thread != nil || (project != nil && model.sessionHostError == nil && !model.availableAgents(in: project).isEmpty))
   }
 
   private func discuss(_ prompt: String) {
     let prompt = hasUnsavedEdits ? "This selection includes unsaved edits in the CSV preview.\n\n" + prompt : prompt
     // Looked at again: it may have been archived, or its worktree be gone, since.
-    if document != nil { found = documentThread }
-    if let thread = document != nil ? documentThread : thread {
+    let target = document != nil ? documentThread : thread
+    if document != nil { found = target }
+    if let thread = target {
       model.insertCSVSelection(prompt, in: thread.id)
       onDiscuss?(thread.id)
     } else {
@@ -129,7 +130,7 @@ extension AppModel {
   func startCSVChat(
     _ prompt: String, path: String, in project: Project, agent: String, from threadID: UUID?
   ) async throws -> ThreadInfo {
-    let source = threadID.flatMap(threadInfo(for:)).flatMap { $0.projectID == project.id ? $0 : nil }
+    let source = threadID.flatMap(threadInfo(for:)).flatMap { $0.projectID == project.id && !isRemote($0) ? $0 : nil }
     return try await startCSVChat(prompt, path: path, in: project, agent: agent, source: source)
   }
 

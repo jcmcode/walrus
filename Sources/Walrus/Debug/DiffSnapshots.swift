@@ -17,10 +17,7 @@ enum DiffSnapshots: SnapshotArea {
       exit(EXIT_FAILURE)
     }
     func git(_ args: [String]) {
-      let r = Shell.run(
-        ["git", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "-c", "commit.gpgsign=false"]
-          + args, cwd: dir)
-      if !r.ok { fail("git \(args.joined(separator: " ")): \(r.stderr)") }
+      do { try Snapshots.git(dir, args) } catch { fail("\(error)") }
     }
     func write(_ name: String, _ text: String) {
       try? text.write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)

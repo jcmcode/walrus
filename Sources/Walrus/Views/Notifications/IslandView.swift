@@ -23,7 +23,7 @@ private enum IslandPalette {
 }
 
 struct IslandView: View {
-  @Bindable var island: ActivityIslandController
+  let island: ActivityIslandController
   var previewLayout: IslandLayout?
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @FocusState private var editing: Bool
@@ -137,7 +137,7 @@ struct IslandView: View {
   }
 
   private var primaryWorkingRow: IslandActivity.Row? {
-    activity.rows.first { $0.phase == .working || $0.phase == .starting }
+    activity.rows.first { $0.phase.isBusy }
   }
 
   private var signal: (symbol: String, tint: Color) {
@@ -327,10 +327,15 @@ struct IslandView: View {
               .font(Theme.ui(11.5, .semibold))
               .foregroundStyle(IslandPalette.ink)
               .lineLimit(1)
-            Text(row.thread.title)
-              .font(Theme.ui(10))
-              .foregroundStyle(IslandPalette.inkSecondary)
-              .lineLimit(1)
+            HStack(spacing: 5) {
+              if let device = island.model.deviceLabel(row.thread) {
+                DeviceMarkLabel(name: device, size: 10, color: IslandPalette.ink)
+              }
+              Text(row.thread.title)
+                .font(Theme.ui(10))
+                .foregroundStyle(IslandPalette.inkSecondary)
+                .lineLimit(1)
+            }
           }
           Spacer(minLength: 0)
         }
@@ -358,7 +363,7 @@ struct IslandView: View {
         }
         .help(deny.name)
       }
-      if prompt == nil || (actions?.allow == nil && actions?.deny == nil) {
+      if actions?.allow == nil && actions?.deny == nil {
         Button { island.expand() } label: {
           Text("Review")
             .font(Theme.ui(11, .semibold))
@@ -392,6 +397,9 @@ struct IslandView: View {
             .font(Theme.ui(12, .medium))
             .foregroundStyle(IslandPalette.ink)
             .lineLimit(1)
+          if let device = island.model.deviceLabel(row.thread) {
+            DeviceMarkLabel(name: device, color: IslandPalette.inkSecondary)
+          }
           Spacer(minLength: 4)
           Image(systemName: "arrow.up.right")
             .font(.system(size: 9, weight: .semibold))
@@ -491,7 +499,6 @@ struct IslandView: View {
     let summary = IslandActivity.permissionSummary(prompt)
     let firstAllowID = prompt?.options.first(where: { $0.kind == "allow_once" })?.id
       ?? prompt?.options.first(where: { $0.kind.hasPrefix("allow") })?.id
-    let partitioned = prompt.map { IslandActivity.partitionOptions($0.options, maxInline: 3) }
 
     return VStack(alignment: .leading, spacing: 7) {
       HStack(spacing: 8) {
@@ -499,7 +506,7 @@ struct IslandView: View {
           .frame(width: 24, height: 24)
           .background(IslandPalette.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
         VStack(alignment: .leading, spacing: 1) {
-          islandRowTitle(row.thread, project: island.model.project(for: row.thread), size: 12)
+          islandRowTitle(row.thread, project: island.model.project(for: row.thread), device: island.model.deviceLabel(row.thread), size: 12)
           HStack(spacing: 5) {
             Circle().fill(IslandPalette.amber).frame(width: 5, height: 5)
             Text(summary)
@@ -521,7 +528,8 @@ struct IslandView: View {
       }
 
       HStack(spacing: 6) {
-        if let prompt, let partitioned, (!partitioned.inline.isEmpty || !partitioned.overflow.isEmpty) {
+        if let prompt, !prompt.options.isEmpty {
+          let partitioned = IslandActivity.partitionOptions(prompt.options)
           ViewThatFits(in: .horizontal) {
             HStack(spacing: 6) {
               ForEach(partitioned.inline, id: \.option.id) { item in
@@ -613,7 +621,7 @@ struct IslandView: View {
 
   private func composer(_ row: IslandActivity.Row) -> some View {
     let draft = Binding(get: { island.drafts[row.id, default: ""] }, set: { island.drafts[row.id] = $0 })
-    let queue = row.phase == .working || row.phase == .starting
+    let queue = row.phase.isBusy
     let fieldShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
 
     return VStack(alignment: .leading, spacing: 10) {
@@ -631,6 +639,9 @@ struct IslandView: View {
           .font(Theme.ui(12.5, .semibold))
           .foregroundStyle(IslandPalette.ink)
           .lineLimit(1)
+        if let device = island.model.deviceLabel(row.thread) {
+          DeviceMarkLabel(name: device, color: IslandPalette.inkSecondary)
+        }
         Spacer(minLength: 0)
         Button { island.open(row) } label: {
           Image(systemName: "arrow.up.right")
@@ -704,7 +715,6 @@ private struct IslandStandardRowView: View {
     let detail = (session?.summary ?? TranscriptSummary()).islandDetail(phase: row.phase)
     let queuedCount = session?.queued.count ?? 0
     let isWorking = row.phase == .working
-    let isBusy = row.phase == .working || row.phase == .starting
 
     HStack(spacing: 6) {
       Button { island.open(row) } label: {
@@ -720,7 +730,7 @@ private struct IslandStandardRowView: View {
               .offset(x: 1, y: 1)
           }
           VStack(alignment: .leading, spacing: 2.5) {
-            islandRowTitle(row.thread, project: island.model.project(for: row.thread), size: 12.5)
+            islandRowTitle(row.thread, project: island.model.project(for: row.thread), device: island.model.deviceLabel(row.thread), size: 12.5)
             HStack(spacing: 5) {
               Text(detail ?? row.phase.label)
                 .lineLimit(1)
@@ -763,7 +773,7 @@ private struct IslandStandardRowView: View {
             .contentShape(Circle())
         }
         .accessibilityLabel("Message \(row.thread.title)")
-        .help(isBusy ? "Queue a follow-up" : "Send a message")
+        .help(row.phase.isBusy ? "Queue a follow-up" : "Send a message")
       }
     }
     .buttonStyle(IslandPressStyle())
@@ -782,9 +792,9 @@ private struct IslandStandardRowView: View {
 
 // MARK: - Supporting Views & Shapes
 
-/// A session row's title with its project after it.
+/// A session row's title with its project after it, and its machine when that isn't this Mac.
 @MainActor
-private func islandRowTitle(_ thread: ThreadInfo, project: Project?, size: CGFloat) -> some View {
+private func islandRowTitle(_ thread: ThreadInfo, project: Project?, device: String?, size: CGFloat) -> some View {
   HStack(spacing: 5) {
     Text(thread.title)
       .font(Theme.ui(size, .semibold))
@@ -796,18 +806,18 @@ private func islandRowTitle(_ thread: ThreadInfo, project: Project?, size: CGFlo
         .foregroundStyle(IslandPalette.inkMuted)
         .lineLimit(1)
     }
+    if let device { DeviceMarkLabel(name: device, color: IslandPalette.inkSecondary) }
   }
 }
 
 private struct IslandAgentLogo: View {
   let agent: String
-  var size: CGFloat = 14
-  var monochrome: Color = IslandPalette.ink
+  let size: CGFloat
 
   var body: some View {
     let tint: Color? = switch agent {
     case "claude", "agy": nil
-    default: monochrome
+    default: IslandPalette.ink
     }
     AgentLogo(agent: agent, size: size, color: tint)
   }
@@ -947,7 +957,7 @@ private struct IslandWingLayout: Layout {
   let fraction: CGFloat
 
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+    proposal.replacingUnspecifiedDimensions(by: .zero)
   }
 
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -988,8 +998,8 @@ private struct IslandOutline: Shape {
   var headerHeight: CGFloat
 
   func path(in rect: CGRect) -> Path {
-    let progress = islandSmoothstep((rect.height - headerHeight) / 36)
     guard notched else {
+      let progress = islandSmoothstep((rect.height - headerHeight) / 36)
       let compactRadius = min(rect.height / 2, 16)
       let radius = min(rect.height / 2, rect.width / 2, compactRadius + (22 - compactRadius) * progress)
       return RoundedRectangle(cornerRadius: radius, style: .continuous).path(in: rect)
@@ -1046,6 +1056,8 @@ private struct IslandPressStyle: ButtonStyle {
 }
 
 private extension IslandActivity.Phase {
+  var isBusy: Bool { self == .working || self == .starting }
+
   var label: String {
     switch self {
     case .needsInput: return "Needs input"

@@ -7,12 +7,25 @@ public struct ACPSessionSetup: Sendable {
   public var modes: JSON?
   public var models: JSON?
   public var configOptions: JSON?
+  /// The agent, on a device, was found in the middle of a turn started by an earlier Walrus.
+  /// Its output so far follows as ordinary updates (`RemoteRelay`).
+  public struct RunningTurn: Sendable {
+    /// The prompt's `ChatItem.id`.
+    public var item: String?
+    /// Those of messages steered into it since.
+    public var steers: [String]
+    public var started: Date?
+  }
+  public var runningTurn: RunningTurn?
 
   public init(sessionID: String, result: JSON) {
     self.sessionID = result["sessionId"]?.string ?? sessionID
     modes = result["modes"]
     models = result["models"]
     configOptions = result["configOptions"]
+    runningTurn = result["_meta"]?["walrus"]?["turn"].map {
+      RunningTurn(item: $0["item"]?.string, steers: $0["steers"]?.array?.compactMap(\.string) ?? [], started: $0["started"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) })
+    }
   }
 }
 
@@ -51,6 +64,21 @@ public struct ACPPromptResult: Sendable {
 public final class ACPAgent {
   public let spec: AgentSpec
   public let cwd: String
+  public let route: SessionRoute
+  /// Names the conversation on its device (`RemoteCommand.launch`).
+  var slot = UUID().uuidString
+  /// The connection to the device dropped (true) or is back (false). The agent runs on.
+  var onOffline: ((Bool) -> Void)?
+  /// A turn found running at connect (`ACPSessionSetup.runningTurn`) ended.
+  /// The device has the prompt or steer whose bubble this is.
+  var onReceived: ((String) -> Void)?
+  /// A prompt asked back with `withdraw` never left this Mac.
+  var onWithdrawn: ((String) -> Void)?
+  var onAdoptedTurnEnd: ((Result<ACPPromptResult, Error>) -> Void)?
+  /// The device is installing the agent's adapter (true), or is done and answered (false).
+  var onInstalling: ((Bool) -> Void)?
+  /// `initialize` is unanswered. stderr can lag behind the answer, so a mark after it is old.
+  private var launching = false
   public private(set) var agentInfo: JSON?
   public private(set) var capabilities: JSON?
   /// The agent takes `_session/steering`: a follow-up injected into the running turn
@@ -82,9 +110,21 @@ public final class ACPAgent {
   /// Extra trees `fs/read_text_file` may read besides `cwd`.
   public var extraReadRoots: [String] = []
 
-  public init(spec: AgentSpec, cwd: String) {
+  public init(spec: AgentSpec, cwd: String, route: SessionRoute = .local) {
     self.spec = spec
     self.cwd = cwd
+    self.route = route
+  }
+
+  /// The device this agent runs on, or nil here.
+  private var device: RemoteDevice? {
+    if case .remote(let device, _) = route { return device }
+    return nil
+  }
+  /// The session's folder as the agent knows it.
+  private var sessionCwd: String {
+    if case .remote(_, let path) = route { return path }
+    return cwd
   }
 
   public var supportsLoad: Bool {
@@ -145,14 +185,6 @@ public final class ACPAgent {
     return (env, installedClaude)
   }
 
-  /// `launchSetup`'s environment alone.
-  nonisolated package static func launchEnvironment(
-    for spec: AgentSpec, executable: String, base: [String: String] = Shell.environment,
-    accepts: (_ agent: String, _ cli: String, _ adapter: String, _ path: String?) -> Bool = InstalledCLI.accepts
-  ) -> [String: String] {
-    launchSetup(for: spec, executable: executable, base: base, accepts: accepts).env
-  }
-
   /// With `CLAUDE_CODE_EXECUTABLE` set, claude-agent-acp can't know the CLI's version and
   /// passes MCP servers and settings in `--mcp-config` / `--settings`, putting the walrus
   /// MCP's bridge token (`WALRUS_BRIDGE_TOKEN`) on the CLI's command line, where any process
@@ -165,9 +197,9 @@ public final class ACPAgent {
   /// What Walrus says it can do. Cursor folds a model's settings into its id
   /// (`grok-4.7[effort=high,fast=true]`) unless the client asks for them apart; asked, it
   /// advertises Fast, Context, Thinking and effort like any other agent's settings.
-  nonisolated package static func clientCapabilities(for spec: AgentSpec, allowWrites: Bool) -> JSON {
+  nonisolated package static func clientCapabilities(for spec: AgentSpec, allowWrites: Bool, servesFiles: Bool = true) -> JSON {
     var caps: [String: JSON] = [
-      "fs": ["readTextFile": true, "writeTextFile": .bool(allowWrites)],
+      "fs": ["readTextFile": .bool(servesFiles), "writeTextFile": .bool(servesFiles && allowWrites)],
       "terminal": false,
     ]
     if isCursor(spec) {
@@ -229,7 +261,21 @@ public final class ACPAgent {
   /// Spawn the process and run `initialize`.
   public func start() async throws {
     stopped = false
-    let (c, installed) = try await Task.detached(priority: .userInitiated) { [spec, cwd] in
+    let (c, installed) = try await Task.detached(priority: .userInitiated) { [spec, cwd, route, slot, link = device == nil ? nil : RemoteLink.helper()] in
+      switch route {
+      case .local: break
+      case .unavailable(let reason): throw RemoteError(message: reason)
+      case .remote(let device, let path):
+        if let refused = RemoteConnection.refused { throw RemoteError(message: refused) }
+        let script = try RemoteCommand.launch(spec, path: path, device: device.displayName, slot: slot)
+        guard let link else {
+          throw RemoteError(message: "Walrus’s helper program is missing. Reinstall Walrus.")
+        }
+        let env = try RemoteLink.environment(.init(executable: RemoteCommand.executable(),
+          arguments: RemoteCommand.arguments(device, script: script), device: device.displayName, agent: spec.id,
+          offSwitch: RemoteLink.offSwitch(beside: cwd)))
+        return (RPCConnection(executable: link, arguments: [RemoteLink.argument], environment: env, cwd: nil), false)
+      }
       try AdapterInstaller.validateNodeRuntime(for: spec)
       guard let first = spec.command.first else { throw LaunchError.noCommand }
       guard let (exe, args) = Self.resolve(spec) else { throw LaunchError.notFound(Paths.expand(first)) }
@@ -251,31 +297,69 @@ public final class ACPAgent {
     c.onExit = { [weak self] status, tail in
       MainActor.assumeIsolated { self?.onExit?(status, tail) }
     }
+    if device != nil {
+      c.waitsForStderr = true
+      c.onStderrLine = { [weak self] line in
+        MainActor.assumeIsolated {
+          guard let self else { return }
+          switch line {
+          case RemoteCommand.installingMark: if self.launching { self.onInstalling?(true) }
+          case RemoteLink.offlineMark: self.onOffline?(true)
+          case RemoteLink.onlineMark: self.onOffline?(false)
+          case let l where l.hasPrefix(RemoteLink.withdrawnMark):
+            self.onWithdrawn?(String(l.dropFirst(RemoteLink.withdrawnMark.count)))
+          default: break
+          }
+        }
+      }
+    }
     connection = c
+    launching = true
     try await withCheckedThrowingContinuation { (result: CheckedContinuation<Void, Error>) in
       launchQueue.async { result.resume(with: Result { try c.start() }) }
     }
     guard !stopped, !Task.isCancelled else { throw CancellationError() }
-    let result = try await c.request(
+    // A device's agent uses its own files: offering this Mac's would let it read and write here.
+    let servesFiles = device == nil
+    let result: JSON
+    defer {
+      launching = false
+      if device != nil { onInstalling?(false) }
+    }
+    do { result = try await c.request(
       "initialize",
       [
         "protocolVersion": 1,
-        "clientCapabilities": Self.clientCapabilities(for: spec, allowWrites: allowWrites),
+        "clientCapabilities": Self.clientCapabilities(for: spec, allowWrites: allowWrites, servesFiles: servesFiles),
         "clientInfo": ["name": "walrus", "title": "Walrus", "version": "0.1.0"],
-      ])
+      ]) } catch RPCConnection.Failure.exited(let status, let stderr) where device != nil {
+      throw RemoteError.explain(status: status, stderr: stderr, device: device!)
+    } catch RPCConnection.Failure.notRunning where device != nil && !stopped {
+      // Its input closed a moment before it was seen to exit.
+      throw RemoteError.explain(status: 255, stderr: c.stderrTail, device: device!)
+    }
     agentInfo = result["agentInfo"]
     capabilities = result["agentCapabilities"]
     supportsSteering = result["_meta"]?["steering"]?["supported"]?.bool == true
   }
 
+  /// An agent on a device outlives its connection, so stopping it has to be said. Without
+  /// this, ending the process only disconnects, which is what quitting Walrus means to do.
+  private func lastWord(deferred: Bool = true) -> String? {
+    device == nil ? nil : deferred ? RemoteLink.end : RemoteLink.endOrLeave
+  }
+
   /// Stop the process without blocking (SIGTERM, SIGKILL after a grace period).
-  public func stop() {
+  /// `deferred`: an agent on a device that can't be reached now is ended when it can be.
+  public func stop(deferred: Bool = true) {
     stopped = true
-    if let c = connection { launchQueue.async { c.terminate() } }
+    let last = lastWord(deferred: deferred)
+    if let c = connection { launchQueue.async { c.terminate(saying: last) } }
   }
 
   /// Stop the process synchronously: SIGTERM, wait up to `grace`, SIGKILL.
-  /// For app termination, where nothing async will run afterwards.
+  /// For app termination, where nothing async will run afterwards. An agent on a device keeps
+  /// working.
   public func terminateNow(grace: TimeInterval = 1.5) {
     stopped = true
     if let c = connection { launchQueue.sync { c.terminateNow(grace: grace) } }
@@ -283,13 +367,17 @@ public final class ACPAgent {
 
   /// The same, awaited instead of blocking: returns once the process has exited (or was
   /// killed after `grace`).
-  public func terminate(grace: TimeInterval = 1.5) async {
+  ///
+  /// False when an agent on a device may still be running: nothing there confirmed its end.
+  @discardableResult
+  public func terminate(grace: TimeInterval = 1.5) async -> Bool {
     stopped = true
-    guard let c = connection else { return }
-    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+    let last = lastWord(), remote = device != nil
+    guard let c = connection else { return true }
+    return await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
       launchQueue.async {
-        c.terminateNow(grace: grace)
-        done.resume()
+        let status = c.terminateNow(grace: remote ? max(grace, 3) : grace, saying: last)
+        done.resume(returning: !remote || (status != nil && status != RemoteLink.unconfirmed))
       }
     }
   }
@@ -299,7 +387,7 @@ public final class ACPAgent {
   // MARK: Session methods
 
   public func newSession() async throws -> ACPSessionSetup {
-    let r = try await call("session/new", sessionParams(["cwd": .string(cwd), "mcpServers": .array(mcpServers)]))
+    let r = try await call("session/new", sessionParams(["cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]))
     guard r["sessionId"]?.string != nil else {
       throw RPCError(code: RPCError.internalError, message: "session/new returned no sessionId")
     }
@@ -309,7 +397,7 @@ public final class ACPAgent {
   public func loadSession(_ id: String) async throws -> ACPSessionSetup {
     let r = try await call(
       "session/load",
-      sessionParams(["sessionId": .string(id), "cwd": .string(cwd), "mcpServers": .array(mcpServers)]))
+      sessionParams(["sessionId": .string(id), "cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]))
     return ACPSessionSetup(sessionID: id, result: r)
   }
 
@@ -319,26 +407,41 @@ public final class ACPAgent {
     return .object(params)
   }
 
+  /// Asks the device for the running turn's output so far, and everything after it.
+  /// Takes a prompt back from a link that has no connection to send it on. Answered with
+  /// `onWithdrawn` if it could be; the device may have it otherwise.
+  func withdraw(_ item: String) {
+    connection?.sendControl(#"{"walrus":"withdraw","item":"# + JSON.string(item).compact + "}")
+  }
+
+  func resumeRunningTurn() { connection?.notify("_walrus/ready", [:]) }
+
   /// Encodes `session/prompt` requests off the main thread for `send(_:)`. Nil when no
   /// agent process is connected.
-  public var promptEncoder: PromptEncoder? { connection.map(PromptEncoder.init) }
+  public var promptEncoder: PromptEncoder? {
+    connection.map { PromptEncoder(connection: $0, namesItems: device != nil) }
+  }
 
   public struct PromptEncoder: Sendable {
     fileprivate let connection: RPCConnection
-    public func encode(_ sessionID: String, blocks: [JSON]) -> RPCConnection.PreparedRequest {
-      connection.prepare("session/prompt", ["sessionId": .string(sessionID), "prompt": .array(blocks)])
+    fileprivate let namesItems: Bool
+    /// `item` is the prompt's bubble. A device's relay keeps it for whoever finds the turn
+    /// running, and doesn't pass it on; agents here never see it.
+    public func encode(_ sessionID: String, blocks: [JSON], item: String? = nil) -> RPCConnection.PreparedRequest {
+      var params: [String: JSON] = ["sessionId": .string(sessionID), "prompt": .array(blocks)]
+      if namesItems, let item { params["_meta"] = ["walrus": ["item": .string(item)]] }
+      return connection.prepare("session/prompt", .object(params))
     }
 
     /// `_session/steering` for the turn in flight. `promptRequired` makes an agent with no
     /// running turn hand the prompt back (`SteerOutcome.promptRequired`) instead of
     /// starting a turn of its own that no `session/prompt` reply would ever end.
-    public func encodeSteer(_ sessionID: String, blocks: [JSON]) -> RPCConnection.PreparedRequest {
-      connection.prepare(
+    public func encodeSteer(_ sessionID: String, blocks: [JSON], item: String? = nil) -> RPCConnection.PreparedRequest {
+      var meta: [String: JSON] = ["steering": ["idleBehavior": "promptRequired"]]
+      if namesItems, let item { meta["walrus"] = ["item": .string(item)] }
+      return connection.prepare(
         "_session/steering",
-        [
-          "sessionId": .string(sessionID), "prompt": .array(blocks),
-          "_meta": ["steering": ["idleBehavior": "promptRequired"]],
-        ])
+        ["sessionId": .string(sessionID), "prompt": .array(blocks), "_meta": .object(meta)])
     }
   }
 
@@ -431,6 +534,19 @@ public final class ACPAgent {
   // MARK: Incoming
 
   private func handleNotification(_ method: String, _ params: JSON) {
+    if method == "_walrus/received", device != nil {
+      if let item = params["item"]?.string { onReceived?(item) }
+      return
+    }
+    if method == "_walrus/turn_ended", device != nil {
+      if let error = params["error"], error != .null {
+        onAdoptedTurnEnd?(.failure(RPCError(code: error["code"]?.int ?? RPCError.internalError,
+          message: error["message"]?.string ?? "The turn failed.")))
+      } else {
+        onAdoptedTurnEnd?(.success(ACPPromptResult(params["result"] ?? .null)))
+      }
+      return
+    }
     // auth/status_update and other extensions: ignore
     guard method == "session/update", let update = params["update"] else { return }
     onUpdate?(params["sessionId"]?.string ?? "", update)
@@ -438,6 +554,9 @@ public final class ACPAgent {
 
   private func handleRequest(_ id: RPCID, _ method: String, _ params: JSON) {
     guard let c = connection else { return }
+    if route != .local, method.hasPrefix("fs/") {
+      return c.respond(id, error: RPCError(code: RPCError.methodNotFound, message: "Files on this Mac aren't offered to other devices."))
+    }
     switch method {
     case "session/request_permission":
       if let onPermission { onPermission(id, params) } else { respondPermission(id, optionID: nil) }
@@ -564,9 +683,7 @@ public enum ClientFS {
 
   public static func read(_ params: JSON, root: String) throws -> String {
     guard let path = params["path"]?.string else { throw FSError.badParams }
-    let (dir, name) = try resolveParent(path, root: root)
-    let full = (dir as NSString).appendingPathComponent(name)
-    let h = try openRegularFile(full, followLinks: false)
+    let h = try openRegularFile(try confine(path, root: root), followLinks: false)
     let data: Data
     do { data = try h.readToEnd() ?? Data() } catch {
       throw FSError.io("cannot read \(path): \(error.localizedDescription)")

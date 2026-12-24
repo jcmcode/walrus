@@ -16,7 +16,9 @@ struct ActivityRail: View {
   @State private var pullRequestSheet: CreatePullRequestRequest?
 
   var body: some View {
-    let place = model.workPlace
+    // What a chat on a device works on isn't the checkout here.
+    let elsewhere = model.isRemote(thread)
+    let place = elsewhere ? nil : model.workPlace
     let s = git.summary(in: place?.cwd)
     // Nothing writes to a checkout that is missing or on its way out.
     let locked = place.map { model.checkoutLocked($0.cwd, thread: $0.thread) } ?? true
@@ -26,7 +28,7 @@ struct ActivityRail: View {
         divider
       }
       // In Code view they are the editor's first tab.
-      if !model.showingCode {
+      if !model.showingCode, !elsewhere {
         RailButton(
           "Changes", symbol: "plusminus", help: changesHelp(s), active: model.changesShown,
           badge: GitSyncSummary.badge(s?.changed ?? 0), badgeColor: Theme.amber
@@ -52,20 +54,21 @@ struct ActivityRail: View {
         if model.branchGraphShown {
           model.closeGitGraph()
         } else if let p = model.project(for: thread) {
-          model.openGitGraph(p, cwd: place?.cwd ?? p.path)
+          model.openGitGraph(p, cwd: model.workPlace?.cwd ?? p.path)
         }
       }
       RailButton(
         "Map", symbol: "map", help: "Code map: how files, functions and types connect (⌥⌘Y)", active: model.codeMapShown
-      ) { model.toggleCodeMap(model.project(for: thread), cwd: place?.cwd ?? thread.cwd) }
+      ) { model.toggleCodeMap(model.project(for: thread), cwd: model.workPlace?.cwd) }
 
-      divider
-
-      prStatus(s)
+      if !elsewhere {
+        divider
+        prStatus(s, place: place, locked: locked)
+      }
 
       Spacer(minLength: 8)
 
-      if let s {
+      if let s, !elsewhere {
         if s.canPush || git.busy == "push" {
           RailButton(
             s.hasUpstream ? "Push" : "Publish", symbol: "arrow.up", help: pushHelp(s),
@@ -77,15 +80,17 @@ struct ActivityRail: View {
           RailButton(
             "Pull", symbol: "arrow.down", help: pullHelp(s), badge: GitSyncSummary.badge(s.behind),
             badgeColor: Theme.blue, busy: git.busy == "pull"
-          ) { git.pull() }
+          ) { model.pull(git) }
           .disabled(locked || git.busy != nil)
         }
       }
       // Always there: the summary is briefly nil while another checkout is read.
-      RailButton(
-        "Fetch", symbol: "arrow.triangle.2.circlepath", help: "Fetch from the remote", busy: git.busy == "fetch"
-      ) { git.fetch() }
-      .disabled(locked || s == nil || git.busy != nil)
+      if !elsewhere {
+        RailButton(
+          "Fetch", symbol: "arrow.triangle.2.circlepath", help: "Fetch from the remote", busy: git.busy == "fetch"
+        ) { git.fetch() }
+        .disabled(locked || s == nil || git.busy != nil)
+      }
     }
     .padding(.vertical, 7)
     .frame(width: Theme.railWidth)
@@ -100,8 +105,7 @@ struct ActivityRail: View {
   }
 
   @ViewBuilder
-  private func prStatus(_ s: GitSyncSummary?) -> some View {
-    let place = model.workPlace
+  private func prStatus(_ s: GitSyncSummary?, place: (cwd: String, thread: UUID?)?, locked: Bool) -> some View {
     if let pr = git.pr, git.cwd == place?.cwd {
       RailButton("#\(pr.number)", symbol: "arrow.triangle.pull", help: prHelp(pr), tint: prColor(pr)) {
         if let u = URL(string: pr.url) { NSWorkspace.shared.open(u) }
@@ -128,7 +132,7 @@ struct ActivityRail: View {
         if s?.detached == false { branchMenu.toggle() } else { model.toggleInspector(.diff) }
       }
       // Everything in the branch menu works from the checkout.
-      .disabled(s == nil || (place.map { model.checkoutLocked($0.cwd, thread: $0.thread) } ?? true))
+      .disabled(s == nil || locked)
       .popover(isPresented: $branchMenu, arrowEdge: .leading) {
         BranchLandingMenu(
           branch: s?.branch ?? "", actions: git.branchActions(in: place?.cwd).filter { $0.id != "git-rebase" },
@@ -169,15 +173,14 @@ struct ActivityRail: View {
     return "Changes · \(s.changed) files (\(s.staged) staged, \(s.unstaged) modified, \(s.untracked) new) (⇧⌘D)"
   }
 
-  private func pushHelp(_ s: GitSyncSummary?) -> String {
-    guard let s else { return "Push" }
+  private func pushHelp(_ s: GitSyncSummary) -> String {
     if s.detached { return "Push · detached HEAD" }
     if !s.hasUpstream { return "Publish \(s.branch)" }
     return s.ahead > 0 ? "Push \(s.ahead) commit\(s.ahead == 1 ? "" : "s")" : "Push · up to date"
   }
 
-  private func pullHelp(_ s: GitSyncSummary?) -> String {
-    guard let s, s.hasUpstream else { return "Pull · no upstream" }
+  private func pullHelp(_ s: GitSyncSummary) -> String {
+    guard s.hasUpstream else { return "Pull · no upstream" }
     return s.behind > 0 ? "Pull \(s.behind) commit\(s.behind == 1 ? "" : "s") (fast-forward)" : "Pull · up to date"
   }
 

@@ -111,7 +111,7 @@ struct SubagentRoster {
 
   var isEmpty: Bool { phases.isEmpty }
   func count(_ phase: SubagentPhase) -> Int { phases.count { $0 == phase } }
-  var active: Int { phases.count { $0.isActive } }
+  var active: Bool { phases.contains(where: \.isActive) }
 
   /// "1 needs you, 2 running, 3 done"
   var summary: String {
@@ -206,13 +206,14 @@ struct SubagentButton: View {
   }
 
   private func panelOpen(_ roster: SubagentRoster) -> Bool {
-    panel?.isOpen(wide: wide, active: roster.active > 0) ?? false
+    panel?.isOpen(wide: wide, active: roster.active) ?? false
   }
 
   private func button(_ roster: SubagentRoster) -> some View {
     let open = panelOpen(roster) || listShown
     let total = roster.phases.count
     let waiting = roster.count(.waiting)
+    let summary = roster.summary
     let title = total == 1 ? "1 subagent" : "\(total) subagents"
     let shape = RoundedRectangle(cornerRadius: Theme.radius)
     return Button {
@@ -229,8 +230,8 @@ struct SubagentButton: View {
     }
     .buttonStyle(.plain)
     .onHover { hover = $0 }
-    .help(open ? "Hide subagents" : "Show subagents: \(roster.summary)")
-    .accessibilityLabel("\(title), \(roster.summary)")
+    .help(open ? "Hide subagents" : "Show subagents: \(summary)")
+    .accessibilityLabel("\(title), \(summary)")
     .popover(isPresented: $listShown, arrowEdge: .bottom) {
       SubagentTree(session: session, inSheet: !presentsSheet)
         .frame(width: SubagentPanelState.panelWidth)
@@ -242,7 +243,7 @@ struct SubagentButton: View {
 
   private func label(_ title: String, roster: SubagentRoster, waiting: Int) -> some View {
     HStack(spacing: 6) {
-      if roster.active > 0 {
+      if roster.active {
         StatusDot(status: waiting > 0 ? .needsInput : .working, scale: 0.85)
       } else {
         Image(systemName: "arrow.triangle.branch")
@@ -294,7 +295,7 @@ struct SubagentSidePanel: View {
 
   var body: some View {
     let roster = SubagentRoster(session, model: model)
-    let open = panel.isOpen(wide: wide, active: roster.active > 0) && !roster.isEmpty
+    let open = panel.isOpen(wide: wide, active: roster.active) && !roster.isEmpty
     // The width changes at once and only the panel's contents slide: animating the width would
     // lay out the whole transcript again on every frame.
     HStack(spacing: 0) {
@@ -310,7 +311,7 @@ struct SubagentSidePanel: View {
       }
     }
     .animation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.1), value: open)
-    .onChange(of: roster.active > 0, initial: true) { _, active in
+    .onChange(of: roster.active, initial: true) { _, active in
       if active { panel.activated = true }
     }
   }
@@ -354,7 +355,7 @@ struct SubagentTree: View {
         VStack(alignment: .leading, spacing: 0) {
           root
           if !roster.walrus.isEmpty {
-            SubagentGroupLabel(title: "Walrus agents", last: false)
+            SubagentGroupLabel(title: "Walrus agents")
               .help("Full sessions on any agent. Open one to read along or message it.")
             ForEach(roster.walrus) { child in
               WalrusSubagentNode(
@@ -364,7 +365,7 @@ struct SubagentTree: View {
             }
           }
           if !roster.native.isEmpty {
-            SubagentGroupLabel(title: "Inside \(session.spec.name)", last: false)
+            SubagentGroupLabel(title: "Inside \(session.spec.name)")
               .help("Subagents \(session.spec.name) runs within its own session")
             ForEach(roster.native) { entry in
               NativeSubagentNode(
@@ -430,14 +431,13 @@ private enum TreeMetrics {
 
 private struct SubagentGroupLabel: View {
   let title: String
-  let last: Bool
 
   var body: some View {
     SectionLabel(title)
       .padding(.leading, TreeMetrics.gutter).padding(.top, 14).padding(.bottom, 2)
       .frame(maxWidth: .infinity, alignment: .leading)
       .background(alignment: .leading) {
-        TreeBranch(turns: false, continues: !last, flow: nil, line: Theme.borderStrong, animate: false).frame(width: TreeMetrics.gutter)
+        TreeBranch(turns: false, continues: true, flow: nil, line: Theme.borderStrong, animate: false).frame(width: TreeMetrics.gutter)
       }
   }
 }
@@ -540,14 +540,14 @@ private struct WalrusSubagentNode: View {
   var body: some View {
     let live = model.existingSession(thread.id)
     let phase = SubagentPhase(live?.status ?? .idle)
-    let agentName = model.config.agent(thread.agent)?.name ?? thread.agent
+    let agentName = model.agentName(thread.agent)
     let tools = live?.summary.toolCount ?? 0
     let children = model.childThreads(of: thread.id)
     // Its finished native subagents are in its own transcript; here they would only add rows.
     let running = live?.subagents.filter(\.info.isRunning) ?? []
     SubagentNode(
       agent: thread.agent, name: crossSubagentName(thread),
-      caption: agentName + (tools > 0 ? (tools == 1 ? ", 1 tool" : ", \(tools) tools") : ""),
+      caption: agentName + (model.deviceLabel(thread).map { " on \($0)" } ?? "") + (tools > 0 ? (tools == 1 ? ", 1 tool" : ", \(tools) tools") : ""),
       activity: crossSubagentActivityLine(live), phase: phase, last: last,
       hasNested: !children.isEmpty || !running.isEmpty,
       help: "Open this \(agentName) session", open: open
@@ -579,7 +579,7 @@ private struct WalrusSubagentNode: View {
     if live?.isBusy == true { Button("Stop Subagent") { live?.cancel() } }
     Divider()
     Button("Copy Subagent ID") { copySubagentID(thread.id) }
-    if thread.isWorktree {
+    if thread.isWorktree, !model.isRemote(thread) {
       Button("Reveal Worktree in Finder") {
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.effectiveWorktreePath)
       }
@@ -619,23 +619,21 @@ private struct NativeSubagentNode: View {
 
   var body: some View {
     let info = entry.info
+    let open = {
+      SubagentNavigator.shared.select(
+        .native(toolID: entry.id, ownerThreadID: owner), inSheet: inSheet, owner: sheetOwner)
+    }
     SubagentNode(
       agent: agent, name: subagentName(info), caption: info.agentType ?? "Subagent",
       activity: subagentActivityLine(info), phase: SubagentPhase(info.status), last: last, hasNested: false,
-      help: info.prompt.map(subagentFirstLine) ?? "Open this subagent's transcript"
+      help: info.prompt.map(subagentFirstLine) ?? "Open this subagent's transcript", open: open
     ) {
-      SubagentNavigator.shared.select(
-        .native(toolID: entry.id, ownerThreadID: owner), inSheet: inSheet, owner: sheetOwner)
-    } trailing: {
       Spacer(minLength: 4)
-      ElapsedText(info: info, size: 10.5, color: Theme.textMuted)
+      ElapsedText(info: info)
     } accessory: {
       EmptyView()
     } menu: {
-      Button("Open") {
-        SubagentNavigator.shared.select(
-          .native(toolID: entry.id, ownerThreadID: owner), inSheet: inSheet, owner: sheetOwner)
-      }
+      Button("Open", action: open)
     } nested: {
       EmptyView()
     }

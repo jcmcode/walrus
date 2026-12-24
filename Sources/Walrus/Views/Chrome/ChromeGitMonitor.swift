@@ -117,8 +117,15 @@ final class ChromeGitMonitor {
     .seconds(min(4 + max(0, unchanged - 10), 10))
   }
 
+  /// Git isn't asked about a remote thread's anchor: with a repository in a folder above it
+  /// (dotfiles kept in the home folder) it would answer for that one.
+  nonisolated static func watchable(_ cwd: String?) -> String? {
+    cwd.flatMap { RemoteAnchor.isAnchor($0) ? nil : $0 }
+  }
+
   /// Poll loop; run from `.task(id: cwd)` so it cancels when the selection changes.
-  func watch(_ cwd: String?) async {
+  func watch(_ folder: String?) async {
+    let cwd = Self.watchable(folder)
     guard !Task.isCancelled, Snapshots.requested == nil else { return }  // snapshots inject sample state
     Self.shown = self
     if cwd != self.cwd {
@@ -204,15 +211,19 @@ final class ChromeGitMonitor {
   }
 
   func push() { run("push") { cwd in Git.push(cwd).map { _ in "Pushed" } } }
-  func pull() { run("pull") { cwd in Git.pull(cwd).map { _ in "Pulled" } } }
+  /// Moves HEAD: go through `AppModel.pull`, which holds messages to agents meanwhile.
+  func pull(done: @escaping (String) -> Void) { run("pull", { cwd in Git.pull(cwd).map { _ in "Pulled" } }, done: done) }
   func fetch() { run("fetch") { cwd in Git.fetch(cwd).map { "Fetched" } } }
 
-  private func run(_ name: String, _ op: @escaping @Sendable (String) -> Result<String, GitError>) {
+  private func run(
+    _ name: String, _ op: @escaping @Sendable (String) -> Result<String, GitError>, done: ((String) -> Void)? = nil
+  ) {
     guard busy == nil, let cwd else { return }
     busy = name
     Task {
       let r = await Task.detached(priority: .userInitiated) { op(cwd) }.value
       busy = nil
+      done?(cwd)
       guard self.cwd == cwd else { return }
       switch r {
       case .success(let text): message = Message(text: text, isError: false)

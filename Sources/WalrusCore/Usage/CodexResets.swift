@@ -10,12 +10,8 @@ public struct CodexResetProvider: BankedResetProvider {
   let command: [String]?
   let timeout: TimeInterval
 
-  public init() {
-    self.init(command: nil)
-  }
-
   /// `command` stands in for `codex app-server` (tests use a fake server).
-  package init(command: [String]?, timeout: TimeInterval = 25) {
+  package init(command: [String]? = nil, timeout: TimeInterval = 25) {
     self.command = command
     self.timeout = timeout
   }
@@ -121,9 +117,7 @@ public enum CodexResets {
 
   private static func seconds(_ v: Any?) -> Date? {
     guard let raw = UsageReaders.num(v), raw > 0 else { return nil }
-    let n = raw > 1e11 ? raw / 1000 : raw  // milliseconds
-    guard n < 253_402_300_800 else { return nil }
-    return Date(timeIntervalSince1970: n)
+    return UsageReaders.epoch(raw)
   }
 }
 
@@ -134,7 +128,7 @@ package final class StdioRPC: @unchecked Sendable {
   private let stdin = Pipe()
   private let stdout = Pipe()
   private let lock = NSLock()
-  private var buffer = Data()
+  private var buffer = LineBuffer()
   private var replies: [Int: [String: Any]] = [:]
   private var eof = false
   private var nextID = 1
@@ -168,11 +162,8 @@ package final class StdioRPC: @unchecked Sendable {
       eof = true
       stdout.fileHandleForReading.readabilityHandler = nil
     } else {
-      buffer.append(chunk)
-      while let nl = buffer.firstIndex(of: 0x0A) {
-        let line = buffer[buffer.startIndex..<nl]
-        buffer.removeSubrange(buffer.startIndex...nl)
-        guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+      for line in buffer.feed(chunk) {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
           let id = obj["id"] as? Int, obj["method"] == nil
         else { continue }
         replies[id] = obj

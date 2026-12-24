@@ -132,6 +132,20 @@ public struct ThemeSurfaceOptions: Codable, Hashable, Sendable {
 
 public struct WalrusConfig: Codable, Hashable, Sendable {
   public var agents: [AgentSpec]
+  /// Machines reached over SSH (Settings › Devices). Never holds a password or key.
+  public var devices: [RemoteDevice] {
+    get { remoteDevices ?? [] }
+    set { remoteDevices = newValue.isEmpty ? nil : newValue }
+  }
+  /// Settings › Devices: agents may run on `devices`. Off hides the feature, and threads that
+  /// are on a device don't connect.
+  public var remoteDevicesEnabled: Bool {
+    get { remoteDevicesOn == true }
+    set { remoteDevicesOn = newValue ? true : nil }
+  }
+  /// Optional so that a config that never used devices is saved exactly as before.
+  private var remoteDevices: [RemoteDevice]?
+  private var remoteDevicesOn: Bool?
   public var defaultAgent: String {
     didSet { hasExplicitDefaultAgent = true }
   }
@@ -288,6 +302,8 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
       try c.decodeIfPresent(T.self, forKey: key) ?? fallback
     }
     agents = try value(.agents, d.agents)
+    remoteDevices = c.lossyArray(RemoteDevice.self, forKey: .remoteDevices, in: "config", decoder: decoder)
+    remoteDevicesOn = (try? c.decodeIfPresent(Bool.self, forKey: .remoteDevicesOn)) ?? nil
     // Saved configs carry their own agent list, so append built-ins added since it was saved
     // (e.g. Grok). Ones the config has already seen stay deleted if the user removed them.
     // Ids compare ignoring case, as subagent dispatch does, so a custom "Cursor" isn't joined

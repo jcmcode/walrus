@@ -56,8 +56,10 @@ extension AppModel {
 
   // MARK: - Lifecycle
 
+  /// Nil when the project is on another device (see `rambleTarget`).
   @discardableResult
-  func newRamble(in project: Project) -> Ramble {
+  func newRamble(in project: Project) -> Ramble? {
+    if refusesRemote(project.isRemote) { return nil }
     if project.id != spaces.active { switchProject(project.id) }
     leaveBoards()
     // Reuse an untouched ramble instead of piling up empty ones.
@@ -76,7 +78,8 @@ extension AppModel {
   /// Retargets in place (same id, so an unsent draft survives). The ramble lives in its project's
   /// workspace, so the view follows it there, keeping each layout to its own project's panes.
   func retargetRamble(_ id: UUID, to projectID: UUID) {
-    guard var d = ramble(id), d.projectID != projectID, project(projectID) != nil, d.retarget(to: projectID)
+    guard var d = ramble(id), d.projectID != projectID, localProjects.contains(where: { $0.id == projectID }),
+      d.retarget(to: projectID)
     else { return }
     updateRamble(id) { $0 = d }
     switchProject(projectID)  // closes a ramble that isn't the new project's...
@@ -85,6 +88,7 @@ extension AppModel {
 
   func openRamble(_ id: UUID) {
     guard let d = ramble(id) else { return }
+    if refusesRemote(projects.first { $0.id == d.projectID }?.isRemote == true) { return }
     if d.projectID != spaces.active { switchProject(d.projectID) }
     leaveBoards()
     openRambleID = id
@@ -96,7 +100,7 @@ extension AppModel {
   /// Top-bar button: close the open ramble, else reopen this project's latest one, else start one.
   func toggleRamble() {
     if openRambleID != nil { return closeRamble() }
-    guard let p = newThreadTarget else { return }
+    guard let p = rambleTarget else { return }
     if let latest = rambles(in: p.id).first { openRamble(latest.id) } else { newRamble(in: p) }
   }
 

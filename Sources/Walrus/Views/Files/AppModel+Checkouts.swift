@@ -71,23 +71,16 @@ extension AppModel {
   }
 
   private func checkoutNotice(_ message: String) {
-    let alert = NSAlert()
-    alert.messageText = "Couldn’t change checkout"
-    alert.informativeText = message
-    alert.run(on: mainWindow) { _ in }
+    NSAlert("Couldn’t change checkout", message).run(on: mainWindow)
   }
 
   /// Keep the reviewed HEAD even if the user moves to another checkout while naming it.
   private func offerNewBranch(_ message: String, cwd: String, reviewed: Git.Checkouts) {
-    let alert = NSAlert()
-    alert.messageText = "Keep the detached commit?"
-    alert.informativeText = message
+    let alert = NSAlert("Keep the detached commit?", message, buttons: ["New Branch…", "Cancel"])
     let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
     field.placeholderString = "Branch name"
     alert.accessoryView = field
     alert.window.initialFirstResponder = field
-    alert.addButton(withTitle: "New Branch…")
-    alert.addButton(withTitle: "Cancel")
     alert.run(on: mainWindow) { [weak self] response in
       guard response == .alertFirstButtonReturn else { return }
       self?.requestBranch(field.stringValue, existing: nil, cwd: cwd, reviewed: reviewed)
@@ -101,15 +94,13 @@ extension AppModel {
     let users = checkoutUsers(root)
     if let reason = branchBlocker(root, users: users) { return checkoutNotice(reason) }
     let dirty = checkoutDocuments(root).filter(\.isDirty)
-    let alert = NSAlert()
     let action = existing == nil ? "Create and Switch" : "Switch"
-    alert.messageText = existing == nil ? "Create branch “\(name)” here?" : "Switch to “\(name)”?"
     var info = "This changes the files in \(root)."
     if !users.isEmpty { info += "\n\nChats working here\n" + users.map { "“\($0.title)”" }.joined(separator: ", ") }
     if !dirty.isEmpty { info += "\n\nSave first — " + dirty.map(\.title).joined(separator: ", ") }
-    alert.informativeText = info
-    alert.addButton(withTitle: dirty.isEmpty ? action : "Save and " + action)
-    alert.addButton(withTitle: "Cancel")
+    let alert = NSAlert(
+      existing == nil ? "Create branch “\(name)” here?" : "Switch to “\(name)”?", info,
+      buttons: [dirty.isEmpty ? action : "Save and " + action, "Cancel"])
     alert.run(on: mainWindow) { [weak self] response in
       guard let self, response == .alertFirstButtonReturn else { return }
       Task {
@@ -144,6 +135,18 @@ extension AppModel {
     }
   }
 
+  /// The rail's Pull. It moves this checkout to another commit, like a switch.
+  func pull(_ git: ChromeGitMonitor) {
+    guard git.busy == nil, let cwd = git.cwd else { return }
+    let root = Git.checkoutRoot(containing: cwd) ?? cwd
+    guard switchingCheckout == nil else { return checkoutNotice("Wait for the current Git operation to finish.") }
+    switchingCheckout = root
+    git.pull { [weak self] cwd in
+      self?.switchingCheckout = nil
+      self?.refreshAfterSwitch(cwd, root: root)
+    }
+  }
+
   func refreshAfterSwitch(_ cwd: String, root: String) {
     let visible = workPlace.flatMap { Git.inCheckout($0.cwd, root: root) ? $0.cwd : nil }
     switchedCheckout = (visible ?? cwd, UUID())
@@ -171,8 +174,6 @@ extension AppModel {
       model.shouldWithholdSetup(from: source, currentBranch: reviewed.current.branch, targetBranch: name)
     }
     let withheld = mustSkipSetup(self)
-    let alert = NSAlert()
-    alert.messageText = "Create a worktree for “\(name)”?"
     let start = existing == nil ? "Start a new branch from \(reviewed.current.branch ?? "HEAD"). " : ""
     var info = start + "Walrus will add an idle chat for this worktree. No agent will start."
     if withheld { info += "\n\nProject setup will be skipped because this work comes from a fork." }
@@ -181,9 +182,7 @@ extension AppModel {
       if let command = plan.setup.normalized.command { info += "\n" + command }
       if !plan.setup.copy.isEmpty { info += "\nCopy " + plan.setup.copy.joined(separator: ", ") }
     }
-    alert.informativeText = info
-    alert.addButton(withTitle: "Create Worktree")
-    alert.addButton(withTitle: "Cancel")
+    let alert = NSAlert("Create a worktree for “\(name)”?", info, buttons: ["Create Worktree", "Cancel"])
     alert.run(on: mainWindow) { [weak self] response in
       guard let self, response == .alertFirstButtonReturn else { return }
       guard workPlace?.cwd == cwd, newThreadTarget?.id == project.id, switchingCheckout == nil,

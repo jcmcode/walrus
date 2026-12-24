@@ -4,7 +4,7 @@ import WalrusCore
 
 // MARK: - Parser
 
-enum MDBlock {
+enum MDBlock: Hashable {
   case paragraph(AttributedString)
   case heading(Int, AttributedString)
   case code(lang: String, text: String, highlighted: AttributedString)
@@ -24,7 +24,7 @@ enum MDBlock {
   }
 }
 
-struct MDListItem {
+struct MDListItem: Hashable {
   var indent: Int
   var marker: String  // "•" or "1."
   var text: AttributedString
@@ -189,15 +189,15 @@ enum MarkdownParser {
       // GFM table: header row with '|' followed by separator row like | --- | --- |
       if i + 1 < lines.count, trimmed.contains("|"), isTableSeparator(lines[i + 1]) {
         flush()
-        let headers = splitTableRow(trimmed).map { inline($0) }
+        let headers = splitTableRow(trimmed).map(inline)
         i += 2
         var rows: [[AttributedString]] = []
         while i < lines.count {
           let rt = lines[i].trimmingCharacters(in: .whitespaces)
           guard !rt.isEmpty, rt.contains("|") else { break }
-          var cells = splitTableRow(rt).map { inline($0) }
+          var cells = splitTableRow(rt).prefix(headers.count).map(inline)
           while cells.count < headers.count { cells.append(AttributedString("")) }
-          rows.append(Array(cells.prefix(headers.count)))
+          rows.append(cells)
           i += 1
         }
         out.append(.table(headers: headers, rows: rows))
@@ -209,8 +209,8 @@ enum MarkdownParser {
         i += 1
         continue
       }
-      if trimmed.count >= 3, trimmed.allSatisfy({ $0 == "-" || $0 == "*" || $0 == "_" }),
-        Set(trimmed).count == 1
+      if let first = trimmed.first, first == "-" || first == "*" || first == "_",
+        trimmed.prefix(3).count == 3, trimmed.allSatisfy({ $0 == first })
       {
         flush()
         out.append(.rule)
@@ -261,13 +261,10 @@ enum MarkdownParser {
   }
 
   private static func isTableSeparator(_ line: String) -> Bool {
-    let t = line.trimmingCharacters(in: .whitespaces)
-    guard t.contains("-") && t.contains("|") else { return false }
-    let cells = splitTableRow(t)
-    guard !cells.isEmpty else { return false }
-    return cells.allSatisfy { cell in
-      let c = cell.trimmingCharacters(in: .whitespaces)
-      return !c.isEmpty && c.allSatisfy { $0 == "-" || $0 == ":" } && c.contains("-")
+    guard line.contains("|") else { return false }
+    let cells = splitTableRow(line)
+    return !cells.isEmpty && cells.allSatisfy { cell in
+      cell.contains("-") && cell.allSatisfy { $0 == "-" || $0 == ":" }
     }
   }
 
@@ -281,11 +278,8 @@ enum MarkdownParser {
   }
 
   private static func heading(_ t: String) -> (Int, String)? {
-    var n = 0
-    for c in t { if c == "#" { n += 1 } else { break } }
-    guard n >= 1, n <= 6, t.count > n, t[t.index(t.startIndex, offsetBy: n)] == " " else {
-      return nil
-    }
+    let n = t.prefix(7).prefix(while: { $0 == "#" }).count
+    guard (1...6).contains(n), t.dropFirst(n).first == " " else { return nil }
     return (n, String(t.dropFirst(n + 1)).trimmingCharacters(in: .whitespaces))
   }
 
@@ -307,13 +301,12 @@ enum MarkdownParser {
       }
       return MDListItem(indent: spaces / 2, marker: marker, text: inline(body))
     }
-    var digits = ""
-    for c in t { if c.isNumber { digits.append(c) } else { break } }
+    let digits = t.prefix(10).prefix(while: \.isNumber)
     if !digits.isEmpty, digits.count < 10 {
       let rest = t.dropFirst(digits.count)
       if rest.hasPrefix(". ") || rest.hasPrefix(") ") {
         return MDListItem(
-          indent: spaces / 2, marker: digits + ".", text: inline(String(rest.dropFirst(2))))
+          indent: spaces / 2, marker: String(digits) + ".", text: inline(String(rest.dropFirst(2))))
       }
     }
     return nil
@@ -380,7 +373,7 @@ struct MarkdownView: View, Equatable {
         ForEach(segments.indices, id: \.self) { i in
           switch segments[i] {
           case .prose(let run):
-            SelectableProse(blocks: run, contentKey: ProseSegment.key(run), messageText: messageID == nil ? nil : text)
+            SelectableProse(blocks: run, contentKey: run.hashValue, messageText: messageID == nil ? nil : text)
               .padding(.top, ProseSegment.leadingPadding(run))
           case .block(let block): MDBlockView(block: block)
           }
@@ -542,20 +535,7 @@ struct CodeBlockView: View {
           .font(Theme.mono(10.5, .medium))
           .foregroundStyle(Theme.textMuted)
         Spacer()
-        Button {
-          NSPasteboard.copyText(code)
-          copied = true
-          DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-        } label: {
-          HStack(spacing: 4) {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-              .font(.system(size: 10))
-            Text(copied ? "Copied" : "Copy")
-              .font(Theme.ui(11))
-          }
-          .foregroundStyle(copied ? Theme.green : Theme.textMuted)
-        }
-        .buttonStyle(.plain)
+        MessageCopyButton(text: code, iconSize: 10, copied: $copied)
       }
       .padding(.horizontal, 12).padding(.vertical, 6)
       .background(Theme.panel)

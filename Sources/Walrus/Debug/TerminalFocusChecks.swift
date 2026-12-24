@@ -112,10 +112,7 @@ enum TerminalFocusChecks {
       if drag { steps.append((.leftMouseDragged, NSPoint(x: p.x + 40, y: p.y))) }
       steps.append((.leftMouseUp, drag ? NSPoint(x: p.x + 40, y: p.y) : p))
       for (type, at) in steps {
-        if let e = NSEvent.mouseEvent(
-          with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
-        {
+        if let e = Snapshots.mouse(type, at: at, in: window, pressure: 1) {
           NSApp.postEvent(e, atStart: false)
         }
       }

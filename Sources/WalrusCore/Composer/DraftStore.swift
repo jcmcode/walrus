@@ -506,16 +506,6 @@ package final class DraftStore: @unchecked Sendable {
   /// first. Only if returned prompts alone are too large does the largest of those threads
   /// lose its protection: its draft is then cut like any other and its receipts left out,
   /// so it is never acknowledged (the session host keeps the text).
-  package static func fileContents(_ drafts: [UUID: String], returned: [String], returnedThreads: [String: UUID],
-    uncapped: Set<UUID>, trays: [UUID: [Attachment]], limit: Int = maxFileBytes) -> (data: Data, receipts: Set<String>) {
-    var extras = Extras()
-    extras.returned = returned
-    extras.returnedThreads = returnedThreads
-    extras.uncapped = uncapped
-    extras.trays = trays
-    return fileContents(drafts, extras, limit: limit)
-  }
-
   private static func fileContents(_ drafts: [UUID: String], _ extras: Extras, limit: Int) -> (data: Data, receipts: Set<String>) {
     var drafts = drafts, trays = extras.trays
     var protected = extras.protected

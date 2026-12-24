@@ -37,7 +37,7 @@ struct FilesPanel: View {
   @State private var searchResults = FileSearch.Results()
   @State private var contentResults: ContentSearch.Results
   /// The content match last opened, marked in the list.
-  @State private var opened: LineJump?
+  @State private var opened: (path: String, line: Int)?
   @FocusState private var searchFocused: Bool
   @State private var prompt: FilePrompt?
   @State private var promptText = ""
@@ -184,7 +184,7 @@ struct FilesPanel: View {
             results: contentResults.results(for: request),
             isSelected: { selected == $0.path && opened?.path == $0.path && opened?.line == $0.line },
             onSelect: {
-              opened = LineJump(path: $0.path, line: $0.line)
+              opened = ($0.path, $0.line)
               open($0.path, line: $0.line)
             }
           )

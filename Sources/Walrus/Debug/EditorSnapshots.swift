@@ -31,27 +31,24 @@ enum EditorSnapshots: SnapshotArea {
     """
 
   static func render(_ r: Snapshots.Renderer) {
-    let tmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-      .appendingPathComponent("walrus-editor-\(UUID().uuidString)")
-    let checkout = tmp.appendingPathComponent("app")
-    let source = checkout.appendingPathComponent("Sources/Measure.swift")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    do {
-      try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try committed.write(to: source, atomically: true, encoding: .utf8)
-      try "{\n  \"name\": \"app\"\n}\n".write(
-        to: checkout.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
-      for args in [["init", "-q"], ["add", "."], ["-c", "user.name=T", "-c", "user.email=t@example.com",
-        "-c", "commit.gpgSign=false", "commit", "-qm", "one"]]
-      {
-        guard Shell.run(["git", "-C", checkout.path] + args).ok else { Snapshots.fail("editor: git \(args)") }
-      }
-      try committed.replacingOccurrences(of: "    var best = 0\n", with: "    var best = 0  // columns\n    var seen = 0\n")
-        .replacingOccurrences(of: "// One per window.\n", with: "")
-        .write(to: source, atomically: true, encoding: .utf8)
-      try run(r, tmp: tmp, checkout: checkout, source: source)
-      print("editor: ok")
-    } catch { Snapshots.fail("editor: \(error)") }
+    Snapshots.withDirectory("editor") { tmp in
+      let checkout = tmp.appendingPathComponent("app")
+      let source = checkout.appendingPathComponent("Sources/Measure.swift")
+      do {
+        try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try committed.write(to: source, atomically: true, encoding: .utf8)
+        try "{\n  \"name\": \"app\"\n}\n".write(
+          to: checkout.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        for args in [["init", "-q"], ["add", "."], ["commit", "-qm", "one"]] {
+          try Snapshots.git(checkout.path, args)
+        }
+        try committed.replacingOccurrences(of: "    var best = 0\n", with: "    var best = 0  // columns\n    var seen = 0\n")
+          .replacingOccurrences(of: "// One per window.\n", with: "")
+          .write(to: source, atomically: true, encoding: .utf8)
+        try run(r, tmp: tmp, checkout: checkout, source: source)
+        print("editor: ok")
+      } catch { Snapshots.fail("editor: \(error)") }
+    }
   }
 
   private static func run(_ r: Snapshots.Renderer, tmp: URL, checkout: URL, source: URL) throws {
@@ -846,9 +843,8 @@ enum EditorSnapshots: SnapshotArea {
 
     // Dragging the chat's edge right makes the chat narrower, and the editor keeps its share.
     func mouse(_ type: NSEvent.EventType, _ x: CGFloat, y: CGFloat? = nil, clicks: Int = 1) {
-      guard let event = NSEvent.mouseEvent(
-        with: type, location: CGPoint(x: x, y: y ?? size.height / 2), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1) else { return }
+      guard let event = Snapshots.mouse(
+        type, at: CGPoint(x: x, y: y ?? size.height / 2), in: window, clickCount: clicks, pressure: 1) else { return }
       window.sendEvent(event)
     }
     let edge = editorWidth - PanelResizeHandle.width / 2
@@ -983,16 +979,12 @@ enum EditorSnapshots: SnapshotArea {
     }
     func rect(_ view: NSView) -> CGRect { view.convert(view.bounds, to: nil) }
     func mouse(_ type: NSEvent.EventType, _ at: CGPoint, clicks: Int = 1) {
-      guard let event = NSEvent.mouseEvent(
-        with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1) else { return }
+      guard let event = Snapshots.mouse(type, at: at, in: window, clickCount: clicks, pressure: 1) else { return }
       NSApp.sendEvent(event)  // through the app, whose monitors see where a click lands
     }
     func click(_ at: CGPoint) {
       // The text view tracks the mouse until it is let go, so that comes first in the queue.
-      if let up = NSEvent.mouseEvent(
-        with: .leftMouseUp, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0) { NSApp.postEvent(up, atStart: false) }
+      if let up = Snapshots.mouse(.leftMouseUp, at: at, in: window) { NSApp.postEvent(up, atStart: false) }
       mouse(.leftMouseDown, at)
     }
 
@@ -1455,7 +1447,7 @@ enum EditorSnapshots: SnapshotArea {
     try expect(settles { !changes.isOnScreen } && !changes.loaded && changes.status.files.isEmpty && changes.diff == nil,
       "away, only the message is kept")
     let head = Git.status(checkout.path)?.head
-    changes.commit(stageAllIfNone: true)
+    changes.commit()
     changes.stageAll()
     Snapshots.spin(0.3)
     try expect(!changes.committing && Git.status(checkout.path)?.head == head && !Git.changedFiles(checkout.path).contains { $0.area == .staged },
@@ -1694,9 +1686,7 @@ enum EditorSnapshots: SnapshotArea {
       let glyph = layout.glyphIndexForCharacter(at: name)
       let box = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
       func over(_ point: NSPoint) -> Int? {
-        NSEvent.mouseEvent(
-          with: .mouseMoved, location: tv.convert(point, to: nil), modifierFlags: [], timestamp: 0,
-          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0).flatMap(tv.hovered)
+        Snapshots.mouse(.mouseMoved, at: tv.convert(point, to: nil), in: window, clickCount: 0).flatMap(tv.hovered)
       }
       let origin = tv.textContainerOrigin
       try expect(over(NSPoint(x: box.midX + origin.x, y: box.midY + origin.y)) == name, "hover finds the name under the pointer")

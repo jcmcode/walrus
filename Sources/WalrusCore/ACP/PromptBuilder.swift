@@ -20,8 +20,10 @@ public enum PromptBuilder {
   /// Embedded text cap per file.
   public static let maxEmbeddedBytes = 200_000
 
+  /// `elsewhere`: the agent is on another device. It gets a file's name, not where it is on
+  /// this Mac, which is private and which it could mistake for a path of its own.
   public static func blocks(
-    text: String, attachments: [Attachment], caps: PromptCapabilities
+    text: String, attachments: [Attachment], caps: PromptCapabilities, elsewhere: Bool = false
   ) -> [JSON] {
     var out: [JSON] = []
     var notes: [String] = []
@@ -47,7 +49,7 @@ public enum PromptBuilder {
           out.append(
             ["type": "resource",
               "resource": [
-                "uri": .string(url.absoluteString), "mimeType": .string(a.mimeType ?? "text/plain"),
+                "uri": .string((elsewhere ? URL(fileURLWithPath: "/" + url.lastPathComponent) : url).absoluteString), "mimeType": .string(a.mimeType ?? "text/plain"),
                 "text": .string(text),
               ]])
         } else {
@@ -63,6 +65,12 @@ public enum PromptBuilder {
       first.append(["type": "text", "text": .string("Note: " + notes.joined(separator: "; "))])
     }
     return first + out
+  }
+
+  /// The attachments that `blocks` could only send as a link to the file. An agent on
+  /// another device can't follow one.
+  static func linkedNames(_ blocks: [JSON]) -> [String] {
+    blocks.filter { $0["type"]?.string == "resource_link" }.compactMap { $0["name"]?.string }
   }
 
   static func link(_ a: Attachment) -> JSON {
@@ -117,53 +125,4 @@ public enum PromptBuilder {
       ? Attachment(kind: .image, path: path, name: name, mimeType: mime(for: path))
       : Attachment(kind: .file, path: path, name: name)
   }
-}
-
-/// `@path` mentions in composer text.
-public enum Mentions {
-  /// The mention being typed at `cursor` (UTF-16 offset): `@` at a word start with no
-  /// whitespace between it and the cursor. `range` covers `@query`.
-  public static func active(in text: String, cursor: Int) -> (range: NSRange, query: String)? {
-    let ns = text as NSString
-    guard cursor >= 0, cursor <= ns.length else { return nil }
-    var i = cursor
-    while i > 0 {
-      let c = ns.character(at: i - 1)
-      if c == 0x40 {  // @
-        if i - 1 == 0 || isSpace(ns.character(at: i - 2)) {
-          let r = NSRange(location: i - 1, length: cursor - (i - 1))
-          return (r, ns.substring(with: NSRange(location: i, length: cursor - i)))
-        }
-        return nil
-      }
-      if isSpace(c) { return nil }
-      i -= 1
-    }
-    return nil
-  }
-
-  /// All `@token`s in the text (without the @), in order, de-duplicated.
-  public static func extract(_ text: String) -> [String] {
-    var out: [String] = []
-    for raw in text.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }) {
-      guard raw.hasPrefix("@"), raw.count > 1 else { continue }
-      var t = String(raw.dropFirst())
-      while let l = t.last, ",;:!?)]}\"'".contains(l) { t.removeLast() }
-      if !t.isEmpty, !out.contains(t) { out.append(t) }
-    }
-    return out
-  }
-
-  /// Mentions that resolve to existing regular files under `cwd`.
-  public static func resolve(_ text: String, cwd: String) -> [Attachment] {
-    extract(text).compactMap { rel in
-      let path = rel.hasPrefix("/") ? rel : (cwd as NSString).appendingPathComponent(rel)
-      var isDir: ObjCBool = false
-      guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue
-      else { return nil }
-      return PromptBuilder.attachment(path: path, name: rel)
-    }
-  }
-
-  private static func isSpace(_ c: unichar) -> Bool { c == 0x20 || c == 0x0A || c == 0x09 }
 }

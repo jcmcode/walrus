@@ -9,6 +9,9 @@ public protocol SubagentHost: AnyObject {
   func allThreads() -> [ThreadInfo]
   /// Project folders: like a thread's cwd, a checkout opened as a project must survive.
   func projectPaths() -> [String]
+  func subagentProjects() -> [Project]
+  /// Publish the anchor and the device path together so a session can never start in the copy.
+  func storeRemoteSubagent(_ thread: ThreadInfo) throws
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
     branch: String?, isWorktree: Bool, worktreePath: String?, worktreeBaseSHA: String?,
@@ -26,6 +29,10 @@ public protocol SubagentHost: AnyObject {
 }
 
 extension SubagentHost {
+  public func subagentProjects() -> [Project] { [] }
+  public func storeRemoteSubagent(_ thread: ThreadInfo) throws {
+    throw RemoteError(message: "This host doesn’t support device subagents.")
+  }
   public func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? { nil }
   public func reportWorktreeSetup(_ notice: WorktreeSetupNotice) {}
   public func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {}
@@ -106,6 +113,7 @@ public final class SubagentCoordinator {
   /// another removal, a `send_to_agent` or a delete of the thread could otherwise start
   /// in between and act on a checkout that is half gone.
   private var worktreeRemovals: [String: Set<UUID>] = [:]
+  private var removedRemoteWorktrees = Set<UUID>()
   private var removalWaiters: [CheckedContinuation<Void, Never>] = []
   /// Threads whose subagents `noteSessionCancelled` is stopping right now.
   private var cancelling: Set<UUID> = []
@@ -222,14 +230,14 @@ public final class SubagentCoordinator {
 
   /// The subagent tools: on in Settings, allowed for this agent, and below the nesting limit.
   public func offersSubagentTools(to thread: ThreadInfo, config: WalrusConfig) -> Bool {
-    guard !thread.isHidden, config.subagentsEnabled else { return false }
+    guard !thread.isHidden, !thread.isRemote, config.subagentsEnabled else { return false }
     if let spec = config.agent(thread.agent), !spec.canInvokeSubagents { return false }
     return (thread.subagentDepth ?? 0) < max(0, config.subagentMaxDepth)
   }
 
   /// The browser tools: on in Settings and something hosts the pages. Subagents at any depth get them.
   public func offersBrowser(to thread: ThreadInfo, config: WalrusConfig) -> Bool {
-    !thread.isHidden && config.browserEnabled && browser != nil
+    !thread.isHidden && !thread.isRemote && config.browserEnabled && browser != nil
   }
 
   /// A Ramble planner only proposes tasks: agent tools would let it start them itself, and it
@@ -241,7 +249,7 @@ public final class SubagentCoordinator {
   /// Pre-register persisted threads on app launch so live tmux Terminal UI sessions
   /// transparently reconnect and re-authenticate after a Walrus restart.
   public func registerExistingThreads(_ threads: [ThreadInfo]) {
-    for t in threads where !t.archived && !t.isHidden {
+    for t in threads where !t.archived && !t.isHidden && !t.isRemote {
       bridge.register(threadID: t.id, depth: t.subagentDepth ?? 0)
     }
   }
@@ -291,15 +299,15 @@ public final class SubagentCoordinator {
 
   private static func insertAfterFirstToken(_ insertion: String, in command: String) -> String {
     let trimmed = command.trimmingCharacters(in: .whitespaces)
-    guard !trimmed.isEmpty else { return command }
-    guard let space = trimmed.firstIndex(where: \.isWhitespace) else { return "\(trimmed) \(insertion)" }
-    return "\(trimmed[..<space]) \(insertion)\(trimmed[space...])"
+    return trimmed.isEmpty ? command : CommandLine.inserting(insertion, afterFirstWordOf: trimmed)
   }
 
   // MARK: - Session lifecycle notifications (forwarded from AppModel / host)
 
   /// Record what `session`'s agent advertises (wire to `ThreadSession.onOptionsChange`).
   public func noteOptions(from session: ThreadSession) {
+    // The catalog says what subagents get on this Mac; another device's CLI can differ.
+    guard !session.thread.isRemote else { return }
     let agent = session.thread.agent
     guard !session.models.isEmpty || !session.modes.isEmpty || !session.advertisedModes.isEmpty || !session.settings.isEmpty else {
       dropOptions(agent: agent)
@@ -541,7 +549,9 @@ public final class SubagentCoordinator {
 
   /// Whether `thread` works in a checkout a `finish_agent_worktree remove` is taking away.
   package func isRemovingWorktree(of thread: ThreadInfo) -> Bool {
-    worktreeRemovals.contains { path, ids in ids.contains(thread.id) || WorktreeRelease.uses(thread, root: path) }
+    worktreeRemovals.contains { path, ids in
+      ids.contains(thread.id) || (!thread.isRemote && path.hasPrefix("/") && WorktreeRelease.uses(thread, root: path))
+    }
   }
 
   private func endWorktreeRemoval(_ path: String) {
@@ -577,6 +587,7 @@ public final class SubagentCoordinator {
   }
 
   public func noteThreadDeleted(_ threadID: UUID) {
+    removedRemoteWorktrees.remove(threadID)
     WorktreeSetupRuns.cancel([threadID])
     pendingSpawns.removeValue(forKey: threadID)
     bridge.unregister(threadID: threadID)
@@ -607,6 +618,30 @@ public final class SubagentCoordinator {
     spec.canInvokeSubagents && caller.depth + 1 < config.subagentMaxDepth
   }
 
+  private struct Target: Equatable {
+    let device: RemoteDevice
+    let copy: RemoteCopy
+  }
+
+  private func targets(_ parent: ThreadInfo, host: any SubagentHost) -> [Target] {
+    guard host.config.remoteDevicesEnabled, !parent.isRemote,
+      let project = host.subagentProjects().first(where: { $0.id == parent.projectID }) else { return [] }
+    var copies = project.copies ?? []
+    if let location = project.remote { copies.append(RemoteCopy(id: project.id, location: location)) }
+    return copies.compactMap { copy in
+      host.config.devices.first { $0.id == copy.location.deviceID }.map { Target(device: $0, copy: copy) }
+    }
+  }
+
+  private func devices(_ parent: ThreadInfo, host: any SubagentHost) -> [JSON] {
+    guard host.config.subagentWorktreePolicy != .forbid else { return [] }
+    return targets(parent, host: host).map { target in
+      let agents = subagentChoices(host.config, on: target.device)
+      return ["id": .string(target.device.id.uuidString.lowercased()), "name": .string(target.device.displayName),
+        "agents": .array(agents.map { .string($0.id) })]
+    }
+  }
+
   private func bridgeMeta(for caller: SubagentCaller) -> JSON {
     guard let host else { return ["enabledAgents": [], "canSpawn": false] }
     let thread = host.threadInfo(for: caller.threadID)
@@ -621,18 +656,22 @@ public final class SubagentCoordinator {
         "defaultMode": modes.defaultMode,
       ]
     }
+    let devices = thread.map { self.devices($0, host: host) } ?? []
     let subagentTools = thread.map { offersSubagentTools(to: $0, config: host.config) } ?? false
-    return [
+    var meta: [String: JSON] = [
       "enabledAgents": .array(agents),
       "depth": .int(caller.depth),
       "maxDepth": .int(host.config.subagentMaxDepth),
-      "canSpawn": .bool(subagentTools && !agents.isEmpty),
+      "canSpawn": .bool(subagentTools && (!agents.isEmpty || devices.contains { $0["agents"]?.array?.isEmpty == false })),
       "worktreePolicy": .string(host.config.subagentWorktreePolicy.rawValue),
       "features": .array(BridgeFeatures.all.map { .string($0) }),
       // Which tool families `walrus-mcp` lists for this caller (an unknown thread gets neither).
       "subagentTools": .bool(subagentTools),
       "browser": .bool(thread.map { offersBrowser(to: $0, config: host.config) } ?? false),
     ]
+    // Left out rather than empty, so nothing about devices shows where there are none.
+    if !devices.isEmpty { meta["devices"] = .array(devices) }
+    return .object(meta)
   }
 
   private func dispatchTool(caller: SubagentCaller, tool: String, args: JSON) async -> JSON {
@@ -714,28 +753,35 @@ public final class SubagentCoordinator {
         }
         return .object(o)
       }
-    let children = host.childThreads(of: parent.id).map { summarizeChild($0, host: host) }
-    return [
+    let devices = devices(parent, host: host)
+    let children = host.childThreads(of: parent.id).map { JSON.object(summarizeChild($0, host: host)) }
+    var out: [String: JSON] = [
       "available_agents": .array(available),
       "can_spawn": .bool(
-        host.config.subagentsEnabled && caller.depth < host.config.subagentMaxDepth && !available.isEmpty),
+        host.config.subagentsEnabled && caller.depth < host.config.subagentMaxDepth
+          && (!available.isEmpty || devices.contains { $0["agents"]?.array?.isEmpty == false })),
       "depth": .int(caller.depth),
       "max_depth": .int(host.config.subagentMaxDepth),
       "worktree_policy": .string(host.config.subagentWorktreePolicy.rawValue),
       "subagents": .array(children),
     ]
+    if !devices.isEmpty { out["devices"] = .array(devices) }
+    return .object(out)
   }
 
   private func handleSpawnAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let rawAgent = try Self.requiredString(args, "agent")
     let prompt = try Self.requiredString(args, "prompt")
 
-    var (host, parent, spec) = try spawnContext(caller, agent: rawAgent)
+    let device = try Self.optionalArgument(args["device"], { $0.isEmpty ? nil : $0 },
+      invalid: { _ in "Expected a device ID or name." })
+    var (host, parent, spec, target) = try spawnContext(caller, agent: rawAgent, device: device)
 
     let cleanRole = Self.optionalString(args["role"])
     let title = cleanRole ?? ThreadSession.title(from: prompt)
     let model = Self.optionalString(args["model"])
-    let mode = try resolveCatalogMode(Self.optionalString(args["mode"]), agent: spec.id)
+    let requestedMode = Self.optionalString(args["mode"])
+    let mode = target == nil ? try resolveCatalogMode(requestedMode, agent: spec.id) : requestedMode
     let effort = Self.optionalString(args["effort"])
     let policy = host.config.subagentWorktreePolicy
     let requestedWorkspace = try Self.optionalArgument(
@@ -743,7 +789,10 @@ public final class SubagentCoordinator {
       invalid: { "Invalid workspace '\($0)'. Expected 'inherit' or 'worktree'." })
 
     let workspace: String
-    if let explicit = requestedWorkspace {
+    if target != nil {
+      guard requestedWorkspace != "inherit" else { throw CoordinatorError("Device tasks always use a new worktree.") }
+      workspace = "worktree"
+    } else if let explicit = requestedWorkspace {
       if (explicit == "inherit" && policy == .require) || (explicit == "worktree" && policy == .forbid) {
         throw CoordinatorError(
           "Walrus Settings › Subagents › Where subagents work is set to “\(policy == .require ? "Always a new worktree" : "Never a new worktree")”; workspace '\(explicit)' is not allowed."
@@ -758,7 +807,7 @@ public final class SubagentCoordinator {
         let parentCWD = parent.cwd
         let inRepo = await Task.detached { Git.isRepo(parentCWD) }.value
         // The parent, its settings or the request may have changed while git ran.
-        (host, parent, spec) = try spawnContext(caller, agent: spec.id)
+        (host, parent, spec, _) = try spawnContext(caller, agent: spec.id)
         guard !Task.isCancelled else { throw CoordinatorError("Subagent creation was cancelled.") }
         workspace = inRepo ? "worktree" : "inherit"
       }
@@ -791,6 +840,58 @@ public final class SubagentCoordinator {
       let parentCWD = parent.cwd
       let ticket = UUID()
       pendingSpawns[parent.id, default: []].insert(ticket)
+      if let target {
+        let support = stagingBaseDir.deletingLastPathComponent()
+        let created = await Task.detached {
+          Result {
+            let anchor = try RemoteAnchor.prepare(target.copy, in: support)
+            let wt = try RemoteGit.createWorktree(repo: parentCWD, copy: target.copy, device: target.device,
+              branch: slug, commit: requestedBase ?? "HEAD", changes: changesMode).get()
+            return (anchor, wt)
+          }
+        }.value
+        let reserved = pendingSpawns[parent.id]?.remove(ticket) != nil
+        if pendingSpawns[parent.id]?.isEmpty == true { pendingSpawns[parent.id] = nil }
+        let (anchor, wt) = try created.get()
+        let child: ThreadInfo
+        do {
+          let (current, source, agent, place) = try spawnContext(caller, agent: spec.id, device: device)
+          guard reserved, !Task.isCancelled, current === host, source.cwd == parentCWD,
+            source.projectID == parent.projectID, place == target else {
+            throw CoordinatorError("Subagent creation was cancelled or the device changed.")
+          }
+          var thread = ThreadInfo(projectID: source.projectID, agent: agent.id, title: title, cwd: anchor,
+            branch: wt.branch, isWorktree: false, worktreeBaseSHA: wt.baseSHA, worktreeBaselineSHA: wt.baselineSHA,
+            parentThreadID: source.id, subagentDepth: (source.subagentDepth ?? 0) + 1, subagentRole: cleanRole)
+          thread.remotePath = wt.path
+          thread.model = model
+          thread.mode = mode
+          thread.settings = effort.map { ["effort": $0] }
+          try host.storeRemoteSubagent(thread)
+          child = thread
+        } catch {
+          let cleanup = await Task.detached { RemoteGit.remove(wt, target.device, discardUnused: true) }.value
+          if case .failure(let e) = cleanup { throw CoordinatorError("\(errorText(error)) \(e.message)") }
+          throw error
+        }
+        let session = host.sessionForSubagent(child)
+        session.send(prompt)
+        // A stale device check can advertise a CLI that's gone. Cover background starts
+        // too, but never discard a checkout after the agent has received a session.
+        let startup = Task {
+          await session.waitForConnection()
+          guard session.status == .error, session.thread.acpSessionID == nil,
+            host.existingSession(child.id) === session else { return }
+          _ = try await removeDeviceWorktree(wt, device: target.device, child: child, host: host, unused: true)
+        }
+        guard wait else { return .object(summarizeChild(child, host: host, includeOutput: false)) }
+        let summary = await waitAndSummarize(child, host: host, timeout: timeout)
+        if session.status == .error, session.thread.acpSessionID == nil {
+          try await startup.value
+          return .object(summarizeChild(child, host: host))
+        }
+        return summary
+      }
       let created: Result<SubagentWorktreeResult, GitError> = await Task.detached {
         Git.createSubagentWorktree(
           parentCWD: parentCWD, branch: slug, root: worktreeRoot,
@@ -803,7 +904,7 @@ public final class SubagentCoordinator {
       switch created {
       case .success(let wt):
         do {
-          (host, parent, spec) = try spawnContext(caller, agent: spec.id)
+          (host, parent, spec, _) = try spawnContext(caller, agent: spec.id)
           guard reserved, !Task.isCancelled else { throw CoordinatorError("Subagent creation was cancelled.") }
         } catch {
           let handle = wt.newWorktree
@@ -836,19 +937,16 @@ public final class SubagentCoordinator {
         // Tracked, so deleting the child stops it; its result is read, so no status file is left.
         WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: name) { [weak self] update in
           NSLog("walrus: worktree setup for subagent %@: %@", name, update.lines.joined(separator: " | "))
-          await self?.reportWorktreeSetup(child, update)
+          await self?.host?.reportWorktreeSetup(
+            WorktreeSetupNotice(thread: child, lines: update.lines, isFailure: update.isFailure))
         }
       }
     }
     let session = host.sessionForSubagent(child)
     session.send(prompt)
 
-    guard wait else { return summarizeChild(child, host: host, includeOutput: false) }
+    guard wait else { return .object(summarizeChild(child, host: host, includeOutput: false)) }
     return await waitAndSummarize(child, host: host, timeout: timeout)
-  }
-
-  private func reportWorktreeSetup(_ child: ThreadInfo, _ update: WorktreeSetupRuns.Update) {
-    host?.reportWorktreeSetup(WorktreeSetupNotice(thread: child, lines: update.lines, isFailure: update.isFailure))
   }
 
   private func handleSendToAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
@@ -866,7 +964,10 @@ public final class SubagentCoordinator {
     }
     // After finish_agent_worktree remove the thread still points into the deleted
     // checkout; the agent would fail to start there with a less useful error.
-    if child.isWorktree, !FileManager.default.fileExists(atPath: child.effectiveWorktreePath) {
+    if child.isRemote {
+      guard !removedRemoteWorktrees.contains(child.id) else { throw CoordinatorError("The device worktree was removed.") }
+      _ = try deviceWorktree(child, host: host)
+    } else if child.isWorktree, !FileManager.default.fileExists(atPath: child.effectiveWorktreePath) {
       throw CoordinatorError(
         "Subagent '\(childIDStr)' can't continue: its worktree at '\(child.effectiveWorktreePath)' was removed. "
           + (child.branch.map { "Its branch '\($0)' still exists; spawn a new subagent with base: \"\($0)\" to continue that work" }
@@ -876,7 +977,7 @@ public final class SubagentCoordinator {
     // A subagent that inherited its parent's folder loses it when the parent's worktree is
     // removed (or that subdirectory is deleted). Queued, the message would wait on a start
     // that can only fail.
-    if let missing = child.missingFolderMessage {
+    if !child.isRemote, let missing = child.missingFolderMessage {
       throw CoordinatorError(
         "Subagent '\(childIDStr)' can't continue: \(missing) "
           + (child.isWorktree
@@ -893,7 +994,7 @@ public final class SubagentCoordinator {
     session.send(message)
 
     guard wait else {
-      return summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
+      return .object(summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false))
     }
     return await waitAndSummarize(child, host: host, timeout: timeout)
   }
@@ -902,12 +1003,11 @@ public final class SubagentCoordinator {
   private func waitAndSummarize(_ child: ThreadInfo, host: any SubagentHost, timeout: Double) async -> JSON {
     let timedOut = await waitUntilDone(threadIDs: [child.id], mode: .all, timeout: timeout)
     var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: true)
-    if timedOut, case .object(var o) = out {
-      o["timed_out"] = true
-      o["note"] = "Subagent is still running. Call wait_agents or agent_status to check back."
-      out = .object(o)
+    if timedOut {
+      out["timed_out"] = true
+      out["note"] = "Subagent is still running. Call wait_agents or agent_status to check back."
     }
-    return out
+    return .object(out)
   }
 
   private func handleWaitAgents(caller: SubagentCaller, args: JSON) async throws -> JSON {
@@ -927,7 +1027,7 @@ public final class SubagentCoordinator {
     let timedOut = await waitUntilDone(
       threadIDs: Set(targets.map(\.id)), mode: mode, timeout: clampedTimeout(args["timeout_seconds"]))
     let results = targets.map { t in
-      summarizeChild(host.threadInfo(for: t.id) ?? t, host: host, includeOutput: true)
+      JSON.object(summarizeChild(host.threadInfo(for: t.id) ?? t, host: host, includeOutput: true))
     }
     return ["subagents": .array(results), "timed_out": .bool(timedOut)]
   }
@@ -937,22 +1037,21 @@ public final class SubagentCoordinator {
     if let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty {
       let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
       var out = summarizeChild(child, host: host, includeOutput: true)
-      if let s = host.existingSession(child.id), s.isConnected, case .object(var o) = out {
-        var avail: [String: JSON] = [:]
-        Self.describeOptions(into: &avail, models: s.models, modes: s.modes, effort: s.effortSetting)
-        if !avail.isEmpty { o["available"] = .object(avail) }
-        out = .object(o)
+      if let s = host.existingSession(child.id), s.isConnected {
+        // Ids, the values the tools accept.
+        let offered = ["models": s.models, "modes": s.modes, "efforts": s.effortSetting?.choices ?? []]
+          .filter { !$0.value.isEmpty }
+        if !offered.isEmpty { out["available"] = .object(offered.mapValues { .array($0.map { .string($0.id) }) }) }
       }
-      return out
+      return .object(out)
     }
-    let all = host.childThreads(of: parent.id).map { summarizeChild($0, host: host, includeOutput: false) }
+    let all = host.childThreads(of: parent.id).map { JSON.object(summarizeChild($0, host: host, includeOutput: false)) }
     return ["subagents": .array(all)]
   }
 
   private func handleCancelAgent(caller: SubagentCaller, args: JSON) throws -> JSON {
     let (host, parent) = try requireParent(caller)
-    let idRaw = try requireChildID(args)
-    let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
+    let child = try resolveOwnedChild(requireChildID(args), parentID: parent.id, host: host)
     let session = host.existingSession(child.id)
     if let session, args["shutdown"]?.bool != true {
       session.cancel()
@@ -964,17 +1063,13 @@ public final class SubagentCoordinator {
     }
     var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
     // Agents below may take a moment to stop; don't advise waiting for what was just cancelled.
-    if case .object(var o) = out {
-      o["note"] = nil
-      out = .object(o)
-    }
-    return out
+    out["note"] = nil
+    return .object(out)
   }
 
   private func handleSetAgentOptions(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
-    let idRaw = try requireChildID(args)
-    let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
+    let child = try resolveOwnedChild(requireChildID(args), parentID: parent.id, host: host)
     let model = Self.optionalString(args["model"])
     let effort = Self.optionalString(args["effort"])
     let requestedMode = Self.optionalString(args["mode"])
@@ -984,7 +1079,8 @@ public final class SubagentCoordinator {
     let session = host.sessionForSubagent(child)
     await session.waitForConnection()
     // Connected sessions validate against their own live options in applyRequestedOptions.
-    let mode = session.isConnected ? requestedMode : try resolveCatalogMode(requestedMode, agent: child.agent)
+    let mode = session.isConnected || child.isRemote
+      ? requestedMode : try resolveCatalogMode(requestedMode, agent: child.agent)
     if let mode {
       // A turn running in a restrictive mode would get its remaining permission
       // prompts auto-approved the moment the mode turns permissive.
@@ -1008,11 +1104,68 @@ public final class SubagentCoordinator {
     var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
     let note = session.isBusy ? "Applied; the turn already running may keep its previous settings."
       : session.isConnected ? nil : "Saved; applied and validated when the subagent next runs."
-    if let note, case .object(var o) = out {
-      o["note"] = .string(note)
-      out = .object(o)
+    if let note { out["note"] = .string(note) }
+    return .object(out)
+  }
+
+  private func deviceWorktree(_ child: ThreadInfo, host: any SubagentHost) throws
+    -> (RemoteGit.Worktree, RemoteDevice) {
+    let project = host.subagentProjects().first { $0.id == child.projectID }
+    let route = SessionRoute.resolve(child, project: project, config: host.config)
+    if case .unavailable(let problem) = route { throw CoordinatorError(problem) }
+    guard case .remote(let device, let path) = route, path == child.remotePath,
+      let copy = project?.copies?.first(where: { $0.id == RemoteAnchor.id(of: child.cwd) }),
+      let branch = child.branch, let base = child.worktreeBaseSHA, let start = child.worktreeBaselineSHA
+    else { throw CoordinatorError("Walrus can’t identify this subagent’s device worktree.") }
+    return (RemoteGit.Worktree(copy: copy, path: path, branch: branch, baseSHA: base, baselineSHA: start), device)
+  }
+
+  /// A turn on the device that nobody has asked to end. Cleanup there makes sure of the agent
+  /// itself (`RemoteGit.removeWorktree`).
+  private func isWorkingThere(_ child: ThreadInfo) -> Bool {
+    child.remoteTurn == true && host?.existingSession(child.id)?.endRequested != true
+  }
+
+  private func removeDeviceWorktree(_ wt: RemoteGit.Worktree, device: RemoteDevice, child: ThreadInfo,
+    host: any SubagentHost, unused: Bool = false) async throws -> JSON {
+    let key = "remote/\(device.id)/\(wt.path)"
+    guard worktreeRemovals[key] == nil, isSettled(child.id), !isWorkingThere(child) else {
+      throw CoordinatorError("The device worktree is busy. Wait for the subagent before removing it.")
     }
-    return out
+    worktreeRemovals[key] = [child.id]
+    defer { endWorktreeRemoval(key) }
+    // Whether it really ended is for the device to say, below.
+    await host.existingSession(child.id)?.shutdownAndWait()
+    guard let current = host.threadInfo(for: child.id), current.cwd == child.cwd, current.remotePath == wt.path,
+      current.branch == wt.branch, isSettled(child.id), !isWorkingThere(current),
+      host.existingSession(child.id)?.isConnected != true,
+      try deviceWorktree(current, host: host).1 == device else {
+      throw CoordinatorError("The device or subagent changed while stopping. The worktree was kept.")
+    }
+    // Two entries in Settings can be one machine.
+    let same = Set(host.config.devices.filter { $0.isSameMachine(as: device) }.map(\.id) + [device.id])
+    func uses(_ path: String) -> Bool { path == wt.path || path.hasPrefix(wt.path + "/") }
+    let projects = host.subagentProjects()
+    for project in projects {
+      let places = (project.copies ?? []).map(\.location) + [project.remote].compactMap { $0 }
+      if places.contains(where: { same.contains($0.deviceID) && uses($0.path) }) {
+        throw CoordinatorError("Another project uses this device worktree.")
+      }
+    }
+    for other in host.allThreads() where other.id != child.id && other.isRemote {
+      let project = projects.first { $0.id == other.projectID }
+      if let place = project?.location(ofAnchor: other.cwd), same.contains(place.deviceID),
+        uses(other.remotePath ?? place.path) { throw CoordinatorError("Another thread uses this device worktree.") }
+    }
+    let saved = try await Task.detached { RemoteGit.remove(wt, device, discardUnused: unused, endingAgentsOf: [child.id]) }.value.get()
+    removedRemoteWorktrees.insert(child.id)
+    if unused { return .null }
+    var out: [String: JSON] = [
+      "subagent_id": .string(child.id.uuidString.lowercased()), "action": "remove", "removed": true,
+      "branch_kept": true, "branch": .string(wt.branch), "worktree_path": .string(wt.path),
+    ]
+    if let saved { out["saved_uncommitted_branch"] = .string(saved) }
+    return .object(out)
   }
 
   private func handleFinishAgentWorktree(caller: SubagentCaller, args: JSON) async throws -> JSON {
@@ -1029,19 +1182,23 @@ public final class SubagentCoordinator {
 
     let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
     let childIDStr = child.id.uuidString.lowercased()
-    guard child.isWorktree else {
+    let remote = child.isRemote ? try deviceWorktree(child, host: host) : nil
+    guard remote != nil || child.isWorktree else {
       throw CoordinatorError(
         "Subagent '\(childIDStr)' was not spawned in its own git worktree (workspace was 'inherit').")
     }
 
-    let wtRoot = child.effectiveWorktreePath
+    let wtRoot = child.isRemote ? nil : child.effectiveWorktreePath
     let parentCWD = parent.cwd
 
     switch action {
     case .inspect:
-      let result = await Task.detached {
-        Git.inspectWorktree(
-          worktreePath: wtRoot, branch: child.branch, baseSHA: child.worktreeBaseSHA,
+      let result: Result<WorktreeInspection, GitError> = await Task.detached {
+        if let (wt, device) = remote {
+          return RemoteGit.status(of: wt, on: device).mapError { GitError($0.message) }
+        }
+        return Git.inspectWorktree(
+          worktreePath: child.effectiveWorktreePath, branch: child.branch, baseSHA: child.worktreeBaseSHA,
           baselineSHA: child.worktreeBaselineSHA, parentCWD: parentCWD)
       }.value
       switch result {
@@ -1090,15 +1247,30 @@ public final class SubagentCoordinator {
           "Subagent '\(childIDStr)' is still running. Wait for it with wait_agents or cancel it before merging."
         )
       }
-      let branch = child.branch ?? Git.currentBranch(wtRoot)
+      var fetched: String?
+      if let (wt, device) = remote {
+        guard !isRemovingWorktree(of: child), !isWorkingThere(child) else {
+          throw CoordinatorError("The device worktree is busy.")
+        }
+        fetched = try await Task.detached {
+          RemoteGit.fetch(branch: wt.branch, from: device, copy: wt.copy, into: parentCWD, requiringClean: wt)
+        }.value.get()
+        guard isSettled(child.id), !isRemovingWorktree(of: child), !removedRemoteWorktrees.contains(child.id),
+          host.threadInfo(for: parent.id)?.cwd == parentCWD, let current = host.threadInfo(for: child.id),
+          !isWorkingThere(current), current.remotePath == wt.path, current.branch == wt.branch,
+          try deviceWorktree(current, host: host).1 == device else {
+          throw CoordinatorError("The caller or device subagent changed during fetch. Inspect again before merging.")
+        }
+      }
+      let branch = child.branch ?? wtRoot.flatMap(Git.currentBranch)
       guard let branch, !branch.isEmpty else {
         throw CoordinatorError(
           "Subagent '\(childIDStr)' has no branch to merge (worktree may be on a detached HEAD).")
       }
-      let result = await Task.detached {
+      let result = await Task.detached { [fetched] in
         Git.mergeWorktreeBranch(
           intoParentCWD: parentCWD, branch: branch,
-          childWorktreePath: wtRoot, subagentID: childIDStr)
+          childWorktreePath: wtRoot, subagentID: childIDStr, expectedHead: fetched)
       }.value
       switch result {
       case .failure(let err):
@@ -1143,6 +1315,10 @@ public final class SubagentCoordinator {
       }
 
     case .remove:
+      if let (wt, device) = remote {
+        return try await removeDeviceWorktree(wt, device: device, child: child, host: host)
+      }
+      guard let wtRoot else { throw CoordinatorError("Missing local worktree path.") }
       let canonicalWT = Git.canonicalPath(wtRoot)
       // One removal per checkout. Its thread is also refused `send_to_agent` meanwhile, and a
       // delete of it waits (`waitForWorktreeRemovals`).
@@ -1155,7 +1331,7 @@ public final class SubagentCoordinator {
         guard isSettled(child.id) else {
           return "Subagent '\(childIDStr)' is still running. Wait for it with wait_agents or cancel it before removing its worktree."
         }
-        if let other = host.allThreads().first(where: { $0.id != child.id && WorktreeRelease.uses($0, root: wtRoot) }) {
+        if let other = host.allThreads().first(where: { !$0.isRemote && $0.id != child.id && WorktreeRelease.uses($0, root: wtRoot) }) {
           let state = other.archived ? "an archived thread" : "another thread"
           return "Cannot remove worktree '\(wtRoot)': \(state) ('\(other.title)', id \(other.id.uuidString.lowercased())) uses this checkout."
         }
@@ -1301,8 +1477,8 @@ public final class SubagentCoordinator {
 
   /// The main actor can serve other bridge calls and lifecycle changes during checkout.
   /// Validate this context both at admission and immediately before registering the child.
-  private func spawnContext(_ caller: SubagentCaller, agent rawAgent: String) throws
-    -> (any SubagentHost, ThreadInfo, AgentSpec)
+  private func spawnContext(_ caller: SubagentCaller, agent rawAgent: String, device: String? = nil) throws
+    -> (any SubagentHost, ThreadInfo, AgentSpec, Target?)
   {
     let (host, parent) = try requireParent(caller)
     try requireActiveLineage(parent, host: host)
@@ -1316,8 +1492,26 @@ public final class SubagentCoordinator {
     if let spec = host.config.agent(parent.agent), !spec.canInvokeSubagents {
       throw CoordinatorError("\(spec.name) isn't allowed to launch subagents (Walrus Settings → Subagents).")
     }
-    guard let spec = resolveAgentSpec(rawAgent, in: host.config) else {
-      let known = subagentChoices(host.config).map(\.id).joined(separator: ", ")
+    var target: Target?
+    if let device {
+      let matches = targets(parent, host: host).filter {
+        if let id = UUID(uuidString: device) { return $0.device.id == id }
+        return $0.device.displayName.caseInsensitiveCompare(device) == .orderedSame
+      }
+      guard matches.count == 1 else {
+        throw CoordinatorError("Device '\(device)' is unavailable or ambiguous. Use a device ID from list_agents.")
+      }
+      guard host.config.subagentWorktreePolicy != .forbid else {
+        throw CoordinatorError("Device tasks need a new worktree, which Walrus Settings forbids.")
+      }
+      target = matches[0]
+    }
+    let choices = subagentChoices(host.config, on: target?.device)
+    guard let spec = resolveAgentSpec(rawAgent, in: choices) else {
+      let known = choices.map(\.id).joined(separator: ", ")
+      if let target {
+        throw CoordinatorError("Agent '\(rawAgent)' isn’t available on \(target.device.displayName). Check the device and use list_agents.")
+      }
       throw CoordinatorError(
         known.isEmpty
           ? "No agents are currently allowed as subagents in Walrus Settings."
@@ -1330,7 +1524,7 @@ public final class SubagentCoordinator {
       throw CoordinatorError(
         "Too many concurrent subagents (\(count)/\(maxConcurrentPerParent)). Wait for or cancel one first.")
     }
-    return (host, parent, spec)
+    return (host, parent, spec, target)
   }
 
   /// Neither the thread nor any ancestor is archived (or gone).
@@ -1363,6 +1557,7 @@ public final class SubagentCoordinator {
     guard let parent = host.threadInfo(for: caller.threadID) else {
       throw CoordinatorError("Calling thread no longer exists.")
     }
+    guard !parent.isRemote else { throw CoordinatorError("Device sessions can’t use Walrus tools.") }
     // Planners never get the MCP server; refuse them too in case a token outlived that.
     guard !parent.isHidden else {
       throw CoordinatorError("Ramble planners can't use Walrus agent tools; propose tasks in your plan instead.")
@@ -1372,8 +1567,11 @@ public final class SubagentCoordinator {
 
   /// Agents other agents may launch: on, allowed as subagents, and installed, so
   /// built-ins the user doesn't have are never offered.
-  private func subagentChoices(_ config: WalrusConfig) -> [AgentSpec] {
-    config.availableAgents(installed: installedNow).filter(\.allowAsSubagent)
+  private func subagentChoices(_ config: WalrusConfig, on device: RemoteDevice? = nil) -> [AgentSpec] {
+    config.availableAgents { spec in
+      if let device { return device.agents?.contains(spec.id) == true }
+      return installedNow(spec)
+    }.filter(\.allowAsSubagent)
   }
 
   /// PATH lookups are cheap but tool calls can come in bursts; reuse answers briefly.
@@ -1385,8 +1583,7 @@ public final class SubagentCoordinator {
     return ok
   }
 
-  private func resolveAgentSpec(_ raw: String, in config: WalrusConfig) -> AgentSpec? {
-    let allowed = subagentChoices(config)
+  private func resolveAgentSpec(_ raw: String, in allowed: [AgentSpec]) -> AgentSpec? {
     let q = raw.lowercased()
     if let exact = allowed.first(where: { $0.id.lowercased() == q }) { return exact }
     if let byName = allowed.first(where: { $0.name.lowercased() == q }) { return byName }
@@ -1398,10 +1595,12 @@ public final class SubagentCoordinator {
     let needle = idRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if let uuid = UUID(uuidString: needle), let hit = children.first(where: { $0.id == uuid }) { return hit }
     let prefixHits = children.filter { $0.id.uuidString.lowercased().hasPrefix(needle) }
-    if prefixHits.count == 1 { return prefixHits[0] }
+    // A blank prefix matches every id, so it would name an only subagent.
+    if !needle.isEmpty, prefixHits.count == 1 { return prefixHits[0] }
     throw CoordinatorError("No subagent found matching '\(idRaw)' for this thread.")
   }
 
+  /// As the caller wrote it, for errors; `resolveOwnedChild` trims it.
   private func requireChildID(_ args: JSON) throws -> String {
     guard let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty else {
       throw CoordinatorError("Missing required parameter 'subagent_id'.")
@@ -1455,16 +1654,6 @@ public final class SubagentCoordinator {
     return id
   }
 
-  /// Offered models / modes / effort levels, as ids (the values the tools accept).
-  private static func describeOptions(
-    into o: inout [String: JSON], models: [SessionChoice], modes: [SessionChoice],
-    effort: SessionSetting?
-  ) {
-    if !models.isEmpty { o["models"] = .array(models.map { .string($0.id) }) }
-    if !modes.isEmpty { o["modes"] = .array(modes.map { .string($0.id) }) }
-    if let effort, !effort.choices.isEmpty { o["efforts"] = .array(effort.choices.map { .string($0.id) }) }
-  }
-
   private func clampedTimeout(_ j: JSON?) -> Double {
     let raw = j?.double ?? j?.int.map(Double.init) ?? defaultTimeoutSeconds
     return min(max(raw, 1), 1800)
@@ -1488,7 +1677,7 @@ public final class SubagentCoordinator {
       .filter { $0.id != threadID && !isSettled($0.id) }.count
   }
 
-  private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true) -> JSON {
+  private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true) -> [String: JSON] {
     let session = host.existingSession(thread.id)
     let state = Self.stateName(session)
 
@@ -1502,22 +1691,28 @@ public final class SubagentCoordinator {
       "agent": .string(thread.agent),
       "title": .string(thread.title),
       "status": .string(state),
-      "cwd": .string(thread.cwd),
+      "cwd": thread.isRemote ? thread.remotePath.map(JSON.string) ?? .null : .string(thread.cwd),
       "turns": .int(items.filter { $0.kind == .user }.count),
       "tool_calls": .int(lastTurnItems.filter { $0.kind == .tool }.count),
       "recent_tools": .array(recentTools.map { .string($0) }),
     ]
     if let role = thread.subagentRole { obj["role"] = .string(role) }
     if let branch = thread.branch { obj["branch"] = .string(branch) }
-    if thread.isWorktree {
+    if thread.isRemote {
+      if let place = host.subagentProjects().first(where: { $0.id == thread.projectID })?.location(ofAnchor: thread.cwd) {
+        obj["device"] = .string(place.deviceID.uuidString.lowercased())
+      }
+      if removedRemoteWorktrees.contains(thread.id) { obj["worktree_removed"] = true }
+    }
+    if thread.isWorktree || thread.isRemote {
       obj["is_worktree"] = true
-      obj["worktree_path"] = .string(thread.effectiveWorktreePath)
+      obj["worktree_path"] = thread.isRemote ? obj["cwd"] : .string(thread.effectiveWorktreePath)
       if let baseSHA = thread.worktreeBaseSHA { obj["base_sha"] = .string(baseSHA) }
       if let baselineSHA = thread.worktreeBaselineSHA { obj["baseline_sha"] = .string(baselineSHA) }
       if let baseSHA = thread.worktreeBaseSHA, let baselineSHA = thread.worktreeBaselineSHA, baseSHA != baselineSHA {
         obj["changes_carried"] = true
       }
-      if !FileManager.default.fileExists(atPath: thread.effectiveWorktreePath) { obj["worktree_removed"] = true }
+      if !thread.isRemote && !FileManager.default.fileExists(atPath: thread.effectiveWorktreePath) { obj["worktree_removed"] = true }
     } else if thread.missingFolderMessage != nil {
       // An inherited folder goes with its parent's worktree: it can't run until that comes back.
       obj["worktree_removed"] = true
@@ -1533,7 +1728,7 @@ public final class SubagentCoordinator {
     // Live value when connected; otherwise the saved request, stored under
     // "effort" until the agent's own option id is known.
     let live = session?.isConnected == true ? session?.effortSetting : nil
-    let effortID = session?.effortSetting?.id ?? catalog[thread.agent]?.effortID
+    let effortID = session?.effortSetting?.id ?? (thread.isRemote ? nil : catalog[thread.agent]?.effortID)
     if let effort = live?.current ?? thread.settings?["effort"] ?? effortID.flatMap({ thread.settings?[$0] }) {
       obj["effort"] = .string(effort)
     }
@@ -1561,7 +1756,7 @@ public final class SubagentCoordinator {
     } else if !reply.isEmpty {
       obj["last_output_preview"] = .string(reply.count > 240 ? String(reply.prefix(237)) + "..." : reply)
     }
-    return .object(obj)
+    return obj
   }
 
   /// Items emitted during the latest turn (after the most recent user message).
@@ -1580,12 +1775,7 @@ public final class SubagentCoordinator {
   }
 
   private static func branchSlug(agent: String, role: String) -> String {
-    let cleaned = role.lowercased().map { ch -> Character in
-      (ch.isASCII && (ch.isLetter || ch.isNumber)) ? ch : "-"
-    }
-    let collapsed = String(cleaned).split(separator: "-").prefix(4).joined(separator: "-")
     let suffix = String(UUID().uuidString.prefix(6)).lowercased()
-    let base = collapsed.isEmpty ? "task" : collapsed
-    return "\(Git.subagentBranchPrefix)\(agent)-\(base)-\(suffix)"
+    return "\(Git.subagentBranchPrefix)\(agent)-\(RambleScheduler.slug(role, words: 4))-\(suffix)"
   }
 }

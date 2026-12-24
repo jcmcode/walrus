@@ -134,17 +134,11 @@ extension Git {
   /// that slips in after the last check can't make it land anywhere else. The checkout's
   /// index and files are brought along first, refusing rather than overwriting, and undone
   /// file by file if that fails partway; `base` moves last.
-  public static func mergeIntoBase(
-    mainRepo: String, branch: String, base: String, tip confirmed: String? = nil, baseTip confirmedBase: String? = nil
-  ) -> Result<String, MergeFailure> {
-    mergeIntoBase(mainRepo: mainRepo, branch: branch, base: base, tip: confirmed, baseTip: confirmedBase, stage: { _ in })
-  }
-
-  /// `mergeIntoBase`, calling `stage` at each step after the merge commit exists.
+  /// `stage` is called at each step after the merge commit exists.
   package static func mergeIntoBase(
-    mainRepo: String, branch: String, base: String, tip confirmed: String?, baseTip confirmedBase: String?,
+    mainRepo: String, branch: String, base: String, tip confirmed: String? = nil, baseTip confirmedBase: String? = nil,
     linkFile: (String, String) -> Bool = { linkat(AT_FDCWD, $0, AT_FDCWD, $1, 0) == 0 },
-    stage: (MergeStage) -> Void
+    stage: (MergeStage) -> Void = { _ in }
   ) -> Result<String, MergeFailure> {
     guard let gitDir = absoluteGitDir(mainRepo) else { return refuse("The main checkout isn't a Git repository.") }
     // Without the lock two merges could interleave their checks and their cleanup, so a
@@ -1113,7 +1107,6 @@ extension Git {
       return .failure(GitError("Check out a commit before removing the worktree."))
     }
 
-    var savedBranch: String?
     var save = WorktreeSave(main: main.path, head: head)
     do throws(GitError) {
       let headTree = try checked(g(path, ["rev-parse", "--verify", "\(head)^{tree}"]))
@@ -1135,7 +1128,6 @@ extension Git {
           save.indexTree = staged
         }
         let name = try createDeleteBranch(path, commit: commit)
-        savedBranch = name
         save.recoveryBranch = name
 
         // Ref creation can run hooks, and an editor or another Git process can change the
@@ -1153,7 +1145,7 @@ extension Git {
       _ = try checked(g(main.path, remove + (dirty ? ["--force"] : []) + ["--", target]))
       return .success(save)
     } catch {
-      let saved = savedBranch.map { " The recovery branch is \($0)." } ?? ""
+      let saved = save.recoveryBranch.map { " The recovery branch is \($0)." } ?? ""
       return .failure(GitError("Worktree kept. \(error.message)\(saved)"))
     }
   }

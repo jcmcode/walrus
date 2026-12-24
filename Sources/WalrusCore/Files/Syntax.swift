@@ -128,11 +128,11 @@ public enum Syntax {
     )
     let typeRule = r("\\b[A-Z][A-Za-z0-9_]*\\b", .type)
     let fnRule = r("\\b([a-z_][A-Za-z0-9_]*)(?=\\()", .function, group: 1)
-    func cLike(_ kw: String, extra: [Rule] = []) -> [Rule] {
+    func cLike(_ kw: String) -> [Rule] {
       [
         r(slashComment, .comment), r(dq + "|" + sq + "|`(?:[^`\\\\]|\\\\.)*`", .string),
         r(kw, .keyword), r(number, .number), typeRule, fnRule,
-      ] + extra
+      ]
     }
     return [
       .swift: [
@@ -155,7 +155,7 @@ public enum Syntax {
         r("\\$\\{?[A-Za-z_][A-Za-z0-9_]*\\}?", .type), r(number, .number),
       ],
       .json: [
-        r("\"(?:[^\"\\\\\\n]|\\\\.)*\"(?=\\s*:)", .key), r(dq, .string),
+        r(dq + "(?=\\s*:)", .key), r(dq, .string),
         r("\\b(?:true|false|null)\\b", .keyword), r("-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?", .number),
       ],
       .yaml: [
@@ -184,7 +184,7 @@ public enum Syntax {
       .csharp: cLike(words(
         "using namespace class interface struct enum record public private protected internal static readonly const abstract sealed virtual override partial async await void int long short byte char float double decimal bool string object var if else for foreach in while do switch case default break continue return new this base try catch finally throw is as get set out ref params true false null"
       )),
-      .php: [r("#[^\\n]*", .comment)] + cLike(words(
+      .php: [r(hashComment, .comment)] + cLike(words(
         "namespace use class interface trait extends implements public private protected static final abstract function fn return if else elseif for foreach as while do switch case default break continue new try catch finally throw echo print require require_once include include_once global const true false null match readonly"
       )) + [r("\\$[A-Za-z_][A-Za-z0-9_]*", .key)],
       .ruby: [

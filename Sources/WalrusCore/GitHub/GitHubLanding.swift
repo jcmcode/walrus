@@ -87,7 +87,7 @@ extension GitHub {
     if s.contains("[rejected]") || s.contains("non-fast-forward") || s.contains("fetch first") {
       return "The remote's copy of the branch has commits this one doesn't, so nothing was pushed. Fetch and look at them, then try again."
     }
-    return "Push failed: \(GitHubAssignImpl.firstLine(message) ?? "unknown error")"
+    return "Push failed: \(GitHubAssign.firstLine(message) ?? "unknown error")"
   }
 
   /// The `gh` calls behind Create Pull Request, replaceable so the tests never run `gh`.
@@ -503,7 +503,8 @@ extension GitHub {
         workflow: o["workflow"] as? String ?? "")
     }
     let order: [PRCheck.Outcome] = [.failing, .pending, .passing, .skipped]
-    return order.flatMap { o in checks.filter { $0.outcome == o } }
+    let grouped = Dictionary(grouping: checks, by: \.outcome)
+    return order.flatMap { grouped[$0] ?? [] }
   }
 
   /// `gh pr checks` exits non-zero when checks fail (1) or are still running (8) and still
@@ -604,7 +605,7 @@ extension CIFailures {
 
     func append(_ chunk: Data) {
       data.append(chunk)
-      if data.count > limit * 2 { trim() }
+      if data.count - limit > limit { trim() }
     }
 
     private func trim() {
@@ -624,8 +625,7 @@ extension CIFailures {
       // One enormous line, with or without its newline: there is no whole line to start
       // on, and its end is still better than an empty log. Skip the rest of a character
       // the cut went through.
-      let start = data.prefix(3).firstIndex { $0 & 0xC0 != 0x80 } ?? data.startIndex
-      return String(decoding: data[start...], as: UTF8.self)
+      return String(decoding: data.drop { $0 & 0xC0 == 0x80 }, as: UTF8.self)
     }
   }
 

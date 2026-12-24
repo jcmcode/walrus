@@ -31,7 +31,7 @@ extension AppModel {
     guard !worktreeUnavailable(thread.id) else { return NSSound.beep() }
     createThread(
       in: project, agent: thread.agent, cwd: thread.cwd, branch: thread.branch,
-      isWorktree: thread.isWorktree, worktreePath: thread.worktreePath)
+      isWorktree: thread.isWorktree, worktreePath: thread.worktreePath, placement: DevicePlacement(sharing: thread))
   }
 
   /// Whether to offer "Remove Worktree…": the thread has a worktree of its own on disk (a
@@ -39,7 +39,7 @@ extension AppModel {
   /// lives inside it (as `WorktreeRelease` refuses), and nothing is being done to it. Cheap:
   /// menus and rows ask this, and only the action reads the disk.
   func offersWorktreeRemoval(_ thread: ThreadInfo) -> Bool {
-    thread.isWorktree && !thread.isHidden && !worktreeUnavailable(thread.id)
+    thread.isWorktree && !thread.isHidden && !worktreeUnavailable(thread.id) && !isRemote(thread)
       && !projects.contains(where: { Git.path($0.path, isInside: thread.effectiveWorktreePath) })
   }
 
@@ -55,7 +55,7 @@ extension AppModel {
   /// paths are resolved through symlinks (`/tmp` is `/private/tmp`), without running git:
   /// menus ask this.
   func isManagedWorktree(_ thread: ThreadInfo, resolve: (String) -> String = Git.canonicalPath) -> Bool {
-    guard thread.isWorktree, let project = project(for: thread) else { return false }
+    guard thread.isWorktree, !isRemote(thread), let project = project(for: thread) else { return false }
     // Only a spawn records a base on a subagent, so Walrus made it wherever it is: the
     // worktree location may have been changed in Settings since.
     if thread.isSubagent, thread.worktreeBaseSHA != nil { return true }
@@ -110,11 +110,13 @@ extension AppModel {
     let others = release.users.filter { $0.id != thread.id }.map { "“\($0.title)”" }
     let named = others.prefix(3).joined(separator: ", ") + (others.count > 3 ? " and \(others.count - 3) more" : "")
     let shared = others.isEmpty ? "" : " Also used by \(named), which stop\(others.count == 1 ? "s" : "") too."
+    let unsaved = checkoutDocuments(release.root).filter(\.isDirty).map { "“\($0.title)”" }
+    let typed = unsaved.isEmpty ? "" : " Edits in the editor aren’t saved with it: save \(unsaved.joined(separator: ", ")) first to keep them."
     return "The thread and its transcript stay"
       + (release.owner.branch.map { ", and so does the branch “\($0)”" } ?? "")
       + ". Uncommitted changes are saved to a recovery branch and put back when you recreate the worktree. "
       + "Ignored files (build output, dependencies, local config) are deleted, and terminals in it are closed."
-      + shared + "\n\n" + release.root
+      + shared + typed + "\n\n" + release.root
   }
 
   /// False, with a notice, while a removal or recreation is working on one of these threads'
@@ -134,7 +136,7 @@ extension AppModel {
     wordingPaths = [:]
     // Sample threads point at folders that were never there.
     guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
-    let candidates = threads.filter { !$0.isHidden && ($0.isWorktree || $0.isSubagent) }
+    let candidates = threads.filter { !$0.isHidden && ($0.isWorktree || $0.isSubagent) && !isRemote($0) }
     let epoch = worktreeEpoch
     Task {
       let missing = await Task.detached(priority: .utility) {
@@ -477,6 +479,7 @@ extension AppModel {
   /// removal, and run the project's new-worktree setup (the copied files and installed
   /// dependencies went with the old checkout). The thread reconnects once the folder is back.
   func recreateWorktree(for thread: ThreadInfo) {
+    if refusesRemote(isRemote(thread)) { return }
     guard let owner = worktreeOwner(of: thread), let project = project(for: owner) else {
       postNotification(AppNotification(
         kind: .error, title: "Couldn’t recreate the worktree for “\(thread.title)”",
