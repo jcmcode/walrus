@@ -173,7 +173,8 @@ enum FilesSnapshots {
     precondition(dock.docs.count == 3, "opened again, it has one tab")
     precondition(picture.isMedia && !picture.canSave && !picture.isDirty && picture.shownViewer != nil && picture.loadError == nil)
     precondition(!dock.isProse, "it gets the room code does")
-    model.codeShowsFiles = true
+    model.sideTool = .files
+    model.showColumn()
     shots.shot("files-image", size, settle: 0.6) { RootView(git: ChromeGitMonitor()) }
     guard let viewer = picture.shownViewer, let scroll = viewer.view as? PictureScrollView else { preconditionFailure("No viewer") }
     precondition(viewer.fits && scroll.magnification < 1, "a large picture is shown whole: \(scroll.magnification)")
@@ -249,17 +250,20 @@ extension FilesSnapshots {
     m.hideMarkdownPanel()
     m.showFiles()
     let state = m.filePanelState(for: repo)
-    precondition(m.showsFiles && m.filesShown)
+    precondition(m.showingCode && m.filesShown)
     for width in [1440, 1000] {
-      shots.shot("layout-agents-files-\(width)", CGSize(width: width, height: width == 1440 ? 860 : 640), settle: 0.8) {
+      shots.shot("layout-code-files-\(width)", CGSize(width: width, height: width == 1440 ? 860 : 640), settle: 0.8) {
         RootView(git: git)
       }
     }
-    m.showCode()
-    precondition(!m.showsFiles && m.codeShowsFiles && m.filePanelState(for: repo) === state)
+    m.windowWidth = 0  // not the narrow window just drawn
+    m.peek = nil
     m.hideMarkdownPanel()
-    precondition(m.showsFiles && m.filePanelState(for: repo) === state)
-    print("PASS Files changes sides with the view and keeps its state")
+    precondition(!m.filesShown && m.filePanelState(for: repo) === state)
+    m.showFiles()
+    precondition(m.filesShown && m.filePanelState(for: repo) === state)
+    print("PASS Files keeps its state between the views")
+    m.hideMarkdownPanel()  // picking a checkout from Agents opens Code with the open file as it is
     let other = repo + ".worktrees/layout"
     func run(_ args: [String]) { precondition(Shell.run(["git", "-C", repo] + args).ok) }
     run(["worktree", "add", "-qb", "feature/layout", other])

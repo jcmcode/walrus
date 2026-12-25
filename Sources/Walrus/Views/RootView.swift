@@ -9,10 +9,10 @@ import WalrusCore
 ///   │         │ terminal panel (⌘J)                                 │      │
 ///   └ StatusBar ──────────────────────────────────────────────────────┘
 ///
-/// The left column is where things are found: chats or files. In Code view the detail is the
-/// editor with a chat on its right, and Files stands right of that, by the rail. A window too
-/// small for them all shows the column as an icon strip and opens it over the code, then does
-/// the same with Files (`LeftColumnGeometry`); a maximized editor
+/// The left column is where things are found. In Agents it lists chats. In Code view it has an
+/// icon strip of tools (`SideTool`: files, Source Control, chats) beside the one picked, and the
+/// detail is the editor with a chat on its right. A window too small for them all shows the
+/// column as its icon strip and opens it over the code (`LeftColumnGeometry`); a maximized editor
 /// (`MarkdownDock.maximized`) has everything between the two bars.
 struct RootView: View {
   @Environment(AppModel.self) private var model
@@ -23,16 +23,13 @@ struct RootView: View {
   @State private var fullScreen = false
   @State private var firstRunSheetOffered = false
   @AppStorage("sidebarWidth") private var sidebarWidthStored: Double = Theme.sidebarDefaultWidth
-  @AppStorage("codeFilesWidth") private var filesWidthStored: Double = Theme.sidebarDefaultWidth
 
   @MainActor init(git: ChromeGitMonitor? = nil) {
     _git = State(initialValue: git ?? ChromeGitMonitor())
   }
 
-  private var sidebarWidth: CGFloat { Self.sideWidth(sidebarWidthStored) }
-  private var filesWidth: CGFloat { Self.sideWidth(filesWidthStored) }
-  private static func sideWidth(_ stored: Double) -> CGFloat {
-    min(max(CGFloat(stored), Theme.sidebarWidthRange.lowerBound), Theme.sidebarWidthRange.upperBound)
+  private var sidebarWidth: CGFloat {
+    min(max(CGFloat(sidebarWidthStored), Theme.sidebarWidthRange.lowerBound), Theme.sidebarWidthRange.upperBound)
   }
 
   var body: some View {
@@ -45,7 +42,6 @@ struct RootView: View {
     let maximized = model.editorMaximized
     let column = LeftColumnGeometry.place(wanted: model.sidebarVisible, fits: model.columnFits, maximized: maximized)
     let docked = column == .docked
-    let filesDocked = model.filesDocked
     let peek = model.peek
     let cardLead: CGFloat = glass && docked ? sidebarWidth + 1 : 0
     VStack(spacing: 0) {
@@ -58,34 +54,26 @@ struct RootView: View {
             .padding(.trailing, glass ? 2 : 0)
             .frame(width: sidebarWidth)
             .transition(.move(edge: .leading))
-          SideResizer(width: $sidebarWidthStored, edge: .trailing, widest: model.widestColumn)
+          SideResizer(width: $sidebarWidthStored, widest: model.widestColumn)
         } else if column == .strip {
-          SessionRail()
-            .modifier(SessionRailHoverOverlay())
-            .zIndex(1)
+          if model.showingCode {
+            SideToolRail()
+          } else {
+            SessionRail()
+              .modifier(SessionRailHoverOverlay())
+              .zIndex(1)
+          }
         }
         TerminalPanelHost { detail }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           .modifier(ContentSheet(enabled: !glass))
-        if filesDocked {
-          SideResizer(width: $filesWidthStored, edge: .leading, widest: model.widestFiles)
-          CodeFiles()
-            .modifier(RailSurface())
-            .frame(width: filesWidth)
-            .transition(.move(edge: .trailing).combined(with: .opacity))
-        }
         if !maximized { SelectedActivityRail(git: git) }
       }
       .accessibilityHidden(peek != nil)
       .overlay {
-        switch peek {
-        case .column: SidePeek(edge: .leading, width: sidebarWidth) { SidebarView() }
-        // Clear of the rail, whose button opened it.
-        case .files: SidePeek(edge: .trailing, width: filesWidth, inset: maximized ? 0 : Theme.railWidth) { CodeFiles() }
-        case nil: EmptyView()
-        }
+        if peek == .column { SidePeek(width: sidebarWidth) { SidebarView() } }
       }
-      .environment(git)  // the Files header and the Changes tab read the same poll
+      .environment(git)  // the Files header, the tool strip and the Changes tab read the same poll
       .coordinateSpace(name: SessionRailHoverOverlay.workspace)
       if glass { Hairline().padding(.leading, cardLead) }
       StatusBar(git: git)
@@ -114,16 +102,14 @@ struct RootView: View {
     .onChange(of: sidebarWidth, initial: true) { _, width in model.columnWidth = width }
     // Back beside the content, it isn't also over it.
     .onChange(of: docked) { _, docked in if docked, model.peek == .column { model.peek = nil } }
-    .onChange(of: filesDocked) { _, docked in if docked, model.peek == .files { model.peek = nil } }
-    .onChange(of: filesWidth, initial: true) { _, width in model.filesWidth = width }
-    // The list consumes these requests once mounted, even from the strip or a maximized editor.
+    // The chat list consumes these requests once mounted, even from another tool, the strip or a
+    // maximized editor.
     .onChange(of: model.sidebarFilterRequested || model.threadRenameRequest != nil, initial: true) { _, requested in
       guard requested else { return }
-      model.showsFiles = false
-      model.showColumn()
+      model.showChats()
     }
     .onChange(of: model.threadDeleteRequest, initial: true) { _, id in
-      if id != nil { model.showColumn() }
+      if id != nil { model.showChats() }
     }
     .onAppear {
       ScratchWindows.openWindowAction = openWindow
@@ -286,48 +272,15 @@ private struct WorkspaceDetail: View {
   }
 }
 
-/// Files on the right in Code view: the tree of the checkout being worked in.
-private struct CodeFiles: View {
-  var body: some View {
-    VStack(spacing: 0) { CheckoutFilesList() }.background(CodeFilesMarker())
-  }
-}
-
-/// Where Files is, to tell its search field from the chat beside it, which is right of the
-/// editor too.
-struct CodeFilesMarker: NSViewRepresentable {
-  @MainActor private static weak var current: NSView?
-
-  func makeNSView(context: Context) -> NSView {
-    let view = PassthroughView()
-    Self.current = view
-    return view
-  }
-  func updateNSView(_ view: NSView, context: Context) { Self.current = view }
-
-  @MainActor static var hasKeyboard: Bool {
-    guard let current, let window = current.window, let focused = FocusedRect.of(window) else { return false }
-    return FocusedRect.contains(current, focused)
-  }
-
-  private final class PassthroughView: NSView {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-  }
-}
-
-/// The left column or Files over the content, for a window too small to have it beside (and over
-/// a maximized editor). A click outside it, Esc or picking something puts it away.
+/// The left column over the content, for a window too small to have it beside (and over a
+/// maximized editor). A click outside it, Esc or picking something puts it away.
 private struct SidePeek<Content: View>: View {
   @Environment(AppModel.self) private var model
-  let edge: HorizontalEdge
   let width: CGFloat
-  /// Kept clear between it and the window's edge.
-  var inset: CGFloat = 0
   @ViewBuilder let content: Content
 
   var body: some View {
-    let leading = edge == .leading
-    ZStack(alignment: leading ? .leading : .trailing) {
+    ZStack(alignment: .leading) {
       Color.black.opacity(0.18)
         .contentShape(Rectangle())
         .onTapGesture { model.peek = nil }
@@ -335,11 +288,11 @@ private struct SidePeek<Content: View>: View {
       content
         .frame(width: width)
         .background(Theme.sidebar)
-        .background { PeekKeyboard { model.peek = nil } }  // spans it: it tells what is in it
-        .overlay(alignment: leading ? .trailing : .leading) { Rectangle().fill(Theme.borderStrong).frame(width: 1) }
+        // Spans it: it tells what is in it.
+        .background { PeekKeyboard(tool: model.columnTool) { model.peek = nil } }
+        .overlay(alignment: .trailing) { Rectangle().fill(Theme.borderStrong).frame(width: 1) }
         .compositingGroup()
-        .shadow(color: .black.opacity(0.35), radius: 14, x: leading ? 4 : -4)
-        .padding(leading ? .leading : .trailing, inset)
+        .shadow(color: .black.opacity(0.35), radius: 14, x: 4)
     }
     .onExitCommand { model.peek = nil }
     .transition(.opacity)
@@ -350,13 +303,23 @@ private struct SidePeek<Content: View>: View {
 /// file or message behind it, and gives it back to where it was. The Files search field takes it
 /// from here (`FilesPanel`).
 private struct PeekKeyboard: NSViewRepresentable {
+  let tool: SideTool
   let close: () -> Void
 
   func makeNSView(context: Context) -> HolderView { HolderView() }
-  func updateNSView(_ view: HolderView, context: Context) { view.close = close }
+  func updateNSView(_ view: HolderView, context: Context) {
+    view.close = close
+    guard view.tool != tool else { return }
+    view.tool = tool
+    // Another tool picked: what had the keyboard went with the last one, and Esc must still work.
+    DispatchQueue.main.async { [weak view] in
+      if let view, let window = view.window, window.firstResponder === window { window.makeFirstResponder(view) }
+    }
+  }
 
   final class HolderView: NSView {
     var close: (() -> Void)?
+    var tool: SideTool?
     private weak var previous: NSResponder?
 
     override var acceptsFirstResponder: Bool { true }
@@ -403,10 +366,9 @@ private struct SelectedActivityRail: View {
     if let thread = model.chromeThread, model.project(for: thread)?.isRemote != true {
       ActivityRail(git: git, thread: thread)
     } else if model.showingCode {
-      // No chat to say anything about, but still the files and the way back to a chat.
+      // No chat to say anything about, but still the way back to one.
       VStack(spacing: 2) {
         if model.codeHidesPanes { ChatRailButton() }
-        FilesRailButton()
       }
         .padding(.vertical, 7)
         .frame(width: Theme.railWidth)
@@ -435,11 +397,9 @@ private struct ChromeGitWatch: View {
   }
 }
 
-/// The gap between the content and the sidebar, or Files on the other side, drawn only under the pointer, with a wider invisible drag handle; double-click resets the width.
+/// The gap between the content and the sidebar, drawn only under the pointer, with a wider invisible drag handle; double-click resets the width.
 private struct SideResizer: View {
   @Binding var width: Double
-  /// The edge of the resized side this is on.
-  let edge: HorizontalEdge
   /// The widest that keeps everything beside the editor in Code view. Wider, it would give way
   /// and take this handle with it in the middle of the drag.
   let widest: CGFloat
@@ -471,7 +431,7 @@ private struct SideResizer: View {
               .onChanged { v in
                 let s = start ?? width
                 start = s
-                width = clamped(CGFloat(s) + (edge == .trailing ? 1 : -1) * v.translation.width)
+                width = clamped(CGFloat(s) + v.translation.width)
               }
               .onEnded { _ in start = nil }
           )

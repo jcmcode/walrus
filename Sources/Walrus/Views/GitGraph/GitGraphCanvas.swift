@@ -38,7 +38,7 @@ struct GitGraphPainter {
   let spacing: CGFloat
   let height: CGFloat
   let rowH: CGFloat
-  let leftPad = GitGraphStyle.leftPadding
+  let leftPad: CGFloat
   let bgColor: Color
   let selectedBgColor: Color
   let selectedRingColor: Color
@@ -49,14 +49,19 @@ struct GitGraphPainter {
   let ghosts: Set<Int>
   let ghostColor: Color
 
-  @MainActor init(graph: GitGraphData, rowHeight: CGFloat = GitGraphStyle.rowHeight, ghosts: Set<Int> = []) {
+  /// The spacing, padding and background are for a narrower drawing than the full graph's.
+  @MainActor init(
+    graph: GitGraphData, rowHeight: CGFloat = GitGraphStyle.rowHeight, ghosts: Set<Int> = [],
+    laneSpacing: CGFloat? = nil, leftPadding: CGFloat = GitGraphStyle.leftPadding, background: Color? = nil
+  ) {
     self.graph = graph
+    leftPad = leftPadding
     self.ghosts = ghosts
     rowH = rowHeight
     ghostColor = Theme.textMuted
-    spacing = GitGraphStyle.laneSpacing(for: graph.laneCount)
+    spacing = laneSpacing ?? GitGraphStyle.laneSpacing(for: graph.laneCount)
     height = CGFloat(graph.nodes.count) * rowHeight
-    bgColor = Theme.bg
+    bgColor = background ?? Theme.bg
     selectedBgColor = Theme.selected
     selectedRingColor = Theme.accent
     palette = (0...6).map { GitGraphStyle.laneColor($0) }

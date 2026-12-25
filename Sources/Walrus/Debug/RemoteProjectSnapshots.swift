@@ -176,9 +176,11 @@ enum RemoteProjectSnapshots: SnapshotArea {
     pr.shot("remote-mixed-window", CGSize(width: 1280, height: 700), settle: 0.5) { RootView(git: git) }
     check(m.workPlace?.cwd == project.path && m.filesElsewhere?.contains("on this Mac") == true,
       "beside a device chat, Files lists this Mac's checkout and says so")
-    m.showsFiles = true
+    m.showFiles()
     pr.shot("remote-mixed-files", CGSize(width: 1280, height: 700), settle: 0.5) { RootView(git: git) }
-    m.showsFiles = false
+    m.showTool(.sourceControl)
+    pr.shot("remote-mixed-source-control", CGSize(width: 1280, height: 700), settle: 0.5) { RootView(git: git) }
+    m.hideMarkdownPanel()
     session.previewOffline(false)
     session.status = .idle
     pr.shot("remote-mixed-new-chat", CGSize(width: 900, height: 560), settle: 0.3) {

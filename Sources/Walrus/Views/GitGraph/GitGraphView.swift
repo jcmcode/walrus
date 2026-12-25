@@ -1068,7 +1068,7 @@ private struct GitGraphRow: View {
 
 /// A branch, tag or HEAD on a commit. A remote branch at the same commit as the local branch
 /// of that name is told by a cloud on the local one instead of repeating the name.
-private struct GitRefLabel: Identifiable {
+struct GitRefLabel: Identifiable {
   let ref: GitRef
   var remotes: [String] = []
   var id: String { ref.id }

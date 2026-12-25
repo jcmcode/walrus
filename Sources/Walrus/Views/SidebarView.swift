@@ -50,22 +50,34 @@ struct SidebarView: View {
   private var filtering: Bool { !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
   var body: some View {
-    VStack(spacing: 0) {
-      if !model.projects.isEmpty { SidebarModeSwitch() }
-      if model.showsFiles, model.workPlace != nil || model.filesElsewhere != nil {
-        CheckoutFilesList()
-      } else {
-        chats
+    HStack(spacing: 0) {
+      if model.showingCode {
+        SideToolStrip()
+        Rectangle().fill(Theme.border).frame(width: Theme.hairline)
       }
-      Hairline()
-      // A design snapshot may include the whole sidebar. Keep account usage out of the PNG.
-      UsagePanel(overrideSnapshots: Snapshots.requested == nil ? nil : [])
+      VStack(spacing: 0) {
+        switch model.columnTool {
+        case .files: CheckoutFilesList()
+        case .sourceControl: SourceControlTool()
+        case .chats:
+          if !model.projects.isEmpty { SidebarModeSwitch() }
+          chats
+        }
+        // Source Control needs the height for its changes and graph.
+        if model.columnTool != .sourceControl {
+          Hairline()
+          // A design snapshot may include the whole sidebar. Keep account usage out of the PNG.
+          UsagePanel(overrideSnapshots: Snapshots.requested == nil ? nil : [])
+        }
+      }
     }
     .themedSurface(.sidebar)
     .onDisappear { drag.clear() }
     .onChange(of: model.threadDeleteRequest, initial: true) { _, id in
       guard let id else { return }
       model.threadDeleteRequest = nil
+      // `RootView` asks too, but may only hear of the request after it has been taken here.
+      model.showChats()
       if let thread = model.threadInfo(for: id) { requestDelete(.thread(thread)) }
     }
     .confirmationDialog(
@@ -749,7 +761,7 @@ private struct ThreadRowMenu: View {
   }
 }
 
-/// The files of the checkout being worked in, on whichever side the view has them.
+/// The sidebar's Files tool: the files of the checkout being worked in.
 struct CheckoutFilesList: View {
   @Environment(AppModel.self) private var model
 
@@ -772,48 +784,56 @@ struct CheckoutFilesList: View {
   }
 }
 
-/// Keep the waiting count in the switch so changes to a session don't redraw the file tree.
+/// The sidebar's Source Control tool, for the checkout being worked in.
+private struct SourceControlTool: View {
+  @Environment(AppModel.self) private var model
+
+  var body: some View {
+    if let place = model.workPlace {
+      SourceControlPanel(cwd: place.cwd, threadID: place.thread)
+        .id(place.cwd)
+        .frame(maxHeight: .infinity)
+    } else {
+      VStack {
+        Text("No folder on this Mac to show changes for.")
+          .font(Theme.ui(11.5))
+          .foregroundStyle(Theme.textDim)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(12)
+        Spacer(minLength: 0)
+      }
+    }
+  }
+}
+
+/// Keep the waiting count in the switch so changes to a session don't redraw the whole sidebar.
 struct SidebarModeSwitch: View {
   static let threadsSymbol = "list.bullet"
   @Environment(AppModel.self) private var model
 
   var body: some View {
-    let threads = model.threadsTabSelected
-    let files = model.showsFiles
-    let badge = threads ? 0 : needsYou
+    let threads = model.showsThreadList
+    let badge = threads ? 0 : model.threadsNeedingYou
     ViewThatFits(in: .horizontal) {
-      buttons(threads: threads, files: files, badge: badge, icons: true)
-      buttons(threads: threads, files: files, badge: badge, icons: false)
+      buttons(threads: threads, badge: badge, icons: true)
+      buttons(threads: threads, badge: badge, icons: false)
     }
     .padding(2)
     .outlined(Theme.bg.opacity(0.5), radius: Theme.radius)
     .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 2)
   }
 
-  private var needsYou: Int {
-    let waiting = model.sessionsWaitingOnSubagents
-    return ThreadList.needingYou(model.threads, projects: model.projects) {
-      waiting.contains($0.id) ? .needsInput : model.status(of: $0)
-    }
-  }
-
-  private func buttons(threads: Bool, files: Bool, badge: Int, icons: Bool) -> some View {
+  private func buttons(threads: Bool, badge: Int, icons: Bool) -> some View {
     HStack(spacing: 1) {
-      SidebarModeButton(title: "Project", symbol: icons ? "bubble.left.and.bubble.right" : nil, active: !threads && !files) {
-        model.showsFiles = false
+      SidebarModeButton(title: "Project", symbol: icons ? "bubble.left.and.bubble.right" : nil, active: !threads) {
         model.showsThreadList = false
       }
       .help("One project and its chats")
       SidebarModeButton(title: "Threads", symbol: icons ? Self.threadsSymbol : nil, active: threads, badge: badge) {
-        model.showsFiles = false
         model.showsThreadList = true
       }
       .help("Every project's open threads, newest first (⇧⌘K)")
-      // In Code view they are on the right.
-      if !model.showingCode {
-        SidebarModeButton(title: "Files", symbol: icons ? "folder" : nil, active: files) { model.showFiles() }
-          .help("Files in this checkout (⇧⌘E)")
-      }
     }
   }
 }

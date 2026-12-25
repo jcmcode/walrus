@@ -61,16 +61,7 @@ private func columnTests(_ t: T) {
   let widest = C.widest(window: 1200, rail: 60, code: true, chat: true)
   t.expect(C.fits(window: 1200, width: widest, rail: 60, code: true, chat: true), "the widest drag still fits")
   t.expect(!C.fits(window: 1200, width: widest + 1, rail: 60, code: true, chat: true), "a point more doesn't")
-  // Files on the right take their width from what the column may have, and give way after it.
-  func room(_ window: CGFloat, column: CGFloat, chat: Bool = true) -> CGFloat {
-    C.widestFiles(window: window, rail: 60, chat: chat, column: column)
-  }
-  t.expect(room(1440, column: 256) >= 256, "a laptop's window has room for both")
-  t.expect(room(1200, column: 256) < 256 && room(1200, column: 48) >= 256, "a smaller one for the files and the strip")
-  t.expect(room(1000, column: 48) < 200, "a small one for neither")
-  t.expect(room(1000, column: 48, chat: false) >= 256, "unless the chat is hidden")
-  t.eq(C.widest(window: 1440, rail: 60, code: true, chat: true, files: room(1440, column: 256)), 256)
-  t.eq(C.widest(window: 900, rail: 60, code: false, chat: true, files: 256), .greatestFiniteMagnitude)
+  t.eq(C.widest(window: 900, rail: 60, code: false, chat: true), .greatestFiniteMagnitude)
   // The window's own minimum, with the strip: the chat always fits beside the code.
   t.eq(MarkdownDockGeometry.placement(viewport: 880 - 48 - 60, alone: false, widthFraction: nil, prose: false).mode, .push)
 
@@ -78,6 +69,10 @@ private func columnTests(_ t: T) {
   t.eq(C.place(wanted: true, fits: false, maximized: false), .strip)
   t.eq(C.place(wanted: false, fits: true, maximized: false), .strip)
   t.eq(C.place(wanted: true, fits: true, maximized: true), .hidden)
+
+  // The strip's order, and names that are saved.
+  t.eq(SideTool.allCases, [.files, .sourceControl, .chats])
+  t.eq(SideTool.allCases.map(\.rawValue), ["files", "sourceControl", "chats"])
 }
 
 private func namingTests(_ t: T) {

@@ -6,6 +6,7 @@ import WalrusCore
 private struct PanelKey: Equatable {
   let cwd: String
   let threadID: UUID?
+  let polls: Bool
 }
 
 /// Git status, staging, inline commit box, and unified diff viewer for a thread's working tree.
@@ -55,67 +56,7 @@ struct DiffPanel: View {
       }
     }
     .background(Theme.sidebar)
-    // Keyed by thread as well: two threads can share one worktree but not a branch base.
-    .task(id: PanelKey(cwd: cwd, threadID: threadID)) {
-      guard !model.isStaticPreview else { return }
-      // Poll while visible; the task is cancelled when the view goes away. Polling
-      // pauses while Walrus is in the background (refreshing on return) and eases off
-      // while the tree stays the same.
-      do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
-      // Read here, not in `body`, so the panel doesn't re-render with the thread index.
-      model.pinnedBase = threadID.flatMap { appModel.threadInfo(for: $0)?.worktreeBaseSHA }
-      GitStatusShare.panelAppeared(cwd)
-      defer { GitStatusShare.panelDisappeared(cwd) }
-      await model.refresh(force: true)
-      while !Task.isCancelled {
-        await AppActivity.shared.pause(DiffModel.pollInterval(unchanged: model.unchangedPolls))
-        if Task.isCancelled { break }
-        await model.refresh()
-      }
-    }
-    .onAppear { model.appeared() }
-    .onDisappear { model.disappeared() }
-    .onChange(of: appModel.checkoutLocked(cwd, thread: threadID), initial: true) { _, locked in
-      if model.locked != locked { model.locked = locked }
-    }
-    .alert(
-      "Discard changes?",
-      isPresented: Binding(get: { model.pendingDiscard != nil }, set: { if !$0 { model.pendingDiscard = nil } }),
-      presenting: model.pendingDiscard
-    ) { change in
-      Button("Discard", role: .destructive) { model.discard(change) }
-      Button("Cancel", role: .cancel) {}
-    } message: { change in
-      if let source = change.renamedFrom {
-        Text("\(source) and \(change.path) will be restored from the Git index. This cannot be undone.")
-      } else {
-        Text(
-          change.area == .untracked
-            ? "Git will delete untracked files at \(change.path). Ignored files and nested checkouts are kept. This cannot be undone."
-            : "Local changes to \(change.path) will be lost. This cannot be undone.")
-      }
-    }
-    .alert(
-      "Discard this hunk?",
-      isPresented: Binding(
-        get: { model.pendingHunkDiscard != nil }, set: { if !$0 { model.pendingHunkDiscard = nil } }),
-      presenting: model.pendingHunkDiscard
-    ) { hunk in
-      Button("Discard", role: .destructive) { model.discardHunk(hunk) }
-      Button("Cancel", role: .cancel) {}
-    } message: { hunk in
-      Text("The unstaged changes at \(hunk.reference) will be removed from the file. This cannot be undone.")
-    }
-    .alert("Git error", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-      Button("OK") {}
-    } message: {
-      Text(model.error ?? "")
-    }
-    .alert("Check the skill files", isPresented: Binding(get: { model.skillNote != nil }, set: { if !$0 { model.skillNote = nil } })) {
-      Button("OK") {}
-    } message: {
-      Text(model.skillNote ?? "")
-    }
+    .diffModelHost(model, threadID: threadID)
   }
 
   private func placeholder(_ title: String, systemImage: String, detail: String?) -> some View {
@@ -130,6 +71,111 @@ struct DiffPanel: View {
     .padding()
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(Theme.bg)
+  }
+}
+
+// MARK: - Hosting
+
+/// Everything a view needs to do to show a checkout's `DiffModel`: tell it that it is on
+/// screen, keep it polled and locked, and ask before discarding. The Changes tab and Source
+/// Control can show one model at once, so only the first of them polls and puts up alerts.
+private struct DiffModelHost: ViewModifier {
+  let model: DiffModel
+  let threadID: UUID?
+  @Environment(AppModel.self) private var appModel
+  @State private var host = UUID()
+  /// The model this view joined: its own can change under it without a new identity.
+  @State private var joined: DiffModel?
+
+  private var cwd: String { model.cwd }
+  private var leads: Bool { model.leads(host) }
+
+  /// An alert's binding, true only in the view that leads.
+  private func asking(_ pending: Bool, clear: @escaping () -> Void) -> Binding<Bool> {
+    Binding(get: { leads && pending }, set: { if !$0, leads { clear() } })
+  }
+
+  func body(content: Content) -> some View {
+    content
+      // Keyed by thread as well: two threads can share one worktree but not a branch base.
+      .task(id: PanelKey(cwd: cwd, threadID: threadID, polls: leads)) {
+        guard leads, !model.isStaticPreview else { return }
+        // Poll while visible; the task is cancelled when the view goes away. Polling
+        // pauses while Walrus is in the background (refreshing on return) and eases off
+        // while the tree stays the same.
+        do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+        // Read here, not in `body`, so the panel doesn't re-render with the thread index.
+        model.pinnedBase = threadID.flatMap { appModel.threadInfo(for: $0)?.worktreeBaseSHA }
+        GitStatusShare.panelAppeared(cwd)
+        defer { GitStatusShare.panelDisappeared(cwd) }
+        await model.refresh(force: true)
+        while !Task.isCancelled {
+          await AppActivity.shared.pause(DiffModel.pollInterval(unchanged: model.unchangedPolls))
+          if Task.isCancelled { break }
+          await model.refresh()
+        }
+      }
+      .onAppear {
+        model.appeared()
+        model.join(host)
+        joined = model
+      }
+      .onChange(of: ObjectIdentifier(model)) {
+        joined?.leave(host)
+        model.join(host)
+        joined = model
+      }
+      .onDisappear {
+        joined?.leave(host)
+        joined = nil
+        model.disappeared()
+      }
+      .onChange(of: appModel.checkoutLocked(cwd, thread: threadID), initial: true) { _, locked in
+        if model.locked != locked { model.locked = locked }
+      }
+      .alert(
+        "Discard changes?",
+        isPresented: asking(model.pendingDiscard != nil) { model.pendingDiscard = nil },
+        presenting: model.pendingDiscard
+      ) { change in
+        Button("Discard", role: .destructive) { model.discard(change) }
+        Button("Cancel", role: .cancel) {}
+      } message: { change in
+        if let source = change.renamedFrom {
+          Text("\(source) and \(change.path) will be restored from the Git index. This cannot be undone.")
+        } else {
+          Text(
+            change.area == .untracked
+              ? "Git will delete untracked files at \(change.path). Ignored files and nested checkouts are kept. This cannot be undone."
+              : "Local changes to \(change.path) will be lost. This cannot be undone.")
+        }
+      }
+      .alert(
+        "Discard this hunk?",
+        isPresented: asking(model.pendingHunkDiscard != nil) { model.pendingHunkDiscard = nil },
+        presenting: model.pendingHunkDiscard
+      ) { hunk in
+        Button("Discard", role: .destructive) { model.discardHunk(hunk) }
+        Button("Cancel", role: .cancel) {}
+      } message: { hunk in
+        Text("The unstaged changes at \(hunk.reference) will be removed from the file. This cannot be undone.")
+      }
+      .alert("Git error", isPresented: asking(model.error != nil) { model.error = nil }) {
+        Button("OK") {}
+      } message: {
+        Text(model.error ?? "")
+      }
+      .alert("Check the skill files", isPresented: asking(model.skillNote != nil) { model.skillNote = nil }) {
+        Button("OK") {}
+      } message: {
+        Text(model.skillNote ?? "")
+      }
+  }
+}
+
+extension View {
+  func diffModelHost(_ model: DiffModel, threadID: UUID?) -> some View {
+    modifier(DiffModelHost(model: model, threadID: threadID))
   }
 }
 
@@ -218,6 +264,13 @@ final class DiffModel {
 
   var isOnScreen: Bool { views > 0 }
 
+  /// The views showing this model, oldest first (`DiffModelHost`).
+  private var hosts: [UUID] = []
+  func join(_ host: UUID) { if !hosts.contains(host) { hosts.append(host) } }
+  func leave(_ host: UUID) { hosts.removeAll { $0 == host } }
+  /// A view that hasn't joined yet leads only when there is nobody else.
+  func leads(_ host: UUID) -> Bool { hosts.first.map { $0 == host } ?? true }
+
   func appeared() {
     views += 1
     offScreen = false
@@ -228,8 +281,9 @@ final class DiffModel {
   /// user's: the message, the mode and the picked file. Coming back shows, and allows, nothing
   /// until Git has been read again.
   func disappeared() {
-    cancelDiffLoad()
     views -= 1
+    // Another view still shows it and may be waiting for that diff.
+    if views <= 0 { cancelDiffLoad() }
     guard views <= 0, !isStaticPreview else { return }
     views = 0
     offScreen = true
@@ -567,6 +621,10 @@ final class DiffModel {
     mutate { Git.applyHunk($0, path: hunk.path, shown: hunk.shown, hunk: hunk.ordinal, action: .discard) }
   }
 
+  var canCommit: Bool {
+    !committing && !commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
   func commit() {
     let msg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !msg.isEmpty, !committing, !locked, loaded else { return }
@@ -794,10 +852,12 @@ private struct PRBadge: View {
 
 // MARK: - Inline Commit Bar
 
-private struct CommitBar: View {
+/// The commit message being written, with its generate button. ⌘⏎ commits.
+struct CommitMessageField: View {
   @Bindable var model: DiffModel
   let threadID: UUID?
   let appModel: AppModel
+  var lines = 1...3
 
   /// The agent whose CLI writes the message: the thread's own, and only when the helper has
   /// a command line for it and it is on and installed. The diff is never handed to another
@@ -875,16 +935,6 @@ private struct CommitBar: View {
     }
   }
 
-  private var canCommit: Bool {
-    !model.committing && !model.commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-  }
-
-  private var buttonTitle: String {
-    if model.committing { return "Committing…" }
-    if model.stagedCount > 0 { return "Commit (\(model.stagedCount))" }
-    return "Stage & Commit"
-  }
-
   var body: some View {
     VStack(spacing: 6) {
       HStack(spacing: 6) {
@@ -892,9 +942,9 @@ private struct CommitBar: View {
           .textFieldStyle(.plain)
           .font(Theme.ui(12))
           .foregroundStyle(Theme.text)
-          .lineLimit(1...3)
+          .lineLimit(lines)
           .onKeyPress(keys: [.return], phases: .down) { press in
-            if press.modifiers.contains(.command), canCommit {
+            if press.modifiers.contains(.command), model.canCommit {
               model.commit()
               return .handled
             }
@@ -906,6 +956,27 @@ private struct CommitBar: View {
       .outlined(Theme.raised, radius: Theme.radius)
 
       generateNote
+    }
+    .onAppear { generator = resolveGenerator() }
+  }
+}
+
+private struct CommitBar: View {
+  let model: DiffModel
+  let threadID: UUID?
+  let appModel: AppModel
+
+  private var canCommit: Bool { model.canCommit }
+
+  private var buttonTitle: String {
+    if model.committing { return "Committing…" }
+    if model.stagedCount > 0 { return "Commit (\(model.stagedCount))" }
+    return "Stage & Commit"
+  }
+
+  var body: some View {
+    VStack(spacing: 6) {
+      CommitMessageField(model: model, threadID: threadID, appModel: appModel)
 
       HStack(spacing: 6) {
         if let toast = model.commitSuccess {
@@ -941,7 +1012,6 @@ private struct CommitBar: View {
     }
     .padding(.horizontal, 10).padding(.vertical, 8)
     .background(Theme.panel.opacity(0.6))
-    .onAppear { generator = resolveGenerator() }
   }
 }
 
@@ -984,7 +1054,7 @@ private struct FileListView: View {
       ? [model.branchFiles.count]
       : [GitFileChange.Area.staged, .unstaged, .untracked].compactMap { model.sections[$0]?.count }.filter { $0 > 0 }
     let rows = sections.reduce(0, +)
-    return CGFloat(sections.count) * headerHeight + CGFloat(rows) * FileRow.height + CGFloat(rows + sections.count - 1) + padding * 2
+    return CGFloat(sections.count) * headerHeight + CGFloat(rows) * ChangeRow.height + CGFloat(rows + sections.count - 1) + padding * 2
   }
 
   var body: some View {
@@ -1008,7 +1078,7 @@ private struct FileListView: View {
   private var branchSection: some View {
     header("Changed on branch", count: model.branchFiles.count) {}
     ForEach(model.branchFiles) { c in
-      FileRow(model: model, change: c, threadID: threadID, appModel: appModel, readOnly: true)
+      ChangeRow(model: model, change: c, threadID: threadID, appModel: appModel, readOnly: true)
     }
   }
 
@@ -1026,7 +1096,7 @@ private struct FileListView: View {
           .disabled(model.locked)
       }
       ForEach(items) { c in
-        FileRow(model: model, change: c, threadID: threadID, appModel: appModel)
+        ChangeRow(model: model, change: c, threadID: threadID, appModel: appModel)
       }
     }
   }
@@ -1045,7 +1115,8 @@ private struct FileListView: View {
   }
 }
 
-private struct FileRow: View {
+/// One changed file, in the Changes tab and in Source Control.
+struct ChangeRow: View {
   static let height: CGFloat = 24
   let model: DiffModel
   let change: GitFileChange
@@ -1053,13 +1124,19 @@ private struct FileRow: View {
   let appModel: AppModel
   /// Branch review rows: nothing to stage or discard.
   var readOnly = false
+  /// Keeps Stage or Unstage on show without hovering.
+  var pinned = false
+  /// What a click does, in place of picking the file for the diff below.
+  var onSelect: (() -> Void)?
+  /// Whether this is the file whose diff is on show, where `model.selection` alone can't say.
+  var highlighted: Bool?
   @State private var hover = false
 
   var body: some View {
     let name = (change.path as NSString).lastPathComponent
     let dir = (change.path as NSString).deletingLastPathComponent
     let stat = model.stat(change)
-    let selected = model.selection == change.id
+    let selected = highlighted ?? (model.selection == change.id)
     HStack(spacing: 6) {
       Text(String(change.status))
         .font(Theme.mono(10.5, .bold))
@@ -1081,6 +1158,7 @@ private struct FileRow: View {
       } else if let stat, stat[0] + stat[1] > 0 {
         addedRemoved(stat[0], stat[1])
       }
+      if pinned && !readOnly && !model.locked { stageButton }
     }
     .padding(.horizontal, 8)
     .frame(height: Self.height)
@@ -1090,7 +1168,7 @@ private struct FileRow: View {
     )
     .padding(.horizontal, 4)
     .contentShape(Rectangle())
-    .onTapGesture { model.select(change) }
+    .onTapGesture { if let onSelect { onSelect() } else { model.select(change) } }
     .onHover { hover = $0 }
     .contextMenu {
       if !readOnly && !model.locked {
@@ -1131,23 +1209,27 @@ private struct FileRow: View {
         .help("Mention @\(change.path) in chat")
       }
       if !readOnly && !model.locked {
-        if change.area == .staged {
-          icon("minus.circle", "Unstage", Theme.textDim) { model.unstage(change) }
-        } else {
-          icon("plus.circle", "Stage", Theme.green) { model.stage(change) }
-          if change.canDiscard {
-            icon(
-              "arrow.uturn.backward.circle",
-              change.area == .untracked ? "Delete file…" : "Discard…", Theme.red
-            ) {
-              model.pendingDiscard = change
-            }
+        if !pinned { stageButton }
+        if change.area != .staged, change.canDiscard {
+          icon(
+            "arrow.uturn.backward.circle",
+            change.area == .untracked ? "Delete file…" : "Discard…", Theme.red
+          ) {
+            model.pendingDiscard = change
           }
         }
       }
       icon("square.and.pencil", "Open file", Theme.textMuted) {
         appModel.openFile(model.fullURL(change).path, in: model.cwd)
       }
+    }
+  }
+
+  @ViewBuilder private var stageButton: some View {
+    if change.area == .staged {
+      icon("minus.circle", "Unstage", Theme.textDim) { model.unstage(change) }
+    } else {
+      icon("plus.circle", "Stage", Theme.green) { model.stage(change) }
     }
   }
 

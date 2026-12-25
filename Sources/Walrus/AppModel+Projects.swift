@@ -73,9 +73,8 @@ extension AppModel {
     guard let defaults = Self.viewDefaults else { return }
     inspectorWide = defaults.bool(forKey: Self.inspectorWideKey)
     showDiff = defaults.bool(forKey: Self.inspectorOpenKey)
-    // Files used to be a tab of this panel as well. Left open there, it is now the column's.
+    // Files used to be a tab of this panel as well. Left open there, it isn't the changes.
     if defaults.string(forKey: Self.inspectorTabKey) == "files" {
-      if showDiff { agentsShowFiles = true }
       showDiff = false
       defaults.set(false, forKey: Self.inspectorOpenKey)
     }

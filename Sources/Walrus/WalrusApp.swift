@@ -549,6 +549,12 @@ struct WalrusCommands: Commands {
         .disabled(!model.offersInspector)
       Button("Toggle Files") { model.toggleFiles() }
         .keyboardShortcut("e", modifiers: [.command, .shift])
+      Button("Toggle Source Control") {
+        model.showMainWindow()
+        model.toggleTool(.sourceControl)
+      }
+      .keyboardShortcut("g", modifiers: [.control, .shift])
+      .disabled(model.projects.isEmpty || !model.offersCode)
       Button(model.showingCode ? "Show Agents" : "Show Code") {
         model.showMainWindow()
         model.toggleMarkdownPanel()

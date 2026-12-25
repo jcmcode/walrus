@@ -449,7 +449,7 @@ enum ThreadNavSnapshots: SnapshotArea {
     model.sidebarFilterRequested = true
     shots.shot("threadnav-filter-from-files", CGSize(width: 1120, height: 580), settle: 0.5) { RootView() }
     check("filter leaves Files and opens a collapsed column",
-      model.columnShown && !model.showsFiles && !model.sidebarFilterRequested)
+      model.columnShown && model.columnTool == .chats && !model.sidebarFilterRequested)
     model.newMarkdown()
     model.showFiles()
     func maximizeItem() -> PaletteItem? {
@@ -463,7 +463,7 @@ enum ThreadNavSnapshots: SnapshotArea {
     model.threadRenameRequest = model.selection
     shots.shot("threadnav-rename-from-files", CGSize(width: 1120, height: 580), settle: 0.5) { RootView() }
     check("rename leaves Files and opens the column over the editor",
-      model.threadRenameRequest == nil && model.peek == .column && !model.showsFiles && model.editorMaximized)
+      model.threadRenameRequest == nil && model.peek == .column && model.columnTool == .chats && model.editorMaximized)
     maximizeItem()?.action()
     check("restore closes the overlay", model.peek == nil && !model.editorMaximized)
     model.hideMarkdownPanel()
@@ -472,7 +472,7 @@ enum ThreadNavSnapshots: SnapshotArea {
     // A thread gone by presentation time exercises the request without putting up an AppKit alert.
     model.threadDeleteRequest = UUID()
     shots.shot("threadnav-delete-from-files", CGSize(width: 1120, height: 580), settle: 0.5) { RootView() }
-    check("delete opens the column and keeps Files", model.threadDeleteRequest == nil && model.columnShown && model.showsFiles)
+    check("delete opens the column on the chats", model.threadDeleteRequest == nil && model.columnShown && model.columnTool == .chats)
 
     // The menu shortcuts, when AppKit has built the menu this early.
     if let menu = NSApp.mainMenu {
@@ -491,6 +491,7 @@ enum ThreadNavSnapshots: SnapshotArea {
         ("Focus Previous Pane", String(UnicodeScalar(NSLeftArrowFunctionKey)!), [.command, .option]),
         ("Show Code", "m", [.command, .shift]),
         ("Toggle Files", "e", [.command, .shift]),
+        ("Toggle Source Control", "g", [.control, .shift]),
         ("All Threads", "k", [.command, .shift]),
         ("Toggle Terminal Panel", "j", [.command]),
         ("Previous Prompt", String(UnicodeScalar(NSUpArrowFunctionKey)!), [.command, .control]),

@@ -647,19 +647,13 @@ final class AppModel {
   /// What fits follows from them (`columnFits`).
   var windowWidth: CGFloat = 0
   var columnWidth: CGFloat = Theme.sidebarDefaultWidth
-  /// The same for Files, on the right in Code view.
-  var filesWidth: CGFloat = Theme.sidebarDefaultWidth
-  /// A side with no room beside the content, open over it until something is picked or it is
-  /// dismissed. One at a time.
-  enum Peek { case column, files }
+  /// The column has no room beside the content and is open over it until something is picked or
+  /// it is dismissed.
+  enum Peek { case column }
   var peek: Peek?
-  /// Files has one place in each view: in Agents a list of the left column, in place of the chats…
-  var agentsShowFiles = AppModel.viewDefaults?.bool(forKey: "agentsShowFiles") ?? false {
-    didSet { Self.viewDefaults?.set(agentsShowFiles, forKey: "agentsShowFiles") }
-  }
-  /// …and in Code a panel on the right, beside whatever the column lists.
-  var codeShowsFiles = AppModel.viewDefaults?.object(forKey: "codeShowsFiles") as? Bool ?? true {
-    didSet { Self.viewDefaults?.set(codeShowsFiles, forKey: "codeShowsFiles") }
+  /// The tool picked on the sidebar's icon strip in Code view. Agents lists only chats.
+  var sideTool = AppModel.viewDefaults?.string(forKey: "codeSideTool").flatMap(SideTool.init) ?? .files {
+    didSet { Self.viewDefaults?.set(sideTool.rawValue, forKey: "codeSideTool") }
   }
   /// Files being read in Agents, one per project (`FileReader`), and whether it is over the chats.
   var readers: [UUID: MarkdownDocument] = [:]

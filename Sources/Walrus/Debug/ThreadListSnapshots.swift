@@ -58,16 +58,16 @@ enum ThreadListSnapshots: SnapshotArea {
     model.toggleThreadList()
     check("⇧⌘K goes back to the project", !model.showsThreadList)
     model.showFiles()
-    check("Files replaces Project", model.showsFiles && !model.threadsTabSelected)
+    check("Files is a tool of Code", model.showingCode && model.filesShown && !model.threadsTabSelected)
     model.toggleThreadList()
-    check("⇧⌘K from Files opens Threads", model.threadsTabSelected && !model.showsFiles)
+    check("⇧⌘K from Files opens Threads", model.threadsTabSelected && !model.filesShown)
     model.showFiles()
     model.sidebarVisible = false
     model.newMarkdown()  // Code view in a window with no room for the column
     model.showFiles()
     model.peek = nil
     model.windowWidth = 900
-    check("In Code the column has Threads, not Files", model.threadsTabSelected && !model.showsFiles && !model.columnShown)
+    check("The column put away keeps its tool", model.sideTool == .files && !model.threadsTabSelected && !model.columnShown)
     model.toggleThreadList()
     check("⇧⌘K reveals Threads over the strip even when already selected", model.threadsTabSelected && model.peek == .column)
     model.store.flush()

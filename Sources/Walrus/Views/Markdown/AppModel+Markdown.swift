@@ -314,8 +314,6 @@ extension AppModel {
   }
 
   private func present(_ dock: MarkdownDock, focus: Bool = true) {
-    // Coming from Agents with the list open on the left: it comes along to the right.
-    if showsFiles, columnShown { codeShowsFiles = true }
     peek = nil
     terminalFilled = false
     leaveBoards()
@@ -426,12 +424,13 @@ extension AppModel {
     if showingCode { hideMarkdownPanel() } else { showCode() }
   }
 
-  /// Code view, with the project's files listed when there is nothing open to show.
+  /// Code view, with the sidebar in view when there is nothing open to show: its files are what
+  /// to open next, unless another tool was picked.
   func showCode() {
     guard let pid = markdownProjectID, !refusesRemote(!offersCode) else { return }
     let dock = dock(for: pid)
     present(dock)
-    if dock.docs.isEmpty, chromeThread != nil { showFiles() }
+    if dock.docs.isEmpty, chromeThread != nil { showColumn() }
   }
 
   /// The editor is on screen and has the whole window body.
@@ -575,12 +574,11 @@ extension AppModel {
 
   // MARK: The left column
 
-  /// The column lists files, which it only does outside Code view. Asking there for the chats
-  /// leaves what Agents goes back to alone.
-  var showsFiles: Bool {
-    get { !showingCode && agentsShowFiles }
-    set { if !showingCode { agentsShowFiles = newValue } }
-  }
+  /// What the column lists: the chats, except in Code view, where it is the tool picked on its
+  /// icon strip.
+  var columnTool: SideTool { showingCode ? sideTool : .chats }
+  var filesShown: Bool { columnShown && columnTool == .files }
+  var sourceControlShown: Bool { columnShown && columnTool == .sourceControl }
 
   /// The window has room for the column beside the content. Worked out from the two widths
   /// `RootView` measures: a verdict it reported came a layout late, so ⇧⌘M in a small window
@@ -589,8 +587,7 @@ extension AppModel {
   /// The widest the column can be dragged before it would have to give way.
   var widestColumn: CGFloat {
     LeftColumnGeometry.widest(
-      window: windowWidth, rail: Theme.railWidth, code: showingCode, chat: markdownDock?.expanded != true,
-      files: filesDocked ? filesWidth : 0)
+      window: windowWidth, rail: Theme.railWidth, code: showingCode, chat: markdownDock?.expanded != true)
   }
 
   var columnDocked: Bool { sidebarVisible && columnFits && !editorMaximized }
@@ -600,20 +597,43 @@ extension AppModel {
 
   /// Bring the column into view: beside the content where it fits, else over it.
   func showColumn() {
-    if peek == .files { peek = nil }  // it would stay over the column
     guard !columnShown else { return }
     if columnFits, !editorMaximized { sidebarVisible = true } else { peek = .column }
   }
 
+  func hideColumn() {
+    if peek == .column { peek = nil } else { sidebarVisible = false }
+  }
+
   /// ⌃⌘S.
   func toggleColumn() {
-    if peek == .column {
-      peek = nil
-    } else if columnShown {
-      sidebarVisible = false
+    if columnShown { hideColumn() } else { showColumn() }
+  }
+
+  /// The chats, for a request only their list can answer. Code view switches its tool for it.
+  func showChats() {
+    if showingCode { sideTool = .chats }
+    showColumn()
+  }
+
+  /// A tool of the sidebar. The files and Source Control are Code view's, so from Agents this
+  /// goes there.
+  func showTool(_ tool: SideTool) {
+    guard tool != .chats else { return showChats() }
+    guard !projects.isEmpty else { return }
+    if showingCode {
+      sideTool = tool
     } else {
-      showColumn()
+      guard let pid = markdownProjectID, !refusesRemote(!offersCode) else { return }
+      sideTool = tool
+      present(dock(for: pid))
     }
+    showColumn()
+  }
+
+  /// A tool's own key or icon: to it, and again to put the sidebar away.
+  func toggleTool(_ tool: SideTool) {
+    if columnShown, columnTool == tool { hideColumn() } else { showTool(tool) }
   }
 
   // MARK: A checkout's changes
@@ -701,50 +721,9 @@ extension AppModel {
                       from: workPlace?.thread)
   }
 
-  func showFiles() {
-    guard !projects.isEmpty else { return }
-    guard showingCode else {
-      showsFiles = true
-      return showColumn()
-    }
-    if filesFit, !editorMaximized {
-      peek = nil
-      codeShowsFiles = true
-    } else {
-      peek = .files
-    }
-  }
-
-  /// ⇧⌘E: the files, and again to put them away (in Agents, for the chats).
-  func toggleFiles() {
-    guard filesShown else { return showFiles() }
-    if !showingCode {
-      showsFiles = false
-    } else if peek == .files {
-      peek = nil
-    } else {
-      codeShowsFiles = false
-    }
-  }
-
-  // MARK: Files on the right, in Code view
-
-  /// There is room for them beside the code and its chat. The column gives way first, so it
-  /// counts as the strip.
-  private var filesFit: Bool {
-    windowWidth == 0 || filesWidth <= LeftColumnGeometry.widestFiles(
-      window: windowWidth, rail: Theme.railWidth, chat: markdownDock?.expanded != true, column: SessionRail.width)
-  }
-  /// The widest they can be dragged without the column having to give way.
-  var widestFiles: CGFloat {
-    LeftColumnGeometry.widestFiles(
-      window: windowWidth, rail: Theme.railWidth, chat: markdownDock?.expanded != true,
-      column: columnDocked ? columnWidth : SessionRail.width)
-  }
-  /// They stand beside the code.
-  var filesDocked: Bool { showingCode && codeShowsFiles && filesFit && !editorMaximized }
-  /// The files are on screen, on whichever side this view has them.
-  var filesShown: Bool { showingCode ? filesDocked || peek == .files : showsFiles && columnShown }
+  func showFiles() { showTool(.files) }
+  /// ⇧⌘E.
+  func toggleFiles() { toggleTool(.files) }
 
   /// The keyboard is being moved into a pane (navigation, a composer focus request): the panel
   /// stays on screen but stops claiming ⌘S, ⇧⌘P, Esc and ⌘W, which `focused` decides and which

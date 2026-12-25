@@ -609,8 +609,17 @@ private extension CommandPalette {
         PaletteItem(
           id: "files", category: "Actions",
           title: model.filesShown ? "Hide Files" : "Show Files",
-          symbol: "folder", tint: Theme.blue, shortcut: "⇧⌘E",
+          symbol: SideTool.files.symbol, tint: Theme.blue, shortcut: SideTool.files.shortcut,
           action: { [model] in model.toggleFiles() }))
+      if model.offersCode {
+        out.append(
+          PaletteItem(
+            id: "source-control", category: "Actions",
+            title: model.sourceControlShown ? "Hide Source Control" : "Show Source Control",
+            symbol: SideTool.sourceControl.symbol, tint: Theme.green, shortcut: SideTool.sourceControl.shortcut,
+            searchText: "git commit push pull branch merge",
+            action: { [model] in model.toggleTool(.sourceControl) }))
+      }
     }
     if let place = model.workPlace {
       if let p = model.newThreadTarget {

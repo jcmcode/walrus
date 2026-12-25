@@ -818,7 +818,7 @@ struct MarkdownPanelFocus: NSViewRepresentable {
 
   let dock: MarkdownDock
   let areas: [Area]
-  /// The left column or Files lies over the panel (`peek`) and gets the clicks.
+  /// The left column lies over the panel (`peek`) and gets the clicks.
   let covered: Bool
 
   func makeNSView(context: Context) -> FocusView { FocusView() }
@@ -962,7 +962,6 @@ enum MarkdownPanelHitArea {
   /// meaningful while that chat is on screen; one the editor covers lies under it.
   static var chatHoldsKeyboard: Bool {
     if paneHoldsKeyboard { return true }
-    if CodeFilesMarker.hasKeyboard { return false }
     guard let view, let window = view.window, let focused = FocusedRect.of(window) else { return false }
     let panel = view.convert(view.bounds, to: nil)
     return focused.midX > panel.maxX && focused.midY > panel.minY && focused.midY < panel.maxY

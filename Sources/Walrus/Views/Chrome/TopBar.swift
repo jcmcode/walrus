@@ -28,7 +28,7 @@ struct TopBar: View {
   /// Glass themes wrap the trailing actions in a glass capsule with this side padding.
   private static let glassPad: CGFloat = 4
 
-  private var namesProject: Bool { !sidebarVisible || model.showsThreadList || model.showsFiles }
+  private var namesProject: Bool { !sidebarVisible || model.showsThreadList || model.columnTool != .chats }
   private var leadingInset: CGFloat { fullScreen ? 8 : Theme.trafficLightsWidth }
   /// The leading segment: the sidebar's width, or just its controls when there is no sidebar.
   private func segmentWidth(labels: Bool) -> CGFloat {

@@ -854,9 +854,9 @@ enum EditorSnapshots: SnapshotArea {
     mouse(.leftMouseUp, edge + 50)
     try expect(settles { dock.widthFraction.map { abs($0 * size.width - editorWidth - 50) < 1 } == true },
       "dragged: \(dock.widthFraction.map { $0 * size.width } ?? -1) of \(editorWidth + 50)")
-    let layout = (dock.expanded, dock.widthFraction, m.sidebarVisible, m.codeShowsFiles, m.workspace.root)
+    let layout = (dock.expanded, dock.widthFraction, m.sidebarVisible, m.sideTool, m.workspace.root)
     func intact() -> Bool {
-      layout == (dock.expanded, dock.widthFraction, m.sidebarVisible, m.codeShowsFiles, m.workspace.root)
+      layout == (dock.expanded, dock.widthFraction, m.sidebarVisible, m.sideTool, m.workspace.root)
     }
 
     // A double click where the bar has no tab maximizes, and again restores.
@@ -878,7 +878,7 @@ enum EditorSnapshots: SnapshotArea {
     try expect(settles { rect(doc.editor.scroll).width > size.width - 1 }, "it has the whole width: \(rect(doc.editor.scroll))")
     try expect(!m.columnShown, "no column over it")
     m.toggleFiles()
-    try expect(m.filesShown && m.peek == .files && !m.columnShown && m.editorMaximized, "⇧⌘E opens the files over it")
+    try expect(m.filesShown && m.peek == .column && !m.columnDocked && m.editorMaximized, "⇧⌘E opens the files over it")
     m.openInCode("package.json", in: chats[0].id)
     try expect(m.peek == nil && m.editorMaximized, "picking one puts them away")
     dock.selectedID = doc.id
@@ -1545,51 +1545,57 @@ enum EditorSnapshots: SnapshotArea {
         return done()
       }
     }
-    /// The middle of each text field that filters files, across the window.
+    /// Each text field that filters files.
     func searchFields() -> [NSTextField] {
       host.descendants(of: NSTextField.self).filter { $0.placeholderString?.hasSuffix("iles…") == true && $0.window != nil }
     }
-    func field(onRight: Bool) -> NSTextField? {
+    /// The one there is, when it is in the left half of the window.
+    func fieldOnLeft() -> NSTextField? {
       let all = searchFields()
-      return all.count == 1 && (all[0].convert(all[0].bounds, to: nil).midX > size.width / 2) == onRight ? all[0] : nil
+      return all.count == 1 && all[0].convert(all[0].bounds, to: nil).midX < size.width / 2 ? all[0] : nil
     }
-    try expect(settles { m.windowWidth == size.width } && !m.filesShown, "Agents starts with the chats")
-    m.toggleFiles()
-    try expect(m.showsFiles && m.filesShown && settles { field(onRight: false) != nil }, "in Agents they are on the left")
+    try expect(settles { m.windowWidth == size.width } && !m.filesShown && searchFields().isEmpty, "Agents lists only chats")
     try checkReader(m, chat: chat, checkout: checkout, host: host, window: window, settles: settles)
-    m.codeShowsFiles = false
     m.openFile("package.json", in: checkout.path)
     m.openReaderInCode()
     try expect(m.showingCode && m.reader == nil && m.markdownDock?.selected?.title == "package.json", "Open in Code goes there with the file")
-    try expect(!m.showsFiles && m.filesDocked && m.columnShown, "and the list comes along")
-    try expect(settles { field(onRight: true) != nil }, "on the right: \(searchFields().count)")
+    m.showFiles()
+    try expect(m.filesShown && m.columnDocked && settles { fieldOnLeft() != nil }, "the files are on the left: \(searchFields().count)")
 
-    // Right of the editor like the chat, but ⌘W there must not close the chat.
-    guard let search = field(onRight: true) else { return }
+    // ⌘W in the files' search field must not close the chat.
+    guard let search = fieldOnLeft() else { return }
     window.makeFirstResponder(search)
-    try expect(CodeFilesMarker.hasKeyboard && !MarkdownPanelHitArea.chatHoldsKeyboard, "its search field isn't the chat's")
+    try expect(!MarkdownPanelHitArea.chatHoldsKeyboard, "its search field isn't the chat's")
     try expect(m.closeInEditor() && m.markdownDock?.docs.isEmpty == true && m.workspace.root != nil, "⌘W closes the file")
 
     m.toggleFiles()
-    try expect(!m.filesShown && m.columnShown && settles { searchFields().isEmpty }, "⇧⌘E puts them away and leaves the column")
+    try expect(!m.columnShown && settles { searchFields().isEmpty }, "⇧⌘E puts the sidebar away")
     m.toggleFiles()
-    m.showsThreadList = true
-    m.showsFiles = false
+    try expect(m.filesShown && m.columnDocked, "and brings it back")
+    m.toggleTool(.sourceControl)
+    try expect(m.sourceControlShown && !m.filesShown && settles { searchFields().isEmpty }, "⌃⇧G picks Source Control")
+    m.toggleTool(.sourceControl)
+    try expect(!m.columnShown, "its own icon again puts it away")
+    m.toggleThreadList()
+    try expect(m.sideTool == .chats && m.threadsTabSelected && m.columnShown, "⇧⌘K switches to the chats")
+    m.showTool(.sourceControl)
     m.hideMarkdownPanel()
-    try expect(m.showsFiles && !m.threadsTabSelected && settles { field(onRight: false) != nil }, "back on the left in Agents")
-    m.toggleFiles()
+    try expect(m.columnTool == .chats && !m.sourceControlShown, "Agents has no tools")
     m.showCode()
-    try expect(m.filesDocked && m.threadsTabSelected, "Code keeps its own")
-
-    // Less room: the column gives way first, then the files, and each still opens.
-    m.windowWidth = 1200
-    try expect(m.filesDocked && !m.columnShown, "the column gives way first")
-    m.windowWidth = 1000
-    try expect(!m.filesDocked && !m.filesShown, "then the files")
+    try expect(m.sideTool == .sourceControl, "Code keeps the tool that was picked")
+    m.hideMarkdownPanel()
     m.showFiles()
-    try expect(m.peek == .files && m.filesShown, "over the code")
-    m.showColumn()
-    try expect(m.peek == .column && !m.filesShown, "one at a time")
+    try expect(m.showingCode && m.filesShown, "from Agents, Show Files goes to Code")
+
+    // Less room: the column gives way to its strip, and still opens over the code.
+    m.windowWidth = 1200
+    try expect(m.filesShown && m.columnDocked, "beside the code where it fits")
+    m.windowWidth = 1000
+    try expect(!m.columnDocked && !m.filesShown, "then the strip")
+    m.showFiles()
+    try expect(m.peek == .column && m.filesShown, "over the code")
+    m.showChats()
+    try expect(m.peek == .column && !m.filesShown, "another tool in the same place")
     m.toggleColumn()
     try expect(m.peek == nil, "and away")
     print("editor files side: ok")
@@ -1750,7 +1756,7 @@ enum EditorSnapshots: SnapshotArea {
     m.hideMarkdownPanel()
     try expect(settles { m.sidebarVisible && m.columnShown && m.peek == nil }, "the column is beside the agents")
     m.showCode()
-    try expect(m.peek == .files && m.filesShown && !m.columnShown, "⇧⌘M shows the files at once")
+    try expect(m.peek == .column && m.filesShown, "⇧⌘M shows the files at once")
     try expect(settles { searching }, "with the keyboard in their search field: \(responder)")
     escape()
     try expect(m.peek == nil, "Esc puts them away")
@@ -1760,7 +1766,7 @@ enum EditorSnapshots: SnapshotArea {
     try expect(settles { searching }, "⇧⌘E moves the keyboard into the files: \(responder)")
     escape()
     try expect(m.peek == nil && settles { chatHasKeyboard }, "and Esc gives it back to the message box: \(responder)")
-    m.showColumn()
+    m.showChats()
     try expect(settles { m.peek == .column && !chatHasKeyboard && window.firstResponder !== window }, "the chats hold it too: \(responder)")
     escape()
     try expect(m.peek == nil && settles { chatHasKeyboard }, "and give it back: \(responder)")
@@ -1773,7 +1779,7 @@ enum EditorSnapshots: SnapshotArea {
     try bitmap?.representation(using: .png, properties: [:])?.write(to: shotFile)
     defer { try? FileManager.default.removeItem(at: shotFile) }
     m.showFiles()
-    try expect(m.peek == .files, "the files are over the code")
+    try expect(m.peek == .column && m.filesShown, "the files are over the code")
     m.openInCode("shot.png", in: checkout.path)
     try expect(m.peek == nil && dock.selected?.title == "shot.png", "a picture opens in the editor")
     try expect(settles { dock.selected?.shownViewer.map { (window.firstResponder as? NSView)?.isDescendant(of: $0.view) == true } == true },
@@ -1793,7 +1799,7 @@ enum EditorSnapshots: SnapshotArea {
     func puts(_ what: String, _ act: () -> Void) throws {
       m.showCode()
       m.showFiles()
-      try expect(m.peek == .files, "open before \(what)")
+      try expect(m.peek == .column && m.filesShown, "open before \(what)")
       act()
       try expect(m.peek == nil, what + " puts the files away")
       m.leaveBoards()
@@ -2133,10 +2139,17 @@ enum EditorSnapshots: SnapshotArea {
         }
         m.activatePane(chats[0].id)
         for file in files.prefix(3) { m.openInCode(file, in: chats[0].id) }
-        m.codeShowsFiles = withFiles
+        m.sideTool = withFiles ? .files : .chats
         Snapshots.Renderer(dir: r.dir, model: m).shot(
           "layout-\(panes)\(withFiles ? "-files" : "")", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
         if panes == 1, withFiles {
+          let shots = Snapshots.Renderer(dir: r.dir, model: m)
+          m.sideTool = .sourceControl
+          shots.shot("layout-source-control", CGSize(width: 1440, height: 860), settle: 1.2) { RootView(git: git) }
+          m.sidebarVisible = false
+          shots.shot("layout-tool-strip", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
+          m.sidebarVisible = true
+          m.sideTool = .files
           glass(r, m, git)
           FilesSnapshots.checkoutLayouts(r, m, project: project, chats: chats)
         }
@@ -2149,10 +2162,10 @@ enum EditorSnapshots: SnapshotArea {
           m.attention = 1
           m.running = 1
           shots.shot("layout-small", CGSize(width: 1000, height: 640), settle: 0.7) { RootView(git: git) }
-          m.codeShowsFiles = true
-          m.peek = .files
-          shots.shot("layout-small-peek", CGSize(width: 1000, height: 640), settle: 0.7) { RootView(git: git) }
+          m.sideTool = .files
           m.peek = .column
+          shots.shot("layout-small-peek", CGSize(width: 1000, height: 640), settle: 0.7) { RootView(git: git) }
+          m.sideTool = .chats
           shots.shot("layout-small-peek-column", CGSize(width: 1000, height: 640), settle: 0.7) { RootView(git: git) }
           m.peek = nil
           shots.shot("layout-medium-files", CGSize(width: 1200, height: 760), settle: 0.7) { RootView(git: git) }
@@ -2167,7 +2180,6 @@ enum EditorSnapshots: SnapshotArea {
           m.showTerminal = true
           shots.shot("layout-terminal-maximized", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
           m.toggleMaximizedEditor()
-          m.codeShowsFiles = false
           shots.shot("layout-terminal-code", CGSize(width: 1440, height: 860), settle: 0.7) { RootView(git: git) }
           shots.shot("layout-terminal-small", CGSize(width: 1000, height: 640), settle: 0.7) { RootView(git: git) }
           m.toggleTerminalFill()

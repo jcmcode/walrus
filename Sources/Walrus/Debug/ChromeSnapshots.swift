@@ -133,18 +133,17 @@ enum ChromeSnapshots: SnapshotArea {
 
     m.windowWidth = 0  // not the narrow window just drawn, where the column would only peek
     m.newMarkdown()
-    precondition(m.showingCode && m.filesShown && !m.showsFiles)
+    precondition(m.showingCode && m.filesShown)
     m.toggleFiles()
     m.hideMarkdownPanel()
     m.showCode()
     precondition(m.showingCode && !m.filesShown)
     m.hideMarkdownPanel()
     m.showFiles()
-    m.showCode()
-    precondition(m.showingCode && m.filesShown && !m.showsFiles)
+    precondition(m.showingCode && m.filesShown)
     m.hideMarkdownPanel()
-    precondition(!m.showingCode && m.showsFiles)
-    print("PASS Files moves to the right in Code and back to the left in Agents")
+    precondition(!m.showingCode && !m.filesShown && m.columnShown)
+    print("PASS Files is Code's sidebar tool, and Show Files goes there from Agents")
 
     // The project switcher is hidden. The project name must still appear above the chat.
     let checkout = tmp.appendingPathComponent("walrus")
@@ -173,7 +172,7 @@ enum ChromeSnapshots: SnapshotArea {
     // Empty state (no selection).
     let empty = Snapshots.scratchModel(in: tmp, prefix: "e/")
     empty.toggleFiles()
-    precondition(!empty.showsFiles)
+    precondition(!empty.showingCode && !empty.filesShown)
     empty.projects = [p1, p2]
     Snapshots.Renderer(dir: r.dir, model: empty).shot(
       "chrome-window-empty", CGSize(width: 1100, height: 640), settle: 0.3

@@ -246,7 +246,7 @@ enum Snapshots {
       WorkspaceSnapshots.self, ProjectSpacesSnapshots.self, ThreadListSnapshots.self, WorktreeSnapshots.self, SubagentSnapshots.self,
       ScratchSnapshots.self, ThemeSnapshots.self, RambleSnapshots.self, StatusSnapshots.self, HandoffSnapshots.self,
       UsageSnapshots.self, UsagePanelSnapshots.self, BrowserSnapshots.self, ThreadNavSnapshots.self, MCPSnapshots.self, SkillSnapshots.self,
-      MessageSearchSnapshots.self,
+      MessageSearchSnapshots.self, SourceControlSnapshots.self,
       LandingSnapshots.self, MarkdownSnapshots.self, EditorSnapshots.self, LayoutSnapshots.self, CodeChatSnapshots.self, UnifiedChatSnapshots.self, RemoteProjectSnapshots.self, DevicesSnapshots.self, SetupSnapshots.self, SettingsSnapshots.self,
     ]
     var sightings = 0

@@ -59,17 +59,47 @@ public enum MarkdownDockGeometry {
   }
 }
 
-/// Whether the left column, and in Code view the files on the right, stand beside the content or
-/// give way to it.
+/// A tool of the sidebar in Code view, in the order of its icon strip. A new tool is one case
+/// here and its panel in `SidebarView`. The raw value is saved.
+public enum SideTool: String, CaseIterable, Sendable {
+  case files, sourceControl, chats
+
+  public var title: String {
+    switch self {
+    case .files: "Files"
+    case .sourceControl: "Source Control"
+    case .chats: "Chats"
+    }
+  }
+
+  public var symbol: String {
+    switch self {
+    case .files: "folder"
+    case .sourceControl: "arrow.triangle.branch"
+    case .chats: "bubble.left.and.bubble.right"
+    }
+  }
+
+  /// The keys that open it, as its tooltip and the palette name them.
+  public var shortcut: String {
+    switch self {
+    case .files: "⇧⌘E"
+    case .sourceControl: "⌃⇧G"
+    case .chats: "⇧⌘K"
+    }
+  }
+}
+
+/// Whether the left column stands beside the content or gives way to it.
 ///
-/// Code view needs room for the column, the code, a chat and the files. When a window can't hold
-/// them all the column gives way first and becomes the icon strip, then the files, never the
-/// chat. Either opens over the code when asked for (`AppModel.peek`).
+/// Code view needs room for the column, the code and a chat. When a window can't hold them all
+/// the column gives way, to its icon strip, never the chat. It opens over the code when asked
+/// for (`AppModel.peek`).
 public enum LeftColumnGeometry {
   public enum Place: Equatable, Sendable {
     /// Full width, beside the content.
     case docked
-    /// The strip of chat icons.
+    /// A strip of icons: the chats in Agents, the tools in Code.
     case strip
     /// Nothing: the editor is maximized.
     case hidden
@@ -85,15 +115,9 @@ public enum LeftColumnGeometry {
   }
 
   /// The widest a column can be and still leave that. No limit outside Code view.
-  /// - Parameter files: the width the files take on the right, 0 without them.
-  public static func widest(window: CGFloat, rail: CGFloat, code: Bool, chat: Bool, files: CGFloat = 0) -> CGFloat {
+  public static func widest(window: CGFloat, rail: CGFloat, code: Bool, chat: Bool) -> CGFloat {
     guard code else { return .greatestFiniteMagnitude }
-    return window - rail - files - comfortableEditor - (chat ? MarkdownDockGeometry.minimumWorkspace : 0)
-  }
-
-  /// The widest the files on the right can be beside a `column` that wide.
-  public static func widestFiles(window: CGFloat, rail: CGFloat, chat: Bool, column: CGFloat) -> CGFloat {
-    widest(window: window, rail: rail, code: true, chat: chat) - column
+    return window - rail - comfortableEditor - (chat ? MarkdownDockGeometry.minimumWorkspace : 0)
   }
 
   /// - Parameter wanted: the user has the column open.
