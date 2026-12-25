@@ -867,6 +867,23 @@ func incompleteRestoreTests(_ t: T) throws {
     t.expect(rev(repo, ["for-each-ref", "refs/walrus/removed"]).contains("/work"))
     t.eq(try fm.contentsOfDirectory(atPath: repo + ".worktrees"), ["topic"])
   }
+  // Nothing can be written at all, so Git can't even compare. That isn't someone's work.
+  for step in ["added", "written"] {
+    try removed { repo, path in
+      let nonce = UUID().uuidString
+      write(repo + "/.git", "removal-test", nonce)
+      func run(_ action: String) -> String { Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, action]).stdout }
+      _ = run("recreate-" + step)
+      for _ in 0..<2 {
+        let said = run("recover-nothing")
+        t.expect(said.contains("Couldn’t check") && said.contains("walrus-wt-delete-1") && !said.contains("changed since"), said)
+        t.expect(Git.removalPending(path) && rev(repo, ["for-each-ref", "refs/walrus/removed"]).contains("/work"), step)
+        t.eq(try fm.contentsOfDirectory(atPath: repo + ".worktrees"), ["topic"])
+      }
+      t.expect(run("recover").contains("are back"), step)
+      isBack(t, repo, path)
+    }
+  }
   // Git can't give the bytes at all.
   for damage in ["missing", "damaged"] {
     try removed { repo, path in
@@ -985,5 +1002,80 @@ func fullDiskTests(_ t: T) throws {
       t.eq(try fm.contentsOfDirectory(atPath: (path as NSString).deletingLastPathComponent), ["topic"])
       try fm.removeItem(atPath: path)
     }
+  }
+}
+
+/// One disk for everything, as on most Macs, and one that can't exchange two files.
+func oneDiskTests(_ t: T) throws {
+  guard ProcessInfo.processInfo.environment["WALRUS_REMOVAL_VOLUMES"] == "1" else { return }
+  let fm = FileManager.default
+  for format in ["APFS", "HFS+"] {
+    let temp = Git.canonicalPath(fm.temporaryDirectory.path) + "/walrus-one-\(UUID())", volume = temp + "/disk"
+    try fm.createDirectory(atPath: volume, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: temp) }
+    func disk(_ args: [String]) throws {
+      let result = Shell.run(["/usr/bin/hdiutil"] + args, timeout: 90)
+      guard result.ok else { throw GitError(result.stderr) }
+    }
+    try disk(["create", "-quiet", "-size", "96m", "-fs", format, "-volname", "WalrusOne", temp + "/disk.dmg"])
+    try disk(["attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", volume, temp + "/disk.dmg"])
+    defer { _ = Shell.run(["/usr/bin/hdiutil", "detach", "-quiet", "-force", volume], timeout: 60) }
+    let repo = volume + "/repo", fill = volume + "/fill"
+    try git(volume, ["init", "-qb", "main", repo])
+    for (key, value) in [("user.name", "T"), ("user.email", "t@example.invalid"), ("commit.gpgsign", "false")] { try git(repo, ["config", key, value]) }
+    Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+    defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    for name in ["big", "other", "gone"] { write(repo, name, name + "\n") }
+    try git(repo, ["add", "."])
+    try git(repo, ["commit", "-qm", "base"])
+    let path = try Git.addWorktree(repo: repo, branch: "topic", root: "sibling").get()
+    // Random enough that Git can't make it small.
+    var seed: UInt64 = 7
+    let big = String((0..<12_000_000).map { _ -> Character in
+      seed = seed &* 6364136223846793005 &+ 1442695040888963407
+      return Character(UnicodeScalar(UInt8(33 + (seed >> 33) % 90)))
+    })
+    func edit() throws {
+      write(path, "big", big)
+      write(path, "other", "edited\n")
+      write(path, "new", "new\n")
+      try? fm.removeItem(atPath: path + "/gone")
+    }
+    func isEdited(line: UInt = #line) {
+      t.expect(text(path + "/big") == big && text(path + "/other") == "edited\n" && text(path + "/new") == "new\n", format, line: line)
+      t.expect(!fm.fileExists(atPath: path + "/gone") && !Git.removalPending(path), format, line: line)
+      t.expect(rev(repo, ["for-each-ref", "refs/walrus/removed"]) == "", format, line: line)
+      t.expect((try? fm.contentsOfDirectory(atPath: repo + ".worktrees")) == ["topic"], format, line: line)
+    }
+    // With room, everything comes back on both.
+    try edit()
+    _ = try Git.removeWorktreeKeepingThreads(path: path).get()
+    t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges, format)
+    isEdited()
+
+    _ = try Git.removeWorktreeKeepingThreads(path: path).get()
+    /// Leaves `keep` bytes free.
+    func use(_ keep: Int64) {
+      try? fm.removeItem(atPath: fill)
+      var disk = statfs()
+      statfs(volume, &disk)
+      let blocks = max(1, (Int64(disk.f_bavail) * Int64(disk.f_bsize) - keep) / 65536) + (keep == 0 ? 1000 : 0)
+      _ = Shell.run(["/bin/dd", "if=/dev/zero", "of=" + fill, "bs=65536", "count=\(blocks)"], timeout: 120)
+    }
+    use(6 << 20)
+    guard case .failure(let error) = Git.recreateWorktree(repo: repo, path: path, branch: "topic") else { return t.fail("\(format): no failure") }
+    t.expect(error.message.contains("disk is full"), error.message)
+    t.expect(Git.removalPending(path), format)
+    // Walrus comes to the front again and again, and there is even less room now.
+    for keep in [Int64(0), 0, 2 << 20] {
+      use(keep)
+      let said = Git.recoverWorktreeRemovals()
+      t.expect(said.count == 1 && said[0].contains("disk is full") && said[0].contains("walrus-wt-delete-"), "\(format), \(keep): \(said)")
+      t.expect(Git.removalPending(path), "\(format), \(keep)")
+      t.expect(rev(repo, ["for-each-ref", "refs/walrus/removed"]).contains("/work"), format)
+    }
+    try fm.removeItem(atPath: fill)
+    t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges, format)
+    isEdited()
   }
 }

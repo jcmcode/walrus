@@ -505,10 +505,14 @@ extension Git {
         throw GitError("\(first.command), process \(first.pid), is running in \(path). Walrus will finish when it has stopped.")
       }
     }
-    var unwritten = !unfinished && job.aside == nil && recreated(path, main: job.main, branch: job.branch) != nil
+    var unwritten = try !unfinished && job.aside == nil && recreated(path, main: job.main, branch: job.branch) != nil
       ? progress(path, admin: admin, notes, main: job.main) : nil
     // Complete, but Commit and Remove would fail on the lock. A new checkout has none.
     if unwritten == .complete, lock != nil { unwritten = .unused }
+    if unfinished || job.aside != nil, [path, job.main].contains(where: { !WorktreePutBack.hasRoom(for: 0, at: entryExists($0) ? $0 : parent) }) {
+      // The files can't be compared either, and each try would leave another folder behind.
+      throw uncheckable(path, GitError("No space left."), notes)
+    }
     if unfinished || job.aside != nil || unwritten == .unused {
       let kept = try setAside(&job, admin: admin, notes: notes) + stray
       try clear()
@@ -622,14 +626,17 @@ extension Git {
       let disposable = place == folder ? holdsOnly(versions, in: place, main: job.main)
         : isUntouched(place, head: ref, versions: versions, index: notes.index, job: job)
       asideCheckpoint?(.checked, place)
+      // The marker knows these folders, so the next try goes on from here.
+      guard let disposable else { throw uncheckable(job.path, GitError("Git couldn’t compare the files in \(place)."), notes) }
       if !disposable || files?.remove() != true { kept.append(place) }
     }
     return kept
   }
 
   /// True when every file is the commit's or the saved work's, or the start of one: Git was
-  /// stopped mid-write. Git compares them in one go. Only what it can't match is read here.
-  private static func holdsOnly(_ versions: [String], in path: String, main: String) -> Bool {
+  /// stopped mid-write. Git compares them in one go. Only what it can't match is read here. Nil
+  /// when Git couldn't compare them.
+  private static func holdsOnly(_ versions: [String], in path: String, main: String) -> Bool? {
     var unmatched: Set<String>?
     var trees = [[String: (mode: Substring, id: Substring)]]()
     for commit in versions {
@@ -643,12 +650,12 @@ extension Git {
       func names(_ r: Shell.Result) -> [String]? {
         r.ok && !r.stdout.contains("\u{fffd}") ? r.stdout.split(separator: "\0").map(String.init) : nil
       }
-      guard git(["read-tree", commit]).ok else { return false }
+      guard git(["read-tree", commit]).ok else { return nil }
       // Fails when files differ, which is what the next command lists.
       _ = git(["update-index", "-q", "--refresh"])
       guard let extra = names(git(["ls-files", "-z", "--others"])),
         let changed = names(git(["diff-files", "-z", "--name-only", "--no-renames", "--diff-filter=d", "--ignore-submodules=none"])),
-        let listing = names(git(["ls-tree", "-r", "-z", "--full-tree", commit])) else { return false }
+        let listing = names(git(["ls-tree", "-r", "-z", "--full-tree", commit])) else { return nil }
       let other = Set(extra + changed).subtracting([".git"])
       unmatched = unmatched?.intersection(other) ?? other
       var tree = [String: (mode: Substring, id: Substring)]()
@@ -673,7 +680,7 @@ extension Git {
   }
 
   /// A registration as `git worktree add` leaves it: nothing staged, and no commit of its own.
-  private static func isUntouched(_ admin: String, head: String, versions: [String], index: String?, job: PendingRecreate) -> Bool {
+  private static func isUntouched(_ admin: String, head: String, versions: [String], index: String?, job: PendingRecreate) -> Bool? {
     let known: Set<String> = ["HEAD", "ORIG_HEAD", "commondir", "gitdir", "locked", "index", "index.lock", "logs", "refs", "walrus-subagent"]
     guard let names = try? FileManager.default.contentsOfDirectory(atPath: admin), known.isSuperset(of: names),
       job.branch.map({ head == "ref: refs/heads/" + $0 }) ?? versions.contains(head) else { return false }
@@ -686,7 +693,7 @@ extension Git {
       guard commits.allSatisfy({ versions.contains(String($0)) || $0.allSatisfy { $0 == "0" } }) else { return false }
     }
     guard entryExists(admin + "/index") else { return true }
-    guard let staged = stagedTree(admin, main: job.main) else { return false }
+    guard let staged = stagedTree(admin, main: job.main) else { return nil }
     return staged == index || versions.contains { output(g(job.main, ["rev-parse", "--verify", $0 + "^{tree}"])) == staged }
   }
 
@@ -700,12 +707,15 @@ extension Git {
 
   private enum RecreateProgress { case complete, unused }
 
-  /// How far a cut-off recreate got. Nil when someone has worked in the checkout since.
-  private static func progress(_ path: String, admin: String?, _ notes: RemovalNotes, main: String) -> RecreateProgress? {
-    guard let admin, let head = notes.head, output(g(path, ["rev-parse", "--verify", "HEAD^{commit}"])) == head else { return nil }
+  /// How far a cut-off recreate got. Nil when someone has worked in the checkout since. Throws
+  /// when that can't be told, as on a full disk: Git needs room even to compare files.
+  private static func progress(_ path: String, admin: String?, _ notes: RemovalNotes, main: String) throws(GitError) -> RecreateProgress? {
+    guard let admin, let head = notes.head, output(g(path, ["rev-parse", "--verify", "HEAD^{commit}"])) == head,
+      !inProgressOperations.contains(where: { entryExists(admin + "/" + $0) }),
+      g(path, ["ls-files", "--unmerged"]).stdout.isEmpty else { return nil }
     do throws(GitError) {
       let headTree = try checked(g(path, ["rev-parse", "--verify", "\(head)^{tree}"]))
-      guard let index = stagedTree(admin, main: main) else { return nil }
+      guard let index = stagedTree(admin, main: main) else { throw GitError("Git couldn’t read its index.") }
       let onDisk = try workingTreeForRemoval(path, headTree: headTree)
       func changes(_ tree: String) throws(GitError) -> Set<Substring> {
         Set(try checked(g(path, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", tree, onDisk])).split(separator: "\0"))
@@ -716,8 +726,18 @@ extension Git {
       guard index == headTree || index == notes.index else { return nil }
       if try changes(headTree).isDisjoint(with: missing) { return .unused }
       // A file can be half written.
-      return holdsOnly([work, head], in: path, main: main) ? .unused : nil
-    } catch { return nil }
+      guard let partial = holdsOnly([work, head], in: path, main: main) else { throw GitError("Git couldn’t compare the files.") }
+      return partial ? .unused : nil
+    } catch { throw uncheckable(path, error, notes) }
+  }
+
+  /// Nothing was touched, and the marker stays, so trying again is all it takes.
+  private static func uncheckable(_ path: String, _ error: GitError, _ notes: RemovalNotes) -> GitError {
+    let saved = " Your changes are still saved" + (notes.recovery.map { " on branch \($0)" } ?? "") + "."
+    let full = [path, FileManager.default.temporaryDirectory.path].contains { !WorktreePutBack.hasRoom(for: 32 << 20, at: $0) }
+    return full
+      ? GitError("The disk is full, so Walrus couldn’t check \(path)." + saved + " Free some space, then choose Recreate Worktree.")
+      : GitError("Couldn’t check \(path). \(error.message)" + saved + " Walrus will try again.")
   }
 
   /// Put the saved work back into a checkout Git has just made, then forget the notes. With

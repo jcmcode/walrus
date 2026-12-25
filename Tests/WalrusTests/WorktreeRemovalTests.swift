@@ -353,7 +353,14 @@ func removalTestWorker(_ args: [String]) -> Never {
     (try? String(contentsOfFile: args[0] + "/.git/removal-test")) == nonce.uuidString else { exit(2) }
   let repo = args[0]
   Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
-  if args[2] == "recover" {
+  if args[2].hasSuffix("-nothing") {
+    signal(SIGXFSZ, SIG_IGN)
+    var limit = rlimit()
+    guard getrlimit(RLIMIT_FSIZE, &limit) == 0 else { exit(4) }
+    limit.rlim_cur = 0
+    guard setrlimit(RLIMIT_FSIZE, &limit) == 0 else { exit(4) }
+  }
+  if args[2].hasPrefix("recover") {
     for line in Git.recoverWorktreeRemovals() { print(line) }
     exit(0)
   }

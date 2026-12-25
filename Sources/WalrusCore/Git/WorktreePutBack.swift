@@ -69,9 +69,18 @@ struct WorktreePutBack {
     // name, and a name in another case can be the same file. If the new one isn't ready, the
     // old ones stay.
     let kept = keptSpellings(changes)
+    let waiting = Set(missing.map { Git.checkoutKey($0, ignoringCase: true) })
+    func isWaited(_ name: String) -> Bool {
+      if waiting.isEmpty { return false }
+      var part = Git.checkoutKey(name, ignoringCase: true)
+      while !part.isEmpty {
+        if waiting.contains(part) { return true }
+        part = (part as NSString).deletingLastPathComponent
+      }
+      return false
+    }
     for change in changes where change.isGone && !kept.contains(change.name) {
-      if missing.contains(where: { change.name.hasPrefix($0 + "/") || Git.checkoutKey($0, ignoringCase: true) == Git.checkoutKey(change.name, ignoringCase: true) })
-        || !remove(change) { failed.append(change.name) }
+      if isWaited(change.name) || !remove(change) { failed.append(change.name) }
     }
     for change in changes where change.isSubmodule && change.old != "160000" {
       if !remove(change) || !makeFolder(change.name) { failed.append(change.name) }
@@ -205,14 +214,17 @@ struct WorktreePutBack {
     let index = stage + "/index", tree = stage + "/tree"
     if git(["read-tree", work], nil, index, nil).ok { checkOut(files, index: index, into: tree) }
     for (i, change) in files.enumerated() {
-      let file = stage + "/new/\(i)", made = tree + "/" + change.name
+      let file = stage + "/new/\(i)", made = tree + "/" + change.name, part = stage + "/part"
       // What Git wrote, if it is all there and no filter changed it. Otherwise the bytes themselves.
       if isSaved(made, change), rename(made, file) == 0 { ready[change.name] = file }
       else {
         _ = unlink(made)
-        if writeBlob(change, to: file), isSaved(file, change) { ready[change.name] = file }
+        // Only whole files get a name in `new`, so what a crash leaves half done is known.
+        if writeBlob(change, to: part), isSaved(part, change), rename(part, file) == 0 { ready[change.name] = file }
         else {
-          _ = unlink(file)
+          // Before the half that was written makes room again, and after it.
+          if !Self.hasRoom(for: 0, at: stage) { outOfSpace = true }
+          _ = unlink(part)
           // Git says that it couldn't write, but not why.
           let size = Int64(git(["cat-file", "-s", change.id], nil, nil, nil).stdout.trimmingCharacters(in: .newlines))
           if let size, !Self.hasRoom(for: size, at: stage) { outOfSpace = true }
@@ -369,18 +381,21 @@ struct WorktreePutBack {
         guard Self.removeEmpty(change.leaf, in: fd) else { return false }
       } else {
         guard isUntouched(found, change.name) else { return false }
-        guard renameatx_np(AT_FDCWD, file, fd, change.leaf, UInt32(RENAME_SWAP)) == 0 else { return false }
+        guard renameatx_np(AT_FDCWD, file, fd, change.leaf, UInt32(RENAME_SWAP)) == 0 else {
+          // Disks other than APFS may not exchange files. Look once more, then replace it.
+          guard errno == ENOTSUP, let now = Self.info(change.leaf, in: fd), isUntouched(now, change.name) else { return false }
+          return renameat(AT_FDCWD, file, fd, change.leaf) == 0
+        }
         var old = stat()
         if lstat(file, &old) == 0, isUntouched(old, change.name) { return true }
         isOurs = renameatx_np(AT_FDCWD, file, fd, change.leaf, UInt32(RENAME_SWAP)) == 0
         return false
       }
     }
-    guard renameatx_np(AT_FDCWD, file, fd, change.leaf, UInt32(RENAME_EXCL)) == 0 else {
-      noteSpace(errno)
-      return false
-    }
-    return true
+    if renameatx_np(AT_FDCWD, file, fd, change.leaf, UInt32(RENAME_EXCL)) == 0 { return true }
+    if errno == ENOTSUP, Self.info(change.leaf, in: fd) == nil, renameat(AT_FDCWD, file, fd, change.leaf) == 0 { return true }
+    noteSpace(errno)
+    return false
   }
 
   /// A folder with nothing but folders in it.
@@ -402,7 +417,7 @@ struct WorktreePutBack {
   /// True when nothing is left.
   static func clear(_ stage: String, versions: [String], main: String) -> Bool {
     guard Git.entryExists(stage) else { return true }
-    for name in ["tree", "index", "index.lock", "list"] { try? FileManager.default.removeItem(atPath: stage + "/" + name) }
+    for name in ["tree", "part", "index", "index.lock", "list"] { try? FileManager.default.removeItem(atPath: stage + "/" + name) }
     guard let files = UnchangedFiles(stage) else { return false }
     var known = Set<String>()
     for commit in versions {

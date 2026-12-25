@@ -63,6 +63,7 @@ runSuites([
   ("removal-branch.lock", recoveryBranchLockTests),
   ("removal-recreate.incomplete", incompleteRestoreTests),
   ("removal-recreate.full-disk", fullDiskTests),
+  ("removal-recreate.one-disk", oneDiskTests),
   ("removal-recreate.branch", deletedRecoveryBranchTests),
   ("removal-rollback.conflicts", rollbackConflictTests),
   ("removal-rollback.missing", rollbackMissingFolderTests),
