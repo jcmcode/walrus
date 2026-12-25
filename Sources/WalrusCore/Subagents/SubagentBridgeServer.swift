@@ -171,7 +171,8 @@ public final class SubagentBridgeServer: @unchecked Sendable {
   public func token(for threadID: UUID) -> String {
     let mac = HMAC<SHA256>.authenticationCode(
       for: Data(threadID.uuidString.lowercased().utf8), using: SymmetricKey(data: secretKey))
-    return mac.map { String(format: "%02x", $0) }.joined()
+    // Not `String(format:)`: a host makes one of these for every thread as Walrus launches.
+    return mac.map { ($0 < 16 ? "0" : "") + String($0, radix: 16) }.joined()
   }
 
   @discardableResult
@@ -420,6 +421,8 @@ public final class SubagentBridgeClient: @unchecked Sendable {
   /// A restarting server gets a short reconnection window. Explicit close is permanent.
   private func ensureConnected() throws -> BridgeConnection {
     let deadline = Date().addingTimeInterval(5)
+    // Launch waits here for a host it just started, which takes a few dozen milliseconds.
+    var pause: UInt32 = 5_000
     while true {
       do {
         return try connectOnce()
@@ -427,7 +430,8 @@ public final class SubagentBridgeClient: @unchecked Sendable {
         throw SubagentBridgeServer.BridgeError.closed
       } catch {
         if Date() >= deadline { throw error }
-        usleep(150_000)
+        usleep(pause)
+        pause = min(pause * 2, 150_000)
       }
     }
   }

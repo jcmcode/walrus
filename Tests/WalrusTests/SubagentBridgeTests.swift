@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import WalrusCore
 
@@ -869,6 +870,11 @@ func subagentBridgeTests(_ t: T) throws {
       try s2.start()
       let tok2 = s2.register(threadID: rootThread.id, depth: 0)
       t.eq(tok1, tok2)  // deterministic HMAC token survives restart!
+      // Helpers started by an older build keep the token it gave them.
+      for id in (0..<50).map({ _ in UUID() }) {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(id.uuidString.lowercased().utf8), using: SymmetricKey(data: try Data(contentsOf: keyFile)))
+        t.eq(s2.token(for: id), mac.map { String(format: "%02x", $0) }.joined())
+      }
 
       let r2 = try rc.requestSync("bridge/meta", retryOnDrop: true)
       t.eq(r2["server"]?.string, "s2")
