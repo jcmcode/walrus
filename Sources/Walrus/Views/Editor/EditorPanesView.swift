@@ -95,10 +95,15 @@ private struct EditorPaneView: View {
     VStack(spacing: 0) {
       MarkdownTabBar(dock: dock, pane: pane, width: size.width, alone: alone)
       if dock.panes.changesPane == pane.id, let place = model.workPlace {
-        DiffPanel(model: model.changes(in: place.cwd), threadID: place.thread).id(place.cwd)
+        DiffPanel(model: model.changes(in: place.cwd), threadID: place.thread, inEditor: true).id(place.cwd)
       } else if let doc = dock.doc(pane.selected) {
         MarkdownDocumentPane(doc: doc, dock: dock, pane: pane.id, width: size.width).id(doc.id)
       } else {
+        // Beside another pane it keeps the place of a header, so the two line up.
+        if !alone {
+          Color.clear.frame(height: MarkdownTabBar.headerHeight).background(Theme.bg)
+          Hairline()
+        }
         EditorEmptyState(inUse: dock.panes.focused == pane.id)
       }
     }
