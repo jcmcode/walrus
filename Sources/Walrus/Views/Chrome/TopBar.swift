@@ -108,6 +108,16 @@ struct TopBar: View {
 
   // MARK: Leading segment (over the sidebar)
 
+  /// Puts the view switch on the sidebar's centre line, over its tabs. Where the traffic lights
+  /// and sidebar button reach that far, or there is no sidebar, it stays just after the button.
+  private func switchLead(labels: Bool) -> CGFloat {
+    guard sidebarVisible else { return Self.switchGap }
+    // The glass sidebar is inset unevenly, which moves its centre.
+    let center = sidebarWidth / 2 + (Theme.isGlass ? (Theme.floatingInset - 2) / 2 : 0)
+    let start = (center - ViewSwitch.width(labels: labels) / 2).rounded()
+    return max(Self.switchGap, start - leadingInset - Self.button)
+  }
+
   private func sidebarSegment(labels: Bool) -> some View {
     HStack(spacing: 0) {
       Color.clear.frame(width: leadingInset)
@@ -119,7 +129,7 @@ struct TopBar: View {
       }
       .accessibilityLabel(model.columnShown ? "Collapse sidebar" : "Expand sidebar")
       .keyboardShortcut("s", modifiers: [.command, .control])
-      if !model.projects.isEmpty { ViewSwitch(labels: labels).padding(.leading, Self.switchGap) }
+      if !model.projects.isEmpty { ViewSwitch(labels: labels).padding(.leading, switchLead(labels: labels)) }
     }
   }
 
