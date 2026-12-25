@@ -13,20 +13,21 @@ public enum JSON: Codable, Hashable, Sendable {
 
   public init(from decoder: Decoder) throws {
     let c = try decoder.singleValueContainer()
+    // Commonest first: each failed attempt throws, which costs more than the decode.
     if c.decodeNil() {
       self = .null
+    } else if let s = try? c.decode(String.self) {
+      self = .string(s)
+    } else if let o = try? c.decode([String: JSON].self) {
+      self = .object(o)
+    } else if let a = try? c.decode([JSON].self) {
+      self = .array(a)
     } else if let b = try? c.decode(Bool.self) {
       self = .bool(b)
     } else if let i = try? c.decode(Int.self) {
       self = .int(i)
     } else if let d = try? c.decode(Double.self) {
       self = .double(d)
-    } else if let s = try? c.decode(String.self) {
-      self = .string(s)
-    } else if let a = try? c.decode([JSON].self) {
-      self = .array(a)
-    } else if let o = try? c.decode([String: JSON].self) {
-      self = .object(o)
     } else {
       throw DecodingError.dataCorruptedError(in: c, debugDescription: "not JSON")
     }
