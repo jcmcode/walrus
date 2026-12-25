@@ -61,13 +61,11 @@ public struct NotificationFeed: Codable, Equatable, Sendable {
     Set(items.lazy.filter { !$0.read }.compactMap(\.threadID))
   }
 
-  /// Add a notification. A repeat of the same unread event refreshes the existing entry
-  /// instead of stacking. A session's own events (`threadEvent`) carry what happened in
-  /// their body ("wants to run: swift test", the end of a reply), so every one differs: a
-  /// thread keeps one unread entry of those per kind and source session (so two subagents
-  /// asking under one owner each keep theirs), showing the latest. Everything else
-  /// matches on title and body, so two different things said about one thread (a merge
-  /// result and the agent's "finished", two setup failures) each keep their own entry.
+  /// Add a notification. A repeat of the same unread event refreshes the existing entry instead of
+  /// stacking. A session's own events (`threadEvent`) say what happened in their body, so every
+  /// one differs: a thread keeps one unread entry of those per kind and source session, showing
+  /// the latest. Everything else matches on title and body, so two different things said about
+  /// one thread each keep their own entry.
   public mutating func add(_ n: AppNotification) {
     let collapses = n.threadEvent == true && n.threadID != nil
     if let i = items.firstIndex(where: {

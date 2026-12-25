@@ -41,6 +41,10 @@ package enum TokenLogs {
 
   // MARK: Codex
 
+  private static let codexKinds: [StaticString] = [
+    "\"token_usage_record\"", "\"token_count\"", "\"turn_context\"", "\"session_meta\"", "\"thread_settings_applied\"",
+  ]
+
   /// A line of a Codex rollout. Newer versions write a `token_usage_record` per response;
   /// older ones only repeat a `token_count` with the session's running total. Both are keyed by
   /// that total, so a log that has both counts each response once.
@@ -53,7 +57,7 @@ package enum TokenLogs {
   ) -> TokenEvent? {
     // The kind is at the front of the line; most lines are large and irrelevant.
     let head = UnsafeRawBufferPointer(rebasing: line.prefix(300))
-    guard ["\"token_usage_record\"", "\"token_count\"", "\"turn_context\"", "\"session_meta\"", "\"thread_settings_applied\""].contains(where: { contains(head, $0) }),
+    guard codexKinds.contains(where: { contains(head, $0) }),
       let o = object(line), let payload = o["payload"] as? [String: Any]
     else { return nil }
     let usage: [String: Any], total: Int
@@ -140,12 +144,14 @@ package enum TokenLogs {
 
   // MARK: Parsing
 
+  private static let effortSuffixes: Set<Substring> = ["minimal", "low", "medium", "high", "xhigh", "max"]
+
   /// The name prices are listed under: no release date, and for Antigravity no effort level
   /// ("claude-opus-5-5-high").
   package static func canonical(_ model: String, dropEffort: Bool = false) -> String {
     var parts = model.split(separator: "-")
     if parts.count > 1, let last = parts.last, last.count == 8, last.allSatisfy(\.isNumber) { parts.removeLast() }
-    if dropEffort, parts.count > 1, let last = parts.last, ["minimal", "low", "medium", "high", "xhigh", "max"].contains(last) {
+    if dropEffort, parts.count > 1, let last = parts.last, effortSuffixes.contains(last) {
       parts.removeLast()
     }
     return parts.joined(separator: "-")

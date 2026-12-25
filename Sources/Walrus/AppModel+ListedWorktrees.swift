@@ -12,18 +12,17 @@ extension AppModel {
       switch preview {
       case .success(let detail): warning = detail
       case .failure(let error):
-        postNotification(AppNotification(kind: .error, title: "Cannot remove “\(row.name)”", body: error.message))
-        return
+        return postNotification(.error, "Cannot remove “\(row.name)”", error.message)
       }
-      let alert = NSAlert()
-      alert.messageText = "Remove the worktree for “\(row.name)”?"
-      alert.informativeText = "The branch stays. Uncommitted changes and detached commits are saved to a recovery branch. "
-        + "Ignored files (build output, dependencies, local config) are deleted.\n\n" + row.id
+      let alert = NSAlert(
+        "Remove the worktree for “\(row.name)”?",
+        "The branch stays. Uncommitted changes and detached commits are saved to a recovery branch. "
+          + "Ignored files (build output, dependencies, local config) are deleted.\n\n" + row.id)
       if let warning { showWorktreeNames(warning, in: alert) }
       guard await confirmCleanup(alert, button: "Remove Worktree") else { return }
       let item = ListedWorktreeRemoval(row, repo: project.path, managedRoot: nil)
       if let reason = await removeListed(item, project: project) {
-        postNotification(AppNotification(kind: .error, title: "Removal needs attention for “\(row.name)”", body: reason))
+        postNotification(.error, "Removal needs attention for “\(row.name)”", reason)
       }
     }
   }
@@ -61,19 +60,19 @@ extension AppModel {
         eligible.append(item)
       }
     }
-    let alert = NSAlert()
-    let bytes = WorktreeSummary.totalBytes(eligible.map(\.row))
-    let kept = skipped.isEmpty ? "" : "\n\nSkipped\n" + skipped.joined(separator: "\n")
     if eligible.isEmpty {
-      alert.messageText = "No merged worktrees to remove"
+      let alert = NSAlert("No merged worktrees to remove", "")
       showWorktreeNames(skipped.joined(separator: "\n"), in: alert)
       if let mainWindow { _ = await alert.beginSheetModal(for: mainWindow) }
       return
     }
-    alert.messageText = "Remove \(eligible.count) merged worktree\(eligible.count == 1 ? "" : "s")?"
-    let estimate = bytes.map { "Free \(WorktreeSummary.space($0)) in \(project.name). APFS clones may share space. " }
-    alert.informativeText = (estimate ?? "Space to free in \(project.name) is unknown. ")
-      + "Chats and branches stay. Ignored files, including local config, are deleted."
+    let estimate = WorktreeSummary.totalBytes(eligible.map(\.row))
+      .map { "Free \(WorktreeSummary.space($0)) in \(project.name). APFS clones may share space. " }
+    let alert = NSAlert(
+      "Remove \(eligible.count) merged worktree\(eligible.count == 1 ? "" : "s")?",
+      (estimate ?? "Space to free in \(project.name) is unknown. ")
+        + "Chats and branches stay. Ignored files, including local config, are deleted.")
+    let kept = skipped.isEmpty ? "" : "\n\nSkipped\n" + skipped.joined(separator: "\n")
     let names = eligible.map { $0.row.name + ($0.row.bytes == nil ? " (size unknown)" : "") }
     showWorktreeNames(names.joined(separator: "\n") + kept, in: alert)
     guard await confirmCleanup(alert, button: "Remove All Merged") else { return }
@@ -83,9 +82,9 @@ extension AppModel {
         skipped.append("\(item.row.name) — \(reason)")
       } else { count += 1 }
     }
-    postNotification(AppNotification(
-      kind: skipped.isEmpty ? .finished : .error, title: "Removed \(count) merged worktree\(count == 1 ? "" : "s")",
-      body: skipped.isEmpty ? "Chats and branches kept." : "Skipped or incomplete\n" + skipped.joined(separator: "\n")))
+    postNotification(
+      skipped.isEmpty ? .finished : .error, "Removed \(count) merged worktree\(count == 1 ? "" : "s")",
+      skipped.isEmpty ? "Chats and branches kept." : "Skipped or incomplete\n" + skipped.joined(separator: "\n"))
   }
 
   /// A few dozen branches plus skip reasons can push the confirmation off a laptop screen.
@@ -106,7 +105,6 @@ extension AppModel {
 
   func confirmCleanup(_ alert: NSAlert, button: String) async -> Bool {
     guard let mainWindow else { return false }
-    alert.alertStyle = .warning
     alert.addButton(withTitle: "Cancel")
     alert.addButton(withTitle: button).hasDestructiveAction = true
     return await alert.beginSheetModal(for: mainWindow) == .alertSecondButtonReturn
@@ -115,16 +113,8 @@ extension AppModel {
   /// Include sessions even when their shell has changed directories or has no mounted view.
   func terminalNames(in row: WorktreeSummary) -> Set<String> {
     var names: Set<String> = [Tmux.folderSessionName(row.id)]
-    for id in row.users {
-      guard let thread = threadInfo(for: id) else { continue }
-      names.insert(terminalSessionName(thread))
-      names.insert(OpenInTerminal.sessionName(thread))
-      names.formUnion(TerminalTabStore.shared.sessionNames(for: .thread(id)))
-    }
-    for entry in ScratchStore.shared.entries where entry.item.isTerminal && entry.ownerThread.map(row.users.contains) == true {
-      names.insert(ScratchWindows.sessionName(entry.id))
-    }
-    return names
+    for thread in row.users.compactMap(threadInfo(for:)) { names.formUnion(terminalSessionNames(of: thread)) }
+    return names.union(companionTerminals(of: Set(row.users)).map { ScratchWindows.sessionName($0.id) })
   }
 
   func listedRefusal(_ item: ListedWorktreeRemoval, project: Project, reserved: Bool = false) -> String? {
@@ -196,9 +186,9 @@ extension AppModel {
         TerminalTabStore.shared.forgetFolders(in: row.id)
         forgetCheckouts(removed: row.id)
         if item.managedRoot == nil {
-          postNotification(AppNotification(
-            kind: .finished, title: "Removed worktree “\(row.name)”",
-            body: saved.map { "Saved work on recovery branch \($0)." } ?? "Branch kept."))
+          postNotification(
+            .finished, "Removed worktree “\(row.name)”",
+            saved.map { "Saved work on recovery branch \($0)." } ?? "Branch kept.")
         }
       }
       return nil

@@ -34,20 +34,24 @@ public enum FileTree {
     let root = Box()
     for p in paths {
       let parts = components(p)
-      guard !parts.isEmpty else { continue }
+      guard let file = parts.last else { continue }
       var cur = root
       for d in parts.dropLast() {
-        let n = cur.dirs[d] ?? Box()
-        cur.dirs[d] = n
-        cur = n
+        if let child = cur.dirs[d] {
+          cur = child
+        } else {
+          let child = Box()
+          cur.dirs[d] = child
+          cur = child
+        }
       }
-      cur.files.insert(parts.last!)
+      cur.files.insert(file)
     }
     func make(_ b: Box, prefix: String) -> [FileNode] {
-      let dirs = b.dirs.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-        .map { name -> FileNode in
+      let dirs = b.dirs.sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
+        .map { name, child -> FileNode in
           let path = prefix + name
-          return FileNode(name: name, path: path, isDir: true, children: make(b.dirs[name]!, prefix: path + "/"))
+          return FileNode(name: name, path: path, isDir: true, children: make(child, prefix: path + "/"))
         }
       let files = b.files.filter { b.dirs[$0] == nil }.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         .map { FileNode(name: $0, path: prefix + $0, isDir: false) }

@@ -87,7 +87,7 @@ package struct EditorTabs: Codable, Equatable, Sendable {
   /// Each field on its own, so a value another build wrote never loses the list.
   package init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
-    tabs = ((try? c.decode([Lossy].self, forKey: .tabs)) ?? []).compactMap(\.tab)
+    tabs = ((try? c.decode([LenientValue<Tab>].self, forKey: .tabs)) ?? []).compactMap(\.value)
     selected = try? c.decodeIfPresent(String.self, forKey: .selected)
     visible = (try? c.decodeIfPresent(Bool.self, forKey: .visible)) ?? false
     expanded = (try? c.decodeIfPresent(Bool.self, forKey: .expanded)) ?? false
@@ -95,12 +95,6 @@ package struct EditorTabs: Codable, Equatable, Sendable {
     split = try? c.decodeIfPresent(Split.self, forKey: .split)
     checkout = try? c.decodeIfPresent(String.self, forKey: .checkout)
     closed = try? c.decodeIfPresent(Closed.self, forKey: .closed)
-  }
-
-  /// A tab that can't be read is left out alone.
-  private struct Lossy: Decodable {
-    let tab: Tab?
-    init(from decoder: Decoder) throws { tab = try? Tab(from: decoder) }
   }
 
   package static func decode(_ data: Data) -> [UUID: EditorTabs] {

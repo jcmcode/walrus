@@ -96,7 +96,7 @@ struct NotificationList: View {
     }
     .buttonStyle(NotificationLinkStyle())
     .padding(.horizontal, 12).padding(.vertical, 9)
-    .overlay(alignment: .bottom) { Rectangle().fill(Theme.border).frame(height: 1) }
+    .overlay(alignment: .bottom) { Hairline() }
   }
 
   @ViewBuilder

@@ -9,15 +9,11 @@ struct TerminalPlace: Hashable, Identifiable {
   let owner: TerminalOwner
   let cwd: String
   var id: TerminalOwner { owner }
-
-  init(owner: TerminalOwner, cwd: String) {
-    self.owner = owner
-    self.cwd = cwd
-  }
-
-  init(_ thread: ThreadInfo) { self.init(owner: .thread(thread.id), cwd: thread.cwd) }
-
   var thread: UUID? { if case .thread(let id) = owner { id } else { nil } }
+}
+
+extension TerminalPlace {
+  init(_ thread: ThreadInfo) { self.init(owner: .thread(thread.id), cwd: thread.cwd) }
 }
 
 /// A panel can follow a different chat while tmux is answering. Only the

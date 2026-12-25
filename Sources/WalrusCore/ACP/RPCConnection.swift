@@ -205,11 +205,10 @@ public final class RPCConnection: @unchecked Sendable {
   func sendControl(_ line: String) { write(line: Data((line + "\n").utf8)) }
 
   /// Stop the process (SIGTERM, then SIGKILL after a grace period).
-  public func terminate() { terminate(saying: nil) }
-
+  ///
   /// `last` is a final line for `RemoteLink`. It is written in the same step that closes the
   /// pipe: queued on its own it would find the pipe already given up.
-  func terminate(saying last: String?) {
+  public func terminate(saying last: String? = nil) {
     guard let p = stopWriting(saying: last), p.isRunning else { return }
     DispatchQueue.global().async { Self.stop(p, grace: last == nil ? 2 : 3) }
   }
@@ -351,11 +350,9 @@ public final class RPCConnection: @unchecked Sendable {
 
   /// Synchronously stop the process: close stdin, SIGTERM, wait up to `grace`
   /// seconds, then SIGKILL. Blocks the caller (meant for app termination).
-  public func terminateNow(grace: TimeInterval = 1.5) { terminateNow(grace: grace, saying: nil) }
-
-  /// The process's exit status, or nil if it had to be killed.
+  /// Returns the process's exit status, or nil if it had to be killed.
   @discardableResult
-  func terminateNow(grace: TimeInterval, saying last: String?) -> Int32? {
+  public func terminateNow(grace: TimeInterval = 1.5, saying last: String? = nil) -> Int32? {
     guard let p = stopWriting(saying: last) else { return nil }
     Self.stop(p, grace: grace)
     return !p.isRunning && p.terminationReason == .exit ? p.terminationStatus : nil

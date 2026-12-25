@@ -52,18 +52,21 @@ enum RemoteSSHCommands {
       + "to inspect and save it, then \(retryAction)."
   }
 
+  /// Interactive CLI sign-in command for an already-installed agent.
+  private static func loginCommand(for id: String, agents: [AgentSpec]) -> String? {
+    switch id {
+    case "claude": return "claude"
+    case "codex": return "codex login --device-auth"
+    default:
+      let tui = agents.first(where: { $0.id == id })?.tuiCommand?.trimmingCharacters(in: .whitespacesAndNewlines)
+      return tui?.isEmpty == false ? tui : nil
+    }
+  }
+
   /// Short hint naming the CLI sign-in commands when more than one agent was found.
   static func signInPrompt(for foundAgentIDs: [String], agents: [AgentSpec]) -> String {
     guard foundAgentIDs.count > 1 else { return "Sign in there once if you haven’t:" }
-    let commands = foundAgentIDs.compactMap { id -> String? in
-      switch id {
-      case "claude": return "claude"
-      case "codex": return "codex login --device-auth"
-      default:
-        let tui = agents.first(where: { $0.id == id })?.tuiCommand?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return tui?.isEmpty == false ? tui : nil
-      }
-    }
+    let commands = foundAgentIDs.compactMap { loginCommand(for: $0, agents: agents) }
     guard !commands.isEmpty else { return "Sign in there once if you haven’t:" }
     return "Sign in there once if you haven’t (then run \(commands.joined(separator: " or "))):"
   }
@@ -71,22 +74,10 @@ enum RemoteSSHCommands {
   /// Copyable Terminal command to sign in on `device` for already-installed agents.
   static func signInCommand(for foundAgentIDs: [String], agents: [AgentSpec], device: RemoteDevice) -> String {
     let login = target(for: device)
-    guard foundAgentIDs.count == 1, let id = foundAgentIDs.first else {
-      return "ssh \(login)"
-    }
-    switch id {
-    case "claude":
-      return "ssh -t \(login) claude"
-    case "codex":
-      return "ssh -t \(login) 'codex login --device-auth'"
-    default:
-      if let tui = agents.first(where: { $0.id == id })?.tuiCommand?.trimmingCharacters(in: .whitespacesAndNewlines),
-        !tui.isEmpty
-      {
-        return "ssh -t \(login) \(tui.contains(where: \.isWhitespace) ? RemoteCommand.quote(tui) : tui)"
-      }
-      return "ssh \(login)"
-    }
+    guard foundAgentIDs.count == 1, let id = foundAgentIDs.first,
+      let cmd = loginCommand(for: id, agents: agents)
+    else { return "ssh \(login)" }
+    return "ssh -t \(login) \(cmd.contains(where: \.isWhitespace) ? RemoteCommand.quote(cmd) : cmd)"
   }
 
   /// Copyable Terminal command to install and sign in to a supported CLI on a fresh server.
@@ -148,8 +139,7 @@ struct HostKeyConfirmationCard: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-        .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+        .outlined(Theme.panel, radius: Theme.radius)
       Text("Only trust this key if you recognize the server’s fingerprint.")
         .settingsNote()
       HStack(spacing: 8) {
@@ -160,8 +150,7 @@ struct HostKeyConfirmationCard: View {
       }
     }
     .padding(10)
-    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.amber.opacity(0.45), lineWidth: 1))
+    .outlined(Theme.raised, stroke: Theme.amber.opacity(0.45), radius: Theme.radius)
   }
 
   /// Strips SSH's interactive yes/no question and avoids repeating the SHA256 fingerprint
@@ -624,14 +613,17 @@ struct DeviceEditor: View {
     VStack(alignment: .leading, spacing: 9) {
       field("Host", help: "user@host, an alias from ~/.ssh/config, or a pasted ssh command") {
         placeholderField("Host", text: $hostInput, placeholder: "user@host, alias, or ssh command", mono: true)
+          .settingsField()
           .onSubmit { unpackHostInputIfNeeded() }
       }
       field("Name", help: "Optional label shown in Walrus") {
         placeholderField("Name", text: $name, placeholder: current.device?.destination ?? "Optional", mono: false)
+          .settingsField()
       }
       field("Port", help: "Leave blank to use SSH’s default") {
         placeholderField("Port", text: $portText, placeholder: "Default", mono: true)
           .frame(width: 96, alignment: .leading)
+          .settingsField()
       }
       field("Identity file", help: "Optional private key on this Mac") {
         HStack(spacing: 6) {
@@ -716,24 +708,14 @@ struct DeviceEditor: View {
     }
   }
 
-  /// Drawn with an explicit placeholder overlay because plain `TextField` ignores prompt color
-  /// inside `settingsForm()` and would render empty hints at full text brightness.
   private func placeholderField(
     _ label: String, text: Binding<String>, placeholder: String, mono: Bool
   ) -> some View {
-    TextField(label, text: text, prompt: Text(verbatim: ""))
-      .font(mono ? Theme.mono(12) : Theme.ui(13))
+    let font = mono ? Theme.mono(12) : Theme.ui(13)
+    return TextField(label, text: text, prompt: Text(verbatim: ""))
+      .font(font)
       .foregroundStyle(Theme.text)
-      .overlay(alignment: .leading) {
-        if text.wrappedValue.isEmpty {
-          Text(placeholder)
-            .font(mono ? Theme.mono(12) : Theme.ui(13))
-            .foregroundStyle(Theme.textMuted)
-            .lineLimit(1)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
-      }
+      .placeholderOverlay(placeholder, shown: text.wrappedValue.isEmpty, font: font)
   }
 
   private func field<Control: View>(
@@ -745,9 +727,7 @@ struct DeviceEditor: View {
         .foregroundStyle(Theme.textDim)
         .frame(width: Self.labelWidth, alignment: .leading)
         .accessibilityHidden(true)
-      control()
-        .labelsHidden()
-        .modifier(DeviceFieldChrome(isWrapped: title == "Identity file"))
+      control().labelsHidden()
     }
     .help(help)
   }
@@ -779,8 +759,7 @@ struct DeviceEditor: View {
       }
       .padding(9)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.red.opacity(0.35), lineWidth: 1))
+      .outlined(Theme.raised, stroke: Theme.red.opacity(0.35), radius: Theme.radius)
     }
   }
 
@@ -865,8 +844,7 @@ struct DeviceEditor: View {
     }
     .padding(9)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.raised, radius: Theme.radius)
   }
 
   @ViewBuilder
@@ -1117,21 +1095,6 @@ private struct CommandCopyChip: View {
     .padding(.leading, 7)
     .padding(.trailing, 3)
     .padding(.vertical, 3)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.corner(5)))
-    .overlay(RoundedRectangle(cornerRadius: Theme.corner(5)).stroke(Theme.border, lineWidth: 1))
-  }
-}
-
-/// Applies `settingsField()` unless the control already styled its own inner field (Identity file).
-private struct DeviceFieldChrome: ViewModifier {
-  let isWrapped: Bool
-
-  @ViewBuilder
-  func body(content: Content) -> some View {
-    if isWrapped {
-      content
-    } else {
-      content.settingsField()
-    }
+    .outlined(Theme.panel)
   }
 }

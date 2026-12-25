@@ -1,10 +1,8 @@
 import Foundation
 
-/// The few transcript facts that cards, headers and the island show: counts and one-line
-/// previews. `ThreadSession.summary` keeps them current incrementally and publishes them only
-/// when one actually changes. A view that reads `items` re-runs on every ~24 ms streaming
-/// flush and usually scans the whole transcript again; one that reads `summary` re-runs only
-/// when what it displays changes.
+/// The few transcript facts that cards, headers and the island show. `ThreadSession.summary`
+/// keeps them current incrementally and publishes them only when one changes, so a view that
+/// reads it doesn't re-run (and rescan the transcript) on every ~24 ms streaming flush.
 public struct TranscriptSummary: Equatable, Sendable {
   public private(set) var toolCount = 0
   public private(set) var userTurnCount = 0

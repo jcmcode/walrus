@@ -93,7 +93,7 @@ struct MenuBarPanelView: View {
   }
 
   private var divider: some View {
-    Rectangle().fill(Theme.border).frame(height: 1).padding(.vertical, 4)
+    Hairline().padding(.vertical, 4)
   }
 
   private func sectionTitle(_ s: String) -> some View {

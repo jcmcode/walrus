@@ -90,6 +90,35 @@ struct ChromeChip: View {
   }
 }
 
+/// A menu item label that shows a checkmark when selected.
+struct CheckMenuLabel: View {
+  let title: String
+  let checked: Bool
+
+  init(_ title: String, checked: Bool) {
+    self.title = title
+    self.checked = checked
+  }
+
+  var body: some View {
+    if checked { Label(title, systemImage: "checkmark") } else { Text(title) }
+  }
+}
+
+/// A rounded content sheet set into a flat window's frame (main window and Settings).
+/// Glass themes leave the background open because their chrome floats instead.
+struct ContentSheet: ViewModifier {
+  let enabled: Bool
+
+  func body(content: Content) -> some View {
+    let shape = RoundedRectangle(cornerRadius: enabled ? Theme.radiusLarge : 0, style: .continuous)
+    content
+      .background(enabled ? Theme.bg : .clear)
+      .clipShape(shape)
+      .overlay { shape.strokeBorder(enabled ? Theme.border : .clear, lineWidth: 1).allowsHitTesting(false) }
+  }
+}
+
 extension NSPasteboard {
   /// Replaces the general pasteboard with plain text, for the panels' copy buttons and menus.
   @MainActor static func copyText(_ s: String) {

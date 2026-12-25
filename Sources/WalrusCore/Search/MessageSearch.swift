@@ -110,10 +110,10 @@ package enum MessageSearch {
     for chat in chats {
       if shouldStop() { return [] }
       if let items = live[chat.id], !items.isEmpty {
-        let messages = items.reversed().lazy
-          .filter { searches($0.kind) && range(of: query, in: $0.text) != nil }
-          .map { Message(item: $0.id, date: $0.date, text: $0.text) }
-        let all = Array(messages)
+        let all = items.reversed().compactMap {
+          searches($0.kind) && range(of: query, in: $0.text) != nil
+            ? Message(item: $0.id, date: $0.date, text: $0.text) : nil
+        }
         guard let newest = all.map(\.date).max() else { continue }
         found.append(Found(chat: chat, count: all.count, newest: newest, messages: all))
       } else if let rows = indexed[chat.id], let newest = rows.map(\.date).max() {
@@ -221,14 +221,15 @@ package enum MessageSearch {
     let matchEnd = match.location + match.length
     let before = plain(whole.location, match.location)
     let after = plain(matchEnd, whole.location + whole.length)
-    let found = line(text.substring(with: match))
+    let matchText = text.substring(with: match)
+    let found = line(matchText)
     var head = line(before)
-    if before.last?.isWhitespace == true || text.substring(with: match).first?.isWhitespace == true, !head.isEmpty {
+    if before.last?.isWhitespace == true || matchText.first?.isWhitespace == true, !head.isEmpty {
       head += " "
     }
     if whole.location > 0 { head = "…" + head }
     var tail = line(after)
-    if after.first?.isWhitespace == true || text.substring(with: match).last?.isWhitespace == true, !tail.isEmpty {
+    if after.first?.isWhitespace == true || matchText.last?.isWhitespace == true, !tail.isEmpty {
       tail = " " + tail
     }
     if whole.location + whole.length < text.length { tail += "…" }

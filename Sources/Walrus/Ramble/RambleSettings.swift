@@ -22,11 +22,7 @@ struct RambleSettings: View {
             get: { model.config.planner.agent },
             set: { agent in
               guard agent != model.config.planner.agent else { return }
-              var planner = model.config.planner
-              planner.agent = agent
-              planner.model = nil
-              planner.effort = nil
-              model.config.planner = planner
+              model.config.planner = PlannerSettings(agent: agent, model: nil, effort: nil)
             })
         ) {
           ForEach(model.agentChoices(keeping: model.config.planner.agent)) { Text($0.name).tag($0.id) }
@@ -34,17 +30,11 @@ struct RambleSettings: View {
           SettingLabel(.planner, "Reads your ramble and the project, never edits it, and proposes agent sessions.")
         }
         .setting(.planner)
-        Picker(selection: $model.config.planner.model) {
-          Text("Agent default").tag(String?.none)
-          ForEach(modelChoices, id: \.self) { Text($0).tag(String?.some($0)) }
-        } label: {
+        AgentOptionPicker(selection: $model.config.planner.model, choices: modelChoices) {
           SettingLabel(.plannerModel)
         }
         .setting(.plannerModel)
-        Picker(selection: $model.config.planner.effort) {
-          Text("Agent default").tag(String?.none)
-          ForEach(effortChoices, id: \.self) { Text($0).tag(String?.some($0)) }
-        } label: {
+        AgentOptionPicker(selection: $model.config.planner.effort, choices: effortChoices) {
           SettingLabel(.plannerEffort)
         }
         .setting(.plannerEffort)

@@ -63,14 +63,13 @@ final class SessionHost: SubagentHost {
     didSet { if !worktreeRemovedNotices.isEmpty { wakeClient() } }
   }
   /// Prompts on their way back to composers. Their bubbles have left the transcript, so one
-  /// stays here until a window answers that it saved it (`host/returned`): delivering it is
-  /// not enough, the window can die between reading a delivery and writing the draft.
-  /// `sent` only says the attached window has been sent it once.
+  /// stays here until a window answers that it saved it (`host/returned`): the window can die
+  /// between reading a delivery and writing the draft. `sent` only says the attached window
+  /// has been sent it once.
   ///
-  /// They are also the only copy of that text, so every change is written to
-  /// `returnsURL` at once, before the transcript without the bubbles is saved. A host that
-  /// stops with some outstanding (retired, Quit, no window within the grace period, a
-  /// crash) leaves the file, and the next host offers its prompts again; a window skips
+  /// They are also the only copy of that text, so every change is written to `returnsURL` at
+  /// once, before the transcript without the bubbles is saved. A host that stops with some
+  /// outstanding leaves the file, and the next host offers its prompts again; a window skips
   /// those it had saved. So they never hold up retiring an idle host.
   private var returned: [(thread: ThreadInfo, prompt: ReturnedPrompt, sent: Bool)] = []
   private let returnsURL: URL
@@ -78,11 +77,14 @@ final class SessionHost: SubagentHost {
   /// What the attached window listed. Empty for a window from before the list.
   private var windowFeatures: Set<String> = []
   /// Whether the attached window takes prompts back, with a receipt for each.
-  private var takesPrompts: Bool { windowFeatures.contains(SessionHostFeature.returnReceipts.rawValue) }
-  /// Whether the attached window reads `SessionDelivery.setupNotices`.
-  private var takesSetupNotices: Bool { windowFeatures.contains(SessionHostFeature.worktreeSetupNotices.rawValue) }
-  /// Whether the attached window reads `SessionDelivery.worktreeRemovedNotices`.
-  private var takesWorktreeNotices: Bool { windowFeatures.contains(SessionHostFeature.worktreeControl.rawValue) }
+  private var takesPrompts: Bool { windowReads(.returnReceipts) }
+  private func windowReads(_ feature: SessionHostFeature) -> Bool { windowFeatures.contains(feature.rawValue) }
+  /// Something other than returned prompts is waiting for the attached window.
+  private var hasNews: Bool {
+    !dirty.isEmpty || !notices.isEmpty || installRequested
+      || (windowReads(.worktreeSetupNotices) && !setupNotices.isEmpty)
+      || (windowReads(.worktreeControl) && !worktreeRemovedNotices.isEmpty)
+  }
   private var pending: SessionDelivery?
   private var sequence = 0
   private var ownerWatch: DispatchSourceProcess?
@@ -202,10 +204,10 @@ final class SessionHost: SubagentHost {
     return makeSession(thread, cached: store.loadTranscript(thread.id))
   }
 
-  /// The session for a GUI action. A missing one is built from its cached transcript, read
-  /// and decoded off the main actor so a long history doesn't stall every other session's
-  /// streaming. `fresh` says it was built here, from that file; `fingerprint` (only when
-  /// `fingerprinting`) is that file's, as the session shows it, computed off the main actor too.
+  /// The session for a GUI action. A missing one is built from its cached transcript, decoded
+  /// off the main actor so a long history doesn't stall every other session's streaming.
+  /// `fresh` says it was built here; `fingerprint` (only when `fingerprinting`) is that file's,
+  /// as the session shows it.
   private func sessionForAction(_ info: ThreadInfo, fingerprinting: Bool)
     async -> (session: ThreadSession, fresh: Bool, fingerprint: TranscriptFingerprint?) {
     if let s = sessions[info.id] { return (s, false, nil) }
@@ -371,8 +373,8 @@ final class SessionHost: SubagentHost {
       dirty.formUnion(sessions.keys)
     }
     let back = takesPrompts ? returnsToSend(all: restoring) : []
-    let setup = takesSetupNotices && !setupNotices.isEmpty ? setupNotices : nil
-    let removed = takesWorktreeNotices && !worktreeRemovedNotices.isEmpty ? worktreeRemovedNotices : nil
+    let setup = windowReads(.worktreeSetupNotices) && !setupNotices.isEmpty ? setupNotices : nil
+    let removed = windowReads(.worktreeControl) && !worktreeRemovedNotices.isEmpty ? worktreeRemovedNotices : nil
     let changes = dirty.compactMap { id -> SessionChange? in
       guard let s = sessions[id] else { return nil }
       let change = SessionChange(s, changedRows: rowEdits[id])
@@ -396,7 +398,7 @@ final class SessionHost: SubagentHost {
 
   private func requestInstall(_ method: String, pid: Int?) throws -> JSON {
     guard method == "installer/update", pid == Int(owner), !handingOff, !finished else {
-      throw RPCError(code: RPCError.invalidParams, message: "No matching running Walrus installation")
+      throw RPCError.invalid("No matching running Walrus installation")
     }
     installRequested = true
     wakeClient()
@@ -409,14 +411,14 @@ final class SessionHost: SubagentHost {
     switch method {
     case "host/attach":
       guard p["version"]?.int == 1, let pid = p["pid"]?.int, pid > 1, pid <= Int(Int32.max) else {
-        throw RPCError(code: RPCError.invalidParams, message: "Incompatible session host")
+        throw RPCError.invalid("Incompatible session host")
       }
       guard handingOff || owner == pid_t(pid) else {
-        throw RPCError(code: RPCError.invalidParams, message: "Another Walrus window owns this host")
+        throw RPCError.invalid("Another Walrus window owns this host")
       }
       // Each window says what it reads. One from before the list gets the old behaviour.
       windowFeatures = Set(p["features"]?.array?.compactMap(\.string) ?? [])
-      browser.supportsPageTools = windowFeatures.contains(SessionHostFeature.browserPageTools.rawValue)
+      browser.supportsPageTools = windowReads(.browserPageTools)
       for s in sessions.values { s.returnsUnsentPrompts = takesPrompts }
       // Prompts handed back while no window was attached, or to one that died before it
       // saved them, wait for this one. A window that can't take them gets the bubbles back.
@@ -427,7 +429,7 @@ final class SessionHost: SubagentHost {
     case "host/claim":
       guard let pid = p["pid"]?.int, pid > 1, pid <= Int(Int32.max),
         handingOff || owner == pid_t(pid) else {
-        throw RPCError(code: RPCError.invalidParams, message: "Session host ownership changed")
+        throw RPCError.invalid("Session host ownership changed")
       }
       handingOff = false
       releaseGeneration += 1  // cancels the release timer
@@ -448,7 +450,7 @@ final class SessionHost: SubagentHost {
         versions.allSatisfy { $0.1 == 0 || store.waitForTranscript($0.0, version: $0.1) }
       }.value
       guard landed else {
-        throw RPCError(code: RPCError.internalError, message: "Could not save the transcript")
+        throw RPCError.failed("Could not save the transcript")
       }
       let before = returned
       returned.removeAll { $0.prompt.id.map(ids.contains) ?? false }
@@ -456,13 +458,11 @@ final class SessionHost: SubagentHost {
         // The file still offers them to the next host. Answering would have the window
         // forget its receipts, and then take them a second time.
         returned = before
-        throw RPCError(code: RPCError.internalError, message: "Could not save returned prompts")
+        throw RPCError.failed("Could not save returned prompts")
       }
       return .null
     case "host/wake":
-      if !dirty.isEmpty || !notices.isEmpty || (takesSetupNotices && !setupNotices.isEmpty)
-        || (takesWorktreeNotices && !worktreeRemovedNotices.isEmpty)
-        || (takesPrompts && returned.contains { !$0.sent }) || installRequested || finished { return true }
+      if hasNews || finished || (takesPrompts && returned.contains { !$0.sent }) { return true }
       // A reattached GUI supersedes an outstanding wait from the previous connection.
       return await withCheckedContinuation { next in
         waiting?.resume(returning: false)
@@ -498,44 +498,44 @@ final class SessionHost: SubagentHost {
       var accepted: [String]?
       var submissionRefusal: String?
       switch action {
-      case .connect, .send:
-        guard s.spec.enabled else {
-          throw RPCError(code: RPCError.invalidParams, message: "Enable this agent in Settings before starting a turn.")
+      case .connect:
+        try requireEnabled(s)
+        s.connect()
+      case .send(let text, let files):
+        try requireEnabled(s)
+        // A window that keeps an outbox names the prompt; the reply says it is queued.
+        let submission = features.contains(SessionHostFeature.submissionIDs.rawValue) ? p["submission"]?.string : nil
+        let expected = p["ifHostStopCount"]?.int
+        let thread = info.id
+        var taken = true
+        func journaled() -> Bool {
+          returned.contains { $0.thread.id == thread && $0.prompt.id == submission }
         }
-        if case .send(let text, let files) = action {
-          // A window that keeps an outbox names the prompt; the reply says it is queued.
-          let submission = features.contains(SessionHostFeature.submissionIDs.rawValue) ? p["submission"]?.string : nil
-          let expected = p["ifHostStopCount"]?.int
-          let thread = info.id
-          if let submission {
-            func journaled() -> Bool {
-              returned.contains { $0.thread.id == thread && $0.prompt.id == submission }
+        if let submission {
+          if journaled() {
+            accepted = [submission]
+          } else if let pending = s.submitNamed(text, attachments: files, id: submission, ifStopCount: expected) {
+            // The writer may take the prompt or Stop may return it while the wait
+            // for the transcript is outstanding. Resolve all copies of this action once.
+            var saved = false
+            if pending.accepted == nil {
+              let version = store.transcriptVersion(thread), store = store
+              saved = await Task.detached(priority: .userInitiated) {
+                store.waitForTranscript(thread, version: version)
+              }.value
             }
-            if journaled() {
+            if s.acceptsSubmission(pending, transcriptSaved: saved, returned: journaled()) {
               accepted = [submission]
-            } else if let pending = s.submitNamed(text, attachments: files, id: submission, ifStopCount: expected) {
-              // The writer may take the prompt or Stop may return it while the wait
-              // for the transcript is outstanding. Resolve all copies of this action once.
-              let saved: Bool
-              if pending.accepted == nil {
-                let version = store.transcriptVersion(thread), store = store
-                saved = await Task.detached(priority: .userInitiated) {
-                  store.waitForTranscript(thread, version: version)
-                }.value
-              } else { saved = false }
-              if s.acceptsSubmission(pending, transcriptSaved: saved, returned: journaled()) {
-                accepted = [submission]
-              } else {
-                submissionRefusal = ThreadSession.transcriptSaveRefusal
-              }
-            } else if let expected, expected != s.stopCount {
-              submissionRefusal = "Your message wasn’t sent because the thread was stopped."
+            } else {
+              submissionRefusal = ThreadSession.transcriptSaveRefusal
             }
-          } else if !s.submit(text, attachments: files, id: nil, ifStopCount: expected),
-            let expected, expected != s.stopCount {
-            submissionRefusal = "Your message wasn’t sent because the thread was stopped."
-          }
-        } else { s.connect() }
+          } else { taken = false }
+        } else {
+          taken = s.submit(text, attachments: files, id: nil, ifStopCount: expected)
+        }
+        if !taken, let expected, expected != s.stopCount {
+          submissionRefusal = "Your message wasn’t sent because the thread was stopped."
+        }
       case .cancel: s.cancelTurn()  // the requesting mirror already counted this Stop
       case .respond(let id, let choice): s.respond(promptID: id, optionID: choice)
       case .mode(let id): s.setMode(id)
@@ -543,9 +543,7 @@ final class SessionHost: SubagentHost {
       case .setting(let id, let value): s.setSetting(id, value: value)
       case .shutdown: s.shutdown()
       case .retry(let errorID):
-        guard s.spec.enabled else {
-          throw RPCError(code: RPCError.invalidParams, message: "Enable this agent in Settings before starting a turn.")
-        }
+        try requireEnabled(s)
         // Only the error the window showed the button under: if that turn was superseded
         // while the click travelled, a different prompt has failed since and is not resent.
         if let errorID, errorID == s.retryItemID { s.retry() }
@@ -555,11 +553,9 @@ final class SessionHost: SubagentHost {
         break  // a repeat of a switch already made
       case .switchAgent(let id):
         let spec = resolvedSpec(id)
-        guard spec.enabled else {
-          throw RPCError(code: RPCError.invalidParams, message: "Enable \(spec.name) in Settings before switching to it.")
-        }
+        guard spec.enabled else { throw RPCError.invalid("Enable \(spec.name) in Settings before switching to it.") }
         guard s.switchAgent(to: spec) else {
-          throw RPCError(code: RPCError.invalidParams, message: "Wait for the current turn to finish before switching agents.")
+          throw RPCError.invalid("Wait for the current turn to finish before switching agents.")
         }
       case .editThread(let original, let edit):
         // A GUI edit must preserve agent-assigned IDs and preferences changed since delivery.
@@ -675,12 +671,14 @@ final class SessionHost: SubagentHost {
     }
   }
 
+  private func requireEnabled(_ s: ThreadSession) throws {
+    guard s.spec.enabled else { throw RPCError.invalid("Enable this agent in Settings before starting a turn.") }
+  }
+
   /// Only the host can tell whether an adapter can reload or a bridge caller is still waiting.
   /// Check and shut down in one main-actor turn so no new work can start between them.
   private func canRetire(after ack: Int) -> Bool {
-    dirty.isEmpty && notices.isEmpty && (!takesSetupNotices || setupNotices.isEmpty)
-      && (!takesWorktreeNotices || worktreeRemovedNotices.isEmpty) && !installRequested
-      && (pending == nil || pending?.sequence == ack) && idleEnoughToStop
+    !hasNews && (pending == nil || pending?.sequence == ack) && idleEnoughToStop
   }
 
   private func wakeClient() {
@@ -709,12 +707,11 @@ final class SessionHost: SubagentHost {
     }
   }
 
-  /// No window came back, so nobody will receive the threads' final state the way Quit
-  /// delivers it. Merge it into the saved index for the next launch: the session IDs that let
-  /// a thread resume, and subagent threads spawned since the window left (with any worktree).
-  /// Only into an index that decoded, never over an unreadable or missing one. A partly readable
-  /// one is merged too, because the sessions' state matters more, but only after `loadMergeable`
-  /// keeps a copy of the file, since saving rewrites it without what couldn't be read.
+  /// No window came back, so nobody will receive the threads' final state the way Quit delivers
+  /// it. Merge it into the saved index: the session IDs that let a thread resume, and subagent
+  /// threads spawned since the window left. Never over an unreadable or missing index; for a
+  /// partly readable one `loadMergeable` keeps a copy first, since saving drops what couldn't
+  /// be read.
   private func saveIndexForNextLaunch() {
     guard var index = store.loadMergeable() else { return }
     let projectIDs = Set(index.projects.map(\.id))

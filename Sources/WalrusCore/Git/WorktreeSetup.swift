@@ -901,13 +901,7 @@ public struct WorktreeSetupNotice: Codable, Equatable, Sendable {
   /// Nil when setup was skipped because the worktree derives from a fork pull request;
   /// otherwise the lines reported by `WorktreeSetupRuns`.
   public var lines: [String]?
-  public var isFailure: Bool
-
-  public init(thread: ThreadInfo, lines: [String]? = nil, isFailure: Bool = false) {
-    self.thread = thread
-    self.lines = lines
-    self.isFailure = isFailure
-  }
+  public var isFailure = false
 
   /// True when setup was withheld because the subagent descends from a fork pull request.
   public var isForkSkip: Bool { lines == nil }

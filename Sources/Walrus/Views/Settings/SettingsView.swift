@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 import WalrusCore
 
@@ -52,7 +51,7 @@ struct SettingsView: View {
           .background(ChromeDragArea())
         page
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .modifier(SettingsSheet(enabled: !glass))
+          .modifier(ContentSheet(enabled: !glass))
           .padding([.trailing, .bottom], glass ? 0 : 8)
       }
     }
@@ -90,19 +89,6 @@ struct SettingsView: View {
     case .github: GitHubSettings()
     case .docs: DocsSettings()
     }
-  }
-}
-
-/// The page as a rounded sheet set into the window's frame, like the main window's content.
-private struct SettingsSheet: ViewModifier {
-  let enabled: Bool
-
-  func body(content: Content) -> some View {
-    let shape = RoundedRectangle(cornerRadius: enabled ? Theme.radiusLarge : 0, style: .continuous)
-    content
-      .background(enabled ? Theme.bg : .clear)
-      .clipShape(shape)
-      .overlay { shape.strokeBorder(enabled ? Theme.border : .clear, lineWidth: 1).allowsHitTesting(false) }
   }
 }
 
@@ -183,13 +169,7 @@ private struct SettingsSidebar: View {
         .textFieldStyle(.plain)
         .font(Theme.ui(12))
         .foregroundStyle(Theme.text)
-        // Drawn here because the field ignores a color set on its own prompt.
-        .overlay(alignment: .leading) {
-          if query.isEmpty {
-            Text("Search settings and docs").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
-              .allowsHitTesting(false).accessibilityHidden(true)
-          }
-        }
+        .placeholderOverlay("Search settings and docs", shown: query.isEmpty, font: Theme.ui(12))
         .focused($searching)
         .onSubmit { reveal(picked, results) }
         .onKeyPress(.downArrow) { move(1, results) }

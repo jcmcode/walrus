@@ -13,11 +13,11 @@ struct FileLinkContext: Equatable {
   var baseDir: String
   /// Identifies what `open` does (a thread id, or the document path).
   var owner: String
-  /// Called with an absolute path of an existing file.
-  var open: (String) -> Void
   /// `open` also takes `path:line` and shows that line. Off by default: an opener that
   /// reads the path's extension must not be handed a suffix.
   var acceptsLine = false
+  /// Called with an absolute path of an existing file.
+  var open: (String) -> Void
 
   /// The text is about files on another device. A path in it may also exist here, as some
   /// other file, so nothing in it is looked up or opened.
@@ -26,17 +26,6 @@ struct FileLinkContext: Equatable {
   /// Whether `url` names a file here, directly or through an editor (`vscode://file/…`).
   static func opensLocalFile(_ url: URL) -> Bool {
     url.isFileURL || url.scheme == FileLinkRewriter.scheme || url.host == "file"
-  }
-
-  /// Without an `owner`, every context is distinct, as any closure would be.
-  init(
-    baseDir: String, owner: String = UUID().uuidString, acceptsLine: Bool = false,
-    open: @escaping (String) -> Void
-  ) {
-    self.baseDir = baseDir
-    self.owner = owner
-    self.acceptsLine = acceptsLine
-    self.open = open
   }
 
   static func == (lhs: Self, rhs: Self) -> Bool {

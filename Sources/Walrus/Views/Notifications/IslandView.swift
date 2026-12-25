@@ -309,6 +309,26 @@ struct IslandView: View {
       .animation(chevronAnimation, value: island.expanded)
   }
 
+  private func dismissButton(size: CGFloat, iconSize: CGFloat, label: String, help: String) -> some View {
+    Button { island.dismissPeek() } label: {
+      Image(systemName: "xmark")
+        .font(.system(size: iconSize, weight: .bold))
+        .foregroundStyle(IslandPalette.inkMuted)
+        .frame(width: size, height: size)
+        .contentShape(Circle())
+    }
+    .accessibilityLabel(label)
+    .help(help)
+  }
+
+  private func peekPill(_ title: String, fg: Color, bg: Color, weight: Font.Weight = .semibold, pad: CGFloat = 10) -> some View {
+    Text(title)
+      .font(Theme.ui(11, weight))
+      .foregroundStyle(fg)
+      .padding(.horizontal, pad).frame(height: 24)
+      .background(bg, in: Capsule())
+  }
+
   // MARK: - Compact Peek Banners
 
   private func permissionPeek(_ row: IslandActivity.Row) -> some View {
@@ -345,43 +365,23 @@ struct IslandView: View {
 
       if let prompt, let allow = actions?.allow {
         Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: allow.id) } label: {
-          Text("Allow")
-            .font(Theme.ui(11, .semibold))
-            .foregroundStyle(IslandPalette.background)
-            .padding(.horizontal, 10).frame(height: 24)
-            .background(IslandPalette.amber, in: Capsule())
+          peekPill("Allow", fg: IslandPalette.background, bg: IslandPalette.amber)
         }
         .help(allow.name)
       }
       if let prompt, let deny = actions?.deny {
         Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: deny.id) } label: {
-          Text("Deny")
-            .font(Theme.ui(11, .medium))
-            .foregroundStyle(IslandPalette.ink)
-            .padding(.horizontal, 9).frame(height: 24)
-            .background(IslandPalette.tileHover, in: Capsule())
+          peekPill("Deny", fg: IslandPalette.ink, bg: IslandPalette.tileHover, weight: .medium, pad: 9)
         }
         .help(deny.name)
       }
       if actions?.allow == nil && actions?.deny == nil {
         Button { island.expand() } label: {
-          Text("Review")
-            .font(Theme.ui(11, .semibold))
-            .foregroundStyle(IslandPalette.background)
-            .padding(.horizontal, 10).frame(height: 24)
-            .background(IslandPalette.amber, in: Capsule())
+          peekPill("Review", fg: IslandPalette.background, bg: IslandPalette.amber)
         }
         .help("Inspect all permission options")
       }
-      Button { island.dismissPeek() } label: {
-        Image(systemName: "xmark")
-          .font(.system(size: 9, weight: .bold))
-          .foregroundStyle(IslandPalette.inkMuted)
-          .frame(width: 20, height: 20)
-          .contentShape(Circle())
-      }
-      .accessibilityLabel("Dismiss banner")
-      .help("Hide banner")
+      dismissButton(size: 20, iconSize: 9, label: "Dismiss banner", help: "Hide banner")
     }
     .buttonStyle(IslandPressStyle())
     .padding(.horizontal, 14)
@@ -410,15 +410,7 @@ struct IslandView: View {
       .accessibilityLabel("Open finished session, \(row.thread.title)")
       .help("Open \(row.thread.title)")
 
-      Button { island.dismissPeek() } label: {
-        Image(systemName: "xmark")
-          .font(.system(size: 8.5, weight: .bold))
-          .foregroundStyle(IslandPalette.inkMuted)
-          .frame(width: 18, height: 18)
-          .contentShape(Circle())
-      }
-      .accessibilityLabel("Dismiss completion notice")
-      .help("Dismiss")
+      dismissButton(size: 18, iconSize: 8.5, label: "Dismiss completion notice", help: "Dismiss")
     }
     .buttonStyle(IslandPressStyle())
     .padding(.horizontal, 14)

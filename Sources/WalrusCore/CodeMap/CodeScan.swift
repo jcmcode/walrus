@@ -505,3 +505,11 @@ struct ScanState {
     return out
   }
 }
+
+/// One slot per concurrent work item, each written once by its worker.
+final class LockedSlots<Element>: @unchecked Sendable {
+  private let lock = NSLock()
+  private(set) var all: [Element]
+  init(repeating initial: Element, count: Int) { all = Array(repeating: initial, count: count) }
+  func set(_ n: Int, _ value: Element) { lock.withLock { all[n] = value } }
+}

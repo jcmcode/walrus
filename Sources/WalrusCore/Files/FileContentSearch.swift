@@ -145,13 +145,10 @@ package enum FileContentSearch {
   // MARK: Running
 
   /// Search `cwd`. Cancelling the task stops the search process.
-  @concurrent package static func search(
-    _ query: String, cwd: String, regex: Bool = false, limit: Int = defaultLimit,
-    timeout: TimeInterval = 10
-  ) async -> Results {
+  @concurrent package static func search(_ query: String, cwd: String) async -> Results {
     let cancel = Cancellation()
     return await withTaskCancellationHandler {
-      searchBlocking(query, cwd: cwd, regex: regex, limit: limit, timeout: timeout, cancel: cancel)
+      searchBlocking(query, cwd: cwd, cancel: cancel)
     } onCancel: {
       cancel.cancel()
     }
@@ -191,10 +188,8 @@ package enum FileContentSearch {
   /// settles it: a linked checkout whose metadata is gone makes git say "not a git
   /// repository" too, and its ignored files must still not be searched. Any other doubt (a
   /// broken config, a timeout, cancellation) also counts as a repository.
-  package static func isRepository(
-    _ cwd: String, timeout: TimeInterval = 5, cancel: Cancellation = Cancellation(), path: String? = nil
-  ) -> Bool {
-    probeRepository(cwd, deadline: Date().addingTimeInterval(timeout), cancel: cancel, path: path).isRepository
+  package static func isRepository(_ cwd: String) -> Bool {
+    probeRepository(cwd, deadline: Date().addingTimeInterval(5), cancel: Cancellation(), path: nil).isRepository
   }
 
   private static func probeRepository(
@@ -212,19 +207,18 @@ package enum FileContentSearch {
     guard let git = Shell.which("git", path: path) else { return (false, false) }
     if cancel.isCancelled { return (true, false) }
     if Date() >= deadline { return (true, true) }
-    var env = Shell.repositoryNeutral()
-    if let path { env["PATH"] = path }
-    // The message is matched below, so it must not arrive translated.
-    env["LC_ALL"] = "C"
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    let r = captureStream(
-      executable: git, arguments: [git, "rev-parse", "--git-dir"],
-      environment: env, cwd: cwd, captureStderr: true,
-      maxBytes: 64 * 1024, deadline: deadline, cancel: cancel
-    )
+    var env = environment(path: path)
+    env["LC_ALL"] = "C"  // The probe matches Git's error text.
+    var bytes: [UInt8] = []
+    let maxBytes = 64 * 1024
+    let r = stream(git, arguments: [git, "rev-parse", "--git-dir"], cwd: cwd, environment: env,
+      captureStderr: true, deadline: deadline, cancel: cancel) { chunk in
+      bytes.append(contentsOf: chunk.prefix(maxBytes - bytes.count))
+      return bytes.count < maxBytes
+    }
     if cancel.isCancelled { return (true, false) }
     if r.timedOut { return (true, true) }
-    let stderr = String(decoding: r.bytes, as: UTF8.self)
+    let stderr = String(decoding: bytes, as: UTF8.self)
     return (!(r.status == 128 && stderr.contains("not a git repository")), false)
   }
 
@@ -255,17 +249,7 @@ package enum FileContentSearch {
     }
   }
 
-  /// How long a search process group gets to exit after SIGTERM before it is killed, and how
-  /// long its exit is waited for after that.
-  static let terminationGrace = ChildProcessGroup.terminationGrace
-
-  /// Run one search command, reading hits as they arrive. Blocks, but never for much longer
-  /// than `timeout`: call off the main thread.
-  ///
-  /// The child runs in its own process group (`POSIX_SPAWN_SETPGROUP`), so cancel, timeout
-  /// or an early cap stop both a wrapper script and every grandchild it started. Nothing
-  /// waits on the process without a deadline: SIGTERM, then SIGKILL after `terminationGrace`;
-  /// the pipe is polled, never read blind.
+  /// Stop one hit past the cap to distinguish an exact fit from a truncated search.
   package static func run(
     _ argv: [String], cwd: String, limit: Int, timeout: TimeInterval,
     cancel: Cancellation = Cancellation(), path: String? = nil
@@ -273,27 +257,12 @@ package enum FileContentSearch {
     if cancel.isCancelled { return (Results(), 143) }
     if timeout <= 0 { return (Results(timedOut: true), 143) }
     guard let first = argv.first, let exe = Shell.which(first, path: path) else { return (Results(), 127) }
-    var env = Shell.repositoryNeutral()
-    if let path { env["PATH"] = path }
-    // A read-only search must never take a lock an agent's commit is waiting for.
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    let arguments = [exe] + Array(argv.dropFirst())
-    guard let spawned = ChildProcessGroup.spawn(
-      executable: exe, arguments: arguments, environment: env, cwd: cwd, captureStderr: false)
-    else { return (Results(), 127) }
-    let pid = spawned.pid
-    let fd = spawned.readFD
-    // Adopted once running, so a cancel can always signal the group; one that came first stops it here.
-    if !cancel.adopt(pid) { kill(-pid, SIGTERM) }
-
     var results = Results()
     var buffer: [UInt8] = []
-    // One past the cap tells "exactly the cap" from "more exist".
     let readLimit = limit == .max ? limit : limit + 1
     var total = 0
-    let output = readOutput(
-      of: pid, from: fd, chunkSize: 64 * 1024, deadline: Date().addingTimeInterval(timeout), cancel: cancel
-    ) { chunk in
+    let output = stream(exe, arguments: [exe] + argv.dropFirst(), cwd: cwd, environment: environment(path: path),
+      captureStderr: false, deadline: Date().addingTimeInterval(timeout), cancel: cancel) { chunk in
       total += chunk.count
       buffer.append(contentsOf: chunk)
       // No complete record yet. Avoid rescanning a long line for every chunk.
@@ -305,34 +274,45 @@ package enum FileContentSearch {
     }
     if output.stoppedEarly {
       results.truncated = true
-      kill(-pid, SIGTERM)
     } else if !buffer.isEmpty, !output.toldToStop {
       results.hits.append(contentsOf: parse(buffer, complete: true, limit: readLimit - results.hits.count).hits)
     }
-    close(fd)
-    // Detach from `cancel` before reaping `pid` so a late cancel can never signal a reused pid.
-    _ = cancel.adopt(nil)
-    let status = ChildProcessGroup.stop(pid, wasAsked: output.toldToStop || output.stoppedEarly, termElapsed: output.graceElapsed)
     if results.hits.count > limit {
       results.hits.removeLast(results.hits.count - limit)
       results.truncated = true
     }
     results.timedOut = output.timedOut && !output.stoppedEarly
-    // A process that wouldn't even die to SIGKILL in time has no status to read.
-    return (results, output.stoppedEarly ? 0 : status ?? 143)
+    return (results, output.stoppedEarly ? 0 : output.status)
   }
 
-  /// Read the output of process group `pid` from `fd` as it arrives, handing each chunk to
-  /// `take` until the stream ends or `take` returns false (`stoppedEarly`). A cancel or the
-  /// deadline sends the group SIGTERM (`toldToStop`), after which reading goes on for at
-  /// most `terminationGrace` (`graceElapsed`) even if the pipe stays open.
-  private static func readOutput(
-    of pid: pid_t, from fd: Int32, chunkSize: Int, deadline: Date, cancel: Cancellation,
-    take: (ArraySlice<UInt8>) -> Bool
-  ) -> (timedOut: Bool, toldToStop: Bool, graceElapsed: Bool, stoppedEarly: Bool) {
+  /// A read-only search must never take a lock an agent's commit is waiting for.
+  private static func environment(path: String?) -> [String: String] {
+    var env = Shell.repositoryNeutral()
+    if let path { env["PATH"] = path }
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    return env
+  }
+
+  /// The repository probe reads stderr and the search reads stdout. Both need the
+  /// same cancellation and reaping order, even if a descendant keeps the pipe open.
+  /// Evaluate the deadline after spawn so the search gets its full read timeout.
+  /// The probe passes an existing deadline and shares the search's remaining time.
+  private static func stream(
+    _ executable: String, arguments: [String], cwd: String, environment: [String: String], captureStderr: Bool,
+    deadline: @autoclosure () -> Date, cancel: Cancellation, take: (ArraySlice<UInt8>) -> Bool
+  ) -> (status: Int32, timedOut: Bool, toldToStop: Bool, stoppedEarly: Bool) {
+    guard let (pid, fd) = ChildProcessGroup.spawn(
+      executable: executable, arguments: arguments, environment: environment, cwd: cwd, captureStderr: captureStderr)
+    else { return (127, false, false, false) }
+    if !cancel.adopt(pid) { kill(-pid, SIGTERM) }
+
+    let deadline = deadline()
+    let terminationGrace = ChildProcessGroup.terminationGrace
+    var graceElapsed = false
+    var stoppedEarly = false
     var timedOut = false
     var drainUntil: Date?
-    var chunk = [UInt8](repeating: 0, count: chunkSize)
+    var chunk = [UInt8](repeating: 0, count: 64 * 1024)
     while true {
       if drainUntil == nil {
         if cancel.isCancelled {
@@ -343,7 +323,10 @@ package enum FileContentSearch {
         }
         if drainUntil != nil { kill(-pid, SIGTERM) }
       }
-      if let drainUntil, Date() >= drainUntil { return (timedOut, true, true, false) }
+      if let drainUntil, Date() >= drainUntil {
+        graceElapsed = true
+        break
+      }
       var poller = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
       let ready = poll(&poller, 1, 50)
       if ready == 0 || (ready < 0 && errno == EINTR) { continue }
@@ -351,34 +334,16 @@ package enum FileContentSearch {
       let n = read(fd, &chunk, chunk.count)
       if n < 0, errno == EINTR || errno == EAGAIN { continue }
       if n <= 0 { break }
-      if !take(chunk[0..<n]) { return (timedOut, drainUntil != nil, false, true) }
+      if !take(chunk[0..<n]) {
+        stoppedEarly = true
+        kill(-pid, SIGTERM)
+        break
+      }
     }
-    return (timedOut, drainUntil != nil, false, false)
-  }
-
-  /// Run a short probe command in its own process group, capturing up to `maxBytes` of its
-  /// output stream with the shared `deadline` and `cancel`.
-  private static func captureStream(
-    executable: String, arguments: [String], environment: [String: String], cwd: String,
-    captureStderr: Bool, maxBytes: Int, deadline: Date, cancel: Cancellation
-  ) -> (bytes: [UInt8], status: Int32, timedOut: Bool) {
-    guard let spawned = ChildProcessGroup.spawn(
-      executable: executable, arguments: arguments, environment: environment,
-      cwd: cwd, captureStderr: captureStderr)
-    else { return ([], 127, false) }
-    let pid = spawned.pid
-    let fd = spawned.readFD
-    if !cancel.adopt(pid) { kill(-pid, SIGTERM) }
-
-    var bytes: [UInt8] = []
-    let output = readOutput(of: pid, from: fd, chunkSize: 8 * 1024, deadline: deadline, cancel: cancel) { chunk in
-      bytes.append(contentsOf: chunk.prefix(max(0, maxBytes - bytes.count)))
-      return bytes.count < maxBytes
-    }
-    if output.stoppedEarly { kill(-pid, SIGTERM) }
     close(fd)
+    // Detach before reaping so a late cancel cannot signal a reused pid.
     _ = cancel.adopt(nil)
-    let status = ChildProcessGroup.stop(pid, wasAsked: output.toldToStop || output.stoppedEarly, termElapsed: output.graceElapsed)
-    return (bytes, status ?? 143, output.timedOut)
+    let status = ChildProcessGroup.stop(pid, wasAsked: drainUntil != nil || stoppedEarly, termElapsed: graceElapsed)
+    return (status ?? 143, timedOut, drainUntil != nil, stoppedEarly)
   }
 }

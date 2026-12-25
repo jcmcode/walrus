@@ -4,17 +4,20 @@ import WalrusCore
 
 /// Copy / export a thread as Markdown (`TranscriptMarkdown`).
 extension AppModel {
-  /// The thread's conversation as Markdown, or nil when it has none yet.
-  ///
-  /// A thread that isn't open has no session, and one is not started for this: its
-  /// transcript is read from the `threads/<id>.json` cache. Reading and rendering a long
-  /// conversation both happen off the main thread.
+  /// The rows of an open thread. Nil without a session, or while its host mirror waits for its
+  /// first delivery: read the cached transcript then.
+  func liveItems(_ thread: UUID) -> [ChatItem]? {
+    existingSession(thread).flatMap { $0.items.isEmpty ? nil : $0.items }
+  }
+
+  /// The thread's conversation as Markdown, or nil when it has none yet. No session is started
+  /// for a thread that isn't open.
   func transcriptMarkdown(for thread: ThreadInfo) async -> String? {
-    let live = existingSession(thread.id)?.items ?? []
+    let live = liveItems(thread.id)
     let store = self.store
     let agent = agentName(thread.agent)
     return await Task.detached(priority: .userInitiated) {
-      let items = live.isEmpty ? store.loadTranscript(thread.id) : live
+      let items = live ?? store.loadTranscript(thread.id)
       guard !items.isEmpty else { return nil }
       return TranscriptMarkdown.render(items: items, title: thread.title, agent: agent, date: thread.created)
     }.value
@@ -41,19 +44,13 @@ extension AppModel {
       do {
         try markdown.write(to: url, atomically: true, encoding: .utf8)
       } catch {
-        let alert = NSAlert()
-        alert.messageText = "Couldn't export the transcript"
-        alert.informativeText = error.localizedDescription
-        alert.runModal()
+        NSAlert("Couldn't export the transcript", error.localizedDescription).runModal()
       }
     }
   }
 
   private func emptyTranscript(_ thread: ThreadInfo) {
     guard !Snapshots.isIsolatedRun else { return }
-    let alert = NSAlert()
-    alert.messageText = "Nothing to export"
-    alert.informativeText = "“\(thread.title)” has no messages yet."
-    alert.runModal()
+    NSAlert("Nothing to export", "“\(thread.title)” has no messages yet.").runModal()
   }
 }

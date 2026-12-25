@@ -254,23 +254,29 @@ public enum Tmux {
       ["tmux", "-L", socket, "send-keys", "-t", "=\(name):", "-l", "--", argument(text)], timeout: 5).ok
   }
 
+  private static let shells: Set<String> = ["zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "login"]
+
   /// `command` is an interactive shell sitting at its prompt, so closing its terminal loses
   /// nothing running. Login shells show up as `-zsh`; a path is compared by its last component.
   public static func isShell(_ command: String) -> Bool {
     var name = (command as NSString).lastPathComponent
     if name.hasPrefix("-") { name.removeFirst() }
-    return ["zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "login"].contains(name)
+    return shells.contains(name)
   }
 
   public static func sessions() -> [String] {
     checkedSessions() ?? []
   }
 
+  private static func isNoServer(_ r: Shell.Result) -> Bool {
+    r.status == 1 && (r.stderr.hasPrefix("no server running on ")
+      || (r.stderr.hasPrefix("error connecting to ") && r.stderr.contains("No such file or directory")))
+  }
+
   /// Cleanup must distinguish an absent server from a failed query.
   package static func checkedSessions() -> [String]? {
     let r = Shell.run(["tmux", "-L", socket, "list-sessions", "-F", "#{session_name}"])
-    if r.status == 1, r.stderr.hasPrefix("no server running on ")
-      || (r.stderr.hasPrefix("error connecting to ") && r.stderr.contains("No such file or directory")) { return [] }
+    if isNoServer(r) { return [] }
     guard r.ok, !r.truncated else { return nil }
     return r.stdout.split(separator: "\n").map(String.init)
   }
@@ -301,8 +307,7 @@ public enum Tmux {
   package static func checkedFolderSessions(in root: String, socket: String = Tmux.socket) -> [String]? {
     // `-u`: without it tmux prints a path's non-ASCII letters as underscores.
     let r = Shell.run(["tmux", "-u", "-L", socket, "list-sessions", "-F", "#{session_name} #{session_path}"], timeout: 5)
-    if r.status == 1, r.stderr.hasPrefix("no server running on ")
-      || (r.stderr.hasPrefix("error connecting to ") && r.stderr.contains("No such file or directory")) { return [] }
+    if isNoServer(r) { return [] }
     guard r.ok, !r.truncated else { return nil }
     return r.stdout.split(separator: "\n").compactMap { line in
       let parts = line.split(separator: " ", maxSplits: 1)

@@ -3,10 +3,9 @@ import Observation
 import SwiftUI
 import WalrusCore
 
-/// A thread's "Terminal UI" mode: the agent's own TUI (`claude --resume <id>`, `codex resume <id>`,
-/// …) runs in a tmux session on the walrus socket and replaces the transcript + composer in that
-/// thread's pane. The mode itself is `ThreadSession.handedOff` (persisted as
-/// `ThreadInfo.terminalHandoff`), so it survives relaunch; while it's on, the app's ACP agent stays
+/// A thread's "Terminal UI" mode: the agent's own TUI runs in a tmux session and replaces the
+/// transcript + composer in that thread's pane. The mode itself is `ThreadSession.handedOff`
+/// (persisted as `ThreadInfo.terminalHandoff`); while it's on, the app's ACP agent stays
 /// stopped. Switching back to Chat stops the TUI and reloads the conversation over ACP.
 @MainActor
 @Observable

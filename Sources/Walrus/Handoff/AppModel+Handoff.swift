@@ -167,8 +167,7 @@ extension AppModel {
     }
     draft.phase = .summarizing
     draft.error = nil
-    // A newly attached host mirror can exist before its first delivery of rows.
-    let live = (existingSession(source.id)?.items).flatMap { $0.isEmpty ? nil : $0 }
+    let live = liveItems(source.id)
     let store = self.store
     draft.summaryTask = Task {
       defer {
@@ -186,7 +185,7 @@ extension AppModel {
         guard let prompt else { throw HandoffSummary.Failure("This chat has no transcript to hand off yet.") }
         // Keep helper history outside the project and its agent configuration. Only the
         // receiving thread is added to the index or connected through the session host.
-        let directory = store.stateURL.deletingLastPathComponent().appendingPathComponent("handoff")
+        let directory = stateDir.appendingPathComponent("handoff")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let info = ThreadInfo(projectID: source.projectID, agent: spec.id, title: "Prepare handoff", cwd: directory.path)
         let session = ThreadSession(thread: info, spec: spec)

@@ -83,12 +83,11 @@ final class SkillRemoval {
     } else if errno != ENOENT { throw skillIO("Skills") }
 
     // What Git has or would add goes to the recovery branch, except for Walrus's own copies.
-    let listing = Git.g(path, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", "--with-tree=HEAD",
-      "--", ":(top,icase,glob)**/.agents/**", ":(top,icase,glob)**/.claude/skills/**"])
+    let listing = Git.g(path, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", "--with-tree=HEAD"] + SkillGit.pathspecs)
     guard listing.ok, listing.stderr.isEmpty, !listing.stdout.contains("\u{fffd}") else { throw SkillProblem("Couldn’t check tracked skills.") }
-    for entry in listing.stdout.split(separator: "\0") {
-      if entry.hasPrefix("? ") { visible.insert(String(entry.dropFirst(2))) } else { tracked.insert(String(entry.dropFirst(2))) }
-    }
+    let files = SkillGit.listing(listing.stdout)
+    tracked = Set(files.tracked)
+    visible = Set(files.visible)
     shown = try store.managed(Array(visible), tracked: Array(tracked), in: path)
     let roots = shown.map { $0 + "/" }
     visible = visible.filter { file in !roots.contains { (file + "/").hasPrefix($0) } }

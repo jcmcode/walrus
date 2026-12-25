@@ -201,6 +201,9 @@ enum SyntaxHighlight {
     let slashComments = !["python", "sh", "yaml", "json"].contains(lang)
     let dashComments = lang == "sql"
     let isJSON = lang == "json"
+    let allowSingleQuote = lang != "rust" && lang != "md"
+    let allowBacktick = lang == "ts" || lang == "js" || lang == "go"
+    let hashAttr = lang == "swift" || lang == "c"
 
     // Work directly on String.Index for Unicode safety
     var idx = code.startIndex
@@ -235,7 +238,7 @@ enum SyntaxHighlight {
         let start = idx
         idx = code.index(idx, offsetBy: 2)
         while idx < endIdx {
-          if code[idx] == "*", code.index(after: idx) < endIdx, code[code.index(after: idx)] == "/" {
+          if code[idx] == "*", nextIs("/") {
             idx = code.index(idx, offsetBy: 2)
             break
           }
@@ -246,8 +249,7 @@ enum SyntaxHighlight {
       }
 
       // Strings ("...", '...', `...`); skip single quotes in Rust (lifetimes) and Markdown (apostrophes)
-      let allowSingleQuote = lang != "rust" && lang != "md"
-      if c == "\"" || (c == "'" && allowSingleQuote) || (c == "`" && (lang == "ts" || lang == "js" || lang == "go")) {
+      if c == "\"" || (c == "'" && allowSingleQuote) || (c == "`" && allowBacktick) {
         let quote = c
         let start = idx
         idx = code.index(after: idx)
@@ -280,13 +282,13 @@ enum SyntaxHighlight {
       }
 
       // Attributes / decorators / preprocessor (@MainActor, #if)
-      if c == "@" || (c == "#" && (lang == "swift" || lang == "c")) {
+      if c == "@" || (c == "#" && hashAttr) {
         let start = idx
         idx = code.index(after: idx)
         while idx < endIdx, code[idx].isLetter || code[idx].isNumber || code[idx] == "_" {
           idx = code.index(after: idx)
         }
-        if code.distance(from: start, to: idx) > 1 {
+        if idx > code.index(after: start) {
           colorRange(start..<idx, colors.attr)
         }
         continue

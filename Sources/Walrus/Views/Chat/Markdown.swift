@@ -75,9 +75,7 @@ enum MarkdownParser {
   static func prewarm(_ items: [ChatItem], tail: Int = 3 * TranscriptLayout.pageSize) {
     for item in items.suffix(tail).reversed() where item.kind == .assistant && !item.text.isEmpty {
       if Task.isCancelled { return }
-      if cachedBlocks(item.text, messageID: item.id) == nil {
-        _ = blocks(item.text, messageID: item.id)
-      }
+      _ = blocks(item.text, messageID: item.id)
     }
   }
 
@@ -194,7 +192,7 @@ enum MarkdownParser {
         var rows: [[AttributedString]] = []
         while i < lines.count {
           let rt = lines[i].trimmingCharacters(in: .whitespaces)
-          guard !rt.isEmpty, rt.contains("|") else { break }
+          guard rt.contains("|") else { break }
           var cells = splitTableRow(rt).prefix(headers.count).map(inline)
           while cells.count < headers.count { cells.append(AttributedString("")) }
           rows.append(cells)
@@ -238,7 +236,7 @@ enum MarkdownParser {
         out.append(.quote(inner))
         continue
       }
-      if let item = listItem(line) {
+      if let item = listItem(line, trimmed: trimmed) {
         flushPara()
         list.append(item)
         i += 1
@@ -283,12 +281,11 @@ enum MarkdownParser {
     return (n, String(t.dropFirst(n + 1)).trimmingCharacters(in: .whitespaces))
   }
 
-  private static func listItem(_ line: String) -> MDListItem? {
+  private static func listItem(_ line: String, trimmed t: String) -> MDListItem? {
     var spaces = 0
     for c in line {
       if c == " " { spaces += 1 } else if c == "\t" { spaces += 4 } else { break }
     }
-    let t = line.trimmingCharacters(in: .whitespaces)
     for b in ["- ", "* ", "+ "] where t.hasPrefix(b) {
       var body = String(t.dropFirst(2))
       var marker = "•"
@@ -331,9 +328,7 @@ struct MarkdownView: View, Equatable {
     let theme: String
   }
 
-  /// Blocks with the text and theme they were parsed from. `MDBlock` isn't Equatable, so
-  /// every assignment invalidates the view; knowing what is already shown lets the
-  /// parse task skip assigning the same blocks again.
+  /// The source and theme let the parse task skip a redundant view update.
   private struct Rendered {
     let text: String
     let theme: String
@@ -452,7 +447,8 @@ private struct MDBlockView: View {
       CodeBlockView(lang: lang, code: code, highlighted: highlighted)
     case .list(let items):
       VStack(alignment: .leading, spacing: 5) {
-        ForEach(Array(items.enumerated()), id: \.offset) { _, it in
+        ForEach(items.indices, id: \.self) { index in
+          let it = items[index]
           HStack(alignment: .firstTextBaseline, spacing: 7) {
             Text(it.marker)
               .foregroundStyle(it.marker == "☑" ? Theme.green : Theme.textMuted)
@@ -466,7 +462,7 @@ private struct MDBlockView: View {
       HStack(spacing: 10) {
         RoundedRectangle(cornerRadius: Theme.corner(1.5)).fill(Theme.borderStrong).frame(width: 3)
         VStack(alignment: .leading, spacing: 8) {
-          ForEach(Array(inner.enumerated()), id: \.offset) { _, b in MDBlockView(block: b) }
+          ForEach(inner.indices, id: \.self) { i in MDBlockView(block: inner[i]) }
         }
         .foregroundStyle(Theme.textDim)
       }
@@ -490,8 +486,8 @@ private struct MDTableView: View {
     ScrollView(.horizontal, showsIndicators: false) {
       Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
         GridRow {
-          ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
-            Text(h)
+          ForEach(headers.indices, id: \.self) { i in
+            Text(headers[i])
               .font(.system(size: base * 0.92, weight: .semibold))
               .foregroundStyle(Theme.text)
               .padding(.horizontal, 10).padding(.vertical, 7)
@@ -500,12 +496,13 @@ private struct MDTableView: View {
         }
         .background(Theme.panel)
 
-        ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+        ForEach(rows.indices, id: \.self) { rIdx in
+          let row = rows[rIdx]
           Hairline()
             .gridCellUnsizedAxes(.horizontal)
           GridRow {
-            ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-              Text(FileLinkRewriter.apply(cell, map: fileMap))
+            ForEach(row.indices, id: \.self) { i in
+              Text(FileLinkRewriter.apply(row[i], map: fileMap))
                 .font(.system(size: base * 0.92))
                 .foregroundStyle(Theme.textDim)
                 .padding(.horizontal, 10).padding(.vertical, 6)

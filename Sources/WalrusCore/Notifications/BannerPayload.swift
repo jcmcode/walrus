@@ -17,12 +17,10 @@ package enum BannerPayload {
   private static let denyKey = "deny"
   private static let urlKey = "url"
 
-  /// The one-time options a banner may offer for `prompt`, or nil when it gets no buttons.
-  /// Buttons are offered only when the prompt has exactly one allow-once and exactly one
-  /// reject-once option (`IslandActivity.quickActions`), both carry non-empty ids, and each
-  /// id occurs once across all of the prompt's options: "always allow" is never one click
-  /// away, duplicate ids can't conflate Deny with Allow (or Allow Once with Allow Always),
-  /// and a prompt with several variants is answered in the thread.
+  /// The one-time options a banner may offer for `prompt`, or nil when it gets no buttons. Both
+  /// must be the prompt's only one of their kind (`IslandActivity.quickActions`) and have
+  /// non-empty ids that occur once across its options, so Deny can't be conflated with Allow, or
+  /// Allow Once with Allow Always.
   package static func quickAnswers(for prompt: PermissionPrompt?) -> (allow: PermissionOption, deny: PermissionOption)? {
     guard let prompt else { return nil }
     let quick = IslandActivity.quickActions(for: prompt)
@@ -90,15 +88,12 @@ package enum BannerPayload {
 
 /// Which permission banner may still answer, per session.
 ///
-/// A banner outlives the prompt it was posted for, and a prompt's id is the adapter's
-/// JSON-RPC request id: unique only among the requests pending at one moment, so after a
-/// reconnect a different command can arrive under the same id with the same option ids.
-/// Walrus therefore mints its own unguessable ticket each time it posts a banner with
-/// buttons, and keeps (in memory only) the one live ticket per session together with the
-/// exact prompt it was shown for. A button is honoured only when its ticket is that live
-/// one, the session is still asking that very prompt, and the option is one of its
-/// one-time answers. Anything else answers nothing. Banners left over from an earlier run
-/// of the app have no live ticket at all.
+/// A banner outlives the prompt it was posted for, and a prompt's id can be the adapter's
+/// JSON-RPC request id, which a different command can reuse after a reconnect. Walrus therefore
+/// mints its own unguessable ticket for each banner with buttons, and keeps (in memory only)
+/// the one live ticket per session with the exact prompt it was shown for. A button is honoured
+/// only when its ticket is that live one, the session is still asking that very prompt, and the
+/// option is one of its one-time answers.
 package struct BannerTickets {
   private var live: [UUID: (ticket: String, prompt: PermissionPrompt)] = [:]
 

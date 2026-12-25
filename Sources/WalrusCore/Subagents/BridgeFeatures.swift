@@ -35,11 +35,9 @@ public enum BridgeFeatures {
     Set(meta?["features"]?.array?.compactMap(\.string) ?? [])
   }
 
-  /// How long `walrus-mcp` waits for `bridge/meta` before it carries on without it. A host whose
+  /// How long `walrus-mcp` waits for `bridge/meta` before it carries on without it: a host whose
   /// main actor is stuck never answers, and `initialize` / `tools/list` block the agent's whole
-  /// MCP stdin loop meanwhile; a few seconds covers a busy host without freezing the agent.
-  /// `initialize` plus `tools/list` must fit Codex's 10 s MCP startup timeout, so the second
-  /// wait is shorter.
+  /// MCP stdin loop. Both waits together must fit Codex's 10 s MCP startup timeout.
   public static let metaTimeout: TimeInterval = 4
   public static let listMetaTimeout: TimeInterval = 3
 
@@ -53,11 +51,9 @@ public enum BridgeFeatures {
     servedWithoutMeta && !recovered.isEmpty
   }
 
-  /// The families `bridge/meta` grants a caller. No meta (timeout, dropped bridge) grants nothing:
-  /// the caller may be a browser-only token, and offering it the subagent tools would be wrong,
-  /// so the unknown case takes the most restrictive listing. A later `tools/list` that gets meta
-  /// shows the real set. Hosts from before the browser send neither flag and always offered
-  /// the subagent tools.
+  /// The families `bridge/meta` grants a caller. No meta (timeout, dropped bridge) grants nothing,
+  /// since the caller may be a browser-only token; a later `tools/list` shows the real set. Hosts
+  /// from before the browser send neither flag and always offered the subagent tools.
   public static func grants(_ meta: JSON?) -> (subagents: Bool, browser: Bool) {
     guard let meta else { return (false, false) }
     return (meta["subagentTools"]?.bool != false, meta["browser"]?.bool == true)

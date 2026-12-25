@@ -1,5 +1,3 @@
-import AppKit
-import GhosttyTerminal
 import SwiftUI
 import WalrusCore
 
@@ -215,14 +213,15 @@ struct WorktreeMenuItems: View {
   }
 }
 
-/// The connection to a chat's device dropped. Nothing to do: it is made again by itself, and
-/// what was said meanwhile arrives.
-struct OfflineLine: View {
-  let device: String
+/// Single-line status note beneath the transcript (`OfflineLine`, `BringingBranchLine`).
+private struct ThreadStatusLine<Leading: View>: View {
+  let text: String
+  @ViewBuilder let leading: Leading
+
   var body: some View {
     HStack(spacing: 6) {
-      Image(systemName: "wifi.slash").font(.system(size: 10.5))
-      Text("Reconnecting to \(device)… The agent keeps working there.").lineLimit(1).truncationMode(.middle)
+      leading
+      Text(text).lineLimit(1).truncationMode(.middle)
     }
     .font(Theme.ui(11.5))
     .foregroundStyle(Theme.textMuted)
@@ -233,21 +232,25 @@ struct OfflineLine: View {
   }
 }
 
+/// The connection to a chat's device dropped. Nothing to do: it is made again by itself, and
+/// what was said meanwhile arrives.
+struct OfflineLine: View {
+  let device: String
+  var body: some View {
+    ThreadStatusLine(text: "Reconnecting to \(device)… The agent keeps working there.") {
+      Image(systemName: "wifi.slash").font(.system(size: 10.5))
+    }
+  }
+}
+
 /// While "Bring Branch to This Mac…" fetches. What it found comes in the merge question after.
 struct BringingBranchLine: View {
   let branch: String
   let device: String
   var body: some View {
-    HStack(spacing: 6) {
+    ThreadStatusLine(text: "Bringing “\(branch)” from \(device)…") {
       ProgressView().controlSize(.mini)
-      Text("Bringing “\(branch)” from \(device)…").lineLimit(1).truncationMode(.middle)
     }
-    .font(Theme.ui(11.5))
-    .foregroundStyle(Theme.textMuted)
-    .padding(.horizontal, 26).padding(.vertical, 5)
-    .frame(maxWidth: 832, alignment: .leading)
-    .frame(maxWidth: .infinity)
-    .accessibilityElement(children: .combine)
   }
 }
 

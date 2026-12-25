@@ -83,10 +83,11 @@ extension CommandLine {
     args.map(quoteArg).joined(separator: " ")
   }
 
+  private static let specialQuoteChars = CharacterSet(charactersIn: " \t\n'\"\\")
+
   static func quoteArg(_ a: String) -> String {
     if a.isEmpty { return "''" }
-    let special = CharacterSet(charactersIn: " \t\n'\"\\")
-    guard a.unicodeScalars.contains(where: { special.contains($0) }) else { return a }
+    guard a.unicodeScalars.contains(where: { specialQuoteChars.contains($0) }) else { return a }
     return "'" + a.replacingOccurrences(of: "'", with: "'\\''") + "'"
   }
 }

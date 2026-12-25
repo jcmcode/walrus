@@ -255,29 +255,11 @@ public enum SubagentSkill {
     threadID: UUID, socketPath: String, token: String?, helperExecutable: String,
     baseDir: URL, entries: [String: JSON] = [:]
   ) throws -> URL {
-    let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
-    try PrivateMCPFile.prepare(sessionDir)
-    let pluginDir = sessionDir.appendingPathComponent("claude-plugin")
-    let manifestDir = pluginDir.appendingPathComponent(".claude-plugin")
-    let skillDir = pluginDir.appendingPathComponent("skills/\(skillName)")
-    let fm = FileManager.default
-    try fm.createDirectory(at: manifestDir, withIntermediateDirectories: true)
-    try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
-
-    let manifest: JSON = [
-      "name": "walrus",
-      "version": "0.1.0",
-      "description": "Walrus cross-agent subagents",
-    ]
-    try writeSecretFile(manifest.pretty, to: manifestDir.appendingPathComponent("plugin.json"), secret: false)
-
-    let mcpConfig = mcpServersFile(socketPath: socketPath, token: token, helperExecutable: helperExecutable, entries: entries)
-    try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent(".mcp.json"), secret: true)
-    if token != nil {
-      try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
-    } else {
-      try? fm.removeItem(at: skillDir.appendingPathComponent("SKILL.md"))
-    }
+    let pluginDir = try sessionDir(threadID, in: baseDir).appendingPathComponent("claude-plugin")
+    try writePlugin(
+      ["name": "walrus", "version": "0.1.0", "description": "Walrus cross-agent subagents"],
+      to: pluginDir, manifestFile: ".claude-plugin/plugin.json", mcpFile: ".mcp.json",
+      socketPath: socketPath, token: token, helperExecutable: helperExecutable, entries: entries)
     return pluginDir
   }
 
@@ -287,31 +269,34 @@ public enum SubagentSkill {
     threadID: UUID, socketPath: String, token: String?, helperExecutable: String,
     baseDir: URL, entries: [String: JSON] = [:]
   ) throws -> URL {
-    let sessionDir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
-    try PrivateMCPFile.prepare(sessionDir)
-    let rootDir = sessionDir.appendingPathComponent("agy-workspace")
-    let pluginDir = rootDir.appendingPathComponent(".agents/plugins/walrus")
-    let skillDir = pluginDir.appendingPathComponent("skills/\(skillName)")
-    let fm = FileManager.default
-    try fm.createDirectory(at: skillDir, withIntermediateDirectories: true)
-
-    let manifest: JSON = ["name": "walrus"]
-    try writeSecretFile(manifest.pretty, to: pluginDir.appendingPathComponent("plugin.json"), secret: false)
-
-    let mcpConfig = mcpServersFile(socketPath: socketPath, token: token, helperExecutable: helperExecutable, entries: entries)
-    try writeSecretFile(mcpConfig.pretty, to: pluginDir.appendingPathComponent("mcp_config.json"), secret: true)
-    if token != nil {
-      try writeSecretFile(skillMarkdown, to: skillDir.appendingPathComponent("SKILL.md"), secret: false)
-    } else {
-      try? fm.removeItem(at: skillDir.appendingPathComponent("SKILL.md"))
-    }
+    let rootDir = try sessionDir(threadID, in: baseDir).appendingPathComponent("agy-workspace")
+    try writePlugin(
+      ["name": "walrus"],
+      to: rootDir.appendingPathComponent(".agents/plugins/walrus"), manifestFile: "plugin.json", mcpFile: "mcp_config.json",
+      socketPath: socketPath, token: token, helperExecutable: helperExecutable, entries: entries)
     return rootDir
   }
 
-  /// The `mcpServers` file both plugin layouts use; it carries the token, so it's written `0600`.
-  private static func mcpServersFile(
+  private static func sessionDir(_ threadID: UUID, in baseDir: URL) throws -> URL {
+    let dir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
+    try PrivateMCPFile.prepare(dir)
+    return dir
+  }
+
+  /// The skill goes only to a thread with the walrus tools (`token`). The MCP file carries that
+  /// token, so it's written `0600`.
+  private static func writePlugin(
+    _ manifest: JSON, to pluginDir: URL, manifestFile: String, mcpFile: String,
     socketPath: String, token: String?, helperExecutable: String, entries: [String: JSON]
-  ) -> JSON {
+  ) throws {
+    let fm = FileManager.default
+    let manifestURL = pluginDir.appendingPathComponent(manifestFile)
+    let skill = pluginDir.appendingPathComponent("skills/\(skillName)/SKILL.md")
+    for file in [manifestURL, skill] {
+      try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+    }
+    try writeSecretFile(manifest.pretty, to: manifestURL, secret: false)
+
     var servers = entries
     if let token {
       servers["walrus"] = [
@@ -319,7 +304,13 @@ public enum SubagentSkill {
         "env": ["WALRUS_BRIDGE_SOCK": .string(socketPath), "WALRUS_BRIDGE_TOKEN": .string(token)],
       ]
     }
-    return ["mcpServers": .object(servers)]
+    let config: JSON = ["mcpServers": .object(servers)]
+    try writeSecretFile(config.pretty, to: pluginDir.appendingPathComponent(mcpFile), secret: true)
+    if token != nil {
+      try writeSecretFile(skillMarkdown, to: skill, secret: false)
+    } else {
+      try? fm.removeItem(at: skill)
+    }
   }
 
   /// Codex exposes every -c override in ps. Give it only paths and IDs,
@@ -335,9 +326,7 @@ public enum SubagentSkill {
         "-c", prefix + "args=[" + args.map(tomlString).joined(separator: ",") + "]"]
     }
     if let token {
-      let dir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
-      try PrivateMCPFile.prepare(dir)
-      let file = dir.appendingPathComponent("codex-bridge.json")
+      let file = try sessionDir(threadID, in: baseDir).appendingPathComponent("codex-bridge.json")
       let env: JSON = ["WALRUS_BRIDGE_SOCK": .string(socketPath), "WALRUS_BRIDGE_TOKEN": .string(token)]
       try writeSecretFile(env.compact, to: file, secret: true)
       add("walrus_\(threadID.uuidString.prefix(8).lowercased())", ["--codex-bridge", file.path])
@@ -347,8 +336,7 @@ public enum SubagentSkill {
   }
 
   public static func cleanupStagedSession(threadID: UUID, baseDir: URL) {
-    let dir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
-    try? FileManager.default.removeItem(at: dir)
+    try? FileManager.default.removeItem(at: baseDir.appendingPathComponent(threadID.uuidString.lowercased()))
   }
 
   // MARK: - Global skill install (~/.agents/skills/walrus-subagents)

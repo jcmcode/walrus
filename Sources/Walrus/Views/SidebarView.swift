@@ -53,7 +53,7 @@ struct SidebarView: View {
     HStack(spacing: 0) {
       if model.showingCode {
         SideToolStrip()
-        Rectangle().fill(Theme.border).frame(width: Theme.hairline)
+        Hairline(vertical: true)
       }
       VStack(spacing: 0) {
         switch model.columnTool {
@@ -572,9 +572,7 @@ struct SidebarView: View {
     let open = filtering || openArchives.contains(project.id)
     return VStack(alignment: .leading, spacing: 2) {
       Button {
-        withAnimation(Theme.snappy) {
-          if openArchives.contains(project.id) { openArchives.remove(project.id) } else { openArchives.insert(project.id) }
-        }
+        withAnimation(Theme.snappy) { openArchives.formSymmetricDifference([project.id]) }
       } label: {
         HStack(spacing: 5) {
           Image(systemName: "chevron.right")

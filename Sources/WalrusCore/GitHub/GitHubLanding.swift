@@ -27,8 +27,8 @@ extension GitHub {
 
   /// The PR link gh prints on success, and after "a pull request … already exists".
   package static func pullRequestURL(in output: String) -> String? {
-    output.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-      .last { $0.hasPrefix("https://") && $0.contains("/pull/") }
+    output.split(whereSeparator: \.isWhitespace)
+      .last { $0.hasPrefix("https://") && $0.contains("/pull/") }.map(String.init)
   }
 
   /// Friendly reasons for the failures specific to opening a PR; the rest go through
@@ -178,13 +178,8 @@ extension GitHub {
       + ["repos/\(repository.nameWithOwner)/branches/\(path)"]
   }
 
-  /// Fills in where the pull request goes (`PullRequestDefaults.repository`), or why `gh`
-  /// couldn't say. One read-only `gh` call. Synchronous: call off the main thread.
-  public static func resolveRepository(_ defaults: PullRequestDefaults, cwd: String) -> PullRequestDefaults {
-    resolveRepository(defaults, cwd: cwd, tools: .live)
-  }
-
-  package static func resolveRepository(_ defaults: PullRequestDefaults, cwd: String, tools: PRTools)
+  /// Resolve both repositories before the sheet offers to push. Call off the main thread.
+  package static func resolveRepository(_ defaults: PullRequestDefaults, cwd: String, tools: PRTools = .live)
     -> PullRequestDefaults
   {
     var d = defaults
@@ -228,19 +223,6 @@ extension GitHub {
     return .success(repository)
   }
 
-  /// Opens a PR for `head` (already pushed) from `repo` and returns its URL.
-  package static func createPR(
-    repo: String, title: String, body: String, base: String?, draft: Bool, head: String? = nil,
-    repository: String? = nil, tools: PRTools = .live
-  ) -> Result<String, GitHubError> {
-    guard tools.installed() else { return .failure(GitHubErrors.ghMissing) }
-    let r = tools.run(
-      createPRArgs(title: title, body: body, base: base, draft: draft, head: head, repo: repository), repo)
-    if let url = pullRequestURL(in: r.stdout + "\n" + r.stderr) { return .success(url) }
-    if r.ok { return .success("") }
-    return .failure(createPRError(r))
-  }
-
   /// The sheet's Create button. `confirmed` is what the sheet showed. Order matters:
   /// 1. Read the checkout again and ask `gh` again which repository the pull request goes
   ///    to. A different branch, commit, push address or repository goes back as `.changed`
@@ -251,16 +233,9 @@ extension GitHub {
   /// 3. Only then push that one commit to that one branch, and open the pull request with
   ///    the base and the head both named, so `gh` chooses neither.
   /// Synchronous: call off the main thread.
-  public static func createPullRequest(
-    cwd: String, confirmed: PullRequestDefaults, title: String, body: String, base: String, draft: Bool
-  ) -> PullRequestOutcome {
-    createPullRequest(
-      cwd: cwd, confirmed: confirmed, title: title, body: body, base: base, draft: draft, tools: .live)
-  }
-
   package static func createPullRequest(
     cwd: String, confirmed: PullRequestDefaults, title: String, body: String, base: String, draft: Bool,
-    tools: PRTools
+    tools: PRTools = .live
   ) -> PullRequestOutcome {
     var now = Git.pullRequestDefaults(cwd, threadTitle: "")
     now.title = confirmed.title
@@ -385,13 +360,14 @@ extension GitHub {
       if r.ok { return .created("") }
       return .failed(createPRError(Shell.Result(status: r.status, stdout: "", stderr: r.stderr + "\n" + r.stdout)))
     }
-    switch createPR(
-      repo: cwd, title: title, body: body, base: target, draft: draft, head: head, repository: repoArg(repository),
-      tools: tools)
-    {
-    case .success(let url): return .created(url)
-    case .failure(let e): return .failed(e)
-    }
+
+    guard tools.installed() else { return .failed(GitHubErrors.ghMissing) }
+    let args = createPRArgs(
+      title: title, body: body, base: target, draft: draft, head: head, repo: repoArg(repository))
+    let r = tools.run(args, cwd)
+    // gh can report an existing pull request on stderr even when it exits nonzero.
+    if let url = pullRequestURL(in: r.stdout + "\n" + r.stderr) { return .created(url) }
+    return r.ok ? .created("") : .failed(createPRError(r))
   }
 }
 
@@ -529,7 +505,7 @@ extension GitHub {
   /// End of the log of the failed steps of one Actions run. A failed run can print hundreds
   /// of megabytes, so only the last `CIFailures.rawLogCap` bytes are ever held, and `fetch`
   /// can stop the download. Synchronous: call off the main thread.
-  public static func failedLog(repo: String, runID: String, fetch: CILogFetch = CILogFetch())
+  private static func failedLog(repo: String, runID: String, fetch: CILogFetch)
     -> Result<String, GitHubError>
   {
     guard Shell.which("gh") != nil else { return .failure(GitHubErrors.ghMissing) }
@@ -734,10 +710,11 @@ public enum CIFailures {
   public static func runIDs(_ checks: [PRCheck]) -> [String] {
     var seen: Set<String> = []
     var ids: [String] = []
-    for c in failed(checks) {
+    for c in checks where c.outcome == .failing {
       if let id = c.runID, seen.insert(id).inserted { ids.append(id) }
+      if ids.count == maxRuns { break }
     }
-    return Array(ids.prefix(maxRuns))
+    return ids
   }
 
   /// `--log-failed` repeats "job<TAB>step<TAB>timestamp " on every line. Group the lines

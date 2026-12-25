@@ -46,18 +46,25 @@ extension ThemePalette {
     return result
   }
 
-  /// Luminance of the surface that leaves text the least contrast: a selected row, a changed
-  /// diff line (`Theme.diffAddBg`), or a see-through panel over the worst possible desktop.
-  private var leastFavorableSurface: Double {
+  /// Surfaces whose background a label may sit on, including see-through chrome over the worst
+  /// possible desktop.
+  private var contrastSurfaces: [Color] {
     let desktop: Color = isLight ? .black : .white
     var surfaces = [selected, raised, panel, sidebar, bg, bg.mixed(with: desktop, fraction: 1 - windowOpacity)]
-    for changed in [green, red] {
-      surfaces += [bg, sidebar, panel].map { $0.mixed(with: changed, fraction: isLight ? 0.16 : 0.11) }
-    }
     if material == .glass {
       for role in [SurfaceRole.floating, .panel, .controls] {
         surfaces.append(role.chromeFill(in: self).mixed(with: desktop, fraction: 1 - role.chromeOpacity(in: self)))
       }
+    }
+    return surfaces
+  }
+
+  /// Luminance of the surface that leaves text the least contrast: a selected row, a changed
+  /// diff line (`Theme.diffAddBg`), or a see-through panel over the worst possible desktop.
+  private var leastFavorableSurface: Double {
+    var surfaces = contrastSurfaces
+    for changed in [green, red] {
+      surfaces += [bg, sidebar, panel].map { $0.mixed(with: changed, fraction: isLight ? 0.16 : 0.11) }
     }
     return surfaces.map(\.luminance).reduce(bg.luminance, isLight ? min : max)
   }
@@ -76,13 +83,7 @@ extension ThemePalette {
   /// just far enough to read on a selected row or on the least favorable desktop.
   func readableAccent(_ requested: Color) -> Color {
     guard adjustableSurfaces || artwork != nil else { return requested }
-    let desktop: Color = isLight ? .black : .white
-    var surfaces = [selected, raised, panel, sidebar, bg, bg.mixed(with: desktop, fraction: 1 - windowOpacity)]
-    if material == .glass {
-      for role in [SurfaceRole.floating, .panel, .controls] {
-        surfaces.append(role.chromeFill(in: self).mixed(with: desktop, fraction: 1 - role.chromeOpacity(in: self)))
-      }
-    }
+    let surfaces = contrastSurfaces
     let bareLimit = surfaces.map(\.luminance).reduce(bg.luminance, isLight ? min : max)
     for step in 0...20 {
       let ink = step == 0 ? requested : requested.mixed(with: text, fraction: Double(step) / 20)

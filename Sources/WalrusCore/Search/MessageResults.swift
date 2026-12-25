@@ -1,5 +1,3 @@
-import Foundation
-
 /// The command palette's message matches, kept with the query they are for.
 package struct MessageResults: Equatable, Sendable {
   package private(set) var query = ""

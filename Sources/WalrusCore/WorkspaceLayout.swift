@@ -136,20 +136,14 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     // String keys: a `[UUID: _]` dictionary would encode as a flat array, not a JSON object.
     // Decoded leniently, key by key and entry by entry: a malformed value only loses that
     // companion arrangement (`restore` repairs the rest), never the whole state file.
-    let owners = (try? c.decodeIfPresent([String: Lenient<UUID>].self, forKey: .owners)) ?? [:]
+    let owners = (try? c.decodeIfPresent([String: LenientValue<UUID>].self, forKey: .owners)) ?? [:]
     for (key, owner) in owners {
       if let id = UUID(uuidString: key), let owner = owner.value { self.owners[id] = owner }
     }
-    let stash = (try? c.decodeIfPresent([String: Lenient<WorkspaceNode>].self, forKey: .stash)) ?? [:]
+    let stash = (try? c.decodeIfPresent([String: LenientValue<WorkspaceNode>].self, forKey: .stash)) ?? [:]
     for (key, tree) in stash {
       if let id = UUID(uuidString: key), let tree = tree.value { self.stash[id] = tree }
     }
-  }
-
-  /// A dictionary value that decodes to nil instead of failing its whole container.
-  private struct Lenient<Value: Decodable>: Decodable {
-    let value: Value?
-    init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
   }
 
   public func encode(to encoder: Encoder) throws {

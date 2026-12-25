@@ -184,6 +184,8 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   /// The worst problem on each line, for the gutter.
   private(set) var problemLines: [Int: LSPDiagnostic.Severity] = [:]
   private var shownProblems: [EditorProblem] = []
+  /// Draw the most severe underline last. Scrolling reuses the order from the last diagnostics update.
+  private var underlines: [EditorProblem] = []
   private let ruler: CodeRuler
   private var lastJump: UUID?
   /// Where to start, taken from the pane it was split from, once there is a size to scroll in.
@@ -315,6 +317,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     if start != nil { goToStart(tries: 5) }
     if shownProblems != doc.problems {
       shownProblems = doc.problems
+      underlines = shownProblems.filter { $0.severity <= .information }.sorted { $0.severity > $1.severity }
       problemLines = doc.problems.reduce(into: [:]) { lines, p in
         lines[p.range.start.line + 1] = min(lines[p.range.start.line + 1] ?? .hint, p.severity)
       }
@@ -703,8 +706,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   private func drawProblems(in shown: NSRange, _ layout: NSLayoutManager) {
     layout.removeTemporaryAttribute(.underlineStyle, forCharacterRange: shown)
     layout.removeTemporaryAttribute(.underlineColor, forCharacterRange: shown)
-    // Worst last, so an error's line is the one seen where two overlap.
-    for problem in shownProblems.sorted(by: { $0.severity > $1.severity }) where problem.severity <= .information {
+    for problem in underlines {
       var range = index.range(of: problem.range)
       // An empty range (a missing token) still needs something to see.
       if range.length == 0 { range = NSRange(location: max(0, min(range.location, index.length - 1)), length: min(1, index.length)) }

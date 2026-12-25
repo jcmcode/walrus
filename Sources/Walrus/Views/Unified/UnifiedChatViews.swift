@@ -312,7 +312,10 @@ struct NewChatView: View {
   private var wantsWorktree: Bool { !project.isRemote && target == nil && (newWorktree ?? model.config.unifiedWorktreeByDefault) }
   /// The copy this chat will run on, when it isn't on this Mac.
   @State private var copyID: UUID?
-  private var target: DeviceCopy? { model.copies(of: project).first { $0.id == copyID } }
+  private var target: DeviceCopy? {
+    guard let copyID else { return nil }
+    return model.copies(of: project).first { $0.id == copyID }
+  }
   /// This checkout has work a device chat wouldn't see, and whether to send it along.
   @State private var hasEdits = false
   @State private var includesEdits = false
@@ -351,8 +354,14 @@ struct NewChatView: View {
     return model.preferredAgent(for: project, on: target?.device)
   }
   private var noAgentAvailable: Bool { agents.isEmpty || agent.isEmpty }
-  private var agentName: String { agents.first { $0.id == agent }?.name ?? model.agentName(agent) }
-  private var offer: AgentOffer? { offers.first { $0.id == agent } }
+  private var agentName: String {
+    let id = agent
+    return agents.first { $0.id == id }?.name ?? model.agentName(id)
+  }
+  private var offer: AgentOffer? {
+    let id = agent
+    return offers.first { $0.id == id }
+  }
   private var launch: ThreadLaunchOptions {
     if elsewhere { return .init() }
     return (launches[agent] ?? model.rememberedLaunch(agent: agent, in: project.id) ?? .init()).normalized(for: offer)

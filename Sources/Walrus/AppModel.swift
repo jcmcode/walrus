@@ -203,7 +203,7 @@ final class AppModel {
         if recentPanes.count > 32 { recentPanes.removeLast() }
       }
       // Focus and divider moves change the layouts too; only stash changes matter here.
-      let key = Self.stashKey(spaces)
+      let key = spaces.layouts.mapValues { StashKey(shown: $0.threadIDs, stash: $0.stash) }
       if key != lastStashKey {
         lastStashKey = key
         refreshStashedTerminals()
@@ -234,33 +234,22 @@ final class AppModel {
     return stashedTerminalOwners.contains(id)
   }
 
-  /// What `refreshStashedTerminals` reads from the layouts: per project, the panes on screen
-  /// and the stashed arrangements, which together decide which terminals any layout can reach
-  /// and which owners are off screen. Cheap to build and compare (a walk over each layout's
-  /// pane IDs, no scratch-store lookups), unlike the layouts themselves, which change on every
-  /// focus change and divider drag. Kept from the last change (`lastStashKey`), so each change
-  /// builds one key, not two.
+  /// What `refreshStashedTerminals` reads from a project's layout: cheap to build and compare,
+  /// unlike the layout itself, which changes on every focus change and divider drag.
   private struct StashKey: Equatable {
-    struct Layout: Equatable {
-      var shown: [UUID]
-      var stash: [UUID: WorkspaceNode]
-    }
-    var layouts: [UUID: Layout]
+    let shown: [UUID]
+    let stash: [UUID: WorkspaceNode]
   }
-  @ObservationIgnored private var lastStashKey: StashKey?
-
-  private static func stashKey(_ spaces: ProjectSpaces) -> StashKey {
-    StashKey(layouts: spaces.layouts.mapValues { StashKey.Layout(shown: $0.threadIDs, stash: $0.stash) })
-  }
+  @ObservationIgnored private var lastStashKey: [UUID: StashKey]?
 
   /// Rebuild `stashedTerminalOwners`, notifying only the rows whose answer changed.
   func refreshStashedTerminals() {
     var next = Set<UUID>()
     let store = ScratchStore.shared
     for layout in spaces.layouts.values {
-      for owner in layout.stash.keys
-      where layout.stash[owner]?.threadIDs.contains(where: { $0 != owner && store.entry($0)?.item.isTerminal == true }) == true
-        && !layout.threadIDs.contains(owner) {
+      let shown = layout.threadIDs
+      for (owner, panes) in layout.stash where !shown.contains(owner)
+        && panes.threadIDs.contains(where: { $0 != owner && store.entry($0)?.item.isTerminal == true }) {
         next.insert(owner)
       }
     }
@@ -609,9 +598,9 @@ final class AppModel {
   /// Remove / rename prompts raised from the shared project context menu (`AppModel+Projects`).
   var projectPrompts = ProjectPrompts()
   var threadGroupEditor: ThreadGroupEditRequest?
-  /// Project whose new-worktree setup sheet is open.
   /// Local project whose copies on devices are being managed.
   var copiesEditor: Project?
+  /// Project whose new-worktree setup sheet is open.
   var worktreeSetupEditor: Project? {
     didSet { if worktreeSetupEditor?.isRemote == true { worktreeSetupEditor = nil } }  // no worktrees there
   }
@@ -721,7 +710,7 @@ final class AppModel {
 
   /// A file named in a chat, opened beside it, including artifacts outside the checkout.
   func openFile(_ path: String, in threadID: UUID) {
-    guard let thread = threads.first(where: { $0.id == threadID }), !isRemote(thread),
+    guard let thread = threadInfo(for: threadID), !isRemote(thread),
       let target = FileReference.resolve(path, cwd: thread.cwd)
     else { return }
     openDocument(target.absolutePath, project: thread.projectID, line: target.line, from: threadID)
@@ -737,7 +726,7 @@ final class AppModel {
     // file in the workspace underneath.
     if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
     if let here = markdownProjectID, markdownDock?.isShown != true {
-      if projects.first(where: { $0.id == here })?.isRemote == true {
+      if self.project(here)?.isRemote == true {
         openPanelDocument(path, project: here)  // it has neither: a file of this Mac opens outside it
       } else {
         openReader(path, line: line, from: thread)
@@ -807,23 +796,22 @@ final class AppModel {
     }
   }
 
-  /// Clear a thread's unread notifications. Only `threadBecameVisible` decides when a
-  /// thread has been seen; nothing else should call this.
+  /// Only `threadBecameVisible` decides when a thread has been seen; nothing else should call this.
   func markThreadRead(_ id: UUID) {
     guard unreadThreads.contains(id) else { return }
     notifications.markRead(thread: id)
     persistNotifications()
   }
   /// Muted threads and usage alerts already raised (see `AppModel+Notifications.swift`).
-  @ObservationIgnored private(set) lazy var notificationPrefs = NotificationPrefs(url: Self.notificationStateURL(store))
+  @ObservationIgnored private(set) lazy var notificationPrefs = NotificationPrefs(
+    url: stateDir.appendingPathComponent("notification-state.json"))
   var running = 0
   var activeThreadIDs: [UUID] = []
   var collapsedProjects: Set<UUID> = []
   /// Add text (an @file mention, a reused prompt, a block of output) to the end of a
-  /// thread's draft and focus its composer. It goes into `drafts`, not a mounted view, so
-  /// it also reaches a thread whose composer isn't on screen (Terminal UI mode, a closed
-  /// pane) and two inserts in a row both land. `ComposerInsertion` picks the separator.
-  /// `focus: false` leaves the keyboard where it is (a hand-off sent from the editor).
+  /// thread's draft and focus its composer. Never sends. It goes into `drafts`, not a mounted
+  /// view, so it also reaches a thread whose composer isn't on screen and two inserts in a row
+  /// both land. `focus: false` leaves the keyboard where it is.
   func insertIntoComposer(_ text: String, thread: UUID, focus: Bool = true) {
     let draft = drafts[thread] ?? ""
     let merged = ComposerInsertion.merged(draft: draft, inserting: text)
@@ -867,9 +855,8 @@ final class AppModel {
   }
 
   /// Add what a paste or drop carried: files to the tray, folders to the text as paths. One
-  /// that came to nothing (an image that can't be read, a file already gone) beeps, so it
-  /// doesn't look like the drop missed. A chat on a device refuses a folder, like a file it
-  /// can't be sent: the path is private and could name another folder there.
+  /// that came to nothing beeps, so it doesn't look like the drop missed. A chat on a device
+  /// refuses a folder: the path is private and could name another folder there.
   func attach(_ dropped: DroppedContent, to thread: UUID) {
     guard !dropped.isEmpty else {
       if !Snapshots.isIsolatedRun { NSSound.beep() }
@@ -911,6 +898,8 @@ final class AppModel {
   static let idleReapAfter: TimeInterval = 10 * 60
 
   @ObservationIgnored let store: Store
+  /// The folder of `state.json`, which the app's other state is kept in as well.
+  var stateDir: URL { store.stateURL.deletingLastPathComponent() }
   /// Last successful GitHub poll per project, so the feed shows immediately after relaunch.
   @ObservationIgnored let githubCache: GitHubFeedCache
   /// Issue text that hasn't been sent to GitHub yet.
@@ -991,7 +980,7 @@ final class AppModel {
     if let ids = UserDefaults.standard.stringArray(forKey: "collapsedProjects") {
       collapsedProjects = Set(ids.compactMap(UUID.init(uuidString:)))
     }
-    notifications = NotificationFeed.load(from: Self.notificationsURL(store))
+    notifications = NotificationFeed.load(from: notificationsURL)
     refreshStashedTerminals()  // `spaces`' didSet doesn't run in init
     subagentCoordinator.host = self
     subagentCoordinator.skillStore = projectSkills.store
@@ -1235,12 +1224,8 @@ final class AppModel {
   @discardableResult
   func placeThread(_ id: UUID, beside target: UUID, edge: PaneEdge?) -> Bool {
     let owner = spaces.owner(of: id)
-    // A companion dropped beside a subagent of its own chat (a subagent's browser beside that
-    // subagent, say) is still the chat's: only the app knows thread lineage.
     guard canPlace(id), let projectID = paneProject(id),
-      spaces.place(id, of: projectID, beside: target, edge: edge, ownerRelated: { target, owner in
-        threadInfo(for: target).flatMap(companionOwner(for:))?.id == owner
-      })
+      spaces.place(id, of: projectID, beside: target, edge: edge, ownerRelated: isLineage)
     else { return false }
     if edge != nil { showSplit() }
     didPlace(id, previousOwner: owner)
@@ -1253,13 +1238,17 @@ final class AppModel {
   func placeThread(_ id: UUID, atWorkspaceEdge edge: PaneEdge) -> Bool {
     let owner = spaces.owner(of: id)
     guard canPlace(id), let projectID = paneProject(id),
-      spaces.placeAtEdge(id, of: projectID, edge: edge, ownerRelated: { pane, owner in
-        threadInfo(for: pane).flatMap(companionOwner(for:))?.id == owner
-      })
+      spaces.placeAtEdge(id, of: projectID, edge: edge, ownerRelated: isLineage)
     else { return false }
     showSplit()
     didPlace(id, previousOwner: owner)
     return true
+  }
+
+  /// A companion dropped beside a subagent of its own chat (a subagent's browser beside that
+  /// subagent, say) is still the chat's: only the app knows thread lineage.
+  private func isLineage(_ pane: UUID, of owner: UUID) -> Bool {
+    threadInfo(for: pane).flatMap(companionOwner(for:))?.id == owner
   }
 
   /// After a drop moved `id` into the workspace: moved away from its chat it's a project
@@ -1286,18 +1275,15 @@ final class AppModel {
   // MARK: - Companion panes
 
   /// The chat a new "terminal beside this chat" (⌘T) belongs to: the selected thread, or the
-  /// owner of the selected companion (a terminal or browser shown beside its chat). Hidden
-  /// helpers and archived threads get none.
-  /// A subagent's pane gives its top-level thread: a subagent pane comes and goes on its own,
-  /// so a terminal owned by it would vanish with it and never come back beside the chat.
+  /// owner of the selected companion (a terminal or browser shown beside its chat).
   var companionOwner: ThreadInfo? {
     // Not a remote chat: a shell beside it would be on this Mac, so ⌘T opens a project terminal.
     chromeThread.flatMap { isRemote($0) ? nil : companionOwner(for: $0) }
   }
 
-  /// The chat a terminal opened beside `thread` belongs to (see `companionOwner`): its top-level
-  /// thread, or nil for a hidden helper or archived chat. Every "terminal beside chat" entry
-  /// point goes through this so none can attach a terminal to a subagent or helper.
+  /// The chat a terminal opened beside `thread` belongs to: its top-level thread, or nil for a
+  /// hidden helper or archived chat. A subagent's pane comes and goes on its own, so a terminal
+  /// owned by it would vanish with it and never come back beside the chat.
   func companionOwner(for thread: ThreadInfo) -> ThreadInfo? {
     var thread: ThreadInfo? = threadInfo(for: thread.id) ?? thread
     var seen = Set<UUID>()
@@ -1350,11 +1336,9 @@ final class AppModel {
     persist()
   }
 
-  /// Put a companion the layout lost track of (saved state from an older build, a hand-edited
-  /// file, an archived chat's terminal) back with its chat. It is only queued with the chat,
-  /// never docked on screen: a background repair mustn't rearrange the split the user is in,
-  /// so it shows the next time the chat is opened. Not persisted here: the caller repairs a
-  /// batch and saves once.
+  /// Put a companion the layout lost track of (saved state from an older build, an archived
+  /// chat's terminal) back with its chat, to show the next time the chat is opened: a
+  /// background repair mustn't rearrange the split the user is in. The caller persists.
   @discardableResult
   func reattachCompanion(_ pane: UUID, to owner: ThreadInfo) -> Bool {
     spaces.stashCompanion(pane, for: owner.id, in: owner.projectID)
@@ -1392,18 +1376,15 @@ final class AppModel {
 
   /// A terminal still recording a chat (`ownerThread`) that the layouts don't (an archived
   /// chat's, after a relaunch) has just been put on screen standalone: it is a project terminal
-  /// now, so it is listed in the sidebar again and `unarchiveThread` leaves it where it is. While
-  /// it stays off screen the record is kept so restoring the chat brings it back.
+  /// now, listed in the sidebar again, and `unarchiveThread` leaves it where it is.
   private func releaseStrandedCompanion(_ pane: UUID) {
     guard spaces.owner(of: pane) == nil, ScratchStore.shared.entry(pane)?.ownerThread != nil else { return }
     ScratchStore.shared.update(pane) { $0.ownerThread = nil }
     refreshStashedTerminals()
   }
 
-  /// Bring a docked pane forward. A companion whose chat is off screen comes back together with
-  /// that chat (and its other companions) instead of replacing it.
-  /// A standalone terminal or note that isn't on screen splits beside the active pane rather
-  /// than replacing the chat there.
+  /// Bring a docked pane forward: a companion with its chat, and a standalone terminal or note
+  /// split beside the active pane, so neither replaces the chat on screen.
   func showPane(_ id: UUID) {
     if spaces.active == paneProject(id), workspace.threadIDs.contains(id) { return focusPane(id) }
     if let owner = spaces.owner(of: id).flatMap({ threadInfo(for: $0) }), !owner.archived {
@@ -1419,10 +1400,8 @@ final class AppModel {
   // MARK: - Browser panes
 
   /// Where an agent's browser goes. `owner` is the top-level thread of its lineage, which the
-  /// page belongs to (like a terminal's `companionOwner`): a subagent's pane comes and goes on
-  /// its own, so a browser owned by it would vanish with it and never come back beside the chat.
-  /// `anchor` is the nearest thread of the lineage on screen in its project (its own pane, or a
-  /// subagent's parent), which the pane docks beside; nil when none is shown.
+  /// page belongs to (like a terminal's `companionOwner`). `anchor` is the nearest thread of the
+  /// lineage on screen in its project, which the pane docks beside; nil when none is shown.
   private func browserPlacement(_ page: BrowserPage) -> (owner: ThreadInfo, anchor: UUID?) {
     let shown = Set(spaces.layout(for: page.thread.projectID).threadIDs)
     var current: ThreadInfo? = threadInfo(for: page.thread.id) ?? page.thread
@@ -1437,11 +1416,9 @@ final class AppModel {
     return (top, anchor)
   }
 
-  /// Dock an agent's browser as a companion of the chat it belongs to, without taking focus or
-  /// switching projects: beside the nearest thread of its lineage on screen, else stashed with
-  /// its chat so it shows up when the user opens the chat. An agent opening a page on its own
-  /// (`explicit` false) never splits a background project's layout behind the user's back; the
-  /// globe there still shows the page.
+  /// Dock an agent's browser beside the nearest thread of its lineage on screen, else stash it
+  /// with its chat. An agent opening a page on its own (`explicit` false) never splits a
+  /// background project's layout behind the user's back; the globe there still shows the page.
   private func dockBrowser(_ page: BrowserPage, explicit: Bool = false) {
     let project = page.thread.projectID
     guard projects.contains(where: { $0.id == project }) else { return }
@@ -1478,11 +1455,9 @@ final class AppModel {
   /// Showing a page explicitly also selects it, even if its project or split was out of view.
   func showBrowser(_ page: BrowserPage) {
     if !SubagentNavigator.shared.path.isEmpty { SubagentNavigator.shared.close() }
-    // Its chat first: opening an off-screen chat brings back a browser stashed with it.
-    // A detached page isn't the chat's any more, so the chat isn't opened for it. When a thread
-    // of its lineage is already in its project's layout (a subagent shown while the top-level
-    // chat isn't), that one is selected: opening the top-level chat there would replace the
-    // group the subagent is in, an unrelated pane as far as the user is concerned.
+    // Its chat first: opening an off-screen chat brings back a browser stashed with it. Not for
+    // a detached page, which isn't the chat's any more. A subagent already in the layout is
+    // selected instead: opening the top-level chat there would replace the group it is in.
     let placement = browserPlacement(page)
     if !detachedBrowsers.contains(page.id), placement.anchor == nil || spaces.active != placement.owner.projectID {
       select(placement.anchor ?? placement.owner.id)
@@ -1637,10 +1612,8 @@ final class AppModel {
     persist()
   }
 
-  /// Move the keyboard into pane `id`, whatever it shows: a chat's composer (or its agent's TUI
-  /// in Terminal UI mode), a terminal's shell, a note's editor, a browser's page. Keyboard
-  /// navigation and clicks on a pane's bar use it, so the highlighted pane and the one receiving
-  /// keys never diverge.
+  /// Move the keyboard into pane `id`, whatever it shows, so the highlighted pane and the one
+  /// receiving keys never diverge.
   func focusPaneContent(_ id: UUID) {
     guard !codeHidesPanes else { return }  // see `revealPanes`
     // The keyboard leaves the markdown panel, so its ⌘S / ⇧⌘P / Esc must stop winning.
@@ -1683,17 +1656,12 @@ final class AppModel {
     focusPane(ids[((index + offset) % ids.count + ids.count) % ids.count])
   }
 
-  /// ⌘W (File › Close). In the main window with several panes on screen it works on panes, like
-  /// VS Code, and never closes the window: with the focus in the terminal panel (or that over
-  /// everything) it hides the panel (its shells keep running, as with ⌘J), otherwise it closes the active pane (a
-  /// terminal through the same confirmation as its ✕, a browser is hidden, a chat closes with
-  /// its companions, and a chat whose companions are all that's left beeps, as it has no ✕).
-  /// In Code view it is the editor's (`closeInEditor`) unless the chat has the keyboard: then
-  /// that chat closes, the only one included, and the window stays. In Agents a file being read closes first when it has the keyboard, is over the chats or is beside only one;
-  /// then a single pane, or a board over the workspace, closes the window
-  /// as usual; the palette just closes itself. A popped-out terminal asks before ending a running process, like its pane's
-  /// ✕. A popover or other window without a close button (a settings popover's field has the
-  /// keyboard) is left alone: `performClose` would only beep, and nothing behind it may close.
+  /// ⌘W (File › Close). Among several panes it closes what has the focus, as its own ✕ would,
+  /// and never the window. In Code view it is the editor's (`closeInEditor`) unless a chat has
+  /// the keyboard. In Agents a file being read goes first; then a single pane, or a board over
+  /// the workspace, closes the window as usual. A window without a close button (a settings
+  /// popover's field has the keyboard) is left alone: `performClose` would only beep, and
+  /// nothing behind it may close.
   func performCloseCommand() {
     if let entry = ScratchWindows.keyTerminal {
       requestCloseScratch(entry.id)
@@ -1785,10 +1753,8 @@ final class AppModel {
     // Restored while its worktree is gone (or after the folder came back meanwhile): look at
     // the disk again, so the banner and the guards are right from the start.
     if !missingWorktrees.isEmpty || thread.isWorktree || thread.isSubagent { refreshMissingWorktrees() }
-    // Its terminals were kept while it was archived, unless its worktree went with it (they
-    // had no folder left). After a relaunch the layout no longer knows them: queue them with
-    // it so they come back now.
-    // One left on screen meanwhile is re-owned where it is (no focus change).
+    // After a relaunch the layout no longer knows the terminals kept while it was archived:
+    // queue them with it so they come back now. One left on screen is re-owned where it is.
     for entry in ScratchStore.shared.entries where entry.ownerThread == thread.id && !entry.windowed {
       if !spaces.allPaneIDs.contains(entry.id) {
         spaces.stashCompanion(entry.id, for: thread.id, in: thread.projectID)
@@ -1840,13 +1806,9 @@ final class AppModel {
 
   var selectedThread: ThreadInfo? { selection.flatMap(threadInfo(for:)) }
 
-  /// The thread the window's chrome is about (title, status bar, activity rail, Changes / Files
-  /// inspector): the selected thread, or the chat the selected terminal or browser belongs to.
-  /// A chat's own terminal (⌘T) is part of that chat, so moving the keyboard into it must not
-  /// take the chat's panels away: with only `selectedThread` the inspector and rail vanished on
-  /// every click into the terminal and came back on every click out, and each time the split
-  /// was laid out again and the shell reflowed to a new width (with the inspector open, the
-  /// terminal was squeezed to its minimum and could end up scrolled out of view).
+  /// The thread the window's chrome is about (title, status bar, activity rail, inspector): the
+  /// selected thread, or the chat the selected terminal or browser belongs to, whose panels
+  /// must not come and go (reflowing the shell) as the keyboard moves into its terminal.
   /// A chat closed beside the code still says which checkout the editor is in (`closedChat`).
   var chromeThread: ThreadInfo? {
     selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) } ?? closedChat
@@ -1941,8 +1903,7 @@ final class AppModel {
 
   /// Settings edits an agent spec per keystroke, and every edit would otherwise spawn
   /// readiness probes, start adapter installs for half-typed packages, and send the host a
-  /// config. Run those once typing pauses; they read `config` then, so the latest edit wins.
-  /// Persistence is unaffected: Settings saves the config on every change.
+  /// config. Run those once typing pauses. (Settings saves the config on every change.)
   private func scheduleAgentEditEffects(bridge: Bool) {
     if bridge { agentEditNeedsBridge = true }
     agentEditTask?.cancel()
@@ -2110,12 +2071,14 @@ final class AppModel {
     s.onThreadChange = { [weak self] info in self?.threadChanged(info) }
     s.persistTranscript(in: store) { [weak self] in self?.touch(thread.id) }
     s.onNeedsInput = { [weak self] info in
-      if info.isHidden, let s = self?.existingSession(info.id) {
-        s.answerPlannerPermission()
+      guard let self else { return }
+      if info.isHidden {
+        existingSession(info.id)?.answerPlannerPermission()
+      } else {
+        notifyNeedsInput(info)
+        if info.isSubagent { island?.refresh() }
       }
-      if !info.isHidden { self?.notifyNeedsInput(info) }
-      if info.isSubagent && !info.isHidden { self?.island?.refresh() }
-      self?.subagentCoordinator.noteNeedsInput(info.id)
+      subagentCoordinator.noteNeedsInput(info.id)
     }
     s.onTurnEnd = { [weak self] info, reason in
       self?.subagentCoordinator.noteTurnFinished(info.id, stopReason: reason)
@@ -2363,10 +2326,10 @@ final class AppModel {
     var agentsStopped: [Task<Void, Never>] = []
     // One locked read-modify-write of notification-state.json for the whole batch, not one
     // per thread (Delete All Archived can remove hundreds).
-    let unmuted = Set(exclusive.map(\.id))
-    if !unmuted.isEmpty {
+    let deleted = Set(exclusive.map(\.id))
+    if !deleted.isEmpty {
       notificationPrefs.update { state in
-        unmuted.reduce(false) { changed, id in state.setMuted(false, thread: id) || changed }
+        deleted.reduce(false) { changed, id in state.setMuted(false, thread: id) || changed }
       }
     }
     for thread in exclusive.reversed() {
@@ -2384,16 +2347,14 @@ final class AppModel {
       if sessionHost == nil { store.deleteTranscript(thread.id) }
       browsers.retire(thread: thread.id)
       guard !thread.isHidden else { continue }
-      let tabs = TerminalTabStore.shared.removeAll(for: .thread(thread.id))
+      let names = terminalSessionNames(of: thread)
+      TerminalTabStore.shared.removeAll(for: .thread(thread.id))
       guard !Snapshots.isIsolatedRun else { continue }
-      let base = terminalSessionName(thread)
-      let names = [base, OpenInTerminal.sessionName(thread)] + tabs
       for name in names { TerminalCache.shared.remove(name) }
       terminalNames.formUnion(names)
-      tabPrefixes.append(base + "-")
+      tabPrefixes.append(terminalSessionName(thread) + "-")
     }
     removeDeviceWorktrees(onDevices, of: deletion.threads.map(\.id), after: agentsStopped)
-    let deleted = Set(exclusive.map(\.id))
     let sharedRecords = Set(ordinary.filter { cleanup.sharedIDs.contains($0.id) })
     threads.removeAll { deleted.contains($0.id) || sharedRecords.contains($0) }
     for id in Set(exclusive.map(\.projectID)) {
@@ -2419,9 +2380,10 @@ final class AppModel {
     // drop its `refs/walrus/removed` notes (the recovery branch stays). Wait for any in-flight
     // `finish_agent_worktree remove` (in the host via `agentsStopped`, or in-process) first so
     // we don't drop notes before that removal writes them.
-    let removedEarlier = deletion.worktrees(protecting: workingDirectories)
-      .filter { !keepsWorktree.contains($0.id) }
-      .compactMap { t in projects.first { $0.id == t.projectID }.map { (repo: $0.path, path: t.effectiveWorktreePath) } }
+    let worktrees = deletion.worktrees(protecting: workingDirectories).filter { !keepsWorktree.contains($0.id) }
+    let removedEarlier = worktrees.compactMap { t in
+      project(for: t).map { (repo: $0.path, path: t.effectiveWorktreePath) }
+    }
     let hasHost = sessionHost != nil
     if !removedEarlier.isEmpty {
       Task.detached(priority: .utility) { [weak self, agentsStopped] in
@@ -2434,14 +2396,12 @@ final class AppModel {
     }
 
     guard !terminalNames.isEmpty else { return }
-    let leaving = Set(deletion.worktrees(protecting: workingDirectories)
-      .filter { !$0.isHidden && !keepsWorktree.contains($0.id) }.map(\.effectiveWorktreePath))
+    let leaving = Set(worktrees.filter { !$0.isHidden }.map(\.effectiveWorktreePath))
     checkoutsBeingDeleted.formUnion(leaving)
     for root in leaving {
       languageServers.stop(in: root)
       TerminalTabStore.shared.forgetFolders(in: root)
-      // Picked, it would keep the files and the terminal panel on a folder that is going.
-      for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: root) }) == true { dock.checkout = nil }
+      unpinCheckouts(in: root)
     }
     Task.detached { [weak self, terminalNames, tabPrefixes, projects, agentsStopped] in
       defer {
@@ -2463,10 +2423,7 @@ final class AppModel {
       }
       // A new worktree's setup still running would start a terminal after this sweep.
       await WorktreeSetupRuns.cancelAndWait(deleted)
-      var names = terminalNames
-      for name in Tmux.sessions() where tabPrefixes.contains(where: name.hasPrefix) { names.insert(name) }
-      for root in leaving { names.formUnion(Tmux.folderSessions(in: root)) }
-      for name in names { Tmux.kill(name) }
+      Self.endTerminals(terminalNames, prefixes: tabPrefixes, in: leaving)
       // Inherited terminals can share an owner's worktree. Stop the whole batch before touching Git.
       for stopped in agentsStopped { await stopped.value }
       for root in leaving { await self?.waitForLanguageServers(in: root) }
@@ -2482,10 +2439,10 @@ final class AppModel {
         let exists = FileManager.default.fileExists(atPath: path)
         let unsaved = await self?.unsavedWorktreeMessage(path)
         if Git.removalPending(path) || unsaved != nil {
-          await self?.postNotification(AppNotification(
-            kind: .error, title: "Worktree cleanup needs attention for “\(thread.title)”",
-            body: unsaved ?? "Worktree removal is unfinished at \(path). Check Worktrees for recovery options.",
-            agent: thread.agent))
+          await self?.postNotification(
+            .error, "Worktree cleanup needs attention for “\(thread.title)”",
+            unsaved ?? "Worktree removal is unfinished at \(path). Check Worktrees for recovery options.",
+            agent: thread.agent)
           continue
         }
         if thread.isSubagent {
@@ -2504,7 +2461,7 @@ final class AppModel {
             } else {
               result = Git.removeWorktreeKeepingBranch(path: path)
             }
-            await self?.noteWorktreeDeleted(thread, result, failed: "Worktree cleanup needs attention")
+            await self?.noteWorktreeDeleted(thread, result)
             guard case .success = result else { continue }
           }
           // Also when the worktree went earlier: this thread was the last to know the branch.
@@ -2520,30 +2477,30 @@ final class AppModel {
         let running = await CheckoutProcesses.waitUntilEmpty(path)
         let unsavedNow = await self?.unsavedWorktreeMessage(path)
         let result = (running ?? unsavedNow).map { .failure(GitError($0)) } ?? Git.removeWorktreeKeepingBranch(path: path)
-        await self?.noteWorktreeDeleted(thread, result, failed: "Worktree cleanup needs attention")
+        await self?.noteWorktreeDeleted(thread, result)
       }
       // One notice for the lot: nothing in Walrus names these branches any more.
       if !keptBranches.isEmpty {
         await self?.postNotification(
-          AppNotification(
-            kind: .finished, title: "Kept \(keptBranches.count == 1 ? "a subagent branch" : "\(keptBranches.count) subagent branches") with unmerged work",
-            body: UnmergedSubagentWork.branchList(keptBranches)))
+          .finished,
+          "Kept \(keptBranches.count == 1 ? "a subagent branch" : "\(keptBranches.count) subagent branches") with unmerged work",
+          UnmergedSubagentWork.branchList(keptBranches))
       }
     }
   }
 
   /// What became of a deleted thread's checkout: silent unless work was saved or it is still there.
-  private func noteWorktreeDeleted(_ thread: ThreadInfo, _ result: Result<String?, GitError>, failed: String) {
+  private func noteWorktreeDeleted(_ thread: ThreadInfo, _ result: Result<String?, GitError>) {
     switch result {
     case .success(nil): break
     case .success(let saved?):
-      postNotification(AppNotification(
-        kind: .finished, title: "Saved work from “\(thread.title)”",
-        body: "Recovery branch \(saved) contains the worktree’s last saved state.", agent: thread.agent))
+      postNotification(
+        .finished, "Saved work from “\(thread.title)”",
+        "Recovery branch \(saved) contains the worktree’s last saved state.", agent: thread.agent)
     case .failure(let error):
-      postNotification(AppNotification(
-        kind: .error, title: "\(failed) for “\(thread.title)”",
-        body: "\(thread.effectiveWorktreePath)\n\(error.message)", agent: thread.agent))
+      postNotification(
+        .error, "Worktree cleanup needs attention for “\(thread.title)”",
+        "\(thread.effectiveWorktreePath)\n\(error.message)", agent: thread.agent)
     }
   }
 
@@ -2630,7 +2587,7 @@ final class AppModel {
     } catch {
       nextHostUpdateCheck = Date().addingTimeInterval(60)
       if force {
-        postNotification(AppNotification(kind: .error, title: "Could not restart the session host", body: error.localizedDescription))
+        postNotification(.error, "Could not restart the session host", error.localizedDescription)
       } else {
         NSLog("Walrus could not retire the session host: %@", error.localizedDescription)
       }
@@ -2645,7 +2602,7 @@ final class AppModel {
     do {
       let helper = executable.deletingLastPathComponent().appendingPathComponent("walrus-mcp")
       let host = try SessionHostClient(helper: helper, store: store,
-        handoffs: store.stateURL.deletingLastPathComponent().appendingPathComponent("session-updates"),
+        handoffs: stateDir.appendingPathComponent("session-updates"),
         guiBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
         recoverHandoff: previous == nil && !fresh)
       sessionHost = host
@@ -2673,7 +2630,7 @@ final class AppModel {
         guard let self else { return }
         sessionHostError = message
         retryWorktreeRecovery()
-        postNotification(AppNotification(kind: .error, title: "Session host disconnected", body: message))
+        postNotification(.error, "Session host disconnected", message)
         for s in sessions.values where s.thread.isStatusAgent != true && (s.isBusy || s.isConnected) {
           s.status = .error
           s.lastError = message
@@ -2702,7 +2659,7 @@ final class AppModel {
       subagentBridgeRunning = false
       let message = "The session host could not connect. " + error.localizedDescription
       if sessionHostError != message {
-        postNotification(AppNotification(kind: .error, title: "Update continuity unavailable", body: error.localizedDescription))
+        postNotification(.error, "Update continuity unavailable", error.localizedDescription)
       }
       sessionHostError = message
     }
@@ -2785,18 +2742,20 @@ final class AppModel {
     projectSkills.finishChanges()
   }
 
-  // MARK: - Terminals
-
-  func terminalSessionName(_ thread: ThreadInfo) -> String {
-    Tmux.threadSessionName(thread.id)
-  }
-
-  // MARK: In-app notification feed
+  // MARK: - In-app notification feed
 
   /// Record an event in the bell's feed (persisted, capped).
   func postNotification(_ n: AppNotification) {
     notifications.add(n)
     persistNotifications()
+  }
+
+  /// `thread` is where the notice is filed. One about a deleted thread names only its `agent`.
+  func postNotification(
+    _ kind: AppNotification.Kind, _ title: String, _ body: String, thread: ThreadInfo? = nil, agent: String? = nil
+  ) {
+    postNotification(
+      AppNotification(kind: kind, title: title, body: body, threadID: thread?.id, agent: thread?.agent ?? agent))
   }
 
   func markNotificationRead(_ id: UUID) {
@@ -2830,12 +2789,10 @@ final class AppModel {
   }
 
   private func persistNotifications() {
-    store.saveNotifications(notifications, to: Self.notificationsURL(store))
+    store.saveNotifications(notifications, to: notificationsURL)
   }
 
-  static func notificationsURL(_ store: Store) -> URL {
-    store.stateURL.deletingLastPathComponent().appendingPathComponent("notifications.json")
-  }
+  private var notificationsURL: URL { stateDir.appendingPathComponent("notifications.json") }
 
   /// Create a thread and immediately send a first message.
   @discardableResult
@@ -3055,7 +3012,7 @@ extension AppModel: SubagentHost {
         guard let self, let sessionHost, self.sessionHost === sessionHost else { return }
         if let error {
           subagentBridgeRunning = false
-          postNotification(AppNotification(kind: .error, title: "Could not configure sessions", body: error.localizedDescription))
+          postNotification(.error, "Could not configure sessions", error.localizedDescription)
         } else {
           subagentBridgeRunning = !sessionHost.bridgePath.isEmpty
         }

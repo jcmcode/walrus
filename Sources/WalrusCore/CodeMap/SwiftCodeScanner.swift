@@ -99,6 +99,9 @@ struct SwiftCodeScanner {
   /// Words a block follows that isn't a closure.
   private static let blocks: Set<String> = ["else", "do", "defer", "repeat"]
   private static let accessors: Set<String> = ["get", "set", "didSet", "willSet"]
+  private static let typeModifiers: Set<String> = ["any", "some", "inout", "borrowing", "consuming", "sending", "nonisolated"]
+  private static let statementOpeners: Set<String> = ["(", "[", "{", ","]
+  private static let letBefore: Set<String> = ["if", "case", "while", ",", "guard"]
   private static let text = ChainPart.typed(.named("String", outer: nil))
 
   private mutating func run() {
@@ -309,7 +312,7 @@ struct SwiftCodeScanner {
         var n = 0, p = open + 1
         while p < at, n < 20 {
           if s.token(p).is(",") { n += 1 }
-          p = s.token(p).is("(") || s.token(p).is("[") || s.token(p).is("{") ? s.closing(p) : p + 1
+          p = s.closing(p)
         }
         argument = n
         labels = call.labels ?? arguments(call.open)
@@ -351,7 +354,7 @@ struct SwiftCodeScanner {
     while p < end, out.count < 40 {
       let named = s.token(p).kind == .word && s.token(p + 1).is(":")
       out.append(named ? (s.token(p).text, p + 2) : ("_", p))
-      while p < end, !s.token(p).is(",") { p = s.token(p).is("(") || s.token(p).is("[") || s.token(p).is("{") ? s.closing(p) : p + 1 }
+      while p < end, !s.token(p).is(",") { p = s.closing(p) }
       p += 1
     }
     return out
@@ -555,7 +558,7 @@ struct SwiftCodeScanner {
     if !s.token(p).isWord("return"), let found = value(p, depth: depth + 1, upTo: end) { return found }
     // Several statements: the first `return` that is the closure's own.
     let limit = min(end, p + 600)
-    while p < limit, !s.token(p).isWord("return") { p = s.token(p).is("(") || s.token(p).is("[") || s.token(p).is("{") ? s.closing(p) : p + 1 }
+    while p < limit, !s.token(p).isWord("return") { p = s.closing(p) }
     return p < limit ? value(p + 1, depth: depth + 1) : nil
   }
 
@@ -864,7 +867,7 @@ struct SwiftCodeScanner {
   private func startsStatement(_ p: Int) -> Bool {
     let t = s.token(p), before = s.token(p - 1)
     guard t.startsLine, !(t.kind == .mark && Self.continues.contains(t.text)) else { return false }
-    return before.kind == .mark ? !Self.binary.contains(before.text) && !["(", "[", "{", ","].contains(before.text) : !before.isWord("return")
+    return before.kind == .mark ? !Self.binary.contains(before.text) && !Self.statementOpeners.contains(before.text) : !before.isWord("return")
   }
 
   /// Whether what starts at `dot` in a list written out is followed by `:`.
@@ -960,7 +963,7 @@ struct SwiftCodeScanner {
       let t = s.token(p)
       if t.is(":") || t.is("=") || t.is("}") || t.is(";") { break }
       if t.isWord("where"), condition == nil { condition = p }
-      p = t.is("(") || t.is("[") || t.is("{") ? s.closing(p) : p + 1
+      p = s.closing(p)
     }
     let end = condition ?? p
     let pattern = (i + 1)..<|end
@@ -1000,7 +1003,7 @@ struct SwiftCodeScanner {
     while next < limit, !s.token(next).is("}") {
       let t = s.token(next)
       if t.startsLine || s.token(next - 1).is(";") || s.token(next - 1).is(":"), t.isWord("case") || t.isWord("default"), !s.token(next - 1).is(",") { break }
-      next = t.is("(") || t.is("[") || t.is("{") ? s.closing(next) : next + 1
+      next = s.closing(next)
     }
     if s.scopes.last?.isSwitch == true { s.scopes[s.scopes.count - 1].caseEnd = next < limit ? next : nil }
     return next
@@ -1043,7 +1046,7 @@ struct SwiftCodeScanner {
     let end = min(s.closing(open) - 1, range.upperBound)
     while from < end {
       var to = from
-      while to < end, !s.token(to).is(",") { to = s.token(to).is("(") || s.token(to).is("[") || s.token(to).is("{") ? s.closing(to) : to + 1 }
+      while to < end, !s.token(to).is(",") { to = s.closing(to) }
       if s.token(from).kind == .word, s.token(from + 1).is(":") { from += 2 }
       let one = inner.map { ScannedValue(chain: ScanState.extend($0.chain, ChainPart(name: String(n))), at: $0.at) }
       bind(from..<|min(to, end), one, visible: visible, binding: binding, seen: &seen, depth: depth + 1)
@@ -1075,7 +1078,7 @@ struct SwiftCodeScanner {
         }
       } else if t.isWord("else"), !s.token(p - 1).is("}") {
         return p
-      } else if t.isWord("let") || t.isWord("var"), p > start, !["if", "case", "while", ",", "guard"].contains(s.token(p - 1).text) {
+      } else if t.isWord("let") || t.isWord("var"), p > start, !Self.letBefore.contains(s.token(p - 1).text) {
         return p  // Half-written: another declaration.
       }
       if t.startsLine, p > start, !(t.kind == .mark && Self.continues.contains(t.text)),
@@ -1109,10 +1112,7 @@ struct SwiftCodeScanner {
       let label = s.token(p).kind == .word && s.token(p + 1).is(":") && !s.token(p + 1).spaced ? s.token(p).text : "_"
       if !out.isEmpty { rest.append((label, label == "_" ? p : p + 2)) }
       out.append(label)
-      while p < end, !s.token(p).is(",") {
-        let t = s.token(p)
-        p = t.is("(") || t.is("[") || t.is("{") ? s.closing(p) : p + 1
-      }
+      while p < end, !s.token(p).is(",") { p = s.closing(p) }
       p += 1
     }
     p = s.closing(open)
@@ -1280,7 +1280,7 @@ struct SwiftCodeScanner {
       types(p..<|min(equals, range.upperBound), role: .takes, from: symbol)
       p = equals + 1
       guard s.token(equals).is("="), equals < range.upperBound else { continue }
-      while p < range.upperBound, !s.token(p).is(",") { p = s.token(p).is("(") || s.token(p).is("[") || s.token(p).is("{") ? s.closing(p) : p + 1 }
+      while p < range.upperBound, !s.token(p).is(",") { p = s.closing(p) }
       // `= \.name`: of what the parameter takes.
       let colon = (first..<|equals).first { s.token($0).is(":") }
       against = colon.flatMap { typeName(($0 + 1)..<|equals) }.map { [.typed($0)] }
@@ -1545,7 +1545,7 @@ struct SwiftCodeScanner {
   private func type(_ start: Int, _ limit: Int, depth: Int = 0) -> (type: TypeName?, end: Int) {
     guard depth < 8 else { return (nil, limit) }
     var p = start, isAutomatic = false
-    while p < limit, s.token(p).is("@") || ["any", "some", "inout", "borrowing", "consuming", "sending", "nonisolated"].contains(s.token(p).text) {
+    while p < limit, s.token(p).is("@") || Self.typeModifiers.contains(s.token(p).text) {
       isAutomatic = isAutomatic || s.token(p + 1).isWord("autoclosure")
       p += s.token(p).is("@") ? 2 : 1
     }
@@ -1731,7 +1731,7 @@ struct SwiftCodeScanner {
       let label = s.token(from).kind == .word && s.token(from + 1).is(":")
       let one = value(label ? from + 2 : from, depth: depth + 1)
       parts.append((label ? s.token(from).text : "", one ?? ScannedValue(chain: [.unknown], at: from)))
-      while from < end - 1, !s.token(from).is(",") { from = s.token(from).is("(") || s.token(from).is("[") || s.token(from).is("{") ? s.closing(from) : from + 1 }
+      while from < end - 1, !s.token(from).is(",") { from = s.closing(from) }
       from += 1
     }
     guard let one = parts.first else { return nil }
@@ -1741,7 +1741,7 @@ struct SwiftCodeScanner {
   /// The chain at `start` and where it ends.
   private func expression(_ start: Int, depth: Int = 0) -> (chain: [ChainPart], end: Int)? {
     var p = start
-    while ["try", "await"].contains(s.token(p).text) || (["?", "!"].contains(s.token(p).text) && s.token(p - 1).isWord("try")) { p += 1 }
+    while s.token(p).isWord("try") || s.token(p).isWord("await") || ((s.token(p).is("?") || s.token(p).is("!")) && s.token(p - 1).isWord("try")) { p += 1 }
     guard let first = head(p, depth: depth) else { return nil }
     var parts = [first.part]
     p = first.end

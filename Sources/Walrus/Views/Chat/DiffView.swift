@@ -49,18 +49,20 @@ enum LineDiff {
     let ma = Array(a[p..<(a.count - s)])
     let mb = Array(b[p..<(b.count - s)])
 
-    var ops: [(EditDiffLine.Kind, String)] = a[..<p].map { (.context, $0) }
+    // Keep one extra line for the gap marker on each side of the visible context.
+    let start = max(0, p - context - 1)
+    var ops: [(EditDiffLine.Kind, String)] = a[start..<p].map { (.context, $0) }
     ops += try middle(ma, mb)
     try Task.checkCancellation()
-    ops += a[(a.count - s)...].map { (.context, $0) }
+    ops += a.suffix(s).prefix(context + 1).map { (.context, $0) }
 
     var keep = [Bool](repeating: false, count: ops.count)
     for (i, op) in ops.enumerated() where op.0 != .context {
       for j in max(0, i - context)...min(ops.count - 1, i + context) { keep[j] = true }
     }
     var result = Result(source: source)
-    var oldNo = 1
-    var newNo = 1
+    var oldNo = start + 1
+    var newNo = start + 1
     var skipping = false
     for (i, op) in ops.enumerated() {
       if keep[i] {

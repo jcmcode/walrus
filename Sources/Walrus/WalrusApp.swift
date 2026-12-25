@@ -67,11 +67,12 @@ struct WalrusApp: App {
   }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
-  @MainActor private var terminationWait: Task<Void, Never>?
+  private var terminationWait: Task<Void, Never>?
 
   func applicationWillFinishLaunching(_ notification: Notification) {
-    MainActor.assumeIsolated { WindowGuard.install() }  // no-op outside isolated runs
+    WindowGuard.install()  // no-op outside isolated runs
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -96,34 +97,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     if Bundle.main.bundleIdentifier != nil, !Snapshots.isIsolatedRun {
       UNUserNotificationCenter.current().delegate = self
     }
-    MainActor.assumeIsolated {
-      Theme.apply(AppModel.shared.config)
-      if Snapshots.requested != nil { Snapshots.run(model: AppModel.shared) }
-      if StatusE2E.requested != nil { StatusE2E.run(model: AppModel.shared) }
-      AppModel.shared.startNotificationHooks()  // no-op in isolated runs
-    }
+    let model = AppModel.shared
+    Theme.apply(model.config)
+    if Snapshots.requested != nil { Snapshots.run(model: model) }
+    if StatusE2E.requested != nil { StatusE2E.run(model: model) }
+    model.startNotificationHooks()  // no-op in isolated runs
     // Resolve the login-shell environment (spawns a shell) before anything needs it.
     Shell.warmEnvironment()
     // Isolated runs (snapshots, Status E2E) skip all maintenance: it would act on the user's real
     // usage, GitHub, updater and scratch state against a synthetic project list.
     guard !Snapshots.isIsolatedRun else { return }
-    MainActor.assumeIsolated {
-      let model = AppModel.shared
-      AppIconApplier.apply(model.config.appIcon, accentHex: model.config.accentHex)
-      model.syncUsageAgents()  // before the first probe, so switched-off agents never run
-      // Scheduled usage probes and GitHub polls wait while Walrus is in the background.
-      let activity = AppActivity.shared
-      model.usageMonitor.probesPaused = !activity.isForeground
-      activity.onChange { foreground in
-        model.usageMonitor.probesPaused = !foreground
-        if foreground { model.resumeGitHubPolling() }
-      }
-      model.usageMonitor.start(interval: model.config.usageRefresh)
-      model.tokenUsage.startUpkeep()
-      model.startGitHubPolling()
-      _ = AppUpdater.shared  // starts Sparkle's scheduled update checks
-      NavigationKeys.install(model)
+    AppIconApplier.apply(model.config.appIcon, accentHex: model.config.accentHex)
+    model.syncUsageAgents()  // before the first probe, so switched-off agents never run
+    // Scheduled usage probes and GitHub polls wait while Walrus is in the background.
+    let activity = AppActivity.shared
+    model.usageMonitor.probesPaused = !activity.isForeground
+    activity.onChange { foreground in
+      model.usageMonitor.probesPaused = !foreground
+      if foreground { model.resumeGitHubPolling() }
     }
+    model.usageMonitor.start(interval: model.config.usageRefresh)
+    model.tokenUsage.startUpkeep()
+    model.startGitHubPolling()
+    _ = AppUpdater.shared  // starts Sparkle's scheduled update checks
+    NavigationKeys.install(model)
     // Scratch terminals whose windows weren't restored would otherwise run forever.
     DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
       MainActor.assumeIsolated { ScratchWindows.reapOrphans() }
@@ -131,7 +128,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   }
 
   /// Pick up agent CLIs installed or removed while Walrus was in the background.
-  @MainActor
   func applicationDidBecomeActive(_ notification: Notification) {
     guard !Snapshots.isIsolatedRun else { return }
     AppModel.shared.refreshReadyAgents(throttled: true)
@@ -140,14 +136,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   // Keep agents running when the window closes; reopen from the Dock.
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-  @MainActor
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     let model = AppModel.shared
     if !flag || !model.isMainWindowVisible { model.showMainWindow() }
     return true
   }
 
-  @MainActor
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     let model = AppModel.shared
     ScratchWindows.terminating = true
@@ -197,8 +191,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let elapsed = start.duration(to: .now)
         if request != .sparkle, elapsed >= .seconds(15) {
           if request == nil {
-            model.postNotification(AppNotification(kind: .error, title: "Walrus stayed open",
-              body: "The handoff is still preparing its workspace. You can quit after it finishes."))
+            model.postNotification(
+              .error, "Walrus stayed open", "The handoff is still preparing its workspace. You can quit after it finishes.")
           }
           abortTermination(model, sender: sender)
           return
@@ -220,7 +214,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       + " running either way. Reopen Walrus to see what \(count == 1 ? "it" : "they") did."
   }
 
-  @MainActor
   private func confirmQuit(_ model: AppModel) -> NSApplication.TerminateReply {
     guard model.confirmUnsavedMarkdownBeforeQuit() else {
       ScratchWindows.terminating = false
@@ -228,42 +221,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
     let busy = model.quitBusyCount
     guard busy > 0 else { return .terminateNow }
-    let away = model.deviceBusyCount
-    let alert = NSAlert()
-    alert.messageText = busy == 1 ? "An agent is still working" : "\(busy) agents are still working"
-    let reply: NSApplication.TerminateReply
-    if model.canKeepAgentsAfterQuit {
-      // Quitting no longer has to interrupt them: the session host keeps them going for a
-      // while and the next launch (or update) reattaches.
-      let minutes = Int(SessionHostClient.agentGrace / 60)
-      alert.informativeText = """
+    // The session host can keep them going for a while, and the next launch (or update) reattaches.
+    let keeps = model.canKeepAgentsAfterQuit
+    let minutes = Int(SessionHostClient.agentGrace / 60)
+    let outcome = keeps
+      ? """
         They keep running for \(minutes) minutes after Walrus quits, so you can reopen or update \
         Walrus without interrupting them. If Walrus isn't reopened by then, they stop. \
         Terminals keep running in tmux.
-        """ + Self.awayNote(away)
-      alert.addButton(withTitle: "Quit")
-      alert.addButton(withTitle: "Stop Agents and Quit")
-      alert.addButton(withTitle: "Cancel")
-      switch alert.runModal() {
-      case .alertFirstButtonReturn: reply = .terminateNow
-      case .alertSecondButtonReturn:
-        model.stopAgentsOnQuit = true
-        reply = .terminateNow
-      default: reply = .terminateCancel
-      }
-    } else {
-      alert.informativeText = "Quitting stops them. Terminals keep running in tmux." + Self.awayNote(away)
-      alert.addButton(withTitle: "Quit")
-      alert.addButton(withTitle: "Cancel")
-      reply = alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
+        """
+      : "Quitting stops them. Terminals keep running in tmux."
+    let alert = NSAlert(
+      busy == 1 ? "An agent is still working" : "\(busy) agents are still working",
+      outcome + Self.awayNote(model.deviceBusyCount),
+      buttons: keeps ? ["Quit", "Stop Agents and Quit", "Cancel"] : ["Quit", "Cancel"])
+    switch alert.runModal() {
+    case .alertFirstButtonReturn: break
+    case .alertSecondButtonReturn where keeps: model.stopAgentsOnQuit = true
+    default:
+      ScratchWindows.terminating = false
+      return .terminateCancel
     }
-    if reply == .terminateCancel { ScratchWindows.terminating = false }
-    return reply
+    return .terminateNow
   }
 
   /// AppKit needs one negative reply if we previously deferred termination. Sparkle
   /// can also abort before there is a wait or after its task has already finished.
-  @MainActor
   private func abortTermination(_ model: AppModel, sender: NSApplication) {
     AppUpdater.shared.onSparkleRelaunchAborted = nil
     model.statusUpdatePending = false
@@ -275,22 +258,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
   }
 
-  @MainActor
   private func prepareUpdate(_ model: AppModel, sender: NSApplication) -> Bool {
     do {
       try model.prepareForUpdate()
       return true
     } catch {
       abortTermination(model, sender: sender)
-      let alert = NSAlert()
-      alert.messageText = "Walrus kept your sessions open"
-      alert.informativeText = error.localizedDescription
-      alert.runModal()
+      NSAlert("Walrus kept your sessions open", error.localizedDescription).runModal()
       return false
     }
   }
 
-  @MainActor
   func applicationWillTerminate(_ notification: Notification) {
     AppModel.shared.shutdownAll()
   }
@@ -354,18 +332,8 @@ struct WalrusCommands: Commands {
     CommandGroup(replacing: .newItem) {
       // ⌘N makes the kind Settings picks; ⇧⌘N the other, so both are always a chord away.
       let unifiedFirst = model.config.unifiedByDefault
-      Button(AppModel.newSessionTitle(unified: unifiedFirst)) {
-        model.showMainWindow()
-        if let project = model.newThreadTarget { model.openNewSession(in: project, unified: unifiedFirst) }
-      }
-      .keyboardShortcut("n")
-      .disabled(model.projects.isEmpty)
-      Button(AppModel.newSessionTitle(unified: !unifiedFirst)) {
-        model.showMainWindow()
-        if let project = model.newThreadTarget { model.openNewSession(in: project, unified: !unifiedFirst) }
-      }
-      .keyboardShortcut("n", modifiers: [.command, .shift])
-      .disabled(model.projects.isEmpty)
+      newSessionButton(unified: unifiedFirst, modifiers: .command)
+      newSessionButton(unified: !unifiedFirst, modifiers: [.command, .shift])
       Button("New Ramble") {
         model.showMainWindow()
         if let p = model.rambleTarget { model.newRamble(in: p) }
@@ -374,12 +342,7 @@ struct WalrusCommands: Commands {
       .disabled(model.rambleTarget == nil)
       Button("Add Project…") { ProjectPicker.present(model) }
         .keyboardShortcut("o")
-      if model.config.remoteDevicesEnabled {
-        Button("Add Remote Project…") {
-          model.showMainWindow()
-          model.showAddRemoteProject = true
-        }
-      }
+      if model.config.remoteDevicesEnabled { addRemoteProjectButton }
       Divider()
       // ⌘T: a terminal that belongs to the focused chat, split beside it (a project terminal
       // without one; a tab in a popped-out terminal window).
@@ -457,10 +420,7 @@ struct WalrusCommands: Commands {
       .disabled(model.projects.isEmpty)
       Button("Add Project…") { ProjectPicker.present(model) }
       if model.config.remoteDevicesEnabled {
-        Button("Add Remote Project…") {
-          model.showMainWindow()
-          model.showAddRemoteProject = true
-        }
+        addRemoteProjectButton
         Button("Copies on Devices…") {
           model.showMainWindow()
           model.copiesEditor = model.activeProject
@@ -618,6 +578,22 @@ struct WalrusCommands: Commands {
     }
   }
 
+  private func newSessionButton(unified: Bool, modifiers: EventModifiers) -> some View {
+    Button(AppModel.newSessionTitle(unified: unified)) {
+      model.showMainWindow()
+      if let project = model.newThreadTarget { model.openNewSession(in: project, unified: unified) }
+    }
+    .keyboardShortcut("n", modifiers: modifiers)
+    .disabled(model.projects.isEmpty)
+  }
+
+  private var addRemoteProjectButton: some View {
+    Button("Add Remote Project…") {
+      model.showMainWindow()
+      model.showAddRemoteProject = true
+    }
+  }
+
   /// Checkmark state for a Theme menu item; choosing it switches theme (see `selectTheme`).
   private func themeBinding(_ id: String) -> Binding<Bool> {
     Binding(get: { model.config.appearance == id }, set: { _ in model.selectTheme(id) })
@@ -625,9 +601,7 @@ struct WalrusCommands: Commands {
 }
 
 extension AppModel {
-  /// ⌘1–9: the Nth thread as the sidebar lists them (`navigationThreads`, the order ⌃Tab
-  /// steps through): the active project's, or every project's when the sidebar shows all
-  /// projects.
+  /// ⌘1–9: the Nth thread as the sidebar lists them.
   func selectThread(number n: Int) {
     let ordered = navigationThreads
     if n >= 1, n - 1 < ordered.count { selection = ordered[n - 1].id }

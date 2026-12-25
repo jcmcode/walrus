@@ -353,8 +353,8 @@ MainActor.assumeIsolated {
       print("usage: \(live.gauges.map { "\($0.label) \(Int($0.percent))%" })")
     }
     dump(session.items)
-    if rambleMode { printPlan(session.items) }
-    if statusMode { printReport(session.items) }
+    if rambleMode { printPlan(session.latestAssistantReply) }
+    if statusMode { printReport(session.latestAssistantReply) }
     print("session id: \(session.thread.acpSessionID ?? "-")  agent: \(session.agentVersion ?? "-")")
     finish(reason == "end_turn" ? 0 : 3)
   }
@@ -428,15 +428,10 @@ final class SmokeBrowser: BrowserDriver {
     return reply
   }
 }
-/// The assistant text after the last user message: the reply the plan or report is parsed from.
-func lastReply(_ items: [ChatItem]) -> String {
-  let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
-  return items[start...].filter { $0.kind == .assistant }.map(\.text).joined(separator: "\n\n")
-}
 
 /// The plan parsed from the last reply (`--ramble`).
-func printPlan(_ items: [ChatItem]) {
-  guard let plan = RamblePlanner.parse(lastReply(items)) else {
+func printPlan(_ reply: String) {
+  guard let plan = RamblePlanner.parse(reply) else {
     print("\n!!! no parseable walrus-plan block in the reply")
     return
   }
@@ -447,8 +442,8 @@ func printPlan(_ items: [ChatItem]) {
     print(t.prompt.split(separator: "\n").map { "  | " + $0 }.joined(separator: "\n"))
   }
 }
-func printReport(_ items: [ChatItem]) {
-  let report = StatusParser.parse(lastReply(items), refs: currentStatusRefs, threadCount: currentStatusRefs.count)
+func printReport(_ reply: String) {
+  let report = StatusParser.parse(reply, refs: currentStatusRefs, threadCount: currentStatusRefs.count)
   if let text = report.fallbackText { print("\n!!! no parseable walrus-status block; fallback text:\n\(text)") }
   print("\n=== status: \(report.summary ?? "-")")
   for item in report.items {

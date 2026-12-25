@@ -251,7 +251,7 @@ extension Git {
     Shell.run(["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", cwd] + args, timeout: timeout)
   }
 
-  private static func result(_ r: Shell.Result) -> Result<Void, GitError> {
+  static func result(_ r: Shell.Result) -> Result<Void, GitError> {
     r.ok ? .success(()) : .failure(GitError(r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)))
   }
 
@@ -385,9 +385,10 @@ extension Git {
         path.contains(from) ? path.replacingOccurrences(of: from, with: to) : nil
       }
       let agents = ".agents/skills/", claude = ".claude/skills/"
+      let included = Set(paths)
       return paths.compactMap { path in
-        if link(path), let skill = partner(path, claude, agents), paths.contains(skill) { return nil }
-        guard let other = partner(path, agents, claude), paths.contains(other), link(other) else { return path }
+        if link(path), let skill = partner(path, claude, agents), included.contains(skill) { return nil }
+        guard let other = partner(path, agents, claude), included.contains(other), link(other) else { return path }
         return path + " and its .claude/skills link"
       }.joined(separator: ", ")
     }
@@ -402,14 +403,10 @@ extension Git {
   /// Whose the skill folders and links are that `git add -A` would take in, relative to `root`.
   private static func skillClaims(_ root: String) throws -> SkillStore.Claims {
     guard let skills = removalSkills else { return SkillStore.Claims() }
-    let listing = g(root, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard",
-      "--", ":(top,icase,glob)**/.agents/**", ":(top,icase,glob)**/.claude/skills/**"])
+    let listing = g(root, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard"] + SkillGit.pathspecs)
     guard listing.ok else { throw fail(listing) }
-    var tracked = [String](), added = [String]()
-    for entry in listing.stdout.split(separator: "\0") {
-      if entry.hasPrefix("? ") { added.append(String(entry.dropFirst(2))) } else { tracked.append(String(entry.dropFirst(2))) }
-    }
-    return try skills.claims(added, tracked: tracked, in: root)
+    let files = SkillGit.listing(listing.stdout)
+    return try skills.claims(files.visible, tracked: files.tracked, in: root)
   }
 
   public static func unstage(_ cwd: String, path: String, origPath: String? = nil)
@@ -595,20 +592,5 @@ public enum GitHub {
       }
     }
     return pending ? .pending : .passing
-  }
-}
-
-// MARK: - Who writes a commit message
-
-extension CommitMessageAI {
-  /// The agents `commands(agent:)` has a command line of their own for. Any other id gets
-  /// its fallback, which runs Claude: for a custom agent that would send the diff to a
-  /// provider the user did not pick, so callers must not ask for one.
-  package static let supportedAgents: Set<String> = ["claude", "codex", "agy", "grok", "cursor"]
-
-  /// The agent whose CLI may write a commit message for a thread running `agent`, or nil when
-  /// the button must not be offered. `available` is the agents that are on and installed.
-  package static func generator(for agent: String, available: [AgentSpec]) -> AgentSpec? {
-    supportedAgents.contains(agent) ? available.first { $0.id == agent } : nil
   }
 }

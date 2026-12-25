@@ -16,11 +16,9 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
   /// "agent/label" → when that window resets (0 when unknown), as seconds since 1970.
   private var alerted: [String: Double] = [:]
   /// "agent/label" → when the newest sample processed for that window was taken
-  /// (`UsageSnapshot.updated`), as seconds since 1970, whether or not it changed anything:
-  /// a high reading that keeps the alert raised is news too. Two Walrus processes share
-  /// this state and each checks its own copy of the samples, so one may still hold an
-  /// older sample than the newest processed; an older sample is ignored.
-  /// Missing in files from older builds, which then order nothing.
+  /// (`UsageSnapshot.updated`), as seconds since 1970, whether or not it changed anything. Two
+  /// Walrus processes share this state and each checks its own copy of the samples, so an older
+  /// sample than this is ignored. Missing in files from older builds, which then order nothing.
   private var observed: [String: Double] = [:]
 
   package init() {}
@@ -41,19 +39,14 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
 
   package var isEmpty: Bool { alerted.isEmpty }
 
-  /// Windows that just crossed `alertAt`. A window alerts once, then re-arms when it drops
-  /// below `rearmBelow` or when the reset it was alerted for has passed (the app may have
-  /// been closed over the reset and reopened with the new window already nearly full).
-  /// An agent missing from `snapshots` (a failed probe) keeps its state.
+  /// Windows that just crossed `alertAt`. A window alerts once, then re-arms when it drops below
+  /// `rearmBelow` or when the reset it was alerted for has passed (perhaps while the app was
+  /// closed). An agent missing from `snapshots` (a failed probe) keeps its state.
   ///
-  /// A sample whose own reset time has passed describes a window that is over, not the
-  /// current one, so it is skipped: it neither alerts nor re-arms. This runs every second
-  /// against the last probe's result, and probes pause in the background, so such a sample
-  /// can stay around for hours.
-  ///
-  /// A sample taken before the newest one already processed for a window (`observed`) is
-  /// skipped too: it can neither re-arm a newer alert nor raise one again. A sample with no
-  /// time can't be ordered, so it only counts for a window no dated sample has reached yet.
+  /// Two kinds of sample neither alert nor re-arm: one whose own reset time has passed (it
+  /// describes a window that is over, and can stay around for hours while probes pause in the
+  /// background), and one older than the newest already processed for its window (`observed`). A
+  /// sample with no time only counts for a window no dated sample has reached yet.
   package mutating func check(_ snapshots: [UsageSnapshot], now: Date = Date()) -> [Alert] {
     let now = now.timeIntervalSince1970
     var out: [Alert] = []

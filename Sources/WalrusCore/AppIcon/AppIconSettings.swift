@@ -1,5 +1,3 @@
-import Foundation
-
 /// The user's app icon: which glyph, and which colors. `palette` names a preset, or is
 /// `accent` (follows the theme's accent color) or `custom` (the hex fields below).
 public struct AppIconSettings: Codable, Hashable, Sendable {

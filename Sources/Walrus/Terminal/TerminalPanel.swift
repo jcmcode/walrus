@@ -220,12 +220,10 @@ private struct TerminalPlaceLabel: View {
 private struct TerminalRunMenu: View {
   @Environment(AppModel.self) private var model
   let place: TerminalPlace
-  /// How many of the project's are listed before the rest go into a menu of their own.
-  private static let shown = 12
 
   var body: some View {
     Menu {
-      TerminalRunItems(commands: model.projectCommands[place.cwd] ?? [], shown: Self.shown)
+      TerminalRunItems(commands: model.projectCommands[place.cwd] ?? [])
     } label: {
       HStack(spacing: 4) {
         Image(systemName: "play.fill").font(.system(size: 8.5))
@@ -246,7 +244,8 @@ private struct TerminalRunMenu: View {
 private struct TerminalRunItems: View {
   @Environment(AppModel.self) private var model
   let commands: [ProjectCommand]
-  let shown: Int
+  /// How many of the project's are listed before the rest go into a menu of their own.
+  private let shown = 12
 
   var body: some View {
     let kept = model.terminalProject?.terminalCommands ?? TerminalCommands()

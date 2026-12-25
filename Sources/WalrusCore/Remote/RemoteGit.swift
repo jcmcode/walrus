@@ -302,7 +302,7 @@ public enum RemoteGit {
         printf '%s\(separator)' "$head"
         g --no-optional-locks status --porcelain=v2 -z -uall
         printf '\(separator)'
-        g log --no-show-signature --format='%h%x1f%H%x1f%s' "$range"
+        g log --no-show-signature --format='\(WorktreeCommit.format)' "$range"
         printf '\(separator)'
         g diff --no-ext-diff --no-textconv --name-status -z -M "$range"
         printf '\(separator)'
@@ -310,11 +310,7 @@ public enum RemoteGit {
         """)
       let parts = raw.components(separatedBy: separator)
       guard parts.count == 5 else { throw RemoteError(message: "Incomplete worktree status.") }
-      let commits = parts[2].split(separator: "\n").compactMap { line -> WorktreeCommit? in
-        let fields = line.split(separator: "\u{1f}", maxSplits: 2, omittingEmptySubsequences: false)
-        guard fields.count == 3 else { return nil }
-        return WorktreeCommit(sha: String(fields[0]), fullSHA: String(fields[1]), subject: String(fields[2]))
-      }
+      let commits = WorktreeCommit.parse(parts[2])
       let files = Git.parseStatus(parts[1]).files
       guard parts[1].isEmpty || !files.isEmpty else { throw RemoteError(message: "Cannot read uncommitted changes.") }
       return WorktreeInspection(worktreePath: wt.path, worktreeExists: true, branch: wt.branch,

@@ -52,6 +52,14 @@ struct ScriptCodeScanner {
     ".", "?.", "?", ":", "&&", "||", "??", "+", "-", "*", "/", "==", "===", "!=", "!==", "<", ">", "<=", "=", "=>", ",", ")",
     "]", "|", "&", "%",
   ]
+  private static let mapCalls: Set<String> = ["map", "flatMap", "then", "useMemo", "useState"]
+  private static let memberModifiers: Set<String> = [
+    "public", "private", "protected", "static", "readonly", "abstract", "override", "async", "get", "set", "declare", "accessor",
+  ]
+  private static let paramModifiers: Set<String> = ["public", "private", "protected", "readonly"]
+  private static let typeKeywords: Set<String> = ["keyof", "typeof", "is", "asserts", "extends"]
+  private static let ignoredTypes: Set<String> = ["null", "undefined", "void", "never"]
+  private static let heldNames: Set<String> = ["Map", "Set", "WeakMap", "Array", "useRef", "useState"]
 
   private mutating func run() {
     while i < s.tokens.count { next() }
@@ -159,7 +167,7 @@ struct ScriptCodeScanner {
         markTypes((q + 1)..<|stop)
         q = max(q + 1, stop)
       } else {
-        q = s.token(q).is("(") || s.token(q).is("[") || s.token(q).is("{") ? s.closing(q) : q + 1
+        q = s.closing(q)
       }
     }
     let given = given(before: s.token(p - 1).isWord("async") ? p - 1 : p)
@@ -204,7 +212,7 @@ struct ScriptCodeScanner {
     while p < end, n < 20 {
       let t = s.token(p)
       if t.is(","), p < end - 1 || s.token(end).is(",") == false { n += 1 }
-      p = t.is("(") || t.is("[") || t.is("{") ? s.closing(p) : p + 1
+      p = s.closing(p)
     }
     return n
   }
@@ -226,14 +234,14 @@ struct ScriptCodeScanner {
       let t = s.token(p)
       if t.is(",") || t.is(";") || t.is(")") || t.is("}") || t.is("]") { return p }
       if t.startsLine, p > start, !continued(p) { return p }
-      p = t.is("(") || t.is("[") || t.is("{") ? s.closing(p) : p + 1
+      p = s.closing(p)
     }
     return p
   }
 
   /// What a call that maps gets from the function it is given.
   private func argument(of chain: [ChainPart], at open: Int, depth: Int = 0) -> ChainValue? {
-    guard ["map", "flatMap", "then", "useMemo", "useState"].contains(chain.last?.name ?? "") else { return nil }
+    guard Self.mapCalls.contains(chain.last?.name ?? "") else { return nil }
     return value(open + 1, depth: depth + 1).map { .returns($0) }
   }
 
@@ -593,7 +601,7 @@ struct ScriptCodeScanner {
         p += 1
         continue
       }
-      needsType = ["keyof", "typeof", "is", "asserts", "extends"].contains(t.text)
+      needsType = Self.typeKeywords.contains(t.text)
       if t.is("(") || t.is("[") { p = s.closing(p) } else { p = max(p + 1, s.closingAngle(p)) }
     }
     return nil
@@ -616,8 +624,7 @@ struct ScriptCodeScanner {
   private mutating func classMember(_ t: CodeToken) {
     let start = i
     var p = i
-    let modifiers: Set<String> = ["public", "private", "protected", "static", "readonly", "abstract", "override", "async", "get", "set", "declare", "accessor"]
-    while modifiers.contains(s.token(p).text), s.token(p + 1).kind == .word || s.token(p + 1).is("*") || s.token(p + 1).is("[") { p += 1 }
+    while Self.memberModifiers.contains(s.token(p).text), s.token(p + 1).kind == .word || s.token(p + 1).is("*") || s.token(p + 1).is("[") { p += 1 }
     if s.token(p).is("*") { p += 1 }
     guard s.token(p).kind == .word else {
       i = max(p, i + 1)
@@ -635,7 +642,7 @@ struct ScriptCodeScanner {
         ScannedSymbol(name: name, kind: .function, word: "method", parent: owner, line: line, endLine: line, isStatic: isStatic))
       // `constructor(private db: Database)` declares a property.
       if name == "constructor" {
-        for q in (open + 1)..<|max(open + 2, s.closing(open)) where modifiers.contains(s.token(q).text) && s.token(q + 1).kind == .word && s.token(q + 2).is(":") {
+        for q in (open + 1)..<|max(open + 2, s.closing(open)) where Self.memberModifiers.contains(s.token(q).text) && s.token(q + 1).kind == .word && s.token(q + 2).is(":") {
           let end = parameterTypeEnd(q + 3, s.closing(open) - 1)
           let value = s.add(
             ScannedSymbol(name: s.token(q + 1).text, kind: .value, word: "property", parent: owner, line: s.token(q).line,
@@ -652,17 +659,7 @@ struct ScriptCodeScanner {
       }
       return
     }
-    var type: TypeName?
-    var end = p
-    if s.token(p).is(":") {
-      end = typeEnd(p + 1)
-      type = typeName((p + 1)..<|end)
-    }
-    value(name: name, word: "property", start: start, at: s.token(end).is("=") ? end + 1 : nil, type: type)
-    let symbol = s.file.symbols.count - 1
-    s.file.symbols[symbol].isStatic = isStatic
-    if end > p { types((p + 1)..<|end, role: .holds, from: symbol) }
-    if !s.token(end).is("=") { i = end }
+    typedValue(name: name, word: "property", start: start, after: p, isStatic: isStatic)
   }
 
   private mutating func typeBlock(start: Int) {
@@ -735,6 +732,10 @@ struct ScriptCodeScanner {
       i = p + 5
       return
     }
+    typedValue(name: name, word: word, start: start, after: p)
+  }
+
+  private mutating func typedValue(name: String, word: String, start: Int, after p: Int, isStatic: Bool = false) {
     var type: TypeName?
     var end = p
     if s.token(p).is(":") {
@@ -742,7 +743,9 @@ struct ScriptCodeScanner {
       type = typeName((p + 1)..<|end)
     }
     value(name: name, word: word, start: start, at: s.token(end).is("=") ? end + 1 : nil, type: type)
-    if end > p { types((p + 1)..<|end, role: .holds, from: s.file.symbols.count - 1) }
+    let symbol = s.file.symbols.count - 1
+    if isStatic { s.file.symbols[symbol].isStatic = true }
+    if end > p { types((p + 1)..<|end, role: .holds, from: symbol) }
     if !s.token(end).is("=") { i = end }
   }
 
@@ -905,7 +908,7 @@ struct ScriptCodeScanner {
           out.append((t.text, part(value, t.text)))
         }
       }
-      while p < end, !s.token(p).is(",") { p = s.token(p).is("(") || s.token(p).is("[") || s.token(p).is("{") ? s.closing(p) : p + 1 }
+      while p < end, !s.token(p).is(",") { p = s.closing(p) }
       p += 1
     }
     return out
@@ -919,7 +922,7 @@ struct ScriptCodeScanner {
     var p = start, n = 0
     while p < end {
       var rest = false
-      while p < end, s.token(p).is("...") || (["public", "private", "protected", "readonly"].contains(s.token(p).text) && s.token(p + 1).kind == .word) {
+      while p < end, s.token(p).is("...") || (Self.paramModifiers.contains(s.token(p).text) && s.token(p + 1).kind == .word) {
         rest = rest || s.token(p).is("...")
         p += 1
       }
@@ -941,9 +944,7 @@ struct ScriptCodeScanner {
         out.append((s.token(first).text, known))
       }
       // Past a default value.
-      while p < end, !s.token(p).is(",") {
-        p = ["(", "[", "{"].contains(s.token(p).text) && s.token(p).kind == .mark ? s.closing(p) : p + 1
-      }
+      while p < end, !s.token(p).is(",") { p = s.closing(p) }
       p += 1
       n += 1
     }
@@ -963,7 +964,7 @@ struct ScriptCodeScanner {
           p = parameterTypeEnd(p + 1, end)
           out.append(ScannedParameter(label: "_", name: name, type: typeName((colon! + 1)..<|p)))
         } else {
-          p = s.token(p).is("(") || s.token(p).is("[") || s.token(p).is("{") ? s.closing(p) : p + 1
+          p = s.closing(p)
         }
       }
       if colon == nil { out.append(ScannedParameter(label: "_", name: name)) }
@@ -1057,7 +1058,7 @@ struct ScriptCodeScanner {
         let second = { s.token(first.1).is(",") && depth < 7 ? type(first.1 + 1, end - 1, depth: depth + 1).type : nil }
         found = Self.generic(t.text, first.0, second)
         p = end
-      } else if !["null", "undefined", "void", "never"].contains(t.text) {
+      } else if !Self.ignoredTypes.contains(t.text) {
         found = .named(t.text, outer: nil)
       }
       while s.token(p).is("."), p + 1 < limit, s.token(p + 1).kind == .word {
@@ -1111,7 +1112,7 @@ struct ScriptCodeScanner {
       }
       // On to the next, after a mark or on another line.
       while p < end, !s.token(p).is(";"), !s.token(p).is(","), p == start || !s.token(p).startsLine || continued(p) {
-        p = s.token(p).is("(") || s.token(p).is("[") || s.token(p).is("{") ? s.closing(p) : p + 1
+        p = s.closing(p)
       }
       if s.token(p).is(";") || s.token(p).is(",") { p += 1 }
     }
@@ -1132,7 +1133,7 @@ struct ScriptCodeScanner {
       // Its first `return` outside any other braces.
       let limit = min(s.closing(arrow + 1) - 1, arrow + 600)
       var p = arrow + 2
-      while p < limit, !s.token(p).isWord("return") { p = s.token(p).is("(") || s.token(p).is("[") || s.token(p).is("{") ? s.closing(p) : p + 1 }
+      while p < limit, !s.token(p).isWord("return") { p = s.closing(p) }
       return p < limit ? value(p + 1, depth: depth + 1) : nil
     }
     guard let (chain, p) = expression(start, depth: depth) else { return nil }
@@ -1185,7 +1186,7 @@ struct ScriptCodeScanner {
           out.append((t.text, ScannedValue(chain: [ChainPart(name: t.text)], at: p)))
         }
       }
-      while p < end, !s.token(p).is(",") { p = s.token(p).is("(") || s.token(p).is("[") || s.token(p).is("{") ? s.closing(p) : p + 1 }
+      while p < end, !s.token(p).is(",") { p = s.closing(p) }
       p += 1
     }
     return out
@@ -1227,6 +1228,6 @@ struct ScriptCodeScanner {
   }
 
   private static func holds(_ name: String, _ type: TypeName?) -> TypeName? {
-    ["Map", "Set", "WeakMap", "Array", "useRef", "useState"].contains(name) ? type : nil
+    Self.heldNames.contains(name) ? type : nil
   }
 }

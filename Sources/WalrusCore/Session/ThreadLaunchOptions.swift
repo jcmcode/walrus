@@ -1,12 +1,8 @@
 import Foundation
 
-/// Model / mode / effort picked in the New Thread sheet before the session exists.
-///
-/// Nil means "Default" (no override). They are written onto the new `ThreadInfo`
-/// as its saved preferences, which `ThreadSession` already re-applies (validated
-/// against what the agent really offers) as soon as it connects and before the
-/// first prompt is sent — the same path a pick in the chat pickers takes while
-/// disconnected. Nothing new is persisted: `ThreadInfo` keeps its existing fields.
+/// Model / mode / effort picked in the New Thread sheet before the session exists; nil means
+/// "Default". They are written onto the new `ThreadInfo` as its saved preferences, which
+/// `ThreadSession` validates and re-applies on connect, before the first prompt is sent.
 public struct ThreadLaunchOptions: Codable, Hashable, Sendable {
   public var model: String?
   public var mode: String?

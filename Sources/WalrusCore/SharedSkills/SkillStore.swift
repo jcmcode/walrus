@@ -14,9 +14,10 @@ package struct SkillScope: Codable, Equatable, Sendable {
     self.init()
     guard let fields = try? decoder.container(keyedBy: CodingKeys.self) else { return }
     let ids = fields.contains(.projects) ? try? fields.decode([String].self, forKey: .projects) : []
-    projects = Set((ids ?? []).compactMap(UUID.init(uuidString:)))
+    let valid = (ids ?? []).compactMap(UUID.init(uuidString:))
+    projects = Set(valid)
     if (try? fields.decode(Bool.self, forKey: .all)) == true {
-      if let ids, ids.allSatisfy({ UUID(uuidString: $0) != nil }) { all = true }
+      if ids?.count == valid.count { all = true }
       else { projects = [] }
     }
   }
@@ -24,11 +25,12 @@ package struct SkillScope: Codable, Equatable, Sendable {
   package func enabled(_ id: UUID) -> Bool { all != projects.contains(id) }
   package func visibility(_ project: Project, projects: [Project]) -> String? {
     let root = project.path + "/"
-    let children = projects.filter { $0.path.hasPrefix(root) && !enabled($0.id) }
-    if enabled(project.id) && !children.isEmpty {
+    if enabled(project.id) {
+      let children = projects.filter { $0.path.hasPrefix(root) && !enabled($0.id) }
+      guard !children.isEmpty else { return nil }
       return "Also visible in " + children.map(\.name).joined(separator: ", ") + ". Agents can read parent folders."
     }
-    if !enabled(project.id), let parent = projects.first(where: { root.hasPrefix($0.path + "/") && enabled($0.id) }) {
+    if let parent = projects.first(where: { root.hasPrefix($0.path + "/") && enabled($0.id) }) {
       return "Also visible here from \(parent.name). Agents can read parent folders."
     }
     return nil

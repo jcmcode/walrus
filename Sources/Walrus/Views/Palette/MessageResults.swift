@@ -60,7 +60,7 @@ extension AppModel {
     guard let thread = threadInfo(for: hit.chat.id) else { return nil }
     return PaletteItem(
       id: "m-" + thread.id.uuidString, category: "Messages", title: thread.title,
-      symbol: Theme.agentSymbol(thread.agent), agent: thread.agent,
+      agent: thread.agent,
       dimmed: hit.chat.archived,
       message: MessageMatch(hit, project: project(for: thread)?.name, device: deviceLabel(thread)),
       action: { [self] in openMessage(hit, query: query) })

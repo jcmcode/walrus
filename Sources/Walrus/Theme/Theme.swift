@@ -171,17 +171,6 @@ enum Theme {
     }
   }
 
-  static func agentSymbol(_ id: String) -> String {
-    switch id {
-    case "claude": "sparkle"
-    case "codex": "chevron.left.forwardslash.chevron.right"
-    case "agy": "arrow.up.forward.circle"
-    case "grok": "bolt.circle"
-    case "cursor": "cursorarrow.rays"
-    default: "bubble.left"
-    }
-  }
-
   // MARK: Type
   /// UI text: SF at small dev-tool sizes.
   /// Themes may swap the design (Cyber and Phosphor use a monospaced UI).

@@ -993,8 +993,6 @@ private struct CommitBar: View {
   let threadID: UUID?
   let appModel: AppModel
 
-  private var canCommit: Bool { model.canCommit }
-
   private var buttonTitle: String {
     if model.committing { return "Committing…" }
     if model.stagedCount > 0 { return "Commit (\(model.stagedCount))" }
@@ -1003,6 +1001,7 @@ private struct CommitBar: View {
 
   var body: some View {
     VStack(spacing: 6) {
+      let canCommit = model.canCommit
       CommitMessageField(model: model, threadID: threadID, appModel: appModel)
 
       HStack(spacing: 6) {
@@ -1237,7 +1236,7 @@ struct ChangeRow: View {
       }
       if !readOnly && !model.locked {
         if !pinned { stageButton }
-        if change.area != .staged, change.canDiscard {
+        if change.canDiscard {
           icon(
             "arrow.uturn.backward.circle",
             change.area == .untracked ? "Delete file…" : "Discard…", Theme.red
@@ -1374,7 +1373,7 @@ struct DiffPresentation: Sendable {
   /// Worked out on a click, so rows don't each carry a copy of their hunk.
   func hunk(at index: Int) -> (ordinal: Int, header: String, lines: [DiffLine])? {
     guard rows.indices.contains(index), rows[index].kind == .hunk else { return nil }
-    let ordinal = rows[..<index].reduce(0) { $0 + ($1.kind == .hunk ? 1 : 0) }
+    let ordinal = rows[..<index].count { $0.kind == .hunk }
     let end = rows[(index + 1)...].firstIndex { $0.kind == .hunk } ?? rows.endIndex
     return (ordinal, rows[index].text, Array(rows[(index + 1)..<end]))
   }

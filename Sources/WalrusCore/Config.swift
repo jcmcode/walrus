@@ -301,9 +301,14 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) throws -> T {
       try c.decodeIfPresent(T.self, forKey: key) ?? fallback
     }
+    // Tolerant on its own: a garbled or unknown value falls back instead of failing the whole
+    // config, which would then be saved back as defaults.
+    func tolerant<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
+      (try? c.decodeIfPresent(T.self, forKey: key)) ?? fallback
+    }
     agents = try value(.agents, d.agents)
     remoteDevices = c.lossyArray(RemoteDevice.self, forKey: .remoteDevices, in: "config", decoder: decoder)
-    remoteDevicesOn = (try? c.decodeIfPresent(Bool.self, forKey: .remoteDevicesOn)) ?? nil
+    remoteDevicesOn = try? c.decodeIfPresent(Bool.self, forKey: .remoteDevicesOn)
     // Saved configs carry their own agent list, so append built-ins added since it was saved
     // (e.g. Grok). Ones the config has already seen stay deleted if the user removed them.
     // Ids compare ignoring case, as subagent dispatch does, so a custom "Cursor" isn't joined
@@ -324,25 +329,22 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     hasExplicitDefaultAgent = savedDefault != nil && (savedExplicit ?? true)
     rememberLastAgent = try value(.rememberLastAgent, d.rememberLastAgent)
     worktreeRoot = try value(.worktreeRoot, d.worktreeRoot)
-    archiveRemovesWorktree = (try? value(.archiveRemovesWorktree, d.archiveRemovesWorktree)) ?? d.archiveRemovesWorktree
+    archiveRemovesWorktree = tolerant(.archiveRemovesWorktree, d.archiveRemovesWorktree)
     notifications = try value(.notifications, d.notifications)
-    // Tolerant on their own: a garbled switch reads as on instead of failing the config.
-    notifyNeedsInput = (try? value(.notifyNeedsInput, d.notifyNeedsInput)) ?? d.notifyNeedsInput
-    notifyFinished = (try? value(.notifyFinished, d.notifyFinished)) ?? d.notifyFinished
-    notifyErrors = (try? value(.notifyErrors, d.notifyErrors)) ?? d.notifyErrors
+    notifyNeedsInput = tolerant(.notifyNeedsInput, d.notifyNeedsInput)
+    notifyFinished = tolerant(.notifyFinished, d.notifyFinished)
+    notifyErrors = tolerant(.notifyErrors, d.notifyErrors)
     notifySound = try value(.notifySound, d.notifySound)
     notifyGitHub = try value(.notifyGitHub, d.notifyGitHub)
     notifyUsage = try value(.notifyUsage, d.notifyUsage)
-    usageCompactWindow =
-      (try? c.decodeIfPresent([String: String].self, forKey: .usageCompactWindow)) ?? [:]
+    usageCompactWindow = tolerant(.usageCompactWindow, d.usageCompactWindow)
     chatFontSize = try value(.chatFontSize, d.chatFontSize)
     usageRefresh = try value(.usageRefresh, d.usageRefresh)
     accentHex = try value(.accentHex, d.accentHex)
-    componentFinish = (try? c.decode(String.self, forKey: .componentFinish)) ?? "automatic"
-    themeSurfaces = (try? c.decode([String: ThemeSurfaceOptions].self, forKey: .themeSurfaces)) ?? [:]
+    componentFinish = tolerant(.componentFinish, d.componentFinish)
+    themeSurfaces = tolerant(.themeSurfaces, d.themeSurfaces)
     appearance = try value(.appearance, d.appearance)
-    // Tolerant: a non-string here must not fail the whole config.
-    appIcon = (try? c.decodeIfPresent(AppIconSettings.self, forKey: .appIcon)) ?? d.appIcon
+    appIcon = tolerant(.appIcon, d.appIcon)
     monoFont = try value(.monoFont, d.monoFont)
     compact = try value(.compact, d.compact)
     terminalUsesGhosttyConfig = try value(.terminalUsesGhosttyConfig, d.terminalUsesGhosttyConfig)
@@ -352,28 +354,19 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     subagentsEnabled = try value(.subagentsEnabled, d.subagentsEnabled)
     subagentAutoApprove = try value(.subagentAutoApprove, d.subagentAutoApprove)
     subagentMaxDepth = try value(.subagentMaxDepth, d.subagentMaxDepth)
-    // Tolerant: an unknown value (a typo, or a newer build's case after a downgrade)
-    // must not fail the whole config, which would then be saved back as defaults.
-    subagentWorktreePolicy =
-      (try? c.decodeIfPresent(SubagentWorktreePolicy.self, forKey: .subagentWorktreePolicy))
-      ?? d.subagentWorktreePolicy
+    subagentWorktreePolicy = tolerant(.subagentWorktreePolicy, d.subagentWorktreePolicy)
     subagentsSetupComplete = try value(.subagentsSetupComplete, d.subagentsSetupComplete)
     globalSubagentSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSubagentSkillEnabled)
     planner = try value(.planner, d.planner)
-    status = (try? c.decodeIfPresent(StatusConfig.self, forKey: .status)) ?? d.status
-    // Same tolerance as status: a bad island object must not fail the whole config,
-    // which would then be saved back as defaults.
-    island = (try? c.decodeIfPresent(IslandConfig.self, forKey: .island)) ?? d.island
+    status = tolerant(.status, d.status)
+    island = tolerant(.island, d.island)
     browserEnabled = try value(.browserEnabled, d.browserEnabled)
     browserAutoOpen = try value(.browserAutoOpen, d.browserAutoOpen)
     browserAllowExternal = try value(.browserAllowExternal, d.browserAllowExternal)
-    // Tolerant: a non-string here must not fail the whole config.
-    externalEditor = (try? c.decodeIfPresent(String.self, forKey: .externalEditor)) ?? d.externalEditor
-    editor = (try? c.decodeIfPresent(EditorSettings.self, forKey: .editor)) ?? d.editor
-    // Tolerant like the other switches: a garbled value reads as the default.
-    unifiedByDefault = (try? c.decodeIfPresent(Bool.self, forKey: .unifiedByDefault)) ?? d.unifiedByDefault
-    unifiedWorktreeByDefault =
-      (try? c.decodeIfPresent(Bool.self, forKey: .unifiedWorktreeByDefault)) ?? d.unifiedWorktreeByDefault
+    externalEditor = tolerant(.externalEditor, d.externalEditor)
+    editor = tolerant(.editor, d.editor)
+    unifiedByDefault = tolerant(.unifiedByDefault, d.unifiedByDefault)
+    unifiedWorktreeByDefault = tolerant(.unifiedWorktreeByDefault, d.unifiedWorktreeByDefault)
   }
 
   public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }

@@ -75,8 +75,9 @@ package struct GitPreviewHistory {
 
   /// Commits without refs: the pictures put their own few labels on.
   package static func commits(_ cwd: String, _ args: [String]) -> [GitGraphCommit] {
-    let r = Git.g(cwd, ["log", "-z", "--no-show-signature", "--topo-order", "--format=\(GitGraph.logFormat)"] + args + ["--"])
-    return r.ok ? GitGraph.parseLog(r.stdout, refsByHash: [:]).map { var c = $0; c.isHead = false; c.refs = []; return c } : []
+    let format = GitGraph.logFormat(decorations: false)
+    let r = Git.g(cwd, ["log", "-z", "--no-show-signature", "--topo-order", "--format=\(format)"] + args + ["--"])
+    return r.ok ? GitGraph.parseLog(r.stdout) : []
   }
 }
 

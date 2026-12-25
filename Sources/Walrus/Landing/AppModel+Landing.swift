@@ -64,18 +64,16 @@ extension AppModel {
           RemoteGit.status(of: wt, on: device).map { (dirty: $0.isDirty, base: Git.baseBranch(repo)) }
         }
       }.value
-      @MainActor func note(_ kind: AppNotification.Kind, _ title: String, _ body: String) {
-        postNotification(AppNotification(kind: kind, title: title, body: body, threadID: thread.id, agent: thread.agent))
-      }
       switch result {
-      case .failure(let e): note(.error, "Couldn’t bring “\(wt.branch)” to this Mac", e.message)
+      case .failure(let e): postNotification(.error, "Couldn’t bring “\(wt.branch)” to this Mac", e.message, thread: thread)
       case .success(let found):
         let left = "Uncommitted changes on \(device.displayName) are not in it. Ask the agent to commit them, then bring it again."
         guard let base = found.base, base != wt.branch else {
-          return note(.finished, "“\(wt.branch)” is now on this Mac",
-            "Walrus couldn’t find a main branch to merge it into." + (found.dirty ? " " + left : ""))
+          return postNotification(
+            .finished, "“\(wt.branch)” is now on this Mac",
+            "Walrus couldn’t find a main branch to merge it into." + (found.dirty ? " " + left : ""), thread: thread)
         }
-        if found.dirty { note(.finished, "“\(wt.branch)” is now on this Mac", left) }
+        if found.dirty { postNotification(.finished, "“\(wt.branch)” is now on this Mac", left, thread: thread) }
         reviewGitOperation(.merge(GitBranchName(wt.branch), into: base, fastForward: false),
           project: thread.projectID, cwd: repo)
       }

@@ -83,14 +83,14 @@ package enum SessionWire {
     let delivery = try JSONDecoder().decode(SessionDelivery.self, from: data)
     guard let mirror = mirror as? HostedThreadSession,
       let change = delivery.changes.first(where: { $0.state.thread.id == mirror.thread.id })
-    else { throw RPCError(code: RPCError.invalidParams, message: "Missing mirror or session change") }
+    else { throw RPCError.invalid("Missing mirror or session change") }
     mirror.apply(change)
   }
 
   /// What this build reads from a delivery.
   package static func decode(_ data: Data) throws -> Decoded {
     let d = try JSONDecoder().decode(SessionDelivery.self, from: data)
-    guard let change = d.changes.first else { throw RPCError(code: RPCError.invalidParams, message: "empty") }
+    guard let change = d.changes.first else { throw RPCError.invalid("empty") }
     let s = change.state
     return Decoded(queued: s.queued, queuedIDs: s.queuedIDs, retryItemID: s.retryItemID,
       turnStarted: s.turnStarted, worked: (0..<change.count).map { change.edits[$0]?.worked },
@@ -125,7 +125,7 @@ package enum SessionWire {
   /// The error id the host reads from a retry action; nil when it carries none.
   package static func retryErrorID(_ action: Data) throws -> String? {
     guard case .retry(let id) = try JSONDecoder().decode(SessionAction.self, from: action) else {
-      throw RPCError(code: RPCError.invalidParams, message: "not a retry")
+      throw RPCError.invalid("not a retry")
     }
     return id
   }

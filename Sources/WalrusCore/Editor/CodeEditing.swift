@@ -230,8 +230,7 @@ package enum CodeEditing {
   /// `second` then `first`. The file's last line may have no line ending: it takes the
   /// other's, so the two don't run together and the file still ends the way it did.
   private static func swapped(_ first: String, _ second: String) -> (String, String) {
-    let tail = String(second.reversed().prefix { $0.isNewline }.reversed())
-    guard tail.isEmpty else { return (second, first) }
+    guard second.last?.isNewline != true else { return (second, first) }
     // Only the last one: a blank line above ends in two, and one of them is the blank line.
     let ending = first.last.map { $0.isNewline ? String($0) : "" } ?? ""
     return (second + ending, String(first.dropLast(ending.count)))

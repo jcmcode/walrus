@@ -17,7 +17,7 @@ struct StatusView: View {
   @State private var changedTranscripts: Set<UUID> = []
 
   /// The live project (its status changes as runs finish); the snapshot's copy as a fallback.
-  private var current: Project { model.projects.first { $0.id == project.id } ?? project }
+  private var current: Project { model.project(project.id) ?? project }
   private var state: ProjectStatus? { current.status }
   private var report: StatusReport? { state?.report }
   private var running: Bool { runningOverride ?? model.isStatusRunning(project.id) }
@@ -490,8 +490,7 @@ struct StatusProjectControls: View {
         // Also re-checked every 30 s: a reply rewrites a transcript cache without any
         // observable change.
         while !Task.isCancelled {
-          let live = model.projects.first { $0.id == project.id } ?? project
-          let waiting = await model.statusWaitingForActivity(for: live)
+          let waiting = await model.statusWaitingForActivity(for: model.project(project.id) ?? project)
           guard !Task.isCancelled else { return }
           waitingForActivity = waiting
           try? await Task.sleep(for: .seconds(30))
@@ -747,16 +746,10 @@ struct StatusSettingsFields: View {
         .foregroundStyle(Theme.amber)
         .fixedSize(horizontal: false, vertical: true)
     }
-    Picker("Model", selection: Binding(get: { settings.model }, set: selectModel)) {
-      Text("Agent default").tag(String?.none)
-      ForEach(modelChoices, id: \.self) { Text($0).tag(String?.some($0)) }
-    }
-    .modifier(anchor(.statusModel))
-    Picker("Effort", selection: $settings.effort) {
-      Text("Agent default").tag(String?.none)
-      ForEach(effortChoices, id: \.self) { Text($0).tag(String?.some($0)) }
-    }
-    .modifier(anchor(.statusEffort))
+    AgentOptionPicker("Model", selection: Binding(get: { settings.model }, set: selectModel), choices: modelChoices)
+      .modifier(anchor(.statusModel))
+    AgentOptionPicker("Effort", selection: $settings.effort, choices: effortChoices)
+      .modifier(anchor(.statusEffort))
     Picker("Threads per run", selection: $settings.maxThreads) {
       ForEach(Self.withCurrent(StatusSettings.maxThreadsChoices, settings.maxThreads), id: \.self) {
         Text("Up to \($0)").tag($0)

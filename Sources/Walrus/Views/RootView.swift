@@ -441,21 +441,6 @@ private struct SideResizer: View {
   }
 }
 
-/// The detail area as one rounded sheet set into the window's frame. The bars, sidebar and rail
-/// around it share a single surface, so the sheet's edge is the only line between them. Glass
-/// themes keep their own look: there the sidebar and rail are the floating pieces.
-private struct ContentSheet: ViewModifier {
-  let enabled: Bool
-
-  func body(content: Content) -> some View {
-    let shape = RoundedRectangle(cornerRadius: enabled ? Theme.radiusLarge : 0, style: .continuous)
-    content
-      .background(enabled ? Theme.bg : .clear)
-      .clipShape(shape)
-      .overlay { shape.strokeBorder(enabled ? Theme.border : .clear, lineWidth: 1).allowsHitTesting(false) }
-  }
-}
-
 struct EmptyStateView: View {
   @Environment(AppModel.self) private var model
 

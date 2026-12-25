@@ -157,8 +157,9 @@ package struct LSPRange: Equatable, Sendable {
 
 extension LineIndex {
   package func position(at offset: Int) -> LSPPosition {
-    let line = line(at: min(max(0, offset), length))
-    return LSPPosition(line: line - 1, character: min(max(0, offset), length) - starts[line - 1])
+    let clamped = min(max(0, offset), length)
+    let line = line(at: clamped)
+    return LSPPosition(line: line - 1, character: clamped - starts[line - 1])
   }
 
   /// Clamped to the text: a server can answer about a version that has since shrunk. A column

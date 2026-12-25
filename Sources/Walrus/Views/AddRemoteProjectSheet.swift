@@ -274,15 +274,7 @@ struct AddRemoteProjectSheet: View {
           TextField("Folder path", text: $pathInput, prompt: Text(verbatim: ""))
             .font(Theme.mono(12))
             .foregroundStyle(Theme.text)
-            .overlay(alignment: .leading) {
-              if pathInput.isEmpty {
-                Text("~")
-                  .font(Theme.mono(12))
-                  .foregroundStyle(Theme.textMuted)
-                  .allowsHitTesting(false)
-                  .accessibilityHidden(true)
-              }
-            }
+            .placeholderOverlay("~", shown: pathInput.isEmpty, font: Theme.mono(12))
             .labelsHidden()
             .settingsField()
             .autocorrectionDisabled()
@@ -294,7 +286,10 @@ struct AddRemoteProjectSheet: View {
             .fixedSize()
         }
 
-        if let key = unknownHostKey, let device = selectedDevice, currentFolder == nil {
+        if unknownHostKey == nil || currentFolder != nil {
+          folderListBox
+        }
+        if let key = unknownHostKey, let device = selectedDevice {
           HostKeyConfirmationCard(
             destination: device.destination,
             key: key,
@@ -305,21 +300,6 @@ struct AddRemoteProjectSheet: View {
               pendingHostAction = nil
             }
           )
-        } else {
-          folderListBox
-
-          if let key = unknownHostKey, let device = selectedDevice {
-            HostKeyConfirmationCard(
-              destination: device.destination,
-              key: key,
-              trusting: trustingHostKey,
-              onTrust: { trustHostKey(key, on: device) },
-              onDismiss: {
-                unknownHostKey = nil
-                pendingHostAction = nil
-              }
-            )
-          }
         }
 
         if let error {
@@ -341,8 +321,7 @@ struct AddRemoteProjectSheet: View {
             }
           }
           .padding(9)
-          .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.red.opacity(0.35), lineWidth: 1))
+          .outlined(Theme.raised, stroke: Theme.red.opacity(0.35), radius: Theme.radius)
         }
       }
     }
@@ -396,8 +375,7 @@ struct AddRemoteProjectSheet: View {
       }
     }
     .frame(height: 210)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.panel, radius: Theme.radius)
   }
 
   private var footer: some View {
@@ -435,8 +413,7 @@ struct AddRemoteProjectSheet: View {
       .foregroundStyle(Theme.textDim)
       .padding(.horizontal, 12)
       .padding(.vertical, 6)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      .outlined(Theme.raised, radius: Theme.radius)
       .keyboardShortcut(.cancelAction)
 
       Button {
@@ -453,14 +430,7 @@ struct AddRemoteProjectSheet: View {
           .foregroundStyle(canSubmit ? Theme.onAccent : Theme.textDim)
           .padding(.horizontal, 14)
           .padding(.vertical, 6)
-          .background(
-            canSubmit ? Theme.accent : Theme.raised,
-            in: RoundedRectangle(cornerRadius: Theme.radius)
-          )
-          .overlay(
-            RoundedRectangle(cornerRadius: Theme.radius)
-              .stroke(canSubmit ? Color.clear : Theme.border, lineWidth: 1)
-          )
+          .outlined(canSubmit ? Theme.accent : Theme.raised, stroke: canSubmit ? .clear : Theme.border, radius: Theme.radius)
       }
       .buttonStyle(.plain)
       .disabled(!canSubmit)
@@ -514,15 +484,19 @@ struct AddRemoteProjectSheet: View {
     trustingHostKey = false
   }
 
-  private func loadFolder(_ path: String, on device: RemoteDevice) {
-    guard preview == nil, !Snapshots.isIsolatedRun else { return }
+  private func beginRequest(_ path: String) -> Int {
     cancelBrowse()
-    let gen = browseGeneration
-    loading = true
     error = nil
     unknownHostKey = nil
     pendingHostAction = nil
     lastRequestedPath = path
+    return browseGeneration
+  }
+
+  private func loadFolder(_ path: String, on device: RemoteDevice) {
+    guard preview == nil, !Snapshots.isIsolatedRun else { return }
+    let gen = beginRequest(path)
+    loading = true
     let shown = pathInput
     browseTask = Task {
       let result = await Task.detached(priority: .userInitiated) {
@@ -549,13 +523,8 @@ struct AddRemoteProjectSheet: View {
   private func addProject() {
     guard preview == nil, !Snapshots.isIsolatedRun, let device = selectedDevice else { return }
     let target = trimmedPath.isEmpty ? "~" : trimmedPath
-    cancelBrowse()
-    let gen = browseGeneration
+    let gen = beginRequest(target)
     adding = true
-    error = nil
-    unknownHostKey = nil
-    pendingHostAction = nil
-    lastRequestedPath = target
     browseTask = Task {
       let result = await Task.detached(priority: .userInitiated) {
         RemoteConnection.folder(target, on: device)

@@ -95,9 +95,9 @@ struct FilesPanel: View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
         CheckoutLabel(cwd: cwd, threadID: threadID)
-        iconButton("doc.badge.plus", size: 12, help: "New file") { ask(.create(folder: "")) }
+        iconButton("doc.badge.plus", help: "New file") { ask(.create(folder: "")) }
           .disabled(worktreeLocked)
-        iconButton("arrow.clockwise", size: 12, help: "Refresh file list") { Task { await reloadFiles(force: true) } }
+        iconButton("arrow.clockwise", help: "Refresh file list") { Task { await reloadFiles(force: true) } }
           .disabled(loading)
       }
       .padding(.horizontal, 12).padding(.top, 10)
@@ -125,7 +125,7 @@ struct FilesPanel: View {
     .onChange(of: model.switchedCheckout?.revision) {
       if model.switchedCheckout?.cwd == cwd { Task { await reloadFiles(force: true) } }
     }
-    .onChange(of: editorPath, initial: true) { _, path in
+    .onChange(of: selected, initial: true) { _, path in
       guard state.lastEditorPath != path else { return }
       state.lastEditorPath = path
       guard let path else { return }
@@ -326,11 +326,11 @@ struct FilesPanel: View {
   }
 
   private func iconButton(
-    _ symbol: String, size: CGFloat = 11, tint: Color = Theme.textMuted, help: String,
+    _ symbol: String, help: String,
     action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
-      Image(systemName: symbol).font(.system(size: size)).foregroundStyle(tint)
+      Image(systemName: symbol).font(.system(size: 12)).foregroundStyle(Theme.textMuted)
     }
     .buttonStyle(.plain)
     .help(help)
@@ -350,15 +350,13 @@ struct FilesPanel: View {
 
   /// Resolve `rawPath` (relative to `cwd`, or absolute within `cwd`) and guarantee
   /// it stays strictly inside `cwd` after normalizing `..` and symlinks.
-  private func resolvedFile(_ rawPath: String) -> (url: URL, relativePath: String)? {
+  private func safeFileURL(_ rawPath: String) -> URL? {
     let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath()
     let candidate = (rawPath.hasPrefix("/") ? URL(fileURLWithPath: rawPath) : base.appendingPathComponent(rawPath))
       .standardizedFileURL.resolvingSymlinksInPath()
-    guard let path = FileReference.relativePath(of: candidate, inside: base) else { return nil }
-    return (candidate, path)
+    guard FileReference.relativePath(of: candidate, inside: base) != nil else { return nil }
+    return candidate
   }
-
-  private func safeFileURL(_ rawPath: String) -> URL? { resolvedFile(rawPath)?.url }
 
   // MARK: - Actions
 
@@ -388,7 +386,7 @@ struct FilesPanel: View {
   }
 
   private func open(_ path: String, line: Int? = nil, beside edge: PaneEdge? = nil) {
-    guard let url = resolvedFile(path)?.url else {
+    guard let url = safeFileURL(path) else {
       problem = "\(path) leads outside this checkout."
       return
     }

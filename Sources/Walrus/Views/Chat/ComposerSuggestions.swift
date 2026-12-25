@@ -25,7 +25,6 @@ struct ComposerSuggestions: View {
   let resumeKey: (ComposerKey) -> Bool
 
   private var state: SuggestionState { editor.suggestions }
-  private var popupIndex: Int { state.index }
   private var cursor: Int {
     _ = state.selectionRevision
     return editor.cursor(in: text)
@@ -55,8 +54,6 @@ struct ComposerSuggestions: View {
     return state.results.matches(for: fileSearch).map(\.path)
   }
 
-  private var hasPopup: Bool { !slashMatches.isEmpty || !fileMatches.isEmpty }
-
   private var awaitingMention: Bool {
     guard mentionQuery != nil else { return false }
     // A failed listing leaves the index nil for good; waiting on it would swallow Enter and Tab.
@@ -69,7 +66,6 @@ struct ComposerSuggestions: View {
     guard mentionQuery != nil, model.fileIndex[cwd] == nil else { return nil }
     return model.fileIndexErrors[cwd]
   }
-  private var popupCount: Int { !slashMatches.isEmpty ? min(slashMatches.count, 8) : fileMatches.count }
 
   var body: some View {
     @Bindable var state = self.state
@@ -112,19 +108,24 @@ struct ComposerSuggestions: View {
         state.pending = (key, text, cursor, cwd)
         return true
       }
-      if !slashMatches.isEmpty {
-        completeSlash(slashMatches[min(popupIndex, slashMatches.count - 1)])
-      } else if !fileMatches.isEmpty {
-        completeMention(fileMatches[min(popupIndex, fileMatches.count - 1)])
-      } else { return false }
+      let commands = slashMatches
+      if commands.isEmpty {
+        let files = fileMatches
+        guard !files.isEmpty else { return false }
+        completeMention(files[min(state.index, files.count - 1)])
+      } else {
+        completeSlash(commands[min(state.index, commands.count - 1)])
+      }
     case .escape:
       state.pending = nil
       if !slashMatches.isEmpty { apply("") }
       else if !fileMatches.isEmpty || awaitingMention { completeMention(nil) }
       else { return false }
     case .up, .down:
-      guard hasPopup else { return false }
-      state.index = min(popupCount - 1, max(0, popupIndex + (key == .up ? -1 : 1)))
+      let commands = slashMatches.count
+      let count = commands > 0 ? min(commands, 8) : fileMatches.count
+      guard count > 0 else { return false }
+      state.index = min(count - 1, max(0, state.index + (key == .up ? -1 : 1)))
     default: return false
     }
     return true
@@ -158,7 +159,7 @@ struct ComposerSuggestions: View {
           HStack(spacing: 8) {
             Text("/" + c.name.trimmingPrefix("/"))
               .font(Theme.mono(12, .medium))
-              .foregroundStyle(i == popupIndex ? Theme.accent : Theme.text)
+              .foregroundStyle(i == state.index ? Theme.accent : Theme.text)
             if let d = c.detail {
               Text(d).font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted).lineLimit(1)
             }
@@ -219,16 +220,10 @@ struct ComposerSuggestions: View {
     content()
       .padding(.horizontal, 10).padding(.vertical, 5)
       .background(
-        i == popupIndex ? Theme.selected : .clear,
+        i == state.index ? Theme.selected : .clear,
         in: RoundedRectangle(cornerRadius: Theme.corner(5))
       )
       .contentShape(Rectangle())
       .onTapGesture(perform: onTap)
-  }
-}
-
-extension String {
-  fileprivate func trimmingPrefix(_ p: String) -> String {
-    hasPrefix(p) ? String(dropFirst(p.count)) : self
   }
 }

@@ -181,10 +181,9 @@ struct AssignGitHubItemSheet: View {
         // An existing checkout of this pull request may already be another thread's. Every
         // thread working there gets the fork mark before the fork's commits arrive, so none
         // of them can cut a subagent worktree that is then set up on that code.
-        let here = URL(fileURLWithPath: ws.cwd).resolvingSymlinksInPath().path
+        let here = Git.canonicalPath(ws.cwd)
         for owner in m.threads
-        where owner.isWorktree
-          && URL(fileURLWithPath: owner.effectiveWorktreePath).resolvingSymlinksInPath().path == here
+        where owner.isWorktree && Git.canonicalPath(owner.effectiveWorktreePath) == here
         {
           m.withholdWorktreeSetup(from: owner, skipped: false, why: .derived)
         }

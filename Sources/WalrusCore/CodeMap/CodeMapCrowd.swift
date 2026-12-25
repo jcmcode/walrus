@@ -1,5 +1,3 @@
-import Foundation
-
 /// Fewer boxes for a screen that still has too many after a file's own sections: its constants
 /// go in one box, and then functions that stand together in the file. Authors keep what
 /// belongs together next to one another, so their order is kept and only cut where the least is
@@ -99,7 +97,7 @@ struct CodeMapCrowd {
         symbols += all[some[s]].symbols.count
         // What is in it has to fit on one screen.
         if symbols > CodeMapScope.mostTogether { break }
-        for other in s + 1..<max(s + 1, end) { worth += common(some[s], some[other]) - least }
+        for other in (s + 1)..<end { worth += common(some[s], some[other]) - least }
         // One on its own takes a whole box, so it joins a neighbor unless that tears more apart.
         let total = best[s] + worth - (end - s == 1 ? 0.4 : 0)
         if total > top + 1e-9 { (top, start) = (total, s) }
@@ -134,7 +132,7 @@ struct CodeMapCrowd {
     func end() {
       if word.count > 3, word.hasSuffix("ies") {
         word = word.dropLast(3) + "y"
-      } else if word.count > 3, word.hasSuffix("s"), !["ss", "us", "is"].contains(where: word.hasSuffix) {
+      } else if word.count > 3, word.hasSuffix("s"), !word.hasSuffix("ss"), !word.hasSuffix("us"), !word.hasSuffix("is") {
         word.removeLast()
       }
       if word.count > 1, !small.contains(word) { out.insert(word) }

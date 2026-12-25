@@ -13,39 +13,20 @@ public enum WorktreeChangesMode: String, Sendable, CaseIterable {
 /// Metadata returned when creating a git worktree for a subagent.
 public struct SubagentWorktreeResult: Equatable, Sendable {
   /// Root directory of the created git worktree.
-  public var worktreePath: String
+  public var worktreePath: String { newWorktree.path }
   /// Working directory for the child (either `worktreePath` or the matching subdirectory).
   public var cwd: String
   /// Branch checked out in the new worktree.
-  public var branch: String
+  public var branch: String { newWorktree.branch }
   /// Resolved commit SHA the branch started from.
   public var baseSHA: String
   /// Commit SHA marking the child's starting baseline (equals `baseSHA` unless changes were carried).
-  public var baselineSHA: String
+  public var baselineSHA: String { newWorktree.head }
   /// True when parent's uncommitted changes were captured into the baseline commit.
-  public var changesCarried: Bool
-  /// Primary checkout the worktree is registered with.
-  package var repo = ""
-  /// Receipt for claiming worktree setup; nil unless this result created the checkout.
-  package var freshToken: FreshWorktrees.Token? = nil
-
-  /// Handle for `Git.discardUnusedWorktree` if the spawn is abandoned: the checkout
-  /// is pristine at the baseline, which is where its branch now points.
-  package var newWorktree: Git.NewWorktree {
-    Git.NewWorktree(repo: repo, path: worktreePath, branch: branch, head: baselineSHA, freshToken: freshToken)
-  }
-
-  public init(
-    worktreePath: String, cwd: String, branch: String, baseSHA: String,
-    baselineSHA: String, changesCarried: Bool
-  ) {
-    self.worktreePath = worktreePath
-    self.cwd = cwd
-    self.branch = branch
-    self.baseSHA = baseSHA
-    self.baselineSHA = baselineSHA
-    self.changesCarried = changesCarried
-  }
+  public var changesCarried: Bool { baselineSHA != baseSHA }
+  /// The checkout is pristine at the baseline if the spawn is abandoned.
+  package let newWorktree: Git.NewWorktree
+  package var freshToken: FreshWorktrees.Token? { newWorktree.freshToken }
 }
 
 extension Git {
@@ -144,13 +125,9 @@ extension Git {
       }
     }
 
-    var result = SubagentWorktreeResult(
-      worktreePath: wtPath, cwd: childCWD, branch: branch,
-      baseSHA: baseSHA, baselineSHA: baselineSHA, changesCarried: baselineSHA != baseSHA)
-    result.repo = created.repo
     markSubagentCheckout(wtPath, branch: branch)
-    result.freshToken = created.freshToken
-    return .success(result)
+    let handle = NewWorktree(repo: created.repo, path: wtPath, branch: branch, head: baselineSHA, freshToken: created.freshToken)
+    return .success(SubagentWorktreeResult(cwd: childCWD, baseSHA: baseSHA, newWorktree: handle))
   }
 
   /// Snapshot parent's working tree in a throwaway index (never mutating parent's real index or
@@ -218,7 +195,7 @@ extension Git {
       }
     }
     func skillFiles() -> Shell.Result {
-      gi(["ls-files", "-z", "--", ":(top,icase,glob)**/.agents/**", ":(top,icase,glob)**/.claude/skills/**"])
+      gi(["ls-files", "-z"] + SkillGit.pathspecs)
     }
     let carriesNew = mode == .all && skills != nil
     let before = carriesNew ? skillFiles() : nil
@@ -297,10 +274,14 @@ public struct WorktreeCommit: Equatable, Sendable {
   public var fullSHA: String
   public var subject: String
 
-  public init(sha: String, fullSHA: String, subject: String) {
-    self.sha = sha
-    self.fullSHA = fullSHA
-    self.subject = subject
+  static let format = "%h%x1f%H%x1f%s"
+
+  static func parse(_ log: String) -> [Self] {
+    log.split(separator: "\n").compactMap { line in
+      let fields = line.split(separator: "\u{1f}", maxSplits: 2, omittingEmptySubsequences: false)
+      guard fields.count == 3 else { return nil }
+      return Self(sha: String(fields[0]), fullSHA: String(fields[1]), subject: String(fields[2]))
+    }
   }
 }
 
@@ -374,17 +355,8 @@ extension Git {
     var diffStat = ""
     if let effectiveBaseline, let headSHA {
       let range = "\(effectiveBaseline)..\(headSHA)"
-      let logR = g(repo, ["log", "--format=%h%x1f%H%x1f%s", range])
-      if logR.ok {
-        for line in logR.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
-          let parts = line.split(separator: "\u{1F}", maxSplits: 2, omittingEmptySubsequences: false)
-          if parts.count == 3 {
-            commits.append(
-              WorktreeCommit(
-                sha: String(parts[0]), fullSHA: String(parts[1]), subject: String(parts[2])))
-          }
-        }
-      }
+      let log = g(repo, ["log", "--format=\(WorktreeCommit.format)", range])
+      if log.ok { commits = WorktreeCommit.parse(log.stdout) }
       if !commits.isEmpty {
         let diffR = g(repo, ["diff", "--name-status", "-z", "-M", range])
         if diffR.ok {

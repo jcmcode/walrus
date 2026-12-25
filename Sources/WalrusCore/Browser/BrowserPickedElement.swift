@@ -43,20 +43,23 @@ public struct BrowserPickedElement: Equatable, Sendable {
     }
     func text(_ key: String, _ limit: Int) -> String { Self.line(message[key] as? String ?? "", limit) }
     guard let x = number("x"), let y = number("y"), let width = number("width"), let height = number("height"),
-      let viewWidth = number("viewWidth"), let viewHeight = number("viewHeight"), !text("selector", 500).isEmpty
+      let viewWidth = number("viewWidth"), let viewHeight = number("viewHeight")
     else { return nil }
+    let selector = text("selector", 500)
+    guard !selector.isEmpty else { return nil }
+    let noPicture = text("noPicture", 200)
     self.init(
-      selector: text("selector", 500), hosts: ((message["hosts"] as? [String]) ?? []).prefix(10).map { Self.line($0, 500) },
+      selector: selector, hosts: ((message["hosts"] as? [String]) ?? []).prefix(10).map { Self.line($0, 500) },
       url: text("url", 2_000),
       role: text("role", 60), name: text("name", 160),
       frame: CGRect(x: x, y: y, width: width, height: height), viewport: CGSize(width: viewWidth, height: viewHeight),
       styles: ((message["styles"] as? [String]) ?? []).prefix(16).map { Self.line($0, 160) },
       html: String((message["html"] as? String ?? "").prefix(4_000)),
-      noPicture: text("noPicture", 200).isEmpty ? nil : text("noPicture", 200))
+      noPicture: noPicture.isEmpty ? nil : noPicture)
   }
 
   static func line(_ s: String, _ limit: Int) -> String {
-    let flat = ComposerSnippet.plain(s).split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+    let flat = ComposerSnippet.plain(s).split(whereSeparator: \.isWhitespace).joined(separator: " ")
     return flat.count > limit ? String(flat.prefix(limit - 1)) + "…" : flat
   }
 }

@@ -9,22 +9,8 @@ import WalrusCore
 private let stdoutLock = NSLock()
 
 private func writeMessage(_ msg: RPCMessage) {
-  let data = msg.line
-  stdoutLock.lock()
-  defer { stdoutLock.unlock() }
-  data.withUnsafeBytes { raw in
-    guard let base = raw.baseAddress else { return }
-    var offset = 0
-    while offset < raw.count {
-      let n = Darwin.write(STDOUT_FILENO, base.advanced(by: offset), raw.count - offset)
-      if n < 0 {
-        if errno == EINTR { continue }
-        return
-      }
-      if n == 0 { return }
-      offset += n
-    }
-  }
+  let data = msg.line  // encoded before locking, so a large reply doesn't hold up the others
+  stdoutLock.withLock { try? FileHandle.standardOutput.write(contentsOf: data) }
 }
 
 private func writeLog(_ s: String) {
@@ -403,19 +389,11 @@ var lineBuf = LineBuffer()
 var chunk = [UInt8](repeating: 0, count: 16384)
 while true {
   let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
-  if n < 0 {
-    if errno == EINTR { continue }
-    break
-  }
-  if n == 0 { break }
+  if n < 0 && errno == EINTR { continue }
+  guard n > 0 else { break }
   for lineData in lineBuf.feed(Data(chunk[0..<n])) {
     guard let msg = RPCMessage.parse(lineData) else { continue }
-    switch msg {
-    case .request(let id, let method, let params):
-      handleRequest(id: id, method: method, params: params)
-    case .notification, .response:
-      break
-    }
+    if case .request(let id, let method, let params) = msg { handleRequest(id: id, method: method, params: params) }
   }
 }
 

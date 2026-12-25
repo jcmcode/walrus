@@ -1,4 +1,3 @@
-import Foundation
 import WalrusCore
 
 /// JavaScript the browser injects. The helper library runs in an isolated content world: the
@@ -1063,17 +1062,17 @@ enum BrowserScripts {
       };
       const proceed = el.dispatchEvent(make('keydown'));
       const plain = !init.ctrlKey && !init.metaKey && !init.altKey;
-      const inputType = el.tagName === 'INPUT' ? (el.type || 'text').toLowerCase() : '';
+      const type = inputType(el);
       // A button-like input takes no text: Space and Enter press it, as they do a <button>,
       // and Enter on a submit button submits with it as the submitter.
-      const pressable = ['button', 'submit', 'reset', 'image'].includes(inputType);
+      const pressable = labelled(el);
       const editable = el.isContentEditable || el.tagName === 'TEXTAREA'
-        || (el.tagName === 'INPUT' && !pressable && inputType !== 'checkbox' && inputType !== 'radio');
+        || (el.tagName === 'INPUT' && !pressable && type !== 'checkbox' && type !== 'radio');
       if (proceed && plain) {
         if (key.length === 1) {
           el.dispatchEvent(make('keypress'));
           if (editable) document.execCommand('insertText', false, key);
-          else if (key === ' ' && (el.tagName === 'BUTTON' || pressable || inputType === 'checkbox' || inputType === 'radio' || el.getAttribute('role') === 'button')) el.click();
+          else if (key === ' ' && (el.tagName === 'BUTTON' || pressable || type === 'checkbox' || type === 'radio' || el.getAttribute('role') === 'button')) el.click();
           else if (key === ' ') scrollBy(0, innerHeight * 0.8);
         } else if (key === 'Enter') {
           el.dispatchEvent(make('keypress'));
@@ -1251,8 +1250,7 @@ enum BrowserScripts {
       const getter = (proto, name) => getOwnPropertyDescriptor(proto, name).get;
       const requestURL = getter(Request.prototype, 'url'), requestMethod = getter(Request.prototype, 'method');
       const requestSignal = getter(Request.prototype, 'signal'), aborted = getter(AbortSignal.prototype, 'aborted');
-      const status = getter(Response.prototype, 'status'), type = getter(Response.prototype, 'type');
-      const responseURL = getter(Response.prototype, 'url');
+      const status = getter(Response.prototype, 'status'), responseURL = getter(Response.prototype, 'url');
       const report = (seen, outcome, code, finalURL) => {
         try {
           // An address we could only learn by running the page's own `toString` is left unknown.

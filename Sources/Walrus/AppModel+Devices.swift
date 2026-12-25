@@ -9,21 +9,20 @@ extension AppModel {
   /// that can outlive Walrus. It stops when Remote Devices is off.
   func allowDeviceErrands() {
     guard !Snapshots.isIsolatedRun else { return }
-    RemoteLink.setAllowed(config.remoteDevicesEnabled, in: store.stateURL.deletingLastPathComponent())
+    RemoteLink.setAllowed(config.remoteDevicesEnabled, in: stateDir)
   }
 
   /// The device a project is on; nil for a local project, or when the device was removed.
-  func device(for project: Project?) -> RemoteDevice? {
-    guard let id = project?.remote?.deviceID else { return nil }
-    return config.devices.first { $0.id == id }
-  }
+  func device(for project: Project?) -> RemoteDevice? { device(at: project?.remote) }
 
   /// Where a thread on a device works. A local project can have threads on several.
   func location(of thread: ThreadInfo) -> RemoteLocation? { project(for: thread)?.location(ofAnchor: thread.cwd) }
 
   /// The device `thread` runs on; nil on this Mac, or when that device or its copy was removed.
-  func device(for thread: ThreadInfo) -> RemoteDevice? {
-    guard let id = location(of: thread)?.deviceID else { return nil }
+  func device(for thread: ThreadInfo) -> RemoteDevice? { device(at: location(of: thread)) }
+
+  private func device(at place: RemoteLocation?) -> RemoteDevice? {
+    guard let id = place?.deviceID else { return nil }
     return config.devices.first { $0.id == id }
   }
 
@@ -41,7 +40,7 @@ extension AppModel {
       switchProject(existing.id)
       return
     }
-    var p = Project.remote(on: device, folder: folder, in: store.stateURL.deletingLastPathComponent())
+    var p = Project.remote(on: device, folder: folder, in: stateDir)
     try RemoteAnchor.prepare(p)
     p.color = ProjectColors.next(for: projects)
     projects.append(p)

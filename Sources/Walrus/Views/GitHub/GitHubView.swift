@@ -506,7 +506,7 @@ struct GitHubItemDetailContent: View {
           .help("Edit the title, description, labels and assignees")
       }
       GitScreenButton(title: "Open on GitHub") { GitHubLinks.open(item.url) }
-        .disabled(URL(string: item.url) == nil || item.url.isEmpty)
+        .disabled(URL(string: item.url) == nil)
     }
   }
 
@@ -641,7 +641,7 @@ extension GitHubFeed {
 
 enum GitHubLinks {
   @MainActor static func open(_ url: String) {
-    if let u = URL(string: url), !url.isEmpty { NSWorkspace.shared.open(u) }
+    if let u = URL(string: url) { NSWorkspace.shared.open(u) }
   }
 }
 

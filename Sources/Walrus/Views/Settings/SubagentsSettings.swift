@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 import WalrusCore
 
@@ -503,8 +502,7 @@ private func probeReadiness(_ agents: [AgentSpec]) async -> [String: SubagentCoo
 extension View {
   /// Panel fill and hairline border of the setup sheet's cards.
   fileprivate func setupCard() -> some View {
-    background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+    outlined(Theme.panel, radius: Theme.radiusLarge)
   }
 }
 

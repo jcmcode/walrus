@@ -67,14 +67,14 @@ struct ActivityRail: View {
       if let s, !elsewhere {
         if s.canPush || git.busy == "push" {
           RailButton(
-            s.hasUpstream ? "Push" : "Publish", symbol: "arrow.up", help: pushHelp(s),
+            s.hasUpstream ? "Push" : "Publish", symbol: "arrow.up", help: ChromeGitMonitor.pushHelp(s),
             badge: GitSyncSummary.badge(s.ahead), busy: git.busy == "push"
           ) { git.push() }
           .disabled(locked || git.busy != nil)
         }
         if s.canPull || git.busy == "pull" {
           RailButton(
-            "Pull", symbol: "arrow.down", help: pullHelp(s), badge: GitSyncSummary.badge(s.behind),
+            "Pull", symbol: "arrow.down", help: ChromeGitMonitor.pullHelp(s), badge: GitSyncSummary.badge(s.behind),
             badgeColor: Theme.blue, busy: git.busy == "pull"
           ) { model.pull(git) }
           .disabled(locked || git.busy != nil)
@@ -169,17 +169,6 @@ struct ActivityRail: View {
     return "Changes · \(s.changed) files (\(s.staged) staged, \(s.unstaged) modified, \(s.untracked) new) (⇧⌘D)"
   }
 
-  private func pushHelp(_ s: GitSyncSummary) -> String {
-    if s.detached { return "Push · detached HEAD" }
-    if !s.hasUpstream { return "Publish \(s.branch)" }
-    return s.ahead > 0 ? "Push \(s.ahead) commit\(s.ahead == 1 ? "" : "s")" : "Push · up to date"
-  }
-
-  private func pullHelp(_ s: GitSyncSummary) -> String {
-    guard s.hasUpstream else { return "Pull · no upstream" }
-    return s.behind > 0 ? "Pull \(s.behind) commit\(s.behind == 1 ? "" : "s") (fast-forward)" : "Pull · up to date"
-  }
-
   private func prHelp(_ pr: PullRequest) -> String {
     "#\(pr.number) \(pr.title) · \(pr.state.lowercased()) · \(GitHubCIDot.label(pr.ci).lowercased())"
   }
@@ -187,12 +176,7 @@ struct ActivityRail: View {
   private func prColor(_ pr: PullRequest) -> Color {
     if pr.state == "MERGED" { return Theme.purple }
     if pr.state == "CLOSED" { return Theme.textMuted }
-    switch pr.ci {
-    case .passing: return Theme.green
-    case .failing: return Theme.red
-    case .pending: return Theme.amber
-    case .none: return Theme.textDim
-    }
+    return pr.ci == .none ? Theme.textDim : GitHubCIDot.color(pr.ci)
   }
 }
 

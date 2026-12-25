@@ -1,13 +1,12 @@
 import Foundation
 
-/// Input for the agent that drafts the next session's starting message.
+/// Input for the agent that drafts the next session's starting message, which the person edits
+/// before it is sent.
 ///
-/// The person edits that reply before it is sent, so the model is asked for Markdown only.
-/// One UTF-8 budget covers the prompt. A short transcript is copied through; past the budget,
-/// what remains is the original ask, later user corrections, and the newest rows, still in
-/// order, with a gap marker where rows were left out. Private thoughts stay out. Paths are
-/// relative to the source directory, which is the layout the next session sees even when it
-/// runs in a fresh worktree.
+/// One UTF-8 budget covers the prompt. Past it, what remains is the original ask, later user
+/// corrections, and the newest rows, still in order, with a gap marker where rows were left
+/// out. Private thoughts stay out. Paths are relative to the source directory, the layout the
+/// next session sees even in a fresh worktree.
 public enum HandoffBrief {
   private static let budget = 64 * 1024
   /// Large rows are clipped into this measured size. Short rows are not clipped at all.
@@ -73,9 +72,6 @@ public enum HandoffBrief {
 
   // MARK: - Which rows fit
 
-  /// Reserve half the transcript for the newest activity when picking user instructions.
-  /// Each selected row changes at most two neighboring gaps, so sizing the prompt takes
-  /// one pass even when a session contains thousands of short messages.
   /// The rows that fit, and how many of the rows worth showing they are.
   struct Packed {
     var text: String
@@ -83,7 +79,9 @@ public enum HandoffBrief {
     var total: Int
   }
 
-  /// Shared with `AgentHandoff`, which hands the same fitted record straight to the next agent.
+  /// Reserve half the transcript for the newest activity when picking user instructions. Each
+  /// selected row changes at most two neighboring gaps, so sizing takes one pass. Shared with
+  /// `AgentHandoff`, which hands the same fitted record straight to the next agent.
   static func pack(_ items: [ChatItem], cwd: String, room: Int) -> Packed? {
     let indices = items.indices.filter { present(items[$0]) }
     guard !indices.isEmpty else { return nil }
@@ -481,7 +479,7 @@ public enum HandoffBrief {
     var out: [String] = []
     var remaining = budget / 8
     func add(_ raw: String, kind: String?, status: String) {
-      let path = StatusDigest.clipBytes(StatusDigest.clip(displayPath(raw, cwd: cwd), 300), 480)
+      let path = StatusDigest.clipBytes(StatusDigest.clip(stripLine(relative(raw, to: cwd)), 300), 480)
       guard !blank(path), path != "." else { return }
       let rank = fileRank(kind, status)
       if let index = seen[path] {
@@ -569,12 +567,9 @@ public enum HandoffBrief {
 
   private static func displayPaths(_ tool: ToolInfo, cwd: String) -> [String] {
     // Keep `path:line` here. The file list strips the line so the same file is listed once.
-    unique(annotatedPaths(tool, limit: 32).map { relative($0.path, to: cwd) })
-  }
-
-  /// `path:line` locations and the checkout root collapse to one repo-relative path.
-  private static func displayPath(_ path: String, cwd: String) -> String {
-    stripLine(relative(path, to: cwd))
+    var seen = Set<String>()
+    return annotatedPaths(tool, limit: 32).map { relative($0.path, to: cwd) }
+      .filter { !blank($0) && seen.insert($0).inserted }
   }
 
   private static func stripLine(_ path: String) -> String {
@@ -593,11 +588,6 @@ public enum HandoffBrief {
     if path == root { return "." }
     let prefix = root == "/" ? "/" : root + "/"
     return path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : path
-  }
-
-  private static func unique(_ paths: [String]) -> [String] {
-    var seen = Set<String>()
-    return paths.filter { !blank($0) && seen.insert($0).inserted }
   }
 
   /// A tool that hasn't reported a status yet is still pending.

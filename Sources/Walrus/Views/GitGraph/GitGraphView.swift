@@ -385,24 +385,7 @@ struct GitGraphView: View {
 
   /// What a button or a menu item asks for. Only going to another folder happens at once.
   private func perform(_ action: GitGraphAction) {
-    switch action.kind {
-    case .review(let operation):
-      appModel.reviewGitOperation(operation, project: project.id, cwd: cwd)
-    case .goTo(let path):
-      go(to: path)
-    case .removeWorktree(let path):
-      // A chat's own worktree is taken down with the chat's settings and recovery in mind, by
-      // the same dialog the sidebar uses.
-      let owner = appModel.threads.first {
-        $0.isWorktree && Git.canonicalPath($0.effectiveWorktreePath) == Git.canonicalPath(path)
-          && appModel.worktreeRelease(for: $0) != nil
-      }
-      if let owner {
-        appModel.worktreeRemovalRequest = owner.id
-      } else {
-        appModel.reviewGitOperation(.removeWorktree(path: path), project: project.id, cwd: cwd)
-      }
-    }
+    appModel.performGitGraphAction(action, project: project, cwd: cwd)
   }
 
   private func go(to path: String) {
@@ -1102,27 +1085,31 @@ struct GitRefLabel: Identifiable {
   }
 }
 
-private struct GitRefLabelView: View {
+/// A branch, tag or HEAD pill. `compact` uses the narrower Source Control graph sizing.
+struct GitRefLabelView: View {
   let label: GitRefLabel
   let laneColor: Color
+  var compact = false
 
   var body: some View {
     let ref = label.ref
     let here = ref.isCurrent || ref.kind == .head
-    let branch = here || ref.kind == .local
-    let tint = ref.kind == .head ? Theme.amber : laneColor
-    HStack(spacing: 4) {
+    let branch = compact || here || ref.kind == .local
+    let tint = ref.kind == .head ? Theme.amber : ref.kind == .tag && compact ? Theme.textMuted : laneColor
+    let iconSize: CGFloat = compact ? 8 : 9
+    HStack(spacing: compact ? 3 : 4) {
       if here { icon("checkmark", 8, .bold) }
-      if ref.kind == .remote { icon("cloud", 9) }
-      if ref.kind == .tag { icon("tag", 9) }
-      Text(ref.name.middleTruncated(to: 28)).font(Theme.mono(10.5, here ? .semibold : .medium))
-      if !label.remotes.isEmpty { icon("cloud", 9).opacity(0.75) }
+      if ref.kind == .remote { icon("cloud", iconSize) }
+      if ref.kind == .tag { icon("tag", iconSize) }
+      Text(ref.name.middleTruncated(to: compact ? 14 : 28))
+        .font(Theme.mono(compact ? 10 : 10.5, here ? .semibold : .medium))
+      if !label.remotes.isEmpty { icon("cloud", iconSize).opacity(0.75) }
     }
     .foregroundStyle(here ? tint.contrastingInk : branch ? tint : Theme.textMuted)
     .lineLimit(1).truncationMode(.middle)
-    .padding(.horizontal, branch ? 5 : 0).frame(height: 16)
+    .padding(.horizontal, branch ? 5 : 0).frame(height: compact ? 15 : 16)
     .background(
-      here ? tint : branch ? tint.opacity(0.13) : .clear,
+      here ? tint : branch ? tint.opacity(compact ? 0.14 : 0.13) : .clear,
       in: RoundedRectangle(cornerRadius: Theme.corner(4)))
     .layoutPriority(1)
     .help(label.help)

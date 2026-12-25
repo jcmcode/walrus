@@ -158,9 +158,7 @@ extension TranscriptReducer {
   }
 
   static func newToolItem(_ id: String, update: JSON, now: Date) -> ChatItem {
-    var tool = ToolInfo(id: id, title: "")
-    merge(update, into: &tool)
-    if tool.title.isEmpty { tool.title = update["name"]?.string ?? "Tool call" }
+    var tool = tool(id, from: update)
     trackSubagent(update, in: &tool, now: now)
     return ChatItem(id: "tool-\(id)-\(UUID().uuidString.prefix(8))", kind: .tool, tool: tool, date: now)
   }
@@ -242,9 +240,15 @@ extension TranscriptReducer {
   /// Returns the index in `items` (the top-level ancestor) that changed.
   @discardableResult
   static func mutateTool(_ id: String, in items: inout [ChatItem], _ body: (inout ToolInfo) -> Void) -> Int? {
+    mutateTool(where: { $0.id == id }, in: &items, body)
+  }
+
+  private static func mutateTool(
+    where matches: (ToolInfo) -> Bool, in items: inout [ChatItem], _ body: (inout ToolInfo) -> Void
+  ) -> Int? {
     for i in items.indices.reversed() {
       guard items[i].kind == .tool, var t = items[i].tool else { continue }
-      if t.id == id {
+      if matches(t) {
         // Drop the array's reference too, so a body that edits `subagent.children` (every
         // native child event) mutates them in place instead of copying the whole list
         // whenever the reducer is their only owner (a load replay, for example).
@@ -258,7 +262,7 @@ extension TranscriptReducer {
       items[i].tool = nil  // drop extra references so children mutate in place
       var kids = sa.children
       sa.children = []
-      let found = mutateTool(id, in: &kids, body)
+      let found = mutateTool(where: matches, in: &kids, body)
       sa.children = kids
       t.subagent = sa
       items[i].tool = t
@@ -270,24 +274,9 @@ extension TranscriptReducer {
   /// Returns the index in `items` (the top-level ancestor) that changed.
   @discardableResult
   static func mutateSubagent(agentID: String, in items: inout [ChatItem], _ body: (inout SubagentInfo) -> Void) -> Int? {
-    for i in items.indices.reversed() {
-      guard items[i].kind == .tool, var t = items[i].tool, var sa = t.subagent else { continue }
-      if sa.agentID == agentID {
-        body(&sa)
-        t.subagent = sa
-        items[i].tool = t
-        return i
-      }
-      guard !sa.children.isEmpty else { continue }
-      var kids = sa.children
-      if mutateSubagent(agentID: agentID, in: &kids, body) != nil {
-        sa.children = kids
-        t.subagent = sa
-        items[i].tool = t
-        return i
-      }
+    mutateTool(where: { $0.subagent?.agentID == agentID }, in: &items) { t in
+      if t.subagent != nil { body(&t.subagent!) }
     }
-    return nil
   }
 
   // MARK: Queries

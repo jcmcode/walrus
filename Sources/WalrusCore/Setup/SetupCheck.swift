@@ -50,10 +50,9 @@ public struct SetupReport: Equatable, Sendable {
     /// One line under the title: what was found, or what its absence costs.
     public var detail: String {
       switch (tool, state) {
-      case (.agent, .ready(let names)): names ?? "Installed"
+      case (_, .ready(let detail)): detail ?? "Installed"
       case (.agent, _):
         "Walrus runs agents you already use. Install Claude Code, Codex or another one and sign in."
-      case (_, .ready(let version)): version ?? "Installed"
       case (.node, .outdated(let found)):
         "Found \(found). Claude and Codex chats need version \(AdapterInstaller.minimumNodeMajor) or later."
       case (.node, _): "Claude and Codex chats run through adapters that need it."
@@ -80,8 +79,6 @@ public struct SetupReport: Equatable, Sendable {
 
   public var items: [Item]
 
-  public init(items: [Item]) { self.items = items }
-
   /// Not ready, optional ones included.
   public var problems: [Item] { items.filter { !$0.isReady } }
 
@@ -89,18 +86,20 @@ public struct SetupReport: Equatable, Sendable {
   public var needsAttention: [Item] { problems.filter { $0.need != .optional } }
 
   /// Chats can't start at all.
-  public var isBlocked: Bool { problems.contains { $0.need == .required } }
+  public var isBlocked: Bool { items.contains { $0.need == .required && !$0.isReady } }
 
   /// "Walrus needs a coding agent, Node.js 22+ and git", or nil when nothing needs attention.
   /// While something required is missing it names only that: tmux can wait.
   public var headline: String? {
-    let shown = isBlocked ? problems.filter { $0.need == .required } : needsAttention
+    let attention = needsAttention
+    let required = attention.filter { $0.need == .required }
+    let shown = required.isEmpty ? attention : required
     let names = shown.map { item -> String in
       item.tool == .agent ? "a coding agent" : item.title
     }
     guard let last = names.last else { return nil }
     let list = names.count == 1 ? last : names.dropLast().joined(separator: ", ") + " and " + last
-    return (isBlocked ? "Walrus needs " : "Walrus works better with ") + list
+    return (required.isEmpty ? "Walrus works better with " : "Walrus needs ") + list
   }
 }
 
@@ -135,22 +134,16 @@ public enum SetupCheck {
   /// Runs programs; call off the main thread. `installedAgents` are the enabled agents
   /// found on this Mac (`WalrusConfig.availableAgents`).
   public static func run(installedAgents: [AgentSpec], probe: Probe = .live) -> SetupReport {
-    typealias Item = SetupReport.Item
-    var items: [Item] = []
-
     let names = installedAgents.map(\.name)
-    items.append(
-      Item(tool: .agent, state: names.isEmpty ? .missing : .ready(names.joined(separator: ", ")), need: .required))
-
-    // Only Claude and Codex go through npm adapters. Someone who uses just agy or Cursor
-    // isn't blocked by Node, but with no agent yet the likely first one needs it.
-    let usesAdapters = installedAgents.isEmpty || installedAgents.contains { $0.npmPackage != nil }
-    items.append(Item(tool: .node, state: nodeState(probe), need: usesAdapters ? .required : .optional))
-
-    items.append(Item(tool: .git, state: gitReady(probe) ? .ready(nil) : .missing, need: .required))
-    items.append(Item(tool: .tmux, state: probe.which("tmux") != nil ? .ready(nil) : .missing, need: .recommended))
-    items.append(Item(tool: .gh, state: probe.which("gh") != nil ? .ready(nil) : .missing, need: .optional))
-    return SetupReport(items: items)
+    // With no agent yet, the likely first one needs an npm adapter.
+    let usesAdapters = names.isEmpty || installedAgents.contains { $0.npmPackage != nil }
+    return SetupReport(items: [
+      .init(tool: .agent, state: names.isEmpty ? .missing : .ready(names.joined(separator: ", ")), need: .required),
+      .init(tool: .node, state: nodeState(probe), need: usesAdapters ? .required : .optional),
+      .init(tool: .git, state: gitReady(probe) ? .ready(nil) : .missing, need: .required),
+      .init(tool: .tmux, state: probe.which("tmux") != nil ? .ready(nil) : .missing, need: .recommended),
+      .init(tool: .gh, state: probe.which("gh") != nil ? .ready(nil) : .missing, need: .optional),
+    ])
   }
 
   private static func nodeState(_ probe: Probe) -> SetupReport.State {

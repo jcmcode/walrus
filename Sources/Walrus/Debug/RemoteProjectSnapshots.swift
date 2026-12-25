@@ -131,7 +131,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
       && there.branch == wt.branch && there.terminalHandoff != true, "a device chat works in its own worktree there")
     check(!project.isRemote && m.isRemote(there) && !m.isRemote(here), "only that chat is on the device")
     check(m.device(for: there)?.id == device.id && m.device(for: here) == nil && m.device(for: project) == nil, "each knows its machine")
-    check(m.switchChoices(there).map(\.id) == ["claude", "codex"] && Set(m.switchChoices(here).map(\.id)) == ["claude", "agy"],
+    check(m.availableAgents(for: there).map(\.id) == ["claude", "codex"] && Set(m.availableAgents(for: here).map(\.id)) == ["claude", "agy"],
       "each switches between its own machine's agents")
     check(m.displayPlace(there) == "\(wt.path) on Build box" && !m.displayPlace(here).contains("Build box"), "each says where it is")
     check(m.preferredAgent(for: project, on: device) != "agy", "a Mac-only default isn't used on the device")
@@ -391,7 +391,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
     m.config.devices[0].agents = nil
     check(m.availableAgents(in: remote).count == m.config.agents.filter(\.enabled).count, "an unchecked device offers every agent")
     m.config.devices[0].agents = saved
-    check(m.switchChoices(chat).map(\.id) == ["claude", "codex"], "switching agents offers the device's")
+    check(m.availableAgents(for: chat).map(\.id) == ["claude", "codex"], "switching agents offers the device's")
     m.setUnified(chat, true)
     check(m.canSwitchAgent(chat), "a remote chat can switch agents")
     check(m.unifiedModelGroups(live: m.existingSession(chat.id)).map(\.agent).contains("agy") == false,

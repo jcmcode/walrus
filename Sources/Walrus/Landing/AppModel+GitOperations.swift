@@ -168,16 +168,17 @@ extension AppModel {
   }
 
   private func unsavedDocuments(_ plan: GitOperationPlan) -> [MarkdownDocument] {
-    if case .newWorktree = plan.operation { return [] }
-    if case .removeWorktree = plan.operation { return [] }
-    return checkoutDocuments(affectedFolder(plan)).filter(\.isDirty)
+    switch plan.operation {
+    case .newWorktree, .removeWorktree: []
+    default: checkoutDocuments(affectedFolder(plan)).filter(\.isDirty)
+    }
   }
 
   // MARK: - Running
 
   func runGitOperation(_ plan: GitOperationPlan, request: GitOperationRequest) async -> GitOperationRunResult {
     guard canRunGitOperations else { return .failed("Git operations don’t run in a preview.") }
-    guard let project = projects.first(where: { $0.id == request.project }) else {
+    guard let project = project(request.project) else {
       return .failed("The project was removed from Walrus.")
     }
     let operation = plan.operation, cwd = request.cwd
@@ -376,12 +377,8 @@ extension AppModel {
   private func folderRemoved(_ path: String) {
     projectSkills.refresh()  // shows skill files the removal saved
     TerminalTabStore.shared.forgetFolders(in: path)
-    for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: path) }) == true {
-      dock.checkout = nil
-    }
-    if let cwd = gitGraphCWD, Git.path(cwd, isInside: path) {
-      gitGraphCWD = projects.first { $0.id == gitGraphProject }?.path
-    }
+    unpinCheckouts(in: path)
+    if let cwd = gitGraphCWD, Git.path(cwd, isInside: path) { gitGraphCWD = project(gitGraphProject)?.path }
     forgetCheckouts(removed: path)
   }
 
@@ -478,9 +475,6 @@ extension AppModel {
 
   private func gitNotice(_ title: String, _ detail: String) {
     guard !Snapshots.isIsolatedRun else { return }
-    let alert = NSAlert()
-    alert.messageText = title
-    alert.informativeText = detail
-    alert.run(on: mainWindow) { _ in }
+    NSAlert(title, detail).run(on: mainWindow)
   }
 }

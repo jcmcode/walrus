@@ -92,6 +92,17 @@ extension View {
   func settingsNote(_ color: Color = Theme.textMuted) -> some View {
     font(Theme.ui(11)).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
   }
+
+  /// Explicit placeholder drawn over a `TextField` whose native prompt color is ignored by
+  /// `settingsForm()`. Pass `prompt: Text(verbatim: "")` to the field.
+  func placeholderOverlay(_ text: String, shown: Bool, font: Font) -> some View {
+    overlay(alignment: .leading) {
+      if shown {
+        Text(text).font(font).foregroundStyle(Theme.textMuted)
+          .lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
+      }
+    }
+  }
 }
 
 private struct SettingAnchor: ViewModifier {

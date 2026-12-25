@@ -84,10 +84,9 @@ private struct BranchLandingMenuItem: View {
   }
 }
 
-/// Create a pull request for the thread's branch: title, description, base and draft. The
-/// footer names where Create will push (one branch, one address) and which repository and
-/// branches the pull request joins, or why it can't. Create validates first, pushes the branch if the remote lacks its latest commits, then runs
-/// `gh pr create`. The description is sent exactly as typed. Sibling of AssignGitHubItemSheet.
+/// Create a pull request for the thread's branch. The footer names where Create will push and
+/// which repository and branches the pull request joins, or why it can't. Create validates
+/// first, pushes the branch if the remote lacks its latest commits, then runs `gh pr create`.
 struct CreatePullRequestSheet: View {
   @Environment(\.dismiss) private var dismiss
   let git: ChromeGitMonitor
@@ -129,7 +128,8 @@ struct CreatePullRequestSheet: View {
           .font(Theme.mono(12))
         Toggle("Create as draft", isOn: $draft)
       } footer: {
-        if let note {
+        // Says up front what Create will do beyond opening the PR, or why it can't.
+        if let note = defaults?.note(base: base) {
           Text(note).font(.caption).foregroundStyle(Theme.textDim)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -163,9 +163,6 @@ struct CreatePullRequestSheet: View {
     }
     .task { await load() }
   }
-
-  /// Says up front what Create will do beyond opening the PR, or why it can't.
-  private var note: String? { defaults?.note(base: base) }
 
   private func load() async {
     guard defaults == nil else { return }

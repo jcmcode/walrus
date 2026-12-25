@@ -2,12 +2,9 @@ import Foundation
 
 /// Where a handed-off thread starts working.
 ///
-/// Sharing keeps the source folder, dirty files included. A new worktree is a
-/// checkout of that folder's HEAD on a fresh `handoff-` branch. `includeChanges`
-/// also copies tracked and untracked files into that checkout (ignored files stay
-/// behind) without touching the source index. `worktreePath` is only the linked
-/// checkout that contains `cwd`. `rollback` discards a checkout this call created
-/// and leaves an inherited folder alone.
+/// Sharing keeps the source folder, dirty files included. A new worktree is a checkout of that
+/// folder's HEAD on a fresh `handoff-` branch; `includeChanges` also copies its tracked and
+/// untracked files (not ignored ones) without touching the source index.
 public struct HandoffWorkspace: Sendable {
   public var cwd: String
   public var branch: String?

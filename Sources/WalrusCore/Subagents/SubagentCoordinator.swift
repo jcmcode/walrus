@@ -50,8 +50,6 @@ public final class SubagentCoordinator {
   public let bridge: SubagentBridgeServer
   /// Maximum simultaneously active child subagents per parent thread.
   public var maxConcurrentPerParent = 8
-  /// Default wait timeout in seconds when omitted by the caller.
-  public var defaultTimeoutSeconds: Double = 600
   /// Where per-thread Terminal UI plugin/MCP files are staged.
   public var stagingBaseDir: URL
   /// Whether an agent is on this Mac; not-installed agents aren't offered as subagents.
@@ -315,11 +313,9 @@ public final class SubagentCoordinator {
     }
     switch cliKind {
     case .claude:
-      guard
-        let pluginDir = try? SubagentSkill.stageClaudePlugin(
-          threadID: thread.id, socketPath: bridge.socketPath, token: token,
-          helperExecutable: helper, baseDir: stagingBaseDir, entries: entries)
-      else { return failed() }
+      guard let pluginDir = try? SubagentSkill.stageClaudePlugin(
+        threadID: thread.id, socketPath: bridge.socketPath, token: token, helperExecutable: helper,
+        baseDir: stagingBaseDir, entries: entries) else { return failed() }
       return Self.insertAfterFirstToken("--plugin-dir " + Shell.quote(pluginDir.path), in: baseCommand)
 
     case .codex:
@@ -329,11 +325,9 @@ public final class SubagentCoordinator {
       return Self.insertAfterFirstToken(flags.map(Shell.quote).joined(separator: " "), in: baseCommand)
 
     case .agy:
-      guard
-        let rootDir = try? SubagentSkill.stageAgyPlugin(
-          threadID: thread.id, socketPath: bridge.socketPath, token: token,
-          helperExecutable: helper, baseDir: stagingBaseDir, entries: entries)
-      else { return failed() }
+      guard let rootDir = try? SubagentSkill.stageAgyPlugin(
+        threadID: thread.id, socketPath: bridge.socketPath, token: token, helperExecutable: helper,
+        baseDir: stagingBaseDir, entries: entries) else { return failed() }
       return Self.insertAfterFirstToken("--add-dir " + Shell.quote(rootDir.path), in: baseCommand)
     }
   }
@@ -399,10 +393,9 @@ public final class SubagentCoordinator {
       + known.sorted { $0.key < $1.key }.flatMap(\.value)
     let others = session.settings.filter { $0.id != effort?.id }.map { s in
       var s = s
-      func value(in list: [SessionSetting]) -> String? { list.first { $0.id == s.id }?.current }
       if session.currentModel == session.newSessionModel, let start = session.newSessionSettings[s.id] {
         s.current = start
-      } else if let recorded = value(in: own) {
+      } else if let recorded = own.first(where: { $0.id == s.id })?.current {
         s.current = recorded
       } else if session.newSessionModel != nil, session.thread.settings?[s.id] == nil {
         // A new session moved to this model, and nobody picked a value: it is the model's own.
@@ -468,13 +461,11 @@ public final class SubagentCoordinator {
   /// How long an agent may take to say what it offers.
   public nonisolated static let lookupTimeout: TimeInterval = 30
 
-  /// Learn what `spec` offers before any chat has used it, so a new chat can show its
-  /// settings as soon as it is picked: start it once in Walrus' own empty folder, read what
-  /// the new session advertises, and stop it. No prompt is sent. Where that is harmless
-  /// (`canVisitModels`) it also selects each model, since they differ in what they have;
-  /// Cursor lists that itself.
-  /// Returns at once when the settings are known, were already asked for, or the adapter
-  /// would have to be installed first.
+  /// Learn what `spec` offers before any chat has used it, so a new chat can show its settings:
+  /// start it once in Walrus' own empty folder, read what the new session advertises, and stop
+  /// it. No prompt is sent. Where that is harmless (`canVisitModels`) it also selects each
+  /// model, since they differ in what they have. Returns at once when the settings are known,
+  /// were already asked for, or the adapter would have to be installed first.
   public func lookUpOptions(for spec: AgentSpec, timeout: TimeInterval = lookupTimeout) async {
     if let running = lookups[spec.id] { return await running.task.value }
     guard let catalogURL, spec.enabled, Self.needsLookup(offer(for: spec), of: spec), lookedUp.insert(spec.id).inserted else { return }
@@ -617,11 +608,10 @@ public final class SubagentCoordinator {
     for waiter in waiting { waiter.resume() }
   }
 
-  /// Get `ids`' threads out of their checkout before the window removes it while they
-  /// stay (Remove Worktree, archiving). With `requireIdle`, a thread mid-turn (or with a
-  /// prompt or spawn on its way) is named and nothing is stopped. Otherwise every agent is
-  /// stopped and has exited, every setup has ended and no `finish_agent_worktree remove` of
-  /// theirs is still running when this returns.
+  /// Get `ids`' threads out of their checkout before the window removes it while they stay. With
+  /// `requireIdle`, a thread mid-turn (or with a prompt or spawn on its way) is named and
+  /// nothing is stopped. Otherwise every agent has exited, and every setup and
+  /// `finish_agent_worktree remove` of theirs has ended, when this returns.
   package func prepareWorktreeRemoval(ids: [UUID], requireIdle: Bool) async -> WorktreeRemovalPrep {
     let sessions = ids.compactMap { id in host?.existingSession(id).map { (id, $0) } }
     if requireIdle {
@@ -660,7 +650,7 @@ public final class SubagentCoordinator {
       return bridgeMeta(for: caller)
     case "bridge/call":
       guard let tool = params["tool"]?.string else {
-        throw RPCError(code: RPCError.invalidParams, message: "Missing tool name")
+        throw RPCError.invalid("Missing tool name")
       }
       return await dispatchTool(caller: caller, tool: tool, args: params["arguments"] ?? .object([:]))
     default:
@@ -906,8 +896,7 @@ public final class SubagentCoordinator {
             return (anchor, wt)
           }
         }.value
-        let reserved = pendingSpawns[parent.id]?.remove(ticket) != nil
-        if pendingSpawns[parent.id]?.isEmpty == true { pendingSpawns[parent.id] = nil }
+        let reserved = releaseSpawn(ticket, of: parent.id)
         let (anchor, wt) = try created.get()
         let child: ThreadInfo
         do {
@@ -955,8 +944,7 @@ public final class SubagentCoordinator {
       }.value
       // Creation always returns a Result. Release this ticket on both paths, before
       // publishing the child or waiting for its turn.
-      let reserved = pendingSpawns[parent.id]?.remove(ticket) != nil
-      if pendingSpawns[parent.id]?.isEmpty == true { pendingSpawns.removeValue(forKey: parent.id) }
+      let reserved = releaseSpawn(ticket, of: parent.id)
       switch created {
       case .success(let wt):
         do {
@@ -1004,6 +992,13 @@ public final class SubagentCoordinator {
 
     guard wait else { return .object(summarizeChild(child, host: host, includeOutput: false)) }
     return await waitAndSummarize(child, host: host, timeout: timeout)
+  }
+
+  /// False when a cancellation already invalidated the ticket.
+  private func releaseSpawn(_ ticket: UUID, of parent: UUID) -> Bool {
+    let held = pendingSpawns[parent]?.remove(ticket) != nil
+    if pendingSpawns[parent]?.isEmpty == true { pendingSpawns[parent] = nil }
+    return held
   }
 
   private func handleSendToAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
@@ -1059,7 +1054,7 @@ public final class SubagentCoordinator {
   /// Waits for `child`'s turn, then reports it, noting a timeout so the caller checks back.
   private func waitAndSummarize(_ child: ThreadInfo, host: any SubagentHost, timeout: Double) async -> JSON {
     let timedOut = await waitUntilDone(threadIDs: [child.id], mode: .all, timeout: timeout)
-    var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: true)
+    var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host)
     if timedOut {
       out["timed_out"] = true
       out["note"] = "Subagent is still running. Call wait_agents or agent_status to check back."
@@ -1084,7 +1079,7 @@ public final class SubagentCoordinator {
     let timedOut = await waitUntilDone(
       threadIDs: Set(targets.map(\.id)), mode: mode, timeout: clampedTimeout(args["timeout_seconds"]))
     let results = targets.map { t in
-      JSON.object(summarizeChild(host.threadInfo(for: t.id) ?? t, host: host, includeOutput: true))
+      JSON.object(summarizeChild(host.threadInfo(for: t.id) ?? t, host: host))
     }
     return ["subagents": .array(results), "timed_out": .bool(timedOut)]
   }
@@ -1093,7 +1088,7 @@ public final class SubagentCoordinator {
     let (host, parent) = try requireParent(caller)
     if let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty {
       let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
-      var out = summarizeChild(child, host: host, includeOutput: true)
+      var out = summarizeChild(child, host: host)
       if let s = host.existingSession(child.id), s.isConnected {
         // Ids, the values the tools accept.
         let offered = ["models": s.models, "modes": s.modes, "efforts": s.effortSetting?.choices ?? []]
@@ -1337,26 +1332,16 @@ public final class SubagentCoordinator {
         throw CoordinatorError(err.message)
       case .success(.alreadyUpToDate(let parentPath, let parentBranch, let childBranch)):
         return [
-          "subagent_id": .string(childIDStr),
-          "action": "merge",
-          "merged": false,
-          "already_up_to_date": true,
-          "parent_path": .string(parentPath),
-          "parent_branch": .string(parentBranch),
-          "child_branch": .string(childBranch),
-          "commits_merged": 0,
+          "subagent_id": .string(childIDStr), "action": "merge", "merged": false, "already_up_to_date": true,
+          "parent_path": .string(parentPath), "parent_branch": .string(parentBranch),
+          "child_branch": .string(childBranch), "commits_merged": 0,
         ]
       case .success(
         .merged(let parentPath, let parentBranch, let childBranch, let mergeSHA, let commitsMerged, let summary)):
         var out: [String: JSON] = [
-          "subagent_id": .string(childIDStr),
-          "action": "merge",
-          "merged": true,
-          "parent_path": .string(parentPath),
-          "parent_branch": .string(parentBranch),
-          "child_branch": .string(childBranch),
-          "merge_sha": .string(mergeSHA),
-          "commits_merged": .int(commitsMerged),
+          "subagent_id": .string(childIDStr), "action": "merge", "merged": true,
+          "parent_path": .string(parentPath), "parent_branch": .string(parentBranch),
+          "child_branch": .string(childBranch), "merge_sha": .string(mergeSHA), "commits_merged": .int(commitsMerged),
         ]
         if !summary.isEmpty { out["summary"] = .string(summary) }
         return .object(out)
@@ -1424,11 +1409,10 @@ public final class SubagentCoordinator {
         "branch_kept": true,
       ]
       if let branch = child.branch { out["branch"] = .string(branch) }
-      guard FileManager.default.fileExists(atPath: wtRoot) else {
-        out["removed"] = false
-        out["already_removed"] = true
-        return .object(out)
+      func alreadyRemoved() -> JSON {
+        .object(out.merging(["removed": false, "already_removed": true]) { $1 })
       }
+      guard FileManager.default.fileExists(atPath: wtRoot) else { return alreadyRemoved() }
       // The agent was only told to stop, and its worktree setup may still be running. Nothing
       // is removed while anything runs in the folder.
       await WorktreeSetupRuns.cancelAndWait([child.id])
@@ -1449,11 +1433,7 @@ public final class SubagentCoordinator {
           "Worktree '\(wtRoot)' was kept: subagent '\(childIDStr)' was started again while it was stopping.")
       }
       guard !Git.removalPending(wtRoot) else { throw CoordinatorError("Worktree removal pending at \(wtRoot).") }
-      guard FileManager.default.fileExists(atPath: wtRoot) else {
-        out["removed"] = false
-        out["already_removed"] = true
-        return .object(out)
-      }
+      guard FileManager.default.fileExists(atPath: wtRoot) else { return alreadyRemoved() }
       // The subagent stays, so note what recreating its worktree needs (`Git.recreateWorktree`).
       switch await Task.detached(operation: { () -> Result<String?, GitError> in
         // A worktree the user has put at the same path since isn't the subagent's to remove.
@@ -1703,12 +1683,12 @@ public final class SubagentCoordinator {
     return value
   }
 
-  /// A null default lets callers distinguish an agent-selected default from an offered mode ID.
   /// Subagents only run in the agent's auto mode or its full-access mode.
   private func subagentModes(for agent: String) -> [SessionChoice] {
     ThreadSession.offeredModes(catalog[agent]?.modes ?? [], subagent: true)
   }
 
+  /// A null default lets callers distinguish an agent-selected default from an offered mode ID.
   private func spawnModes(for agent: String) -> (ids: JSON, defaultMode: JSON) {
     let modes = subagentModes(for: agent)
     let preferred = ThreadSession.preferredAutoModeID(in: modes)
@@ -1726,8 +1706,7 @@ public final class SubagentCoordinator {
   }
 
   private func clampedTimeout(_ j: JSON?) -> Double {
-    let raw = j?.double ?? j?.int.map(Double.init) ?? defaultTimeoutSeconds
-    return min(max(raw, 1), 1800)
+    min(max(j?.double ?? 600, 1), 1800)
   }
 
   /// `needs_input` is its own state: such a subagent isn't making progress, and nobody
@@ -1748,6 +1727,7 @@ public final class SubagentCoordinator {
       .filter { $0.id != threadID && !isSettled($0.id) }.count
   }
 
+  /// `thread` as given: a caller that waited since it read the thread looks it up again.
   private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true) -> [String: JSON] {
     let session = host.existingSession(thread.id)
     let state = Self.stateName(session)
@@ -1832,9 +1812,7 @@ public final class SubagentCoordinator {
 
   /// Items emitted during the latest turn (after the most recent user message).
   public static func itemsSinceLastUser(_ items: [ChatItem]) -> [ChatItem] {
-    guard let idx = items.lastIndex(where: { $0.kind == .user }) else { return items }
-    let next = items.index(after: idx)
-    return next < items.endIndex ? Array(items[next...]) : []
+    Array(items[((items.lastIndex { $0.kind == .user } ?? -1) + 1)...])
   }
 
   /// Concatenated assistant reply text from the latest turn, capped to protect parent context.

@@ -25,7 +25,7 @@ public enum UsageReaders {
     for d in days {
       let items = (try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
       for f in items where f.lastPathComponent.hasPrefix("rollout-") && f.pathExtension == "jsonl" {
-        let m = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? nil
+        let m = try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         files.append((m ?? .distantPast, f))
       }
     }
@@ -48,8 +48,6 @@ public enum UsageReaders {
   /// "5h" / "7d" / "2d" / "90m" from a window length in minutes.
   public static func windowLabel(minutes: Int) -> String {
     switch minutes {
-    case 300: return "5h"
-    case 10080: return "7d"
     case let m where m > 0 && m % 1440 == 0: return "\(m / 1440)d"
     case let m where m > 0 && m % 60 == 0: return "\(m / 60)h"
     case let m: return "\(m)m"
@@ -131,7 +129,7 @@ public enum UsageReaders {
   public static func claude(file: URL? = nil) -> UsageSnapshot? {
     let f = file ?? claudeStatuslineFile()
     guard let d = try? Data(contentsOf: f) else { return nil }
-    let m = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? nil
+    let m = try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
     return parseClaudeLimits(d, fallbackDate: m)
   }
 

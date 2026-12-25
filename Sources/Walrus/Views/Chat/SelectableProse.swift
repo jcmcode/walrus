@@ -122,21 +122,18 @@ private struct ProseBuilder {
           out.append(listItem(item, indent: indent, color: color, last: i == items.count - 1))
         }
       case .quote(let inner):
-        var nested: [Paragraph] = []
-        append(inner, depth: depth + 1, into: &nested)
-        for (i, var p) in nested.enumerated() {
-          // Paragraphs of a nested quote already carry their deeper level.
-          if p.text.length > 0, p.text.attribute(.walrusQuote, at: 0, effectiveRange: nil) == nil {
-            p.text.addAttribute(.walrusQuote, value: depth + 1, range: NSRange(location: 0, length: p.text.length))
-          }
-          if i == nested.count - 1 { p.spacingAfter = Self.blockGap }
-          out.append(p)
-        }
+        append(inner, depth: depth + 1, into: &out)
+        if out.count > start { out[out.count - 1].spacingAfter = depth > 0 ? 8 : Self.blockGap }
+        continue
       case .code, .table, .rule:
         break  // never in a prose segment
       }
-      // Blocks in a quote were 8 apart rather than 10.
-      if depth > 0, out.count > start { out[out.count - 1].spacingAfter = 8 }
+      if depth > 0, out.count > start {
+        for paragraph in out[start...] where paragraph.text.length > 0 {
+          paragraph.text.addAttribute(.walrusQuote, value: depth, range: NSRange(location: 0, length: paragraph.text.length))
+        }
+        out[out.count - 1].spacingAfter = 8
+      }
     }
   }
 

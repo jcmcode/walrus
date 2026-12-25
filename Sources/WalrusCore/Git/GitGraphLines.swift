@@ -21,19 +21,6 @@ public struct GitBranchEntry: Equatable, Sendable, Identifiable {
   public var date: Date?
   /// Where the branch is checked out, if anywhere.
   public var worktreePath: String?
-
-  public init(
-    name: String, isRemote: Bool = false, isCurrent: Bool = false, isMain: Bool = false, tipHash: String,
-    date: Date? = nil, worktreePath: String? = nil
-  ) {
-    self.name = name
-    self.isRemote = isRemote
-    self.isCurrent = isCurrent
-    self.isMain = isMain
-    self.tipHash = tipHash
-    self.date = date
-    self.worktreePath = worktreePath
-  }
 }
 
 /// How a commit and the line it sits on join the rest of the graph.
@@ -96,7 +83,7 @@ extension GitGraphData {
   /// The latest commit of the branch a line belongs to at a given height. A branch on top of
   /// another shares its line, so below the lower one's tip the answer is that tip, not the top.
   public func branchTip(ofLine line: Int, atRow row: Int) -> GitGraphNode? {
-    let commits = nodes.filter { $0.colorIndex == line }
+    let commits = nodes.lazy.filter { $0.colorIndex == line }
     guard let top = commits.first, !top.isOnMainSpine else { return commits.first }
     return commits.last { node in
       node.row <= row && node.commit.refs.contains { $0.kind == .local || $0.kind == .remote }
@@ -201,7 +188,7 @@ extension GitGraph {
         $0.hasPrefix("refs/remotes/") && stripRemotePrefix(String($0.dropFirst("refs/remotes/".count))) == name
       }.sorted()
     }
-    let mainRefs = mainBranch.map(copies) ?? []
+    lazy var mainRefs = mainBranch.map(copies) ?? []
     switch scope {
     case .all:
       // With nothing local yet, hiding the remote branches would leave an empty graph.

@@ -135,10 +135,6 @@ struct Banner {
 }
 
 extension AppModel {
-  static func notificationStateURL(_ store: Store) -> URL {
-    store.stateURL.deletingLastPathComponent().appendingPathComponent("notification-state.json")
-  }
-
   // MARK: - Thread events
 
   /// A session is blocked on a permission prompt. A subagent's prompt is filed under the
@@ -152,7 +148,7 @@ extension AppModel {
     // banner already on screen still works.
     notificationPrefs.tickets.sync(session: info.id, current: prompt)
     // Hidden helpers (Ramble planner, Status) answer their own prompts; they never notify.
-    guard !info.isHidden, info.isRamblePlanner != true, info.isStatusAgent != true else { return }
+    guard !info.isHidden else { return }
     let target: ThreadInfo
     if info.isSubagent {
       guard let ownerID = IslandActivity.owner(of: info, in: threads), ownerID != info.id,
@@ -166,21 +162,13 @@ extension AppModel {
     let summary = NotificationText.permission(
       agent: agent, permission: prompt, subagent: info.isSubagent, device: deviceLabel(info),
       threadCWD: folder(of: target), sessionCWD: folder(of: info))
-    // Buttons only beside a banner that shows the whole command (see `PermissionSummary`),
-    // and only where an answer is sure to reach the prompt it was shown for.
-    let answerable = summary.complete && session.map(sessionSupportsBannerAnswers) == true ? prompt : nil
+    // Buttons only beside a banner that shows the whole command (see `PermissionSummary`), and
+    // only where an answer is sure to reach the prompt it was shown for. An older session host
+    // can reuse a prompt's id for a different request, so its banners open the thread instead.
+    let answerable = summary.complete && session?.hasUniquePromptIDs == true ? prompt : nil
     notifyThread(
       target, kind: .needsInput, body: summary.body, session: info.id, prompt: answerable,
       evenIfWatching: info.isSubagent)
-  }
-
-  /// Whether Allow Once / Deny may be offered for this session's prompts. A direct session
-  /// answers the exact pending request. A hosted one sends the session host only a prompt
-  /// id. An older host uses the adapter's request id, which a reconnected adapter can reuse
-  /// for a different request, so its banners open the thread instead; a host that lists
-  /// `uniquePromptIDs` mints an id per prompt, which a stale answer can never match.
-  func sessionSupportsBannerAnswers(_ session: ThreadSession) -> Bool {
-    session.hasUniquePromptIDs
   }
 
   /// Forget tickets whose prompt was answered some other way or whose session is gone.
@@ -203,17 +191,12 @@ extension AppModel {
       body: NotificationText.error(agent: agentName(info.agent), device: deviceLabel(info), message: message))
   }
 
-  /// The sessions the user is looking at. With the main window holding the keyboard that
-  /// is the active pane (a thread, or a subagent docked as a pane), or the chat the active
-  /// pane belongs to when it is that chat's own terminal or browser beside it
-  /// (`WorkspaceLayout.watchedPane`). Wherever in the window the keyboard is (the sidebar,
-  /// the inspector, the markdown panel), that pane counts while it is in view: not when the
-  /// markdown panel lies over it, nor behind another zoomed pane. With the subagent
-  /// viewer sheet holding the keyboard, the subagent the sheet shows. Nothing while the Session
-  /// Board, GitHub, the branch graph or a Ramble covers the workspace, while the command
-  /// palette is open over it, or while another window (a note, Settings) or another app
-  /// is in front. This one answer decides whether an event is news (`notifyThread`) and
-  /// what `threadBecameVisible` marks read and clears.
+  /// The sessions the user is looking at. With the keyboard anywhere in the main window that
+  /// is the active pane, or the chat whose own terminal or browser it is
+  /// (`WorkspaceLayout.watchedPane`), while it is in view; with it in the subagent viewer
+  /// sheet, the subagent shown there. Nothing while a board or the palette covers the
+  /// workspace, or another window or app is in front. This one answer decides whether an event
+  /// is news (`notifyThread`) and what `threadBecameVisible` marks read and clears.
   var watchedSessions: Set<UUID> {
     guard showingWorkspace, !showPalette else { return [] }
     if mainWindowHasKeyboard {
@@ -244,11 +227,8 @@ extension AppModel {
   private func isWatching(_ session: UUID) -> Bool { watchedSessions.contains(session) }
 
   /// The one place a session counts as seen: its unread entries are marked read and its
-  /// banners leave Notification Center. Called when the active pane, the view over the
-  /// workspace, the palette or the subagent viewer changes (every route: sidebar, pane
-  /// click, project switch, keyboard), when a window takes or loses the keyboard, and when
-  /// something asks for a thread by name (`select`). `force` handles what is in view again
-  /// even if it already was: news can arrive for it while the window is not key.
+  /// banners leave Notification Center. `force` handles what is in view again even if it
+  /// already was: news can arrive for it while the window is not key.
   func threadBecameVisible(force: Bool = false) {
     // "Next thread needing attention" only continues its walk while the thread it landed
     // on stays in front. (Its own terminal or browser taking the focus is not leaving it.)
@@ -456,9 +436,8 @@ extension AppModel {
   ) {
     // Never for hidden helpers, even if a banner for one somehow existed: their prompts are
     // answered by the read-only policy, not by the user.
-    guard let info = threadInfo(for: sessionID), !info.isHidden, info.isRamblePlanner != true,
-      info.isStatusAgent != true, let session = existingSession(sessionID),
-      sessionSupportsBannerAnswers(session),
+    guard let info = threadInfo(for: sessionID), !info.isHidden, let session = existingSession(sessionID),
+      session.hasUniquePromptIDs,
       // The banner must be filed where this session's banners are: under itself or its owner.
       threadID == sessionID || IslandActivity.owner(of: info, in: threads) == threadID
     else { return completion() }
@@ -595,12 +574,10 @@ extension AppModel {
 }
 
 /// The UserNotifications calls, one at a time per group (a thread's banners, "usage",
-/// "github"). Posting waits on Notification Center (settings, perhaps the permission
-/// dialog), so without an order a clear could run between a post's last check and its
-/// add and find nothing to remove, or remove a newer banner than the one it was for. Each
-/// group runs its posts and clears strictly in the order they were asked for, a post
-/// finishing its add before the next step starts. Every posting has its own request id,
-/// so removing an older one can never take a newer one with it.
+/// "github") in the order they were asked for. Posting waits on Notification Center, so a
+/// clear could otherwise run between a post's last check and its add and find nothing to
+/// remove. Every posting has its own request id, so removing an older one can never take a
+/// newer one with it.
 @MainActor
 private enum BannerCenter {
   /// A post asked for before a clear is not worth showing at all (`BannerGenerations`).

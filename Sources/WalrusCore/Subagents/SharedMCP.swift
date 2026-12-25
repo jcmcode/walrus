@@ -193,7 +193,8 @@ package struct SharedMCPStore: Sendable {
         updated[index] = server
       } else { updated.remove(at: index) }
     } else if let server { updated.append(server) }
-    try save(updated, replacing: current)
+    try checkCurrent(current)
+    try save(updated)
     return updated
   }
 
@@ -215,11 +216,6 @@ package struct SharedMCPStore: Sendable {
     for index in updated.indices { updated[index].disabled.subtract(projects) }
     if current != updated { try save(updated) }
     return updated
-  }
-
-  private func save(_ updated: [SharedMCPServer], replacing current: [SharedMCPServer]) throws {
-    try checkCurrent(current)
-    try save(updated)
   }
 
   private func checkCurrent(_ current: [SharedMCPServer]) throws {

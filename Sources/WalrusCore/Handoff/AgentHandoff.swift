@@ -28,13 +28,8 @@ public struct AgentSwitchNote: Codable, Hashable, Sendable {
 /// fresh ACP session, and the first prompt it gets carries a text record of what came before.
 ///
 /// The record is built from the transcript Walrus shows, not from any agent's own state, so it
-/// travels between any two agents. It is honest about that: the preamble tells the recipient
-/// what it is (history, fitted to a budget, with gaps marked) and what it is not (attachment
-/// contents, live tool state, the previous agent's private reasoning). The same limits are
-/// shown to the user before the switch and on the transcript row that marks it.
-///
-/// Fitting reuses `HandoffBrief.pack`: the first ask and later user corrections are kept
-/// first, then the newest rows, each long row clipped to its start and conclusion.
+/// travels between any two agents. The preamble tells the recipient what it is and what it
+/// leaves out, as `limitations` tells the user. Fitting reuses `HandoffBrief.pack`.
 public enum AgentHandoff {
   /// About 12k tokens: enough for a long session's gist, small next to any agent's window.
   public static let defaultBudget = 48 * 1024

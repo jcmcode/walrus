@@ -47,11 +47,15 @@ struct ScriptModules {
     configs.sort { $0.folder.count > $1.folder.count }
   }
 
+  private static let exportConditions = ["source", "svelte", "types", "import", "default", "require"]
+  private static let extensions = ["ts", "tsx", "js", "jsx", "mjs", "mts", "svelte", "vue"]
+  private static let jsExtensions: Set<String> = ["js", "jsx", "mjs", "cjs"]
+
   /// `exports` nests conditions; prefer the source over what is built from it.
   private static func target(_ value: Any) -> String? {
     if let path = value as? String { return path }
     guard let conditions = value as? [String: Any] else { return nil }
-    for key in ["source", "svelte", "types", "import", "default", "require"] {
+    for key in exportConditions {
       if let found = conditions[key].flatMap(target) { return found }
     }
     return nil
@@ -140,13 +144,12 @@ struct ScriptModules {
 
   private func found(_ path: String) -> String? {
     if paths.contains(path), CodeMap.reads(path) { return path }
-    let extensions = ["ts", "tsx", "js", "jsx", "mjs", "mts", "svelte", "vue"]
     // `./x.js` in TypeScript means the `x.ts` it will be built from.
-    let bare = ["js", "jsx", "mjs", "cjs"].contains((path as NSString).pathExtension) ? (path as NSString).deletingPathExtension : path
+    let bare = Self.jsExtensions.contains((path as NSString).pathExtension) ? (path as NSString).deletingPathExtension : path
     for base in bare == path ? [path] : [bare, path] {
-      for ext in extensions where paths.contains(base + "." + ext) { return base + "." + ext }
+      for ext in Self.extensions where paths.contains(base + "." + ext) { return base + "." + ext }
     }
-    for ext in extensions where paths.contains(path + "/index." + ext) { return path + "/index." + ext }
+    for ext in Self.extensions where paths.contains(path + "/index." + ext) { return path + "/index." + ext }
     return nil
   }
 }

@@ -143,9 +143,8 @@ extension AppModel {
 
   /// Put `command` in the panel's terminal, and run it when `execute`. It goes to a terminal
   /// known to be at an empty prompt in this checkout: the one that ran it before, else the one on
-  /// show, else a new tab. So it never lands in a running program or behind something half typed,
-  /// at the price of a needless tab when that can't be told (a prompt that shows the time, a
-  /// shell left by an earlier launch).
+  /// show, else a new tab. So it never lands in a running program or behind something half
+  /// typed, at the price of a needless tab when that can't be told.
   func runInTerminal(_ command: String, execute: Bool = true) {
     guard let line = ProjectCommands.singleLine(command), let place = terminalPlace, terminalUnavailable(place) == nil
     else { return NSSound.beep() }
@@ -219,7 +218,7 @@ extension AppModel {
     var kept = projects[i].terminalCommands ?? TerminalCommands()
     kept.note(line)
     projects[i].terminalCommands = kept
-    persist()
+    persist()  // not `editSidebar`: an equal list is still saved, which retries a failed save
   }
 
   func saveTerminalCommands(_ list: [TerminalCommands.Saved], for project: UUID) {
@@ -227,7 +226,7 @@ extension AppModel {
     var kept = projects[i].terminalCommands ?? TerminalCommands()
     kept.save(list)
     projects[i].terminalCommands = kept.isEmpty ? nil : kept
-    persist()
+    persist()  // as above; strings that differ only in Unicode normalization also compare equal
   }
 
   /// Read again what the checkout can run. Off the main thread; the menus show what is there.

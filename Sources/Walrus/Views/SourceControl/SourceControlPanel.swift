@@ -430,10 +430,9 @@ private struct PanelButton: View {
       .padding(.horizontal, 6)
       .frame(maxWidth: .infinity)
       .frame(height: 26)
-      .background(
+      .outlined(
         filled ? Theme.accent : hover && enabled ? Theme.selected : Theme.raised,
-        in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: filled ? 0 : 1))
+        stroke: filled ? .clear : Theme.border, radius: Theme.radius)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)

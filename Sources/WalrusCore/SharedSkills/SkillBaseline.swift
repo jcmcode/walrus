@@ -45,6 +45,7 @@ extension SkillStore {
         }
       }
     }
+    guard !paths.isEmpty else { return result }
     let known = tracked.map { $0.lowercased() }
     paths = paths.filter { path, _ in
       let path = path.lowercased()
@@ -86,9 +87,12 @@ extension SkillStore {
     }
 
     enum Owner { case walrus, user, unclear, alike, leftover }
+    lazy var copies = Dictionary(grouping: state.copies, by: \.name)
+    lazy var linkStamps = state.copies.compactMap(\.link) + state.layouts.values.flatMap(\.links.values)
     /// Proof only (`SkillOwnership`).
     func owner(_ base: String, _ name: String, _ info: stat) -> Owner {
-      let records = state.copies.filter { $0.name == name }, here = records.filter { $0.path == base }
+      let records = copies[name] ?? []
+      let here = records.filter { $0.path == base }
       if here.contains(where: { $0.owns(info) }) { return .walrus }
       let moves = (try? SkillFolder(base)).map { checkout in records.map { $0.moved(info, name: name, to: checkout) } } ?? []
       if moves.contains(.same) { return .walrus }
@@ -108,7 +112,7 @@ extension SkillStore {
       }
       if state.uncertain(root.base, name: root.name) { return .unclear }
       if root.provider == ".agents" { return owner(root.base, root.name, root.info) }
-      let links = (state.copies.compactMap(\.link) + state.layouts.values.flatMap(\.links.values)).map { $0.match(root.info) }
+      let links = linkStamps.map { $0.match(root.info) }
       if links.contains(.same) { return .walrus }
       if links.contains(.unsure) { return .unclear }
       guard root.info.st_mode & S_IFMT == S_IFLNK,
@@ -130,7 +134,7 @@ extension SkillStore {
 
   /// A staged skill counts as the user's, so that always works. Lost settings start again with
   /// the next choice of projects.
-  private static func unsure(_ path: String, lost: Bool = false) -> SkillProblem {
+  private static func unsure(_ path: String, lost: Bool) -> SkillProblem {
     SkillProblem((lost ? "Walrus couldn’t read its skill settings. " : "") + "Couldn’t tell whether Walrus or you put \(path) there. If it’s yours, stage it in Changes, then try again."
       + (lost ? " Otherwise, choose projects for your skills again." : ""))
   }

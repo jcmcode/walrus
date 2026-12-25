@@ -80,27 +80,34 @@ package struct CodeMap: Sendable {
   static let largestFile = 1_500_000
   static let largestMap = 12_000
 
+  private static let testFolders: Set<Substring> = ["test", "tests", "__tests__", "spec", "specs", "e2e", "__mocks__", "fixtures"]
+  private static let readableExtensions: Set<String> = ["swift", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "svelte", "vue"]
+  private static let unreadLanguages: Set<Language> = [.python, .rust, .go, .c, .java, .kotlin, .csharp, .php, .ruby]
+  private static let foreignFolders: Set<Substring> = ["node_modules", "Pods", "vendor", ".build", ".next"]
+
   /// Whether a file belongs to the tests, which use everything and would hide the shape of the rest.
   package static func isTest(_ path: String) -> Bool {
     let lower = path.lowercased()
-    let folders: Set<String> = ["test", "tests", "__tests__", "spec", "specs", "e2e", "__mocks__", "fixtures"]
-    if lower.split(separator: "/").dropLast().contains(where: { folders.contains(String($0)) || $0.hasSuffix("tests") }) { return true }
+    if lower.split(separator: "/").dropLast().contains(where: { testFolders.contains($0) || $0.hasSuffix("tests") }) { return true }
     let name = (lower as NSString).lastPathComponent
     return name.contains(".test.") || name.contains(".spec.") || name.hasSuffix("tests.swift")
   }
 
   static func reads(_ path: String) -> Bool {
     let ext = (path as NSString).pathExtension.lowercased()
-    return ["swift", "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "svelte", "vue"].contains(ext)
-      && !path.hasSuffix(".d.ts") && !path.hasSuffix(".min.js")
+    return readableExtensions.contains(ext) && !path.hasSuffix(".d.ts") && !path.hasSuffix(".min.js")
   }
 
   /// A file of the checkout, unless it is too big, not a plain file, or a link to somewhere
   /// outside: the map shows a project, not what a link in it happens to point at.
   package static func contents(_ path: String, in cwd: String) -> Data? {
     let root = URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path
+    return contents(path, cwd: cwd, rootPrefix: root == "/" ? root : root + "/")
+  }
+
+  private static func contents(_ path: String, cwd: String, rootPrefix: String) -> Data? {
     let file = URL(fileURLWithPath: cwd).appendingPathComponent(path).resolvingSymlinksInPath()
-    guard file.path.hasPrefix(root == "/" ? root : root + "/"),
+    guard file.path.hasPrefix(rootPrefix),
       let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true,
       (values.fileSize ?? .max) <= largestFile
     else { return nil }
@@ -114,8 +121,7 @@ package struct CodeMap: Sendable {
     var map = CodeMap()
     map.error = listing.error
     // Ignored files aren't listed. These are somebody else's code even when they are committed.
-    let foreign: Set<String> = ["node_modules", "Pods", "vendor", ".build", ".next"]
-    let own = listing.files.filter { foreign.isDisjoint(with: $0.split(separator: "/").dropLast().map(String.init)) }
+    let own = listing.files.filter { !$0.split(separator: "/").dropLast().contains(where: foreignFolders.contains) }
     var other: [Language: Int] = [:]
     var code: [String] = []
     for path in own {
@@ -124,15 +130,17 @@ package struct CodeMap: Sendable {
         continue
       }
       let language = Language.detect(path: path)
-      if [.python, .rust, .go, .c, .java, .kotlin, .csharp, .php, .ruby].contains(language) { other[language, default: 0] += 1 }
+      if unreadLanguages.contains(language) { other[language, default: 0] += 1 }
     }
     map.unread = other.map { (language: $0.key, files: $0.value) }.sorted { ($0.files, $1.language.rawValue) > ($1.files, $0.language.rawValue) }
 
     code.sort()
     let paths = code.prefix(largestMap)
-    let results = ScanResults(count: paths.count)
+    let root = URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path
+    let rootPrefix = root == "/" ? root : root + "/"
+    let results = LockedSlots<ScannedFile?>(repeating: nil, count: paths.count)
     DispatchQueue.concurrentPerform(iterations: paths.count) { n in
-      guard !cancelled(), let data = contents(paths[n], in: cwd), let text = String(data: data, encoding: .utf8) else { return }
+      guard !cancelled(), let data = contents(paths[n], cwd: cwd, rootPrefix: rootPrefix), let text = String(data: data, encoding: .utf8) else { return }
       // Minified: a few enormous lines.
       if data.count > 20_000, data.count / max(1, text.utf8.lazy.filter { $0 == 10 }.count) > 400 { return }
       let name = (paths[n] as NSString).lastPathComponent
@@ -145,7 +153,7 @@ package struct CodeMap: Sendable {
       file == nil && (try? FileManager.default.attributesOfItem(atPath: (cwd as NSString).appendingPathComponent(path))) == nil
     }.count
     map.skipped = code.count - scanned.count - gone
-    let modules = ScriptModules(paths: Set(own)) { contents($0, in: cwd) }
+    let modules = ScriptModules(paths: Set(own)) { contents($0, cwd: cwd, rootPrefix: rootPrefix) }
     let builder = CodeMapBuilder(scanned, modules: modules)
     builder.build(into: &map)
     return map
@@ -164,12 +172,4 @@ package struct CodeMap: Sendable {
     builder.build(into: &map)
     return map
   }
-}
-
-/// One slot per file, each written by one iteration.
-private final class ScanResults: @unchecked Sendable {
-  private let lock = NSLock()
-  private(set) var all: [ScannedFile?]
-  init(count: Int) { all = Array(repeating: nil, count: count) }
-  func set(_ n: Int, _ file: ScannedFile) { lock.withLock { all[n] = file } }
 }

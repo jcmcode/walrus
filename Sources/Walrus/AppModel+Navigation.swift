@@ -2,10 +2,8 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Keyboard navigation between threads: stepping through them and jumping to the one that
-/// needs the user. The ordering rules live in `ThreadNavigation`; this applies them to the
-/// live model. Moving between split panes (⌥⌘←/→) and closing one (⌘W) are
-/// `AppModel.cyclePane` and `performCloseCommand`.
+/// Keyboard navigation between threads. The ordering rules live in `ThreadNavigation`; this
+/// applies them to the live model.
 extension AppModel {
   /// The panes are what the main window shows: not a Ramble, GitHub or
   /// the branch graph, each of which replaces the workspace (see `RootView.detail`).
@@ -14,10 +12,7 @@ extension AppModel {
       && newChatProject == nil
   }
 
-  /// Threads in the order the sidebar lists them (groups keep their members together):
-  /// the active project's, every project's when the sidebar shows all projects, or the
-  /// Threads tab's, newest first. ⌃Tab
-  /// and ⌘1–9 (`selectThread(number:)`) both read this.
+  /// Threads in the order the sidebar lists them, which ⌃Tab and ⌘1–9 both step through.
   var navigationThreads: [ThreadInfo] {
     if showsThreadList { return recentThreads }
     if UserDefaults.standard.bool(forKey: "sidebarAllProjects") { return allSidebarThreads }
@@ -70,11 +65,9 @@ extension AppModel {
     }
   }
 
-  /// Where ⇧⌘J walks from: the active pane, or the chat it belongs to when it is that chat's
-  /// own terminal or browser beside it (as `WorkspaceLayout.watchedPane` reads it), so
+  /// Where ⇧⌘J walks from: the active pane, or the chat whose own terminal or browser it is, so
   /// focusing the chat's terminal after a jump doesn't restart the walk. Nil while the active
-  /// pane is out of sight (behind the editor, a board or a new chat): the user isn't at it, so
-  /// it is somewhere to go like any other.
+  /// pane is out of sight: the user isn't at it, so it is somewhere to go like any other.
   private var attentionCursor: UUID? {
     guard let active = selection, showingWorkspace, !markdownCoveredPanes.contains(active) else { return nil }
     // Only an owner actually in view: behind its zoomed terminal (or under the markdown
@@ -163,13 +156,10 @@ extension AppModel {
   }
 
   /// Whether a thread navigation action may run right now: the one rule behind the menu
-  /// items, the key monitor and the palette entries (`NavigationGate`). From a shortcut that
-  /// means the main window has the keyboard with no sheet or palette over it; from anywhere
-  /// it means the action would do something.
+  /// items, the key monitor and the palette entries (`NavigationGate`).
   ///
-  /// `focus` is what has the keyboard, read live when nil. The menu items pass `.other`:
-  /// they can't observe the first responder (so would go stale), and they never receive
-  /// ⌃Tab from a text field anyway, because the key monitor hands that to the field first.
+  /// `focus` is what has the keyboard, read live when nil. The menu items pass `.other`: they
+  /// can't observe the first responder, and the key monitor keeps a text field's ⌃Tab from them.
   func canNavigate(
     _ action: NavigationKeys.Action, from source: NavigationGate.Source = .shortcut,
     focus: NavigationGate.Focus? = nil
@@ -201,14 +191,9 @@ extension AppModel {
   }
 }
 
-/// ⌃Tab / ⌃⇧Tab in a text field that isn't a composer.
-///
-/// The shortcuts themselves are plain menu items (Thread › Next Thread…): the generated
-/// Ghostty config unbinds every chord the app uses (`TerminalThemeConfig.appShortcutUnbinds`),
-/// so a focused terminal no longer claims them first. What a menu item can't do is stand
-/// aside: ⌃Tab in an inline rename field, a find field or the sidebar filter belongs to the
-/// field, but the enabled Next Thread item would take the key equivalent before the field
-/// saw the key. This monitor hands exactly that key to the field.
+/// ⌃Tab / ⌃⇧Tab in a text field that isn't a composer. The shortcuts are plain menu items,
+/// which can't stand aside: an enabled Next Thread would take the key before a rename field, a
+/// find field or the sidebar filter saw it. This monitor hands exactly that key to the field.
 @MainActor
 enum NavigationKeys {
   private static var monitor: Any?

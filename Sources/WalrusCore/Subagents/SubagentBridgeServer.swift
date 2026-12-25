@@ -223,27 +223,22 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     unlink(targetPath)
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { throw BridgeError.socketFailed(Self.errnoString()) }
+    // The reason is read before `close` can change errno.
+    func failed(_ error: BridgeError) -> BridgeError {
+      Darwin.close(fd)
+      return error
+    }
     _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-    guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
-      let err = Self.errnoString()
-      Darwin.close(fd)
-      throw BridgeError.socketFailed(err)
-    }
-
-    guard withSockaddr(addr, { Darwin.bind(fd, $0, $1) }) == 0 else {
-      let err = Self.errnoString()
-      Darwin.close(fd)
-      throw BridgeError.bindFailed(err)
-    }
+    guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw failed(.socketFailed(Self.errnoString())) }
+    guard withSockaddr(addr, { Darwin.bind(fd, $0, $1) }) == 0 else { throw failed(.bindFailed(Self.errnoString())) }
     chmod(targetPath, 0o600)
     // The system maximum, not 32: a Unix socket refuses `connect` once the backlog is full,
     // and every walrus-mcp reconnects at once when a session host starts. On a slow runner
     // the accept loop (a reader thread per client) fell 32 behind `subagents.bridge.connections`.
     guard Darwin.listen(fd, SOMAXCONN) == 0 else {
-      let err = Self.errnoString()
-      Darwin.close(fd)
+      let error = failed(.listenFailed(Self.errnoString()))
       unlink(targetPath)
-      throw BridgeError.listenFailed(err)
+      throw error
     }
 
     // A cancelled source finishes its accept callback before closing this listener.
@@ -285,13 +280,10 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       runBlocking("walrus.bridge.server-conn") { [weak self] in
         client.readLines { line in self?.handleLine(line, from: client) }
         client.shutdown()
-        self?.removeClient(client)
+        guard let self else { return }
+        _ = self.lock.withLock { self.clients.removeValue(forKey: ObjectIdentifier(client)) }
       }
     }
-  }
-
-  private func removeClient(_ client: BridgeConnection) {
-    _ = lock.withLock { clients.removeValue(forKey: ObjectIdentifier(client)) }
   }
 
   private func handleLine(_ data: Data, from client: BridgeConnection) {
@@ -320,7 +312,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     guard active else { return }
     guard let caller else { return fail(RPCError(code: -32001, message: "Unauthorized bridge token")) }
     guard let handler else {
-      return fail(RPCError(code: RPCError.internalError, message: "Bridge handler not ready"))
+      return fail(RPCError.failed("Bridge handler not ready"))
     }
     Task {
       do {
@@ -329,7 +321,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       } catch let err as RPCError {
         fail(err)
       } catch {
-        fail(RPCError(code: RPCError.internalError, message: errorText(error)))
+        fail(RPCError.failed(errorText(error)))
       }
     }
   }
@@ -429,8 +421,8 @@ public final class SubagentBridgeClient: @unchecked Sendable {
   }
 
   /// A restarting server gets a short reconnection window. Explicit close is permanent.
-  private func ensureConnected(maxWait: TimeInterval = 5.0) throws -> BridgeConnection {
-    let deadline = Date().addingTimeInterval(maxWait)
+  private func ensureConnected() throws -> BridgeConnection {
+    let deadline = Date().addingTimeInterval(5)
     while true {
       do {
         return try connectOnce()

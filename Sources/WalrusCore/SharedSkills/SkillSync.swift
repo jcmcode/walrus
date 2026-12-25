@@ -4,20 +4,18 @@ import Foundation
 private final class SkillDeadline: @unchecked Sendable {
   private let lock = NSLock()
   private var waiter: CheckedContinuation<Void, Never>?
-  private var done = false
 
   init(_ waiter: CheckedContinuation<Void, Never>) { self.waiter = waiter }
   func finish() {
     lock.withLock {
-      done = true
       waiter?.resume()
       waiter = nil
     }
   }
   func expire(_ notice: () -> Void) {
     lock.withLock {
-      guard !done else { return }
-      waiter?.resume()
+      guard let pending = waiter else { return }
+      pending.resume()
       waiter = nil
       notice()
     }
@@ -222,7 +220,7 @@ extension SkillStore {
         let list = siblings(git)
         guard !list.isEmpty else { throw SkillProblem("Couldn’t check the other worktrees.") }
         for tree in list where !tree.isBare {
-          let path = git.prefix.isEmpty ? tree.path : tree.path + "/" + String(git.prefix.dropLast())
+          let path = git.projectPath(in: tree)
           guard FileManager.default.fileExists(atPath: path) else { continue }
           do {
             let fast = launch != nil && path != git.path
@@ -381,7 +379,7 @@ extension SkillStore {
           guard !list.isEmpty else { continue }
           let unrecorded = list.contains { tree in
             guard !tree.isBare else { return false }
-            let path = git.prefix.isEmpty ? tree.path : tree.path + "/" + String(git.prefix.dropLast())
+            let path = git.projectPath(in: tree)
             guard let other = try? checkout(path), other.git?.common == git.common,
               (try? other.git?.tracked(name, shared: other.shared())) != true else { return false }
             var match = SkillCopy(project: UUID(), path: path, name: name)
@@ -424,16 +422,15 @@ extension SkillStore {
           }
         }
       }
+      let saved = state.saved.filter { $0.name == name }
       for project in projects {
-        let outputs = state.saved.filter { $0.name == name && ($0.project == project.id ||
-          ($0.edited && complete && !ids.contains($0.project))) }
         var row = SkillRow(name, url: url, summary: item?.summary ?? "", hash: hash, scope: scope)
         row.issues = launch == nil ? issues[project.id] ?? [] : issues.values.flatMap { $0 }
         if let problem { row.issues.append(SkillIssue(url.path, problem)) }
         if let scope, let message = scope.visibility(project, projects: projects) {
           row.issues.append(SkillIssue(project.path, message))
         }
-        for output in outputs {
+        for output in saved where output.project == project.id || (output.edited && complete && !ids.contains(output.project)) {
           guard let (message, folder) = output.status() else { continue }
           var digest: String?
           if let folder {
@@ -540,15 +537,16 @@ extension SkillStore {
 
   private static func discovered(_ path: String, source: String, owned: [SkillCopy]) -> [SkillRow] {
     var rows = [SkillRow]()
+    let basePath = SkillFolder.absolute(path)
+    let receipts = Dictionary(grouping: owned.filter { $0.path == basePath }, by: \.name)
     for provider in [".agents", ".claude", ".codex", ".cursor", ".gemini", ".gemini/antigravity"] {
       let base = path + "/" + provider + "/skills"
       guard let folder = try? SkillFolder(base), let names = try? folder.names() else { continue }
       for name in names where !name.hasPrefix(".") {
         guard let info = try? folder.info(name) else { continue }
-        if owned.contains(where: { receipt in
-          guard receipt.path == SkillFolder.absolute(path), receipt.name == name else { return false }
-          return receipt.match(info) != .other || receipt.link.map { $0.match(info) != .other } == true
-        }) { continue }
+        if receipts[name]?.contains(where: { receipt in
+          receipt.match(info) != .other || receipt.link.map { $0.match(info) != .other } == true
+        }) == true { continue }
         if info.st_mode & S_IFMT == S_IFLNK {
           guard FileManager.default.fileExists(atPath: base + "/" + name + "/SKILL.md") else { continue }
         } else {

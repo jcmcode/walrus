@@ -91,7 +91,7 @@ extension AppModel {
 
   func openRamble(_ id: UUID) {
     guard let d = ramble(id) else { return }
-    if refusesRemote(projects.first { $0.id == d.projectID }?.isRemote == true) { return }
+    if refusesRemote(project(d.projectID)?.isRemote == true) { return }
     if d.projectID != spaces.active { switchProject(d.projectID) }
     leaveBoards()
     openRambleID = id
@@ -162,8 +162,7 @@ extension AppModel {
   @discardableResult
   func submitRamble(_ id: UUID, text raw: String) -> Bool {
     let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, !ramblePreparing.contains(id), var d = ramble(id),
-      let project = projects.first(where: { $0.id == d.projectID })
+    guard !text.isEmpty, !ramblePreparing.contains(id), var d = ramble(id), let project = project(d.projectID)
     else { return false }
     rambleNotices[id] = nil
     // A planner that never got its brief (quit mid-prep) can't take a follow-up: restart it.
@@ -324,19 +323,21 @@ extension AppModel {
 
   /// Start a proposed task now, in its own worktree.
   func approveTask(_ key: String, in id: UUID) {
-    guard let d = ramble(id), let task = d.task(key), task.status == .proposed,
-      let project = projects.first(where: { $0.id == d.projectID })
+    guard let d = ramble(id), let task = d.task(key), task.status == .proposed, let project = project(d.projectID)
     else { return }
     let launchID = task.worktreeLaunchID ?? UUID()
     let recovery = FreshWorktrees.Recovery(launchID: launchID, stateURL: store.stateURL)
-    // Never swap in another provider: a disabled agent sends the card back for reassignment.
-    guard config.agent(task.agent)?.enabled == true else {
+    func handBack(_ error: String, keepingBranch: Bool = true) {
       updateTask(key, in: id) {
         $0.status = .proposed
+        if !keepingBranch { $0.branch = nil }
         $0.worktreeLaunchID = nil
-        $0.launchError = "\(agentName(task.agent)) isn't enabled. Pick another agent."
+        $0.launchError = error
       }
-      return
+    }
+    // Never swap in another provider: a disabled agent sends the card back for reassignment.
+    guard config.agent(task.agent)?.enabled == true else {
+      return handBack("\(agentName(task.agent)) isn't enabled. Pick another agent.")
     }
     let plan = RambleScheduler.launchPlan(for: task)
     updateTask(key, in: id) {
@@ -364,25 +365,23 @@ extension AppModel {
       if reused, case .success(let wt) = created, threads.contains(where: { $0.cwd == wt.path }) {
         created = .failure(GitError("Branch “\(plan.branch)” is already used by another session. Pick another branch."))
       }
+      func discardCheckout(_ wt: Git.NewWorktree) async {
+        guard !reused else { return }
+        _ = await Task.detached { [skills = projectSkills.store] in Git.discardUnusedWorktree(wt, skills: skills) }.value
+      }
       // The ramble may have been deleted, or the task dismissed, while git ran.
       guard let current = self.ramble(id)?.task(key), current.status == .launching,
         current.worktreeLaunchID == launchID
       else {
         // The card could have disappeared before git wrote its receipt.
         recovery.discard()
-        if case .success(let wt) = created, !reused { _ = await Task.detached { [skills = projectSkills.store] in Git.discardUnusedWorktree(wt, skills: skills) }.value }
+        if case .success(let wt) = created { await discardCheckout(wt) }
         return
       }
       // Disabled while git ran: don't start it on an inert agent; hand the card back.
       if case .success(let wt) = created, config.agent(task.agent)?.enabled != true {
-        if !reused { _ = await Task.detached { [skills = projectSkills.store] in Git.discardUnusedWorktree(wt, skills: skills) }.value }
-        updateTask(key, in: id) {
-          $0.status = .proposed
-          $0.branch = nil
-          $0.worktreeLaunchID = nil
-          $0.launchError = "\(agentName(task.agent)) was disabled. Pick another agent."
-        }
-        return
+        await discardCheckout(wt)
+        return handBack("\(agentName(task.agent)) was disabled. Pick another agent.", keepingBranch: false)
       }
       switch created {
       case .success(let wt):
@@ -408,12 +407,7 @@ extension AppModel {
         if folder == nil { noteWorktreeSetupNotRun(for: t) }
         session(for: t, cachedItems: []).send(plan.prompt)
         reconcileRamble(id)
-      case .failure(let e):
-        updateTask(key, in: id) {
-          $0.status = .proposed
-          $0.worktreeLaunchID = nil
-          $0.launchError = e.message
-        }
+      case .failure(let e): handBack(e.message)
       }
     }
   }

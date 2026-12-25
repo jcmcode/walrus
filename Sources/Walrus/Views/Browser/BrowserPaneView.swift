@@ -234,8 +234,7 @@ private struct LocalServerList: View {
       }
     }
     .padding(.bottom, 5)
-    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border))
+    .outlined(Theme.raised, radius: Theme.radius)
     .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
     .frame(maxWidth: 380)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -448,8 +447,7 @@ private struct BrowserToolbar: View {
       .padding(.horizontal, 8)
       .frame(maxWidth: .infinity)  // an empty field would otherwise shrink to its placeholder
       .frame(height: 22)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(editing.wrappedValue ? Theme.accent.opacity(0.7) : Theme.border))
+      .outlined(Theme.raised, stroke: editing.wrappedValue ? Theme.accent.opacity(0.7) : Theme.border, radius: Theme.radius)
 
       PageSizeMenu(page: page, openInBrowser: compact)
       navButton("cursorarrow.rays", help: page.isPicking ? "Stop picking (Esc)" : "Pick an element to add to the thread's message",
@@ -563,8 +561,7 @@ private struct TakeOverButton: View {
       .foregroundStyle(page.userInControl ? Theme.bg : Theme.textDim)
       .padding(.horizontal, 8)
       .frame(height: 22)
-      .background(page.userInControl ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(page.userInControl ? .clear : Theme.border))
+      .outlined(page.userInControl ? Theme.accent : Theme.raised, stroke: page.userInControl ? .clear : Theme.border, radius: Theme.radius)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -744,10 +741,7 @@ private struct BrowserDrawerRow<Mark: View>: View {
     .contentShape(Rectangle())
     .help(text)
     .contextMenu {
-      Button("Copy") {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-      }
+      Button("Copy") { NSPasteboard.copyText(text) }
     }
   }
 }

@@ -180,6 +180,11 @@ public final class BrowserPage {
     web.removeFromSuperview()
   }
 
+  private func failPendingCalls(_ message: String) {
+    for fail in Array(pendingCalls.values) { fail(BrowserArgumentError(message)) }
+    pendingCalls.removeAll()
+  }
+
   /// End every document and script of this page for certain: a reload isn't enough (a 204
   /// keeps the old document, the back-forward cache can keep one alive). The old view goes,
   /// and with it its scripts and frames; cookies and storage stay, since the new view shares
@@ -187,8 +192,7 @@ public final class BrowserPage {
   private func replaceWebView(restoring target: URL?) {
     setPicking(false)
     actionHighlight = nil
-    for fail in Array(pendingCalls.values) { fail(BrowserArgumentError("The page was reset.")) }
-    pendingCalls.removeAll()
+    failPendingCalls("The page was reset.")
     let old = webView
     let host = old.superview
     let web = Self.makeWebView(hookKey: hookKey, closedQuery: closedQuery, dataStore: old.configuration.websiteDataStore, frame: old.frame)
@@ -215,8 +219,7 @@ public final class BrowserPage {
     userDialog?()
     highlightExpiry?.cancel()
     actionHighlight = nil
-    for fail in Array(pendingCalls.values) { fail(BrowserArgumentError("The browser was closed.")) }
-    pendingCalls.removeAll()
+    failPendingCalls("The browser was closed.")
     observations.removeAll()
     Self.retire(webView)
     delegate = nil
@@ -340,9 +343,7 @@ public final class BrowserPage {
       guard !visible.isNull, visible.width >= 1, visible.height >= 1 else { return bare("it isn't on screen") }
       let covered = (details["covered"] as? [[String: Any]] ?? []).compactMap(Self.viewportRect)
         .map { $0.offsetBy(dx: -visible.minX, dy: -visible.minY) }
-      let rect = webView.isFlipped ? visible : CGRect(
-        x: visible.minX, y: webView.bounds.height - visible.maxY, width: visible.width, height: visible.height)
-      let png = try? await capture(rect, covering: covered)
+      let png = try? await capture(viewRect(visible), covering: covered)
       let same = try? await helper(
         "return window.__walrus.pickUnchanged(print);", ["print": details["print"] as? String ?? ""]) as? Bool
       guard commitCount == document, !closed else { return nil }
@@ -439,7 +440,7 @@ public final class BrowserPage {
         "return window.__walrus.snapshot(maxChars, start, target);",
         [
           "maxChars": BrowserLimits.maxReplyChars - 2_000, "start": nextRef,
-          "target": target.map(Self.argument) ?? NSNull(),
+          "target": Self.argument(target),
         ]) as? [String: Any]
       if let next = (result?["next"] as? NSNumber)?.intValue { nextRef = max(nextRef, next) }
       var outline = result?["text"] as? String ?? ""
@@ -475,8 +476,7 @@ public final class BrowserPage {
               + (png.note.map { " " + $0 } ?? ""),
             image: png.data)
         }
-        rect = webView.isFlipped ? visible : CGRect(
-          x: visible.minX, y: webView.bounds.height - visible.maxY, width: visible.width, height: visible.height)
+        rect = viewRect(visible)
         label = target.label
       }
       let png = try await capture(rect)
@@ -508,7 +508,7 @@ public final class BrowserPage {
       let mark = consoleMark
       let described = try await action(
         "return window.__walrus.type(target, text, clear);",
-        ["target": target.map(Self.argument) ?? NSNull(), "text": text, "clear": clear])
+        ["target": Self.argument(target), "text": text, "clear": clear])
       var reply = "Typed into \(described ?? "the field")."
       if submit {
         // Enter goes to the field just typed into or not at all (see `W.press`); the error
@@ -555,15 +555,14 @@ public final class BrowserPage {
       let mark = consoleMark
       let result = try await highlightedAction(
         "return window.__walrus.scroll(target, dx, dy);",
-        ["target": target.map(Self.argument) ?? NSNull(), "dx": dx ?? NSNull(), "dy": dy ?? NSNull()])
+        ["target": Self.argument(target), "dx": dx ?? NSNull(), "dy": dy ?? NSNull()])
       await settle()
-      func point(_ key: String) -> CGPoint? {
-        guard let p = result?[key] as? [String: Any], let x = Self.number(p["x"]), let y = Self.number(p["y"]) else { return nil }
-        return CGPoint(x: x, y: y)
-      }
       let what = result?["description"] as? String ?? target?.label ?? "the page"
       var text = "Scrolled \(what) into view."
-      if let moved = point("moved"), let at = point("at"), let end = point("end") {
+      if let moved = Self.viewportPoint(result?["moved"] as? [String: Any]),
+        let at = Self.viewportPoint(result?["at"] as? [String: Any]),
+        let end = Self.viewportPoint(result?["end"] as? [String: Any])
+      {
         text = BrowserReply.scrolled(what, moved: moved, at: at, end: end)
       }
       return BrowserReply(text: text + "\n" + summary() + navigationNote() + consoleHint(since: mark))
@@ -759,6 +758,8 @@ public final class BrowserPage {
     flushLog()
   }
 
+  private static let consoleLevels: Set<String> = ["log", "info", "warn", "error", "debug"]
+
   /// A message from the page's hooks, to be added with the next batch.
   func hooked(_ message: [String: Any], network: Bool) {
     guard message["key"] as? String == hookKey else { return }  // the page posting to the handler itself
@@ -771,7 +772,7 @@ public final class BrowserPage {
       unflushed.append(.request(record))
     } else if let text = message["text"] as? String {
       let level = message["level"] as? String ?? ""
-      collect(["log", "info", "warn", "error", "debug"].contains(level) ? level : "log", text)
+      collect(Self.consoleLevels.contains(level) ? level : "log", text)
     }
     guard !unflushed.isEmpty, flushTimer == nil else { return }
     flushTimer = Task { [weak self] in
@@ -1038,7 +1039,8 @@ public final class BrowserPage {
     return rep.representation(using: .png, properties: [:])
   }
 
-  static func argument(_ target: BrowserTarget) -> [String: Any] {
+  private static func argument(_ target: BrowserTarget?) -> Any {
+    guard let target else { return NSNull() }
     var out: [String: Any] = [:]
     if let ref = target.ref { out["ref"] = ref }
     if let selector = target.selector { out["selector"] = selector }
@@ -1047,6 +1049,16 @@ public final class BrowserPage {
 
   private static func number(_ any: Any?) -> CGFloat? {
     (any as? NSNumber).map { CGFloat(truncating: $0) }
+  }
+
+  private func viewRect(_ visible: CGRect) -> CGRect {
+    webView.isFlipped ? visible : CGRect(
+      x: visible.minX, y: webView.bounds.height - visible.maxY, width: visible.width, height: visible.height)
+  }
+
+  private static func viewportPoint(_ point: [String: Any]?) -> CGPoint? {
+    guard let point, let x = number(point["x"]), let y = number(point["y"]) else { return nil }
+    return CGPoint(x: x, y: y)
   }
 
   private static func viewportRect(_ rect: [String: Any]?) -> CGRect? {
@@ -1065,8 +1077,8 @@ public final class BrowserPage {
   private func highlightedAction(_ script: String, _ args: [String: Any]) async throws -> [String: Any]? {
     let result = try await helper(script, args, mutating: true) as? [String: Any]
     highlightExpiry?.cancel()
-    if let point = result?["point"] as? [String: Any], let x = Self.number(point["x"]), let y = Self.number(point["y"]) {
-      actionHighlight = .click(CGPoint(x: x, y: y))
+    if let point = Self.viewportPoint(result?["point"] as? [String: Any]) {
+      actionHighlight = .click(point)
     } else {
       actionHighlight = Self.viewportRect(result?["rect"] as? [String: Any]).map(BrowserActionHighlight.element)
     }
@@ -1089,10 +1101,10 @@ public final class BrowserPage {
       "return window.__walrus.aim(target, action);", ["target": Self.argument(target), "action": action],
       mutating: true) as? [String: Any]
     for attempt in 0..<2 {
-      guard let x = Self.number(point?["x"]), let y = Self.number(point?["y"]) else {
+      guard let targetPoint = Self.viewportPoint(point) else {
         throw BrowserArgumentError("Couldn't find where \(target.label) is on the page.")
       }
-      sendPointerMove(to: CGPoint(x: x, y: y))
+      sendPointerMove(to: targetPoint)
       let landed = try await helper(
         "return await window.__walrus.arrive(final);", ["final": attempt > 0], mutating: true) as? [String: Any]
       guard let again = landed?["again"] as? [String: Any] else { return }
@@ -1274,8 +1286,8 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     alert.messageText = message
     alert.addButton(withTitle: "OK")
     if kind != .alert { alert.addButton(withTitle: "Cancel") }
-    let field = NSTextField(string: defaultText ?? "")
-    if kind == .prompt {
+    let field: NSTextField? = kind == .prompt ? NSTextField(string: defaultText ?? "") : nil
+    if let field {
       field.frame = CGRect(x: 0, y: 0, width: 260, height: 24)
       alert.accessoryView = field
     }
@@ -1288,7 +1300,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
       MainActor.assumeIsolated {
         page?.userDialog = nil
         let accepted = response == .alertFirstButtonReturn || (kind == .alert && byUser)
-        done(accepted, kind == .prompt && accepted ? field.stringValue : nil, byUser)
+        done(accepted, accepted ? field?.stringValue : nil, byUser)
       }
     }
   }

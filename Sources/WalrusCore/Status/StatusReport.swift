@@ -5,6 +5,9 @@ public enum StatusCategory: String, Codable, CaseIterable, Sendable {
   case needsWork = "needs_work"
   case blocked
 
+  /// 0 is the most urgent.
+  var rank: Int { Self.allCases.firstIndex(of: self)! }
+
   /// Explicit labels meaning "nothing left". Matched whole, never as substrings, so
   /// "incomplete", "unfinished" or "not_done" are kept as outstanding work.
   static let finishedLabels: Set<String> = ["done", "complete", "completed", "finished", "probably_done", "resolved"]
@@ -208,7 +211,7 @@ public struct StatusReport: Codable, Hashable, Sendable {
       }
     }
     func rank(_ e: StatusThreadEntry) -> Int {
-      (e.threadID == nil ? 10 : 0) + (StatusCategory.allCases.firstIndex(of: e.category) ?? 9)
+      (e.threadID == nil ? 10 : 0) + e.category.rank
     }
     // Stable: equal ranks keep the agent's order.
     return entries.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
@@ -222,9 +225,7 @@ public struct StatusThreadEntry: Hashable, Identifiable, Sendable {
   public var items: [StatusItem]
   public var id: String { threadID?.uuidString ?? items.first?.id.uuidString ?? "none" }
   /// The most urgent category among its items.
-  public var category: StatusCategory {
-    items.map(\.category).min { (StatusCategory.allCases.firstIndex(of: $0) ?? 0) < (StatusCategory.allCases.firstIndex(of: $1) ?? 0) } ?? .needsWork
-  }
+  public var category: StatusCategory { items.map(\.category).min { $0.rank < $1.rank } ?? .needsWork }
 }
 
 public enum StatusParser {

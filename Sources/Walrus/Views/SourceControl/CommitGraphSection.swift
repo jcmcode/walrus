@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 import WalrusCore
 
@@ -148,11 +147,11 @@ struct CommitGraphSection: View {
     let blocked = model.checkoutLocked(cwd, thread: thread) || git?.busy != nil || s == nil
     button("arrow.triangle.2.circlepath", "Fetch from the remote", busy: git?.busy == "fetch") { git?.fetch() }
       .disabled(blocked)
-    button("arrow.down", pullHelp(s), badge: GitSyncSummary.badge(s?.behind ?? 0), busy: git?.busy == "pull") {
+    button("arrow.down", ChromeGitMonitor.pullHelp(s), badge: GitSyncSummary.badge(s?.behind ?? 0), busy: git?.busy == "pull") {
       if let git { model.pull(git) }
     }
     .disabled(blocked || s?.canPull != true)
-    button("arrow.up", pushHelp(s), badge: GitSyncSummary.badge(s?.ahead ?? 0), busy: git?.busy == "push") {
+    button("arrow.up", ChromeGitMonitor.pushHelp(s), badge: GitSyncSummary.badge(s?.ahead ?? 0), busy: git?.busy == "push") {
       git?.push()
     }
     .disabled(blocked || s?.canPush != true)
@@ -163,18 +162,6 @@ struct CommitGraphSection: View {
   ) -> some View {
     ChromeIconButton(symbol: symbol, help: help, badge: badge, size: 24, iconSize: 11.5, busy: busy, action: action)
       .accessibilityLabel(badge.isEmpty ? help : "\(help), \(badge)")
-  }
-
-  private func pullHelp(_ s: GitSyncSummary?) -> String {
-    guard let s, s.hasUpstream else { return "Pull · no upstream" }
-    return s.behind > 0 ? "Pull \(s.behind) commit\(s.behind == 1 ? "" : "s") (fast-forward)" : "Pull · up to date"
-  }
-
-  private func pushHelp(_ s: GitSyncSummary?) -> String {
-    guard let s else { return "Push" }
-    if s.detached { return "Push · detached HEAD" }
-    if !s.hasUpstream { return "Publish \(s.branch)" }
-    return s.ahead > 0 ? "Push \(s.ahead) commit\(s.ahead == 1 ? "" : "s")" : "Push · up to date"
   }
 
   // MARK: Commits
@@ -213,24 +200,6 @@ struct CommitGraphSection: View {
   /// What a menu item asks for, as the full graph does it.
   private func perform(_ action: GitGraphAction) {
     guard let project = model.newThreadTarget else { return }
-    switch action.kind {
-    case .review(let operation):
-      model.reviewGitOperation(operation, project: project.id, cwd: cwd)
-    case .goTo(let path):
-      // Keep the project's spelling of its folder (/tmp and /private/tmp are the same one).
-      let isProject = Git.canonicalPath(project.path) == Git.canonicalPath(path)
-      model.openGitGraph(project, cwd: isProject ? project.path : path)
-    case .removeWorktree(let path):
-      // A chat's own worktree is taken down by the same dialog the sidebar uses.
-      let owner = model.threads.first {
-        $0.isWorktree && Git.canonicalPath($0.effectiveWorktreePath) == Git.canonicalPath(path)
-          && model.worktreeRelease(for: $0) != nil
-      }
-      if let owner {
-        model.worktreeRemovalRequest = owner.id
-      } else {
-        model.reviewGitOperation(.removeWorktree(path: path), project: project.id, cwd: cwd)
-      }
-    }
+    model.performGitGraphAction(action, project: project, cwd: cwd)
   }
 }

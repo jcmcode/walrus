@@ -107,7 +107,7 @@ final class CodeMapBuilder {
     // Where the time goes, so it is shared out. How is fixed, not up to the machine: the order
     // things are first asked in can decide what is found, and the same code has to give one map.
     let parts = shares(12)
-    let found = LinkParts(count: parts.count)
+    let found = LockedSlots<[CodeMap.Link]>(repeating: [], count: parts.count)
     DispatchQueue.concurrentPerform(iterations: parts.count) { n in
       found.set(n, CodeMapBuilder(sharing: self).links(of: parts[n]))
     }
@@ -180,9 +180,9 @@ final class CodeMapBuilder {
       }
     }
     // A plain mention adds nothing where the same line already says more.
+    let specificRoles = CodeLinkRole.allCases.filter { $0 != .uses }
     for (key, plain) in links where key.role == .uses && isType(key.to) {
-      let said = CodeLinkRole.allCases.filter { $0 != .uses }
-        .flatMap { links[Key(from: key.from, to: key.to, role: $0)]?.lines ?? [] }
+      let said = specificRoles.flatMap { links[Key(from: key.from, to: key.to, role: $0)]?.lines ?? [] }
       if !said.isEmpty, Set(plain.lines).isSubset(of: said) { links[key] = nil }
     }
     return links.values.map { link in
@@ -1220,17 +1220,21 @@ final class CodeMapBuilder {
   }
 
   private func once(_ cache: ReferenceWritableKeyPath<StepCache, [StepCache.Entry]>, _ n: Int, _ find: () -> Step) -> Step {
-    switch known[keyPath: cache][n] {
-    case .done(let step, let guessed):
+    memoized(known[keyPath: cache][n], { known[keyPath: cache][n] = $0 }, find)
+  }
+
+  private func memoized(_ current: StepCache.Entry?, _ store: (StepCache.Entry) -> Void, _ find: () -> Step) -> Step {
+    switch current {
+    case .done(let step, let guessed)?:
       known.guessed = known.guessed || guessed
       return step
-    case .busy: return .unknown  // Said in terms of itself.
-    case .new:
-      known[keyPath: cache][n] = .busy
+    case .busy?: return .unknown  // Said in terms of itself.
+    default:
+      store(.busy)
       let before = known.guessed
       known.guessed = false
       let step = find()
-      known[keyPath: cache][n] = .done(step, guessed: known.guessed)
+      store(.done(step, guessed: known.guessed))
       known.guessed = known.guessed || before
       return step
     }
@@ -1405,20 +1409,7 @@ final class CodeMapBuilder {
     if case .closure(let result)? = one.chain[0].value { one = result }
     guard at >= 0 else { return value(one, from: from, depth: depth + 1) }
     let key = Given(file: fileOf[from], at: at, number: n)
-    switch known.given[key] {
-    case .done(let step, let guessed)?:
-      known.guessed = known.guessed || guessed
-      return step
-    case .busy?: return .unknown
-    default:
-      known.given[key] = .busy
-      let before = known.guessed
-      known.guessed = false
-      let step = value(one, from: from, depth: depth + 1)
-      known.given[key] = .done(step, guessed: known.guessed)
-      known.guessed = known.guessed || before
-      return step
-    }
+    return memoized(known.given[key], { known.given[key] = $0 }) { value(one, from: from, depth: depth + 1) }
   }
 
   /// A step as a call, which looks up what it is given when that matters.
@@ -1684,7 +1675,7 @@ final class CodeMapBuilder {
       switch receiver {
       case .list(let element): return one(of: element, p, last.name, from: from, depth: depth)
       case .map(let key, let value):
-        if ["mapValues", "compactMapValues", "merging", "merge"].contains(last.name) { return value }
+        if Self.mapValueOps.contains(last.name) { return value }
         if last.name == "forEach", !isSwift(fileOf[from]) { return p.index == 0 ? value : p.index == 1 ? key : .unknown }
         return one(of: .parts([("key", key), ("value", value)]), p, last.name, from: from, depth: depth)
       case .result(let one, let failure): return last.name == "mapError" ? failure : one
@@ -1801,7 +1792,7 @@ final class CodeMapBuilder {
       let receiver = value(ScannedValue(chain: Array(p.callee.chain.dropLast()), at: p.callee.at), from: from, depth: depth + 1)
       switch bare(receiver) {
       case .result(let one, let failure): return last.name == "success" ? one : last.name == "failure" ? failure : .unknown
-      case .list(let element): return ["append", "insert", "contains", "firstIndex", "lastIndex", "push", "includes"].contains(last.name) ? element : .unknown
+      case .list(let element): return Self.listElementOps.contains(last.name) ? element : .unknown
       case .type(let type, _):
         let asking = Asking(from: from, receiver: p.callee.chain.dropLast())
         function = member(last.name, of: type, call: call, asking)
@@ -1888,10 +1879,14 @@ final class CodeMapBuilder {
     return closures.first { !all[$0].hasDefault } ?? closures.last ?? all.indices.last
   }
 
+  private static let mapValueOps: Set<String> = ["mapValues", "compactMapValues", "merging", "merge"]
+  private static let listElementOps: Set<String> = ["append", "insert", "contains", "firstIndex", "lastIndex", "push", "includes"]
+  private static let compareOps: Set<String> = ["sorted", "sort", "min", "max", "toSorted"]
+
   /// What a function over a list gives its closure of `element`.
   private func one(of element: Step, _ p: ClosureParameter, _ name: String, from: Int, depth: Int) -> Step {
     if name == "reduce" { return p.index == 1 ? element : .unknown }
-    if ["sorted", "sort", "min", "max", "toSorted"].contains(name) { return element }
+    if Self.compareOps.contains(name) { return element }
     guard p.count > 1, isSwift(fileOf[from]) else { return p.index == 0 ? element : .unknown }
     switch element {
     case .parts, .object: return step(element, ChainPart(name: String(p.index)), from: from, depth: depth + 1)
@@ -1905,12 +1900,4 @@ extension CodeMap.Link {
     if lines.last != line { lines.append(line) }
     self.certain = self.certain || certain
   }
-}
-
-/// One slot per part, each written by one iteration.
-private final class LinkParts: @unchecked Sendable {
-  private let lock = NSLock()
-  private(set) var all: [[CodeMap.Link]]
-  init(count: Int) { all = Array(repeating: [], count: count) }
-  func set(_ n: Int, _ links: [CodeMap.Link]) { lock.withLock { all[n] = links } }
 }

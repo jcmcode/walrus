@@ -83,14 +83,9 @@ package struct TerminalDrawer: Codable, Sendable {
   package var tabs: [Tab]
   package var active: UUID
 
-  private struct Entry: Decodable {
-    let tab: Tab?
-    init(from decoder: Decoder) throws { tab = try? Tab(from: decoder) }
-  }
-
   package init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
-    tabs = ((try? c.decode([Entry].self, forKey: .tabs)) ?? []).compactMap(\.tab)
+    tabs = ((try? c.decode([LenientValue<Tab>].self, forKey: .tabs)) ?? []).compactMap(\.value)
     active = (try? c.decode(UUID.self, forKey: .active)) ?? tabs.first?.id ?? UUID()
   }
 

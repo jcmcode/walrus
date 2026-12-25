@@ -65,16 +65,11 @@ struct PromptReturn: Codable {
 
 /// What one side of the session-host socket can do beyond protocol v1, by name.
 ///
-/// The host and the window are separate processes and an update replaces only the window
-/// at first, so either can be the older build. `hostBuild` only says the builds differ; it
-/// can't say what the other side understands. So each side lists its features once per
-/// attach: the host in the attach reply (`SessionDelivery.features`), the window in the
-/// attach request (`features`). Both fields are optional and unknown names are ignored, so
-/// a side that predates the list reads as supporting none of them.
-///
-/// It matters because an older host fails to decode a `SessionAction` case it doesn't know
-/// and answers with an error: the window must not send one. Controls that need a newer
-/// host are hidden instead (see `HostedThreadSession`).
+/// An update replaces only the window at first, so either side can be the older build. Each
+/// lists its features once per attach: the host in the reply (`SessionDelivery.features`), the
+/// window in the request. Unknown names are ignored, and a side that predates the list supports
+/// none. An older host fails to decode a `SessionAction` case it doesn't know, so controls that
+/// need a newer host are hidden instead (see `HostedThreadSession`).
 package enum SessionHostFeature: String, CaseIterable, Sendable {
   /// Host: understands `SessionAction.unqueue` and reports `SessionPresentation.queuedIDs`.
   case queueEditing

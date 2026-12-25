@@ -21,8 +21,6 @@ extension Git {
 
   /// `git fetch` so ahead/behind counts are fresh.
   public static func fetch(_ cwd: String) -> Result<Void, GitError> {
-    let r = remote(cwd, ["fetch", "--quiet"], timeout: 60)
-    return r.ok
-      ? .success(()) : .failure(GitError(r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)))
+    result(remote(cwd, ["fetch", "--quiet"], timeout: 60))
   }
 }

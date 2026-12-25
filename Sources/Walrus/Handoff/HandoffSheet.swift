@@ -6,19 +6,18 @@ import WalrusCore
 /// Cancel calls `dismissHandoff`. The sheet cannot be swiped away while a summary is running.
 struct HandoffSheet: View {
   @Environment(AppModel.self) private var model
-  let draft: HandoffDraft
+  @Bindable var draft: HandoffDraft
   private enum Field { case instruction, brief }
   @FocusState private var focus: Field?
 
   var body: some View {
-    @Bindable var draft = draft
     let agents = model.availableAgents
     VStack(spacing: 0) {
       Form {
         sourceSection
-        instructionSection($draft.instruction)
-        optionsSection(draft, agents)
-        if showsBrief { briefSection($draft.brief) }
+        instructionSection
+        optionsSection(agents)
+        if showsBrief { briefSection }
       }
       .formStyle(.grouped)
 
@@ -80,10 +79,10 @@ struct HandoffSheet: View {
     }
   }
 
-  private func instructionSection(_ instruction: Binding<String>) -> some View {
+  private var instructionSection: some View {
     Section(isTask ? "What should it do?" : "What should it do next?") {
       TextField(
-        "Instruction", text: instruction,
+        "Instruction", text: $draft.instruction,
         prompt: Text(isTask ? "Rename, fix, extend…" : "Optional. Sent after the summary."), axis: .vertical)
         .labelsHidden()
         .lineLimit(2...5)
@@ -92,9 +91,8 @@ struct HandoffSheet: View {
     }
   }
 
-  private func optionsSection(_ draft: HandoffDraft, _ agents: [AgentSpec]) -> some View {
-    @Bindable var draft = draft
-    return Section {
+  private func optionsSection(_ agents: [AgentSpec]) -> some View {
+    Section {
       Picker("Hand off to", selection: $draft.recipient) {
         agentChoices(agents, keeping: draft.recipient)
       }
@@ -102,7 +100,7 @@ struct HandoffSheet: View {
       if isTask || (showsBrief && draft.summarizer.isEmpty) {
         // Nothing was summed up.
       } else if showsBrief {
-        LabeledContent("Prepared by", value: agentName(draft.summarizer))
+        LabeledContent("Prepared by", value: model.agentName(draft.summarizer))
       } else {
         Picker("Summarizer", selection: $draft.summarizer) {
           agentChoices(agents, keeping: draft.summarizer)
@@ -137,9 +135,9 @@ struct HandoffSheet: View {
     return model.threads.contains { $0.cwd == draft.source.cwd && model.existingSession($0.id)?.isBusy == true }
   }
 
-  private func briefSection(_ brief: Binding<String>) -> some View {
+  private var briefSection: some View {
     Section(isTask ? "About this code" : "Brief") {
-      TextEditor(text: brief)
+      TextEditor(text: $draft.brief)
         .font(Theme.ui(12.5))
         .frame(minHeight: 110)
         .focused($focus, equals: .brief)
@@ -175,7 +173,7 @@ struct HandoffSheet: View {
     let id = draft.summarizer
     if agents.isEmpty { return "No agents are turned on and installed." }
     if id.isEmpty { return "Pick an agent with a plan or read-only mode." }
-    let name = agentName(id)
+    let name = model.agentName(id)
     if !agents.contains(where: { $0.id == id }) {
       return "\(name) is turned off or isn't installed. Pick another agent."
     }
@@ -205,11 +203,9 @@ struct HandoffSheet: View {
   @ViewBuilder private func agentChoices(_ agents: [AgentSpec], keeping selected: String) -> some View {
     ForEach(agents) { Text($0.name).tag($0.id) }
     if !agents.contains(where: { $0.id == selected }) {
-      Text(selected.isEmpty ? "Choose an agent" : "\(agentName(selected)) (unavailable)").tag(selected)
+      Text(selected.isEmpty ? "Choose an agent" : "\(model.agentName(selected)) (unavailable)").tag(selected)
     }
   }
-
-  private func agentName(_ id: String) -> String { model.agentName(id) }
 
   private var primaryTitle: String {
     switch draft.phase {

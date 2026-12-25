@@ -695,9 +695,7 @@ public enum BrowserTools {
   public static let resize = "browser_resize"
   public static let network = "browser_network"
 
-  public static let names = [
-    navigate, snapshot, screenshot, click, hover, type, pressKey, scroll, waitFor, resize, evaluate, console, network, close,
-  ]
+  public static let names = all.map(\.name)
 
   /// The tools behind `BrowserCommand.isPageTool`, which an older host or window doesn't have.
   public static let pageTools: Set<String> = [scroll, resize, network]

@@ -20,10 +20,7 @@ extension AppModel {
     let chats = MessageSearch.chats(in: threads, project: activeProjectID)
     var live: [UUID: [ChatItem]] = [:]
     for chat in chats {
-      guard let session = existingSession(chat.id) else { continue }
-      // Follow-ups still waiting are in the composer, not in the transcript.
-      let waiting = session.hiddenQueuedIDs
-      live[chat.id] = waiting.isEmpty ? session.items : session.items.filter { !waiting.contains($0.id) }
+      if let session = existingSession(chat.id) { live[chat.id] = session.deliveredItems }
     }
     return await messageSearch.search(query, chats: chats, live: live)
   }
@@ -57,6 +54,14 @@ extension AppModel {
   }
 }
 
+private extension ThreadSession {
+  /// Without follow-ups still waiting, which are in the composer, not in the transcript.
+  var deliveredItems: [ChatItem] {
+    let waiting = hiddenQueuedIDs
+    return waiting.isEmpty ? items : items.filter { !waiting.contains($0.id) }
+  }
+}
+
 /// Use the normal transcript and find bar, without a composer, host connection
 /// or persistence callbacks. The agent may still be writing to its own history.
 struct SavedTranscriptView: View {
@@ -86,8 +91,7 @@ struct SavedTranscriptView: View {
     .task(id: thread.id) {
       let items: [ChatItem]
       if let live = model.existingSession(thread.id) {
-        let waiting = live.hiddenQueuedIDs
-        items = live.items.filter { !waiting.contains($0.id) }
+        items = live.deliveredItems
       } else {
         items = await Task.detached(priority: .userInitiated) { [store = model.store, id = thread.id] in
           store.loadTranscript(id)

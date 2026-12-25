@@ -1562,19 +1562,27 @@ public enum CommitMessageAI {
   static let scratchDirCommands: Set<String> = ["cursor-agent"]
   static var scratchDir: URL { Paths.supportDir.appendingPathComponent("commit-message") }
 
-  /// One-shot print-mode command lines to try in order, per agent id. Commands that carry
-  /// `prompt` get the diff on stdin; commands without it get instruction and diff together on
-  /// stdin (Cursor reads stdin only when there is no positional prompt).
+  /// Cursor only reads stdin without a positional prompt. Its read-only ask
+  /// mode uses --trust in the scratch directory to avoid a workspace prompt.
+  private static let commandsByAgent = [
+    "claude": [["claude", "-p", "--model", "haiku", prompt], ["claude", "-p", prompt]],
+    "codex": [["codex", "exec", prompt]],
+    "agy": [["agy", "-p", prompt]],
+    "grok": [["grok", "-p", combinedPromptArg]],
+    "cursor": [["cursor-agent", "-p", "--mode", "ask", "--trust"]],
+  ]
+
   public static func commands(agent: String) -> [[String]] {
-    switch agent {
-    case "claude": [["claude", "-p", "--model", "haiku", prompt], ["claude", "-p", prompt]]
-    case "codex": [["codex", "exec", prompt]]
-    case "agy": [["agy", "-p", prompt]]
-    case "grok": [["grok", "-p", combinedPromptArg]]
-    // Read-only ask mode; --trust skips the workspace-trust prompt that blocks print mode.
-    case "cursor": [["cursor-agent", "-p", "--mode", "ask", "--trust"]]
-    default: [["claude", "-p", prompt]]
-    }
+    commandsByAgent[agent] ?? [["claude", "-p", prompt]]
+  }
+
+  /// Exclude the fallback so a custom agent never sends the diff to another provider.
+  package static let supportedAgents = Set(commandsByAgent.keys)
+
+  /// The agent whose CLI may write a commit message for a thread running `agent`, or nil when
+  /// the button must not be offered. `available` is the agents that are on and installed.
+  package static func generator(for agent: String, available: [AgentSpec]) -> AgentSpec? {
+    supportedAgents.contains(agent) ? available.first { $0.id == agent } : nil
   }
 
   /// Strip code fences / surrounding quotes the model may add.
@@ -1610,9 +1618,7 @@ public enum CommitMessageAI {
     return (args, prompt + "\n\n" + diff)
   }
 
-  public static func generate(agent: String, cwd: String, diff: String, timeout: TimeInterval = 60)
-    -> Result<String, GitError>
-  {
+  public static func generate(agent: String, cwd: String, diff: String) -> Result<String, GitError> {
     guard !diff.isEmpty else { return .failure(GitError("No changes to describe.")) }
     var lastErr = "agent CLI not found"
     for cmd in commands(agent: agent) {
@@ -1623,7 +1629,7 @@ public enum CommitMessageAI {
         try? FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
         dir = scratchDir.path
       }
-      let r = Shell.runWithInput(exe, args, input: input, cwd: dir, timeout: timeout)
+      let r = Shell.runWithInput(exe, args, input: input, cwd: dir, timeout: 60)
       let out = clean(r.stdout)
       if r.ok, !out.isEmpty { return .success(out) }
       lastErr = r.status == 124 ? "timed out" : (r.stderr.trimmingCharacters(in: .whitespacesAndNewlines))

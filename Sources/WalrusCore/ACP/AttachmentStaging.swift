@@ -4,10 +4,8 @@ import UniformTypeIdentifiers
 
 /// Turns pasted / dropped content into `Attachment`s for the composer tray.
 ///
-/// Files that already exist on disk are attached by path. Raw image data (a
-/// screenshot on the clipboard, an image dragged out of a browser) has no path, so
-/// it is written to `Paths.attachmentsDir` first: the agent reads it from there at
-/// send time and the transcript keeps showing the thumbnail after a relaunch.
+/// Files on disk are attached by path. Raw image data (a screenshot on the clipboard, an image
+/// dragged out of a browser) has no path, so it is written to `Paths.attachmentsDir` first.
 ///
 /// Everything here does file I/O and image transcoding; call it off the main thread.
 public enum AttachmentStaging {

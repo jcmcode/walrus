@@ -231,7 +231,7 @@ struct ProjectContextMenu: View {
         Button {
           model.editSidebar(in: current.id) { $0.color = key }
         } label: {
-          checkLabel(key.capitalized, checked: ProjectColors.key(for: current) == key)
+          CheckMenuLabel(key.capitalized, checked: ProjectColors.key(for: current) == key)
         }
       }
     }
@@ -241,14 +241,14 @@ struct ProjectContextMenu: View {
       } label: {
         let fallback = model.preferredAgent(for: current, includeProjectDefault: false)
         let label = "Use App Preference (\(model.config.agent(fallback)?.name ?? "none"))"
-        checkLabel(label, checked: current.defaultAgent == nil)
+        CheckMenuLabel(label, checked: current.defaultAgent == nil)
       }
       Divider()
       ForEach(model.availableAgents(in: current)) { a in
         Button {
           model.editSidebar(in: current.id) { $0.defaultAgent = a.id }
         } label: {
-          checkLabel(a.name, checked: current.defaultAgent == a.id)
+          CheckMenuLabel(a.name, checked: current.defaultAgent == a.id)
         }
       }
     }
@@ -273,9 +273,5 @@ struct ProjectContextMenu: View {
     }
     Divider()
     Button("Remove Project…", role: .destructive) { model.projectPrompts.removal = current }
-  }
-
-  @ViewBuilder private func checkLabel(_ title: String, checked: Bool) -> some View {
-    if checked { Label(title, systemImage: "checkmark") } else { Text(title) }
   }
 }

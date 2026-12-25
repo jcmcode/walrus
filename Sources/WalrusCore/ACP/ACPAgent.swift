@@ -24,7 +24,8 @@ public struct ACPSessionSetup: Sendable {
     models = result["models"]
     configOptions = result["configOptions"]
     runningTurn = result["_meta"]?["walrus"]?["turn"].map {
-      RunningTurn(item: $0["item"]?.string, steers: $0["steers"]?.array?.compactMap(\.string) ?? [], started: $0["started"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) })
+      RunningTurn(item: $0["item"]?.string, steers: $0["steers"]?.array?.compactMap(\.string) ?? [],
+        started: $0["started"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) })
     }
   }
 }
@@ -50,12 +51,8 @@ public enum SteerOutcome: Sendable, Equatable {
 
 public struct ACPPromptResult: Sendable {
   public var stopReason: String
-  public var usage: JSON?
 
-  public init(_ result: JSON) {
-    stopReason = result["stopReason"]?.string ?? "end_turn"
-    usage = result["usage"]
-  }
+  public init(_ result: JSON) { stopReason = result["stopReason"]?.string ?? "end_turn" }
 }
 
 /// An ACP client talking to one agent process. Lives on the main actor (it is
@@ -69,11 +66,11 @@ public final class ACPAgent {
   var slot = UUID().uuidString
   /// The connection to the device dropped (true) or is back (false). The agent runs on.
   var onOffline: ((Bool) -> Void)?
-  /// A turn found running at connect (`ACPSessionSetup.runningTurn`) ended.
   /// The device has the prompt or steer whose bubble this is.
   var onReceived: ((String) -> Void)?
   /// A prompt asked back with `withdraw` never left this Mac.
   var onWithdrawn: ((String) -> Void)?
+  /// A turn found running at connect (`ACPSessionSetup.runningTurn`) ended.
   var onAdoptedTurnEnd: ((Result<ACPPromptResult, Error>) -> Void)?
   /// The device is installing the agent's adapter (true), or is done and answered (false).
   var onInstalling: ((Bool) -> Void)?
@@ -160,10 +157,9 @@ public final class ACPAgent {
   }
 
   /// The managed adapters otherwise use their npm-bundled CLI, whose catalog lags behind the
-  /// installed CLI: it omits models (Claude's picker missed Opus 5.6 and Sonnet 5.6 with
-  /// claude-agent-acp 0.113's bundled Claude Code 2.1.331) or their reasoning efforts. Each
-  /// adapter reads its CLI from an env var; a value the user set in the spec or environment
-  /// wins (an empty `CLAUDE_CODE_EXECUTABLE` keeps Claude's bundled CLI).
+  /// installed CLI's models and reasoning efforts. Each adapter reads its CLI from an env var; a
+  /// value the user set in the spec or environment wins (an empty `CLAUDE_CODE_EXECUTABLE` keeps
+  /// Claude's bundled CLI).
   nonisolated static let installedCLIOverrides: [(agent: String, variable: String, cli: String)] = [
     ("codex", "CODEX_PATH", "codex"),
     ("claude", "CLAUDE_CODE_EXECUTABLE", "claude"),
@@ -191,11 +187,10 @@ public final class ACPAgent {
     return (env, installedClaude)
   }
 
-  /// With `CLAUDE_CODE_EXECUTABLE` set, claude-agent-acp can't know the CLI's version and
-  /// passes MCP servers and settings in `--mcp-config` / `--settings`, putting the walrus
-  /// MCP's bridge token (`WALRUS_BRIDGE_TOKEN`) on the CLI's command line, where any process
-  /// can list it. Walrus only picks a CLI at least as new as the bundled one, which reads
-  /// them over stdin, so it asks for that; a client's options override the adapter's choice.
+  /// With `CLAUDE_CODE_EXECUTABLE` set, claude-agent-acp can't know the CLI's version and puts
+  /// MCP servers and settings, bridge token included, on the CLI's command line, where any
+  /// process can list it. Walrus only picks a CLI new enough to read them over stdin, so it asks
+  /// for that; a client's options override the adapter's choice.
   nonisolated static let claudeStdinDelivery: JSON = [
     "claudeCode": ["options": ["mcpServersDelivery": "initialize", "settingsDelivery": "initialize"]]
   ]
@@ -393,28 +388,23 @@ public final class ACPAgent {
   // MARK: Session methods
 
   public func newSession() async throws -> ACPSessionSetup {
-    let r = try await call("session/new", sessionParams(["cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]))
+    let r = try await call("session/new", sessionParams())
     guard r["sessionId"]?.string != nil else {
-      throw RPCError(code: RPCError.internalError, message: "session/new returned no sessionId")
+      throw RPCError.failed("session/new returned no sessionId")
     }
     return ACPSessionSetup(sessionID: "", result: r)
   }
 
   public func loadSession(_ id: String) async throws -> ACPSessionSetup {
-    let r = try await call(
-      "session/load",
-      sessionParams(["sessionId": .string(id), "cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]))
-    return ACPSessionSetup(sessionID: id, result: r)
+    ACPSessionSetup(sessionID: id, result: try await call("session/load", sessionParams(id)))
   }
 
   /// Copy a session into a new one with the same history. It only reads the original, so it
   /// works while another client has that open.
   public func forkSession(_ id: String) async throws -> ACPSessionSetup {
-    let r = try await call(
-      "session/fork",
-      sessionParams(["sessionId": .string(id), "cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]))
+    let r = try await call("session/fork", sessionParams(id))
     guard let copy = r["sessionId"]?.string, copy != id else {
-      throw RPCError(code: RPCError.internalError, message: "session/fork returned no new sessionId")
+      throw RPCError.failed("session/fork returned no new sessionId")
     }
     return ACPSessionSetup(sessionID: copy, result: r)
   }
@@ -427,19 +417,20 @@ public final class ACPAgent {
       || e.description.contains("already has an active writer")
   }
 
-  private func sessionParams(_ params: [String: JSON]) -> JSON {
-    var params = params
-    if let sessionMeta { params["_meta"] = sessionMeta }
+  private func sessionParams(_ id: String? = nil) -> JSON {
+    var params: [String: JSON] = ["cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]
+    params["sessionId"] = id.map(JSON.string)
+    params["_meta"] = sessionMeta
     return .object(params)
   }
 
-  /// Asks the device for the running turn's output so far, and everything after it.
   /// Takes a prompt back from a link that has no connection to send it on. Answered with
   /// `onWithdrawn` if it could be; the device may have it otherwise.
   func withdraw(_ item: String) {
     connection?.sendControl(#"{"walrus":"withdraw","item":"# + JSON.string(item).compact + "}")
   }
 
+  /// Asks the device for the running turn's output so far, and everything after it.
   func resumeRunningTurn() { connection?.notify("_walrus/ready", [:]) }
 
   /// Encodes `session/prompt` requests off the main thread for `send(_:)`. Nil when no
@@ -477,9 +468,9 @@ public final class ACPAgent {
   public func send(_ prompt: RPCConnection.PreparedRequest) -> SentPrompt {
     let sent = SentPrompt()
     if let c = connection {
-      sent.accepted = c.send(prompt) { sent.resolve($0) }
+      sent.accepted = c.send(prompt) { sent.answer.resolve($0) }
     } else {
-      sent.resolve(.failure(RPCConnection.Failure.notRunning))
+      sent.answer.resolve(.failure(RPCConnection.Failure.notRunning))
     }
     return sent
   }
@@ -489,35 +480,12 @@ public final class ACPAgent {
     /// Whether the prompt is on the writer. False: it was refused before anything was
     /// written (the connection had closed), and `reply()` fails with the reason.
     public fileprivate(set) var accepted = false
-    private let lock = NSLock()
-    private var result: Result<JSON, Error>?
-    private var waiter: CheckedContinuation<JSON, Error>?
+    fileprivate let answer = OneShot<Result<JSON, Error>>()
 
-    fileprivate func resolve(_ r: Result<JSON, Error>) {
-      let w: CheckedContinuation<JSON, Error>? = lock.withLock {
-        guard result == nil else { return nil }
-        result = r
-        defer { waiter = nil }
-        return waiter
-      }
-      w?.resume(with: r)
-    }
-
-    public func reply() async throws -> ACPPromptResult { ACPPromptResult(try await result()) }
+    public func reply() async throws -> ACPPromptResult { ACPPromptResult(try await answer.value.get()) }
 
     /// What a steer's reply says happened to it.
-    public func steerOutcome() async throws -> SteerOutcome { SteerOutcome(try await result()) }
-
-    private func result() async throws -> JSON {
-      try await withCheckedThrowingContinuation { (c: CheckedContinuation<JSON, Error>) in
-        let ready: Result<JSON, Error>? = lock.withLock {
-          if let result { return result }
-          waiter = c
-          return nil
-        }
-        if let ready { c.resume(with: ready) }
-      }
-    }
+    public func steerOutcome() async throws -> SteerOutcome { SteerOutcome(try await answer.value.get()) }
   }
 
   /// What content types the agent accepts in prompts.
@@ -659,9 +627,7 @@ public enum ClientFS {
         try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
       } catch { throw FSError.io("cannot create \(parent): \(error.localizedDescription)") }
     }
-    guard let r = realpath(parent, nil) else { throw FSError.io("no such directory: \(parent)") }
-    let real = String(cString: r)
-    free(r)
+    guard let real = Git.existingRealPath(parent) else { throw FSError.io("no such directory: \(parent)") }
     guard isInside(real, rootReal) else { throw FSError.outsideRoot(path) }
     return (real, name)
   }
@@ -685,12 +651,7 @@ public enum ClientFS {
       suffix.insert((probe as NSString).lastPathComponent, at: 0)
       probe = (probe as NSString).deletingLastPathComponent
     }
-    var base = probe
-    if let r = realpath(probe, nil) {
-      base = String(cString: r)
-      free(r)
-    }
-    return suffix.reduce(base) { ($0 as NSString).appendingPathComponent($1) }
+    return suffix.reduce(Git.realPath(probe)) { ($0 as NSString).appendingPathComponent($1) }
   }
 
   /// Opens `path` for reading and returns it only if it is a regular file. O_NONBLOCK so a
@@ -761,7 +722,7 @@ public enum ClientFS {
   }
 
   static func rpcError(_ e: Error) -> RPCError {
-    if case FSError.badParams = e { return RPCError(code: RPCError.invalidParams, message: "\(e)") }
-    return RPCError(code: RPCError.internalError, message: "\(e)")
+    if case FSError.badParams = e { return RPCError.invalid("\(e)") }
+    return RPCError.failed("\(e)")
   }
 }

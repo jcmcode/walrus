@@ -7,7 +7,7 @@ struct PaletteItem: Identifiable {
   var category: String
   var title: String
   var subtitle: String = ""
-  var symbol: String
+  var symbol: String? = nil
   /// When set, the row shows this agent's logo instead of `symbol`.
   var agent: String? = nil
   var tint: Color = Theme.textMuted
@@ -414,8 +414,8 @@ private struct PalettePanel: View {
       Group {
         if let agent = item.agent {
           AgentLogo(agent: agent, size: 12)
-        } else {
-          Image(systemName: item.symbol)
+        } else if let symbol = item.symbol {
+          Image(systemName: symbol)
             .font(.system(size: 12))
             .foregroundStyle(item.tint)
         }
@@ -529,7 +529,6 @@ private extension CommandPalette {
           category: "Threads",
           title: t.title,
           subtitle: subtitle(t),
-          symbol: Theme.agentSymbol(t.agent),
           agent: t.agent,
           status: model.status(of: t),
           searchText: [t.linkedItem.map { "#\($0.number)" }, device].compactMap { $0 }.joined(separator: " "),

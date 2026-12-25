@@ -62,6 +62,23 @@ final class SkillGit {
     return Self(path: path, common: common, prefix: prefix, metadata: try SkillFolder(common))
   }
 
+  /// Include skills in nested projects and retired copies under .agents.
+  static let pathspecs = ["--", ":(top,icase,glob)**/.agents/**", ":(top,icase,glob)**/.claude/skills/**"]
+
+  /// In `ls-files -t -z` only "? " marks a file Git would newly add.
+  static func listing(_ output: String) -> (tracked: [String], visible: [String]) {
+    var tracked = [String](), visible = [String]()
+    for entry in output.split(separator: "\0") {
+      let path = String(entry.dropFirst(2))
+      if entry.hasPrefix("? ") { visible.append(path) } else { tracked.append(path) }
+    }
+    return (tracked, visible)
+  }
+
+  func projectPath(in tree: GitWorktree) -> String {
+    prefix.isEmpty ? tree.path : tree.path + "/" + prefix.dropLast()
+  }
+
   /// Check the index (including sparse entries) and HEAD once per checkout.
   /// An unborn branch has no tree to overlay on the index. The same command lists what Git
   /// would add, so an installed copy's ignore rules are checked without another process.
@@ -79,10 +96,9 @@ final class SkillGit {
       let complete = result.ok && result.stderr.isEmpty
       if !complete { result = Self.run(path, args + tree + paths) }
       guard result.ok, result.stderr.isEmpty else { throw SkillProblem("Couldn’t check tracked skills.") }
-      // Each entry is a status letter, a space and the path. "?" is untracked.
-      let entries = result.stdout.split(separator: "\0")
-      trackedFiles = entries.filter { !$0.hasPrefix("? ") }.map { $0.dropFirst(2).lowercased() }
-      visibleFiles = complete ? entries.filter { $0.hasPrefix("? ") }.map { $0.dropFirst(2).lowercased() } : nil
+      let files = Self.listing(result.stdout)
+      trackedFiles = files.tracked.map { $0.lowercased() }
+      visibleFiles = complete ? files.visible.map { $0.lowercased() } : nil
     }
     let targets = Self.targets(name)
     for file in trackedFiles ?? [] {
@@ -155,8 +171,9 @@ final class SkillGit {
       after = original.subdata(in: b.upperBound..<original.count)
       guard after.range(of: start) == nil, after.range(of: end) == nil else { throw malformed }
       for line in block {
-        guard line.hasPrefix("/"), line.contains("/.agents/skills/") || line.contains("/.claude/skills/") || Self.historyLine(line),
-          Self.historyLine(line) || SkillImport.valid(String(line.split(separator: "/").last ?? "")) else { throw malformed }
+        let history = Self.historyLine(line)
+        guard line.hasPrefix("/"), line.contains("/.agents/skills/") || line.contains("/.claude/skills/") || history,
+          history || SkillImport.valid(String(line.split(separator: "/").last ?? "")) else { throw malformed }
         lines.insert(line)
       }
     } else if original.range(of: end) != nil { throw malformed }

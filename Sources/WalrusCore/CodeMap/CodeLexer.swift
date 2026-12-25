@@ -173,6 +173,9 @@ struct CodeLexer {
     "-=", "*=", "/=", "::",
   ]
 
+  private static let headKeywords: Set<String> = ["if", "while", "for", "with"]
+  private static let beforeRegex: Set<String> = ["=", "(", ",", ":"]
+
   private mutating func mark() {
     // The second character of any of them, so most are told by one look.
     let next = at(1)
@@ -183,7 +186,7 @@ struct CodeLexer {
       return
     }
     if at() == 40 {
-      heads.append(out.last.map { $0.kind == .word && ["if", "while", "for", "with"].contains($0.text) } ?? false)
+      heads.append(out.last.map { $0.kind == .word && Self.headKeywords.contains($0.text) } ?? false)
     } else if at() == 41 {
       closedHead = heads.popLast() ?? false
     }
@@ -210,7 +213,7 @@ struct CodeLexer {
       return true
     }
     // `/[{"]/`: a bare regex, where a value starts and with no space after the slash.
-    if c == 47, at(1) != 32, let last = out.last, ["=", "(", ",", ":"].contains(last.text), last.kind == .mark { return regex() }
+    if c == 47, at(1) != 32, let last = out.last, last.kind == .mark, Self.beforeRegex.contains(last.text) { return regex() }
     guard at(hashes) == 34 else { return false }
     let long = at(hashes + 1) == 34 && at(hashes + 2) == 34
     let quotes = long ? 3 : 1
@@ -348,9 +351,12 @@ struct CodeLexer {
     guard p < source.count else { return false }
     if source[p] == 44 || source[p] == 61 { return false }
     if source[p] == 62, p + 1 < source.count, source[p + 1] == 40 { return false }
-    if source[(i + 1)...].starts(with: Array("const ".utf8)) { return false }
-    return !source[p...].starts(with: Array("extends ".utf8))
+    if source[(i + 1)...].starts(with: Self.constPrefix) { return false }
+    return !source[p...].starts(with: Self.extendsPrefix)
   }
+
+  private static let constPrefix = Array("const ".utf8)
+  private static let extendsPrefix = Array("extends ".utf8)
 
   /// Reads an element, and says whether it ended.
   private mutating func element() -> Bool {

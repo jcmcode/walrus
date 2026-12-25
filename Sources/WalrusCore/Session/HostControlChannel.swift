@@ -9,17 +9,15 @@ extension SessionDelivery: HostDeliveryReply {
   package var deliverySequence: Int { sequence }
 }
 
-/// Every request the GUI makes of its session host, deliveries included, crosses the socket
-/// one at a time on a background queue, in the order the main actor issued it. The host
-/// answers each request in its own task, so sending the next one only after the previous
-/// reply is what keeps a send from overtaking an earlier mode change, or a permission answer
-/// from overtaking its own connect. Replies are decoded on that queue (a first connect can
-/// carry a whole transcript) and handed to the main actor in the same order.
+/// Every request the GUI makes of its session host, deliveries included, crosses the socket one
+/// at a time on a background queue, in the order the main actor issued it. The host answers
+/// each request in its own task, so waiting for each reply is what keeps a send from overtaking
+/// an earlier mode change. Replies are decoded on that queue and handed to the main actor in
+/// the same order.
 ///
-/// Each acknowledging request carries the newest delivery sequence this queue has received.
-/// The host only builds delivery N+1 once a request acknowledges N, so deliveries reach the
-/// main actor strictly in sequence and one that is not newer than the last applied is a
-/// repeat that can be skipped.
+/// Each acknowledging request carries the newest delivery sequence this queue has received. The
+/// host only builds delivery N+1 once a request acknowledges N, so deliveries reach the main
+/// actor strictly in sequence, and one not newer than the last applied is a repeat.
 package final class HostControlChannel: @unchecked Sendable {
   package typealias Transport = @Sendable (_ method: String, _ params: [String: JSON],
     _ timeout: TimeInterval?) throws -> JSON
@@ -35,11 +33,9 @@ package final class HostControlChannel: @unchecked Sendable {
   /// Called on the control queue when a request times out. The client drops its connection
   /// there, so the delivery loop's long poll fails and reports the host as disconnected.
   package var onStall: (@Sendable () -> Void)?
-  /// Set (on `queue`) by the first request that failed for want of a connection rather than
-  /// because the host refused it. Later controls were issued assuming the earlier ones
-  /// landed (a send after a Plan-mode switch), so they fail with it instead of quietly
-  /// running on a new connection in a context the user never saw. Only a new client (a
-  /// reattach) clears it.
+  /// Set (on `queue`) by the first request that failed for want of a connection. Later controls
+  /// were issued assuming the earlier ones landed (a send after a Plan-mode switch), so they
+  /// fail with it instead of quietly running on a new connection. Only a new client clears it.
   private var lostConnection: Error?
   /// Called once, on the control queue, when the connection is first found lost.
   package var onConnectionLost: (@Sendable (Error) -> Void)?
@@ -76,14 +72,13 @@ package final class HostControlChannel: @unchecked Sendable {
       decode: { try $0.unpack(SessionDelivery.self) }, completion: completion)
   }
 
-  /// Wait on the main actor for a request that has to answer synchronously (launch, Quit,
-  /// update handoff). It still goes out after everything queued before it, and the main
-  /// actor applies those earlier replies before this one returns. The wait is bounded, and so
-  /// is the request: one that reaches the front of the queue after its caller gave up is
-  /// dropped, and one sent late only gets what is left of the wait. Otherwise a handoff
-  /// stuck behind a stalled control could report failure and then release the host anyway.
-  /// Lifecycle calls go out even after the connection was lost: Quit and handoff are how
-  /// this window lets go of its agents, whatever state earlier controls left.
+  /// Wait on the main actor for a request that has to answer synchronously (launch, Quit, update
+  /// handoff). It goes out after everything queued before it, and those earlier replies are
+  /// applied before this returns. The wait is bounded, and so is the request: one that reaches
+  /// the front after its caller gave up is dropped, and one sent late only gets what is left of
+  /// the wait. Otherwise a handoff stuck behind a stalled control could report failure and then
+  /// release the host anyway. Lifecycle calls go out even after the connection was lost: they
+  /// are how this window lets go of its agents.
   @MainActor
   package func call<T>(_ method: String, params: [String: JSON] = [:], acknowledge: Bool = false,
     timeout: TimeInterval, decode: @escaping @Sendable (JSON) throws -> T) throws -> T {

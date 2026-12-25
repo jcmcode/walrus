@@ -65,6 +65,11 @@ public enum Shell {
     base.filter { !repositoryVariables.contains($0.key) }
   }
 
+  private static let gitFormatVariables: Set<String> = [
+    "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF", "GIT_DIFF_PATH_COUNTER", "GIT_DIFF_PATH_TOTAL",
+    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+  ]
+
   /// `environment` for the Git calls whose output or effect has to have a known shape (the
   /// diffs hunk buttons cut patches from, and `git apply`). Variables Git reads after its
   /// command line would otherwise reshape them: `GIT_DIFF_OPTS=--unified=0` overrides
@@ -72,12 +77,8 @@ public enum Shell {
   /// and an inherited `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE` points Git at another
   /// repository or index than the `-C` folder's.
   package static func gitEnvironment(_ base: [String: String] = environment) -> [String: String] {
-    let names: Set<String> = [
-      "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF", "GIT_DIFF_PATH_COUNTER", "GIT_DIFF_PATH_TOTAL",
-      "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
-    ]
-    return repositoryNeutral(base).filter { key, _ in
-      !names.contains(key) && !key.hasPrefix("GIT_CONFIG_KEY_") && !key.hasPrefix("GIT_CONFIG_VALUE_")
+    repositoryNeutral(base).filter { key, _ in
+      !gitFormatVariables.contains(key) && !key.hasPrefix("GIT_CONFIG_KEY_") && !key.hasPrefix("GIT_CONFIG_VALUE_")
     }
   }
 

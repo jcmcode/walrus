@@ -61,10 +61,15 @@ enum MarkdownSourceStyler {
       fenced.append(NSRange(location: start.range.location, length: full.length - start.range.location))
     }
     for r in fenced { storage.addAttribute(.foregroundColor, value: code, range: r) }
-    func outsideCode(_ r: NSRange) -> Bool { !fenced.contains { NSIntersectionRange($0, r).length > 0 } }
 
     func each(_ re: NSRegularExpression, _ body: (NSRange) -> Void) {
-      for m in re.matches(in: s, range: full) where outsideCode(m.range) { body(m.range) }
+      // Both lists are in document order. Each fence is passed at most once per pattern.
+      var remaining = fenced[...]
+      for match in re.matches(in: s, range: full) {
+        while let first = remaining.first, NSMaxRange(first) <= match.range.location { remaining = remaining.dropFirst() }
+        if let first = remaining.first, NSIntersectionRange(first, match.range).length > 0 { continue }
+        body(match.range)
+      }
     }
     each(quote) { storage.addAttribute(.foregroundColor, value: muted, range: $0) }
     each(rule) { storage.addAttribute(.foregroundColor, value: muted, range: $0) }

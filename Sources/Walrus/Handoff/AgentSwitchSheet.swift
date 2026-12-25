@@ -7,12 +7,11 @@ import WalrusCore
 /// exact block the session will send (rebuilt at send time from the same rows).
 struct AgentSwitchSheet: View {
   @Environment(AppModel.self) private var model
-  let request: AgentSwitchRequest
+  @Bindable var request: AgentSwitchRequest
   @State private var showText = false
 
   var body: some View {
-    @Bindable var request = request
-    let agents = (model.threadInfo(for: request.threadID).map(model.switchChoices) ?? []).filter { $0.id != request.from }
+    let agents = (model.threadInfo(for: request.threadID).map(model.availableAgents(for:)) ?? []).filter { $0.id != request.from }
     VStack(spacing: 0) {
       Form {
         Section {

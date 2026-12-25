@@ -214,7 +214,10 @@ public struct TranscriptReducer: Sendable {
 
   /// Build a ToolInfo from a ToolCall object (e.g. inside request_permission).
   public static func tool(from j: JSON) -> ToolInfo? {
-    guard let id = j["toolCallId"]?.string else { return nil }
+    j["toolCallId"]?.string.map { tool($0, from: j) }
+  }
+
+  static func tool(_ id: String, from j: JSON) -> ToolInfo {
     var t = ToolInfo(id: id, title: "")
     merge(j, into: &t)
     if t.title.isEmpty { t.title = j["name"]?.string ?? "Tool call" }
@@ -302,10 +305,7 @@ public struct TranscriptReducer: Sendable {
   // MARK: Session state helpers
 
   public static func commands(_ j: JSON?) -> [SessionChoice] {
-    (j?.array ?? []).compactMap { c in
-      guard let name = c["name"]?.string else { return nil }
-      return SessionChoice(id: name, name: name, detail: c["description"]?.string)
-    }
+    (j?.array ?? []).compactMap { SessionOptions.choice($0, idKey: "name") }
   }
 
   /// Claude's `_meta["_claude/rateLimit"]` → gauges (percent 0–100).
@@ -392,14 +392,8 @@ public struct SessionOptions: Hashable, Sendable {
 
   /// Options may be flat `{value,name}` or grouped `{group,name,options:[…]}`.
   static func flatten(_ j: JSON?) -> [SessionChoice] {
-    var out: [SessionChoice] = []
-    for o in j?.array ?? [] {
-      if let sub = o["options"]?.array {
-        out += flatten(.array(sub))
-      } else if let v = o["value"]?.string {
-        out.append(SessionChoice(id: v, name: o["name"]?.string ?? v, detail: o["description"]?.string))
-      }
+    (j?.array ?? []).flatMap { o in
+      o["options"]?.array != nil ? flatten(o["options"]) : choice(o, idKey: "value").map { [$0] } ?? []
     }
-    return out
   }
 }

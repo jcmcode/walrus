@@ -102,8 +102,9 @@ public struct GitHubIssueEdit: Codable, Equatable, Sendable {
       conflicts.append(.description)
     }
     func merged(_ mine: [String], _ base: [String], _ theirs: [String]) -> [String] {
-      theirs.filter { mine.contains($0) || !base.contains($0) }
-        + mine.filter { !base.contains($0) && !theirs.contains($0) }
+      let removed = Set(base).subtracting(mine)
+      let existing = Set(base).union(theirs)
+      return theirs.filter { !removed.contains($0) } + mine.filter { !existing.contains($0) }
     }
     draft.labels = merged(draft.labels, original.labels, latest.labels)
     draft.assignees = merged(draft.assignees, original.assignees, latest.assignees)
@@ -116,9 +117,8 @@ public struct GitHubIssueEdit: Codable, Equatable, Sendable {
   /// replaces GitHub's. Only for a save the user made after being told: until then a stored
   /// draft keeps its old `original`, so reopening it warns again.
   public mutating func keepMine(over latest: GitHubIssueDraft) {
-    let conflicts = absorb(latest)
-    if conflicts.contains(.title) { original.title = latest.title }
-    if conflicts.contains(.description) { original.body = latest.body }
+    absorb(latest)
+    original = latest
   }
 
   /// Drop the text typed here where both sides changed it.

@@ -118,15 +118,16 @@ public enum ProjectCommands {
       .prefix(maximumCommands).map(\.element.command)
   }
 
+  private static let rankOrder: [[String]] = [
+    ["dev", "develop", "start", "serve", "run", "up"], ["build", "compile"], ["test", "tests", "pytest"],
+    ["lint", "typecheck", "check"], ["format", "fmt"],
+  ]
+
   /// dev/start, build, test, lint, format, then the rest; `test` before `test:unit`.
   static func rank(_ name: String) -> (Int, Int) {
     let lower = name.lowercased()
     let first = lower.split(whereSeparator: { ":-_. ".contains($0) }).first.map(String.init) ?? lower
-    let order: [[String]] = [
-      ["dev", "develop", "start", "serve", "run", "up"], ["build", "compile"], ["test", "tests", "pytest"],
-      ["lint", "typecheck", "check"], ["format", "fmt"],
-    ]
-    let place = order.firstIndex { $0.contains(first) } ?? order.count
+    let place = rankOrder.firstIndex { $0.contains(first) } ?? rankOrder.count
     return (place, lower == first ? 0 : 1)
   }
 

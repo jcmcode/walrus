@@ -20,11 +20,8 @@ extension AppModel {
     case .defaultApp:
       NSWorkspace.shared.open(url)
     case .textEditor:
-      if let editor = NSWorkspace.shared.urlForApplication(toOpen: .plainText) {
-        NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
-      } else {
-        refuseToOpen(url)
-      }
+      guard let editor = NSWorkspace.shared.urlForApplication(toOpen: .plainText) else { return refuseToOpen(url) }
+      NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
     case .refuse:
       refuseToOpen(url)
     }
@@ -33,12 +30,12 @@ extension AppModel {
   private func refuseToOpen(_ url: URL) {
     NSSound.beep()
     let editor = config.externalEditor.trimmingCharacters(in: .whitespacesAndNewlines)
-    postNotification(AppNotification(
-      kind: .error, title: "Didn't open \(url.lastPathComponent)",
-      body: "Opening it with its default app would run it. "
+    postNotification(
+      .error, "Didn't open \(url.lastPathComponent)",
+      "Opening it with its default app would run it. "
         + (editor.isEmpty
           ? "Set an editor in Settings › General to open files like this."
-          : "The editor in Settings › General (\(editor)) wasn't found or can't be read.")))
+          : "The editor in Settings › General (\(editor)) wasn't found or can't be read."))
   }
 
   /// False when no editor is set, it can't be found, or the file isn't something an editor

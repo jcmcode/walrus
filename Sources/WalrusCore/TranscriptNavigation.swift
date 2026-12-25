@@ -1,5 +1,3 @@
-import Foundation
-
 /// Picks the row a "previous / next prompt" jump lands on.
 ///
 /// The transcript only knows which row sits under the top edge of its viewport, so the

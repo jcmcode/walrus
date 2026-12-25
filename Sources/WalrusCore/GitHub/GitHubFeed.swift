@@ -72,14 +72,7 @@ public struct GitHubItem: Codable, Identifiable, Hashable, Sendable {
 
   public var ref: GitHubRef { GitHubRef(kind: kind, number: number, title: title, url: url) }
 
-  private enum CodingKeys: String, CodingKey {
-    case kind, number, title, body, url, state, author, labels, labelColors, assignees
-    case commentCount, createdAt, updatedAt, isDraft, headBranch, baseBranch, ci, reviewDecision
-    case isCrossRepository, crossRepositoryKnown
-  }
-
-  // Custom decode so fields added later (labelColors, isCrossRepository) don't invalidate older persisted JSON.
-  // Encoding stays synthesized.
+  /// Older cached items may lack label colors and fork information.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     kind = try c.decode(Kind.self, forKey: .kind)
@@ -100,9 +93,9 @@ public struct GitHubItem: Codable, Identifiable, Hashable, Sendable {
     baseBranch = try c.decodeIfPresent(String.self, forKey: .baseBranch)
     ci = try? c.decodeIfPresent(PullRequest.CI.self, forKey: .ci)
     reviewDecision = try c.decodeIfPresent(String.self, forKey: .reviewDecision)
-    let cross = (try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)) ?? nil
+    let cross = try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)
     isCrossRepository = cross ?? false
-    crossRepositoryKnown = ((try? c.decodeIfPresent(Bool.self, forKey: .crossRepositoryKnown)) ?? nil) ?? (cross != nil)
+    crossRepositoryKnown = (try? c.decodeIfPresent(Bool.self, forKey: .crossRepositoryKnown)) ?? (cross != nil)
   }
 }
 

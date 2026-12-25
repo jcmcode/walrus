@@ -31,6 +31,13 @@ struct SkippedElement: Decodable {
   init(from decoder: Decoder) throws {}
 }
 
+/// Decodes an element or dictionary value to nil instead of failing its container, quietly
+/// (for caches, user defaults and optional layout maps that repair themselves).
+struct LenientValue<Value: Decodable>: Decodable {
+  let value: Value?
+  init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
+}
+
 extension KeyedDecodingContainer {
   /// A non-essential field: a missing key is nil, and so is a value of the wrong type, which
   /// is logged instead of failing the enclosing record.

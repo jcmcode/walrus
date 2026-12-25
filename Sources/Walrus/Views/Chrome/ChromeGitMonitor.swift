@@ -123,6 +123,18 @@ final class ChromeGitMonitor {
     cwd.flatMap { RemoteAnchor.isAnchor($0) ? nil : $0 }
   }
 
+  nonisolated static func pullHelp(_ s: GitSyncSummary?) -> String {
+    guard let s, s.hasUpstream else { return "Pull · no upstream" }
+    return s.behind > 0 ? "Pull \(s.behind) commit\(s.behind == 1 ? "" : "s") (fast-forward)" : "Pull · up to date"
+  }
+
+  nonisolated static func pushHelp(_ s: GitSyncSummary?) -> String {
+    guard let s else { return "Push" }
+    if s.detached { return "Push · detached HEAD" }
+    if !s.hasUpstream { return "Publish \(s.branch)" }
+    return s.ahead > 0 ? "Push \(s.ahead) commit\(s.ahead == 1 ? "" : "s")" : "Push · up to date"
+  }
+
   /// Poll loop; run from `.task(id: cwd)` so it cancels when the selection changes.
   func watch(_ folder: String?) async {
     let cwd = Self.watchable(folder)

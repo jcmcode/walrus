@@ -126,11 +126,11 @@ extension AppModel {
     let ignored = statusIgnoredCaches(project.id, onlyWhenActive: true)
     let store = self.store
     let watermark = project.status?.activityWatermark ?? .distantPast
-    let latest = await Task.detached(priority: .utility) { () -> Date?? in
-      do { return .some(try Self.latestActivity(open, ignoring: ignored, store: store)) } catch { return nil }
+    let result = await Task.detached(priority: .utility) {
+      Result { try Self.latestActivity(open, ignoring: ignored, store: store) }
     }.value
     // An unknown mtime requires another scan when the interval elapses.
-    guard let latest else { return false }
+    guard case .success(let latest) = result else { return false }
     return latest.map { $0 <= watermark } ?? true
   }
 
@@ -258,13 +258,12 @@ extension AppModel {
   }
 
   func updateProjectStatus(_ projectID: UUID, _ change: (inout ProjectStatus) -> Void) {
-    guard let i = projects.firstIndex(where: { $0.id == projectID }) else { return }
-    var s = projects[i].status ?? ProjectStatus()
-    let before = s
-    change(&s)
-    guard s != before else { return }
-    projects[i].status = s
-    persist()
+    editSidebar(in: projectID) {
+      let before = $0.status ?? ProjectStatus()
+      var status = before
+      change(&status)
+      if status != before { $0.status = status }
+    }
   }
 
   /// Top-bar button / palette: show this project's status. A project that has never run shows
@@ -279,8 +278,7 @@ extension AppModel {
   /// Start a run now (manual, or from the schedule). Nothing happens when one is already
   /// running, Status is off (globally or for the project), or an update is preparing.
   func runStatus(_ projectID: UUID) {
-    guard let project = projects.first(where: { $0.id == projectID }), statusRuns[projectID] == nil,
-      isStatusOn(for: project), !statusUpdatePending
+    guard let project = project(projectID), statusRuns[projectID] == nil, isStatusOn(for: project), !statusUpdatePending
     else { return }
     let settings = statusSettings(for: project)
     guard let spec = statusAgentSpec(settings) else {
@@ -315,18 +313,19 @@ extension AppModel {
     }
     statusRuns[projectID]?.digestTask = read
     Task {
-      guard let result = await read.value, statusRuns[projectID]?.id == run.id,
-        let project = projects.first(where: { $0.id == projectID })
+      guard let result = await read.value, var current = statusRuns[projectID], current.id == run.id,
+        let project = self.project(projectID)
       else { return }
       let digest = result.digest
-      statusRuns[projectID]?.digestTask = nil
-      statusRuns[projectID]?.coverageKnown = result.coverageKnown
-      statusRuns[projectID]?.corruptCaches = result.corruptCaches
-      statusRuns[projectID]?.unreadableTranscripts = result.unreadable
-      statusRuns[projectID]?.latestActivity = result.latestActivity
-      statusRuns[projectID]?.refs = digest.refs
-      statusRuns[projectID]?.threadCount = digest.threadCount
-      statusRuns[projectID]?.eligibleCount = digest.eligibleCount
+      current.digestTask = nil
+      current.coverageKnown = result.coverageKnown
+      current.corruptCaches = result.corruptCaches
+      current.unreadableTranscripts = result.unreadable
+      current.latestActivity = result.latestActivity
+      current.refs = digest.refs
+      current.threadCount = digest.threadCount
+      current.eligibleCount = digest.eligibleCount
+      statusRuns[projectID] = current
       if digest.isEmpty && result.unreadable > 0 {
         if result.coverageKnown {
           statusCorruptCaches[projectID] = result.corruptCaches
@@ -367,7 +366,7 @@ extension AppModel {
       t.model = StatusAgentCheck.effectiveModel(settings.model, agent: spec.id)
       t.settings = settings.effort.map { ["effort": $0] }
     }
-    guard !threads.contains(where: { $0.id == t.id }), existingSession(t.id) == nil else {
+    guard threadInfo(for: t.id) == nil, existingSession(t.id) == nil else {
       return finishStatus(projectID, report: nil, error: "Couldn't allocate a unique Status thread.")
     }
     threads.append(t)
@@ -479,7 +478,7 @@ extension AppModel {
       statusActivityChecks.remove(projectID)
       // The switches, an update or a manual run may have changed while the stats ran.
       guard statusFeatureOn, !statusUpdatePending, statusRuns[projectID] == nil,
-        let project = projects.first(where: { $0.id == projectID }), isStatusOn(for: project)
+        let project = project(projectID), isStatusOn(for: project)
       else { return }
       let settings = statusSettings(for: project)
       // The stats describe the threads as they were. If one was archived or deleted, or the

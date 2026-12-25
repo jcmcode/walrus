@@ -79,11 +79,12 @@ package struct TokenImporter: Sendable {
     var found: [String: Log] = [:]
     func add(_ agent: String, _ folder: String, _ id: (URL) -> String?) {
       let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+      let keySet = Set(keys)
       let files = FileManager.default.enumerator(at: home.appendingPathComponent(folder), includingPropertiesForKeys: keys)
       while let url = files?.nextObject() as? URL {
-        guard let id = id(url), let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
+        guard let id = id(url), let v = try? url.resourceValues(forKeys: keySet), v.isRegularFile == true else { continue }
         var size = v.fileSize ?? 0, modified = v.contentModificationDate ?? .distantPast
-        if agent == "agy", let wal = try? URL(fileURLWithPath: url.path + "-wal").resourceValues(forKeys: Set(keys)) {
+        if agent == "agy", let wal = try? URL(fileURLWithPath: url.path + "-wal").resourceValues(forKeys: keySet) {
           size += wal.fileSize ?? 0
           modified = max(modified, wal.contentModificationDate ?? modified)
         }

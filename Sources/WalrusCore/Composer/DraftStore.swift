@@ -1,17 +1,13 @@
 import Foundation
 
-/// Unsent composer text, kept in `drafts.json` beside `state.json` so a half-written
-/// prompt survives a quit, a crash and the relaunch after an update.
+/// Unsent composer text, kept in `drafts.json` beside `state.json` so a half-written prompt
+/// survives a quit, a crash and the relaunch after an update. Its own file, since a draft
+/// changes on every keystroke; writes are debounced and off the caller's thread.
 ///
-/// It is its own file rather than a field of `state.json`: a draft changes on every
-/// keystroke, and rewriting the whole thread index that often would be wasteful. Writes
-/// are debounced and happen off the caller's thread. A thread's attachment tray is kept
-/// beside its text, as descriptors of files that live elsewhere (the user's own files, or
-/// copies staged under `Paths.attachmentsDir`). One whose file can't be found is kept (its
-/// volume may come back) and shown as unavailable until the user removes it.
-///
-/// It also holds the outbox: prompts the composer handed to a session host that has not yet
-/// said it queued them (see `addSubmission`).
+/// A thread's attachment tray is kept beside its text, as descriptors of files that live
+/// elsewhere. One whose file can't be found is kept (its volume may come back) and shown as
+/// unavailable. The outbox holds prompts handed to a session host that has not yet said it
+/// queued them (`addSubmission`).
 package final class DraftStore: @unchecked Sendable {
   /// A draft longer than this is saved truncated: a pasted log should not make every
   /// later keystroke rewrite megabytes.
@@ -97,11 +93,8 @@ package final class DraftStore: @unchecked Sendable {
   /// What was last handed to `save`, written or not (nil before the first save).
   package var latest: [UUID: String]? { lock.withLock { submitted } }
 
-  /// The saved drafts of threads that still exist. Anything unreadable is an empty store.
-  ///
-  /// Pass nil when the thread index itself could not be read: nothing is pruned then,
-  /// since "no threads" would otherwise drop every draft and the next save would write
-  /// that over the file.
+  /// The saved drafts of threads that still exist. Pass nil when the thread index itself could
+  /// not be read: "no threads" would drop every draft and the next save would write that.
   package func load(keeping threads: Set<UUID>?) -> [UUID: String] {
     guard let url else { return [:] }
     guard let data = Self.readable(url, limit: fileLimit) else { return [:] }
@@ -110,11 +103,9 @@ package final class DraftStore: @unchecked Sendable {
     return drafts.filter { threads.contains($0.key) }
   }
 
-  /// The saved attachment trays of threads that still exist (all of them for a nil
-  /// `threads`, as for `load`). An attachment whose file is missing is kept: it may be on a
-  /// volume that isn't mounted yet. The composer shows it as unavailable (`isAvailable`)
-  /// and won't send it. Outbox entries of deleted threads go too. What this returns is what
-  /// the next write keeps.
+  /// The saved attachment trays of threads that still exist (all of them for nil, as for
+  /// `load`), missing files included. Outbox entries of deleted threads go too. What this
+  /// returns is what the next write keeps.
   package func loadAttachments(keeping threads: Set<UUID>?) -> [UUID: [Attachment]] {
     lock.withLock {
       var next = loaded()
@@ -130,32 +121,29 @@ package final class DraftStore: @unchecked Sendable {
   /// main thread; the app asks `probeAvailable`.
   package static func isAvailable(_ attachment: Attachment) -> Bool { isRegularFile(attachment.path) }
 
-  /// Whether each attachment's file is there, checked off the caller's thread. Nil when the
-  /// answer didn't come within `timeout` or the calling task was cancelled: it returns
-  /// then at once and the check is left to finish on its own. A path already being checked
-  /// isn't checked twice; the caller shares that check's answer, so a stalled mount ties up
-  /// one thread per path, not one per redraw or retry.
+  /// Whether each attachment's file is there, checked off the caller's thread. Nil at once when
+  /// the answer didn't come within `timeout` or the calling task was cancelled; the check is
+  /// left to finish. A path already being checked shares that check's answer, so a stalled
+  /// mount ties up one thread per path, not one per redraw or retry.
   package static func probeAvailable(
     _ attachments: [Attachment], timeout: Duration = .seconds(3)
   ) async -> [Bool]? {
     let paths = attachments.map(\.path)
     guard !paths.isEmpty else { return [] }
-    let once = ProbeAnswer()
+    let answer = OneShot<[Bool]?>()
     let results = ProbeResults(count: paths.count)
     return await withTaskCancellationHandler {
-      await withCheckedContinuation { (done: CheckedContinuation<[Bool]?, Never>) in
-        once.install(done)
-        for (i, path) in paths.enumerated() {
-          probes.check(path) { found in
-            if let all = results.set(i, found) { once.resume(all) }
-          }
+      for (i, path) in paths.enumerated() {
+        probes.check(path) { found in
+          if let all = results.set(i, found) { answer.resolve(all) }
         }
-        let c = timeout.components
-        let nanos = c.seconds * 1_000_000_000 + c.attoseconds / 1_000_000_000
-        DispatchQueue.global().asyncAfter(deadline: .now() + .nanoseconds(Int(nanos))) { once.resume(nil) }
       }
+      let c = timeout.components
+      let nanos = c.seconds * 1_000_000_000 + c.attoseconds / 1_000_000_000
+      DispatchQueue.global().asyncAfter(deadline: .now() + .nanoseconds(Int(nanos))) { answer.resolve(nil) }
+      return await answer.value
     } onCancel: {
-      once.resume(nil)
+      answer.resolve(nil)
     }
   }
 
@@ -202,38 +190,6 @@ package final class DraftStore: @unchecked Sendable {
         left -= 1
         return left == 0 ? values.map { $0 ?? false } : nil
       }
-    }
-  }
-
-  /// Resumes its continuation exactly once, whichever answer comes first; one that comes
-  /// before the continuation is installed (a cancelled task) is kept for it.
-  private final class ProbeAnswer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<[Bool]?, Never>?
-    private var answer: [Bool]??
-    private var finished = false
-
-    func install(_ c: CheckedContinuation<[Bool]?, Never>) {
-      let early: [Bool]?? = lock.withLock {
-        if let answer { finished = true; return answer }
-        continuation = c
-        return nil
-      }
-      if let early { c.resume(returning: early) }
-    }
-
-    func resume(_ value: [Bool]?) {
-      let c: CheckedContinuation<[Bool]?, Never>? = lock.withLock {
-        guard !finished, answer == nil else { return nil }
-        guard let continuation else {
-          answer = .some(value)
-          return nil
-        }
-        finished = true
-        self.continuation = nil
-        return continuation
-      }
-      c?.resume(returning: value)
     }
   }
 
@@ -315,18 +271,15 @@ package final class DraftStore: @unchecked Sendable {
     }
   }
 
-  /// Record that `thread`'s draft in `drafts` (and its tray, `tray`) now holds the
-  /// returned prompts `ids`, and write all of it to the one file before returning. Call it before the new draft is shown
-  /// or handed to `save`, so no write can carry the text without the ids.
+  /// Record that `thread`'s draft in `drafts` (and its tray, `tray`) now holds the returned
+  /// prompts `ids`, and write all of it to the one file before returning. Call it before the new
+  /// draft is shown or handed to `save`, so no write can carry the text without the ids.
   ///
-  /// True when the file now holds that draft whole, with every id: a crash then finds
-  /// both (a repeat from the host is skipped). False when the write failed or would not
-  /// keep the whole text. The ids are still remembered for this run and go out with the
-  /// next write that succeeds, but they must not be acknowledged yet.
+  /// False when the write failed or would not keep the whole text. The ids then still go out with
+  /// the next write that succeeds, but must not be acknowledged yet.
   ///
-  /// An id still in the outbox is a submission this window puts back itself (the host never
-  /// said it queued it): it leaves the outbox and is remembered as `restored` instead of as
-  /// a receipt, since no host will confirm it but one may still return it.
+  /// An id still in the outbox is a submission this window puts back itself: it is remembered as
+  /// `restored` instead of as a receipt, since no host will confirm it but one may still return it.
   @discardableResult
   package func takeReturns(_ ids: [String], thread: UUID, into drafts: [UUID: String],
     tray: [Attachment]? = nil) -> Bool {
@@ -358,11 +311,10 @@ package final class DraftStore: @unchecked Sendable {
 
   // MARK: Outbox
 
-  /// Record `submission` before the composer lets go of it, together with `drafts` (the
-  /// drafts with that thread's composer already cleared) and its thread's tray emptied,
-  /// and write all of it before returning. A crash from here on finds the prompt in the
-  /// outbox, and never in both the outbox and the draft. False, with nothing recorded,
-  /// when the write failed or would not fit: the caller then sends without an outbox.
+  /// Record `submission` before the composer lets go of it, with `drafts` (that thread's composer
+  /// already cleared) and its tray emptied, and write all of it before returning: a crash finds
+  /// the prompt in the outbox, and never in both the outbox and the draft. False, with nothing
+  /// recorded, when the write failed or would not fit: the caller then sends without an outbox.
   package func addSubmission(_ submission: Submission, clearing drafts: [UUID: String]) -> Bool {
     // The outbox, the cleared draft and the emptied tray are published in one step: a
     // debounced write due meanwhile must never carry the entry beside the typed text.
@@ -464,10 +416,8 @@ package final class DraftStore: @unchecked Sendable {
     write(drafts, extras, checking: nil)
   }
 
-  /// On `queue`. Whether the file was written and, for `checking`, holds that thread's
-  /// draft and tray whole with every one of the ids, read back the way `load` reads it.
-  /// What is written always fits every limit `load` applies (`fileContents`), even when
-  /// the check fails: the other drafts still go out.
+  /// On `queue`. Whether the file was written and, for `checking`, holds that thread's draft and
+  /// tray whole with every one of the ids. The other drafts go out even when that check fails.
   @discardableResult
   private func write(_ drafts: [UUID: String], _ extras: Extras, checking: (thread: UUID, ids: [String])? = nil) -> Bool {
     guard let url else { return true }
@@ -499,13 +449,12 @@ package final class DraftStore: @unchecked Sendable {
     return whole
   }
 
-  /// The file for `drafts` and `extras`, and the receipts it holds. It fits `limit` and
-  /// every other limit `load` applies, so nothing written is thrown away on load. Drafts
-  /// and trays holding returned prompts (`Extras.protected`) are written whole, ahead of
-  /// the count limits; to fit the size limit, other drafts and trays go first, largest
-  /// first. Only if returned prompts alone are too large does the largest of those threads
-  /// lose its protection: its draft is then cut like any other and its receipts left out,
-  /// so it is never acknowledged (the session host keeps the text).
+  /// The file for `drafts` and `extras`, and the receipts it holds. It fits every limit `load`
+  /// applies, so nothing written is thrown away on load. Drafts and trays holding returned
+  /// prompts (`Extras.protected`) are written whole; to fit the size limit the others go first,
+  /// largest first. Only if returned prompts alone are too large does the largest of those
+  /// threads lose its protection: its draft is cut and its receipts left out, so it is never
+  /// acknowledged and the session host keeps the text.
   private static func fileContents(_ drafts: [UUID: String], _ extras: Extras, limit: Int) -> (data: Data, receipts: Set<String>) {
     var drafts = drafts, trays = extras.trays
     var protected = extras.protected
@@ -518,15 +467,17 @@ package final class DraftStore: @unchecked Sendable {
       protected.remove(biggest)
       receipts.removeAll { extras.returnedThreads[$0] == biggest }
     }
-    while true {
-      let data = encode(drafts, returned: receipts, uncapped: protected, trays: trays,
+    func contents(_ drafts: [UUID: String], _ trays: [UUID: [Attachment]]) -> Data {
+      encode(drafts, returned: receipts, uncapped: protected, trays: trays,
         returnedThreads: extras.returnedThreads, outbox: extras.outbox, restored: extras.restored)
+    }
+    while true {
+      let data = contents(drafts, trays)
       guard data.count > limit else { return (data, Set(receipts)) }
       // Returned prompts alone too large: no other draft is shed for nothing.
       let ownDrafts = drafts.filter { protected.contains($0.key) }, ownTrays = trays.filter { protected.contains($0.key) }
       if !protected.isEmpty, ownDrafts.count < drafts.count || ownTrays.count < trays.count,
-        encode(ownDrafts, returned: receipts, uncapped: protected, trays: ownTrays,
-          returnedThreads: extras.returnedThreads, outbox: extras.outbox, restored: extras.restored).count > limit {
+        contents(ownDrafts, ownTrays).count > limit {
         demoteLargest()
         continue
       }
@@ -646,8 +597,7 @@ package final class DraftStore: @unchecked Sendable {
   /// the trays of `whole` threads (holding returned prompts) come first and are never cut.
   private static func boundedTrays(_ trays: [UUID: [Attachment]], whole: Set<UUID> = []) -> [UUID: [Attachment]] {
     var out: [UUID: [Attachment]] = [:]
-    let ids = trays.keys.sorted { (whole.contains($0) ? 0 : 1, $0.uuidString) < (whole.contains($1) ? 0 : 1, $1.uuidString) }
-    for id in ids {
+    for id in sorted(trays.keys, first: whole) {
       guard out.count < maxDrafts else { break }
       guard let tray = trays[id], !tray.isEmpty else { continue }
       out[id] = whole.contains(id) ? tray : Array(tray.prefix(maxTrayAttachments))
@@ -694,15 +644,16 @@ package final class DraftStore: @unchecked Sendable {
   package static func bounded(_ drafts: [UUID: String], uncapped: Set<UUID> = []) -> [UUID: String] {
     var out: [UUID: String] = [:]
     // Sorted so the limit keeps the same drafts on every save.
-    let ids = drafts.count > maxDrafts
-      ? drafts.keys.sorted { (uncapped.contains($0) ? 0 : 1, $0.uuidString) < (uncapped.contains($1) ? 0 : 1, $1.uuidString) }
-      : Array(drafts.keys)
-    for id in ids {
+    for id in drafts.count > maxDrafts ? sorted(drafts.keys, first: uncapped) : Array(drafts.keys) {
       guard out.count < maxDrafts else { break }
       guard let text = drafts[id], !text.isEmpty else { continue }
       out[id] = uncapped.contains(id) ? text : truncated(text)
     }
     return out
+  }
+
+  private static func sorted(_ ids: some Sequence<UUID>, first: Set<UUID>) -> [UUID] {
+    ids.sorted { (first.contains($0) ? 0 : 1, $0.uuidString) < (first.contains($1) ? 0 : 1, $1.uuidString) }
   }
 
   private static func truncated(_ text: String) -> String {

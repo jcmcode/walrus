@@ -36,10 +36,9 @@ struct CodeMapDetails: View {
     let s = model.shown.summary
     let place = model.trail.last ?? .root
     func count(_ n: Int, _ one: String) -> String { "\(n.formatted()) \(one)\(n == 1 ? "" : "s")" }
-    var isFile = false
-    switch place {
-    case .file, .part: isFile = true
-    default: break
+    let isFile = switch place {
+    case .file, .part: true
+    default: false
     }
     return Group {
       VStack(alignment: .leading, spacing: 5) {
@@ -132,7 +131,7 @@ struct CodeMapDetails: View {
           let isOpen = opened.contains(reason)
           CodeMapRow(
             icon: there.kind, word: there.word, title: there.title, detail: edge.weight == 1 ? "1 place" : "\(edge.weight) places", disclosed: isOpen
-          ) { if isOpen { opened.remove(reason) } else { opened.insert(reason) } }
+          ) { opened.formSymmetricDifference([reason]) }
           if isOpen { reasons(edge) }
         }
       }

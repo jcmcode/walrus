@@ -62,6 +62,9 @@ public struct RPCError: Error, Hashable, Sendable, CustomStringConvertible {
   public static let methodNotFound = -32601
   public static let invalidParams = -32602
   public static let internalError = -32603
+
+  static func invalid(_ message: String) -> RPCError { RPCError(code: invalidParams, message: message) }
+  static func failed(_ message: String) -> RPCError { RPCError(code: internalError, message: message) }
 }
 
 /// The text an agent (or the user) should read for `error`. For a Swift error that isn't a
@@ -186,6 +189,36 @@ public struct RingBuffer<Element>: Sendable where Element: Sendable {
     } else {
       storage[oldest] = e
       oldest = (oldest + 1) % capacity
+    }
+  }
+}
+
+/// An answer that arrives once, for one waiter. The first `resolve` wins, and one that comes
+/// before the waiter does is kept for it.
+final class OneShot<Value: Sendable>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var answer: Value?
+  private var waiter: CheckedContinuation<Value, Never>?
+
+  func resolve(_ value: Value) {
+    let waiting = lock.withLock { () -> CheckedContinuation<Value, Never>? in
+      guard answer == nil else { return nil }
+      answer = value
+      defer { waiter = nil }
+      return waiter
+    }
+    waiting?.resume(returning: value)
+  }
+
+  var value: Value {
+    get async {
+      await withCheckedContinuation { next in
+        let ready = lock.withLock { () -> Value? in
+          if answer == nil { waiter = next }
+          return answer
+        }
+        if let ready { next.resume(returning: ready) }
+      }
     }
   }
 }

@@ -129,8 +129,8 @@ struct CodeEditorPane: View {
   }
 
   @ViewBuilder private var problemCount: some View {
-    let errors = doc.problems.filter { $0.severity == .error }.count
-    let warnings = doc.problems.filter { $0.severity == .warning }.count
+    let errors = doc.problems.count { $0.severity == .error }
+    let warnings = doc.problems.count { $0.severity == .warning }
     if errors + warnings > 0 {
       Button { host.nextProblem() } label: {
         HStack(spacing: 6) {

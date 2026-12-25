@@ -1,6 +1,31 @@
 import SwiftUI
 import WalrusCore
 
+extension AppModel {
+  /// Runs a branch/commit menu action from the full graph or Source Control's compact graph.
+  func performGitGraphAction(_ action: GitGraphAction, project: Project, cwd: String) {
+    switch action.kind {
+    case .review(let operation):
+      reviewGitOperation(operation, project: project.id, cwd: cwd)
+    case .goTo(let path):
+      // Keep the project's spelling of its folder (/tmp and /private/tmp are the same one).
+      let isProject = Git.canonicalPath(project.path) == Git.canonicalPath(path)
+      openGitGraph(project, cwd: isProject ? project.path : path)
+    case .removeWorktree(let path):
+      // A chat's own worktree is taken down by the same dialog the sidebar uses.
+      let owner = threads.first {
+        $0.isWorktree && Git.canonicalPath($0.effectiveWorktreePath) == Git.canonicalPath(path)
+          && worktreeRelease(for: $0) != nil
+      }
+      if let owner {
+        worktreeRemovalRequest = owner.id
+      } else {
+        reviewGitOperation(.removeWorktree(path: path), project: project.id, cwd: cwd)
+      }
+    }
+  }
+}
+
 /// A branch in the inspector: where it stands, where it is open and what can be done with it.
 struct GitBranchSection: View {
   let branch: GitBranchSummary

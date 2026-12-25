@@ -27,7 +27,7 @@ extension AppModel {
 
   /// `SubagentHost`: what a subagent's new worktree in this project gets.
   func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)? {
-    guard !Snapshots.isIsolatedRun, let project = projects.first(where: { $0.id == id }), !project.isRemote,
+    guard !Snapshots.isIsolatedRun, let project = project(id), !project.isRemote,
       let setup = project.worktreeSetup, !setup.isEmpty
     else { return nil }
     return (setup, project.path)
@@ -99,23 +99,25 @@ extension AppModel {
           + "If you trust the changes, copy the files and run the command yourself.",
         threadID: ownerID, agent: child.agent, sessionID: source))
     } else if let lines = notice.lines, !lines.isEmpty {
-      let body = lines.prefix(4).joined(separator: "\n") + (lines.count > 4 ? "\n… and \(lines.count - 4) more" : "")
       postNotification(AppNotification(
-        kind: notice.isFailure ? .error : .finished, title: title, body: body,
+        kind: notice.isFailure ? .error : .finished, title: title, body: Self.firstLines(lines),
         threadID: ownerID, agent: child.agent, sessionID: source))
     }
   }
 
+  private static func firstLines(_ lines: [String]) -> String {
+    lines.prefix(4).joined(separator: "\n") + (lines.count > 4 ? "\n… and \(lines.count - 4) more" : "")
+  }
+
   private func worktreeSetupTitle(_ thread: ThreadInfo) -> String {
-    "Worktree setup · \(projects.first { $0.id == thread.projectID }?.name ?? thread.title)"
+    "Worktree setup · \(project(for: thread)?.name ?? thread.title)"
   }
 
   private func worktreeSetupReported(_ title: String, _ update: WorktreeSetupRuns.Update, thread: UUID) {
     // The thread may be gone by the time a long command fails.
     guard threadInfo(for: thread) != nil else { return }
-    let lines = update.lines
-    let body = lines.prefix(4).joined(separator: "\n") + (lines.count > 4 ? "\n… and \(lines.count - 4) more" : "")
-    postNotification(AppNotification(kind: update.isFailure ? .error : .finished, title: title, body: body, threadID: thread))
+    postNotification(AppNotification(
+      kind: update.isFailure ? .error : .finished, title: title, body: Self.firstLines(update.lines), threadID: thread))
   }
 
   // MARK: Withholding setup from fork code
@@ -130,19 +132,17 @@ extension AppModel {
     case derived
   }
 
-  /// A worktree for a pull request from a fork holds code its contributor wrote. Setup there
-  /// would copy the user's local files (`.env`) next to that code and then run it (`make deps`
-  /// runs the fork's Makefile) in the user's shell, outside any agent's permission prompts.
-  /// Call this before the thread is created: it takes the checkout's claim so nothing runs,
-  /// and is true when a setup was actually held back. Then pass that to `withholdWorktreeSetup(from:)`.
+  /// Setup in a fork's pull request would copy the user's local files (`.env`) next to code its
+  /// contributor wrote and then run it in the user's shell, outside any agent's permission
+  /// prompts. Call this before the thread is created: it takes the checkout's claim so nothing
+  /// runs, and is true when a setup was held back. Pass that to `withholdWorktreeSetup(from:)`.
   func claimWithheldWorktree(_ token: FreshWorktrees.Token?, at path: String, in project: Project) -> Bool {
     FreshWorktrees.claim(token, at: path) && worktreeSetup(forProject: project.id) != nil
   }
 
   /// True when `thread`, or a thread it descends from, had setup withheld.
   func isWorktreeSetupWithheld(_ thread: ThreadInfo) -> Bool {
-    guard let setup = projects.first(where: { $0.id == thread.projectID })?.worktreeSetup else { return false }
-    return setup.isWithheld(for: thread) { id in threads.first { $0.id == id } }
+    project(for: thread)?.worktreeSetup?.isWithheld(for: thread) { threadInfo(for: $0) } ?? false
   }
 
   /// A fork can be open under a second project or from a subdirectory, and its
@@ -163,7 +163,7 @@ extension AppModel {
   func withholdWorktreeSetup(from thread: ThreadInfo, skipped: Bool, why: WorktreeSetupWithheld) {
     if let i = projects.firstIndex(where: { $0.id == thread.projectID }) {
       var setup = projects[i].worktreeSetup ?? WorktreeSetup()
-      setup.withhold(thread.id) { id in self.threads.contains { $0.id == id } }
+      setup.withhold(thread.id) { threadInfo(for: $0) != nil }
       storeWorktreeSetup(setup, at: i)
     }
     if skipped { postWorktreeSetupSkipped(thread, why: why) }
@@ -185,29 +185,15 @@ extension AppModel {
 
   // MARK: Sending pane contents to the composer
 
-  /// Put a block into the thread's composer, after whatever the user has typed. Never sends.
-  /// `insertIntoComposer` separates it from the existing text and reaches a thread whose
-  /// composer isn't on screen.
-  func insertSnippet(_ text: String, thread: UUID) {
-    insertIntoComposer(text, thread: thread)
-    focusComposer(thread)
-  }
-
   /// The chat "Insert Terminal Output" writes to from the palette: the selected thread, or the
   /// chat the selected terminal belongs to (a terminal opened beside it with ⌘T).
   /// A chat on a device has no terminals here.
   var terminalOutputTarget: ThreadInfo? { chromeThread.flatMap { isRemote($0) ? nil : $0 } }
 
-  /// Which of `thread`'s terminals "Insert Terminal Output" reads. A chat has two kinds: the
-  /// terminals opened beside it (⌘T, companion panes) and its tabs in the terminal panel (⌘J).
-  /// The one the user is in wins, then the panel while it shows this chat's, then a terminal on
-  /// screen beside the chat, and last the panel's tab even when closed (a new worktree's setup
-  /// command runs there).
+  /// Which of `thread`'s terminals "Insert Terminal Output" reads: the one the user is in, then
+  /// the panel while it shows this chat's, then a terminal on screen beside the chat, and last
+  /// the panel's tab even when closed (a new worktree's setup command runs there).
   func terminalOutputSource(for thread: ThreadInfo) -> (session: String, title: String) {
-    func companion(_ id: UUID) -> (session: String, title: String) {
-      let title = ScratchStore.shared.title(id)
-      return (ScratchWindows.sessionName(id), title.isEmpty ? "Terminal" : title)
-    }
     // Only terminals on screen, by the rules of `WorkspaceLayout.watchedPane`: not behind
     // another zoomed pane, nor under the markdown panel. That holds for the one in focus
     // too: the keyboard can stay on a pane the user can no longer see.
@@ -223,10 +209,15 @@ extension AppModel {
     // The chat's own terminal stays the active pane while the user types in the panel.
     if inPanel, TerminalCache.shared.lastFocused == tab.sessionName { return (tab.sessionName, tab.displayTitle) }
     if spaces.active == thread.projectID, let active = workspace.active, shown.contains(active) {
-      return companion(active)
+      return paneOutputSource(active)
     }
-    if !inPanel, let beside = shown.last { return companion(beside) }
+    if !inPanel, let beside = shown.last { return paneOutputSource(beside) }
     return (tab.sessionName, tab.displayTitle)
+  }
+
+  private func paneOutputSource(_ pane: UUID) -> (session: String, title: String) {
+    let title = ScratchStore.shared.title(pane)
+    return (ScratchWindows.sessionName(pane), title.isEmpty ? "Terminal" : title)
   }
 
   /// Put the recent output of one of the thread's terminals (`terminalOutputSource`) into its
@@ -243,9 +234,8 @@ extension AppModel {
     guard let owner = ScratchStore.shared.entry(pane)?.ownerThread, threadInfo(for: owner) != nil else {
       return NSSound.beep()
     }
-    let title = ScratchStore.shared.title(pane)
-    insertTerminalOutput(
-      session: ScratchWindows.sessionName(pane), title: title.isEmpty ? "Terminal" : title, into: owner)
+    let source = paneOutputSource(pane)
+    insertTerminalOutput(session: source.session, title: source.title, into: owner)
   }
 
   /// The chat is brought into view, so the draft is seen. `question` goes under the output.
@@ -257,7 +247,7 @@ extension AppModel {
       // Nothing to send: the terminal was never opened, or it is empty.
       guard let text else { return NSSound.beep() }
       if codeHidesPanes || !workspace.threadIDs.contains(thread) { selection = thread }
-      insertSnippet(text + (question ?? ""), thread: thread)
+      insertIntoComposer(text + (question ?? ""), thread: thread)
     }
   }
 
@@ -267,7 +257,7 @@ extension AppModel {
     page.flushLog()
     guard let text = ComposerSnippet.browserLog(page.logBook.lines(filter), filter: filter, url: page.url?.absoluteString)
     else { return }
-    insertSnippet(text, thread: page.thread.id)
+    insertIntoComposer(text, thread: page.thread.id)
   }
 
   /// Put a reference to the element the user clicked, and a picture of it, into the page's
@@ -279,7 +269,7 @@ extension AppModel {
       if let file = picked.screenshot {
         attach(await Task.detached(priority: .userInitiated) { AttachmentStaging.attachments(for: [file]) }.value, to: thread)
       }
-      insertSnippet(ComposerSnippet.element(picked.element), thread: thread)
+      insertIntoComposer(ComposerSnippet.element(picked.element), thread: thread)
     }
   }
 

@@ -106,8 +106,8 @@ public enum MascotGlyphs {
 
   /// Number of element tags in a sheet's glyphs, for the tests to compare against what parsed.
   package static func elementTagCount(_ sheet: String) -> Int {
-    matches(Pattern.glyphBody, in: sheet).reduce(0) {
-      $0 + matches(Pattern.elementStart, in: $1[1]).count
+    matches(Pattern.glyphTag, in: sheet).reduce(0) {
+      $0 + matches(Pattern.elementStart, in: $1[2]).count
     }
   }
 
@@ -130,7 +130,6 @@ public enum MascotGlyphs {
     static let rule = compile(#"\.([\w-]+)\s*\{([^}]*)\}"#)
     static let glyphTag = compile(#"<glyph\s+([^>]*)>(.*?)</glyph>"#)
     static let element = compile(#"<(path|circle|ellipse|rect)\s+([^>]*?)/>"#)
-    static let glyphBody = compile(#"<glyph\s+[^>]*>(.*?)</glyph>"#)
     static let elementStart = compile(#"<(path|circle|ellipse|rect)\s"#)
     static let attribute = compile(#"([\w-]+)="([^"]*)""#)
 

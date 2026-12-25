@@ -83,13 +83,11 @@ struct SessionChange: Codable {
   }
 }
 
-/// What a mirror already shows of its transcript, sent with its connect. When the host has to
-/// create the session for it, it loads the same cached file the GUI decoded; if the result is
-/// identical, the first delivery leaves the rows out instead of packing, base64-ing and
-/// reconciling every one of them on the main actor. Anything short of every field of every
-/// row can accept a different transcript (an earlier tool row that finished in the file but
-/// not on screen), so it is a digest of the whole encoding. `Hasher` is seeded per process,
-/// so it is SHA-256 over sorted-key JSON, which both processes produce identically.
+/// What a mirror already shows of its transcript, sent with its connect. The host loads the
+/// same cached file the GUI decoded; if the result is identical, the first delivery leaves the
+/// rows out instead of packing and reconciling every one of them on the main actor. Comparing
+/// less than every field of every row can accept a different transcript, so it is a digest of
+/// the whole encoding: SHA-256 over sorted-key JSON, since `Hasher` is seeded per process.
 /// Hosts that predate it ignore the field; a cache without a digest resends every row.
 package struct TranscriptFingerprint: Codable, Equatable, Sendable {
   package var count: Int
@@ -180,7 +178,7 @@ extension JSON {
 
   func unpack<T: Decodable>(_ type: T.Type) throws -> T {
     guard let string, let data = Data(base64Encoded: string) else {
-      throw RPCError(code: RPCError.invalidParams, message: "Invalid session host packet")
+      throw RPCError.invalid("Invalid session host packet")
     }
     return try JSONDecoder().decode(type, from: data)
   }
@@ -283,13 +281,9 @@ final class HostedThreadSession: ThreadSession {
     }
   }
 
-  /// Controls go out in order behind the client's queue; the host's reply updates this
-  /// mirror when it arrives instead of holding the main actor until it does.
-  /// Until the host has delivered this session (`hostHasSession`), any action can be the one
-  /// that creates it there, so each carries the rows for a fingerprint. The array is
-  /// copy-on-write: capturing it here costs nothing, and the digest is computed on the
-  /// control queue.
-  /// `failed` may say what the failure means for the control (the error shown otherwise).
+  /// Controls go out in order behind the client's queue; the host's reply updates this mirror
+  /// when it arrives instead of holding the main actor until it does. `failed` may say what the
+  /// failure means for the control (the error shown otherwise).
   private func perform(_ action: SessionAction, params: [String: JSON] = [:],
     prepare: @escaping @MainActor () -> Void = {},
     applied: @escaping @MainActor (SessionDelivery) -> Void = { _ in },
@@ -341,17 +335,15 @@ final class HostedThreadSession: ThreadSession {
     send(text, attachments, named: namesSubmissions ? submission : nil)
   }
 
-  /// The composer has already let go of the prompt, so it is held here until the host
-  /// takes it. One the host never got (or refused) goes back to the composer like any
-  /// unsent prompt. One whose fate is unknown (written, then the link dropped) goes back
-  /// too, but saying so: it may also be in the transcript once the host is back, and
-  /// whether to send it again is the user's call. Nothing here resends it.
+  /// The composer has already let go of the prompt, so it is held here until the host takes it.
+  /// One the host never got (or refused) goes back to the composer like any unsent prompt. So
+  /// does one whose fate is unknown (written, then the link dropped), but saying so: it may also
+  /// be in the transcript once the host is back. Nothing here resends it.
   ///
-  /// With `submission`, the window's outbox is in on it. The host names the bubble after it,
-  /// so the prompt goes back to the composer under that id whatever happens: here when the
-  /// host never got it or its reply was lost, and from the host if it queued it and later
-  /// hands it back. Whichever comes second is skipped (`DraftStore.hasTakenReturn`), so the
-  /// draft holds it once. A reply that lists it is the host's word that it is queued.
+  /// With `submission`, the host names the bubble after it, so the prompt goes back to the
+  /// composer under that id whether it comes from here or later from the host. Whichever comes
+  /// second is skipped (`DraftStore.hasTakenReturn`). A reply that lists it is the host's word
+  /// that it is queued.
   private func send(_ text: String, _ attachments: [Attachment], named submission: String?) {
     if returnIfChangingCheckout(text, attachments, id: submission) { return }
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else {
@@ -370,6 +362,7 @@ final class HostedThreadSession: ThreadSession {
         onSubmissionAccepted?(thread, submission)
       } else if submission != nil {
         // Answered without queueing it (a Terminal UI thread says so in its transcript).
+        // A named prompt is back before its notice shows; an unnamed one the other way round.
         onPromptsReturned?(thread, back)
         if let reason = batch.submissionRefusal { submissionNotice = reason }
       } else if let reason = batch.submissionRefusal {
@@ -435,11 +428,9 @@ final class HostedThreadSession: ThreadSession {
   override func switchAgent(to newSpec: AgentSpec) -> Bool {
     switchAgent(to: newSpec, thenModel: nil)
   }
-  /// The model goes only after the host has applied the switch (the delivery is applied
-  /// before `applied` runs, so `thread.agent` is the new one by then). Sent behind it on
-  /// the same queue instead, it would still run if the host refused the switch, on the old
-  /// agent. A file check still running for a prompt would send it to the new agent; it
-  /// stops here, as the in-process switch's shutdown stops it.
+  /// The model goes only after the host has applied the switch: sent behind it on the same queue,
+  /// it would still run on the old agent if the host refused. A file check still running for a
+  /// prompt would send it to the new agent, so it stops here.
   @discardableResult
   override func switchAgent(to newSpec: AgentSpec, thenModel model: String?) -> Bool {
     guard canSwitchAgent, newSpec.id != thread.agent else { return false }

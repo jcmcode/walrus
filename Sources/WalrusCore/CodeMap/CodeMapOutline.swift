@@ -77,14 +77,17 @@ package struct CodeMapOutline: Sendable {
     }
   }
 
+  private static let markPrefixes = ["// MARK:", "//MARK:", "// #region", "//#region", "#pragma mark", "#region"]
+  private static let markTrim = CharacterSet(charactersIn: " -\t\r")
+
   static func marks(_ text: String) -> [Mark] {
     var out: [Mark] = []
     for (n, raw) in text.utf8.split(separator: 10, omittingEmptySubsequences: false).enumerated() {
       // Nearly every line stops here, before it is made a string.
       guard let first = raw.first(where: { $0 != 32 && $0 != 9 }), first == 47 || first == 35, raw.count < 200 else { continue }
       var line = String(decoding: raw, as: UTF8.self).trimmingCharacters(in: .whitespaces)
-      guard let start = ["// MARK:", "//MARK:", "// #region", "//#region", "#pragma mark", "#region"].first(where: line.hasPrefix) else { continue }
-      line = line.dropFirst(start.count).trimmingCharacters(in: CharacterSet(charactersIn: " -\t\r"))
+      guard let start = markPrefixes.first(where: line.hasPrefix) else { continue }
+      line = line.dropFirst(start.count).trimmingCharacters(in: markTrim)
       if !line.isEmpty { out.append(Mark(line: n + 1, name: line)) }
     }
     return out
@@ -151,10 +154,7 @@ package struct CodeMapOutline: Sendable {
         }
       }
       var names: [String: Int] = [:]
-      func unique(_ name: String) -> String {
-        names[name, default: 0] += 1
-        return names[name]! == 1 ? name : "\(name) (\(names[name]!))"
-      }
+      func unique(_ name: String) -> String { Self.uniqueName(name, in: &names) }
       func content(_ item: (n: Int, inside: [Int]), _ path: [String], _ unique: (String) -> String) -> Content {
         guard !item.inside.isEmpty else { return .symbol(item.n) }
         let name = title(item.n), here = path + [unique(name)]
@@ -187,14 +187,17 @@ package struct CodeMapOutline: Sendable {
         guard !inside.isEmpty else { continue }
         let name = mark.name, here = path + [unique(name)]
         var inner: [String: Int] = [:]
-        func uniqueInside(_ name: String) -> String {
-          inner[name, default: 0] += 1
-          return inner[name]! == 1 ? name : "\(name) (\(inner[name]!))"
-        }
+        func uniqueInside(_ name: String) -> String { Self.uniqueName(name, in: &inner) }
         let parts = inside.map { content($0, here, uniqueInside) }
         out.append(.part(Part(kind: .section, name: name, path: here, symbols: parts.flatMap(\.symbols), contents: clustered(parts, path: here, uniqueInside))))
       }
       return out
+    }
+
+    private static func uniqueName(_ name: String, in counts: inout [String: Int]) -> String {
+      let n = counts[name, default: 0] + 1
+      counts[name] = n
+      return n == 1 ? name : "\(name) (\(n))"
     }
 
     /// `AppModel: SubagentHost`: a type's extensions are told apart by what they add.

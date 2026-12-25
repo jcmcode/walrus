@@ -297,11 +297,10 @@ public enum StatusAgentCheck {
   /// Agents known to offer no read-only mode, for when they haven't advertised modes yet.
   static let knownWithoutReadOnly: Set<String> = ["agy"]
 
-  /// Model aliases an agent runs as another model in its read-only mode. Claude Code upgrades
-  /// the `haiku` alias to Sonnet in plan mode (seen with claude-agent-acp 0.113: the turn's
-  /// usage reports claude-sonnet whichever order mode and model are set in, and the model
-  /// option may still read "haiku"). Status can't run outside plan mode, so offering it would
-  /// mislabel cost. Only the alias: a pinned id ("claude-haiku-4-5-…") does run as Haiku.
+  /// Model aliases an agent runs as another model in its read-only mode. Claude Code upgrades the
+  /// `haiku` alias to Sonnet in plan mode (seen with claude-agent-acp 0.113), which Status can't
+  /// run outside, so offering it would mislabel cost. A pinned id ("claude-haiku-4-5-…") does
+  /// run as Haiku.
   public static let readOnlySubstitutes: [String: [String: String]] = ["claude": ["haiku": "sonnet"]]
 
   /// The model a read-only session really runs for this choice; saved Claude/Haiku settings

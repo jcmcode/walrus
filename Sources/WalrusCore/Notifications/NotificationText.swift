@@ -12,11 +12,9 @@ package enum NotificationText {
 
   // MARK: Bodies
 
-  /// "Claude: Fixed the flaky test…" from the end of the latest reply, or "Claude finished"
-  /// when the turn produced no prose (tool-only turns, transcripts not mirrored yet).
-  /// "Codex on Build box": whoever a banner is about, with the machine it runs on when that
-  /// isn't this Mac. A device's name is the user's own text, so it is kept to what a banner
-  /// can draw and to a length that leaves room for the command.
+  /// "Codex on Build box": whoever a banner is about, with the machine it runs on when that isn't
+  /// this Mac. A device's name is the user's own text, so it is kept to what a banner can draw and
+  /// to a length that leaves room for the command.
   package static func named(_ agent: String, on device: String?) -> String {
     guard let device else { return agent }
     let shown = String(String.UnicodeScalarView(device.unicodeScalars.filter { !isUndisplayed($0) && !$0.properties.isWhitespace || $0 == " " }))
@@ -27,6 +25,8 @@ package enum NotificationText {
 
   package static let maxDeviceName = 24
 
+  /// "Claude: Fixed the flaky test…" from the end of the latest reply, or "Claude finished" when
+  /// the turn produced no prose (tool-only turns, transcripts not mirrored yet).
   package static func finished(agent: String, device: String? = nil, items: [ChatItem]) -> String {
     let agent = named(agent, on: device)
     let ending = replyEnding(in: items, maxLength: max(20, bodyLimit - agent.count - 2))
@@ -124,23 +124,18 @@ package enum NotificationText {
     return found.count == 1 ? found[0] as? String : nil
   }
 
-  /// "Codex wants to run: swift test", so the banner can be answered without opening the
-  /// thread; otherwise what the request is called, or "needs your input".
+  /// "Codex wants to run: swift test", so the banner can be answered without opening the thread;
+  /// otherwise what the request is called, or "needs your input".
   ///
-  /// A command is quoted literally and checked before anything is done to it: no markdown
-  /// stripping, no whitespace folding, no trimming, since each can change what a shell
-  /// runs (two lines read as one, a backtick substitution vanishing, an escaped trailing
-  /// space). One that can't be shown whole on one line is described instead. When the
-  /// command would run outside `threadCWD` (the checkout of the thread the banner is filed
-  /// under, via a directory field in the input or a subagent's own `sessionCWD`), that
-  /// directory is shown in the banner and checked with the same completeness and length
-  /// rules across the whole displayed text.
+  /// A command is quoted literally and checked before anything is done to it, since stripping,
+  /// folding or trimming can change what a shell runs. One that can't be shown whole on one line
+  /// is described instead. A directory other than `threadCWD` (the checkout of the thread the
+  /// banner is filed under), named by the input or a subagent's own `sessionCWD`, is shown too,
+  /// under the same rules.
   ///
-  /// Only `complete` when the input states its working directory itself: an agent's shell
-  /// may have changed directory since the thread started (Claude's Bash keeps a `cd`), so
-  /// a request without one could run anywhere. And only when the input carries nothing but
-  /// the command, its directory and `benignKeys`. Otherwise the banner still shows what it
-  /// can but opens the thread instead of answering.
+  /// Only `complete` when the input states its working directory itself (an agent's shell may
+  /// have changed directory since the thread started) and carries nothing else but the command
+  /// and `benignKeys`. Otherwise the banner opens the thread instead of answering.
   package static func permission(
     agent: String, permission: PermissionPrompt?, subagent: Bool = false, device: String? = nil,
     threadCWD: String? = nil, sessionCWD: String? = nil
@@ -163,33 +158,31 @@ package enum NotificationText {
       guard let first = command.first, let last = command.last, !first.isWhitespace, !last.isWhitespace else {
         return described(command.isEmpty ? "wants to run a command" : "wants to run a command with spaces at its ends")
       }
+      let elsewhere = "wants to run a command in another directory"
+      var answerable = onlyKnownKeys(input)
       let extraDir: String?
       switch directory(in: input) {
       case .unreadable:
-        return described("wants to run a command in another directory")
+        return described(elsewhere)
       case .named(let dir):
         if sameDirectory(dir, as: threadCWD) {
           extraDir = nil
         } else if !dir.hasPrefix("/"), let sessionCWD, !sameDirectory(sessionCWD, as: threadCWD) {
-          return described("wants to run a command in another directory")
+          return described(elsewhere)
         } else {
           extraDir = dir
         }
       case .none:
+        answerable = false
         extraDir = sessionCWD.flatMap { sameDirectory($0, as: threadCWD) ? nil : $0 }
       }
-      var statesDirectory = false
-      if case .named = directory(in: input) { statesDirectory = true }
-      let answerable = statesDirectory && onlyKnownKeys(input)
       let lead: String
       if let dir = extraDir {
         guard !dir.isEmpty,
           !dir.contains(where: \.isNewline),
           !dir.unicodeScalars.contains(where: isUndisplayed),
           dir.first?.isWhitespace != true, dir.last?.isWhitespace != true
-        else {
-          return described("wants to run a command in another directory")
-        }
+        else { return described(elsewhere) }
         lead = "\(who) wants to run in \(dir): "
       } else {
         lead = "\(who) wants to run: "

@@ -57,7 +57,7 @@ struct RambleBoard: View {
       // Resizing cards measures both chip arrangements. Read the catalog once per plan,
       // outside layout, so a slow session host can't stall a window resize.
       guard !busy, !proposed.isEmpty else { return }
-      offers = model.availableAgents.map { model.subagentCoordinator.offer(for: $0) }
+      offers = model.localAgentOffers
       if let host = model.sessionHost, let fetched = try? await host.fetchOffers(), !Task.isCancelled {
         offers = fetched
       }
