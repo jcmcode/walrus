@@ -1137,9 +1137,7 @@ struct SwiftCodeScanner: CodeScanner {
     types(from..<|i, role: .inherits, from: symbol)
     s.file.symbols[symbol].signature = s.text(start..<|i)
     guard i < s.tokens.count else { return }
-    s.scopes.append(.init(symbol: symbol, declares: true, chain: nil, open: i))
-    s.chain = nil
-    i += 1
+    s.enter(symbol, declares: true, at: i)
   }
 
   private mutating func function(_ t: CodeToken) {
@@ -1246,10 +1244,7 @@ struct SwiftCodeScanner: CodeScanner {
 
   private mutating func body(of symbol: Int, at start: Int, result: ScanState.Result) {
     i = start
-    guard s.token(i).is("{") else { return }  // A protocol's requirement.
-    s.scopes.append(.init(symbol: symbol, declares: false, chain: nil, open: i, result: result))
-    s.chain = nil
-    i += 1
+    if s.token(i).is("{") { s.enter(symbol, at: i, result: result) }  // A protocol's requirement has none.
   }
 
   private mutating func variable(_ t: CodeToken) {

@@ -371,6 +371,12 @@ struct ScanState {
     file.symbols[scope.symbol].endLine = max(file.symbols[scope.symbol].endLine, line)
   }
 
+  mutating func enter(_ symbol: Int, declares: Bool = false, at open: Int, result: Result? = nil) {
+    scopes.append(.init(symbol: symbol, declares: declares, chain: nil, open: open, result: result))
+    chain = nil
+    i = open + 1
+  }
+
   func nextComma(_ start: Int, _ end: Int) -> Int {
     var p = start
     while p < end, !token(p).is(",") { p = closing(p) }

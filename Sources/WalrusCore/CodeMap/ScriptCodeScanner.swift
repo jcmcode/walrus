@@ -488,9 +488,7 @@ struct ScriptCodeScanner: CodeScanner {
     types(generics..<|p, role: .uses, from: symbol)
     header(symbol, start: start, at: p, nested: nested)
     guard s.token(i).is("{") else { return }  // An overload.
-    s.scopes.append(.init(symbol: symbol, declares: false, chain: nil, open: i, result: nested ? results.removeValue(forKey: i) ?? .nobody : .symbol(symbol)))
-    s.chain = nil
-    i += 1
+    s.enter(symbol, at: i, result: nested ? results.removeValue(forKey: i) ?? .nobody : .symbol(symbol))
   }
 
   /// Reads `(…): T` at `p` into `symbol`, and leaves `i` after it.
@@ -577,9 +575,7 @@ struct ScriptCodeScanner: CodeScanner {
     types(from..<|p, role: .inherits, from: symbol)
     s.file.symbols[symbol].signature = s.text(start..<|p)
     if word == "class" {
-      s.scopes.append(.init(symbol: symbol, declares: true, chain: nil, open: p))
-      s.chain = nil
-      i = p + 1
+      s.enter(symbol, declares: true, at: p)
     } else {
       let end = s.closing(p)
       if word == "interface" {
@@ -622,11 +618,7 @@ struct ScriptCodeScanner: CodeScanner {
         }
       }
       header(symbol, start: start, at: open, nested: false)
-      if s.token(i).is("{") {
-        s.scopes.append(.init(symbol: symbol, declares: false, chain: nil, open: i, result: .symbol(symbol)))
-        s.chain = nil
-        i += 1
-      }
+      if s.token(i).is("{") { s.enter(symbol, at: i, result: .symbol(symbol)) }
       return
     }
     typedValue(name: name, word: "property", start: start, after: p, isStatic: isStatic)
