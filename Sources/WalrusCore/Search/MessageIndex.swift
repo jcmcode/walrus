@@ -41,7 +41,8 @@ package final class MessageIndex: @unchecked Sendable {
   /// The app's index sits beside its state. An isolated run never gets the user's.
   package static func url(beside state: URL, isolated: Bool) -> URL? {
     let dir = state.deletingLastPathComponent()
-    if isolated, dir.standardizedFileURL == Paths.supportDir.standardizedFileURL { return nil }
+    // Paths, not URLs: a folder that doesn't exist yet may or may not end in a slash.
+    if isolated, dir.standardizedFileURL.path == Paths.supportDir.standardizedFileURL.path { return nil }
     return dir.appendingPathComponent("message-index.sqlite")
   }
 
