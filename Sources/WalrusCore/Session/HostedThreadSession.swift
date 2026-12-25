@@ -234,7 +234,7 @@ final class HostedThreadSession: ThreadSession {
   /// action may build the session there from the cached file, so each carries a fingerprint of the
   /// rows shown, which costs a whole-transcript encode.
   private var hostHasSession = false
-  private var delivered = DeliveredSubagents()
+  private var delivered = AppliedSubagents()
 
   init(thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem], client: SessionHostClient) {
     self.client = client
@@ -249,7 +249,7 @@ final class HostedThreadSession: ThreadSession {
     if client !== host {
       hostStopCount = 0
       hostHasSession = false
-      delivered = DeliveredSubagents()  // sequences start again
+      delivered = AppliedSubagents()  // sequences start again
       switchingAgent = false  // the retired host's reply never comes
       stopCount += 1  // a check begun against the retired host can't send to its replacement
     }
@@ -461,10 +461,11 @@ final class HostedThreadSession: ThreadSession {
     })
   }
 
-  /// False when a row is missing because its patch didn't fit: the host has to send them all.
+  /// False when this mirror is missing rows (it is newer than the host's last full delivery): the
+  /// host has to send them all.
   func apply(_ change: SessionChange, sequence: Int) -> Bool {
     var change = change
-    let complete = delivered.unpack(&change, sequence: sequence)
+    let complete = delivered.unpack(&change, onto: rows.count, sequence: sequence)
     let s = change.state
     hostHasSession = true
     if let count = s.hostStopCount, count > hostStopCount {

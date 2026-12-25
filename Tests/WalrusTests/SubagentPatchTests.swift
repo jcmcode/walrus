@@ -2,7 +2,8 @@ import Foundation
 import WalrusCore
 
 /// Starts a subagent with five finished calls, waits for the file named by its argument, streams
-/// more of its calls (one a nested subagent's), then ends the turn.
+/// more of its calls (one a nested subagent's), then ends the turn. If the file says "second",
+/// another subagent runs first and the rest waits for a `.more` file.
 private let subagentScript = #"""
 import sys, json, time, os
 def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
@@ -21,6 +22,10 @@ for line in sys.stdin:
         for i in range(5):
             tool("a%d" % i, "pending"); tool("a%d" % i, "completed", text="output \u00e9 %d\n" % i * 50)
         while not os.path.exists(sys.argv[1]): time.sleep(0.01)
+        if open(sys.argv[1]).read() == "second":
+            tool("q", "pending", None, "Agent")
+            for i in range(4): time.sleep(0.08); tool("q%d" % i, "pending", "q")
+            while not os.path.exists(sys.argv[1] + ".more"): time.sleep(0.01)
         tool("n", "pending", "p", "Agent")
         for i in range(12):
             tool("b%d" % i, "pending"); time.sleep(0.04)
@@ -84,7 +89,9 @@ func subagentPatchTests(_ t: T) throws {
         client = try reopen()
       }
     }
-    @MainActor func children(_ s: ThreadSession) -> [ChatItem] { s.items.last?.tool?.subagent?.children ?? [] }
+    @MainActor func children(_ s: ThreadSession, of id: String = "p") -> [ChatItem] {
+      s.items.first { $0.tool?.id == id }?.tool?.subagent?.children ?? []
+    }
     @MainActor func start(host: [String]? = nil, window: [String]? = nil) throws -> Round {
       round += 1
       let r = try Round(rig, script, project, round, host: host, window: window)
@@ -101,7 +108,7 @@ func subagentPatchTests(_ t: T) throws {
       try client.quit()
       let kept = r.store.loadTranscript(r.thread.id)
       t.expect(try saved(shown) == saved(kept), "\(label): the window shows what the host saved")
-      t.eq(shown.last?.tool?.subagent?.children.first { $0.tool?.id == "n" }?.tool?.subagent?.children.count, 12)
+      t.eq(shown.first { $0.tool?.id == "p" }?.tool?.subagent?.children.first { $0.tool?.id == "n" }?.tool?.subagent?.children.count, 12)
     }
 
     // Both current, then either side from before patches or from before the feature list.
@@ -125,6 +132,20 @@ func subagentPatchTests(_ t: T) throws {
       try finish(r, r.client, "lost mirror")
     }
 
+    // The first thing a new mirror gets is a later row, whole. It has nowhere to go yet, so the
+    // patches after it must not count as applied either.
+    do {
+      let r = try start()
+      r.client.settle()
+      r.mirrors.sessions.removeAll()
+      try Data("second".utf8).write(to: URL(fileURLWithPath: r.go), options: .atomic)
+      t.expect(rig.wait { children(r.mirror, of: "q").count == 4 }, "the later subagent's row shows")
+      t.eq(r.mirror.items.count, 3)
+      t.eq(children(r.mirror).count, 5)
+      try Data().write(to: URL(fileURLWithPath: r.go + ".more"))
+      try finish(r, r.client, "new mirror before a whole row")
+    }
+
     // A new window attaches mid-stream, keeping the old window's mirrors.
     do {
       let r = try start()
@@ -136,66 +157,134 @@ func subagentPatchTests(_ t: T) throws {
       t.expect(next.patchedRows > 0, "patches resume after a reattach")
     }
 
-    // Random edits, with deliveries lost and repeated. A mirror that missed one never shows a mix:
-    // it reports the gap, and the full rows settle it.
+    round += 1
+    let r = try Round(rig, script, project, round, host: nil, window: nil)
+    bridges.append(r.bridge)
+    defer { try? r.client.quit() }
+    let info = ThreadInfo(projectID: project.id, agent: "fake", cwd: rig.dir.path)
+    @MainActor func newMirror() -> ThreadSession { r.client.session(info, spec: AgentSpec.defaults[0], cached: []) }
+    func update(_ id: String, parent: String?, agent: Bool = false, text: String? = nil) -> JSON {
+      var claude: [String: JSON] = ["toolName": agent ? "Agent" : "Read"]
+      claude["parentToolUseId"] = parent.map(JSON.string)
+      var u: [String: JSON] = ["sessionUpdate": "tool_call_update", "toolCallId": .string(id), "title": .string("call \(id)"),
+        "_meta": .object(["claudeCode": .object(claude)])]
+      if let text { u["content"] = [["type": "content", "content": ["type": "text", "text": .string(text)]]] }
+      return .object(u)
+    }
+    func say(_ text: String) -> JSON { ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": .string(text)]] }
+    /// Every byte: `==` takes "\u{E9}" and "e\u{301}" for the same text.
+    func bytes(_ items: [ChatItem]) throws -> Data {
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = .sortedKeys
+      return try encoder.encode(items)
+    }
+    /// `updates` go through a session the way an agent's do, and are flushed.
+    @MainActor func feed(_ s: ThreadSession, _ updates: [JSON]) {
+      for u in updates { s.handleUpdate("", u) }
+      s.flushStream()
+    }
+
+    // The same, step by step.
     do {
-      round += 1
-      let r = try Round(rig, script, project, round, host: nil, window: nil)
-      bridges.append(r.bridge)
-      defer { try? r.client.quit() }
-      let info = ThreadInfo(projectID: project.id, agent: "fake", cwd: rig.dir.path)
       let source = ThreadSession(thread: info, spec: AgentSpec.defaults[0])
-      let mirror = r.client.session(info, spec: AgentSpec.defaults[0], cached: [])
-      let host = SessionWire.PatchingHost()
-      var random = SplitMix(seed: 7)
-      func update(_ id: String, parent: String?, agent: Bool = false, text: String? = nil) -> JSON {
-        var claude: [String: JSON] = ["toolName": agent ? "Agent" : "Read"]
-        claude["parentToolUseId"] = parent.map(JSON.string)
-        var u: [String: JSON] = ["sessionUpdate": "tool_call_update", "toolCallId": .string(id), "title": .string("call \(id)"),
-          "_meta": .object(["claudeCode": .object(claude)])]
-        if let text { u["content"] = [["type": "content", "content": ["type": "text", "text": .string(text)]]] }
-        return .object(u)
+      let host = SessionWire.PatchingHost(source)
+      feed(source, [say("first")])
+      _ = try host.delivery()
+      let mirror = newMirror()
+      feed(source, [update("p", parent: nil, agent: true), update("a", parent: "p")])
+      let whole = try host.delivery()
+      t.eq(try SessionWire.patchedRows(whole), 0)
+      t.expect(try !SessionWire.replay(whole, to: mirror), "a row past the end asks for the rest")
+      t.eq(mirror.items, [])
+      feed(source, [update("b", parent: "p")])
+      let patch = try host.delivery()
+      t.eq(try SessionWire.patchedRows(patch), 1)
+      t.expect(try !SessionWire.replay(patch, to: mirror), "a patch to a row never shown doesn't fit")
+      feed(source, [say("more")])
+      t.expect(try !SessionWire.replay(host.delivery(), to: mirror), "nor is an ordinary later row enough")
+      t.expect(try SessionWire.replay(host.delivery(full: true), to: mirror))
+      t.eq(try bytes(mirror.items), try bytes(source.items))
+
+      // One lost patch: the next for that row doesn't fit, and leaves the row whole.
+      feed(source, [update("c", parent: "p")])
+      _ = try host.delivery()
+      let before = try bytes(mirror.items)
+      feed(source, [update("d", parent: "p")])
+      t.expect(try !SessionWire.replay(host.delivery(), to: mirror))
+      t.eq(try bytes(mirror.items), before)
+      t.expect(try SessionWire.replay(host.delivery(full: true), to: mirror))
+      t.eq(try bytes(mirror.items), try bytes(source.items))
+    }
+
+    // Text that changes only in how its accents are encoded still crosses.
+    do {
+      let source = ThreadSession(thread: info, spec: AgentSpec.defaults[0])
+      let host = SessionWire.PatchingHost(source)
+      let mirror = newMirror()
+      func texts(_ accent: String) -> [JSON] {
+        [update("p", parent: nil, agent: true, text: "report \(accent)"), update("a", parent: "p", text: "caf\(accent)"),
+          update("n", parent: "p", agent: true, text: "nested \(accent)"), update("d", parent: "n", text: "deep \(accent)")]
       }
-      let big = String(repeating: "a line of output\n", count: 20_000)
-      for parent in ["p", "q"] { source.handleUpdate("", update(parent, parent: nil, agent: true)) }
-      rig.wait { source.items.count == 2 }
+      t.eq("\u{E9}", "e\u{301}")
+      feed(source, texts("\u{E9}"))
+      t.expect(try SessionWire.replay(host.delivery(), to: mirror))
+      feed(source, texts("e\u{301}"))
+      let delivery = try host.delivery()
+      t.eq(try SessionWire.patchedRows(delivery), 1)
+      t.expect(try SessionWire.replay(delivery, to: mirror))
+      guard case .text(let shown)? = mirror.items.first?.tool?.subagent?.children.first?.tool?.content.first else { return t.fail("no text") }
+      t.eq(Array(shown.utf8), Array("cafe\u{301}".utf8))
+      t.eq(try bytes(mirror.items), try bytes(source.items))
+      t.eq(try bytes(mirror.rows.map(\.item)), try bytes(source.items))
+    }
+
+    // Random edits, several to a delivery, with the mirror replaced now and then and deliveries
+    // repeated late. It either has the host's exact bytes or says it doesn't.
+    do {
+      let source = ThreadSession(thread: info, spec: AgentSpec.defaults[0])
+      let host = SessionWire.PatchingHost(source)
+      var mirror = newMirror()
+      var random = SplitMix(seed: 7)
+      let big = String(repeating: "a line of output\n", count: 2_000)
       var last: Data?
       var patched = 0, gaps = 0
-      for step in 0..<300 {
-        let parent = ["p", "q"][Int(random.next() % 2)]
-        switch random.next() % 10 {
-        case 0: source.handleUpdate("", update(parent, parent: nil, agent: true, text: "report \(step)"))
-        case 1: source.handleUpdate("", update("nested-\(parent)", parent: parent, agent: true))
-        case 2: source.handleUpdate("", update("inner-\(step)", parent: "nested-\(parent)"))
-        case 3: source.handleUpdate("", ["sessionUpdate": "agent_message_chunk", "content": ["type": "text", "text": "x"]])
-        case 4: source.items = source.items  // a full resend
-        default:
-          source.handleUpdate("", update("\(parent)-\(random.next() % 40)", parent: parent, text: step % 50 == 1 ? big : "out \(step)"))
+      for step in 0..<1_000 {
+        for _ in 0..<(1 + random.next() % 3) {
+          let parent = ["p", "q"][Int(random.next() % 2)]
+          let accent = ["\u{E9}", "e\u{301}"][Int(random.next() % 2)]
+          switch random.next() % 12 {
+          case 0: feed(source, [update(parent, parent: nil, agent: true, text: "report \(accent)")])
+          case 1: feed(source, [update("nested-\(parent)", parent: parent, agent: true)])
+          case 2: feed(source, [update("inner-\(random.next() % 9)", parent: "nested-\(parent)", text: accent)])
+          case 3: feed(source, [say("x"), update("top-\(step)", parent: nil)])
+          case 4 where step % 7 == 0: source.items = source.items  // a full resend
+          case 5 where step % 9 == 0: source.items = Array(source.items.dropLast())
+          default:
+            feed(source, [update("\(parent)-\(random.next() % 40)", parent: parent, text: step % 50 == 1 ? big : accent),
+              update("\(parent)-\(random.next() % 40)", parent: parent)])
+          }
         }
-        let before = source.items
-        rig.wait(0.02) { source.items != before }
-        // Every row here counts as edited: patches have to cope with unchanged ones.
-        let delivery = try host.delivery(source, changedRows: step == 0 ? nil : IndexSet(source.items.indices))
-        let patches = try SessionWire.patchedRows(delivery)
-        patched += patches
-        if random.next() % 8 == 0 { continue }  // lost
-        if random.next() % 8 == 0, let last { try SessionWire.replay(last, to: mirror) }  // late
+        if random.next() % 12 == 0 { mirror = newMirror() }
+        if random.next() % 12 == 0, let last { try SessionWire.replay(last, to: mirror) }
+        let delivery = try host.delivery()
+        patched += try SessionWire.patchedRows(delivery)
         last = delivery
         if try !SessionWire.replay(delivery, to: mirror) {
           gaps += 1
-          t.expect(patches > 0, "only a patch can fail to fit")
-          t.expect(try SessionWire.replay(host.delivery(source, changedRows: nil), to: mirror), "full rows always fit")
+          last = try host.delivery(full: true)
+          t.expect(try SessionWire.replay(last!, to: mirror), "full rows always fit")
         }
-        guard mirror.items == source.items else { return t.fail("step \(step): the mirror differs from the host") }
+        guard try bytes(mirror.items) == bytes(source.items) else { return t.fail("step \(step): the mirror differs from the host") }
       }
-      t.expect(patched > 100 && gaps > 5, "\(patched) patches, \(gaps) gaps")
+      t.expect(patched > 300 && gaps > 30, "\(patched) patches, \(gaps) gaps")
 
       // The point of it: one event costs its own size, not the subagent's.
-      source.handleUpdate("", update("tiny", parent: "p"))
-      rig.wait { source.items.contains { $0.tool?.subagent?.children.contains { $0.tool?.id == "tiny" } == true } }
-      let whole = try SessionWire.delivery(source, returned: []).count
-      let one = try host.delivery(source, changedRows: IndexSet(source.items.indices)).count
-      t.expect(one < 10_000 && whole > 300_000, "\(one) bytes instead of \(whole)")
+      feed(source, (0..<20).map { update("big-\($0)", parent: "p", text: big) })
+      _ = try host.delivery()
+      feed(source, [update("tiny", parent: "p")])
+      let one = try host.delivery().count
+      let whole = try host.delivery(full: true).count
+      t.expect(one < 10_000 && whole > 500_000, "\(one) bytes instead of \(whole)")
     }
   }
 }

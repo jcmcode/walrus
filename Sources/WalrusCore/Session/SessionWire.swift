@@ -77,16 +77,26 @@ package enum SessionWire {
     try JSONEncoder().encode(try JSONDecoder().decode(LegacyDelivery.self, from: current))
   }
 
-  /// The host's end of a window that lists `subagentPatches`: numbered deliveries of `session`.
+  /// The host's end of a window that lists `subagentPatches`: numbered deliveries of what
+  /// `session` reports as edited.
   @MainActor package final class PatchingHost {
-    private var sent = DeliveredSubagents()
+    private let session: ThreadSession
+    private var edits: RowEdits?
+    private var sent = SentSubagents()
     private var sequence = 0
-    package init() {}
+    package init(_ session: ThreadSession) {
+      self.session = session
+      session.onRowEdits = { [weak self] in
+        if let new = $0 { self?.edits?.formUnion(new) } else { self?.edits = nil }
+      }
+    }
 
-    package func delivery(_ session: ThreadSession, changedRows: IndexSet?) throws -> Data {
+    package func delivery(full: Bool = false) throws -> Data {
       sequence += 1
-      var change = SessionChange(session, changedRows: changedRows)
-      sent.pack(&change, sequence: sequence)
+      if full { edits = nil }
+      var change = SessionChange(session, changedRows: edits?.all)
+      sent.pack(&change, edits, sequence: sequence)
+      edits = RowEdits()
       return try JSONEncoder().encode(SessionDelivery(sequence: sequence, changes: [change], notices: []))
     }
   }

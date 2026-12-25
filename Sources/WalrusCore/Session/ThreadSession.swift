@@ -234,7 +234,7 @@ public class ThreadSession {
 
   @ObservationIgnored public var onThreadChange: ((ThreadInfo) -> Void)?
   /// Exact row edits for the GUI mirror. Nil requires a full snapshot.
-  @ObservationIgnored var onRowEdits: ((IndexSet?) -> Void)?
+  @ObservationIgnored var onRowEdits: ((RowEdits?) -> Void)?
   @ObservationIgnored public var onItemsChange: (([ChatItem]) -> Void)?
   @ObservationIgnored public var onTurnEnd: ((ThreadInfo, String?) -> Void)?  // stopReason
   /// Fires when a (new) permission prompt becomes the visible one.
@@ -851,7 +851,7 @@ public class ThreadSession {
       reducer.replacePresentationItem(item, at: i)
       updateRow(item, at: i)
     }
-    onRowEdits?(IndexSet(integer: i))
+    onRowEdits?(RowEdits(rows: [i]))
   }
 
   /// Returns once what `onItemsChange` was last handed is on disk. A prompt is marked `dispatched`
@@ -2551,18 +2551,25 @@ public class ThreadSession {
     }
   }
 
-  private func flushStream() {
+  package func flushStream() {
     guard !pendingUpdates.isEmpty else { return }
     streamTask?.cancel()
     streamTask = nil
     withMutation(keyPath: \.items) {
       var edited = Set<Int>()
+      var changed = RowEdits()
       var rebuild = false
       let oldCount = rows.count
       for (kind, update, date) in pendingUpdates {
         switch reducer.apply(kind, update, now: date) {
         case .none: break
-        case .row(let i): if i < oldCount { edited.insert(i) }  // else: appended, added below
+        case .row(let i) where i < oldCount:
+          edited.insert(i)
+          changed.formUnion(RowEdits(rows: [i]))
+        case .tool(let i, let child) where i < oldCount:
+          edited.insert(i)
+          changed.formUnion(RowEdits(children: [i: child.map { [$0] } ?? []]))
+        case .row, .tool: break  // appended, added below
         case .unknown: rebuild = true
         }
       }
@@ -2582,11 +2589,8 @@ public class ThreadSession {
             return row
           })
         }
-        if let onRowEdits {
-          var changed = IndexSet(edited)
-          changed.insert(integersIn: oldCount..<items.count)
-          if !changed.isEmpty { onRowEdits(changed) }
-        }
+        changed.formUnion(RowEdits(rows: IndexSet(integersIn: oldCount..<items.count)))
+        if !changed.isEmpty { onRowEdits?(changed) }
       } else {
         rows = TranscriptRow.reconcile(rows, with: items)
         rebuildSubagentRows()
@@ -2817,7 +2821,7 @@ public class ThreadSession {
       if !isWaiting(item) { reducer.breakMerge() }
       publishSummary()
     }
-    onRowEdits?(IndexSet(integer: rows.count - 1))
+    onRowEdits?(RowEdits(rows: [rows.count - 1]))
   }
 
   /// Keeps row identities and avoids rescanning the whole transcript on each token batch.

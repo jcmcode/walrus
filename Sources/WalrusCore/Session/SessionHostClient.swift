@@ -523,7 +523,8 @@ public final class SessionHostClient {
       patchedRows += change.patches?.count ?? 0
       if !mirror.apply(change, sequence: batch.sequence) { incomplete.append(change.state.thread.id) }
     }
-    if !incomplete.isEmpty { startDrain(resync: incomplete) }
+    // An older host doesn't know `resync`.
+    if !incomplete.isEmpty, supports(.subagentPatches) { startDrain(resync: incomplete) }
     defer { if batch.installRequested == true { onInstallRequested?() } }
     takeBack(batch.returned ?? [])
     for event in batch.notices {

@@ -87,9 +87,11 @@ public struct TranscriptReducer: Sendable {
   /// What one content update did, so a batched flush can publish just the changed rows.
   package enum Edit: Equatable {
     case none
-    /// Edited in place, or appended (index == old count). A child event / codex fold reports the
-    /// top-level card it changed.
+    /// Edited in place, or appended (index == old count).
     case row(Int)
+    /// A tool row edited in place: its own fields and, for a child event, that one child of its
+    /// subagent. A codex fold reports the card it changed.
+    case tool(Int, child: Int?)
     /// The caller must re-sync all rows.
     case unknown
   }
@@ -97,16 +99,22 @@ public struct TranscriptReducer: Sendable {
   package mutating func apply(_ kind: ContentUpdate, _ update: JSON, now: Date) -> Edit {
     let before = storage.count
     let i: Int?
+    var child: Int?
     switch kind {
     case .assistant: i = chunk(.assistant, update, now)
     case .thought: i = chunk(.thought, update, now)
     case .user: i = chunk(.user, update, now)
-    case .tool, .toolUpdate: i = upsertTool(update, now)
+    case .tool, .toolUpdate:
+      let edit = upsertTool(update, now)
+      (i, child) = (edit?.row, edit?.child)
     case .plan: i = plan(update, now)
     }
     // Anything but one in-place edit or append (removal, multi-append) makes the UI rebuild.
     switch storage.count {
-    case before: return i.map { $0 < before ? .row($0) : .unknown } ?? .none
+    case before:
+      guard let i else { return .none }
+      guard i < before else { return .unknown }
+      return kind == .tool || kind == .toolUpdate ? .tool(i, child: child) : .row(i)
     case before + 1: return i == before ? .row(before) : .unknown
     default: return .unknown
     }
@@ -181,8 +189,7 @@ public struct TranscriptReducer: Sendable {
 
   // MARK: Tools
 
-  /// Returns the top-level index that changed.
-  private mutating func upsertTool(_ u: JSON, _ now: Date) -> Int? {
+  private mutating func upsertTool(_ u: JSON, _ now: Date) -> ToolEdit? {
     guard let id = u["toolCallId"]?.string else { return nil }
     lastMessageID = nil
     // The index also says when a top-level call is new: searching backward for every missing id
@@ -194,15 +201,15 @@ public struct TranscriptReducer: Sendable {
       if let i = toolIndices[id] {
         Self.merge(u, into: &storage[i].tool!)
         Self.trackSubagent(u, in: &storage[i].tool!, now: now)
-        return i
+        return ToolEdit(row: i)
       }
       append(Self.newToolItem(id, update: u, now: now))
-      return storage.count - 1
+      return ToolEdit(row: storage.count - 1)
     }
     let before = storage.count
-    let i = Self.upsertTool(u, into: &storage, folded: &foldedToolIDs, now: now)
+    let edit = Self.upsertTool(u, into: &storage, folded: &foldedToolIDs, now: now)
     for j in before..<storage.count { index(storage[j], at: j) }
-    return i
+    return edit
   }
 
   /// For a ToolCall object inside request_permission.

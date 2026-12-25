@@ -52,9 +52,9 @@ final class SessionHost: SubagentHost {
   }
   private var observed: Set<UUID> = []
   /// A missing entry means the next delivery includes the whole transcript.
-  private var rowEdits: [UUID: IndexSet] = [:]
+  private var rowEdits: [UUID: RowEdits] = [:]
   /// Subagent rows as the attached window was last sent them.
-  private var delivered: [UUID: DeliveredSubagents] = [:]
+  private var delivered: [UUID: SentSubagents] = [:]
   private var notices: [SessionNotice] = [] {
     didSet { if !notices.isEmpty { wakeClient() } }
   }
@@ -371,9 +371,10 @@ final class SessionHost: SubagentHost {
     let patching = windowReads(.subagentPatches) && features.contains(SessionHostFeature.subagentPatches.rawValue)
     let changes = dirty.compactMap { id -> SessionChange? in
       guard let s = sessions[id] else { return nil }
-      var change = SessionChange(s, changedRows: rowEdits[id])
-      if patching { delivered[id, default: DeliveredSubagents()].pack(&change, sequence: sequence) }
-      rowEdits[id] = []
+      let edits = rowEdits[id]
+      var change = SessionChange(s, changedRows: edits?.all)
+      if patching { delivered[id, default: SentSubagents()].pack(&change, edits, sequence: sequence) }
+      rowEdits[id] = RowEdits()
       watch(s)
       return change
     }.sorted { ($0.state.thread.subagentDepth ?? 0) < ($1.state.thread.subagentDepth ?? 0) }
@@ -491,7 +492,7 @@ final class SessionHost: SubagentHost {
       let (s, fresh, fingerprint) = await sessionForAction(info, fingerprinting: cache != nil)
       // The GUI already shows these rows: send only later edits. A missing entry sends them all.
       if fresh, let cache, let fingerprint, cache.matches(fingerprint) {
-        rowEdits[info.id] = []
+        rowEdits[info.id] = RowEdits()
       }
       var accepted: [String]?
       var submissionRefusal: String?

@@ -94,30 +94,38 @@ public struct SubagentEntry: Identifiable, Hashable, Sendable {
 // MARK: - Reducer support
 
 extension TranscriptReducer {
+  /// A tool row that changed, and which of its subagent's children did (or holds what did). The
+  /// other children are as they were.
+  struct ToolEdit {
+    var row: Int
+    var child: Int?
+  }
+
   /// Insert or update a tool call, routing subagent child events into their parent's
   /// `subagent.children`. `folded` holds tool ids absorbed into another card (codex "Complete
   /// subagent").
   ///
-  /// Returns the index in `items` that changed (the top-level ancestor of a nested edit, or the
-  /// absorbing card), or nil.
+  /// Returns what changed in `items` (the top-level ancestor of a nested edit, or the absorbing
+  /// card), or nil.
   @discardableResult
-  static func upsertTool(_ u: JSON, into items: inout [ChatItem], folded: inout Set<String>, now: Date) -> Int? {
+  static func upsertTool(_ u: JSON, into items: inout [ChatItem], folded: inout Set<String>, now: Date) -> ToolEdit? {
     guard let id = u["toolCallId"]?.string else { return nil }
     if folded.contains(id) { return nil }
 
     // A subagent's own tool call nests under its parent, when known.
     if let parent = u["_meta"]?["claudeCode"]?["parentToolUseId"]?.string, parent != id {
+      var kid: Int?
       let found = mutateTool(parent, in: &items) { p in
         guard var sa = p.subagent else { return }
         p.subagent = nil  // avoid copying children on write
         var kids = sa.children
         sa.children = []
-        upsertTool(u, into: &kids, folded: &folded, now: now)
+        kid = upsertTool(u, into: &kids, folded: &folded, now: now)?.row
         sa.children = kids
         noteChildActivity(u, in: &sa, now: now)
         p.subagent = sa
       }
-      if let found { return found }
+      if let found { return ToolEdit(row: found.row, child: found.child ?? kid) }
     }
 
     // codex: "Complete subagent X" ends the matching "Start subagent X" card.
@@ -141,10 +149,10 @@ extension TranscriptReducer {
       merge(u, into: &t)
       trackSubagent(u, in: &t, now: now)
       items[i].tool = t
-      return i
+      return ToolEdit(row: i)
     } else {
       items.append(newToolItem(id, update: u, now: now))
-      return items.count - 1
+      return ToolEdit(row: items.count - 1)
     }
   }
 
@@ -224,15 +232,15 @@ extension TranscriptReducer {
     }
   }
 
-  /// Searches nested subagent transcripts too. Returns the top-level index that changed.
+  /// Searches nested subagent transcripts too.
   @discardableResult
-  static func mutateTool(_ id: String, in items: inout [ChatItem], _ body: (inout ToolInfo) -> Void) -> Int? {
+  static func mutateTool(_ id: String, in items: inout [ChatItem], _ body: (inout ToolInfo) -> Void) -> ToolEdit? {
     mutateTool(where: { $0.id == id }, in: &items, body)
   }
 
   private static func mutateTool(
     where matches: (ToolInfo) -> Bool, in items: inout [ChatItem], _ body: (inout ToolInfo) -> Void
-  ) -> Int? {
+  ) -> ToolEdit? {
     for i in items.indices.reversed() {
       guard items[i].kind == .tool, var t = items[i].tool else { continue }
       if matches(t) {
@@ -241,7 +249,7 @@ extension TranscriptReducer {
         items[i].tool = nil
         body(&t)
         items[i].tool = t
-        return i
+        return ToolEdit(row: i)
       }
       guard var sa = t.subagent, !sa.children.isEmpty else { continue }
       t.subagent = nil
@@ -252,14 +260,13 @@ extension TranscriptReducer {
       sa.children = kids
       t.subagent = sa
       items[i].tool = t
-      if found != nil { return i }
+      if let found { return ToolEdit(row: i, child: found.row) }
     }
     return nil
   }
 
-  /// The top-level index that changed.
   @discardableResult
-  static func mutateSubagent(agentID: String, in items: inout [ChatItem], _ body: (inout SubagentInfo) -> Void) -> Int? {
+  static func mutateSubagent(agentID: String, in items: inout [ChatItem], _ body: (inout SubagentInfo) -> Void) -> ToolEdit? {
     mutateTool(where: { $0.subagent?.agentID == agentID }, in: &items) { t in
       if t.subagent != nil { body(&t.subagent!) }
     }
