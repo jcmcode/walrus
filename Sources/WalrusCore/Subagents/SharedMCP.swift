@@ -136,11 +136,13 @@ package struct SharedMCPServer: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
-package struct MCPProblem: LocalizedError {
+package struct MessageError: LocalizedError, Sendable {
   package let message: String
   package init(_ message: String) { self.message = message }
   package var errorDescription: String? { message }
 }
+
+package typealias MCPProblem = MessageError
 
 /// The host reads a fresh snapshot at connect. Saves rename a file that was private from creation,
 /// so it sees only a complete list.

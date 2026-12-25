@@ -1489,11 +1489,7 @@ public final class SubagentCoordinator {
 
   // MARK: - Helpers
 
-  private struct CoordinatorError: LocalizedError {
-    let message: String
-    init(_ message: String) { self.message = message }
-    var errorDescription: String? { message }
-  }
+  private typealias CoordinatorError = MessageError
 
   /// Other calls can run during checkout, so validate at admission and again immediately before
   /// registering the child.

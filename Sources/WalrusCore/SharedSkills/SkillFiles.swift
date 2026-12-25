@@ -2,10 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-package struct SkillProblem: LocalizedError {
-  package let errorDescription: String?
-  package init(_ message: String) { errorDescription = message }
-}
+package typealias SkillProblem = MessageError
 
 func skillIO(_ path: String) -> SkillProblem {
   SkillProblem("\(path) — \(String(cString: strerror(errno)))")
