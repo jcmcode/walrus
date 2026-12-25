@@ -21,7 +21,7 @@ struct CommitGraphSnapshot: Equatable, Sendable {
     func git(_ args: [String]) -> String {
       Shell.run(["git", "--no-optional-locks", "-C", cwd] + args, timeout: 15).stdout
     }
-    return git(["rev-parse", "--symbolic-full-name", "HEAD"]) + git(["rev-parse", "HEAD"])
+    return git(["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
       + git(["for-each-ref", "--format=%(objectname) %(refname) %(worktreepath)", "refs/heads", "refs/remotes", "refs/tags"])
   }
 }
