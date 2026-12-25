@@ -27,6 +27,22 @@ enum FullScreenExitChecks {
     func wait(_ seconds: TimeInterval) { Snapshots.spin(seconds) }
     func post(_ name: Notification.Name, _ w: NSWindow) { NotificationCenter.default.post(name: name, object: w) }
 
+    /// Whether a click still reaches a window of the app. AppKit drops them all during an exit.
+    func clickable() -> Bool {
+      final class Target: NSView {
+        var pressed = false
+        override func mouseDown(with event: NSEvent) { pressed = true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+      }
+      let target = Target()
+      let w = Snapshots.hiddenWindow(target, size: CGSize(width: 200, height: 200))
+      defer { w.close() }
+      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        Snapshots.mouse(type, at: NSPoint(x: 100, y: 100), in: w).map(NSApp.sendEvent)
+      }
+      return target.pressed
+    }
+
     /// One exit. `stuck` stages what a failed exit leaves: the window ordered out and a
     /// screen-sized picture of it on screen. Returns the windows to inspect.
     func exit(stuck: Bool, announceEnd: Bool) -> (main: NSWindow, picture: NSWindow?, others: [NSWindow]) {
@@ -52,6 +68,7 @@ enum FullScreenExitChecks {
       }
       if announceEnd { post(NSWindow.didExitFullScreenNotification, main) }
       wait(0.7)
+      if !clickable() { failures.append("\(stuck ? "stuck" : "healthy") exit, end \(announceEnd ? "" : "never ")announced: the app takes no clicks") }
       withExtendedLifetime(guardian) {}
       return (main, picture, [old, small, ours, floating])
     }
@@ -88,6 +105,7 @@ enum FullScreenExitChecks {
         if announceEnd { post(NSWindow.didExitFullScreenNotification, main) }
         wait(0.7)
         withExtendedLifetime(guardian) {}
+        if !clickable() { failures.append("closed \(closeFirst ? "before" : "during") the exit: the app takes no clicks") }
         if main.isVisible {
           failures.append("closed \(closeFirst ? "before" : "during") the exit: the window came back")
         }

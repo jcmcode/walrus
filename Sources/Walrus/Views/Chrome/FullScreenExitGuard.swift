@@ -18,6 +18,9 @@ final class FullScreenExitGuard {
   /// Bumped by every event, so a check scheduled before it is dropped.
   private var generation = 0
   private var closed = false
+  /// An exit was announced and its end wasn't. Until it is, AppKit drops every mouse event in
+  /// the app, in all of its windows.
+  private var exiting = false
   private var observers: [NSObjectProtocol] = []
 
   private let stallDeadline: TimeInterval
@@ -44,18 +47,25 @@ final class FullScreenExitGuard {
         })
     }
     on(NSWindow.willExitFullScreenNotification) { $0.exitBegan() }
-    on(NSWindow.didExitFullScreenNotification) { $0.check(after: $0.settleDelay) { $0.repair() } }
+    on(NSWindow.didExitFullScreenNotification) {
+      $0.exiting = false
+      // Without one this exit has been dealt with, and every window would look like its leftover.
+      guard $0.hasBaseline else { return }
+      $0.check(after: $0.settleDelay) { $0.repair() }
+    }
     // Going back into full screen, or closing, makes a pending check stale. `closed` is
     // cleared here and not when the exit begins: closing a full-screen window announces the
     // close first, and that window must stay closed.
     on(NSWindow.willEnterFullScreenNotification) {
       $0.generation += 1
       $0.closed = false
+      $0.exiting = false
     }
     on(NSWindow.didEnterFullScreenNotification) { $0.takeBaseline() }
     on(NSWindow.willCloseNotification) {
       $0.generation += 1
       $0.closed = true
+      $0.endExit()  // the check that would have is dropped
     }
   }
 
@@ -67,6 +77,7 @@ final class FullScreenExitGuard {
   }
 
   private func exitBegan() {
+    exiting = true
     if !hasBaseline { takeBaseline() }
     check(after: stallDeadline) { $0.check(after: $0.stallConfirmation) { $0.repair() } }
   }
@@ -83,8 +94,17 @@ final class FullScreenExitGuard {
     }
   }
 
+  /// Says what AppKit never did, or the window that comes back can't be clicked. A real end that
+  /// still arrives afterwards does no harm.
+  private func endExit() {
+    guard exiting, let window else { return }
+    exiting = false
+    NotificationCenter.default.post(name: NSWindow.didExitFullScreenNotification, object: window)
+  }
+
   private func repair() {
     guard let window else { return }
+    defer { endExit() }
     let screens = NSScreen.screens.map(\.frame.size)
     let leftovers = NSApp.windows.filter { candidate in
       guard candidate !== window else { return false }

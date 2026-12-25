@@ -385,9 +385,9 @@ extension Git {
           throw GitError("The missing checkout or its registration changed. Try again.")
         }
       }
-      let open = recreateGitURL(path)
+      let open = recreateGitURL(path), staging = UUID()
       do { try Data().write(to: open) } catch { throw GitError("Cannot write \(open.path). \(error.localizedDescription)") }
-      try PendingRecreate(path: path, main: main, branch: name).record()
+      try PendingRecreate(path: path, main: main, branch: name, staging: staging).record()
       recreateCheckpoint?(.started)
       let caseConfig = volumeIgnoresCase(path) ? [] : ["-c", "core.ignorecase=false"]
       let added = tracedGit(path, cwd: main, caseConfig + ["worktree", "add"] + (stale == nil ? [] : ["--force"]) + add)
@@ -399,7 +399,7 @@ extension Git {
         }
         // A hook can outlive Git's time limit and still be writing. Recovery finishes this.
         guard added.status != 124 else {
-          try PendingRecreate(path: path, main: main, branch: name, timedOut: true).record()
+          try PendingRecreate(path: path, main: main, branch: name, timedOut: true, staging: staging).record()
           throw GitError("The checkout at \(path) took too long. Walrus will try to put your saved changes back later.")
         }
         // Git runs `post-checkout` last and returns its exit code. The checkout itself is whole,
@@ -408,14 +408,14 @@ extension Git {
         result.hookError = fail(added).message
       }
       if let name { markSubagentCheckout(path, branch: name) }
-      finishRecreate(path, main: main, notes: notes, result: &result)
+      try finishRecreate(path, main: main, notes: notes, stage: path + "-restoring-" + staging.uuidString.prefix(8), result: &result)
       return .success(result)
     } catch {
       return .failure(kept.isEmpty ? error : GitError(error.message + " " + keptMessage(kept)))
     }
   }
 
-  package enum RecreateStep: String, CaseIterable { case started, added, written, restored, forgotten }
+  package enum RecreateStep: String, CaseIterable { case started, added, compared, prepared, written, restored, forgotten }
   /// Tests kill an isolated helper between these steps.
   package static var recreateTimeLimit: TimeInterval = 120
   package static var recreateCheckpoint: ((RecreateStep) -> Void)?
@@ -429,6 +429,9 @@ extension Git {
     var aside: UUID?
     /// Git or its hook ran into the time limit. Starting again by itself would only repeat that.
     var timedOut: Bool?
+    /// Names the folder where saved files are prepared.
+    var staging: UUID?
+    var stage: String { path + "-restoring-" + (staging?.uuidString.prefix(8) ?? "") }
 
     func record() throws(GitError) {
       do { try JSONEncoder().encode(self).write(to: recreateURL(path), options: .atomic) }
@@ -442,9 +445,12 @@ extension Git {
 
   /// Git and every hook it starts keep one file open, so a later Walrus can tell whether any of
   /// them is still at work. A process ID wouldn't cover a hook that outlives Git.
-  private static func tracedGit(_ path: String, cwd: String, _ args: [String], input: URL? = nil, index: String? = nil) -> Shell.Result {
-    Shell.run(["/bin/sh", "-c", #"exec 9<"$1" || exit 126; exec <"$2" || exit 126; shift 2; exec "$@""#, "sh",
-      recreateGitURL(path).path, input?.path ?? "/dev/null", "/usr/bin/env"] + (index.map { ["GIT_INDEX_FILE=" + $0] } ?? [])
+  private static func tracedGit(_ path: String, cwd: String, _ args: [String], input: URL? = nil, index: String? = nil,
+                                output: String? = nil) -> Shell.Result {
+    let script = #"exec 9<"$1" || exit 126; exec <"$2" || exit 126; "# + (output == nil ? "" : #"exec >"$3" || exit 126; "#)
+      + #"shift 3; exec "$@""#
+    return Shell.run(["/bin/sh", "-c", script, "sh", recreateGitURL(path).path, input?.path ?? "/dev/null", output ?? "", "/usr/bin/env"]
+      + (index.map { ["GIT_INDEX_FILE=" + $0] } ?? [])
       + [Shell.which("git") ?? "/usr/bin/git", "-c", "core.quotepath=off", "-C", cwd] + args, timeout: recreateTimeLimit)
   }
 
@@ -484,6 +490,10 @@ extension Git {
       throw GitError("Git is still making the checkout at \(path) (\(busy)). Walrus will finish when that is done.")
     }
     let notes = try RemovalNotes(path, main: job.main)
+    var stray = [String]()
+    if job.staging != nil, !WorktreePutBack.clear(job.stage, versions: [notes.head, notes.work].compactMap { $0 }, main: job.main) {
+      stray = [job.stage]
+    }
     let unfinished = admin.map { (try? String(contentsOfFile: $0 + "/locked", encoding: .utf8))?
       .trimmingCharacters(in: .whitespacesAndNewlines) == "initializing" } == true
     // Git keeps this lock without holding it open while it runs a commit hook, so also look for
@@ -495,12 +505,16 @@ extension Git {
         throw GitError("\(first.command), process \(first.pid), is running in \(path). Walrus will finish when it has stopped.")
       }
     }
-    var unwritten = !unfinished && job.aside == nil && recreated(path, main: job.main, branch: job.branch) != nil
+    var unwritten = try !unfinished && job.aside == nil && recreated(path, main: job.main, branch: job.branch) != nil
       ? progress(path, admin: admin, notes, main: job.main) : nil
     // Complete, but Commit and Remove would fail on the lock. A new checkout has none.
     if unwritten == .complete, lock != nil { unwritten = .unused }
+    if unfinished || job.aside != nil, [path, job.main].contains(where: { !WorktreePutBack.hasRoom(for: 0, at: entryExists($0) ? $0 : parent) }) {
+      // The files can't be compared either, and each try would leave another folder behind.
+      throw uncheckable(path, GitError("No space left."), notes)
+    }
     if unfinished || job.aside != nil || unwritten == .unused {
-      let kept = try setAside(&job, admin: admin, notes: notes)
+      let kept = try setAside(&job, admin: admin, notes: notes) + stray
       try clear()
       return .cleared(kept: kept, main: job.main)
     }
@@ -511,6 +525,7 @@ extension Git {
       return .none
     }
     var result = RecreatedWorktree()
+    result.keptFolders = stray
     if notes.head == nil {
       // The last step before the marker goes.
       removalSkills?.settle(path, .recreated)
@@ -519,7 +534,7 @@ extension Git {
     }
     if unwritten == .complete {
       if let branch = job.branch { markSubagentCheckout(path, branch: branch) }
-      finishRecreate(path, main: job.main, notes: notes, restored: true, result: &result)
+      try finishRecreate(path, main: job.main, notes: notes, restored: true, stage: job.stage, result: &result)
       return .finished(result)
     }
     result.recoveryBranch = notes.recovery
@@ -544,9 +559,12 @@ extension Git {
     return nil
   }
 
+  static func shownNames(_ names: [String]) -> String {
+    names.prefix(5).map { "“\($0)”" }.joined(separator: ", ") + (names.count > 5 ? " and \(names.count - 5) more" : "")
+  }
+
   package static func unrestoredMessage(_ names: [String], branch: String?, commit: String?) -> String {
-    let shown = names.prefix(5).map { "“\($0)”" }.joined(separator: ", ") + (names.count > 5 ? " and \(names.count - 5) more" : "")
-    return "Your uncommitted changes are back, except for \(shown). Those are still "
+    return "Your uncommitted changes are back, except for \(shownNames(names)). Those are still "
       + (branch.map { "on branch \($0)." } ?? "in commit \(commit ?? "").")
   }
 
@@ -608,14 +626,17 @@ extension Git {
       let disposable = place == folder ? holdsOnly(versions, in: place, main: job.main)
         : isUntouched(place, head: ref, versions: versions, index: notes.index, job: job)
       asideCheckpoint?(.checked, place)
+      // The marker knows these folders, so the next try goes on from here.
+      guard let disposable else { throw uncheckable(job.path, GitError("Git couldn’t compare the files in \(place)."), notes) }
       if !disposable || files?.remove() != true { kept.append(place) }
     }
     return kept
   }
 
   /// True when every file is the commit's or the saved work's, or the start of one: Git was
-  /// stopped mid-write. Git compares them in one go. Only what it can't match is read here.
-  private static func holdsOnly(_ versions: [String], in path: String, main: String) -> Bool {
+  /// stopped mid-write. Git compares them in one go. Only what it can't match is read here. Nil
+  /// when Git couldn't compare them.
+  private static func holdsOnly(_ versions: [String], in path: String, main: String) -> Bool? {
     var unmatched: Set<String>?
     var trees = [[String: (mode: Substring, id: Substring)]]()
     for commit in versions {
@@ -629,12 +650,12 @@ extension Git {
       func names(_ r: Shell.Result) -> [String]? {
         r.ok && !r.stdout.contains("\u{fffd}") ? r.stdout.split(separator: "\0").map(String.init) : nil
       }
-      guard git(["read-tree", commit]).ok else { return false }
+      guard git(["read-tree", commit]).ok else { return nil }
       // Fails when files differ, which is what the next command lists.
       _ = git(["update-index", "-q", "--refresh"])
       guard let extra = names(git(["ls-files", "-z", "--others"])),
         let changed = names(git(["diff-files", "-z", "--name-only", "--no-renames", "--diff-filter=d", "--ignore-submodules=none"])),
-        let listing = names(git(["ls-tree", "-r", "-z", "--full-tree", commit])) else { return false }
+        let listing = names(git(["ls-tree", "-r", "-z", "--full-tree", commit])) else { return nil }
       let other = Set(extra + changed).subtracting([".git"])
       unmatched = unmatched?.intersection(other) ?? other
       var tree = [String: (mode: Substring, id: Substring)]()
@@ -659,7 +680,7 @@ extension Git {
   }
 
   /// A registration as `git worktree add` leaves it: nothing staged, and no commit of its own.
-  private static func isUntouched(_ admin: String, head: String, versions: [String], index: String?, job: PendingRecreate) -> Bool {
+  private static func isUntouched(_ admin: String, head: String, versions: [String], index: String?, job: PendingRecreate) -> Bool? {
     let known: Set<String> = ["HEAD", "ORIG_HEAD", "commondir", "gitdir", "locked", "index", "index.lock", "logs", "refs", "walrus-subagent"]
     guard let names = try? FileManager.default.contentsOfDirectory(atPath: admin), known.isSuperset(of: names),
       job.branch.map({ head == "ref: refs/heads/" + $0 }) ?? versions.contains(head) else { return false }
@@ -672,7 +693,7 @@ extension Git {
       guard commits.allSatisfy({ versions.contains(String($0)) || $0.allSatisfy { $0 == "0" } }) else { return false }
     }
     guard entryExists(admin + "/index") else { return true }
-    guard let staged = stagedTree(admin, main: job.main) else { return false }
+    guard let staged = stagedTree(admin, main: job.main) else { return nil }
     return staged == index || versions.contains { output(g(job.main, ["rev-parse", "--verify", $0 + "^{tree}"])) == staged }
   }
 
@@ -686,12 +707,15 @@ extension Git {
 
   private enum RecreateProgress { case complete, unused }
 
-  /// How far a cut-off recreate got. Nil when someone has worked in the checkout since.
-  private static func progress(_ path: String, admin: String?, _ notes: RemovalNotes, main: String) -> RecreateProgress? {
-    guard let admin, let head = notes.head, output(g(path, ["rev-parse", "--verify", "HEAD^{commit}"])) == head else { return nil }
+  /// How far a cut-off recreate got. Nil when someone has worked in the checkout since. Throws
+  /// when that can't be told, as on a full disk: Git needs room even to compare files.
+  private static func progress(_ path: String, admin: String?, _ notes: RemovalNotes, main: String) throws(GitError) -> RecreateProgress? {
+    guard let admin, let head = notes.head, output(g(path, ["rev-parse", "--verify", "HEAD^{commit}"])) == head,
+      !inProgressOperations.contains(where: { entryExists(admin + "/" + $0) }),
+      g(path, ["ls-files", "--unmerged"]).stdout.isEmpty else { return nil }
     do throws(GitError) {
       let headTree = try checked(g(path, ["rev-parse", "--verify", "\(head)^{tree}"]))
-      guard let index = stagedTree(admin, main: main) else { return nil }
+      guard let index = stagedTree(admin, main: main) else { throw GitError("Git couldn’t read its index.") }
       let onDisk = try workingTreeForRemoval(path, headTree: headTree)
       func changes(_ tree: String) throws(GitError) -> Set<Substring> {
         Set(try checked(g(path, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", tree, onDisk])).split(separator: "\0"))
@@ -702,14 +726,24 @@ extension Git {
       guard index == headTree || index == notes.index else { return nil }
       if try changes(headTree).isDisjoint(with: missing) { return .unused }
       // A file can be half written.
-      return holdsOnly([work, head], in: path, main: main) ? .unused : nil
-    } catch { return nil }
+      guard let partial = holdsOnly([work, head], in: path, main: main) else { throw GitError("Git couldn’t compare the files.") }
+      return partial ? .unused : nil
+    } catch { throw uncheckable(path, error, notes) }
+  }
+
+  /// Nothing was touched, and the marker stays, so trying again is all it takes.
+  private static func uncheckable(_ path: String, _ error: GitError, _ notes: RemovalNotes) -> GitError {
+    let saved = " Your changes are still saved" + (notes.recovery.map { " on branch \($0)" } ?? "") + "."
+    let full = [path, FileManager.default.temporaryDirectory.path].contains { !WorktreePutBack.hasRoom(for: 32 << 20, at: $0) }
+    return full
+      ? GitError("The disk is full, so Walrus couldn’t check \(path)." + saved + " Free some space, then choose Recreate Worktree.")
+      : GitError("Couldn’t check \(path). \(error.message)" + saved + " Walrus will try again.")
   }
 
   /// Put the saved work back into a checkout Git has just made, then forget the notes. With
   /// `restored` it was found to be there already, and no file is written.
   private static func finishRecreate(_ path: String, main: String, notes: RemovalNotes,
-                                     restored: Bool = false, result: inout RecreatedWorktree) {
+                                     restored: Bool = false, stage: String, result: inout RecreatedWorktree) throws(GitError) {
     let caseConfig = volumeIgnoresCase(path) ? [] : ["-c", "core.ignorecase=false"]
     let (work, index, extras, recovery) = (notes.work, notes.index, notes.extras, notes.recovery)
     result.recoveryBranch = recovery
@@ -722,24 +756,34 @@ extension Git {
       if let work, !restored {
         // No hooks: `post-checkout` ran once already, for `worktree add`.
         let config = caseConfig + ["--literal-pathspecs", "-c", "core.fileMode=true", "-c", "core.hooksPath=/dev/null"]
-        var files = WorktreePutBack(path: path, main: main, head: head, work: work, exact: extras.exact == true) { args, input, index in
-          tracedGit(path, cwd: path, config + args, input: input, index: index)
+        var files = WorktreePutBack(path: path, main: main, head: head, work: work, exact: extras.exact == true,
+                                    raw: Set(extras.raw.keys), stage: stage) { args, input, index, output in
+          tracedGit(path, cwd: path, config + args, input: input, index: index, output: output)
         }
         var failed = [String]()
         let began = files.run()
+        if let folder = files.leftover { result.keptFolders.append(folder) }
         recreateCheckpoint?(.written)
+        var full = files.outOfSpace
         if began {
-          failed = files.failed + extras.restore(at: path, work: work).filter { !files.failed.contains($0) }
+          failed = files.failed + extras.restrict(at: path).filter { !files.failed.contains($0) }
           // Exactly the saved index, whatever a hook staged. A path can't stop another here.
           if let index {
             // From scratch. Git trusts the sizes it noted for a file over what is in it.
             if !tracedGit(path, cwd: path, config + ["read-tree", index]).ok {
               failed.append("staged changes")
+              if let admin = absoluteGitDir(path), !WorktreePutBack.hasRoom(for: 0, at: admin) { full = true }
               result.leftoverLock = absoluteGitDir(path).map { $0 + "/index.lock" }.flatMap { entryExists($0) ? $0 : nil }
             }
             _ = tracedGit(path, cwd: path, config + ["update-index", "-q", "--refresh"])
           }
           failed += extras.respell(at: path)
+        }
+        if full {
+          // The marker, the notes and the branch stay, so this starts again once there is room.
+          throw GitError("The disk is full, so Walrus couldn’t put back "
+            + (failed.isEmpty ? "your saved changes" : shownNames(failed)) + " in \(path). Everything is still saved"
+            + (recovery.map { " on branch \($0)" } ?? "") + ". Free some space, then choose Recreate Worktree.")
         }
         result.unrestored = failed
         if began && failed.isEmpty {

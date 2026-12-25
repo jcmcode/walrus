@@ -1227,7 +1227,7 @@ enum EditorSnapshots: SnapshotArea {
     /// Holds a drag of `type` over `point`; its destination, unless it refuses.
     func hold(_ type: UTType, at point: CGPoint) -> (NSView, PaneDragChecks.FakeDrag)? {
       let type = NSPasteboard.PasteboardType(type.identifier)
-      let board = NSPasteboard(name: .init("walrus-editor-drag-check"))
+      let board = NSPasteboard(name: .init("walrus-editor-drag-check-\(getpid())"))
       board.clearContents()
       board.declareTypes([type], owner: nil)
       board.setData(Data("{}".utf8), forType: type)
