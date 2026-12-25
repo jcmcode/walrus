@@ -924,7 +924,7 @@ func sessionWireTests(_ t: T) throws {
 
 // File scope: two classes local to one `withFakeAgent` closure get the same Objective-C name.
 @MainActor private final class HostWindow {
-  var mirrors: [UUID: ThreadSession] = [:]
+  let mirrors = Mirrors()
   var returned: [String] = []
 }
 
@@ -955,22 +955,16 @@ func sessionHostQueueTests(_ t: T) throws {
       let store = makeStore(in: dir)
       let thread = ThreadInfo(projectID: project.id, agent: "fake", cwd: rig.dir.path)
       store.seed(project, [thread])
-      store.flush()
       let bridge = "/tmp/walrus-queue-test-\(UUID()).sock"
       bridges.append(bridge)
       let client = try SessionHostClient(helper: helper, store: store, handoffs: dir.appendingPathComponent("handoffs"),
         bridgePath: bridge, hostFeatures: host, windowFeatures: window)
       let state = HostWindow()
-      client.sessionForDelivery = { [weak client] info in
-        if let s = state.mirrors[info.id] { return s }
-        guard let client else { return nil }
-        let s = client.session(info, spec: spec, cached: [])
+      state.mirrors.serve(client, spec: { _ in spec }) { s in
         s.onPromptsReturned = { [weak s] _, back in
           state.returned += back.map(\.text)
           s?.returnsSaved(back.compactMap(\.id)) {}  // as a window that saved them
         }
-        state.mirrors[info.id] = s
-        return s
       }
       try client.start()
       try client.configure(config, projects: [project])
@@ -1041,7 +1035,7 @@ func sessionHostQueueTests(_ t: T) throws {
       try client.quit()
       let (replacement, _, nextWindow) = try open()
       defer { try? replacement.quit() }
-      nextWindow.mirrors[info.id] = child
+      nextWindow.mirrors.sessions[info.id] = child
       let prior = child.stopCount
       replacement.reconnect([child])
       t.expect(child.stopCount != prior)
@@ -1243,12 +1237,7 @@ func sessionHostQueueTests(_ t: T) throws {
       let next = try SessionHostClient(helper: helper, store: store, handoffs: dir.appendingPathComponent("handoffs"),
         bridgePath: "/tmp/walrus-queue-test-\(UUID()).sock", recoverHandoff: false)
       defer { try? next.quit() }
-      var mirror: ThreadSession?
-      next.sessionForDelivery = { [weak next] info in
-        if let mirror { return mirror }
-        mirror = next?.session(info, spec: spec, cached: store.loadTranscript(info.id))
-        return mirror
-      }
+      Mirrors().serve(next, cached: { store.loadTranscript($0.id) }) { _ in spec }
       try next.start()
       try next.configure(config, projects: [project])
       let m = next.sessionForDelivery!(s.thread)!
@@ -1278,14 +1267,7 @@ func sessionHostQueueTests(_ t: T) throws {
         bridgePath: "/tmp/walrus-queue-test-\(UUID()).sock")
       defer { try? client.quit() }
       var back: [ReturnedPrompt] = []
-      var mirror: ThreadSession?
-      client.sessionForDelivery = { [weak client] info in
-        if let mirror { return mirror }
-        let m = client?.session(info, spec: spec, cached: [])
-        m?.onPromptsReturned = { _, prompts in back += prompts }
-        mirror = m
-        return m
-      }
+      Mirrors().serve(client, spec: { _ in spec }) { $0.onPromptsReturned = { _, prompts in back += prompts } }
       t.eq(store.loadTranscript(thread.id).count, 3)
       try client.start()
       try client.configure(config, projects: [project])
@@ -1382,7 +1364,6 @@ func sessionHostQueueTests(_ t: T) throws {
       let store = makeStore(in: dir)
       let thread = ThreadInfo(projectID: project.id, agent: "fake", cwd: rig.dir.path)
       store.seed(project, [thread])
-      store.flush()
       let bridge = "/tmp/walrus-queue-test-\(UUID()).sock"
       /// A window whose process is `owner`, so killing that plays a crash. Without
       /// `receipts` it takes prompts back but never says it saved them, as a window does
@@ -1395,17 +1376,13 @@ func sessionHostQueueTests(_ t: T) throws {
         let client = try SessionHostClient(helper: helper, store: store, handoffs: dir.appendingPathComponent("handoffs"),
           bridgePath: bridge, grace: grace, owner: owner.processIdentifier, windowFeatures: window)
         let seen = ReceiptWindow()
-        client.sessionForDelivery = { [weak client] info in
-          if let s = seen.mirror { return s }
-          guard let client else { return nil }
-          let s = client.session(info, spec: spec, cached: [])
+        Mirrors().serve(client, spec: { _ in spec }) { s in
           s.onPromptsReturned = { [weak s] _, back in
             seen.returned += back
             let ids = back.compactMap(\.id)
             if receipts { s?.returnsSaved(ids) { seen.confirmed += ids } }
           }
           seen.mirror = s
-          return s
         }
         try client.start()
         try client.configure(config, projects: [project])

@@ -17,8 +17,7 @@ private extension SkillFixture {
     let dir = dir ?? repo
     try git(dir, "checkout", "-qb", "reveal")
     try skillWrite(dir.appendingPathComponent(".gitignore"), rules)
-    try git(dir, "add", ".gitignore")
-    try git(dir, "commit", "-qm", "own rules")
+    try gitCommit(dir, "own rules", ".gitignore")
   }
   func status(_ dir: URL) throws -> String { try output(dir, "status", "--porcelain", "--untracked-files=all") }
   var rules: String { (try? String(contentsOf: exclude, encoding: .utf8)) ?? "" }
@@ -323,8 +322,7 @@ func skillStageAllTests(_ t: T) throws {
     let file = f.repo.appendingPathComponent("a.txt")
     func save(_ text: String) throws {
       try skillWrite(file, text)
-      try git(f.repo, "add", "a.txt")
-      try git(f.repo, "commit", "-qm", text)
+      try gitCommit(f.repo, text, "a.txt")
     }
     try save("base")
     try git(f.repo, "checkout", "-qb", "side")
@@ -359,8 +357,7 @@ func skillStageAllTests(_ t: T) throws {
     try f.fm.createDirectory(at: source, withIntermediateDirectories: false)
     try git(source, "init", "-q")
     try skillWrite(source.appendingPathComponent("file"), "one")
-    try git(source, "add", "file")
-    try git(source, "commit", "-qm", "one")
+    try gitCommit(source, "one", "file")
     try git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", source.path, "sub")
     try git(repo, "commit", "-qm", "submodule")
     try skillWrite(repo.appendingPathComponent("sub/file"), "two")

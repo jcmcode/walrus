@@ -249,8 +249,7 @@ func skillLayoutTests(_ t: T) throws {
       default: break
       }
       if ["file", "agents-file", "reverse", "outside", "agents-outside", "claude"].contains(kind) {
-        try git(f.repo, "add", "-A")
-        try git(f.repo, "commit", "-qm", "layout")
+        try gitCommit(f.repo, "layout")
       }
       let project = Project(name: "Project", path: path)
       try f.store.choose(f.refresh(), scope: SkillScope(projects: [project.id]))

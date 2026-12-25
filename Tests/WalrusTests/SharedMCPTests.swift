@@ -299,7 +299,6 @@ func mcpHostTests(_ t: T) throws {
     config.subagentsEnabled = false
     let thread = ThreadInfo(projectID: project.id, agent: spec.id, cwd: rig.dir.path)
     store.seed(project, [thread])
-    store.flush()
     for old in [true, false] {
       try secrets.save([])
       let client = try SessionHostClient(helper: Bundle.main.executableURL!, store: store,

@@ -196,6 +196,27 @@ extension AppModel {
   }
 }
 
+extension Snapshots {
+  /// The four chats the split-layout pictures stage, titled `titles` and a minute apart.
+  static func quartet(_ project: Project, _ titles: [String]) -> [ThreadInfo] {
+    zip(["claude", "codex", "agy", "claude"], titles).enumerated().map { i, spec in
+      ThreadInfo(projectID: project.id, agent: spec.0, title: spec.1, cwd: project.path, branch: "main")
+        .aged(TimeInterval(60 * i))
+    }
+  }
+}
+
+extension AppModel {
+  /// A session for each of `threads`, with a model to show in its composer.
+  func showDefaultModel(_ threads: [ThreadInfo]) {
+    for thread in threads {
+      let s = session(for: thread)
+      s.models = [SessionChoice(id: "default", name: "Default model")]
+      s.currentModel = "default"
+    }
+  }
+}
+
 extension ThreadInfo {
   /// Last used `seconds` ago, so demo rows sort and show different times.
   func aged(_ seconds: TimeInterval) -> ThreadInfo {

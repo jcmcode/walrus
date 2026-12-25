@@ -263,11 +263,6 @@ func recreateMixTests(_ t: T) throws {
 
 /// A `post-checkout` hook, or someone quick, can be in the way of a path. Only of that one.
 func recreateObstacleTests(_ t: T) throws {
-  func hook(_ repo: String, _ body: String) throws {
-    try fm.createDirectory(atPath: repo + "/.git/hooks", withIntermediateDirectories: true)
-    try ("#!/bin/sh\n" + body + "\n").write(toFile: repo + "/.git/hooks/post-checkout", atomically: true, encoding: .utf8)
-    chmod(repo + "/.git/hooks/post-checkout", 0o755)
-  }
   func work(_ tree: Tree) throws {
     try tree.drop("swap")
     try tree.put("swap", "now a file\n")
@@ -291,7 +286,7 @@ func recreateObstacleTests(_ t: T) throws {
       try work(tree)
       let want = look(tree.path)
       _ = try Git.removeWorktreeKeepingThreads(path: tree.path).get()
-      try hook(repo, body)
+      try gitHook(repo, "post-checkout", body)
       let done = try Git.recreateWorktree(repo: repo, path: tree.path, branch: "topic").get()
       let now = look(tree.path)
       t.expect(now == want, "\(name): \(differences(want, now))")
@@ -310,7 +305,7 @@ func recreateObstacleTests(_ t: T) throws {
       if name == "locked folder" { try tree.drop("other/file"); try tree.link("other/file", "folder/a") }
       let want = look(tree.path)
       _ = try Git.removeWorktreeKeepingThreads(path: tree.path).get()
-      try hook(repo, body)
+      try gitHook(repo, "post-checkout", body)
       let done = try Git.recreateWorktree(repo: repo, path: tree.path, branch: "topic").get()
       chmod(tree.path + "/other", 0o755)
       t.expect(done.unrestored.sorted() == blocked && done.restoreFailed && done.recoveryBranch == "walrus-wt-delete-1", "\(name): \(done)")
@@ -321,7 +316,7 @@ func recreateObstacleTests(_ t: T) throws {
       t.expect(rev(repo, ["for-each-ref", "--format=%(refname)", "refs/walrus/removed"]).contains("/work"), "\(name): notes dropped")
       t.expect(!Git.removalPending(tree.path) && Git.recoverWorktreeRemovals().isEmpty, name)
       // It isn't forgotten by the next round either.
-      try hook(repo, "true")
+      try gitHook(repo, "post-checkout", "true")
       _ = try Git.removeWorktreeKeepingThreads(path: tree.path).get()
       t.expect(try Git.recreateWorktree(repo: repo, path: tree.path, branch: "topic").get().earlierBranches == ["walrus-wt-delete-1"], name)
     }

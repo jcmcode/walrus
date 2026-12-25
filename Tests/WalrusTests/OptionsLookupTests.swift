@@ -171,7 +171,6 @@ func optionsLookupHostTests(_ t: T) throws {
       let store = makeStore(in: dir)
       let project = Project(name: "Test", path: rig.dir.path)
       store.seed(project, [])
-      store.flush()
       let bridge = "/tmp/walrus-lookup-test-\(UUID()).sock"
       defer { try? FileManager.default.removeItem(atPath: bridge) }
       let client = try SessionHostClient(

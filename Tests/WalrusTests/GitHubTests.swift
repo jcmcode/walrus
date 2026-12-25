@@ -4,8 +4,7 @@ import WalrusCore
 private func gh_makeRepo() -> String {
   let dir = makeRepo()
   write(dir, "README.md", "hello\n")
-  sh(dir, ["add", "."])
-  sh(dir, ["commit", "-q", "-m", "init"])
+  try? gitCommit(dir, "init")
   return dir
 }
 
@@ -394,8 +393,7 @@ private func githubWorkspaceTests(_ t: T) throws {
   // Issue → new worktree on a new branch from the default branch (even when HEAD is elsewhere).
   sh(repo, ["checkout", "-q", "-b", "other"])
   try? "other\n".write(toFile: repo + "/other.txt", atomically: true, encoding: .utf8)
-  sh(repo, ["add", "."])
-  sh(repo, ["commit", "-q", "-m", "other"])
+  try gitCommit(repo, "other")
   let mainSHA = rev(repo, ["rev-parse", "main"])
   switch GitHubAssign.prepareWorkspace(
     repo: repo, item: iss, branch: "issue-42-fix-the-thing", worktree: true, root: "sibling")
@@ -445,8 +443,7 @@ private func githubWorkspaceTests(_ t: T) throws {
   sh(repo, ["push", "-q", "origin", "main"])
   sh(repo, ["checkout", "-q", "-b", "pr-src", "main"])
   try? "pr\n".write(toFile: repo + "/pr.txt", atomically: true, encoding: .utf8)
-  sh(repo, ["add", "."])
-  sh(repo, ["commit", "-q", "-m", "pr work"])
+  try gitCommit(repo, "pr work")
   let prSHA = rev(repo, ["rev-parse", "HEAD"])
   sh(repo, ["push", "-q", "origin", "HEAD:refs/pull/7/head"])
   sh(repo, ["checkout", "-q", "other"])

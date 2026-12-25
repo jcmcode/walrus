@@ -179,7 +179,6 @@ func skillHostTests(_ t: T) throws {
     let store = makeStore(in: f.store.directory)
     let thread = ThreadInfo(projectID: f.project.id, agent: spec.id, cwd: f.repo.path)
     store.seed(f.project, [thread])
-    store.flush()
     for legacy in [true, false] {
       let client = try SessionHostClient(helper: Bundle.main.executableURL!, store: store,
         handoffs: rig.dir.appendingPathComponent("hosts"), bridgePath: "/tmp/walrus-skills-\(UUID()).sock",

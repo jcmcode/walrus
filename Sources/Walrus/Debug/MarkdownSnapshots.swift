@@ -45,24 +45,13 @@ enum MarkdownSnapshots: SnapshotArea {
     try? plan.write(to: planURL, atomically: true, encoding: .utf8)
 
     let project = Project(name: "walrus", path: projectDir.path)
-    let specs: [(String, String)] = [
-      ("claude", "Plan the split layout refactor"), ("codex", "Fix ACP reconnect race on wake"),
-      ("agy", "Write release notes"), ("claude", "Audit file watchers"),
-    ]
-    let threads = specs.enumerated().map { i, spec in
-      var t = ThreadInfo(projectID: project.id, agent: spec.0, title: spec.1, cwd: project.path, branch: "main")
-      t.updated = Date().addingTimeInterval(TimeInterval(-60 * i))
-      return t
-    }
+    let threads = Snapshots.quartet(
+      project, ["Plan the split layout refactor", "Fix ACP reconnect race on wake", "Write release notes", "Audit file watchers"])
 
     func model(_ n: Int, build: (AppModel) -> Void) -> AppModel {
       let m = Snapshots.scratchModel(in: tmp, prefix: "\(n)-")
       m.stage([project], threads)
-      for t in threads {
-        let s = m.session(for: t)
-        s.models = [SessionChoice(id: "default", name: "Default model")]
-        s.currentModel = "default"
-      }
+      m.showDefaultModel(threads)
       m.existingSession(threads[0].id)?.items = [
         ChatItem(id: "u1", kind: .user, text: "Write up a plan for the split layout refactor."),
         ChatItem(id: "a1", kind: .assistant, text: "I wrote the plan to `docs/plan.md`. It covers the geometry pass and the tests."),

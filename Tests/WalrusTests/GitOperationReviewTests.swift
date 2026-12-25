@@ -9,11 +9,6 @@ private func save(_ dir: String, _ files: [String: String], _ message: String) t
   try git(dir, ["commit", "-q", "--allow-empty", "-m", message])
 }
 
-private func script(_ dir: String, _ path: String, _ body: String) {
-  write(dir, path, "#!/bin/sh\n" + body + "\n")
-  chmod(dir + "/" + path, 0o755)
-}
-
 private func names(_ dir: String) -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).sorted() }
 
 private func attempt(_ operation: GitOperation, _ dir: String) -> Result<GitOperationResult, GitOperationFailure> {
@@ -97,7 +92,7 @@ func gitOperationReviewTests(_ t: T) throws {
     try repo { dir in
       try fork(dir)
       let old = rev(dir, ["rev-parse", "topic"])
-      script(dir, ".git/sign", edit + "\nexit 1")
+      try shellScript(dir + "/.git/sign", edit + "\nexit 1")
       try git(dir, ["config", "gpg.program", dir + "/.git/sign"])
       try git(dir, ["config", "commit.gpgsign", "true"])
       let said = message(attempt(rebase, dir))
@@ -114,8 +109,7 @@ func gitOperationReviewTests(_ t: T) throws {
       write(dir, ".gitattributes", "b.txt merge=flaky\n")
       write(dir, "b.txt", "base\n")
       write(dir, "a.txt", "a\n")
-      try git(dir, ["add", "."])
-      try git(dir, ["commit", "-qm", "base"])
+      try gitCommit(dir, "base")
       try git(dir, ["switch", "-qc", "topic"])
       write(dir, "b.txt", "topic\n")
       try git(dir, ["commit", "-qam", "topic"])
@@ -130,7 +124,7 @@ func gitOperationReviewTests(_ t: T) throws {
         (unset GIT_INDEX_FILE GIT_DIR; while [ ! -e .git/REBASE_HEAD ] || [ -e .git/index.lock ]; do sleep 0.05; done
         sleep 0.2; echo agent > a.txt; git add a.txt) & fi
         """
-      script(dir, ".git/driver", "[ -d .git/rebase-merge ] || exit 0\n" + (staged ? edit + "\n" : "") + "exit 1")
+      try shellScript(dir + "/.git/driver", "[ -d .git/rebase-merge ] || exit 0\n" + (staged ? edit + "\n" : "") + "exit 1")
       try git(dir, ["config", "merge.flaky.driver", dir + "/.git/driver"])
       let said = message(attempt(rebase, dir))
       if staged {
@@ -250,7 +244,7 @@ func gitOperationReviewTests(_ t: T) throws {
     try fork(dir)
     try git(dir, ["switch", "-q", "main"])
     let before = rev(dir, ["rev-parse", "HEAD"])
-    script(dir, ".git/hooks/pre-merge-commit", "echo hook > a.txt")
+    try gitHook(dir, "pre-merge-commit", "echo hook > a.txt")
     t.expect(message(attempt(merge("topic"), dir)).contains("while the pre-merge-commit hook ran"))
     t.eq(rev(dir, ["status", "--porcelain"]), "M a.txt")
     t.eq(rev(dir, ["rev-parse", "HEAD"]), before)
@@ -350,7 +344,7 @@ func gitOperationReviewTests(_ t: T) throws {
     try git(dir, ["branch", "behind"])
     try save(dir, ["m.txt": "m\n"], "main1")
     try git(dir, ["switch", "-q", "behind"])
-    script(dir, ".git/hooks/post-merge", "git commit -q --allow-empty -m hook")
+    try gitHook(dir, "post-merge", "git commit -q --allow-empty -m hook")
     for fast in [true, false] {
       try git(dir, ["reset", "-q", "--hard", "main~1"])
       guard case .success(let landed) = attempt(merge("main", into: "behind", fast: fast), dir) else {

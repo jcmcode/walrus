@@ -1,15 +1,6 @@
 import Foundation
 import WalrusCore
 
-private func hook(_ repo: String, _ body: String?) throws {
-  let file = repo + "/.git/hooks/post-checkout"
-  try? FileManager.default.removeItem(atPath: file)
-  guard let body else { return }
-  try FileManager.default.createDirectory(atPath: repo + "/.git/hooks", withIntermediateDirectories: true)
-  try ("#!/bin/sh\n" + body + "\n").write(toFile: file, atomically: true, encoding: .utf8)
-  chmod(file, 0o755)
-}
-
 /// The removal tests' repository with staged and unstaged edits, removed.
 private func removed(_ body: (String, String) throws -> Void) throws {
   try withRemoval { repo, path, _ in
@@ -36,7 +27,7 @@ private func isBack(_ t: T, _ repo: String, _ path: String, line: UInt = #line) 
 /// Git keeps a checkout whose post-checkout hook failed, and only then reports the failure.
 func recreateHookTests(_ t: T) throws {
   try removed { repo, path in
-    try hook(repo, "echo broken hook >&2; exit 2")
+    try gitHook(repo, "post-checkout", "echo broken hook >&2; exit 2")
     let result = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
     t.expect(result.restoredChanges && result.recoveryBranch == nil)
     isBack(t, repo, path)
@@ -134,8 +125,7 @@ func rollbackMovedBranchTests(_ t: T) throws {
     try interrupted(step) { repo, path, parked in
       let old = rev(repo, ["rev-parse", "topic"])
       write(repo, "later.txt", "later")
-      try git(repo, ["add", "later.txt"])
-      try git(repo, ["commit", "-qm", "later"])
+      try gitCommit(repo, "later", "later.txt")
       try git(repo, ["update-ref", "refs/heads/topic", "HEAD"])
       for _ in 0..<2 {
         t.expect(Git.recoverWorktreeRemovals().joined().contains("has changed"), "\(step)")
@@ -195,8 +185,7 @@ func removedBranchTests(_ t: T) throws {
           let before = has()
           if moved, before {
             write(repo, "later.txt", "later")
-            try git(repo, ["add", "later.txt"])
-            try git(repo, ["commit", "-qm", "later"])
+            try gitCommit(repo, "later", "later.txt")
             try git(repo, ["update-ref", "refs/heads/fresh", "HEAD"])
           }
           _ = Git.recoverWorktreeRemovals()
@@ -456,8 +445,7 @@ func outlivingGitTests(_ t: T) throws {
     useRemovalRecovery(in: repo)
     defer { forgetRemovalRecovery() }
     write(repo, "readme", "original\n")
-    try git(repo, ["add", "."])
-    try git(repo, ["commit", "-qm", "base"])
+    try gitCommit(repo, "base")
     let path = try Git.addWorktree(repo: repo, branch: "topic", root: "sibling").get()
     write(path, "readme", "staged")
     try git(path, ["add", "readme"])
@@ -466,7 +454,7 @@ func outlivingGitTests(_ t: T) throws {
     _ = try Git.removeWorktreeKeepingThreads(path: path).get()
     let flags = repo + "/.git/flags"
     try fm.createDirectory(atPath: flags, withIntermediateDirectories: false)
-    try hook(repo, "touch '\(flags)/started'; while [ ! -e '\(flags)/go' ]; do sleep 0.05; done; \(edits ? "echo hook > readme; " : "")touch '\(flags)/done'")
+    try gitHook(repo, "post-checkout", "touch '\(flags)/started'; while [ ! -e '\(flags)/go' ]; do sleep 0.05; done; \(edits ? "echo hook > readme; " : "")touch '\(flags)/done'")
     let worker = removalProcess(repo, "recreate-never")
     worker.standardOutput = FileHandle.nullDevice
     try worker.run()
@@ -483,7 +471,7 @@ func outlivingGitTests(_ t: T) throws {
     }
     write(flags, "go", "")
     t.expect(spin(20) { fm.fileExists(atPath: flags + "/done") })
-    try hook(repo, nil)
+    try gitHook(repo, "post-checkout", nil)
     var message = ""
     t.expect(spin(20) { message += Git.recoverWorktreeRemovals().joined(); return !Git.removalPending(path) }, message)
     if edits {
@@ -624,8 +612,7 @@ func unfinishedKindsTests(_ t: T) throws {
       defer { forgetRemovalRecovery() }
       try fm.createSymbolicLink(atPath: path + "/link", withDestinationPath: "readme")
       try fm.createSymbolicLink(atPath: path + "/broken", withDestinationPath: "../nowhere")
-      try git(path, ["add", "."])
-      try git(path, ["commit", "-qm", "links"])
+      try gitCommit(path, "links")
       write(path, "readme", "edited")
       _ = try Git.removeWorktreeKeepingThreads(path: path).get()
       if kind == "moved branch" {
@@ -764,7 +751,7 @@ func earlyWriteTests(_ t: T) throws {
 /// A hook that always takes too long must not be started again and again.
 func slowHookTests(_ t: T) throws {
   try removed { repo, path in
-    try hook(repo, "echo x >> '\(repo)/.git/hook-runs'; sleep 3")
+    try gitHook(repo, "post-checkout", "echo x >> '\(repo)/.git/hook-runs'; sleep 3")
     Git.recreateTimeLimit = 1
     defer { Git.recreateTimeLimit = 120 }
     guard case .failure(let error) = Git.recreateWorktree(repo: repo, path: path, branch: "topic") else { return t.fail("no timeout") }
@@ -776,7 +763,7 @@ func slowHookTests(_ t: T) throws {
     t.eq(fileText(repo + "/.git/hook-runs"), "x\n")
     t.expect(!FileManager.default.fileExists(atPath: path))
     // Once the hook is quicker, everything is still there to put back.
-    try hook(repo, nil)
+    try gitHook(repo, "post-checkout", nil)
     _ = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
     isBack(t, repo, path)
   }
@@ -920,8 +907,7 @@ func fullDiskTests(_ t: T) throws {
       let lines = String(repeating: "0123456789abcde\n", count: 750_000)
       write(repo, "big", kind == "line endings" ? lines : "small\n")
       write(repo, "other", "other\n")
-      try git(repo, ["add", "."])
-      try git(repo, ["commit", "-qm", "base"])
+      try gitCommit(repo, "base")
       let path = try Git.addWorktree(repo: repo, branch: "topic", root: volume + "/" + UUID().uuidString).get()
       let name = kind == "untracked" ? "new" : "big"
       let fresh = fileText(path + "/" + name)
@@ -976,8 +962,7 @@ func oneDiskTests(_ t: T) throws {
     useRemovalRecovery(in: repo)
     defer { forgetRemovalRecovery() }
     for name in ["big", "other", "gone"] { write(repo, name, name + "\n") }
-    try git(repo, ["add", "."])
-    try git(repo, ["commit", "-qm", "base"])
+    try gitCommit(repo, "base")
     let path = try Git.addWorktree(repo: repo, branch: "topic", root: "sibling").get()
     // Random enough that Git can't make it small.
     var seed: UInt64 = 7

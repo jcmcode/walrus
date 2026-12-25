@@ -87,8 +87,7 @@ func chromeGitSyncTests(_ t: T) throws {
     try git(base, "init", "-q", "--bare", "-b", "main", remote.path)
     try git(base, "clone", "-q", remote.path, a.path)
     try "one\n".write(to: a.appendingPathComponent("f.txt"), atomically: true, encoding: .utf8)
-    try git(a, "add", ".")
-    try git(a, "commit", "-q", "-m", "one")
+    try gitCommit(a, "one")
     try git(a, "push", "-q", "-u", "origin", "HEAD:main")
     try git(base, "clone", "-q", remote.path, b.path)
 

@@ -84,8 +84,7 @@ func fileContentSearchTests(_ t: T) throws {
     try git(dir, "init", "-q")
     t.expect(FileContentSearch.isRepository(dir.path) && FileContentSearch.isRepository(dir.appendingPathComponent("src").path))
     try write(".gitignore", "ignored/\nnode_modules/\n")
-    try git(dir, "add", "--", "src/main.swift", ".gitignore")
-    try git(dir, "commit", "-qm", "baseline")
+    try gitCommit(dir, "baseline", "src/main.swift", ".gitignore")
 
     let found = FileContentSearch.searchBlocking("needle", cwd: dir.path)
     t.eq(FileContentSearch.searchBlocking("needle", cwd: dir.path, limit: .max), found)

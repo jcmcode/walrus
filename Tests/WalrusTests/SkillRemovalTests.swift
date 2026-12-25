@@ -234,8 +234,7 @@ func skillRemovalShownTests(_ t: T) throws {
       _ = try r.refresh()
       let tree = URL(fileURLWithPath: r.tree)
       try skillWrite(tree.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
-      try git(tree, "add", ".gitignore")
-      try git(tree, "commit", "-qm", "show skills")
+      try gitCommit(tree, "show skills", ".gitignore")
       t.expect(rev(r.tree, ["status", "--porcelain", "-uall"]).contains(".agents/skills/demo/SKILL.md"))
       try body(r)
     }
@@ -252,8 +251,7 @@ func skillRemovalShownTests(_ t: T) throws {
   try shown { r in
     let tree = URL(fileURLWithPath: r.tree)
     try skillWrite(tree.appendingPathComponent(".agents/skills/team/SKILL.md"), "team")
-    try git(tree, "add", ".agents/skills/team/SKILL.md")
-    try git(tree, "commit", "-qm", "team skill")
+    try gitCommit(tree, "team skill", ".agents/skills/team/SKILL.md")
     try skillWrite(tree.appendingPathComponent(".agents/skills/team/SKILL.md"), "team edit")
     try skillWrite(tree.appendingPathComponent(".agents/skills/team/more.md"), "more")
     try skillWrite(tree.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
@@ -326,8 +324,7 @@ func skillRemovalBulkTests(_ t: T) throws {
   for (file, body) in [(".env", "SECRET=1"), (".agents/skills/mine/notes.txt", "mine")] {
     try withSkill("ignored", before: { f in
       try skillWrite(f.repo.appendingPathComponent(".gitignore"), ".env\n.agents/skills/mine\n")
-      try git(f.repo, "add", ".gitignore")
-      try git(f.repo, "commit", "-qm", "ignore")
+      try gitCommit(f.repo, "ignore", ".gitignore")
     }) { r in
       let item = try r.bulk()
       try skillWrite(URL(fileURLWithPath: r.tree + "/" + file), body)
@@ -552,8 +549,7 @@ func skillRemovalRaceTests(_ t: T) throws {
       if round % 2 == 1 {
         let tree = URL(fileURLWithPath: r.tree)
         try skillWrite(tree.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
-        try git(tree, "add", ".gitignore")
-        try git(tree, "commit", "-qm", "show skills")
+        try gitCommit(tree, "show skills", ".gitignore")
       }
       try r.output("output/result.txt", "round \(round)")
       let stop = DispatchSemaphore(value: 0)

@@ -13,8 +13,7 @@ func gitHunkPatchTests(_ t: T) throws {
     .replacingOccurrences(of: "line 28\n", with: "line twenty-eight\nextra\n")
   write(dir, "f.txt", original)
   write(dir, "other.txt", "o\n")
-  try git(dir, ["add", "."])
-  try git(dir, ["commit", "-q", "-m", "init"])
+  try gitCommit(dir, "init")
   write(dir, "f.txt", edited)
 
   let raw = Git.fileDiff(dir, path: "f.txt", staged: false)
@@ -78,8 +77,7 @@ func gitHunkPatchTests(_ t: T) throws {
   // CRLF line endings and a missing final newline survive the round trip.
   try git(dir, ["config", "core.autocrlf", "false"])
   write(dir, "crlf.txt", "a\r\nb\r\nc")
-  try git(dir, ["add", "crlf.txt"])
-  try git(dir, ["commit", "-q", "-m", "crlf"])
+  try gitCommit(dir, "crlf", "crlf.txt")
   write(dir, "crlf.txt", "a\r\nB\r\nc\r\nd")
   let crlf = Git.fileDiff(dir, path: "crlf.txt", staged: false)
   guard let crlfPatch = Git.hunkPatch(crlf, hunk: 0) else { t.fail("crlf patch"); return }
@@ -135,8 +133,7 @@ private func gitHunkDiscardRaceTests(_ t: T) throws {
   // Two hunks with identical bodies: the only difference is where they are.
   let edited = original.replacingOccurrences(of: "\nold\n", with: "\nnew\n")
   write(dir, "r.txt", original)
-  try git(dir, ["add", "."])
-  try git(dir, ["commit", "-q", "-m", "init"])
+  try gitCommit(dir, "init")
   write(dir, "r.txt", edited)
   let raw = Git.fileDiff(dir, path: "r.txt", staged: false)
   t.eq(Git.parseDiff(raw).hunks.count, 2)
@@ -166,8 +163,7 @@ private func gitHunkDiscardRaceTests(_ t: T) throws {
   // Line-ending conversion goes through Git both ways: a CRLF working copy of an LF blob.
   try git(dir, ["config", "core.autocrlf", "true"])
   write(dir, "w.txt", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n")
-  try git(dir, ["add", "w.txt"])
-  try git(dir, ["commit", "-q", "-m", "lf"])
+  try gitCommit(dir, "lf", "w.txt")
   write(dir, "w.txt", "a\r\nB\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\ni\r\nj\r\nK\r\nl\r\n")
   let crlf = Git.fileDiff(dir, path: "w.txt", staged: false)
   t.eq(Git.parseDiff(crlf).hunks.count, 2)
@@ -183,8 +179,7 @@ private func gitHunkContextTests(_ t: T) throws {
   defer { try? FileManager.default.removeItem(atPath: dir) }
   let original = "a\nb\nc\nd\ne\nf\ng\nh\ni\nsame\n"
   write(dir, "f.txt", original)
-  try git(dir, ["add", "."])
-  try git(dir, ["commit", "-q", "-m", "init"])
+  try gitCommit(dir, "init")
   try git(dir, ["config", "diff.context", "0"])
   try git(dir, ["config", "diff.interHunkContext", "50"])
 
@@ -255,8 +250,7 @@ private func gitHunkPlacementTests(_ t: T) throws {
   let original = file(top: false, changed: [])
   let edited = file(top: true, changed: [3, 4])
   write(dir, "p.txt", original)
-  try git(dir, ["add", "."])
-  try git(dir, ["commit", "-q", "-m", "init"])
+  try gitCommit(dir, "init")
   write(dir, "p.txt", edited)
   let raw = Git.fileDiff(dir, path: "p.txt", staged: false)
   t.eq(Git.parseDiff(raw).hunks.count, 3)
@@ -301,8 +295,7 @@ private func gitHunkPathTests(_ t: T) throws {
   try FileManager.default.createDirectory(atPath: dir + "/Sources", withIntermediateDirectories: true)
   let names = ["Sources/config", "config", "sp ace.txt", "q\"uo\tte.txt", "latin.txt"]
   for name in names { write(dir, name, "one\ntwo\nthree\n") }
-  try git(dir, ["add", "."])
-  try git(dir, ["commit", "-q", "-m", "init"])
+  try gitCommit(dir, "init")
 
   // With `diff.noprefix` a patch for Sources/config names `Sources/config`, and `git apply`
   // strips the first component: it would land on the identical root-level `config`.
@@ -392,8 +385,7 @@ private func gitHunkDiscardInPlaceTests(_ t: T) throws {
   func ending(_ ls: [String]) -> String { ls.enumerated().map { i, l in i % 3 == 0 ? l + "\r\n" : l + "\n" }.joined() }
   let base = ending(lines)
   write(dir, "m.txt", base)
-  try git(dir, ["add", "."])
-  try git(dir, ["commit", "-q", "-m", "init"])
+  try gitCommit(dir, "init")
 
   // Mixed endings committed as they are (no conversion): the CR LF lines outside the hunk
   // stay CR LF, a 0600 file stays 0600 and the same inode, and the object database doesn't grow.
@@ -459,8 +451,7 @@ private func gitHunkDiscardInPlaceTests(_ t: T) throws {
   // file as it was, not half old and half new, and no saved copy behind.
   let longLines = (1...8).map { "a long line number \($0) of the committed text" }
   write(dir, "h.txt", longLines.joined(separator: "\n") + "\n")
-  try git(dir, ["add", "h.txt"])
-  try git(dir, ["commit", "-q", "-m", "long"])
+  try gitCommit(dir, "long", "h.txt")
   var shortened = longLines
   shortened[3] = "short"
   let shortText = shortened.joined(separator: "\n") + "\n"

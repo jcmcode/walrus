@@ -722,6 +722,14 @@ func remoteSessionTests(_ t: T) throws {
 
     let fakeHome = rig.dir.appendingPathComponent("fake-home")
     let ctrlDir = rig.dir.appendingPathComponent("ctrl")
+    /// While it exists the fake ssh can't reach the device.
+    let unreachable = ctrlDir.appendingPathComponent("unreachable")
+    /// Kills the ssh that holds the link to the device.
+    func cutConnection() {
+      let pid = (try? String(contentsOf: ctrlDir.appendingPathComponent("ssh.pid"), encoding: .utf8))
+        .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+      if let pid { kill(pid, SIGKILL) }
+    }
     let remoteWorkdir = rig.dir.appendingPathComponent("remote-repo")
     let supportDir = rig.dir.appendingPathComponent("support")
     for d in [fakeHome, ctrlDir, remoteWorkdir, supportDir] {
@@ -922,13 +930,7 @@ func remoteSessionTests(_ t: T) throws {
       let spec = AgentSpec(id: "fake", name: "Fake",
         command: [rig.python, rig.script.path, pidfile, "--log", "--replay", "--steer"])
       let config = remoteConfig([device])
-      let unreachable = ctrlDir.appendingPathComponent("unreachable")
       func agentPID() -> Int32? { (try? String(contentsOfFile: pidfile, encoding: .utf8)).flatMap { Int32($0) } }
-      func cutConnection() {
-        let pid = (try? String(contentsOf: ctrlDir.appendingPathComponent("ssh.pid"), encoding: .utf8))
-          .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if let pid { kill(pid, SIGKILL) }
-      }
       var ends = 0
       @MainActor func open(_ thread: ThreadInfo, _ items: [ChatItem] = []) -> ThreadSession {
         let s = ThreadSession(thread: thread, spec: spec, cachedItems: items)
@@ -1063,13 +1065,7 @@ func remoteSessionTests(_ t: T) throws {
       let otherPID = rig.dir.appendingPathComponent("other-agent.pid").path
       let other = AgentSpec(id: "other", name: "Other", command: [rig.python, rig.script.path, otherPID])
       var config = remoteConfig([device])
-      let unreachable = ctrlDir.appendingPathComponent("unreachable")
       func history() -> String { (try? String(contentsOfFile: pidfile + ".history", encoding: .utf8)) ?? "" }
-      func cutConnection() {
-        let pid = (try? String(contentsOf: ctrlDir.appendingPathComponent("ssh.pid"), encoding: .utf8))
-          .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if let pid { kill(pid, SIGKILL) }
-      }
       var ends = 0
       @MainActor func open(_ thread: ThreadInfo, _ items: [ChatItem] = []) -> ThreadSession {
         let s = ThreadSession(thread: thread, spec: spec, cachedItems: items)
@@ -1289,7 +1285,6 @@ func remoteSessionTests(_ t: T) throws {
       let thread = ThreadInfo(projectID: project.id, agent: "fake", cwd: project.path)
       let store = makeStore(in: rig.dir.appendingPathComponent("old-host-store"))
       store.seed(project, [thread])
-      store.flush()
       let handoffs = rig.dir.appendingPathComponent("old-host-handoffs")
       let bridge = "/tmp/walrus-remote-test-\(UUID()).sock"
       defer { try? FileManager.default.removeItem(atPath: bridge) }
@@ -1301,16 +1296,10 @@ func remoteSessionTests(_ t: T) throws {
 
       var returned: [ReturnedPrompt] = []
       var accepted: [String] = []
-      var mirrorRef: ThreadSession?
-      client.sessionForDelivery = { [weak client] info in
-        if let m = mirrorRef, m.thread.id == info.id { return m }
-        guard let client else { return nil }
-        let m = client.session(info, spec: spec, cached: [])
+      Mirrors().serve(client, spec: { _ in spec }) { m in
         m.configurePermissions(config: config, project: project)  // as the app does
         m.onPromptsReturned = { _, prompts in returned += prompts }
         m.onSubmissionAccepted = { _, id in accepted.append(id) }
-        mirrorRef = m
-        return m
       }
       try client.start()
       try client.configure(config, projects: [project])
@@ -1356,13 +1345,7 @@ func remoteSessionTests(_ t: T) throws {
       let client = try SessionHostClient(helper: Bundle.main.executableURL!, store: store,
         handoffs: rig.dir.appendingPathComponent("hosted-handoffs"), bridgePath: bridge)
       defer { try? client.quit() }
-      var mirrorRef: ThreadSession?
-      client.sessionForDelivery = { [weak client] info in
-        if let m = mirrorRef { return m }
-        mirrorRef = client?.session(info, spec: spec, cached: [])
-        mirrorRef?.configurePermissions(config: config, project: project)
-        return mirrorRef
-      }
+      Mirrors().serve(client, spec: { _ in spec }) { $0.configurePermissions(config: config, project: project) }
       try client.start()
       // Started before devices and projects existed, as a running app's host was.
       try client.configure(config, projects: [])

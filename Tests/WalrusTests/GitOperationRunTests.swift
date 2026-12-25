@@ -45,26 +45,16 @@ private func forkedRepo() throws -> String {
   let dir = makeRepo()
   write(dir, "a.txt", "a\n")
   write(dir, ".gitignore", ".env\n")
-  try commit(dir, "base")
+  try gitCommit(dir, "base")
   try git(dir, ["switch", "-qc", "topic"])
   write(dir, "one.txt", "1\n")
-  try commit(dir, "one")
+  try gitCommit(dir, "one")
   write(dir, "two.txt", "2\n")
-  try commit(dir, "two")
+  try gitCommit(dir, "two")
   try git(dir, ["switch", "-q", "main"])
   write(dir, "m.txt", "m\n")
-  try commit(dir, "main1")
+  try gitCommit(dir, "main1")
   return dir
-}
-
-private func commit(_ dir: String, _ message: String) throws {
-  try git(dir, ["add", "-A"])
-  try git(dir, ["commit", "-qm", message])
-}
-
-private func hook(_ dir: String, _ name: String, _ script: String) {
-  write(dir, ".git/hooks/" + name, "#!/bin/sh\n" + script + "\n")
-  chmod(dir + "/.git/hooks/" + name, 0o755)
 }
 
 func gitOperationRunTests(_ t: T) throws {
@@ -137,7 +127,7 @@ func gitOperationRunTests(_ t: T) throws {
     t.eq(rev(dir, ["symbolic-ref", "-q", "HEAD"]), "")
     t.eq(looked.commit, old)
     write(dir, "loose.txt", "x")
-    try commit(dir, "loose")
+    try gitCommit(dir, "loose")
     undoRefuses(looked.undo!, "belong to no branch")
     refuses(plan(.switchBranch(.init("main")), dir, refs: ["refs/heads/main"]), "belong to no branch")
     refuses(plan(.newBranch(name: "elsewhere", start: main), dir), "belong to no branch")
@@ -271,7 +261,7 @@ func gitOperationRunTests(_ t: T) throws {
     try git(dir, ["switch", "-qc", "behind", "topic~2"])
     for option in ["--squash", "--no-ff", "-s ours"] {
       try git(dir, ["config", "branch.behind.mergeOptions", option])
-      hook(dir, "post-merge", "echo \"$1\" > .git/ran")
+      try gitHook(dir, "post-merge", "echo \"$1\" > .git/ran")
       let topic = rev(dir, ["rev-parse", "topic"])
       let done = try run(mergePlan("topic", into: "behind", dir, fast: true)).get()
       t.eq(rev(dir, ["rev-parse", "HEAD"]), topic)
@@ -290,7 +280,7 @@ func gitOperationRunTests(_ t: T) throws {
     try git(dir, ["switch", "-q", "main"])
     refuses(mergePlan("topic", into: "main", dir, fast: true), "commits of its own")
     // A hook that fails after the merge doesn't undo it; one before it changes nothing.
-    hook(dir, "pre-merge-commit", "echo not today >&2; exit 1")
+    try gitHook(dir, "pre-merge-commit", "echo not today >&2; exit 1")
     refuses(mergePlan("topic", into: "main", dir), "not today")
   }
 
@@ -322,10 +312,10 @@ func gitOperationRunTests(_ t: T) throws {
     // A conflict the plan didn't know about.
     try git(dir, ["switch", "-q", "topic"])
     write(dir, "a.txt", "topic\n")
-    try commit(dir, "clash")
+    try gitCommit(dir, "clash")
     try git(dir, ["switch", "-q", "main"])
     write(dir, "a.txt", "main\n")
-    try commit(dir, "clash too")
+    try gitCommit(dir, "clash too")
     refuses(mergePlan("topic", into: "main", dir), "conflicts with 'main' in a.txt")
     try git(dir, ["switch", "-q", "topic"])
     refuses(rebasePlan("topic", dir), "conflict in a.txt")
@@ -390,20 +380,18 @@ func gitOperationRunTests(_ t: T) throws {
   try repo { dir in
     try git(dir, ["switch", "-q", "topic"])
     write(dir, "notes.txt", "untracked\n")
-    hook(dir, "pre-rebase", "echo please ask first >&2; exit 1")
+    try gitHook(dir, "pre-rebase", "echo please ask first >&2; exit 1")
     refuses(rebasePlan("topic", dir), "please ask first")
     try FileManager.default.removeItem(atPath: dir + "/.git/hooks/pre-rebase")
 
     // Signing works for the first commit only, so it stops halfway, with no conflict.
-    write(dir, ".git/sign", """
-      #!/bin/sh
+    try shellScript(dir + "/.git/sign", """
       if [ -e "\(dir)/.git/signed" ]; then echo "no key" >&2; exit 1; fi
       touch "\(dir)/.git/signed"
       cat > /dev/null
       printf '\\n[GNUPG:] SIG_CREATED ' >&2
       printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'
       """)
-    chmod(dir + "/.git/sign", 0o755)
     try git(dir, ["config", "gpg.program", dir + "/.git/sign"])
     // `git()` passes commit.gpgsign=false for its own commands only.
     try git(dir, ["config", "commit.gpgsign", "true"])
@@ -415,8 +403,7 @@ func gitOperationRunTests(_ t: T) throws {
     try git(dir, ["switch", "-q", "main"])
     try git(dir, ["worktree", "add", "-q", dir + ".worktrees/topic", "topic"])
     let linked = dir + ".worktrees/topic", old = rev(dir, ["rev-parse", "topic"])
-    write(dir, ".git/sign", "#!/bin/sh\ntouch \"\(rev(linked, ["rev-parse", "--absolute-git-dir"]))/index.lock\"\nexit 1\n")
-    chmod(dir + "/.git/sign", 0o755)
+    try shellScript(dir + "/.git/sign", "touch \"\(rev(linked, ["rev-parse", "--absolute-git-dir"]))/index.lock\"\nexit 1")
     if case .failure(.failed(let message)) = run(rebasePlan("topic", linked)) {
       t.expect(message.contains("couldn't be checked") && message.contains("left unfinished") && message.contains(String(old.prefix(7))), message)
     } else { t.fail("the rebase can't have worked") }

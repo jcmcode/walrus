@@ -1177,7 +1177,6 @@ func browserSessionHostTests(_ t: T) throws {
     let project = Project(name: "Test", path: rig.dir.path)
     let thread = ThreadInfo(projectID: project.id, agent: "claude", cwd: rig.dir.path)
     store.seed(project, [thread])
-    store.flush()
     var config = WalrusConfig(subagentsEnabled: false)
     config.browserEnabled = true
 

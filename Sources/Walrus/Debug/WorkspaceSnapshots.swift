@@ -8,24 +8,16 @@ enum WorkspaceSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     PaneDragChecks.run(r)
     let project = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
-    let specs: [(String, String)] = [
-      ("claude", "Refactor the split layout engine"), ("codex", "Fix ACP reconnect race on wake"),
-      ("agy", "New thread"), ("claude", "New thread"),
-    ]
-    let threads = specs.enumerated().map { i, spec in
-      var t = ThreadInfo(projectID: project.id, agent: spec.0, title: spec.1, cwd: project.path, branch: "main")
-      t.updated = Date().addingTimeInterval(TimeInterval(-60 * i))
-      return t
-    }
+    let threads = Snapshots.quartet(
+      project, ["Refactor the split layout engine", "Fix ACP reconnect race on wake", "New thread", "New thread"])
     let tmp = Snapshots.tempDirectory("ws-snap")
 
     func model(_ n: Int, build: (AppModel) -> Void) -> AppModel {
       let m = Snapshots.scratchModel(in: tmp, prefix: "\(n)-")
       m.stage([project], threads)
+      m.showDefaultModel(threads)
       for t in threads {
         let s = m.session(for: t)
-        s.models = [SessionChoice(id: "default", name: "Default model")]
-        s.currentModel = "default"
         s.modes = [SessionChoice(id: "auto", name: "Auto")]
         s.currentMode = "auto"
       }

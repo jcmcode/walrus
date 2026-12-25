@@ -7,8 +7,7 @@ func subagentBranchCleanupTests(_ t: T) throws {
   let root = repo + "-wts"
   defer { for p in [repo, root] { try? FileManager.default.removeItem(atPath: p) } }
   write(repo, "base.txt", "base\n")
-  sh(repo, ["add", "."])
-  sh(repo, ["commit", "-qm", "base"])
+  try gitCommit(repo, "base")
   // The parent chat works on a branch of its own; main never gets its work.
   let parentTree = try Git.addWorktree(repo: repo, branch: "feat/parent", root: root).get()
   let parent = ThreadInfo(projectID: UUID(), agent: "claude", cwd: parentTree, branch: "feat/parent", isWorktree: true)
@@ -24,8 +23,7 @@ func subagentBranchCleanupTests(_ t: T) throws {
   }
   func commit(_ thread: ThreadInfo, _ file: String) {
     write(thread.effectiveWorktreePath, file, file + "\n")
-    sh(thread.effectiveWorktreePath, ["add", "."])
-    sh(thread.effectiveWorktreePath, ["commit", "-qm", file])
+    try? gitCommit(thread.effectiveWorktreePath, file)
   }
   func remove(_ thread: ThreadInfo) throws {
     _ = try Git.removeWorktreeKeepingThreads(path: thread.effectiveWorktreePath).get()
@@ -95,19 +93,16 @@ func subagentBranchCleanupTests(_ t: T) throws {
   sh(parentTree, ["merge", "-q", "--squash", "subagent/squashed"])
   sh(parentTree, ["commit", "-qm", "squash"])
   write(parentTree, "later.txt", "later\n")
-  sh(parentTree, ["add", "."])
-  sh(parentTree, ["commit", "-qm", "later"])
+  try gitCommit(parentTree, "later")
   t.eq(clean(squashed), .deleted)
 
   // A change that differs only in whitespace, which `git cherry` calls the same.
   let spaced = try spawn("spaced")
   write(spaced.effectiveWorktreePath, "run.py", "print(\"a b\")\n")
-  sh(spaced.effectiveWorktreePath, ["add", "."])
-  sh(spaced.effectiveWorktreePath, ["commit", "-qm", "run"])
+  try gitCommit(spaced.effectiveWorktreePath, "run")
   try remove(spaced)
   write(parentTree, "run.py", "print(\"ab\")\n")
-  sh(parentTree, ["add", "."])
-  sh(parentTree, ["commit", "-qm", "run"])
+  try gitCommit(parentTree, "run")
   t.expect(rev(repo, ["cherry", "feat/parent", "subagent/spaced"]).hasPrefix("- "))
   t.eq(clean(spaced), .kept(commits: 1))
 

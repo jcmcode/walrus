@@ -259,8 +259,7 @@ func rollbackConflictTests(_ t: T) throws {
     defer { try? fm.removeItem(atPath: other) }
     try git(repo, ["worktree", "add", "-q", other, "topic"])
     write(other, "new.txt", "new")
-    try git(other, ["add", "new.txt"])
-    try git(other, ["commit", "-qm", "new"])
+    try gitCommit(other, "new", "new.txt")
     try git(repo, ["worktree", "remove", other])
     for _ in 0..<2 {
       t.expect(recover(repo).contains { $0.reveal == parked && $0.message.contains("has changed") })

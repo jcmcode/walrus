@@ -2,9 +2,8 @@ import Foundation
 import WalrusCore
 
 private func commit(_ dir: String, _ name: String, _ message: String) {
-  try? "\(message)\n".write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
-  sh(dir, ["add", "-A"])
-  sh(dir, ["commit", "-q", "-m", message])
+  write(dir, name, "\(message)\n")
+  try? gitCommit(dir, message)
 }
 
 /// The merge guard names unfinished work first because a rebase also detaches HEAD.
@@ -398,8 +397,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   // merge runs without it, so it writes what was checked.
   let long = (1...20).map { "shared line \($0)" }.joined(separator: "\n") + "\n"
   try long.write(toFile: dir + "/renamed.txt", atomically: true, encoding: .utf8)
-  sh(dir, ["add", "renamed.txt"])
-  sh(dir, ["commit", "-q", "-m", "a file to rename"])
+  try gitCommit(dir, "a file to rename", "renamed.txt")
   sh(dir, ["checkout", "-q", "-b", "feat/edit-renamed"])
   try (long + "branch line\n").write(toFile: dir + "/renamed.txt", atomically: true, encoding: .utf8)
   sh(dir, ["commit", "-q", "-am", "edit it"])
@@ -513,8 +511,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   try "replaced data\n".write(toFile: dir + "/m.dat", atomically: true, encoding: .utf8)
   sh(dir, ["rm", "-q", "b.txt"])
   try "data\n".write(toFile: dir + "/zz.dat", atomically: true, encoding: .utf8)
-  sh(dir, ["add", "-A"])
-  sh(dir, ["commit", "-q", "-m", "smudge"])
+  try gitCommit(dir, "smudge")
   sh(dir, ["checkout", "-q", "main"])
   sh(dir, ["config", "filter.walrusfail.smudge", "false"])
   before = head()
@@ -547,8 +544,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   sh(dir, ["checkout", "-q", "-b", "feat/dir"])
   sh(dir, ["rm", "-q", "d.txt"])
   try "more data\n".write(toFile: dir + "/zz2.dat", atomically: true, encoding: .utf8)
-  sh(dir, ["add", "-A"])
-  sh(dir, ["commit", "-q", "-m", "drop d, add data"])
+  try gitCommit(dir, "drop d, add data")
   sh(dir, ["checkout", "-q", "main"])
   raced = race("feat/dir", at: .updatingCheckout) {
     try? fm.removeItem(atPath: dir + "/d.txt")
@@ -567,8 +563,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   sh(dir, ["update-index", "--chmod=+x", "a.txt"])
   try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/a.txt")
   try "mode data\n".write(toFile: dir + "/zz4.dat", atomically: true, encoding: .utf8)
-  sh(dir, ["add", "zz4.dat"])
-  sh(dir, ["commit", "-q", "-m", "exec a"])
+  try gitCommit(dir, "exec a", "zz4.dat")
   sh(dir, ["checkout", "-q", "main"])
   let modeBefore = (try fm.attributesOfItem(atPath: dir + "/a.txt")[.posixPermissions] as? NSNumber)?.intValue
   raced = race("feat/mode", at: .updatingCheckout) {}
@@ -587,8 +582,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   sh(dir, ["rm", "-q", "sub/f.txt"])
   try fm.createSymbolicLink(atPath: dir + "/sub", withDestinationPath: outside)
   try "link data\n".write(toFile: dir + "/zz5.dat", atomically: true, encoding: .utf8)
-  sh(dir, ["add", "-A"])
-  sh(dir, ["commit", "-q", "-m", "folder to link"])
+  try gitCommit(dir, "folder to link")
   sh(dir, ["checkout", "-q", "main"])
   raced = race("feat/link", at: .updatingCheckout) {}
   var keptIn = ""
@@ -634,9 +628,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   sh(dir, ["config", "--remove-section", "filter.walrusfail"])
   try fm.removeItem(atPath: dir + "/.git/info/attributes")
   // Out of the way, it lands, and the post-merge hook runs as after `git merge`.
-  try "#!/bin/sh\necho \"$1\" > .git/post-merge-ran\n".write(
-    toFile: dir + "/.git/hooks/post-merge", atomically: true, encoding: .utf8)
-  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/.git/hooks/post-merge")
+  try gitHook(dir, "post-merge", "echo \"$1\" > .git/post-merge-ran")
   t.expect(Git.mergeIntoBase(mainRepo: dir, branch: "feat/race3", base: "main", tip: nil, baseTip: before).isOK)
   t.eq(fileText(dir + "/cfg.local"), "from feat/race3\n")
   t.eq(rev(dir, ["rev-parse", "HEAD^1"]), before)
@@ -674,8 +666,7 @@ func landingMergeCheckoutTests(_ t: T) throws {
   try write("m.dat", "working bytes\r\n")
   try write("side.txt", "base side\n")
   try fm.createSymbolicLink(atPath: dir + "/link", withDestinationPath: "absent")
-  try git(dir, ["add", "."])
-  try git(dir, ["commit", "-qm", "originals"])
+  try gitCommit(dir, "originals")
   let before = rev(dir, ["rev-parse", "HEAD"])
   let index = rev(dir, ["write-tree"])
   try git(dir, ["branch", "sibling"])
@@ -801,17 +792,11 @@ func landingMergeSwitchTests(_ t: T) throws {
   func write(_ path: String, _ text: String) throws {
     try text.write(toFile: dir + "/" + path, atomically: true, encoding: .utf8)
   }
-  func hook(_ name: String, _ script: String) throws {
-    let path = ".git/hooks/" + name
-    try write(path, "#!/bin/sh\n" + script + "\n")
-    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/" + path)
-  }
   try write("feature", "base\n")
   try write("side", "base\n")
   try write("notes", "base\n")
   try write("empty", "")
-  try git(dir, ["add", "."])
-  try git(dir, ["commit", "-qm", "base"])
+  try gitCommit(dir, "base")
   let before = rev(dir, ["rev-parse", "HEAD"])
   try git(dir, ["switch", "-qc", "sibling"])
   commit(dir, "side", "from sibling")
@@ -821,7 +806,7 @@ func landingMergeSwitchTests(_ t: T) throws {
   let tip = rev(dir, ["rev-parse", "HEAD"])
   try git(dir, ["switch", "-q", "main"])
   try git(dir, ["config", "core.hooksPath", ".git/hooks"])
-  try hook("post-merge", "echo ran > .git/post-merge-ran")
+  try gitHook(dir, "post-merge", "echo ran > .git/post-merge-ran")
 
   for when in [Git.MergeStage.checkoutLocked, .checkoutUpdated] {
     var switchIndex: String?
@@ -892,7 +877,7 @@ func landingMergeSwitchTests(_ t: T) throws {
   // The committed reference hook runs before update-ref acknowledges publication. A
   // real switch in that interval must fail on the index lock, before installing even
   // the disjoint sibling file. An independent working-file edit must still survive.
-  try hook("reference-transaction", """
+  try gitHook(dir, "reference-transaction", """
     if test "$1" = committed && grep -q ' refs/heads/main$'; then
       git switch -q sibling 2>.git/switch-error
       echo "$?" > .git/switch-status
@@ -922,7 +907,7 @@ func landingMergeSwitchTests(_ t: T) throws {
   commit(dir, "feature", "followup")
   let followup = rev(dir, ["rev-parse", "HEAD"])
   try git(dir, ["switch", "-q", "main"])
-  try hook("post-merge", "echo concurrent > notes && git add -- notes && echo base > notes")
+  try gitHook(dir, "post-merge", "echo concurrent > notes && git add -- notes && echo base > notes")
   let afterHook = Git.mergeIntoBase(mainRepo: dir, branch: "followup", base: "main", tip: followup, baseTip: landed)
   if case .failure(let e) = afterHook {
     t.expect(e.landed && !e.nothingChanged && e.message.contains("staged tree"), e.message)
@@ -1318,7 +1303,7 @@ func landingRemoteAccessTests(_ t: T) throws {
   defer { try? fm.removeItem(atPath: scripts) }
   func script(_ name: String, _ body: String) throws -> String {
     let path = scripts + "/" + name
-    try writeScript(path, "#!/bin/sh\n\(body)\n")
+    try shellScript(path, body)
     return "ext::" + path
   }
   // A remote that never answers: the deadline ends git and what it started.
@@ -1789,8 +1774,7 @@ func landingPullRequestCreateTests(_ t: T) throws {
   sh(dir, ["commit", "-q", "-m", "add sub"])
   commit(dir + "/sub", "s2.txt", "sub: unpublished")
   let subTip = rev(dir + "/sub", ["rev-parse", "HEAD"])
-  sh(dir, ["add", "sub"])
-  sh(dir, ["commit", "-q", "-m", "bump sub"])
+  try gitCommit(dir, "bump sub", "sub")
   sh(dir, ["config", "push.recurseSubmodules", "on-demand"])
   plan = shown()
   gh = FakeGH()

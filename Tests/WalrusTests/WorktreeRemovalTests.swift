@@ -24,8 +24,7 @@ func withRemoval(underTmp: Bool = false, _ body: (String, String, ListedWorktree
   write(repo, ".gitattributes", "*.nb filter=strip\n")
   try git(repo, ["config", "filter.strip.clean", "sed '/^output/d'"])
   write(repo, "note.nb", "input\n")
-  try git(repo, ["add", "."])
-  try git(repo, ["commit", "-qm", "base"])
+  try gitCommit(repo, "base")
   let path = try Git.addWorktree(repo: repo, branch: "topic", root: "sibling").get()
   try git(path, ["commit", "--allow-empty", "-qm", "work"])
   try git(repo, ["merge", "--ff-only", "topic"])
@@ -312,8 +311,7 @@ func worktreeVolumeTests(_ t: T) throws {
         for (key, value) in [("user.name","T"), ("user.email","t@example.invalid"), ("commit.gpgsign","false"),
                              ("core.ignorecase","true")] { try git(repo, ["config", key, value]) }
         write(repo, "readme", "original")
-        try git(repo, ["add", "."])
-        try git(repo, ["commit", "-qm", "base"])
+        try gitCommit(repo, "base")
         let path = try Git.addWorktree(repo: repo, branch: "topic", root: "sibling").get()
         try git(path, ["commit", "--allow-empty", "-qm", "topic"])
         try git(repo, ["merge", "--ff-only", "topic"])

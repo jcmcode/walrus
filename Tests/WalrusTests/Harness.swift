@@ -71,8 +71,13 @@ func writeScript(_ path: String, _ text: String) throws {
   try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
 }
 
+/// `writeScript` for the lines of a `/bin/sh` script.
+func shellScript(_ path: String, _ body: String) throws { try writeScript(path, "#!/bin/sh\n" + body + "\n") }
+
 /// Git in `dir` with a fixed identity and literal pathspecs, for file names git would glob.
-func git(_ dir: URL, _ args: String...) throws {
+func git(_ dir: URL, _ args: String...) throws { try git(dir, args) }
+
+func git(_ dir: URL, _ args: [String]) throws {
   let r = Shell.run(["git", "--literal-pathspecs", "-C", dir.path,
     "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false"] + args)
   guard r.ok else { throw GitError(r.stderr) }
@@ -84,12 +89,13 @@ func makeStore(in dir: URL) -> Store {
 }
 
 extension Store {
-  /// Saves an index holding only `project` and `threads`.
+  /// Puts an index holding only `project` and `threads` on disk.
   func seed(_ project: Project, _ threads: [ThreadInfo]) {
     var index = AppState()
     index.projects = [project]
     index.threads = threads
     save(index)
+    flush()
   }
 }
 
@@ -175,6 +181,28 @@ final class FakeSubagentHost: SubagentHost {
     for s in sessions.values { s.terminateNow(grace: 0.5) }
     coordinator?.bridge.stop()
     coordinator?.flushCatalog()
+  }
+}
+
+/// The sessions a window keeps for the threads a session host delivers to it, one a thread.
+@MainActor
+final class Mirrors {
+  var sessions: [UUID: ThreadSession] = [:]
+
+  /// Answers `client`'s deliveries. `spec` is the agent a new mirror runs, nil to refuse the
+  /// thread; `made` sees each mirror once.
+  func serve(
+    _ client: SessionHostClient, cached: @escaping (ThreadInfo) -> [ChatItem] = { _ in [] },
+    spec: @escaping (ThreadInfo) -> AgentSpec?, made: @escaping (ThreadSession) -> Void = { _ in }
+  ) {
+    client.sessionForDelivery = { [weak client] info in
+      if let s = self.sessions[info.id] { return s }
+      guard let client, let spec = spec(info) else { return nil }
+      let s = client.session(info, spec: spec, cached: cached(info))
+      made(s)
+      self.sessions[info.id] = s
+      return s
+    }
   }
 }
 

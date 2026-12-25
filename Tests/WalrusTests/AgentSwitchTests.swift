@@ -237,18 +237,11 @@ func agentSwitchHostTests(_ t: T) throws {
       let store = makeStore(in: dir)
       let thread = ThreadInfo(projectID: project.id, agent: "fake", cwd: rig.dir.path)
       store.seed(project, [thread])
-      store.flush()
       let bridge = "/tmp/walrus-switch-test-\(UUID()).sock"
       bridges.append(bridge)
       let client = try SessionHostClient(helper: helper, store: store, handoffs: dir.appendingPathComponent("handoffs"),
         bridgePath: bridge, hostFeatures: host)
-      var mirror: ThreadSession?
-      client.sessionForDelivery = { [weak client] info in
-        if let mirror { return mirror }
-        guard let client else { return nil }
-        mirror = client.session(info, spec: first, cached: [])
-        return mirror
-      }
+      Mirrors().serve(client) { _ in first }
       try client.start()
       try client.configure(config, projects: [project])
       return (client, client.sessionForDelivery!(thread)!)

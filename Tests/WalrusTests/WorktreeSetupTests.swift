@@ -337,8 +337,7 @@ func worktreeSetupFreshTests(_ t: T) throws {
     try? FileManager.default.removeItem(atPath: root)
   }
   try "x\n".write(toFile: repo + "/a.txt", atomically: true, encoding: .utf8)
-  try git(repo, ["add", "-A"])
-  try git(repo, ["commit", "-q", "-m", "init"])
+  try gitCommit(repo, "init")
 
   let made = try Git.addWorktreeWithReceipt(repo: repo, branch: "feature/one", root: root).get()
   t.expect(made.freshToken != nil, "creation hands back a receipt token")
@@ -967,8 +966,7 @@ private func subagentWorktreeSetupNoticeTests(_ t: T) throws {
       try? FileManager.default.removeItem(atPath: wtRoot)
     }
     try "x\n".write(toFile: repo + "/a.txt", atomically: true, encoding: .utf8)
-    try git(repo, ["add", "-A"])
-    try git(repo, ["commit", "-q", "-m", "init"])
+    try gitCommit(repo, "init")
 
     let childPID = rig.dir.appendingPathComponent("child.pid").path
     let childSpec = AgentSpec(id: "child", name: "Child", command: [rig.python, rig.script.path, childPID])
@@ -1037,21 +1035,14 @@ private func subagentWorktreeSetupNoticeTests(_ t: T) throws {
     var project = Project(id: projectID, name: "SetupRepo", path: repo)
     project.worktreeSetup = setup
     store.seed(project, [parent, forkParent])
-    store.flush()
 
-    var mirrors: [UUID: ThreadSession] = [:]
+    let mirrors = Mirrors()
     var hostedNotices: [WorktreeSetupNotice] = []
     @MainActor func connectHost(windowFeatures: [String]? = nil) throws -> SessionHostClient {
       let c = try SessionHostClient(
         helper: helper, store: store, handoffs: handoffs, bridgePath: hostBridge,
         guiBuild: "1", windowFeatures: windowFeatures)
-      c.sessionForDelivery = { [weak c] info in
-        if let s = mirrors[info.id] { return s }
-        guard let c, let spec = config.agent(info.agent) else { return nil }
-        let s = c.session(info, spec: spec, cached: [])
-        mirrors[info.id] = s
-        return s
-      }
+      mirrors.serve(c) { config.agent($0.agent) }
       c.onWorktreeSetupNotice = { hostedNotices.append($0) }
       try c.start()
       try c.configure(config, projects: [project])
@@ -1072,13 +1063,13 @@ private func subagentWorktreeSetupNoticeTests(_ t: T) throws {
     try hosted.quit()
 
     // Older window without `worktreeSetupNotices` receives no setupNotices and keeps decoding.
-    mirrors.removeAll()
+    mirrors.sessions.removeAll()
     hostedNotices.removeAll()
     let legacy = try connectHost(windowFeatures: [])
     defer { try? legacy.quit() }
-    let beforeMirrors = mirrors.count
+    let beforeMirrors = mirrors.sessions.count
     t.expect(spawnVia(keys, from: forkParent.id, title: "LegacyFork"), "hosted spawn for legacy window")
-    t.expect(rig.wait(10) { mirrors.count > beforeMirrors }, "legacy window still receives the subagent delivery")
+    t.expect(rig.wait(10) { mirrors.sessions.count > beforeMirrors }, "legacy window still receives the subagent delivery")
     legacy.settle()
     t.expect(hostedNotices.isEmpty, "older window without feature receives no setupNotices")
     try legacy.quit()

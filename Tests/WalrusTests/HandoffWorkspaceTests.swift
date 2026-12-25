@@ -485,15 +485,6 @@ private func thread(
     isWorktree: worktree, worktreePath: worktreePath)
 }
 
-private func commitFile(_ repo: String, _ path: String, _ contents: String, _ message: String) throws {
-  let file = repo + "/" + path
-  try FileManager.default.createDirectory(
-    atPath: (file as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-  write((file as NSString).deletingLastPathComponent, (file as NSString).lastPathComponent, contents)
-  try git(repo, ["add", "--", path])
-  try git(repo, ["commit", "-q", "-m", message])
-}
-
 private func text(_ path: String) throws -> String {
   try String(contentsOfFile: path, encoding: .utf8)
 }
