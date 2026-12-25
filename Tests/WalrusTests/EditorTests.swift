@@ -322,8 +322,7 @@ func editorCheckoutFileTests(_ t: T) throws {
 
     // Saving a script from the editor keeps it runnable.
     let script = dir.appendingPathComponent("run.sh")
-    try "#!/bin/sh\n".write(to: script, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    try writeScript(script.path, "#!/bin/sh\n")
     try ScratchFile.write("#!/bin/sh\necho hi\n", to: script)
     let mode = try FileManager.default.attributesOfItem(atPath: script.path)[.posixPermissions] as? Int
     t.eq(mode, 0o755)

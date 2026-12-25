@@ -961,10 +961,8 @@ func subagentWorktreeGitTests(_ t: T) throws {
   let dirtyChildMerge = Git.mergeWorktreeBranch(
     intoParentCWD: parentWT, branch: childA.branch,
     childWorktreePath: childA.worktreePath, subagentID: "sub-123")
-  if case .failure(let e) = dirtyChildMerge {
+  t.failure(dirtyChildMerge, "expected dirty child refusal") { e in
     t.expect(e.message.contains("send_to_agent"), e.message)
-  } else {
-    t.fail("expected dirty child refusal")
   }
   sh(childA.worktreePath, ["add", "child-a.txt"])
   sh(childA.worktreePath, ["commit", "-q", "-m", "add child-a"])

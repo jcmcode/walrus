@@ -12,8 +12,7 @@ enum CodeMapSoak {
   private static let move = 1.0
 
   static func run(cwd: String) {
-    let tmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("walrus-map-soak-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
+    let tmp = Snapshots.tempDirectory("map-soak")
     var folder = cwd
     if let asked = ProcessInfo.processInfo.environment["WALRUS_CODEMAP_SOAK"] {
       folder = Int(asked).map { made(files: $0, in: tmp.appendingPathComponent("big")) } ?? asked
@@ -23,22 +22,17 @@ enum CodeMapSoak {
     m.projects = [project]
     let size = NSSize(width: 1380, height: 860)
     // On screen, or SwiftUI skips the passes a busy view would make. Never seen or clicked.
-    let window = LayoutSoakSnapshots.soakWindow(size: size, styleMask: [.borderless])
     let host = NSHostingView(rootView: RootView(git: ChromeGitMonitor()).environment(m).environment(\.colorScheme, Theme.isLight ? .light : .dark))
     host.frame = NSRect(origin: .zero, size: size)
-    window.contentView = host
-    window.orderFrontRegardless()
-    defer {
-      window.contentView = nil
-      window.close()
-    }
+    let window = LayoutSoakSnapshots.soak(host, size: size)
+    defer { window.discard() }
     Snapshots.spin(0.5)
 
-    var failures: [String] = []
+    let failures = CheckFailures()
     var lines: [String] = []
     func note(_ what: String, _ busy: Double, most: Double) {
       lines.append(String(format: "  %@: %.0f ms", what, busy * 1000))
-      if busy > most { failures.append(String(format: "%@ took %.0f ms of the main thread", what, busy * 1000)) }
+      failures.expect(busy <= most, String(format: "%@ took %.0f ms of the main thread", what, busy * 1000))
     }
     let begun = Date()
     note("reading, on the main thread", cpu {
@@ -79,7 +73,7 @@ enum CodeMapSoak {
       Snapshots.spin(1)
       let share = cpu { Snapshots.spin(2) } / 2
       lines.append(String(format: "  idle on %@: %.1f%%", what, share * 100))
-      if share > LayoutSoakSnapshots.idleBudget { failures.append(String(format: "idle on %@ keeps the main thread %.0f%% busy", what, share * 100)) }
+      failures.expect(share <= LayoutSoakSnapshots.idleBudget, String(format: "idle on %@ keeps the main thread %.0f%% busy", what, share * 100))
     }
     /// Each box in turn lit, as the pointer lights them on its way across.
     func hover(_ what: String) {
@@ -92,16 +86,12 @@ enum CodeMapSoak {
         model.hovered = nil
       }
       lines.append(String(format: "  pointer over %@ (%d boxes): %.1f ms a box", what, boxes.count, busy * 10))
-      if busy / 100 > 0.015 { failures.append(String(format: "hovering over %@ takes %.0f ms a box", what, busy * 10)) }
+      failures.expect(busy / 100 <= 0.015, String(format: "hovering over %@ takes %.0f ms a box", what, busy * 10))
     }
 
     print("code map soak: \(map.files.count) files, \(map.symbols.count) symbols, \(map.links.count) links, read in \(Int(took * 1000)) ms")
     lines.forEach { print($0) }
-    if failures.isEmpty { return print("code map soak: ok") }
-    for f in failures {
-      print("FAIL code map soak: \(f)")
-      Snapshots.record("code map soak: \(f)")
-    }
+    failures.report("code map soak")
   }
 
   /// Seconds the main thread ran, which other work on the Mac doesn't change much.

@@ -11,12 +11,6 @@ private func output(_ dir: URL, _ args: String...) throws -> String {
   return r.stdout
 }
 
-private func chat(_ project: Project, _ path: String, archived: Bool = false) -> ThreadInfo {
-  var thread = ThreadInfo(projectID: project.id, agent: "test", cwd: path, isWorktree: project.path != path)
-  thread.archived = archived
-  return thread
-}
-
 private extension SkillFixture {
   /// A second branch whose own ignore rules beat the shared info/exclude, left checked out.
   func switchToBranch(ignoring rules: String, in dir: URL? = nil) throws {
@@ -28,21 +22,17 @@ private extension SkillFixture {
   }
   func status(_ dir: URL) throws -> String { try output(dir, "status", "--porcelain", "--untracked-files=all") }
   var rules: String { (try? String(contentsOf: exclude, encoding: .utf8)) ?? "" }
-  func has(_ dir: URL, _ path: String) -> Bool { (try? fm.attributesOfItem(atPath: dir.path + "/" + path)) != nil }
 }
 
 /// An unchanged copy skipped the ignore check, so a branch that re-includes its folder left it
 /// for `git add -A`.
 func skillExposureTests(_ t: T) throws {
   for how in ["refresh", "launch"] {
-    try withDirectory("exposed") { base in
-      let f = try SkillFixture(base)
-      try f.add()
-      _ = try f.refresh()
+    try withAddedSkill("exposed", placed: true) { f, _ in
       try skillWrite(f.copy.appendingPathComponent("output/result.txt"), "generated")
       try f.switchToBranch(ignoring: reveal)
       t.expect(try f.status(f.repo).contains(copyPath), "the branch should show the copy to Git")
-      if how == "launch" { try f.store.beforeLaunch(chat(f.project, f.repo.path), project: f.project) }
+      if how == "launch" { try f.store.beforeLaunch(skillChat(f.project, f.repo.path), project: f.project) }
       else { t.expect(try f.refresh().issues.contains { $0.message.contains("ignore") }) }
       f.clean(t, f.repo)
       t.expect(!f.has(f.repo, copyPath) && !f.has(f.repo, linkPath), how)
@@ -60,9 +50,7 @@ func skillExposureTests(_ t: T) throws {
 /// Only the checkout whose branch shows the skill gives it up, an edit is reported and kept,
 /// and links and old generations are covered as well as copies.
 func skillExposureScopeTests(_ t: T) throws {
-  try withDirectory("one-branch") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("one-branch") { f, _ in
     let tree = URL(fileURLWithPath: try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get().path)
     _ = try f.refresh()
     try f.switchToBranch(ignoring: reveal, in: tree)
@@ -77,10 +65,7 @@ func skillExposureScopeTests(_ t: T) throws {
     t.eq(f.rules, rules)
     t.expect(f.has(f.repo, copyPath) && !f.has(tree, copyPath))
   }
-  try withDirectory("edited") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("edited", placed: true) { f, _ in
     let file = f.copy.appendingPathComponent("SKILL.md")
     try skillWrite(file, skillMarkdown("demo", "my edit"))
     t.eq(try f.refresh().issues.map(\.message), ["Edited copy"])
@@ -89,19 +74,13 @@ func skillExposureScopeTests(_ t: T) throws {
     t.expect(issue?.edit != nil && issue?.message.contains("doesn’t ignore") == true, issue?.message ?? "none")
     t.eq(try String(contentsOf: file, encoding: .utf8), skillMarkdown("demo", "my edit"))
   }
-  try withDirectory("link-only") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("link-only", placed: true) { f, _ in
     try f.switchToBranch(ignoring: "!/.claude/skills/demo\n")
     t.expect(try !f.refresh().issues.isEmpty)
     t.expect(!f.has(f.repo, copyPath) && !f.has(f.repo, linkPath))
     f.clean(t, f.repo)
   }
-  try withDirectory("generations") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("generations", placed: true) { f, _ in
     try skillWrite(f.original, skillMarkdown("demo", "two"))
     _ = try f.refresh()
     try f.switchToBranch(ignoring: "!/.agents/*\n")
@@ -111,9 +90,7 @@ func skillExposureScopeTests(_ t: T) throws {
     f.clean(t, f.repo)
   }
   // Main's personal skill is linked into a worktree only where Git ignores the link.
-  try withDirectory("personal-link") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("personal-link") { f, _ in
     try skillWrite(f.exclude, ".claude/\n")
     try skillWrite(f.repo.appendingPathComponent(".claude/skills/mine/SKILL.md"), skillMarkdown("mine"))
     let tree = URL(fileURLWithPath: try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get().path)
@@ -139,10 +116,7 @@ func skillBaselineTests(_ t: T) throws {
     return try files(f, Git.createSubagentWorktree(parentCWD: from ?? f.repo.path, branch: "child\(count)", root: "sibling",
       changes: .all, skills: skills ? f.store : nil).get())
   }
-  try withDirectory("baseline") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("baseline", placed: true) { f, base in
     try skillWrite(f.original, skillMarkdown("demo", "two"))
     _ = try f.refresh()
     try skillWrite(f.repo.appendingPathComponent(".agents/skills/team/SKILL.md"), "team")
@@ -158,7 +132,7 @@ func skillBaselineTests(_ t: T) throws {
     let index = try Data(contentsOf: f.repo.appendingPathComponent(".git/index"))
     t.expect(try spawn(f, skills: false).contains(copyPath + "/SKILL.md"), "the branch should show the copy")
     t.eq(try spawn(f), mine)
-    let space = try HandoffWorkspace.prepare(source: chat(f.project, f.repo.path), newWorktree: true, root: "sibling",
+    let space = try HandoffWorkspace.prepare(source: skillChat(f.project, f.repo.path), newWorktree: true, root: "sibling",
       includeChanges: true, skills: f.store)
     t.eq(Set(try output(URL(fileURLWithPath: space.cwd), "ls-files").split(separator: "\n").map(String.init)), mine)
     t.eq(try Data(contentsOf: f.repo.appendingPathComponent(".git/index")), index)
@@ -200,9 +174,7 @@ func skillBaselineTests(_ t: T) throws {
     t.expect((try? Git.createSubagentWorktree(parentCWD: f.other.path, branch: "x", root: "sibling", changes: .all, skills: f.store).get()) != nil)
   }
   // A project below the repository's root, spawned from the root.
-  try withDirectory("nested") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("nested") { f, _ in
     let pkg = Project(name: "pkg", path: f.repo.path + "/pkg")
     try skillWrite(f.repo.appendingPathComponent("pkg/a.txt"), "a")
     try f.store.choose(f.refresh(), scope: SkillScope(projects: [pkg.id]))
@@ -213,9 +185,7 @@ func skillBaselineTests(_ t: T) throws {
     t.eq(try spawn(f), [".gitignore", "pkg/a.txt"])
   }
   // Moved with `git worktree move` before a refresh recorded the new place.
-  try withDirectory("moved") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("moved") { f, base in
     let tree = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get()
     _ = try f.refresh()
     try git(f.repo, "worktree", "move", tree.path, base.path + "/moved")
@@ -228,15 +198,12 @@ func skillBaselineTests(_ t: T) throws {
 /// taken the copy back yet.
 func skillStageAllTests(_ t: T) throws {
   func shown(_ body: (SkillFixture) throws -> Void) throws {
-    try withDirectory("stage-all") { base in
-      let f = try SkillFixture(base)
-      try f.add()
-      _ = try f.refresh()
+    try withAddedSkill("stage-all", placed: true) { f, _ in
       for (key, value) in [("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgSign", "false")] {
         try git(f.repo, "config", key, value)
       }
       Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
-      defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      defer { forgetRemovalRecovery() }
       try f.switchToBranch(ignoring: "!.agents/**\n!.claude/**\n")
       t.expect(try f.status(f.repo).contains(copyPath), "the branch should show the copy")
       try body(f)
@@ -446,13 +413,11 @@ func skillDeviceBaselineTests(_ t: T) throws {
 /// A folder that is one project's root and another's worktree goes by the project it is the
 /// root of, whichever chat starts.
 func skillSharedFolderTests(_ t: T) throws {
-  try withDirectory("two-projects") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("two-projects") { f, base in
     let tree = base.appendingPathComponent("tree")
     try git(f.repo, "worktree", "add", "-qb", "shared", tree.path)
     let other = Project(name: "Shared", path: tree.path)
-    let first = chat(f.project, tree.path), second = ThreadInfo(projectID: other.id, agent: "test", cwd: tree.path)
+    let first = skillChat(f.project, tree.path), second = ThreadInfo(projectID: other.id, agent: "test", cwd: tree.path)
     _ = try f.store.refresh(projects: [f.project, other], threads: [first, second])
     t.expect(!f.has(tree, copyPath))
     for _ in 0..<2 {
@@ -466,14 +431,12 @@ func skillSharedFolderTests(_ t: T) throws {
 
 /// Two projects with chats in one worktree, neither rooted there: it keeps the skills it has.
 func skillSharedWorktreeTests(_ t: T) throws {
-  try withDirectory("two-chats") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("two-chats") { f, base in
     let pkg = Project(name: "pkg", path: f.repo.path + "/pkg")
     try f.fm.createDirectory(atPath: pkg.path, withIntermediateDirectories: true)
     let tree = base.appendingPathComponent("tree")
     try git(f.repo, "worktree", "add", "-qb", "shared", tree.path)
-    let a = chat(f.project, tree.path), b = chat(pkg, tree.path)
+    let a = skillChat(f.project, tree.path), b = skillChat(pkg, tree.path)
     for threads in [[a, b], [b, a]] {
       _ = try f.store.refresh(projects: [f.project, pkg], threads: threads)
       t.expect(f.has(tree, copyPath))
@@ -491,14 +454,12 @@ func skillSharedWorktreeTests(_ t: T) throws {
 }
 
 func skillLastDisableTests(_ t: T) throws {
-  try withDirectory("archived") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("archived") { f, _ in
     let tree = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get()
-    let row = try f.refresh([chat(f.project, tree.path)])
+    let row = try f.refresh([skillChat(f.project, tree.path)])
     t.eq(f.store.verifiedPaths(in: tree.path).count, 2)
     try git(f.repo, "worktree", "remove", tree.path)
-    let archived = [chat(f.project, tree.path, archived: true)]
+    let archived = [skillChat(f.project, tree.path, archived: true)]
     try f.store.choose(row, scope: SkillScope())
     _ = try f.refresh(archived)
     t.expect(!f.rules.contains("Walrus"), f.rules)
@@ -509,11 +470,9 @@ func skillLastDisableTests(_ t: T) throws {
 
 /// A receipt is only given up when Git agrees the worktree is gone and nothing can bring it back.
 func skillRetireTests(_ t: T) throws {
-  try withDirectory("retire") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("retire") { f, base in
     let tree = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get()
-    let thread = chat(f.project, tree.path, archived: true)
+    let thread = skillChat(f.project, tree.path, archived: true)
     _ = try f.refresh([thread])
     try skillWrite(f.original, skillMarkdown("demo", "two"))
     let row = try f.refresh([thread])
@@ -534,7 +493,7 @@ func skillRetireTests(_ t: T) throws {
     // Restoring the chat brings the worktree back, and turning the skill on places it again.
     try git(f.repo, "worktree", "add", "-q", tree.path, "topic")
     try f.store.choose(gone, scope: SkillScope(projects: [f.project.id]))
-    try f.store.beforeLaunch(chat(f.project, tree.path), project: f.project)
+    try f.store.beforeLaunch(skillChat(f.project, tree.path), project: f.project)
     t.eq(f.store.verifiedPaths(in: tree.path).count, 2)
     f.clean(t, URL(fileURLWithPath: tree.path))
   }
@@ -542,9 +501,7 @@ func skillRetireTests(_ t: T) throws {
 
 /// Quitting waits for the choice, not for the scan in front of it.
 func skillQuitTests(_ t: T) throws {
-  try withDirectory("quit") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("quit") { f, _ in
     let row = try f.refresh()
     // Each has a signal of its own: under load the scan can start after the change below.
     let work = SkillWork(), scan = DispatchSemaphore(value: 0), change = DispatchSemaphore(value: 0)
@@ -567,10 +524,7 @@ func skillQuitTests(_ t: T) throws {
     t.expect(work.finishChanges(within: 10) && scanned.wait(timeout: .now() + 10) == .success, "something still waits")
   }
   // A scan that began before the change must not undo it.
-  try withDirectory("overlap") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("overlap", placed: true) { f, base in
     let work = SkillWork(), store = f.store, projects = [f.project, f.second]
     let done = DispatchSemaphore(value: 0)
     let extra = base.appendingPathComponent("extra.md")

@@ -14,8 +14,6 @@ private func script(_ dir: String, _ path: String, _ body: String) {
   chmod(dir + "/" + path, 0o755)
 }
 
-private func text(_ dir: String, _ name: String) -> String? { try? String(contentsOfFile: dir + "/" + name, encoding: .utf8) }
-
 private func names(_ dir: String) -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).sorted() }
 
 private func attempt(_ operation: GitOperation, _ dir: String) -> Result<GitOperationResult, GitOperationFailure> {
@@ -104,7 +102,7 @@ func gitOperationReviewTests(_ t: T) throws {
       try git(dir, ["config", "commit.gpgsign", "true"])
       let said = message(attempt(rebase, dir))
       t.expect(said.contains(blames) && said.contains("left unfinished"), said)
-      t.eq(text(dir, "a.txt"), "agent\n")
+      t.eq(fileText(dir + "/a.txt"), "agent\n")
       t.eq(rev(dir, ["rev-parse", "topic"]), old)
       t.eq(Git.unfinishedOperation(dir)?.name, "rebase")
     }
@@ -137,7 +135,7 @@ func gitOperationReviewTests(_ t: T) throws {
       let said = message(attempt(rebase, dir))
       if staged {
         t.expect(said.contains("a.txt was staged") && said.contains("left unfinished"), said)
-        t.eq(text(dir, "a.txt"), "agent\n")
+        t.eq(fileText(dir + "/a.txt"), "agent\n")
       } else {
         t.expect(said.contains("put back"), said)
         t.eq(Git.unfinishedOperation(dir), nil)
@@ -164,7 +162,7 @@ func gitOperationReviewTests(_ t: T) throws {
       }
       guard case .failure(let refused) = Git.mergeIntoBase(mainRepo: dir, branch: "main", base: "topic") else { return t.fail("merged") }
       t.expect(refused.nothingChanged && refused.message.contains("a.txt"), refused.message)
-      t.eq(text(dir, "a.txt"), "mine\n")
+      t.eq(fileText(dir + "/a.txt"), "mine\n")
       t.eq(rev(dir, ["status", "--porcelain"]), "")
       try FileManager.default.removeItem(atPath: dir + "/a.txt")
       if mark == "--skip-worktree" { t.eq(Git.planOperation(rebase, cwd: dir).blocker, nil) }  // as in a sparse checkout
@@ -189,14 +187,14 @@ func gitOperationReviewTests(_ t: T) throws {
     let result = done(attempt(merge("drops", fast: true), dir))
     write(dir, "Secrets.json", "mine\n")
     t.expect(result?.undo.flatMap(Git.undoBlocker)?.contains("Secrets.json") == true)
-    t.eq(text(dir, "Secrets.json"), "mine\n")
+    t.eq(fileText(dir + "/Secrets.json"), "mine\n")
     // Git folds ASCII only; the disk folds more.
     try git(dir, ["switch", "-qc", "umlaut"])
     try save(dir, ["ärger.txt": "x\n"], "umlaut")
     try git(dir, ["switch", "-q", "main"])
     write(dir, "Ärger.txt", "mine\n")
     t.expect(Git.planOperation(merge("umlaut"), cwd: dir).blocker != nil)
-    t.eq(text(dir, "Ärger.txt"), "mine\n")
+    t.eq(fileText(dir + "/Ärger.txt"), "mine\n")
   }
 
   // Submodules: their pointer moves, their files are left to the user.
@@ -256,7 +254,7 @@ func gitOperationReviewTests(_ t: T) throws {
     t.expect(message(attempt(merge("topic"), dir)).contains("while the pre-merge-commit hook ran"))
     t.eq(rev(dir, ["status", "--porcelain"]), "M a.txt")
     t.eq(rev(dir, ["rev-parse", "HEAD"]), before)
-    t.eq(text(dir, "a.txt"), "hook\n")
+    t.eq(fileText(dir + "/a.txt"), "hook\n")
     t.expect(!names(dir).contains("one.txt"))
   }
 
@@ -280,7 +278,7 @@ func gitOperationReviewTests(_ t: T) throws {
     t.expect(message(attempt(merge("topic"), dir)).contains("put back"))
     t.eq(rev(dir, ["status", "--porcelain"]), "")
     t.expect(names(dir).contains("a.txt") && !names(dir).contains("A.txt"), "\(names(dir))")
-    t.eq(text(dir, "a.txt"), "a\n")
+    t.eq(fileText(dir + "/a.txt"), "a\n")
 
     // The same filter fails a new worktree: a branch made for it goes, an older one stays.
     try git(dir, ["tag", "respelled", "topic"])

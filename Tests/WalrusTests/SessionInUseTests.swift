@@ -3,9 +3,7 @@ import WalrusCore
 
 /// A saved session that another client has open must not cost the chat its memory.
 func sessionInUseTests(_ t: T) throws {
-  MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return print("  (skipped: no python3)") }
-    defer { rig.cleanup() }
+  withFakeAgent(t, optional: true) { rig in
 
     /// A chat with one finished turn whose agent has stopped, ready to be reopened.
     @MainActor func chat(_ flags: [String]) -> (ThreadSession, String) {

@@ -55,9 +55,7 @@ func skillDownloadTests(_ t: T) throws {
 }
 
 func skillDamageTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let f = try SkillFixture(rig.dir)
     let spec = AgentSpec(id: "fake", name: "Test", command: [rig.python, rig.script.path, rig.dir.appendingPathComponent("pid").path])
     let thread = ThreadInfo(projectID: f.project.id, agent: spec.id, cwd: f.repo.path)
@@ -110,10 +108,7 @@ func skillDamageTests(_ t: T) throws {
 }
 
 func skillOutputTests(_ t: T) throws {
-  try withDirectory("failed-verification") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("failed-verification", placed: true) { f, base in
     let file = f.store.directory.appendingPathComponent("project-skills.json")
     try skillWrite(file, "{")
     let id = UUID()
@@ -131,10 +126,7 @@ func skillOutputTests(_ t: T) throws {
     _ = try f.refresh()
     t.expect(f.fm.fileExists(atPath: f.copy.path))
   }
-  try withDirectory("retention") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("retention", placed: true) { f, _ in
     let extras = f.copy.appendingPathComponent("output/test")
     try skillWrite(extras, "generated")
     try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo", "edited"))
@@ -161,10 +153,7 @@ func skillOutputTests(_ t: T) throws {
     }
   }
   for path in ["__pycache__/helper.pyc", "output/result.json", ".DS_Store", ""] {
-    try withDirectory("outputs") { base in
-      let f = try SkillFixture(base)
-      try f.add()
-      _ = try f.refresh()
+    try withAddedSkill("outputs", placed: true) { f, _ in
       let old = open(f.copy.path, O_RDONLY | O_DIRECTORY)
       defer { close(old) }
       if !path.isEmpty { try skillWrite(f.copy.appendingPathComponent(path), "script output") }
@@ -191,10 +180,7 @@ func skillOutputTests(_ t: T) throws {
       t.expect(!(try String(contentsOf: f.exclude, encoding: .utf8)).contains("Walrus"))
     }
   }
-  try withDirectory("broken") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("broken", placed: true) { f, _ in
     try f.fm.createSymbolicLink(atPath: f.original.deletingLastPathComponent().path + "/bad", withDestinationPath: "../outside")
     try skillWrite(f.store.library.appendingPathComponent("Bad Name/SKILL.md"), "bad")
     let rows = try f.store.refresh(projects: [f.project], threads: [])[f.project.id] ?? []
@@ -207,10 +193,7 @@ func skillOutputTests(_ t: T) throws {
 }
 
 func skillLayoutTests(_ t: T) throws {
-  try withDirectory("remove-project") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("remove-project", placed: true) { f, _ in
     try skillWrite(f.copy.appendingPathComponent("output/result.json"), "mine")
     let setup = WorktreeSetup(copy: [".agents", ".claude"])
     let report = setup.apply(from: f.repo.path, to: f.other.path, excluding: try f.store.checkedPaths(in: f.repo.path))
@@ -227,10 +210,7 @@ func skillLayoutTests(_ t: T) throws {
     })
     t.expect(!(try String(contentsOf: f.exclude, encoding: .utf8)).contains("Walrus"))
   }
-  try withDirectory("bad-original") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("bad-original", placed: true) { f, base in
     try f.fm.createSymbolicLink(atPath: f.original.deletingLastPathComponent().path + "/bad", withDestinationPath: "../outside")
     let invalid = try f.refresh()
     let replacement = base.appendingPathComponent("replacement.md")
@@ -241,9 +221,7 @@ func skillLayoutTests(_ t: T) throws {
     t.eq(try Data(contentsOf: f.copy.appendingPathComponent("SKILL.md")), try Data(contentsOf: replacement))
   }
   for kind in ["module", "separate", "bare", "case", "alias", "claude", "later", "removed", "negate", "file", "agents-file", "reverse", "outside", "agents-outside"] {
-    try withDirectory("layouts") { base in
-      let f = try SkillFixture(base)
-      try f.add()
+    try withAddedSkill("layouts") { f, base in
       var path = f.repo.path
       let alias = base.appendingPathComponent("alias")
       let skills = f.repo.appendingPathComponent(kind.hasPrefix("agents-") ? ".agents/skills" : ".claude/skills")
@@ -304,10 +282,7 @@ func skillLayoutTests(_ t: T) throws {
 }
 
 func skillGitReviewTests(_ t: T) throws {
-  try withDirectory("saved-copy") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("saved-copy", placed: true) { f, _ in
     // Model the ignored-files parent Git records for an all-files stash.
     // Use plumbing only, in this disposable repository.
     func object(_ args: [String]) throws -> String {
@@ -331,9 +306,7 @@ func skillGitReviewTests(_ t: T) throws {
     _ = try f.refresh()
     t.eq(f.store.verifiedPaths(in: f.repo.path).count, 2)
   }
-  try withDirectory("fallback") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("fallback") { f, base in
     let path = base.path + "/linked"
     try git(f.repo, "worktree", "add", "-qb", "linked", path)
     let sibling = Project(name: "Sibling", path: path)
@@ -346,9 +319,7 @@ func skillGitReviewTests(_ t: T) throws {
     t.expect(!f.fm.fileExists(atPath: path + "/.agents/skills/demo"))
   }
   for kind in ["sibling", "tracked", "deleted", "offline", "undo", "partial", "legacy"] {
-    try withDirectory("shared") { base in
-      let f = try SkillFixture(base)
-      try f.add()
+    try withAddedSkill("shared") { f, base in
       let wt = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get()
       let state = f.store.directory.appendingPathComponent("project-skills.json")
       let other = Project(name: "Other", path: wt.path)
@@ -497,7 +468,7 @@ func skillVolumeTests(_ t: T) throws {
     t.eq(f.store.verifiedPaths(in: wt.path).count, 2)
     // Saved files cross to the support folder's disk and back again.
     Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
-    defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    defer { forgetRemovalRecovery() }
     let output = wt.appendingPathComponent(".agents/skills/demo/output/result.txt")
     try skillWrite(output, "result")
     _ = try Git.removeWorktreeKeepingThreads(path: Git.canonicalPath(wt.path)).get()

@@ -18,21 +18,15 @@ enum ProjectSpacesSnapshots: SnapshotArea {
     let w1 = ThreadInfo(
       projectID: walrus.id, agent: "claude", title: "Project spaces: per-project workspaces",
       cwd: walrus.path, branch: "feat/project-spaces")
-    var w2 = ThreadInfo(
+    let w2 = ThreadInfo(
       projectID: walrus.id, agent: "codex", title: "Migration tests for state.json",
-      cwd: walrus.path + ".worktrees/migration", branch: "test/migration", isWorktree: true)
-    w2.updated = Date().addingTimeInterval(-300)
-    var w3 = ThreadInfo(projectID: walrus.id, agent: "agy", title: "Sidebar polish", cwd: walrus.path)
-    w3.updated = Date().addingTimeInterval(-5400)
-    var s1 = ThreadInfo(
-      projectID: sdk.id, agent: "claude", title: "Streaming tool-call deltas", cwd: sdk.path, branch: "main")
-    s1.updated = Date().addingTimeInterval(-120)
-    var s2 = ThreadInfo(projectID: sdk.id, agent: "codex", title: "Release notes 0.9", cwd: sdk.path)
-    s2.updated = Date().addingTimeInterval(-900)
+      cwd: walrus.path + ".worktrees/migration", branch: "test/migration", isWorktree: true).aged(300)
+    let w3 = ThreadInfo(projectID: walrus.id, agent: "agy", title: "Sidebar polish", cwd: walrus.path).aged(5400)
+    let s1 = ThreadInfo(
+      projectID: sdk.id, agent: "claude", title: "Streaming tool-call deltas", cwd: sdk.path, branch: "main").aged(120)
+    let s2 = ThreadInfo(projectID: sdk.id, agent: "codex", title: "Release notes 0.9", cwd: sdk.path).aged(900)
 
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-spaces-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let m = Snapshots.scratchModel(in: tmp)
+    let m = Snapshots.scratchModel("spaces")
     walrus.saveThreadGroup(id: nil, name: "Project spaces", selected: [w1.id, w2.id], threads: [w1, w2, w3])
     m.projects = [walrus, sdk, docs]
     m.threads = [w1, w2, w3, s1, s2]
@@ -136,9 +130,8 @@ enum ProjectSpacesSnapshots: SnapshotArea {
       SidebarView(allProjectsOverride: true, openArchives: [walrus.id, sdk.id])
     }
     // Every trailing glyph at once at the narrowest width: the row keeps one line of time and its height.
-    var crowded = ThreadInfo(
-      projectID: walrus.id, agent: "claude", title: "Check the coupon field in the browser", cwd: walrus.path)
-    crowded.updated = Date().addingTimeInterval(-900)
+    let crowded = ThreadInfo(
+      projectID: walrus.id, agent: "claude", title: "Check the coupon field in the browser", cwd: walrus.path).aged(900)
     m.threads.append(crowded)
     m.setPinned(crowded, true)
     let finished = AppNotification(

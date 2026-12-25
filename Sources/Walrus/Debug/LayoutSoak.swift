@@ -42,9 +42,7 @@ enum LayoutSoakSnapshots {
         .environment(r.model)
         .background(Theme.bg))
     host.frame = NSRect(origin: .zero, size: size)
-    let window = soakWindow(size: size, styleMask: [.borderless])
-    window.contentView = host
-    window.orderFrontRegardless()
+    let window = soak(host, size: size)
     defer { window.close() }
 
     let t0 = Date()
@@ -59,12 +57,12 @@ enum LayoutSoakSnapshots {
     print(String(format: "layout-soak transcript: %d items, first layout %.0f ms, resize re-layout %.0f ms",
       items.count, firstLayout * 1000, relayout * 1000))
     guard let scroll = host.firstDescendant(of: NSScrollView.self) else {
-      print("layout-soak: no scroll view found"); exit(1)
+      Snapshots.die("layout-soak: no scroll view found")
     }
     if session.status == .working {
       // The pulse has to be a layer animation: one driven by SwiftUI costs a pass per frame.
       guard let pulse = host.firstDescendant(of: Shimmer.PulseView.self), pulse.isPulsing else {
-        print("layout-soak: \"Working…\" is not pulsing in a layer"); exit(1)
+        Snapshots.die("layout-soak: \"Working…\" is not pulsing in a layer")
       }
     }
     checkScrollPosition(scroll, session: session, window: window)
@@ -111,10 +109,7 @@ enum LayoutSoakSnapshots {
     let panel = SubagentPanelState()
     let host = NSHostingView(
       rootView: SubagentSidePanel(session: session, panel: panel, wide: true).environment(r.model).background(Theme.bg))
-    let window = soakWindow(
-      size: NSSize(width: SubagentPanelState.panelWidth, height: 600), styleMask: [.borderless])
-    window.contentView = host
-    window.orderFrontRegardless()
+    let window = soak(host, size: NSSize(width: SubagentPanelState.panelWidth, height: 600))
     defer { window.close() }
     host.layoutSubtreeIfNeeded()
     spin(1.5)
@@ -122,7 +117,7 @@ enum LayoutSoakSnapshots {
       (view as? TreeBranch.BranchView)?.isFlowing == true || view.subviews.contains(where: flowing)
     }
     guard panel.activated, flowing(in: host) else {
-      print("layout-soak: the subagent panel isn't open and animating for a running subagent"); exit(1)
+      Snapshots.die("layout-soak: the subagent panel isn't open and animating for a running subagent")
     }
     requireVisible(window, else: "layout-soak: the subagent panel's window is occluded; result is meaningless")
     let cpu = mainThreadCPU(during: 3)
@@ -150,6 +145,14 @@ enum LayoutSoakSnapshots {
     return window
   }
 
+  /// `content` in a `soakWindow`, ordered front (where it still can't be seen).
+  static func soak(_ content: NSView, size: NSSize, styleMask: NSWindow.StyleMask = .borderless) -> NSWindow {
+    let window = soakWindow(size: size, styleMask: styleMask)
+    window.contentView = content
+    window.orderFrontRegardless()
+    return window
+  }
+
   /// Something may have passed over the window (a Space switch, a full-screen app): bring it
   /// back, and end the run with `message` if it stays occluded.
   private static func requireVisible(_ window: NSWindow, else message: String) {
@@ -157,7 +160,7 @@ enum LayoutSoakSnapshots {
       window.orderFrontRegardless()
       spin(0.6)
     }
-    guard window.occlusionState.contains(.visible) else { print(message); exit(1) }
+    guard window.occlusionState.contains(.visible) else { Snapshots.die(message) }
   }
 
   /// The soak window is at alpha 0 on the bet that macOS still drives its display cycle.
@@ -174,8 +177,7 @@ enum LayoutSoakSnapshots {
     spin(0.5)
     link.invalidate()
     guard ticks.count >= 15 else {
-      print("layout-soak: the soak window got \(ticks.count) display frames in 0.5 s; result is meaningless")
-      exit(1)
+      Snapshots.die("layout-soak: the soak window got \(ticks.count) display frames in 0.5 s; result is meaningless")
     }
   }
 
@@ -199,7 +201,7 @@ enum LayoutSoakSnapshots {
       if !growthFirst { grow() }
       spin(0.1)
       guard !scrolling.following, abs(scroll.documentVisibleRect.minY - target.minY) <= 1 else {
-        print("layout-soak: reveal lost to document growth (growth first: \(growthFirst))"); exit(1)
+        Snapshots.die("layout-soak: reveal lost to document growth (growth first: \(growthFirst))")
       }
     }
     scrolling.attach(nil)
@@ -208,7 +210,7 @@ enum LayoutSoakSnapshots {
   /// A wheel step used to change the estimated height of the history above the reader
   /// by more than the step itself. Exercise the native scroll view with live row updates.
   private static func checkScrollPosition(_ scroll: NSScrollView, session: ThreadSession, window: NSWindow) {
-    guard let doc = scroll.documentView else { print("layout-soak: missing document"); exit(1) }
+    guard let doc = scroll.documentView else { Snapshots.die("layout-soak: missing document") }
     func bottomGap() -> CGFloat {
       let visible = scroll.documentVisibleRect
       return doc.isFlipped ? doc.bounds.maxY - visible.maxY : visible.minY - doc.bounds.minY
@@ -216,13 +218,13 @@ enum LayoutSoakSnapshots {
     func checkLatest(_ label: String) {
       // A resize or long jump can realize several pages over successive display passes.
       guard Snapshots.wait(upTo: 1, step: 0.02, until: { bottomGap() <= 3 }) else {
-        print("layout-soak: \(label) left the latest output \(Int(bottomGap())) pt outside the viewport"); exit(1)
+        Snapshots.die("layout-soak: \(label) left the latest output \(Int(bottomGap())) pt outside the viewport")
       }
     }
     func wheel(_ points: Int32, duringScroll: () -> Void = {}) {
       guard let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
                              wheel1: points, wheel2: 0, wheel3: 0), let event = NSEvent(cgEvent: cg)
-      else { print("layout-soak: could not create scroll event"); exit(1) }
+      else { Snapshots.die("layout-soak: could not create scroll event") }
       scroll.scrollWheel(with: event)
       duringScroll()
       spin(0.4)
@@ -254,12 +256,12 @@ enum LayoutSoakSnapshots {
 
     wheel(360)
     guard abs(bottomGap() - 360) <= 3 else {
-      print("layout-soak: a 360 pt wheel step landed \(Int(bottomGap())) pt from the bottom"); exit(1)
+      Snapshots.die("layout-soak: a 360 pt wheel step landed \(Int(bottomGap())) pt from the bottom")
     }
     func checkReading(_ label: String, at position: CGFloat) {
       let shift = scroll.documentVisibleRect.minY - position
       guard abs(shift) <= 3 else {
-        print("layout-soak: \(label) moved the reader by \(Int(shift)) pt"); exit(1)
+        Snapshots.die("layout-soak: \(label) moved the reader by \(Int(shift)) pt")
       }
     }
     let gapBeforeEdit = bottomGap()
@@ -267,7 +269,7 @@ enum LayoutSoakSnapshots {
     session.items[session.rows.count - 2].text += String(repeating: "\nEarlier tool output", count: 40)
     spin(0.4)
     guard doc.bounds.height > heightBeforeEdit + 100, abs(bottomGap() - gapBeforeEdit) <= 3 else {
-      print("layout-soak: an earlier row growing in the same page displaced the visible reply"); exit(1)
+      Snapshots.die("layout-soak: an earlier row growing in the same page displaced the visible reply")
     }
     let position = scroll.documentVisibleRect.minY
     growReply()
@@ -283,12 +285,12 @@ enum LayoutSoakSnapshots {
     wheel(360) { session.items[session.rows.count - 1].text += output }
     let travel = (scroll.documentVisibleRect.minY - endPosition) * (doc.isFlipped ? -1 : 1)
     guard abs(travel - 360) <= 3 else {
-      print("layout-soak: streaming during a 360 pt wheel step moved the reader by \(Int(travel)) pt"); exit(1)
+      Snapshots.die("layout-soak: streaming during a 360 pt wheel step moved the reader by \(Int(travel)) pt")
     }
 
     // Scrub to older pages, then use the same button as the reader to reattach.
     wheel(12_000)
-    guard bottomGap() > 100 else { print("layout-soak: could not reach older pages"); exit(1) }
+    guard bottomGap() > 100 else { Snapshots.die("layout-soak: could not reach older pages") }
     let olderPosition = scroll.documentVisibleRect.minY
     appendPage("soak-background")
     checkReading("new output while reading older pages", at: olderPosition)
@@ -308,7 +310,7 @@ enum LayoutSoakSnapshots {
     let target = scroll.documentVisibleRect.offsetBy(dx: 0, dy: doc.isFlipped ? -300 : 300)
     doc.scrollToVisible(target)
     let revealed = scroll.documentVisibleRect.minY
-    guard bottomGap() > 100 else { print("layout-soak: reveal did not move the viewport"); exit(1) }
+    guard bottomGap() > 100 else { Snapshots.die("layout-soak: reveal did not move the viewport") }
     session.items[session.rows.count - 1].text += output
     window.contentView?.layoutSubtreeIfNeeded()
     spin(0.4)
@@ -328,12 +330,12 @@ enum LayoutSoakSnapshots {
     }
     let collapsed = doc.bounds.height
     clickThought()
-    guard doc.bounds.height > collapsed + 100 else { print("layout-soak: thought did not expand"); exit(1) }
+    guard doc.bounds.height > collapsed + 100 else { Snapshots.die("layout-soak: thought did not expand") }
     wheel(-200_000)
     wheel(200_000)
     let expanded = doc.bounds.height
     clickThought()
-    guard doc.bounds.height < expanded - 100 else { print("layout-soak: thought lost its disclosure state"); exit(1) }
+    guard doc.bounds.height < expanded - 100 else { Snapshots.die("layout-soak: thought lost its disclosure state") }
     session.items = saved
     spin(0.3)
     print("layout-soak: wheel scrolling, streaming and Jump to latest held their positions")
@@ -358,8 +360,7 @@ enum LayoutSoakSnapshots {
       host.layoutSubtreeIfNeeded()
       let settled = host.fittingSize.height
       guard DiffView.isCached(key), first > 50, abs(first - settled) <= 1 else {
-        print("layout-soak: \(lineCount)-line cold history edit changed height from \(first) to \(settled)")
-        exit(1)
+        Snapshots.die("layout-soak: \(lineCount)-line cold history edit changed height from \(first) to \(settled)")
       }
       print("layout-soak: \(lineCount)-line cold history edit held at \(Int(settled)) pt")
     }
@@ -368,8 +369,7 @@ enum LayoutSoakSnapshots {
   /// WALRUS_SNAPSHOT_ONLY=ThemeSoak keeps a single workspace mounted while switching
   /// themes and overrides. This exercises the sidebar and composer alongside the chat.
   static func checkThemeSwitching() {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-theme-soak-" + UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: root) }
+    let root = Snapshots.tempDirectory("theme-soak")
     let model = Snapshots.scratchModel(in: root)
     let project = Project(name: "Preview", path: root.path)
     model.projects = [project]
@@ -380,9 +380,7 @@ enum LayoutSoakSnapshots {
     for thread in model.threads.prefix(2) { _ = model.session(for: thread, cachedItems: transcript(copies: 2)) }
     model.selection = model.threads[0].id
     let size = NSSize(width: 1000, height: 660)
-    let window = soakWindow(size: size, styleMask: [.titled])
-    window.contentView = NSHostingView(rootView: RootView().environment(model))
-    window.orderFrontRegardless()
+    let window = soak(NSHostingView(rootView: RootView().environment(model)), size: size, styleMask: .titled)
     defer { window.close() }
     func checkWorkspace(_ label: String) {
       window.setContentSize(NSSize(width: size.width - 95, height: size.height))
@@ -433,8 +431,7 @@ enum LayoutSoakSnapshots {
   /// effect redraws every display frame, and each redraw makes the main thread wait for the
   /// render server, which CPU time alone doesn't show.
   static func checkIsland() {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-island-soak-\(UUID())")
-    defer { try? FileManager.default.removeItem(at: root) }
+    let root = Snapshots.tempDirectory("island-soak")
     let model = Snapshots.scratchModel(in: root)
     let project = Project(name: "Studio", path: root.path)
     model.projects = [project]
@@ -444,7 +441,7 @@ enum LayoutSoakSnapshots {
     for thread in model.threads { model.session(for: thread, cachedItems: []).status = .working }
     let island = ActivityIslandController(model: model, screen: { nil })
     island.refresh()
-    guard island.activity.running == 3 else { print("island-soak: sessions aren't running"); exit(1) }
+    guard island.activity.running == 3 else { Snapshots.die("island-soak: sessions aren't running") }
     let window = soakWindow(size: NSSize(width: 340, height: 60), styleMask: [.borderless])
     defer { window.close() }
     /// The view as its animations show it right now.
@@ -466,7 +463,7 @@ enum LayoutSoakSnapshots {
       // Costing nothing only counts if it moves.
       guard let symbol = host.firstDescendant(of: AnimatedSymbol.SymbolView.self),
         Set((0..<10).map { _ in spin(0.1); return drawn(symbol) }).count > 2
-      else { print("island-soak: \(label): the symbol isn't animating"); exit(1) }
+      else { Snapshots.die("island-soak: \(label): the symbol isn't animating") }
       let busy = mainThreadBusy(during: 2)
       print(String(format: "island-soak: %@, main thread busy %.1f%%", label, busy * 100))
       if busy > idleBudget { Snapshots.record("island-soak: \(label) keeps the main thread busy") }
@@ -478,9 +475,7 @@ enum LayoutSoakSnapshots {
   /// `WALRUS_SNAPSHOT_ONLY=TypingSoak`: main-thread work per keystroke in the composer, and
   /// while a reply streams, in a full window beside a long sidebar and transcript.
   static func checkTyping() {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-typing-soak-\(UUID())")
-    defer { try? FileManager.default.removeItem(at: root) }
-    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let root = Snapshots.tempDirectory("typing-soak")
     let model = Snapshots.scratchModel(in: root)
     let project = Project(name: "Studio", path: root.path)
     model.projects = [project]
@@ -490,13 +485,11 @@ enum LayoutSoakSnapshots {
     let session = model.session(for: model.threads[0], cachedItems: transcript(copies: 6))
     model.selection = model.threads[0].id
     let host = NSHostingView(rootView: RootView().environment(model))
-    let window = soakWindow(size: NSSize(width: 1100, height: 700), styleMask: [.titled])
-    window.contentView = host
-    window.orderFrontRegardless()
+    let window = soak(host, size: NSSize(width: 1100, height: 700), styleMask: .titled)
     defer { window.close() }
     spin(1.5)
     guard let editor = host.descendants(of: NSTextView.self).first(where: \.isEditable) else {
-      print("typing-soak: no composer"); exit(1)
+      Snapshots.die("typing-soak: no composer")
     }
     window.makeFirstResponder(editor)
     func measure(_ label: String, count: Int, every: TimeInterval, _ step: (Int) -> Void) {
@@ -514,7 +507,7 @@ enum LayoutSoakSnapshots {
     measure("main-thread work per keystroke", count: 120, every: 0.03) { i in
       editor.insertText(String(words[i % words.count]), replacementRange: editor.selectedRange())
     }
-    guard editor.string.count == 120 else { print("typing-soak: the composer lost text"); exit(1) }
+    guard editor.string.count == 120 else { Snapshots.die("typing-soak: the composer lost text") }
     session.status = .working
     session.items.append(ChatItem(id: "stream", kind: .assistant, text: "Here is"))
     spin(0.5)
@@ -527,8 +520,7 @@ enum LayoutSoakSnapshots {
   /// Drive real thread and project selections in a mounted workspace with a large
   /// saved index. Record the synchronous layout cost and check that the window settles.
   static func checkNavigation(_ r: Snapshots.Renderer) {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-navigation-\(UUID())")
-    defer { try? FileManager.default.removeItem(at: root) }
+    let root = Snapshots.tempDirectory("navigation")
     let store = Store(stateURL: root.appendingPathComponent("state.json"), threadsDir: root.appendingPathComponent("threads"))
     let projects = (0..<16).map { Project(name: "Project \($0)", path: r.dir.path) }
     // Half the threads have a worktree on disk, as in daily use: a row whose menu or badge
@@ -554,7 +546,7 @@ enum LayoutSoakSnapshots {
     guard model.activeProjectID == projects[0].id,
       let restored = model.selection, model[selected: restored],
       model.threads(in: projects[0]).count == groups[0].count else {
-      print("navigation-soak: restored sidebar is incomplete"); exit(1)
+      Snapshots.die("navigation-soak: restored sidebar is incomplete")
     }
     // Narrow the transcript to find which rows cost the most to mount on a switch:
     // WALRUS_NAV_COPIES (default 2), WALRUS_NAV_KIND (e.g. "tool"), WALRUS_NAV_ID (a
@@ -567,9 +559,7 @@ enum LayoutSoakSnapshots {
     for t in targets { _ = model.session(for: t, cachedItems: items) }
     model.selection = targets[0].id
     let host = NSHostingView(rootView: RootView().environment(model))
-    let window = soakWindow(size: NSSize(width: 1100, height: 700), styleMask: [.titled])
-    window.contentView = host
-    window.orderFrontRegardless()
+    let window = soak(host, size: NSSize(width: 1100, height: 700), styleMask: .titled)
     defer { window.close() }
     spin(0.5)
     var samples: [Double] = []
@@ -586,12 +576,12 @@ enum LayoutSoakSnapshots {
         spin(0.4)
         settled.append((threadCPUTime() - cpuStart) * 1000)
         guard model.selectedThread?.id == t.id, model.activeProjectID == t.projectID else {
-          print("navigation-soak: selected the wrong session"); exit(1)
+          Snapshots.die("navigation-soak: selected the wrong session")
         }
       }
     }
     spin(1)
-    guard window.occlusionState.contains(.visible) else { print("navigation-soak: window occluded"); exit(1) }
+    guard window.occlusionState.contains(.visible) else { Snapshots.die("navigation-soak: window occluded") }
     let cpu = mainThreadCPU(during: 3)
     samples.sort()
     settled.sort()
@@ -635,7 +625,7 @@ enum LayoutSoakSnapshots {
       return nil
     }.first ?? []
     guard menu.contains(where: { $0.hasPrefix("Archive") }), menu.contains("Delete Thread…") else {
-      print("navigation-soak: a sidebar row's menu is missing its actions: \(menu)"); exit(1)
+      Snapshots.die("navigation-soak: a sidebar row's menu is missing its actions: \(menu)")
     }
     // SwiftUI keeps an opened menu's view and evaluates it again on each update.
     measureUpdates(" after opening a menu")
@@ -646,7 +636,7 @@ enum LayoutSoakSnapshots {
     let saved = items + [ChatItem(id: "cold-reply", kind: .assistant, text: "Restored from disk")]
     store.saveTranscript(cold.id, saved)
     store.flush()
-    guard model.existingSession(cold.id) == nil else { print("navigation-soak: cold session already loaded"); exit(1) }
+    guard model.existingSession(cold.id) == nil else { Snapshots.die("navigation-soak: cold session already loaded") }
     let start = CACurrentMediaTime()
     model.selection = cold.id
     host.layoutSubtreeIfNeeded()
@@ -654,7 +644,7 @@ enum LayoutSoakSnapshots {
     host.layoutSubtreeIfNeeded()
     guard model.selection == cold.id, let loaded = model.existingSession(cold.id)?.items,
       loaded.map(\.id) == saved.map(\.id), loaded.last?.text == saved.last?.text else {
-      print("navigation-soak: cold selection did not restore its transcript"); exit(1)
+      Snapshots.die("navigation-soak: cold selection did not restore its transcript")
     }
     print(String(format: "navigation-soak: selected and restored %d items from disk in %.1f ms",
       loaded.count, (CACurrentMediaTime() - start) * 1000))

@@ -42,9 +42,7 @@ func sessionPreferenceTests(_ t: T) throws {
   let decoded = try JSONDecoder().decode(ThreadInfo.self, from: Data(legacy.utf8))
   t.eq(decoded.settings, nil)
 
-  MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return print("  (skipped: no python3)") }
-    defer { rig.cleanup() }
+  withFakeAgent(t, optional: true) { rig in
     @MainActor func lastText(_ s: ThreadSession) -> String? { s.items.last { $0.kind == .assistant }?.text }
 
     // A user thread's effort choice survives a reconnect (it used to reset).

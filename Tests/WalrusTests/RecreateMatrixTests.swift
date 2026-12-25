@@ -81,8 +81,8 @@ private func matrixRepo(_ body: (String, Tree) throws -> Void) throws {
     try main.git("update-index", "--add", "--cacheinfo", "160000,\(rev(repo, ["rev-parse", "HEAD"])),\(name)")
   }
   try main.git("commit", "-qm", "base")
-  Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
-  defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+  useRemovalRecovery(in: repo)
+  defer { forgetRemovalRecovery() }
   let path = try Git.addWorktree(repo: repo, branch: "topic", root: "sibling").get()
   try body(repo, Tree(path: path))
 }
@@ -215,10 +215,9 @@ func recreateCutMatrixTests(_ t: T) throws {
     for step in ["added", "written", "restored"] {
       try matrixRepo { repo, tree in
         try swaps.first { $0.0 == name }!.1(tree)
-        let want = look(tree.path), nonce = UUID().uuidString
+        let want = look(tree.path)
         _ = try Git.removeWorktreeKeepingThreads(path: tree.path).get()
-        write(repo + "/.git", "removal-test", nonce)
-        _ = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recreate-" + step])
+        removalWorker(repo, "recreate-" + step)
         let said = Git.recoverWorktreeRemovals()
         let now = look(tree.path)
         t.expect(now == want, "\(name), \(step): \(differences(want, now)) \(said)")

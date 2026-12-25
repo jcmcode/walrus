@@ -4,9 +4,10 @@ import WalrusCore
 /// Compact and expanded usage panel, including stale and empty states.
 @MainActor
 enum UsagePanelSnapshots: SnapshotArea {
-  static func render(_ r: Snapshots.Renderer) {
+  /// One reading per agent: near its limits, stale, and monthly.
+  static func samples() -> [UsageSnapshot] {
     let now = Date()
-    let snaps = [
+    return [
       UsageSnapshot(
         agent: "claude",
         gauges: [
@@ -35,6 +36,10 @@ enum UsagePanelSnapshots: SnapshotArea {
         ],
         updated: now.addingTimeInterval(-120)),
     ]
+  }
+
+  static func render(_ r: Snapshots.Renderer) {
+    let snaps = samples()
     func panel(_ view: UsagePanel) -> some View {
       VStack(spacing: 0) { Hairline(); view }.background(Theme.sidebar)
     }

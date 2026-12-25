@@ -11,8 +11,7 @@ enum SettingsSnapshots: SnapshotArea {
   static var mounted: Set<SettingID> = []
 
   static func render(_ r: Snapshots.Renderer) {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-settings-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: dir) }
+    let dir = Snapshots.tempDirectory("settings")
     let m = Snapshots.scratchModel(in: dir)
     // Synthetic, so the shots don't depend on (or show) the user's own settings.
     var config = WalrusConfig()
@@ -109,8 +108,7 @@ enum SettingsSnapshots: SnapshotArea {
   }
 
   private static func check(_ ok: Bool, _ what: String) {
-    print("\(ok ? "PASS" : "FAIL") settings: \(what)")
-    if !ok { Snapshots.record("settings: \(what)") }
+    Snapshots.check(ok, "settings: \(what)")
   }
 
   /// Search must offer exactly the rows a page has, whatever the settings hide or reveal.
@@ -139,8 +137,7 @@ enum SettingsSnapshots: SnapshotArea {
         mounted = []
         let window = host(SettingsView(previewTab: tab), m, height: 1800)
         Snapshots.spin(0.15)
-        window.contentView = nil
-        window.close()
+        window.discard()
         let listed = Set(SettingID.allCases.filter { $0.tab == tab && $0.isShown(config) })
         for id in mounted.symmetricDifference(listed) { wrong.append("\(tab.rawValue).\(id.rawValue)") }
       }
@@ -187,10 +184,7 @@ enum SettingsSnapshots: SnapshotArea {
   /// its saved name or from a search result lands there.
   private static func checkWindow(_ m: AppModel) {
     let window = host(SettingsView(previewTab: .appearance), m, height: SettingsView.size.height)
-    defer {
-      window.contentView = nil
-      window.close()
-    }
+    defer { window.discard() }
     Snapshots.spin(0.3)
     let scroll = window.contentView?.descendants(of: NSScrollView.self).max { $0.frame.height < $1.frame.height }
     check(window.titleVisibility == .hidden && window.styleMask.contains(.fullSizeContentView), "one frame, no title bar")
@@ -208,10 +202,7 @@ enum SettingsSnapshots: SnapshotArea {
     let navigator = SettingsNavigator()
     let page = NSHostingView(rootView: AppearanceSettings().environment(navigator).environment(m))
     let small = Snapshots.hiddenWindow(page, size: CGSize(width: 620, height: 260))
-    defer {
-      small.contentView = nil
-      small.close()
-    }
+    defer { small.discard() }
     Snapshots.spin(0.3)
     func offset() -> CGFloat { page.firstDescendant(of: NSScrollView.self)?.contentView.bounds.origin.y ?? 0 }
     let before = offset()

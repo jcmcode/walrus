@@ -33,11 +33,9 @@ func syntaxTests(_ t: T) throws {
     return Syntax.tokenize(s, language: l).map { "\($0.kind):\(ns.substring(with: $0.range))" }
   }
   let sw = kinds("let x = \"hi // no\" // c\nfunc go() { 42 }", .swift)
-  t.expect(sw.contains("keyword:let"))
-  t.expect(sw.contains("string:\"hi // no\""))
-  t.expect(sw.contains("comment:// c"))
-  t.expect(sw.contains("number:42"))
-  t.expect(sw.contains("function:go"))
+  for part in ["keyword:let", "string:\"hi // no\"", "comment:// c", "number:42", "function:go"] {
+    t.expect(sw.contains(part), part)
+  }
   t.expect(!sw.contains { $0.hasPrefix("comment:// no") }, "comment inside string ignored")
   t.expect(kinds("def f(): # note\n  return 1", .python).contains("comment:# note"))
   t.expect(kinds("{\"a\": [true, 1.5]}", .json).contains("key:\"a\""))

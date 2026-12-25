@@ -141,10 +141,8 @@ func landingMergeRepoTests(_ t: T) throws {
   sh(dir, ["checkout", "-q", "-b", "other"])
   plan = Git.mergePlan(worktree: wt)
   t.expect(plan.refusal?.contains("is on 'other'") == true)
-  if case .failure(let e) = Git.mergeIntoBase(mainRepo: dir, branch: plan.branch, base: plan.base) {
+  t.failure(Git.mergeIntoBase(mainRepo: dir, branch: plan.branch, base: plan.base), "merge ran on the wrong branch") { e in
     t.eq(e.message, plan.refusal ?? "")
-  } else {
-    t.fail("merge ran on the wrong branch")
   }
   t.eq(Git.currentBranch(dir), "other")
   sh(dir, ["checkout", "-q", "main"])
@@ -159,13 +157,10 @@ func landingMergeRepoTests(_ t: T) throws {
   t.expect(!plan.canMerge, "conflict stops the merge before confirmation")
   t.expect(plan.message.contains("one.txt") && plan.message.contains("conflict"), plan.message)
   t.eq(plan.baseTip, before.trimmingCharacters(in: .whitespacesAndNewlines))
-  if case .failure(let e) = Git.mergeIntoBase(
-    mainRepo: dir, branch: "feat/land", base: "main", tip: plan.tip, baseTip: plan.baseTip)
-  {
+  t.failure(Git.mergeIntoBase(
+    mainRepo: dir, branch: "feat/land", base: "main", tip: plan.tip, baseTip: plan.baseTip), "conflict merged") { e in
     t.expect(e.nothingChanged && !e.sourceMoved && !e.baseMoved)
     t.expect(e.message.contains("conflicts with 'main' in one.txt"), e.message)
-  } else {
-    t.fail("conflict merged")
   }
   t.expect(!FileManager.default.fileExists(atPath: dir + "/.git/MERGE_HEAD"))
   t.eq(try git(dir, ["rev-parse", "HEAD"]), before)
@@ -181,12 +176,10 @@ func landingMergeRepoTests(_ t: T) throws {
   t.expect(plan.canMerge)
   // The base moved after the confirmation: asked again, nothing merged.
   commit(dir, "later.txt", "main: one more")
-  if case .failure(let e) = Git.mergeIntoBase(
-    mainRepo: plan.mainRepo, branch: plan.branch, base: plan.base, tip: plan.tip, baseTip: plan.baseTip)
-  {
+  t.failure(Git.mergeIntoBase(
+    mainRepo: plan.mainRepo, branch: plan.branch, base: plan.base, tip: plan.tip, baseTip: plan.baseTip),
+    "merged onto a base the user never saw") { e in
     t.expect(e.baseMoved && e.nothingChanged && !e.sourceMoved, e.message)
-  } else {
-    t.fail("merged onto a base the user never saw")
   }
   t.expect(!Git.mergePlan(worktree: wt).sameConfirmation(as: plan))
   plan = Git.mergePlan(worktree: wt)
@@ -211,7 +204,6 @@ func landingMergeSafetyTests(_ t: T) throws {
   defer { try? fm.removeItem(atPath: dir) }
   func head() -> String { rev(dir, ["rev-parse", "HEAD"]) }
   func merging() -> Bool { fm.fileExists(atPath: dir + "/.git/MERGE_HEAD") }
-  func read(_ name: String) -> String? { try? String(contentsOfFile: dir + "/" + name, encoding: .utf8) }
   /// A branch off the current main with one commit adding `file`, leaving main checked out.
   func branch(_ name: String, adding file: String, force: Bool = false) {
     sh(dir, ["checkout", "-q", "-b", name])
@@ -232,30 +224,27 @@ func landingMergeSafetyTests(_ t: T) throws {
   try "secret\n".write(toFile: dir + "/.env", atomically: true, encoding: .utf8)
   t.eq(rev(dir, ["status", "--porcelain"]), "")  // the ignored file doesn't make main dirty
   var before = head()
-  if case .failure(let e) = Git.mergeIntoBase(mainRepo: dir, branch: "feat/env", base: "main") {
+  t.failure(Git.mergeIntoBase(mainRepo: dir, branch: "feat/env", base: "main"), "merged over an ignored file") { e in
     t.expect(e.message.contains(".env") && e.message.contains("doesn't track"), e.message)
     t.expect(e.nothingChanged)
-  } else {
-    t.fail("merged over an ignored file")
   }
-  t.eq(read(".env"), "secret\n")
+  t.eq(fileText(dir + "/.env"), "secret\n")
   t.eq(head(), before)
   t.expect(!merging())
   // An ignored file where the branch needs a folder is in the way as well.
   branch("feat/build", adding: "build/out.txt", force: true)
   try "local artifact\n".write(toFile: dir + "/build", atomically: true, encoding: .utf8)
-  if case .failure(let e) = Git.mergeIntoBase(mainRepo: dir, branch: "feat/build", base: "main") {
+  t.failure(Git.mergeIntoBase(mainRepo: dir, branch: "feat/build", base: "main"),
+    "merged over an ignored file that blocks a folder") { e in
     t.expect(e.message.contains("build") && e.nothingChanged, e.message)
-  } else {
-    t.fail("merged over an ignored file that blocks a folder")
   }
-  t.eq(read("build"), "local artifact\n")
+  t.eq(fileText(dir + "/build"), "local artifact\n")
   t.eq(head(), before)
   // Out of the way, the same merges land.
   try fm.removeItem(atPath: dir + "/.env")
   try fm.removeItem(atPath: dir + "/build")
   t.expect(Git.mergeIntoBase(mainRepo: dir, branch: "feat/env", base: "main").isOK)
-  t.eq(read(".env"), "from feat/env\n")
+  t.eq(fileText(dir + "/.env"), "from feat/env\n")
   t.expect(Git.mergeIntoBase(mainRepo: dir, branch: "feat/build", base: "main").isOK)
 
   // The confirmed commit is what is merged: a branch that moved on is refused, untouched.
@@ -265,10 +254,9 @@ func landingMergeSafetyTests(_ t: T) throws {
   commit(dir, "m2.txt", "added after the confirmation")
   sh(dir, ["checkout", "-q", "main"])
   before = head()
-  if case .failure(let e) = Git.mergeIntoBase(mainRepo: dir, branch: "feat/moved", base: "main", tip: confirmed) {
+  t.failure(Git.mergeIntoBase(mainRepo: dir, branch: "feat/moved", base: "main", tip: confirmed),
+    "merged commits the user never saw") { e in
     t.expect(e.sourceMoved && e.nothingChanged)
-  } else {
-    t.fail("merged commits the user never saw")
   }
   t.eq(head(), before)
   let tip = rev(dir, ["rev-parse", "feat/moved"])
@@ -276,10 +264,8 @@ func landingMergeSafetyTests(_ t: T) throws {
   t.expect(fm.fileExists(atPath: dir + "/m2.txt"))
   t.eq(rev(dir, ["log", "-1", "--format=%s"]), "Merge branch 'feat/moved'")
   t.eq(rev(dir, ["rev-parse", "HEAD^2"]), tip)
-  if case .failure(let e) = Git.mergeIntoBase(mainRepo: dir, branch: "gone", base: "main") {
+  t.failure(Git.mergeIntoBase(mainRepo: dir, branch: "gone", base: "main"), "merged a missing branch") { e in
     t.expect(e.message.contains("no longer exists") && e.nothingChanged)
-  } else {
-    t.fail("merged a missing branch")
   }
 
   // `mergeOptions = --no-commit` (or --squash) can't leave the merge uncommitted.
@@ -303,10 +289,8 @@ func landingMergeSafetyTests(_ t: T) throws {
   t.expect(merging())
   t.eq(rev(dir, ["status", "--porcelain", "--untracked-files=no"]), "")
   before = head()
-  if case .failure(let e) = Git.mergeIntoBase(mainRepo: dir, branch: "feat/ours", base: "main") {
+  t.failure(Git.mergeIntoBase(mainRepo: dir, branch: "feat/ours", base: "main"), "merged on top of an unfinished merge") { e in
     t.expect(e.message.contains("in progress") && e.nothingChanged, e.message)
-  } else {
-    t.fail("merged on top of an unfinished merge")
   }
   t.expect(merging(), "their merge was not aborted")
   t.eq(rev(dir, ["rev-parse", "MERGE_HEAD"]), rev(dir, ["rev-parse", "feat/theirs"]))
@@ -336,18 +320,17 @@ func landingMergeSafetyTests(_ t: T) throws {
   sh(dir, ["config", "merge.directoryRenames", "true"])
   t.eq(rev(dir, ["status", "--porcelain"]), "")
   before = head()
-  if case .failure(let e) = Git.mergeIntoBase(mainRepo: dir, branch: "feat/rename", base: "main") {
+  t.failure(Git.mergeIntoBase(mainRepo: dir, branch: "feat/rename", base: "main"),
+    "merged over an ignored file at a renamed folder") { e in
     t.expect(e.message.contains("new/local.cfg") && e.message.contains("doesn't track"), e.message)
     t.expect(e.nothingChanged)
-  } else {
-    t.fail("merged over an ignored file at a renamed folder")
   }
-  t.eq(read("new/local.cfg"), "mine\n")
+  t.eq(fileText(dir + "/new/local.cfg"), "mine\n")
   t.eq(head(), before)
   t.expect(!merging())
   try fm.removeItem(atPath: dir + "/new/local.cfg")
   t.expect(Git.mergeIntoBase(mainRepo: dir, branch: "feat/rename", base: "main").isOK)
-  t.eq(read("new/local.cfg"), "from feat/rename\n")
+  t.eq(fileText(dir + "/new/local.cfg"), "from feat/rename\n")
   sh(dir, ["config", "--unset", "merge.directoryRenames"])
   // A scan that can't be done is a failure, not "nothing in the way".
   if case .success = Git.untrackedPathsInTheWay(dir, head: head(), result: String(repeating: "0", count: 40)) {
@@ -363,12 +346,9 @@ func landingMergeSafetyTests(_ t: T) throws {
   commit(dir, "e.txt", "main moves a fourth time")
   let lateBase = head()
   sh(dir, ["checkout", "-q", "-b", "elsewhere"])
-  if case .failure(let e) = Git.mergeIntoBase(
-    mainRepo: dir, branch: "feat/late", base: "main", tip: lateTip, baseTip: lateBase)
-  {
+  t.failure(Git.mergeIntoBase(
+    mainRepo: dir, branch: "feat/late", base: "main", tip: lateTip, baseTip: lateBase), "merged into whatever was checked out") { e in
     t.expect(e.message.contains("is on 'elsewhere'") && e.nothingChanged, e.message)
-  } else {
-    t.fail("merged into whatever was checked out")
   }
   t.eq(rev(dir, ["rev-parse", "elsewhere"]), lateBase)
   sh(dir, ["checkout", "-q", "main"])
@@ -376,16 +356,11 @@ func landingMergeSafetyTests(_ t: T) throws {
 
   // The pre-merge-commit hook still gets its say, and a no leaves everything as it was.
   let hook = dir + "/.git/hooks/pre-merge-commit"
-  try fm.createDirectory(atPath: dir + "/.git/hooks", withIntermediateDirectories: true)
-  try "#!/bin/sh\nexit 1\n".write(toFile: hook, atomically: true, encoding: .utf8)
-  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook)
+  try writeScript(hook, "#!/bin/sh\nexit 1\n")
   before = head()
-  if case .failure(let e) = Git.mergeIntoBase(
-    mainRepo: dir, branch: "feat/late", base: "main", tip: lateTip, baseTip: lateBase)
-  {
+  t.failure(Git.mergeIntoBase(
+    mainRepo: dir, branch: "feat/late", base: "main", tip: lateTip, baseTip: lateBase), "merged past a failing hook") { e in
     t.expect(e.nothingChanged && e.message.contains("pre-merge-commit"), e.message)
-  } else {
-    t.fail("merged past a failing hook")
   }
   t.expect(!merging(), "our own unfinished merge was aborted")
   t.eq(head(), before)
@@ -397,10 +372,8 @@ func landingMergeSafetyTests(_ t: T) throws {
   let lockPath = dir + "/.git/walrus-merge.lock"
   try? fm.removeItem(atPath: lockPath)
   try fm.createDirectory(atPath: lockPath, withIntermediateDirectories: true)
-  if case .failure(let e) = Git.mergeIntoBase(mainRepo: dir, branch: "feat/late", base: "main") {
+  t.failure(Git.mergeIntoBase(mainRepo: dir, branch: "feat/late", base: "main"), "merged without the lock") { e in
     t.expect(e.message.contains("merge lock") && e.nothingChanged, e.message)
-  } else {
-    t.fail("merged without the lock")
   }
   t.eq(head(), before)
   try fm.removeItem(atPath: lockPath)
@@ -441,7 +414,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   let renamedResult = Git.mergeIntoBase(mainRepo: dir, branch: "feat/edit-renamed", base: "main")
   t.expect(renamedResult.isOK, "\(renamedResult)")
   t.eq(rev(dir, ["rev-parse", "HEAD^{tree}"]), predicted.tree)
-  t.eq(read("moved.txt"), long + "branch line\n")
+  t.eq(fileText(dir + "/moved.txt"), long + "branch line\n")
   t.expect(!merging())
   sh(dir, ["config", "--unset", "branch.main.mergeOptions"])
 
@@ -461,11 +434,9 @@ func landingMergeSafetyTests(_ t: T) throws {
   // 'main', and the checkout, now on 'side', keeps its files.
   sh(dir, ["branch", "-q", "side", before])
   var raced = race("feat/race", at: .publishing) { sh(dir, ["symbolic-ref", "HEAD", "refs/heads/side"]) }
-  if case .failure(let e) = raced {
+  t.failure(raced, "a merge whose checkout switched away was reported as a plain success") { e in
     t.expect(e.landed && !e.nothingChanged && !e.baseMoved, e.message)
     t.expect(e.message.contains("switched to 'side'"), e.message)
-  } else {
-    t.fail("a merge whose checkout switched away was reported as a plain success")
   }
   t.eq(rev(dir, ["rev-parse", "main^1"]), before)
   t.eq(rev(dir, ["rev-parse", "main^2"]), raceTip)
@@ -473,7 +444,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   t.expect(!fm.fileExists(atPath: dir + "/race.txt"), "the checkout on 'side' wasn't touched")
   t.eq(rev(dir, ["status", "--porcelain"]), "")
   sh(dir, ["checkout", "-q", "main"])
-  t.eq(read("race.txt"), "from feat/race\n")
+  t.eq(fileText(dir + "/race.txt"), "from feat/race\n")
   sh(dir, ["branch", "-q", "-D", "side"])
   // 2. A commit lands on 'main' in that gap: the merge isn't published at all, and that
   // commit stays where it is.
@@ -481,10 +452,8 @@ func landingMergeSafetyTests(_ t: T) throws {
   before = head()
   let foreign = rev(dir, ["commit-tree", "\(before)^{tree}", "-p", before, "-m", "someone else"])
   raced = race("feat/race2", at: .publishing) { sh(dir, ["update-ref", "refs/heads/main", foreign]) }
-  if case .failure(let e) = raced {
+  t.failure(raced, "merged onto a commit that arrived during the merge") { e in
     t.expect(e.baseMoved && e.nothingChanged && !e.landed, e.message)
-  } else {
-    t.fail("merged onto a commit that arrived during the merge")
   }
   t.eq(rev(dir, ["rev-parse", "main"]), foreign)
   t.expect(!fm.fileExists(atPath: dir + "/race2.txt"))
@@ -497,12 +466,10 @@ func landingMergeSafetyTests(_ t: T) throws {
   raced = race("feat/race3", at: .publishing) {
     try? "mine\n".write(toFile: dir + "/cfg.local", atomically: true, encoding: .utf8)
   }
-  if case .failure(let e) = raced {
+  t.failure(raced, "merged over an ignored file that appeared after the scan") { e in
     t.expect(e.nothingChanged && !e.landed && e.message.contains("doesn't track"), e.message)
-  } else {
-    t.fail("merged over an ignored file that appeared after the scan")
   }
-  t.eq(read("cfg.local"), "mine\n")
+  t.eq(fileText(dir + "/cfg.local"), "mine\n")
   t.eq(head(), before)
   t.eq(rev(dir, ["status", "--porcelain", "--untracked-files=no"]), "")
   try fm.removeItem(atPath: dir + "/cfg.local")
@@ -515,12 +482,10 @@ func landingMergeSafetyTests(_ t: T) throws {
   raced = race("feat/race4", at: .updatingCheckout) {
     try? "my edit\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
   }
-  if case .failure(let e) = raced {
+  t.failure(raced, "merged over an uncommitted edit") { e in
     t.expect(!e.landed && e.nothingChanged && e.message.contains("left as found"), e.message)
-  } else {
-    t.fail("merged over an uncommitted edit")
   }
-  t.eq(read("a.txt"), "my edit\n")
+  t.eq(fileText(dir + "/a.txt"), "my edit\n")
   t.eq(head(), before)
   t.eq(rev(dir, ["rev-parse", "main"]), before)
   sh(dir, ["checkout", "--", "a.txt"])
@@ -531,7 +496,7 @@ func landingMergeSafetyTests(_ t: T) throws {
   raced = race("feat/race4", at: .updatingCheckout) { sh(dir, ["update-ref", "refs/heads/main", foreign5]) }
   if case .failure(let e) = raced { t.expect(e.baseMoved && e.nothingChanged, e.message) } else { t.fail("published over a moved base") }
   t.eq(rev(dir, ["rev-parse", "main"]), foreign5)
-  t.eq(read("a.txt"), "first\n")
+  t.eq(fileText(dir + "/a.txt"), "first\n")
   t.eq(rev(dir, ["write-tree"]), rev(dir, ["rev-parse", "\(before)^{tree}"]))
   sh(dir, ["update-ref", "refs/heads/main", before])
   // 6. The checkout update fails partway (a required smudge filter fails on a file the merge
@@ -554,17 +519,15 @@ func landingMergeSafetyTests(_ t: T) throws {
   sh(dir, ["config", "filter.walrusfail.smudge", "false"])
   before = head()
   let smudged = Git.mergeIntoBase(mainRepo: dir, branch: "feat/smudge", base: "main", tip: nil, baseTip: before)
-  if case .failure(let e) = smudged {
+  t.failure(smudged, "a checkout update that failed partway was reported as merged") { e in
     t.expect(e.nothingChanged && !e.landed && e.message.contains("put back"), e.message)
-  } else {
-    t.fail("a checkout update that failed partway was reported as merged")
   }
   t.eq(head(), before)
-  t.eq(read("a.txt"), "first\n")
-  t.eq(read("b.txt"), "main moves on\n")
+  t.eq(fileText(dir + "/a.txt"), "first\n")
+  t.eq(fileText(dir + "/b.txt"), "main moves on\n")
   t.expect(!fm.fileExists(atPath: dir + "/zz.dat"))
   // A tracked file whose replacement failed (Git removed it first) is back, not missing.
-  t.eq(read("m.dat"), "original data\n")
+  t.eq(fileText(dir + "/m.dat"), "original data\n")
   t.eq(rev(dir, ["status", "--porcelain"]), "")
   // 7. An editor saved exactly the incoming version into a file the merge changes, so Git
   // refuses the update without writing anything: that save is the user's, and stays.
@@ -576,7 +539,7 @@ func landingMergeSafetyTests(_ t: T) throws {
     try? "incoming\n".write(toFile: dir + "/a.txt", atomically: true, encoding: .utf8)
   }
   if case .failure(let e) = raced { t.expect(!e.landed, e.message) } else { t.fail("merged over a dirty file") }
-  t.eq(read("a.txt"), "incoming\n")
+  t.eq(fileText(dir + "/a.txt"), "incoming\n")
   t.eq(head(), before)
   sh(dir, ["checkout", "--", "a.txt"])
   // 8. A tracked file the merge deletes was turned into a folder of the user's files: the
@@ -593,7 +556,7 @@ func landingMergeSafetyTests(_ t: T) throws {
     try? "keep me\n".write(toFile: dir + "/d.txt/keep.txt", atomically: true, encoding: .utf8)
   }
   if case .failure(let e) = raced { t.expect(!e.landed, e.message) } else { t.fail("merged with a folder in the way") }
-  t.eq(read("d.txt/keep.txt"), "keep me\n")
+  t.eq(fileText(dir + "/d.txt/keep.txt"), "keep me\n")
   t.eq(head(), before)
   try fm.removeItem(atPath: dir + "/d.txt")
   sh(dir, ["checkout", "--", "d.txt"])
@@ -629,12 +592,10 @@ func landingMergeSafetyTests(_ t: T) throws {
   sh(dir, ["checkout", "-q", "main"])
   raced = race("feat/link", at: .updatingCheckout) {}
   var keptIn = ""
-  if case .failure(let e) = raced {
+  t.failure(raced, "merged past a failing filter") { e in
     t.expect(!e.landed && !e.nothingChanged && e.message.contains("sub/f.txt"), e.message)
     keptIn = e.message.components(separatedBy: "copies of the originals are in ").last?
       .components(separatedBy: ")").first ?? ""
-  } else {
-    t.fail("merged past a failing filter")
   }
   t.eq(try fm.contentsOfDirectory(atPath: outside), [])
   t.eq(head(), before)
@@ -660,16 +621,14 @@ func landingMergeSafetyTests(_ t: T) throws {
   raced = race("feat/late-file", at: .updatingCheckout) {
     try? "mine\n".write(toFile: dir + "/cfg.late", atomically: true, encoding: .utf8)
   }
-  if case .failure(let e) = raced {
+  t.failure(raced, "overwrote a file that appeared after the scan") { e in
     t.expect(e.nothingChanged && e.message.contains("doesn't track"), e.message)
-  } else {
-    t.fail("overwrote a file that appeared after the scan")
   }
-  t.eq(read("cfg.late"), "mine\n")
+  t.eq(fileText(dir + "/cfg.late"), "mine\n")
   t.eq(head(), before)
   try fm.removeItem(atPath: dir + "/cfg.late")
   t.expect(race("feat/late-file", at: .updatingCheckout) {}.isOK)
-  t.eq(read(".git/walrus-merge-undo/earlier-attempt/0"), "original\n")
+  t.eq(fileText(dir + "/.git/walrus-merge-undo/earlier-attempt/0"), "original\n")
   t.expect(try fm.contentsOfDirectory(atPath: dir + "/.git/walrus-merge-undo").contains("earlier-attempt"))
   sh(dir, ["reset", "-q", "--keep", before])
   sh(dir, ["config", "--remove-section", "filter.walrusfail"])
@@ -679,10 +638,10 @@ func landingMergeSafetyTests(_ t: T) throws {
     toFile: dir + "/.git/hooks/post-merge", atomically: true, encoding: .utf8)
   try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir + "/.git/hooks/post-merge")
   t.expect(Git.mergeIntoBase(mainRepo: dir, branch: "feat/race3", base: "main", tip: nil, baseTip: before).isOK)
-  t.eq(read("cfg.local"), "from feat/race3\n")
+  t.eq(fileText(dir + "/cfg.local"), "from feat/race3\n")
   t.eq(rev(dir, ["rev-parse", "HEAD^1"]), before)
   t.eq(rev(dir, ["rev-parse", "ORIG_HEAD"]), before)
-  t.eq(read(".git/post-merge-ran"), "0\n")
+  t.eq(fileText(dir + "/.git/post-merge-ran"), "0\n")
   t.eq(rev(dir, ["status", "--porcelain", "--untracked-files=no"]), "")
   try fm.removeItem(atPath: dir + "/.git/hooks/post-merge")
 }
@@ -1359,17 +1318,14 @@ func landingRemoteAccessTests(_ t: T) throws {
   defer { try? fm.removeItem(atPath: scripts) }
   func script(_ name: String, _ body: String) throws -> String {
     let path = scripts + "/" + name
-    try "#!/bin/sh\n\(body)\n".write(toFile: path, atomically: true, encoding: .utf8)
-    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+    try writeScript(path, "#!/bin/sh\n\(body)\n")
     return "ext::" + path
   }
   // A remote that never answers: the deadline ends git and what it started.
   let hang = try script("hang.sh", "echo $$ > \(scripts)/pid\necho \"$GIT_TERMINAL_PROMPT\" > \(scripts)/prompt\nexec sleep 30")
   var started = Date()
-  if case .failure(let e) = Git.remoteBranchTip(dir, url: hang, branch: "main", timeout: 1) {
+  t.failure(Git.remoteBranchTip(dir, url: hang, branch: "main", timeout: 1), "a remote that never answered gave an answer") { e in
     t.expect(GitHub.pushErrorForPR(e.message).contains("didn't answer in time"), e.message)
-  } else {
-    t.fail("a remote that never answered gave an answer")
   }
   t.expect(Date().timeIntervalSince(started) < 6, "\(Date().timeIntervalSince(started))")
   t.eq(try String(contentsOfFile: scripts + "/prompt", encoding: .utf8), "0\n")
@@ -1999,10 +1955,8 @@ func landingChecksTests(_ t: T) throws {
   t.eq(try result(1, json).get().count, 5)
   t.eq(try result(8, json).get().count, 5)
   t.eq(try result(1, "", "no checks reported on the 'feat' branch").get(), [])
-  if case .failure(let e) = result(1, "", "unknown flag: --json") {
+  t.failure(result(1, "", "unknown flag: --json"), "old gh") { e in
     t.expect(e.message.contains("brew upgrade gh"))
-  } else {
-    t.fail("old gh")
   }
   if case .failure(let e) = result(1, "", "gh auth login") { t.eq(e.kind, .notAuthed) } else { t.fail("auth") }
   if case .failure(let e) = result(124, "") { t.eq(e.kind, .timedOut) } else { t.fail("timeout") }

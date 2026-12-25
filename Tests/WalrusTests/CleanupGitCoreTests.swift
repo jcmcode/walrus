@@ -27,8 +27,7 @@ func cleanupGitCoreTests(_ t: T) throws {
   // A `diff.external` tool never replaces the diff, and a large new file is named rather
   // than read whole.
   let tool = dir + "/.git/fake-ext-diff"
-  try "#!/bin/sh\necho EXTERNAL-DIFF-RAN\n".write(toFile: tool, atomically: true, encoding: .utf8)
-  chmod(tool, 0o755)
+  try writeScript(tool, "#!/bin/sh\necho EXTERNAL-DIFF-RAN\n")
   sh(dir, ["config", "diff.external", tool])
   try "small new file\n".write(toFile: dir + "/new.txt", atomically: true, encoding: .utf8)
   try String(repeating: "x", count: 5_000).write(toFile: dir + "/big.log", atomically: true, encoding: .utf8)

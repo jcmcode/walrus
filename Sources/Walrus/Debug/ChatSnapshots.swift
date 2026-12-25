@@ -163,6 +163,14 @@ enum ChatSnapshots: SnapshotArea {
     After the code block, more prose with a [link](https://example.com).
     """
 
+  /// Lays `host` out a few times over, turning the run loop between passes.
+  private static func settle(_ host: NSView, passes: Int, every step: TimeInterval = 0.03) {
+    for _ in 0..<passes {
+      host.layoutSubtreeIfNeeded()
+      Snapshots.spin(step)
+    }
+  }
+
   /// One drag must cover a whole prose run, copy must include list markers as markdown, and
   /// each text view must be exactly as tall as its text (no clipped last line).
   static func checkProseCopy(_ r: Snapshots.Renderer) {
@@ -172,10 +180,7 @@ enum ChatSnapshots: SnapshotArea {
         .frame(width: 600)
         .background(Theme.bg))
     host.frame = NSRect(x: 0, y: 0, width: 600, height: 1200)
-    for _ in 0..<5 {
-      host.layoutSubtreeIfNeeded()
-      Snapshots.spin(0.05)
-    }
+    settle(host, passes: 5, every: 0.05)
     let views = host.descendants(of: ProseTextView.self)
     func fail(_ msg: String) -> Never { Snapshots.fail("chat prose copy: \(msg)") }
     guard views.count == 2 else { fail("expected 2 prose views around the code block, found \(views.count)") }
@@ -240,10 +245,7 @@ enum ChatSnapshots: SnapshotArea {
     window.orderFrontRegardless()
     window.makeKey()
     defer { window.close() }
-    for _ in 0..<5 {
-      host.layoutSubtreeIfNeeded()
-      Snapshots.spin(0.03)
-    }
+    settle(host, passes: 5)
     guard let prose = host.descendants(of: ProseTextView.self).last else { fail("no prose view") }
     window.makeFirstResponder(composer)
     let point = prose.convert(NSPoint(x: 20, y: 6), to: nil)
@@ -290,13 +292,7 @@ enum ChatSnapshots: SnapshotArea {
     let box = StreamBox("First paragraph to select from.\n\n```\ncode\n```\n\nStreaming tail")
     let host = NSHostingView(rootView: StreamHost(box: box).environment(r.model))
     host.frame = NSRect(x: 0, y: 0, width: 500, height: 600)
-    func settle() {
-      for _ in 0..<8 {
-        host.layoutSubtreeIfNeeded()
-        Snapshots.spin(0.03)
-      }
-    }
-    settle()
+    settle(host, passes: 8)
     let views = host.descendants(of: ProseTextView.self)
     guard views.count == 2, let tail = views.first(where: { $0.string.hasPrefix("Streaming") }),
       let head = views.first(where: { $0.string.hasPrefix("First") })
@@ -307,7 +303,7 @@ enum ChatSnapshots: SnapshotArea {
     let builds = ProseStats.builds
     for i in 0..<10 {
       box.text += " token\(i)"
-      settle()
+      settle(host, passes: 8)
     }
     guard tail.string.hasSuffix("token9") else { fail("tail didn't update: \(tail.string)") }
     guard tail.selectedRange() == NSRange(location: 0, length: 9) else { fail("tail selection lost: \(tail.selectedRange())") }

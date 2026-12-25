@@ -2,9 +2,7 @@ import Foundation
 import WalrusCore
 
 func dispatchReplayTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let file = rig.dir.appendingPathComponent("sample notes.txt")
     let attachment = Attachment(kind: .file, path: file.path)
     let original = "first line\n  second line\n"

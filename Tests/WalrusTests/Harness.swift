@@ -28,6 +28,17 @@ final class T {
     } catch { fail("threw \(error)", file: file, line: line) }
   }
 
+  /// Hands the error to `check`. A success is a failure described by `unexpected`; only the
+  /// checks inside `check` are counted.
+  func failure<V, E: Error>(_ result: Result<V, E>, _ unexpected: String,
+    file: StaticString = #filePath, line: UInt = #line, _ check: (E) throws -> Void) rethrows
+  {
+    switch result {
+    case .failure(let error): try check(error)
+    case .success: fail(unexpected, file: file, line: line)
+    }
+  }
+
   func fail(_ msg: String, file: StaticString = #filePath, line: UInt = #line) {
     failures += 1
     let f = URL(fileURLWithPath: "\(file)").lastPathComponent
@@ -47,6 +58,17 @@ func withDirectory(_ label: String, _ body: (URL) throws -> Void) throws {
   try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
   defer { try? FileManager.default.removeItem(at: dir) }
   try body(dir)
+}
+
+/// A file's text, nil when it can't be read.
+func fileText(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
+
+/// Writes an executable, making its folder first.
+func writeScript(_ path: String, _ text: String) throws {
+  try FileManager.default.createDirectory(
+    atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+  try text.write(toFile: path, atomically: true, encoding: .utf8)
+  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
 }
 
 /// Git in `dir` with a fixed identity and literal pathspecs, for file names git would glob.

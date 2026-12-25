@@ -77,8 +77,7 @@ func gitEnvironmentTests(_ t: T) throws {
   defer { try? FileManager.default.removeItem(atPath: scripts) }
   func fakeSSH(_ name: String, _ message: String) -> String {
     let path = scripts + "/" + name
-    try? "#!/bin/sh\necho '\(message)' >&2\nexit 255\n".write(toFile: path, atomically: true, encoding: .utf8)
-    chmod(path, 0o755)
+    try? writeScript(path, "#!/bin/sh\necho '\(message)' >&2\nexit 255\n")
     return path
   }
   sh(a, ["config", "core.sshCommand", fakeSSH("deny", "Permission denied (publickey).")])

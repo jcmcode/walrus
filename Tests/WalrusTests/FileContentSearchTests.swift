@@ -193,13 +193,12 @@ func fileContentSearchTests(_ t: T) throws {
 
     let wrapper = dir.appendingPathComponent("wrap-search.sh")
     let childPIDFile = dir.appendingPathComponent("child.pid")
-    try """
+    try writeScript(wrapper.path, """
       #!/bin/sh
       /bin/sleep 60 &
       echo $! > '\(childPIDFile.path)'
       wait
-      """.write(to: wrapper, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: wrapper.path)
+      """)
 
     let cancelGroup = FileContentSearch.Cancellation()
     var recordedPID: pid_t?
@@ -220,13 +219,12 @@ func fileContentSearchTests(_ t: T) throws {
     // Grandchild that ignores SIGTERM is killed by SIGKILL on the process group.
     let stubbornPIDFile = dir.appendingPathComponent("stubborn-child.pid")
     let stubbornWrapper = dir.appendingPathComponent("wrap-stubborn.sh")
-    try """
+    try writeScript(stubbornWrapper.path, """
       #!/bin/sh
       /bin/sh -c 'trap "" TERM; while :; do /bin/sleep 1; done' &
       echo $! > '\(stubbornPIDFile.path)'
       wait
-      """.write(to: stubbornWrapper, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubbornWrapper.path)
+      """)
 
     let cancelStubborn = FileContentSearch.Cancellation()
     var stubbornPID: pid_t?
@@ -250,14 +248,13 @@ func fileContentSearchTests(_ t: T) throws {
     let orphanPIDFile = dir.appendingPathComponent("orphan-child.pid")
     let leaderPIDFile = dir.appendingPathComponent("leader.pid")
     let leaving = dir.appendingPathComponent("wrap-leaving.sh")
-    try """
+    try writeScript(leaving.path, """
       #!/bin/sh
       echo $$ > '\(leaderPIDFile.path)'
       /bin/sh -c 'trap "" TERM; while :; do /bin/sleep 1; done' &
       echo $! > '\(orphanPIDFile.path)'
       exit 0
-      """.write(to: leaving, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: leaving.path)
+      """)
     began = Date()
     let left = FileContentSearch.run([leaving.path], cwd: dir.path, limit: 10, timeout: 1)
     t.expect(left.results.timedOut, "the grandchild kept the output open until the deadline")
@@ -277,7 +274,7 @@ func fileContentSearchTests(_ t: T) throws {
       try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
       let probePIDFile = nonRepo.appendingPathComponent("probe.pid")
       let fakeGit = binDir.appendingPathComponent("git")
-      try """
+      try writeScript(fakeGit.path, """
         #!/bin/sh
         if [ "$1" = "rev-parse" ]; then
           /bin/sleep 60 &
@@ -286,8 +283,7 @@ func fileContentSearchTests(_ t: T) throws {
           exit 128
         fi
         exit 128
-        """.write(to: fakeGit, atomically: true, encoding: .utf8)
-      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeGit.path)
+        """)
       let fakePath = "\(binDir.path):/usr/bin:/bin"
 
       // Cancel during the `isRepository` probe stops it and kills its grandchild.

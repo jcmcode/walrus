@@ -4,9 +4,7 @@ import WalrusCore
 /// "Send now" on a queued follow-up: `_session/steering` into the running turn, and every
 /// way the agent can decline it, against the scriptable fake agent (direct sessions).
 func steeringTests(_ t: T) throws {
-  MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  withFakeAgent(t) { rig in
 
     @MainActor func users(_ s: ThreadSession) -> [String] { s.items.filter { $0.kind == .user }.map(\.text) }
     @MainActor func replies(_ s: ThreadSession) -> [String] { s.items.filter { $0.kind == .assistant }.map(\.text) }

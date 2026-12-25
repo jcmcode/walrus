@@ -2,9 +2,7 @@ import Foundation
 import WalrusCore
 
 func sessionHostTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let helper = Bundle.main.executableURL!
     let store = makeStore(in: rig.dir)
     let handoffs = rig.dir.appendingPathComponent("handoffs")
@@ -13,8 +11,7 @@ func sessionHostTests(_ t: T) throws {
     let childPID = rig.dir.appendingPathComponent("child.pid").path
     let node = rig.dir.appendingPathComponent("node")
     func setNodeVersion(_ version: String) throws {
-      try "#!/bin/sh\nprintf '%s\\n' \(version)\n".write(to: node, atomically: true, encoding: .utf8)
-      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: node.path)
+      try writeScript(node.path, "#!/bin/sh\nprintf '%s\\n' \(version)\n")
     }
     try setNodeVersion("v20.0.0")
     let parentSpec = AgentSpec(id: "parent", name: "Parent", command: [rig.python, rig.script.path, pidfile],
@@ -28,8 +25,7 @@ func sessionHostTests(_ t: T) throws {
     index.threads = [thread]
     store.save(index)
     store.flush()
-    var config = WalrusConfig()
-    config.agents = [parentSpec, childSpec]
+    var config = WalrusConfig(agents: [parentSpec, childSpec])
     config.subagentsEnabled = true
     config.subagentAutoApprove = false
 
@@ -393,9 +389,7 @@ private func occupy(_ folder: String, seconds: Int) throws -> Process {
 /// in-process coordinator: concurrent removals, re-checks after each wait, and threads whose
 /// folder is gone.
 private func worktreeRemovalCoordinatorTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let fm = FileManager.default
     let repo = makeRepo()
     let wtRoot = scratchDir("removal-wts")
@@ -411,8 +405,7 @@ private func worktreeRemovalCoordinatorTests(_ t: T) throws {
 
     let pidfile = rig.dir.appendingPathComponent("agent.pid").path
     let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
-    var config = WalrusConfig()
-    config.agents = [spec]
+    var config = WalrusConfig(agents: [spec])
     config.subagentsEnabled = true
     config.subagentAutoApprove = true
     config.worktreeRoot = wtRoot
@@ -635,9 +628,7 @@ private func worktreeRemovalCoordinatorTests(_ t: T) throws {
 /// `SessionHostFeature.worktreeControl` across the socket: the host's prepare answers,
 /// `worktreeRemovedNotices` for windows that list it, and both kinds of older peer.
 private func worktreeControlHostTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let fm = FileManager.default
     let repo = makeRepo()
     let wtRoot = scratchDir("host-removal-wts")
@@ -655,8 +646,7 @@ private func worktreeControlHostTests(_ t: T) throws {
     let hostBridge = "/tmp/walrus-wtc-\(UUID().uuidString.prefix(8)).sock"
     let pidfile = rig.dir.appendingPathComponent("agent.pid").path
     let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
-    var config = WalrusConfig()
-    config.agents = [spec]
+    var config = WalrusConfig(agents: [spec])
     config.subagentsEnabled = true
     config.subagentAutoApprove = true
     config.worktreeRoot = wtRoot

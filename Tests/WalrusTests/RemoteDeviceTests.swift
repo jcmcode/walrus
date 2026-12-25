@@ -492,8 +492,7 @@ func remoteCommandTests(_ t: T) throws {
       "line\nbreak",
     ]
     let echoAgent = dir.appendingPathComponent("echo-agent")
-    try "#!/bin/sh\npwd -P\nprintf '%s\\n' \"$@\"\n".write(to: echoAgent, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: echoAgent.path)
+    try writeScript(echoAgent.path, "#!/bin/sh\npwd -P\nprintf '%s\\n' \"$@\"\n")
     let spec = AgentSpec(id: "echo", name: "Echo", command: [echoAgent.path, "it's", "a $(touch \(marker.path))"])
 
     // Fake ssh for RemoteConnection.folder (which wraps RemoteCommand.list).
@@ -512,8 +511,7 @@ func remoteCommandTests(_ t: T) throws {
       unset ZDOTDIR ENV BASH_ENV
       exec /bin/sh -c "$1"
       """
-    try fakeSSHBody.write(to: fakeSSH, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeSSH.path)
+    try writeScript(fakeSSH.path, fakeSSHBody)
     RemoteCommand.testExecutable = fakeSSH.path
     let listDev = RemoteDevice(name: "QuoteBox", destination: "alice@quotebox")
 
@@ -717,9 +715,7 @@ sys.exit(rc)
 """#
 
 func remoteSessionTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
 
     let prevSSH = RemoteCommand.testExecutable
     defer { RemoteCommand.testExecutable = prevSSH }
@@ -754,8 +750,7 @@ func remoteSessionTests(_ t: T) throws {
       [ -f \(RemoteCommand.quote(ctrlDir.path))/unreachable ] && { echo "ssh: connect to host fakebox: Network is unreachable" >&2; exit 255; }
       exec /bin/sh -c "$cmd"
       """
-    try sshBody.write(to: fakeSSH, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeSSH.path)
+    try writeScript(fakeSSH.path, sshBody)
     RemoteCommand.testExecutable = fakeSSH.path
 
     func relayPIDs() -> [Int32] {
@@ -863,8 +858,7 @@ func remoteSessionTests(_ t: T) throws {
       let pidfile = rig.dir.appendingPathComponent("remote-agent.pid").path
       let agentLine = [rig.python, rig.script.path, pidfile, "--log"].map(RemoteCommand.quote).joined(separator: " ")
       let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, relayPath.path, agentLine])
-      var config = WalrusConfig()
-      config.agents = [spec]
+      var config = WalrusConfig(agents: [spec])
       config.devices = [device]
       config.remoteDevicesEnabled = true
 
@@ -1259,8 +1253,7 @@ func remoteSessionTests(_ t: T) throws {
       let orphanProject = Project.remote(on: unknownDev, folder: "/srv/ghost", in: supportDir)
       let pidfile = rig.dir.appendingPathComponent("never-launched.pid").path
       let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
-      var config = WalrusConfig()
-      config.agents = [spec]
+      var config = WalrusConfig(agents: [spec])
       config.devices = []  // device missing
       config.remoteDevicesEnabled = true
 
@@ -1289,8 +1282,7 @@ func remoteSessionTests(_ t: T) throws {
       try RemoteAnchor.prepare(project)
       let pidfile = rig.dir.appendingPathComponent("old-host-agent.pid").path
       let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
-      var config = WalrusConfig()
-      config.agents = [spec]
+      var config = WalrusConfig(agents: [spec])
       config.devices = [device]
       config.remoteDevicesEnabled = true
 
@@ -1354,8 +1346,7 @@ func remoteSessionTests(_ t: T) throws {
       try RemoteAnchor.prepare(project)
       let pidfile = rig.dir.appendingPathComponent("hosted-agent.pid").path
       let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
-      var config = WalrusConfig()
-      config.agents = [spec]
+      var config = WalrusConfig(agents: [spec])
       config.subagentsEnabled = false
       config.browserEnabled = false
       let thread = ThreadInfo(projectID: project.id, agent: "fake", cwd: project.path)
@@ -1408,8 +1399,7 @@ func remoteSessionTests(_ t: T) throws {
       }
 
       let fakeNode = binDir.appendingPathComponent("node")
-      try relaylessNode.write(to: fakeNode, atomically: true, encoding: .utf8)
-      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeNode.path)
+      try writeScript(fakeNode.path, relaylessNode)
 
       let fakeNpm = binDir.appendingPathComponent("npm")
       let npmBody = """
@@ -1427,8 +1417,7 @@ func remoteSessionTests(_ t: T) throws {
         EOF
         chmod +x node_modules/.bin/fake-adapter
         """
-      try npmBody.write(to: fakeNpm, atomically: true, encoding: .utf8)
-      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeNpm.path)
+      try writeScript(fakeNpm.path, npmBody)
 
       let npmSpec = AgentSpec(
         id: "fake-npm", name: "FakeNPM",

@@ -38,10 +38,9 @@ enum MarkdownSnapshots: SnapshotArea {
     """
 
   static func render(_ r: Snapshots.Renderer) {
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-md-snap-\(UUID().uuidString)")
+    let tmp = Snapshots.tempDirectory("md-snap")
     let projectDir = tmp.appendingPathComponent("walrus")
     try? FileManager.default.createDirectory(at: projectDir.appendingPathComponent("docs"), withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: tmp) }
     let planURL = projectDir.appendingPathComponent("docs/plan.md")
     try? plan.write(to: planURL, atomically: true, encoding: .utf8)
 
@@ -58,9 +57,7 @@ enum MarkdownSnapshots: SnapshotArea {
 
     func model(_ n: Int, build: (AppModel) -> Void) -> AppModel {
       let m = Snapshots.scratchModel(in: tmp, prefix: "\(n)-")
-      m.projects = [project]
-      m.threads = threads
-      m.selection = threads[0].id
+      m.stage([project], threads)
       for t in threads {
         let s = m.session(for: t)
         s.models = [SessionChoice(id: "default", name: "Default model")]
@@ -148,20 +145,16 @@ enum MarkdownSnapshots: SnapshotArea {
     print("markdown flow ok")
   }
 
-  struct Failure: Error, CustomStringConvertible {
-    let description: String
-  }
-
   /// Open from a chat link, follow an agent's rewrite, keep unsaved edits over a rewrite,
   /// save, and save a new document into the project.
   private static func checkFlow(_ m: AppModel, plan: URL, threadID: UUID, projectDir: URL) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw Failure(description: what) } }
+    let expect = Snapshots.requirement()
     func spin(_ seconds: TimeInterval = 0.6, until done: () -> Bool = { false }) {
       Snapshots.wait(upTo: seconds, step: 0.03, until: done)
     }
 
     m.openInCode("docs/plan.md", in: threadID)
-    guard let dock = m.markdownDock, let doc = dock.selected else { throw Failure(description: "no panel after click") }
+    guard let dock = m.markdownDock, let doc = dock.selected else { throw Snapshots.Failure(description: "no panel after click") }
     try expect(dock.isShown && dock.docs.count == 1, "panel shown with one tab")
     try expect(doc.text == Self.plan && !doc.isDirty && doc.mode == .preview, "plan loaded clean in preview")
     m.openInCode(plan.path, in: threadID)
@@ -170,7 +163,7 @@ enum MarkdownSnapshots: SnapshotArea {
     // Clicking a `file.md:line` link opens at that line, switching out of Preview to Code;
     // re-clicking the same link mints a new jump id so it scrolls again; Split stays Split.
     m.openInCode("docs/plan.md:12", in: threadID)
-    guard let firstJump = doc.lineJump else { throw Failure(description: "line jump set") }
+    guard let firstJump = doc.lineJump else { throw Snapshots.Failure(description: "line jump set") }
     try expect(dock.docs.count == 1 && doc.mode == .edit && firstJump.line == 12, "preview switched to code at line 12")
     m.openInCode("docs/plan.md:12", in: threadID)
     try expect(doc.lineJump?.line == 12 && doc.lineJump?.id != firstJump.id, "re-clicking same link mints a fresh jump")
@@ -209,7 +202,7 @@ enum MarkdownSnapshots: SnapshotArea {
 
     // A new document: dirty once typed in, saved into the project folder.
     m.newMarkdown()
-    guard let fresh = dock.selected, fresh.isUntitled else { throw Failure(description: "new document") }
+    guard let fresh = dock.selected, fresh.isUntitled else { throw Snapshots.Failure(description: "new document") }
     try expect(fresh.defaultDirectory?.standardizedFileURL == projectDir.standardizedFileURL, "defaults to the project")
     try expect(!fresh.isDirty && fresh.mode == .edit, "blank and in Code view")
     fresh.text = "# Release notes\n"
@@ -239,7 +232,7 @@ enum MarkdownSnapshots: SnapshotArea {
     // A link clicked before the agent wrote the file: it shows up once written.
     let later = projectDir.appendingPathComponent("docs/later.md")
     m.openPanelDocument(later.path, line: 2)
-    guard let pending = dock.selected, pending.url == later.standardizedFileURL else { throw Failure(description: "missing file tab") }
+    guard let pending = dock.selected, pending.url == later.standardizedFileURL else { throw Snapshots.Failure(description: "missing file tab") }
     try expect(pending.missing && pending.loadError != nil && !pending.canSave, "missing file can't be saved over")
     try expect(!pending.write(), "write refused before load")
     try "# Later\n\nSecond.\n".write(to: later, atomically: true, encoding: .utf8)

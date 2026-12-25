@@ -355,9 +355,7 @@ func subagentBridgeTests(_ t: T) throws {
   }
 
   // 3. Full coordinator + Unix socket bridge + auto-approve + multi-turn + async parallel + recursion + walrus-mcp
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return print("  (skipped: no python3)") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t, optional: true) { rig in
 
     let pid1 = rig.dir.appendingPathComponent("claude.pid").path
     let pid2 = rig.dir.appendingPathComponent("agy.pid").path
@@ -942,10 +940,9 @@ func subagentBridgeTests(_ t: T) throws {
       if let (listRes, err) = byID[.int(2)], err == nil {
         let tools = listRes?["tools"]?.array ?? []
         let toolNames = tools.compactMap { $0["name"]?.string }
-        t.expect(toolNames.contains("spawn_agent"))
-        t.expect(toolNames.contains("send_to_agent"))
-        t.expect(toolNames.contains("wait_agents"))
-        t.expect(toolNames.contains("set_agent_options"))
+        for part in ["spawn_agent", "send_to_agent", "wait_agents", "set_agent_options"] {
+          t.expect(toolNames.contains(part), part)
+        }
         let spawn = listRes?["tools"]?.array?.first { $0["name"]?.string == "spawn_agent" }
         let description = spawn?["inputSchema"]?["properties"]?["mode"]?["description"]?.string ?? ""
         t.expect(description.contains("agy: auto = auto, full-access = full-access"), description)
@@ -1053,8 +1050,7 @@ private func worktreeSpawnTests(_ t: T, host: FakeSubagentHost, rig: FakeAgentRi
     mv \(Shell.quote(entered + ".tmp")) \(Shell.quote(entered))
     while test -f \(Shell.quote(pause)); do sleep 0.05; done
     """
-  try script.write(toFile: hook, atomically: true, encoding: .utf8)
-  try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook)
+  try writeScript(hook, script)
 
   let independent = ThreadInfo(projectID: parent.projectID, agent: "claude", cwd: dir)
   host.threads.append(independent)
@@ -1123,9 +1119,7 @@ private func worktreeSpawnTests(_ t: T, host: FakeSubagentHost, rig: FakeAgentRi
 }
 
 func subagentWorktreeBridgeTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return print("  (skipped: no python3)") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t, optional: true) { rig in
 
     let fm = FileManager.default
     func git(_ cwd: String, _ args: [String]) {
@@ -1472,7 +1466,7 @@ func subagentWorktreeBridgeTests(_ t: T) throws {
     _ = try skills.refresh(projects: [skillProject], threads: [child1Thread])
     try skillWrite(URL(fileURLWithPath: child1WT + "/.agents/skills/demo/SKILL.md"), skillMarkdown("demo", "Child edit"))
     Git.configureRemovalRecovery(beside: skillSupport.appendingPathComponent("state.json"))
-    defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    defer { forgetRemovalRecovery() }
     let removedClean = try callOK(parentClient, "finish_agent_worktree", [
       "subagent_id": .string(child1ID), "action": "remove",
     ])
@@ -1671,9 +1665,7 @@ func subagentOrchestratorTests(_ t: T) throws {
   t.expect(told(0, 3, ["claude": nil]).contains("Each subagent can also spawn"))
   t.expect(told(0, 1, ["claude": nil]).contains("can't spawn Walrus subagents of their own"))
 
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return print("  (skipped: no python3)") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t, optional: true) { rig in
     let iso = try IsolatedBridgeDir(prefix: "walrus-orch")
     defer { iso.cleanup() }
     let spec = AgentSpec(
@@ -1783,9 +1775,7 @@ func subagentOrchestratorTests(_ t: T) throws {
 }
 
 func subagentDeviceTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     try withGitDevice(rig.dir) { box, _, local in
       var device = box
       device.agents = ["builder"]

@@ -220,10 +220,20 @@ final class FakeAgentRig {
   }
 }
 
-func acpRobustnessTests(_ t: T) throws {
-  MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return print("  (skipped: no python3)") }
+/// Runs `body` on the main actor with the scripted fake agent. Without python3 that is a
+/// failure, or with `optional` only a note.
+func withFakeAgent(_ t: T, optional: Bool = false, _ body: @MainActor (FakeAgentRig) throws -> Void) rethrows {
+  try MainActor.assumeIsolated {
+    guard let rig = FakeAgentRig() else {
+      return optional ? print("  (skipped: no python3)") : t.fail("python3 required")
+    }
     defer { rig.cleanup() }
+    try body(rig)
+  }
+}
+
+func acpRobustnessTests(_ t: T) throws {
+  withFakeAgent(t, optional: true) { rig in
     @MainActor func lastText(_ s: ThreadSession) -> String? { s.items.last { $0.kind == .assistant }?.text }
 
     // A prompt error is reported before its queued successors run on the same connection.

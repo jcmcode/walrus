@@ -397,8 +397,7 @@ func agentReadinessTests(_ t: T) throws {
     let which: (String, String?) -> String? = { name, _ in onPath.contains(name) ? "/usr/local/bin/\(name)" : nil }
     let installed = AgentSpec.defaults.filter { AgentSpec.isInstalled($0, which: which) }.map(\.id)
     t.eq(installed, ["claude", "cursor"])
-    var config = WalrusConfig()
-    config.agents = AgentSpec.defaults
+    var config = WalrusConfig(agents: AgentSpec.defaults)
     config.agents[0].enabled = false
     t.eq(config.availableAgents { AgentSpec.isInstalled($0, which: which) }.map(\.id), ["cursor"])
     let adapterOnly = AgentSpec.defaults.first { $0.id == "codex" }!

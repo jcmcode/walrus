@@ -14,20 +14,15 @@ enum ChromeSnapshots: SnapshotArea {
       projectID: p1.id, agent: "claude",
       title: "Redesign the window chrome: unified top bar, git activity rail and status bar",
       cwd: p1.path, branch: "ui/chrome-redesign")
-    var t2 = ThreadInfo(
+    let t2 = ThreadInfo(
       projectID: p1.id, agent: "codex", title: "Fix ACP reconnect race on wake",
-      cwd: p1.path + ".worktrees/fix-acp", branch: "fix/acp-wake", isWorktree: true)
-    t2.updated = Date().addingTimeInterval(-420)
-    var t3 = ThreadInfo(
-      projectID: p2.id, agent: "agy", title: "Add streaming diff benchmarks", cwd: p2.path, branch: "main")
-    t3.updated = Date().addingTimeInterval(-3600)
+      cwd: p1.path + ".worktrees/fix-acp", branch: "fix/acp-wake", isWorktree: true).aged(420)
+    let t3 = ThreadInfo(
+      projectID: p2.id, agent: "agy", title: "Add streaming diff benchmarks", cwd: p2.path, branch: "main").aged(3600)
 
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-chrome-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
+    let tmp = Snapshots.tempDirectory("chrome")
     let m = Snapshots.scratchModel(in: tmp)
-    m.projects = [p1, p2]
-    m.threads = [t1, t2, t3]
-    m.selection = t1.id
+    m.stage([p1, p2], [t1, t2, t3])
     let s1 = m.session(for: t1, cachedItems: Array(DemoData.items.prefix(5)))
     s1.status = .working
     s1.models = [SessionChoice(id: "opus", name: "Opus 4.5")]
@@ -55,9 +50,12 @@ enum ChromeSnapshots: SnapshotArea {
 
     let pr = Snapshots.Renderer(dir: r.dir, model: m)
 
-    pr.shot("chrome-window", CGSize(width: 1280, height: 780), settle: 0.4) {
-      window(git)
+    /// The whole window.
+    func shot(_ name: String, _ width: CGFloat, _ height: CGFloat, settle: TimeInterval = 0.4,
+              preview: SurfacePreview = .bitmap) {
+      pr.shot(name, CGSize(width: width, height: height), settle: settle, preview: preview) { window(git) }
     }
+    shot("chrome-window", 1280, 780)
     pr.shot("chrome-tools", CGSize(width: 310, height: 400), settle: 0.3) {
       ToolsList {}.background(Theme.panel)
     }
@@ -75,60 +73,43 @@ enum ChromeSnapshots: SnapshotArea {
     m.session(for: nested, cachedItems: []).status = .working
     let before = s1.items
     s1.items = SubagentSnapshots.demoItems()
-    pr.shot("chrome-window-subagents", CGSize(width: 1440, height: 820), settle: 0.8) {
-      window(git)
-    }
+    shot("chrome-window-subagents", 1440, 820, settle: 0.8)
     s1.items = before
     m.threads.removeAll { $0.id == child.id || $0.id == nested.id }
     if Theme.isGlass {
-      pr.shot("chrome-window-reduced-transparency", CGSize(width: 1280, height: 780), settle: 0.4, preview: .reducedTransparency) {
-        window(git)
-      }
+      shot("chrome-window-reduced-transparency", 1280, 780, preview: .reducedTransparency)
     }
 
     m.openChanges()
-    pr.shot("chrome-window-inspector", CGSize(width: 1440, height: 820), settle: 0.6) {
-      window(git)
-    }
+    shot("chrome-window-inspector", 1440, 820, settle: 0.6)
     m.showDiff = false
 
     // Narrow: the search field collapses to an icon and the title truncates, never the badge.
-    pr.shot("chrome-window-narrow", CGSize(width: 900, height: 560), settle: 0.4) {
-      window(git)
-    }
+    shot("chrome-window-narrow", 900, 560)
 
-    pr.shot("chrome-topbar", CGSize(width: 1280, height: Theme.topBarHeight)) {
-      TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarDefaultWidth)
+    func topBar(_ name: String, width: CGFloat = 1280, sidebar: CGFloat = Theme.sidebarDefaultWidth,
+                visible: Bool = true, fullScreen: Bool = false) {
+      pr.shot("chrome-topbar\(name)", CGSize(width: width, height: Theme.topBarHeight)) {
+        TopBar(git: git, sidebarVisible: visible, sidebarWidth: sidebar, fullScreen: fullScreen)
+      }
     }
-    pr.shot("chrome-topbar-medium", CGSize(width: 1020, height: Theme.topBarHeight)) {
-      TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarDefaultWidth)
+    func statusBar(_ name: String, width: CGFloat = 1280) {
+      pr.shot("chrome-statusbar\(name)", CGSize(width: width, height: Theme.statusBarHeight)) { StatusBar(git: git) }
     }
+    topBar("")
+    topBar("-medium", width: 1020)
     // Full screen, with no traffic lights: the view switch centres over the sidebar.
-    pr.shot("chrome-topbar-fullscreen", CGSize(width: 1280, height: Theme.topBarHeight)) {
-      TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarDefaultWidth, fullScreen: true)
-    }
-    pr.shot("chrome-topbar-wide-sidebar", CGSize(width: 1280, height: Theme.topBarHeight)) {
-      TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarWidthRange.upperBound)
-    }
+    topBar("-fullscreen", fullScreen: true)
+    topBar("-wide-sidebar", sidebar: Theme.sidebarWidthRange.upperBound)
     // The narrowest sidebar: the view switch above it drops to its symbols.
-    pr.shot("chrome-topbar-narrow-sidebar", CGSize(width: 1020, height: Theme.topBarHeight)) {
-      TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarWidthRange.lowerBound)
-    }
-    pr.shot("chrome-topbar-nosidebar", CGSize(width: 1020, height: Theme.topBarHeight)) {
-      TopBar(git: git, sidebarVisible: false, sidebarWidth: Theme.sidebarDefaultWidth)
-    }
-    pr.shot("chrome-statusbar", CGSize(width: 1280, height: Theme.statusBarHeight)) {
-      StatusBar(git: git)
-    }
+    topBar("-narrow-sidebar", width: 1020, sidebar: Theme.sidebarWidthRange.lowerBound)
+    topBar("-nosidebar", width: 1020, visible: false)
+    statusBar("")
     m.sessionHostUpdatePending = true
-    pr.shot("chrome-statusbar-host-update", CGSize(width: 900, height: Theme.statusBarHeight)) {
-      StatusBar(git: git)
-    }
+    statusBar("-host-update", width: 900)
     m.sessionHostUpdatePending = false
     git.message = ChromeGitMonitor.Message(text: "Pushed", isError: false)
-    pr.shot("chrome-statusbar-message", CGSize(width: 1280, height: Theme.statusBarHeight)) {
-      StatusBar(git: git)
-    }
+    statusBar("-message")
     git.message = nil
 
     m.windowWidth = 0  // not the narrow window just drawn, where the column would only peek

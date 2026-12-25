@@ -3,9 +3,17 @@ import WalrusCore
 
 @MainActor
 enum IslandSnapshots: SnapshotArea {
+  /// Where `island` sits on a 1440 by 900 screen, with or without a camera notch.
+  static func previewLayout(_ island: ActivityIslandController, notch: Bool) -> IslandLayout {
+    IslandLayout(screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+      visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 868), safeTop: notch ? 32 : 0,
+      left: notch ? CGRect(x: 0, y: 868, width: 640, height: 32) : nil,
+      right: notch ? CGRect(x: 800, y: 868, width: 640, height: 32) : nil,
+      activity: island.activity, expanded: island.expanded, composing: island.replyTo != nil)
+  }
+
   static func render(_ r: Snapshots.Renderer) {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-island-\(UUID())")
-    defer { try? FileManager.default.removeItem(at: dir) }
+    let dir = Snapshots.tempDirectory("island")
     let model = Snapshots.scratchModel(in: dir)
     // Seed the demo agents without reapplying appearance or accent to the snapshot process.
     model.config.agents = AgentSpec.defaults
@@ -50,11 +58,7 @@ enum IslandSnapshots: SnapshotArea {
     island.refresh()
     let renderer = Snapshots.Renderer(dir: r.dir, model: model)
     func shot(_ name: String, notch: Bool) {
-      let layout = IslandLayout(screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
-        visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 868), safeTop: notch ? 32 : 0,
-        left: notch ? CGRect(x: 0, y: 868, width: 640, height: 32) : nil,
-        right: notch ? CGRect(x: 800, y: 868, width: 640, height: 32) : nil,
-        activity: island.activity, expanded: island.expanded, composing: island.replyTo != nil)
+      let layout = previewLayout(island, notch: notch)
       renderer.shot("island-" + name, CGSize(width: layout.frame.width + 56, height: layout.frame.height + 28)) {
         ZStack(alignment: .top) {
           LinearGradient(colors: [Color(hex: 0x3A4651), Color(hex: 0x20272E)],

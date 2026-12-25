@@ -151,23 +151,20 @@ import WalrusCore
       lastError: "Timed out after 8 minutes.")
     docs.status = ProjectStatus(enabled: false)
     let settingsSize = CGSize(width: 660, height: 600)
+    func settings(_ name: String, height: CGFloat = 600, expanded: UUID? = nil, atBottom: Bool = false) {
+      r.shot("status-settings\(name)", CGSize(width: settingsSize.width, height: height)) {
+        StatusSettingsTab(expandedProject: expanded).defaultScrollAnchor(atBottom ? .bottom : nil)
+      }
+    }
     seed(StatusConfig(defaults: StatusSettings(intervalMinutes: 30)), projects: [scheduled, other, docs])
-    r.shot("status-settings", settingsSize) {
-      StatusSettingsTab()
-    }
-    r.shot("status-settings-project", CGSize(width: 660, height: 1500)) {
-      StatusSettingsTab(expandedProject: other.id)
-    }
-    r.shot("status-settings-project-scrolled", settingsSize) {
-      StatusSettingsTab(expandedProject: other.id).defaultScrollAnchor(.bottom)
-    }
+    settings("")
+    settings("-project", height: 1500, expanded: other.id)
+    settings("-project-scrolled", expanded: other.id, atBottom: true)
 
     var clear = docs
     clear.status = ProjectStatus(report: StatusReport(generated: now, items: [], threadCount: 2), lastRun: now)
     seed(projects: [fallback, unreadable, clear])
-    r.shot("status-settings-report-rows", settingsSize) {
-      StatusSettingsTab().defaultScrollAnchor(.bottom)
-    }
+    settings("-report-rows", atBottom: true)
 
     // Partial lists in Settings: one with rows, one whose scanned entries were all done, and
     // a run that had no open threads to review.
@@ -176,9 +173,7 @@ import WalrusCore
     var nothingRow = docs
     nothingRow.status = nothingToReview.status
     seed(projects: [partial, partialDoneRow, nothingRow])
-    r.shot("status-settings-partial-rows", settingsSize) {
-      StatusSettingsTab().defaultScrollAnchor(.bottom)
-    }
+    settings("-partial-rows", atBottom: true)
 
     var noThreads = other
     noThreads.status = ProjectStatus()
@@ -189,22 +184,16 @@ import WalrusCore
 
     // Master switch off: only the switch and what it means.
     seed(StatusConfig(enabled: false), projects: [scheduled, other, docs])
-    r.shot("status-settings-off", settingsSize) {
-      StatusSettingsTab()
-    }
+    settings("-off")
 
     // An agent that can't run Status (no read-only mode) and one that is turned off.
     seed(
       StatusConfig(defaults: StatusSettings(intervalMinutes: 30, agent: "agy", model: nil, effort: nil)),
       projects: [scheduled])
-    r.shot("status-settings-agent-warning", settingsSize) {
-      StatusSettingsTab()
-    }
+    settings("-agent-warning")
     var agents = AgentSpec.defaults
     if let i = agents.firstIndex(where: { $0.id == "codex" }) { agents[i].enabled = false }
     seed(StatusConfig(defaults: StatusSettings(agent: "codex", model: nil, effort: nil)), agents: agents, projects: [scheduled])
-    r.shot("status-settings-agent-off", settingsSize) {
-      StatusSettingsTab()
-    }
+    settings("-agent-off")
   }
 }

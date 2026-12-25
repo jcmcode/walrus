@@ -7,7 +7,6 @@ private func write(_ text: String, _ path: String) {
   try? text.write(toFile: path, atomically: true, encoding: .utf8)
 }
 
-private func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
 
 /// The copy only ever moves files from inside the main checkout to inside the new worktree,
 /// and never replaces what the checkout already has.
@@ -31,11 +30,11 @@ func worktreeSetupCopyTests(_ t: T) throws {
   // Plain files, a glob, a missing file, a folder.
   let setup = WorktreeSetup(copy: [".env*", "config/app.local.json", "nope.txt", "  ", "vendor", "config/other.txt"])
   let report = setup.apply(from: src, to: dst)
-  t.eq(read(dst + "/.env"), "SECRET=1\n")
-  t.eq(read(dst + "/.env.local"), "LOCAL=1\n")
-  t.eq(read(dst + "/config/app.local.json"), "main\n")
-  t.eq(read(dst + "/vendor/pkg/deep/b.txt"), "b\n")
-  t.eq(read(dst + "/config/other.txt"), "tracked\n")  // never overwritten
+  t.eq(fileText(dst + "/.env"), "SECRET=1\n")
+  t.eq(fileText(dst + "/.env.local"), "LOCAL=1\n")
+  t.eq(fileText(dst + "/config/app.local.json"), "main\n")
+  t.eq(fileText(dst + "/vendor/pkg/deep/b.txt"), "b\n")
+  t.eq(fileText(dst + "/config/other.txt"), "tracked\n")  // never overwritten
   t.eq(report.kept, ["config/other.txt"])
   t.eq(Set(report.copied), [".env", ".env.local", "config/app.local.json", "vendor/pkg/a.txt", "vendor/pkg/deep/b.txt"])
   t.expect(report.problems.isEmpty, "a missing source is skipped quietly: \(report.problems)")
@@ -44,7 +43,7 @@ func worktreeSetupCopyTests(_ t: T) throws {
   // Running it again changes nothing and overwrites nothing.
   write("edited\n", dst + "/.env")
   let again = setup.apply(from: src, to: dst)
-  t.eq(read(dst + "/.env"), "edited\n")
+  t.eq(fileText(dst + "/.env"), "edited\n")
   t.expect(again.copied.isEmpty, "second run copies nothing: \(again.copied)")
 
   // Entries that could leave the project are refused before the disk is touched.
@@ -73,17 +72,17 @@ func worktreeSetupCopyTests(_ t: T) throws {
   try fm.createSymbolicLink(atPath: src + "/vendor/pkg/gone", withDestinationPath: "missing.txt")
   let links = WorktreeSetup(copy: ["shared.env", "leak.txt", "leakdir/secret.txt", "leakdir", "vendor"])
     .apply(from: src, to: other)
-  t.eq(read(other + "/shared.env"), "SECRET=1\n")
+  t.eq(fileText(other + "/shared.env"), "SECRET=1\n")
   t.expect(!fm.fileExists(atPath: other + "/leak.txt") && !fm.fileExists(atPath: other + "/leakdir"), "links out of the project aren't copied")
   t.eq(try? fm.destinationOfSymbolicLink(atPath: other + "/vendor/pkg/rel"), "a.txt")
-  t.eq(read(other + "/vendor/pkg/rel"), "a\n")
+  t.eq(fileText(other + "/vendor/pkg/rel"), "a\n")
   for name in ["abs", "out", "gone"] {
     var st = stat()
     t.expect(lstat(other + "/vendor/pkg/" + name, &st) != 0, "link '\(name)' isn't recreated")
   }
   // leak.txt, leakdir/secret.txt, leakdir, vendor/pkg/abs, vendor/pkg/out (the dangling one is quiet).
   t.eq(links.problems.count, 5)
-  t.eq(read(outside + "/secret.txt"), "stolen\n")
+  t.eq(fileText(outside + "/secret.txt"), "stolen\n")
 
   // Symlinks in the destination: a tracked link to elsewhere must not be written through.
   let third = scratchDir("setup-dst3")
@@ -114,7 +113,7 @@ func worktreeSetupCopyTests(_ t: T) throws {
   // inside vendor, with vendor's two links that leave the project (abs, out).
   t.eq(aliased.problems.count, 8)
   t.expect(aliased.problems.contains { $0.hasPrefix("meta/config:") && $0.contains("Git's own files") }, "says why: \(aliased.problems)")
-  t.eq(read(fourth + "/vendor/pkg/a.txt"), "a\n")
+  t.eq(fileText(fourth + "/vendor/pkg/a.txt"), "a\n")
 
   // A relative link is judged from where it will live. `tools` is a real folder in the main
   // checkout and a link to elsewhere in the worktree, so `../shared.txt` stays inside the
@@ -137,7 +136,7 @@ func worktreeSetupCopyTests(_ t: T) throws {
   let sixth = scratchDir("setup-dst6")
   defer { try? fm.removeItem(atPath: sixth) }
   let plainLinks = WorktreeSetup(copy: ["kit"]).apply(from: src, to: sixth)
-  t.eq(read(sixth + "/kit/tools/up"), "shared\n")
+  t.eq(fileText(sixth + "/kit/tools/up"), "shared\n")
   t.eq(try? fm.destinationOfSymbolicLink(atPath: sixth + "/kit/tools/side"), "x.txt")
   t.expect(plainLinks.problems.isEmpty, "\(plainLinks.problems)")
   // Where a link would land, with the folder it lives in swapped for a link.
@@ -154,7 +153,7 @@ func worktreeSetupCopyTests(_ t: T) throws {
   try fm.createSymbolicLink(atPath: seventh + "/.env.local", withDestinationPath: outside + "/secret.txt")
   let exclusive = WorktreeSetup(copy: [".env", ".env.local"]).apply(from: src, to: seventh)
   t.eq(exclusive.kept, [".env", ".env.local"])
-  t.eq(read(outside + "/secret.txt"), "stolen\n")
+  t.eq(fileText(outside + "/secret.txt"), "stolen\n")
   t.expect(!fm.fileExists(atPath: outside + "/created-through-link"), "no file made through a dangling link")
   // A copy keeps the file's mode.
   write("#!/bin/sh\n", src + "/run.sh")
@@ -170,11 +169,11 @@ func worktreeSetupCopyTests(_ t: T) throws {
   try fm.createSymbolicLink(atPath: ninth + "/.env.local", withDestinationPath: outside + "/secret.txt")
   write("mine\n", ninth + "/config/other.txt")
   let plainCopy = WorktreeSetup(copy: [".env*", "run.sh", "config/other.txt", "kit"]).apply(from: src, to: ninth)
-  t.eq(read(ninth + "/.env"), "SECRET=1\n")
+  t.eq(fileText(ninth + "/.env"), "SECRET=1\n")
   t.eq(Set(plainCopy.kept), [".env.local", "config/other.txt"])
-  t.eq(read(outside + "/secret.txt"), "stolen\n")
-  t.eq(read(ninth + "/config/other.txt"), "mine\n")
-  t.eq(read(ninth + "/kit/tools/up"), "shared\n")
+  t.eq(fileText(outside + "/secret.txt"), "stolen\n")
+  t.eq(fileText(ninth + "/config/other.txt"), "mine\n")
+  t.eq(fileText(ninth + "/kit/tools/up"), "shared\n")
   t.eq((try fm.attributesOfItem(atPath: ninth + "/run.sh")[.posixPermissions] as? NSNumber)?.intValue, 0o755)
   t.expect(plainCopy.problems.isEmpty, "\(plainCopy.problems)")
 
@@ -188,7 +187,7 @@ func worktreeSetupCopyTests(_ t: T) throws {
   let piped = WorktreeSetup(copy: ["events.pipe", "*.pipe", "kit"]).apply(from: src, to: tenth)
   t.expect(Date().timeIntervalSince(pipeStart) < 5, "a pipe doesn't hold the copy")
   t.expect(!fm.fileExists(atPath: tenth + "/events.pipe") && !fm.fileExists(atPath: tenth + "/kit/tools/log.pipe"), "and isn't copied")
-  t.eq(read(tenth + "/kit/tools/x.txt"), "x\n")
+  t.eq(fileText(tenth + "/kit/tools/x.txt"), "x\n")
   t.expect(piped.problems.isEmpty, "\(piped.problems)")
   try fm.removeItem(atPath: src + "/events.pipe")
   try fm.removeItem(atPath: src + "/kit/tools/log.pipe")
@@ -213,9 +212,9 @@ func worktreeSetupCopyTests(_ t: T) throws {
   let walked = WorktreeSetup(copy: [
     "a/short/deep.txt", "a/absolute/c/deep.txt", "a/updown", "a/climb/secret.txt", "a/loop/x", "a/b/../b/c/deep.txt",
   ]).apply(from: src, to: eleventh)
-  t.eq(read(eleventh + "/a/short/deep.txt"), "deep\n")
-  t.eq(read(eleventh + "/a/absolute/c/deep.txt"), "deep\n")
-  t.eq(read(eleventh + "/a/updown"), "deep\n")
+  t.eq(fileText(eleventh + "/a/short/deep.txt"), "deep\n")
+  t.eq(fileText(eleventh + "/a/absolute/c/deep.txt"), "deep\n")
+  t.eq(fileText(eleventh + "/a/updown"), "deep\n")
   // a/climb leaves the project and ".." is refused before the disk is touched. A link to
   // itself matches nothing, like any name that can't be reached.
   t.eq(walked.problems.count, 2)
@@ -225,7 +224,7 @@ func worktreeSetupCopyTests(_ t: T) throws {
   write("in\n", src + "/inside/new/in.txt")
   write("out\n", src + "/away/new/out.txt")
   let placed = WorktreeSetup(copy: ["inside", "away"]).apply(from: src, to: eleventh)
-  t.eq(read(eleventh + "/real/new/in.txt"), "in\n")
+  t.eq(fileText(eleventh + "/real/new/in.txt"), "in\n")
   t.eq(placed.copied, ["inside/new/in.txt"])
   t.expect(!fm.fileExists(atPath: outside + "/new"), "no folder is made outside the worktree")
   t.eq(placed.problems.count, 1)
@@ -650,14 +649,14 @@ func worktreeSetupCommandTests(_ t: T) throws {
   t.eq(WorktreeSetup.waitForExit(first, timeout: 30, socket: socket), .exited(3))
   t.expect(!FileManager.default.fileExists(atPath: statusFile), "status file cleaned up")
   // The shell reports the real path (/private/var/… for /var/…).
-  t.expect(read(dst + "/where.txt")?.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(dst) == true, "runs in the worktree")
-  t.eq(read(dst + "/raw.txt"), #"a\b"#)
+  t.expect(fileText(dst + "/where.txt")?.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(dst) == true, "runs in the worktree")
+  t.eq(fileText(dst + "/raw.txt"), #"a\b"#)
   let shown = ComposerSnippet.cleanTerminal(Tmux.capture(session, socket: socket) ?? "")
   t.expect(shown.contains("Copied .env.") && shown.contains("it's-setup-") && shown.contains("exit status 3"),
     "the terminal shows the copy, the output and the status: \(shown)")
   t.expect(shown.contains("(exit 3);"), "the header shows the command whole: \(shown)")
   t.expect(Shell.run([tmux, "-L", socket, "has-session", "-t", "=" + session]).ok, "a shell stays behind")
-  t.eq(read(shellLog), "-lic\n-l\n")
+  t.eq(fileText(shellLog), "-lic\n-l\n")
   t.eq(Tmux.argument("npm ci;"), #"npm ci\;"#)
   t.eq(Tmux.argument(#"a\;"#), #"a\\;"#)
   t.eq(Tmux.argument("a;b"), "a;b")
@@ -691,7 +690,7 @@ func worktreeSetupCommandTests(_ t: T) throws {
   // They are not switched away mid-keystroke: the new window stays behind theirs.
   t.expect(secondRun.inBackground && activeWindow() == userWindow, "created behind the user's window: \(activeWindow())")
   t.eq(WorktreeSetup.waitForExit(secondRun, timeout: 30, socket: socket), .exited(0))
-  t.expect(read(dst + "/second.txt")?.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(dst) == true,
+  t.expect(fileText(dst + "/second.txt")?.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix(dst) == true,
     "runs in the worktree, not where the user's shell went")
   t.eq(activeWindow(), userWindow)
   let userPane = Shell.run([tmux, "-L", socket, "capture-pane", "-p", "-J", "-t", userWindow]).stdout
@@ -960,9 +959,7 @@ func composerSnippetTests(_ t: T) throws {
 /// Subagent worktree setup failures and fork-PR skips surface through `SubagentHost`
 /// directly and across the session-host socket (gated on `worktreeSetupNotices`).
 private func subagentWorktreeSetupNoticeTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let repo = makeRepo()
     let wtRoot = scratchDir("subagent-setup-wt")
     defer {
@@ -975,8 +972,7 @@ private func subagentWorktreeSetupNoticeTests(_ t: T) throws {
 
     let childPID = rig.dir.appendingPathComponent("child.pid").path
     let childSpec = AgentSpec(id: "child", name: "Child", command: [rig.python, rig.script.path, childPID])
-    var config = WalrusConfig()
-    config.agents = [childSpec]
+    var config = WalrusConfig(agents: [childSpec])
     config.subagentsEnabled = true
     config.worktreeRoot = wtRoot
 

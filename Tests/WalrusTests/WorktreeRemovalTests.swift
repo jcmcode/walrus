@@ -37,6 +37,52 @@ func withRemoval(underTmp: Bool = false, _ body: (String, String, ListedWorktree
   try body(repo, path, bulk)
 }
 
+/// Another copy of walrus-tests that runs `action` in `repo`. It only does so for a repository
+/// holding the nonce written here.
+func removalProcess(_ repo: String, _ action: String) -> Process {
+  let nonce = UUID().uuidString
+  write(repo + "/.git", "removal-test", nonce)
+  let process = Process()
+  process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+  process.arguments = ["--removal-worker", repo, nonce, action]
+  return process
+}
+
+@discardableResult
+func removalWorker(_ repo: String, _ action: String) -> Shell.Result {
+  let process = removalProcess(repo, action)
+  return Shell.run([process.executableURL!.path] + (process.arguments ?? []))
+}
+
+/// The worker's exit status and output, however it ends.
+func removalOutput(_ repo: String, _ action: String) throws -> (status: Int32, out: String) {
+  let process = removalProcess(repo, action), pipe = Pipe()
+  process.standardOutput = pipe
+  try process.run()
+  let data = pipe.fileHandleForReading.readDataToEndOfFile()
+  process.waitUntilExit()
+  return (process.terminationStatus, String(decoding: data, as: UTF8.self))
+}
+
+/// The worker's exit status alone. Unread output can't keep this waiting on what it started.
+func removalStatus(_ repo: String, _ action: String) throws -> Int32 {
+  let process = removalProcess(repo, action)
+  process.standardOutput = FileHandle.nullDevice
+  try process.run()
+  process.waitUntilExit()
+  return process.terminationStatus
+}
+
+/// Keeps removal journals in `repo`'s own Git folder, where its workers leave them.
+func useRemovalRecovery(in repo: String) {
+  Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+}
+
+/// Points removal recovery at nothing, so no later test sees this one's journals.
+func forgetRemovalRecovery() {
+  Git.configureRemovalRecovery(beside: FileManager.default.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state"))
+}
+
 private func refusal(_ item: ListedWorktreeRemoval) -> String? {
   do { try item.check(); return nil } catch { return error.message }
 }
@@ -242,7 +288,7 @@ func worktreeVolumeTests(_ t: T) throws {
         try fm.moveItem(atPath: repo + "/.git/worktree-removals", toPath: state.path + "/worktree-removals")
       }
       Git.configureRemovalRecovery(beside: state.appendingPathComponent("test-state"))
-      defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      defer { forgetRemovalRecovery() }
       let away = Git.recoverWorktreeRemovals(projects: [])
       t.expect(away.contains { $0.message.contains("disk") } && Git.recoverWorktreeRemovals(projects: []) == away)
       // The folder isn't gone, so there is nothing to dismiss, however old the notice is.
@@ -409,36 +455,23 @@ func worktreeCrashTests(_ t: T) throws {
   let fm = FileManager.default
   for step in Git.RemovalStep.allCases {
     try withRemoval { repo, path, _ in
-      let nonce = UUID().uuidString
-      write(repo + "/.git", "removal-test", nonce)
       write(path, "readme", "in index")
       try git(path, ["add", "readme"])
       write(path, "readme", "on disk")
       write(path, "extra", "untracked")
-      func run(_ action: String) throws -> (Int32, String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-        p.arguments = ["--removal-worker", repo, nonce, action]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        try p.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (p.terminationStatus, String(decoding: data, as: UTF8.self))
-      }
-      let stopped = try run(step.rawValue)
+      let stopped = try removalOutput(repo, step.rawValue)
       guard stopped.0 == SIGKILL else { t.fail("crash \(step): \(stopped)"); return }
-      Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
-      defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      useRemovalRecovery(in: repo)
+      defer { forgetRemovalRecovery() }
       t.expect(Git.removalPending(path), "\(step)")
       t.expect(Git.linkedWorktrees(repo).isEmpty, "interrupted row \(step)")
       t.expect(try !Git.checkouts(repo).trees.contains { $0.path == path }, "pending in checkout switcher \(step)")
       t.expect(!Git.removeWorktreeKeepingThreads(path: path).isOK, "retry saved partial state \(step)")
       t.expect(!Git.recreateWorktree(repo: repo, path: path, branch: "topic").isOK)
-      let recovered = try run("recover")
+      let recovered = try removalOutput(repo, "recover")
       t.eq(recovered.0, 0)
       t.expect(!Git.removalPending(path), "\(step): \(recovered.1)")
-      t.eq(try run("recover").1, "")
+      t.eq(try removalOutput(repo, "recover").1, "")
       if [.committed, .deleting, .deleted, .finished].contains(step) {
         t.expect(!fm.fileExists(atPath: path) && recovered.1.contains("Finished removing"), "\(step): \(recovered.1)")
         t.expect(recovered.1.contains("walrus-wt-delete-1"))
@@ -461,8 +494,8 @@ func worktreeInterferenceTests(_ t: T) throws {
   let fm = FileManager.default
   for stop in [Git.RemovalStep.deleting, .moved, .verified, .notes] {
     try withRemoval { repo, path, bulk in
-      Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
-      defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      useRemovalRecovery(in: repo)
+      defer { forgetRemovalRecovery() }
       var parked = ""
       write(path, "readme", "pending")
       Git.removalCheckpoint = { step in
@@ -491,9 +524,7 @@ func worktreeInterferenceTests(_ t: T) throws {
         } else if step == .verified {
           write(parked, "readme", "still writing")
         } else {
-          let nonce = UUID().uuidString
-          write(repo + "/.git", "removal-test", nonce)
-          let other = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recover"])
+          let other = removalWorker(repo, "recover")
           t.expect(other.ok && other.stdout.isEmpty, "second process took an active removal")
           t.expect(!Shell.run(["git", "add", "readme"], cwd: parked).ok)
           t.expect(Shell.run(["git", "worktree", "prune", "--expire", "now"], cwd: repo).ok)

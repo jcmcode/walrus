@@ -8,11 +8,8 @@ import WalrusCore
 @MainActor
 enum GitGraphChecks {
   static func run() {
-    var failures: [String] = []
-    func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-graph-check-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    let failures = CheckFailures(), expect = failures.expect
+    let tmp = Snapshots.tempDirectory("graph-check")
 
     let project = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
     let (graph, details) = GitGraphSnapshots.fixtureGraph()
@@ -29,15 +26,11 @@ enum GitGraphChecks {
       // Below the header, the branch bar, their hairlines and the graph's top padding.
       let x = GitGraphStyle.leftPadding + CGFloat(lane) * GitGraphStyle.laneSpacing(for: graph.laneCount)
       let y = 82 + (CGFloat(row) + 0.5) * GitGraphStyle.rowHeight
-      for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-        guard let e = Snapshots.mouse(type, at: NSPoint(x: x, y: size.height - y), in: window) else { return }
-        window.sendEvent(e)
-      }
+      Snapshots.click(NSPoint(x: x, y: size.height - y), in: window)
       Snapshots.spin(0.3)
     }
     func arrow(down: Bool, _ flags: NSEvent.ModifierFlags = []) {
-      let key = String(UnicodeScalar(down ? NSDownArrowFunctionKey : NSUpArrowFunctionKey)!)
-      if let e = Snapshots.keyDown(key, code: down ? 125 : 126, flags, in: window) { window.sendEvent(e) }
+      window.press(down ? 125 : 126, flags)
       Snapshots.spin(0.1)
     }
 
@@ -53,8 +46,7 @@ enum GitGraphChecks {
     expect(selected == "2b1a9f8", "↓ went to \(selected)")
     arrow(down: false, .option)
     expect(selected == "4c3b2a1", "⌥↑ on main went to \(selected)")
-    window.contentView = nil
-    window.close()
+    window.discard()
 
     // A real load: narrowing to one branch lands on its latest commit, and back shows all.
     let repo = tmp.appendingPathComponent("repo").path
@@ -87,10 +79,6 @@ enum GitGraphChecks {
     expect(live.selectedNode?.commit.subject == "two", "showing all branches lost the selection")
     live.cancel()
 
-    if failures.isEmpty { return print("git graph: ok") }
-    for f in failures {
-      print("FAIL git graph: \(f)")
-      Snapshots.record("git graph: \(f)")
-    }
+    failures.report("git graph")
   }
 }

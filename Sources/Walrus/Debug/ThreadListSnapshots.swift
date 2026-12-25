@@ -5,9 +5,7 @@ import WalrusCore
 @MainActor
 enum ThreadListSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
-    let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-threads-\(UUID())")
-    defer { try? FileManager.default.removeItem(at: temporary) }
-    let model = Snapshots.scratchModel(in: temporary)
+    let model = Snapshots.scratchModel("threads")
     var sdk = Project(name: "agent-sdk", path: "/tmp/agent-sdk")
     sdk.color = "blue"
     var long = Project(
@@ -30,17 +28,12 @@ enum ThreadListSnapshots: SnapshotArea {
       thread.archived = i == 6
       return thread
     }
-    model.projects = [sdk, long]
-    model.threads = threads
-    model.selection = threads[0].id
+    model.stage([sdk, long], threads)
     for (thread, sample) in zip(threads, samples) where !thread.archived && sample.2 != .idle {
       model.session(for: thread, cachedItems: []).status = sample.2
     }
 
-    func check(_ name: String, _ ok: Bool) {
-      print("\(ok ? "PASS" : "FAIL") threadlist \(name)")
-      if !ok { Snapshots.record("threadlist \(name)") }
-    }
+    func check(_ name: String, _ ok: Bool) { Snapshots.check(ok, "threadlist \(name)") }
     let renderer = Snapshots.Renderer(dir: r.dir, model: model)
     let size = CGSize(width: Theme.sidebarDefaultWidth, height: 560)
     renderer.shot("threadlist-project", size) { SidebarView() }

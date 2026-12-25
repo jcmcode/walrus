@@ -233,9 +233,7 @@ func mcpProbeTests(_ t: T) throws {
   t.expect(child.ok)
   t.eq(child.stdout, "10 a b 1\n")
   t.expect(child.stderr.isEmpty)
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     var server = try SharedMCPServer.imported(example, project: UUID())[1]
     server.command = rig.python
     let script = #"""
@@ -286,9 +284,7 @@ func mcpProbeTests(_ t: T) throws {
 }
 
 func mcpHostTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let project = Project(name: "Test", path: rig.dir.path)
     let store = makeStore(in: rig.dir)
     let secrets = SharedMCPStore(directory: rig.dir)
@@ -298,8 +294,7 @@ func mcpHostTests(_ t: T) throws {
       with: #"open("session","w").write(json.dumps(p["mcpServers"]));"# + "\n        " + #"if "--gate-session" in sys.argv:"#)
     try script.write(to: rig.script, atomically: true, encoding: .utf8)
     let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, "pid"])
-    var config = WalrusConfig()
-    config.agents = [spec]
+    var config = WalrusConfig(agents: [spec])
     config.browserEnabled = false
     config.subagentsEnabled = false
     let thread = ThreadInfo(projectID: project.id, agent: spec.id, cwd: rig.dir.path)
@@ -376,9 +371,7 @@ func mcpHTTPTests(_ t: T) throws {
     if let value = try body.append(Data([byte]), sse: true, emit: { _ in }) { reply = value }
   }
   t.eq(reply?["result"], [:])
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let script = #"""
     import json
     from http.server import BaseHTTPRequestHandler, HTTPServer

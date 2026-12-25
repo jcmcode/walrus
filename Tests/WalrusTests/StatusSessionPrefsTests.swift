@@ -51,9 +51,7 @@ for line in sys.stdin:
 """#
 
 func statusSessionPrefsTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     try statusAgentScript.write(to: rig.script, atomically: true, encoding: .utf8)
     @MainActor func run(
       model: String? = nil, effort: String? = nil, flags: [String] = [], planner: Bool = false,
@@ -109,9 +107,7 @@ func statusSessionPrefsTests(_ t: T) throws {
 /// A pick made in one chat is applied before its first prompt, and the catalog new chats read
 /// still says what a fresh session starts with.
 func launchSettingsSessionTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     try statusAgentScript.write(to: rig.script, atomically: true, encoding: .utf8)
     let catalog = rig.dir.appendingPathComponent("catalog.json")
     let coordinator = SubagentCoordinator(
@@ -168,9 +164,7 @@ func launchSettingsSessionTests(_ t: T) throws {
 
 /// Settings reads the catalog after any session connects, including a subagent with a restricted picker.
 func statusCatalogModesTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     try statusAgentScript.write(to: rig.script, atomically: true, encoding: .utf8)
     let catalog = rig.dir.appendingPathComponent("catalog.json")
     let stagingDir = rig.dir.appendingPathComponent("bridge-sessions")

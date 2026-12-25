@@ -100,6 +100,15 @@ func skillImportTests(_ t: T) throws {
   }
 }
 
+func present(_ path: String) -> Bool { access(path, F_OK) == 0 }
+
+/// A chat in `path`: a worktree chat when that isn't the project's own folder.
+func skillChat(_ project: Project, _ path: String, archived: Bool = false) -> ThreadInfo {
+  var thread = ThreadInfo(projectID: project.id, agent: "test", cwd: path, isWorktree: project.path != path)
+  thread.archived = archived
+  return thread
+}
+
 struct SkillFixture {
   let base: URL
   let repo: URL
@@ -112,6 +121,9 @@ struct SkillFixture {
   var exclude: URL { repo.appendingPathComponent(".git/info/exclude") }
   var copy: URL { repo.appendingPathComponent(".agents/skills/demo") }
   var link: URL { repo.appendingPathComponent(".claude/skills/demo") }
+  var settings: URL { store.directory.appendingPathComponent("project-skills.json") }
+  /// Whether anything, even a broken link, is at `path` below `dir`.
+  func has(_ dir: URL, _ path: String) -> Bool { (try? fm.attributesOfItem(atPath: dir.path + "/" + path)) != nil }
 
   init(_ base: URL) throws {
     self.base = base
@@ -144,6 +156,17 @@ struct SkillFixture {
     let r = Shell.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd: url.path)
     t.expect(r.ok && r.stdout.isEmpty, r.stdout + r.stderr)
     t.expect(!Git.isDirty(url.path))
+  }
+}
+
+/// A fixture in its own folder with the `demo` skill added to the main project, and with
+/// `placed` its copy already there.
+func withAddedSkill(_ label: String, placed: Bool = false, _ body: (SkillFixture, URL) throws -> Void) throws {
+  try withDirectory(label) { base in
+    let fixture = try SkillFixture(base)
+    try fixture.add()
+    if placed { _ = try fixture.refresh() }
+    try body(fixture, base)
   }
 }
 

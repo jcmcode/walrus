@@ -8,8 +8,7 @@ import WalrusCore
 @MainActor
 enum RemoteProjectSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-remote-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
+    let tmp = Snapshots.tempDirectory("remote")
     let model = Snapshots.scratchModel(in: tmp)
     // Codex is only on the device, Antigravity only on this Mac.
     var device = RemoteDevice(name: "Build box", destination: "dev@build.example.com")
@@ -36,11 +35,9 @@ enum RemoteProjectSnapshots: SnapshotArea {
     let local = model.projects[0]
     guard let remote = model.projects.last, remote.isRemote else { return check(false, "the remote project was added") }
 
-    var chat = ThreadInfo(projectID: remote.id, agent: "codex", title: "Speed up the import job", cwd: remote.path)
     let empty = ThreadInfo(projectID: remote.id, agent: "claude", title: "New thread", cwd: remote.path)
-    var localChat = ThreadInfo(projectID: local.id, agent: "claude", title: "Fix the parser", cwd: local.path)
-    chat.updated = Date()
-    localChat.updated = Date().addingTimeInterval(-600)
+    let chat = ThreadInfo(projectID: remote.id, agent: "codex", title: "Speed up the import job", cwd: remote.path)
+    let localChat = ThreadInfo(projectID: local.id, agent: "claude", title: "Fix the parser", cwd: local.path).aged(600)
     model.threads = [chat, empty, localChat]
     model.selection = chat.id
     let session = model.session(for: chat, cachedItems: [])
@@ -151,16 +148,12 @@ enum RemoteProjectSnapshots: SnapshotArea {
       "its worktree stays while another chat works in it")
     m.deleteThread(twin)
 
-    var failure: String?
-    var done = false
     let count = m.threads.count
     m.newChatDrafts[project.id] = "Do it there"
-    Task {
-      failure = await m.startNewChat(in: project, agent: "codex", launch: .init(), text: "Do it there", attachments: [],
+    let failure = Snapshots.result(upTo: 5, step: 0.05) {
+      await m.startNewChat(in: project, agent: "codex", launch: .init(), text: "Do it there", attachments: [],
         newWorktree: true, target: target, rememberLaunch: false)
-      done = true
-    }
-    Snapshots.wait(upTo: 5, step: 0.05) { done }
+    } ?? nil
     check(failure != nil && m.threads.count == count && m.newChatDrafts[project.id] == "Do it there",
       "a chat that can't start there keeps its message")
     m.newChatDrafts.removeAll()
@@ -227,9 +220,9 @@ enum RemoteProjectSnapshots: SnapshotArea {
       for (typed, completed) in [("@priv", "@Notes/private.txt "), ("/mac", "/mac-only ")] {
         m.newChatDrafts[project.id] = nil
         let size = CGSize(width: 800, height: 500)
-        let window = Snapshots.hiddenWindow(
-          NSHostingView(rootView: NewChatView(project: project, previewOffers: [], previewAgent: "claude", previewIsRepository: true, previewCopy: target)
-            .environment(m).frame(width: size.width, height: size.height)), size: size)
+        let window = Snapshots.mount(
+          NewChatView(project: project, previewOffers: [], previewAgent: "claude", previewIsRepository: true, previewCopy: target),
+          m, size: size).window
         Snapshots.spin(0.4)
         if let tv = window.contentView?.firstDescendant(of: ComposerNSTextView.self) {
           tv.insertText(typed, replacementRange: tv.selectedRange())
@@ -242,8 +235,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
         } else {
           check(false, "a new chat has a text box")
         }
-        window.contentView = nil
-        window.close()
+        window.discard()
       }
     }
     m.newChatDrafts.removeAll()
@@ -312,9 +304,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
     (local.permission, local.status) = (nil, .idle)  // so the device's request is the one shown
     island.refresh()
     func shotIsland(_ name: String) {
-      let layout = IslandLayout(screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
-        visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 868), safeTop: 0, left: nil, right: nil,
-        activity: island.activity, expanded: island.expanded, composing: false)
+      let layout = IslandSnapshots.previewLayout(island, notch: false)
       pr.shot(name, CGSize(width: layout.frame.width + 40, height: layout.frame.height + 28)) {
         IslandView(island: island, previewLayout: layout)
           .frame(width: layout.frame.width, height: layout.frame.height)
@@ -376,8 +366,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
   }
 
   private static func check(_ ok: Bool, _ what: String) {
-    print("\(ok ? "PASS" : "FAIL") remote: \(what)")
-    if !ok { Snapshots.record("remote: \(what)") }
+    Snapshots.check(ok, "remote: \(what)")
   }
 
   private static func checkAgents(_ m: AppModel, local: Project, remote: Project, chat: ThreadInfo) {
@@ -480,9 +469,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
       map: FileLinkRewriter.plain)
     check(plain.runs.compactMap(\.link) == [URL(string: "https://example.com")], "file links read as text, web links stay")
 
-    var index: [String]?
-    Task { index = await m.loadFileIndex(for: chat.cwd) }
-    Snapshots.wait(upTo: 2, step: 0.02) { index != nil }
+    let index = Snapshots.result(upTo: 2, step: 0.02) { await m.loadFileIndex(for: chat.cwd) }
     check(index == [] && m.fileIndex[chat.cwd] == nil && m.fileIndexErrors[chat.cwd] == nil, "no file index")
 
     // Both links reach the chat's own opener, not another app, if they aren't stopped.
@@ -517,8 +504,7 @@ enum RemoteProjectSnapshots: SnapshotArea {
       .environment(\.fileLinks, FileLinkContext(baseDir: base, owner: "probe") { probe.opened.append($0) })
     let window = Snapshots.hiddenWindow(NSHostingView(rootView: view), size: CGSize(width: 40, height: 40))
     Snapshots.spin(0.3)
-    window.contentView = nil
-    window.close()
+    window.discard()
     return probe
   }
 
@@ -529,15 +515,12 @@ enum RemoteProjectSnapshots: SnapshotArea {
     check(made.isRemote && !made.isWorktree && made.worktreePath == nil && made.terminalHandoff != true,
       "a thread there gets no local folder, worktree or Terminal UI")
 
-    var failure: String?
-    var done = false
     let count = m.threads.count
-    Task {
-      failure = await m.startNewChat(
+    let outcome = Snapshots.result(upTo: 5, step: 0.05) {
+      await m.startNewChat(
         in: remote, agent: "claude", launch: .init(), text: "Hello", attachments: [], newWorktree: true, rememberLaunch: false)
-      done = true
     }
-    Snapshots.wait(upTo: 5, step: 0.05) { done }
+    let done = outcome != nil, failure = outcome ?? nil
     let chat = m.threads.last
     check(done && failure == nil && m.threads.count == count + 1 && chat?.isRemote == true && chat?.isWorktree == false,
       "a new chat starts in the folder, whatever Settings say about worktrees")

@@ -17,14 +17,11 @@ enum WorkspaceSnapshots: SnapshotArea {
       t.updated = Date().addingTimeInterval(TimeInterval(-60 * i))
       return t
     }
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-ws-snap-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
+    let tmp = Snapshots.tempDirectory("ws-snap")
 
     func model(_ n: Int, build: (AppModel) -> Void) -> AppModel {
       let m = Snapshots.scratchModel(in: tmp, prefix: "\(n)-")
-      m.projects = [project]
-      m.threads = threads
-      m.selection = threads[0].id
+      m.stage([project], threads)
       for t in threads {
         let s = m.session(for: t)
         s.models = [SessionChoice(id: "default", name: "Default model")]

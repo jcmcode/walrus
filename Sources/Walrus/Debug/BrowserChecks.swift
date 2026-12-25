@@ -32,8 +32,7 @@ enum BrowserChecks {
   }
 
   static func check(_ ok: Bool, _ what: String) {
-    print("\(ok ? "PASS" : "FAIL") browser: \(what)")
-    if !ok { Snapshots.record("browser: \(what)") }
+    Snapshots.check(ok, "browser: \(what)")
   }
 
   /// One thread's browser, driven the way an agent drives it.
@@ -46,9 +45,9 @@ enum BrowserChecks {
     var page: BrowserPage? { browsers.page(thread: thread.id) }
 
     func call(_ command: BrowserCommand) -> BrowserReply {
-      var reply: BrowserReply?
-      Task { reply = await browsers.perform(BrowserRequest(thread: thread, command: command, allowExternal: false)) }
-      Snapshots.wait(upTo: 20, step: 0.01) { reply != nil }
+      let reply = Snapshots.result(upTo: 20) {
+        await browsers.perform(BrowserRequest(thread: thread, command: command, allowExternal: false))
+      }
       return reply ?? .error("no reply")
     }
 
@@ -98,16 +97,10 @@ enum BrowserChecks {
   /// The real pane in an invisible window, with a page bigger than it: what is drawn, where the
   /// pointer lands and what a screenshot captures all have to agree on the scale.
   private static func checkScaledPane(_ rig: Rig, _ page: BrowserPage) {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-browser-checks-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let model = Snapshots.scratchModel(in: dir)
-    let window = Snapshots.hiddenWindow(
-      NSHostingView(rootView: BrowserPaneView(page: page, context: .pane(active: true, multiple: false, zoomed: false))
-        .environment(model)),
-      size: CGSize(width: 720, height: 560))
+    let mounted = Pane(page)
+    let window = mounted.window
     defer {
-      window.contentView = nil
-      window.close()
+      mounted.close()
       page.setPageSize(.fit)
     }
     _ = rig.call(.navigate(url: rig.base + "/target"))
@@ -141,9 +134,7 @@ enum BrowserChecks {
       let seen = CGPoint(x: expected.minX + button.x * placement.scale, y: expected.maxY - button.y * placement.scale)
       check(hypot(point.x - seen.x, point.y - seen.y) < 1, "\(name): page and pane agree where the button is")
       for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-        guard let event = NSEvent.mouseEvent(
-          with: type, location: seen, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
+        guard let event = Snapshots.mouse(type, at: seen, in: window, pressure: 1) else { continue }
         if type == .leftMouseDown { page.webView.mouseDown(with: event) } else { page.webView.mouseUp(with: event) }
       }
       Snapshots.spin(0.3)
@@ -162,19 +153,12 @@ enum BrowserChecks {
 
   /// Picking with real mouse events in the pane: what the message gets, and what the page doesn't.
   private static func checkPicker(_ rig: Rig, _ page: BrowserPage) {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-browser-checks-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: dir) }
-    let model = Snapshots.scratchModel(in: dir)
-    let window = Snapshots.hiddenWindow(
-      NSHostingView(rootView: BrowserPaneView(page: page, context: .pane(active: true, multiple: false, zoomed: false))
-        .environment(model)),
-      size: CGSize(width: 720, height: 560))
+    let pane = Pane(page)
+    let model = pane.model, window = pane.window
     let thread = rig.thread.id
     defer {
-      window.contentView = nil
-      window.close()
+      pane.close()
       page.setPageSize(.fit)
-      model.removeAttachments(model.draftAttachments[thread] ?? [], from: thread)
     }
     var surface: BrowserPickerView? { window.contentView?.firstDescendant(of: BrowserPickerView.self) }
     func send(_ type: NSEvent.EventType, to selector: String) {
@@ -184,9 +168,7 @@ enum BrowserChecks {
       guard parts.count == 2 else { return check(false, "\(selector) is on the page: \(reply.text)") }
       let web = page.webView
       let point = web.convert(CGPoint(x: parts[0], y: web.isFlipped ? parts[1] : web.bounds.height - parts[1]), to: nil)
-      guard let event = NSEvent.mouseEvent(
-        with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { return }
+      guard let event = Snapshots.mouse(type, at: point, in: window, pressure: 1) else { return }
       // Moves reach the picker through its tracking area, which needs a key window.
       if type == .mouseMoved { surface?.mouseMoved(with: event) } else { window.sendEvent(event) }
     }
@@ -253,7 +235,7 @@ enum BrowserChecks {
 
     // Every way out.
     _ = startPicking()
-    if let escape = Snapshots.keyDown("\u{1B}", code: 53, in: window) { window.sendEvent(escape) }
+    window.press(53)
     check(!page.isPicking, "Esc cancels")
     _ = startPicking()
     _ = rig.call(.navigate(url: rig.base + "/form"))
@@ -269,10 +251,9 @@ enum BrowserChecks {
   final class Pane {
     let model: AppModel
     let window: NSWindow
-    private let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-browser-checks-\(UUID().uuidString)")
 
     init(_ page: BrowserPage, size: CGSize = CGSize(width: 720, height: 560), drawer: BrowserDrawer? = nil, servers: ServerSuggestions? = nil) {
-      model = Snapshots.scratchModel(in: dir)
+      model = Snapshots.scratchModel("browser-checks")
       let view = BrowserPaneView(page: page, context: .pane(active: true, multiple: false, zoomed: false), drawer: drawer, servers: servers)
       window = Snapshots.hiddenWindow(NSHostingView(rootView: view.environment(model)), size: size)
       Snapshots.spin(0.3)
@@ -280,9 +261,7 @@ enum BrowserChecks {
 
     func close() {
       for (thread, attached) in model.draftAttachments { model.removeAttachments(attached, from: thread) }
-      window.contentView = nil
-      window.close()
-      try? FileManager.default.removeItem(at: dir)
+      window.discard()
     }
 
     /// A full click at `point`, from the top left of the pane. The mouse-up is queued first,
@@ -290,9 +269,7 @@ enum BrowserChecks {
     func click(_ point: CGPoint, release: CGPoint? = nil, during: () -> Void = {}) {
       let height = window.contentView?.bounds.height ?? 0
       func event(_ type: NSEvent.EventType, _ p: CGPoint) -> NSEvent? {
-        NSEvent.mouseEvent(
-          with: type, location: CGPoint(x: p.x, y: height - p.y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-          windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+        Snapshots.mouse(type, at: CGPoint(x: p.x, y: height - p.y), in: window, pressure: 1)
       }
       guard let down = event(.leftMouseDown, point), let up = event(.leftMouseUp, release ?? point) else { return }
       if window.contentView?.hitTest(down.locationInWindow) is NSText || window.contentView?.hitTest(down.locationInWindow) is NSTextField {
@@ -309,7 +286,7 @@ enum BrowserChecks {
     }
 
     func key(_ characters: String, _ code: UInt16) {
-      if let event = Snapshots.keyDown(characters, code: code, in: window) { window.sendEvent(event) }
+      window.press(characters, code: code)
       Snapshots.spin(0.1)
     }
 

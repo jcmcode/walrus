@@ -53,18 +53,14 @@ func gitHunkPatchTests(_ t: T) throws {
   // moved on under a discard, the index under a stage.
   let moved = edited.replacingOccurrences(of: "line twenty-eight", with: "line XXVIII")
   write(dir, "f.txt", moved)
-  if case .failure(let e) = Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .discard) {
+  t.failure(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .discard), "stale discard applied") { e in
     t.expect(e.message.contains("no longer matches"), e.message)
-  } else {
-    t.fail("stale discard applied")
   }
   t.eq(read(dir, "f.txt"), moved)
   try git(dir, ["add", "f.txt"])
   let index = try git(dir, ["rev-parse", ":f.txt"])
-  if case .failure(let e) = Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .stage) {
+  t.failure(Git.applyHunk(dir, path: "f.txt", shown: raw, hunk: 1, action: .stage), "stale stage applied") { e in
     t.expect(e.message.contains("no longer matches"), e.message)
-  } else {
-    t.fail("stale stage applied")
   }
   t.eq(try git(dir, ["rev-parse", ":f.txt"]), index)
   try git(dir, ["restore", "--staged", "f.txt"])
@@ -148,12 +144,10 @@ private func gitHunkDiscardRaceTests(_ t: T) throws {
   // The agent drops the first block while the discard of that block is under way. Applied
   // to the file, the patch would find the second, identical block and undo that one.
   let racing = String(edited.dropFirst(block("one", "new").count))
-  if case .failure(let e) = Git.applyHunk(
-    dir, path: "r.txt", shown: raw, hunk: 0, action: .discard, beforeWrite: { write(dir, "r.txt", racing) })
-  {
+  t.failure(Git.applyHunk(
+    dir, path: "r.txt", shown: raw, hunk: 0, action: .discard, beforeWrite: { write(dir, "r.txt", racing) }),
+    "discarded into a file that changed underneath") { e in
     t.expect(e.message.contains("no longer matches"), e.message)
-  } else {
-    t.fail("discarded into a file that changed underneath")
   }
   t.eq(read(dir, "r.txt"), racing)
 
@@ -288,10 +282,8 @@ private func gitHunkPlacementTests(_ t: T) throws {
   // block further down, with the same lines around it. It is a different hunk and is refused.
   let elsewhere = file(top: true, changed: [3, 5])
   write(dir, "p.txt", elsewhere)
-  if case .failure(let e) = Git.applyHunk(dir, path: "p.txt", shown: raw, hunk: 2, action: .discard) {
+  t.failure(Git.applyHunk(dir, path: "p.txt", shown: raw, hunk: 2, action: .discard), "stale discard hit another block") { e in
     t.expect(e.message.contains("no longer matches"), e.message)
-  } else {
-    t.fail("stale discard hit another block")
   }
   t.eq(read(dir, "p.txt"), elsewhere)
 

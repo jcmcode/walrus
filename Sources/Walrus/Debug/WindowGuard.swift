@@ -130,8 +130,7 @@ enum WindowGuardSnapshots: SnapshotArea {
       if windows.contains(where: { $0.alphaValue > 0 || !$0.ignoresMouseEvents }) { Snapshots.fail("window guard: the \(kind) isn't hidden: \(windows.map { "\(type(of: $0)) alpha \($0.alphaValue) clickThrough \($0.ignoresMouseEvents)" }), seen: \(WindowGuard.sightings)") }
       for window in windows where window === parent.attachedSheet { parent.endSheet(window) }
       windows.forEach { $0.orderOut(nil) }
-      parent.contentView = nil
-      parent.close()
+      parent.discard()
     }
     if WindowGuard.sightings.count > before { Snapshots.fail("window guard: seen on screen: \(WindowGuard.sightings)") }
     print("window guard: ok")

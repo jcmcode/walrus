@@ -1171,9 +1171,7 @@ func browserBridgeTests(_ t: T) throws {
 
 /// The bundled path: the agent-facing bridge runs in the session host, the pages in the GUI.
 func browserSessionHostTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let store = makeStore(in: rig.dir)
     let bridge = "/tmp/walrus-host-browser-\(UUID().uuidString.prefix(8)).sock"
     let project = Project(name: "Test", path: rig.dir.path)

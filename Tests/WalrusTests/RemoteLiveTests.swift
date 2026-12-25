@@ -39,8 +39,7 @@ func withLocalSSHServer(_ t: T, _ body: (RemoteDevice, URL) async throws -> Void
     IdentityAgent none
     """.write(to: dir.appendingPathComponent("ssh_config"), atomically: true, encoding: .utf8)
   let ssh = dir.appendingPathComponent("ssh")
-  try "#!/bin/sh\nexec /usr/bin/ssh -F \(dir.path)/ssh_config \"$@\"\n".write(to: ssh, atomically: true, encoding: .utf8)
-  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ssh.path)
+  try writeScript(ssh.path, "#!/bin/sh\nexec /usr/bin/ssh -F \(dir.path)/ssh_config \"$@\"\n")
 
   let server = Process()
   server.executableURL = URL(fileURLWithPath: "/usr/sbin/sshd")

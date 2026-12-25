@@ -18,9 +18,7 @@ enum SetupSnapshots: SnapshotArea {
     var noTmux = all
     noTmux["tmux"] = nil
 
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-setup-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let m = Snapshots.scratchModel(in: tmp)
+    let m = Snapshots.scratchModel("setup")
     let pr = Snapshots.Renderer(dir: r.dir, model: m)
 
     m.setupReport = bare

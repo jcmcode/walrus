@@ -5,15 +5,12 @@ import WalrusCore
 @MainActor
 enum NotificationSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-nsnap-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let m = Snapshots.scratchModel(in: tmp)
+    let m = Snapshots.scratchModel("nsnap")
     let p = Project(name: "walrus", path: "/Users/dev/Projects/walrus")
     let t1 = ThreadInfo(projectID: p.id, agent: "claude", title: "Redesign sidebar & Files panel", cwd: p.path)
     let t2 = ThreadInfo(projectID: p.id, agent: "codex", title: "Fix ACP reconnect race on wake", cwd: p.path)
     let t3 = ThreadInfo(projectID: p.id, agent: "agy", title: "Add streaming diff benchmarks", cwd: p.path)
-    m.projects = [p]
-    m.threads = [t1, t2, t3]
+    m.stage([p], [t1, t2, t3], select: false)
     m.session(for: t1).status = .working
     m.session(for: t2).status = .needsInput
     m.session(for: t3).status = .idle

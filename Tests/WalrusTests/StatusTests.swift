@@ -57,14 +57,13 @@ func statusDigestTests(_ t: T) throws {
   t.expect(d.refs["T4"] == nil)
   t.eq(d.latestActivity, ago(120))
   t.expect(d.text.contains("[T1] “Fix login”"), d.text)
-  t.expect(d.text.contains("pending permission request for “Run rm -rf build”"))
-  t.expect(d.text.contains("the agent's last message asks the user a question"))
-  t.expect(d.text.contains("1 failed tool call in the latest turn"))
-  t.expect(d.text.contains("swift test: error: 3 tests failed"))
-  t.expect(d.text.contains("plan: 1 of 2 steps done"))
-  t.expect(d.text.contains("- Verify on CI"))
-  t.expect(d.text.contains("state: waiting on the user"))
-  t.expect(d.text.contains("last activity 3d ago"))
+  for part in [
+    "pending permission request for “Run rm -rf build”", "the agent's last message asks the user a question",
+    "1 failed tool call in the latest turn", "swift test: error: 3 tests failed", "plan: 1 of 2 steps done",
+    "- Verify on CI", "state: waiting on the user", "last activity 3d ago"
+  ] {
+    t.expect(d.text.contains(part), part)
+  }
   t.expect(!d.text.contains("Brand new"))
 
   // No signals on a finished, unquestioning thread.

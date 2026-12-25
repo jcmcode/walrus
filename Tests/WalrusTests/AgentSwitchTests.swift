@@ -25,10 +25,9 @@ func agentSwitchContextTests(_ t: T) throws {
     t.expect(c.text.hasPrefix("<walrus-handoff>"))
     t.expect(c.text.hasSuffix("</walrus-handoff>"))
     t.expect(c.text.contains("(Claude)") && c.text.contains("(Codex)"))
-    t.expect(c.text.contains("Treat it as history"))
-    t.expect(c.text.contains("listed by name and path only"))
-    t.expect(c.text.contains("Please fix the tokenizer"))
-    t.expect(c.text.contains("+ let a = 2"))
+    for part in ["Treat it as history", "listed by name and path only", "Please fix the tokenizer", "+ let a = 2"] {
+      t.expect(c.text.contains(part), part)
+    }
     t.expect(c.text.contains("Sources/Parser.swift (edit)"), "files touched are listed relative to the checkout")
     t.expect(c.text.contains("attached image: shot.png"))
     t.expect(!c.text.contains("private musing"), "private reasoning stays behind")
@@ -61,10 +60,9 @@ func agentSwitchContextTests(_ t: T) throws {
     t.expect(c.trimmed)
     t.eq(c.totalRows, 403)
     t.expect(c.keptRows < 403 && c.keptRows > 3)
-    t.expect(c.text.contains("ORIGINAL GOAL"))
-    t.expect(c.text.contains("LATEST: also keep comments"))
-    t.expect(c.text.contains("NEWEST REPLY"))
-    t.expect(c.text.contains("(Some transcript rows omitted.)"))
+    for part in ["ORIGINAL GOAL", "LATEST: also keep comments", "NEWEST REPLY", "(Some transcript rows omitted.)"] {
+      t.expect(c.text.contains(part), part)
+    }
   }
 
   // Transcript text can't end the block early, so stripping still finds the real end.
@@ -139,9 +137,7 @@ func agentSwitchContextTests(_ t: T) throws {
 /// A real session switching between two fake agents: the thread keeps its history, the
 /// new agent gets the handoff once with the next prompt, and a reload doesn't repeat rows.
 func agentSwitchSessionTests(_ t: T) throws {
-  MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return print("  (skipped: no python3)") }
-    defer { rig.cleanup() }
+  withFakeAgent(t, optional: true) { rig in
     let (s, _) = rig.session()
     defer { s.terminateNow() }
     var ended = 0
@@ -223,17 +219,14 @@ func agentSwitchSessionTests(_ t: T) throws {
 
 /// The switch through a real session host, and a window that keeps it from an older host.
 func agentSwitchHostTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let helper = Bundle.main.executableURL!
     let first = AgentSpec(id: "fake", name: "Fake",
       command: [rig.python, rig.script.path, rig.dir.appendingPathComponent("one.pid").path])
     let secondPid = rig.dir.appendingPathComponent("two.pid").path
     let second = AgentSpec(id: "fake2", name: "Fake Two", command: [rig.python, rig.script.path, secondPid, "--replay"])
     let project = Project(name: "Test", path: rig.dir.path)
-    var config = WalrusConfig()
-    config.agents = [first, second]
+    var config = WalrusConfig(agents: [first, second])
     var bridges: [String] = []
     defer { for path in bridges { try? FileManager.default.removeItem(atPath: path) } }
     var round = 0

@@ -11,15 +11,13 @@ enum WorktreeLiveCheck {
 
   static func run() {
     let fm = FileManager.default
-    let base = fm.temporaryDirectory
-      .appendingPathComponent("walrus-worktree-live-\(UUID().uuidString)").resolvingSymlinksInPath().path
+    let base = Snapshots.tempDirectory("worktree-live").path
     let repo = base + "/repo"
     try? fm.createDirectory(atPath: repo, withIntermediateDirectories: true)
     var _model: AppModel?
     func fail(_ what: String) -> Never {
       print("FAIL worktree live: \(what)")
       for n in _model?.notifications.items ?? [] { print("  notice: \(n.title): \(n.body)") }
-      try? fm.removeItem(atPath: base)
       exit(EXIT_FAILURE)
     }
     func git(_ cwd: String, _ args: [String]) {
@@ -304,7 +302,6 @@ enum WorktreeLiveCheck {
     }
     recovering = nil
     print("PASS worktrees retry after clearing a collision")
-    try? fm.removeItem(atPath: base)
     print("ok worktree live")
   }
 }

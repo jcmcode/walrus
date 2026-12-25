@@ -13,14 +13,12 @@ enum GitOperationsLiveCheck {
     isRunning = true
     defer { isRunning = false }
     let fm = FileManager.default
-    let base = fm.temporaryDirectory
-      .appendingPathComponent("walrus-git-ops-\(UUID().uuidString)").resolvingSymlinksInPath().path
+    let base = Snapshots.tempDirectory("git-ops").path
     let repo = base + "/repo"
     var _model: AppModel?
     func fail(_ what: String) -> Never {
       print("FAIL git operations live: \(what)")
       for n in _model?.notifications.items ?? [] { print("  notice: \(n.title): \(n.body)") }
-      try? fm.removeItem(atPath: base)
       exit(EXIT_FAILURE)
     }
     func expect(_ ok: Bool, _ what: String) { if !ok { fail(what) } }
@@ -35,10 +33,7 @@ enum GitOperationsLiveCheck {
     func head(_ cwd: String) -> String { git(cwd, "rev-parse", "HEAD") }
     /// Runs the main loop until `work`, on the main actor, has finished.
     func wait<Value>(_ what: String, _ work: @escaping @MainActor () async -> Value) -> Value {
-      var value: Value?
-      Task { value = await work() }
-      _ = Snapshots.wait(upTo: 60, step: 0.02) { value != nil }
-      guard let value else { fail("\(what) never finished") }
+      guard let value = Snapshots.result(upTo: 60, step: 0.02, of: work) else { fail("\(what) never finished") }
       return value
     }
 
@@ -163,8 +158,7 @@ enum GitOperationsLiveCheck {
     expect(model.drafts[chat.id]?.hasPrefix("Merge `main` into `fix-login`") == true, "the request isn't in the composer")
     expect(model.existingSession(chat.id)?.items.isEmpty != false, "the request was sent")
 
-    _ = Snapshots.wait(upTo: 1, step: 0.05) { false }  // let the last refreshes finish before the folder goes
-    try? fm.removeItem(atPath: base)
+    Snapshots.spin(1)  // let the last refreshes finish
     print("ok git operations live")
   }
 }

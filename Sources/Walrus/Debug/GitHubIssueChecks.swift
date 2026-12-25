@@ -7,20 +7,12 @@ import WalrusCore
 @MainActor
 enum GitHubIssueChecks {
   static func run(_ model: AppModel, project: Project, feed: GitHubFeed, form: GitHubIssueForm) {
-    var failures: [String] = []
-    func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
+    let failures = CheckFailures(), expect = failures.expect
     func mounted(_ request: GitHubIssueRequest, _ body: (NSWindow) -> Void) {
-      let view = GitHubIssueSheet(request: request).environment(model)
-      let window = Snapshots.hiddenWindow(NSHostingView(rootView: view), size: CGSize(width: 560, height: 620))
-      Snapshots.spin(0.3)
-      body(window)
-      window.contentView = nil
-      window.close()
+      Snapshots.mounted(GitHubIssueSheet(request: request), model, size: CGSize(width: 560, height: 620), body)
     }
     func titleField(_ view: NSView?) -> NSTextField? {
-      guard let view else { return nil }
-      if let f = view as? NSTextField, f.isEditable { return f }
-      return view.subviews.lazy.compactMap { titleField($0) }.first
+      view?.descendants(of: NSTextField.self).first(where: \.isEditable)
     }
 
     // Text survives the sheet closing, and comes back.
@@ -84,10 +76,6 @@ enum GitHubIssueChecks {
     model.githubProject = nil
     model.githubWrites[project.id] = nil
 
-    if failures.isEmpty { return print("github issues: ok") }
-    for f in failures {
-      print("FAIL github issues: \(f)")
-      Snapshots.record("github issues: \(f)")
-    }
+    failures.report("github issues")
   }
 }

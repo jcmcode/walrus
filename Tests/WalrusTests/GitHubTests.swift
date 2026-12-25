@@ -237,11 +237,9 @@ func githubTests(_ t: T) throws {
   // MARK: prompts
   let ip = GitHubAssign.prompt(for: i)
   t.expect(ip.hasPrefix("Work on GitHub issue #12: Crash when opening settings"), ip)
-  t.expect(ip.contains("https://github.com/acme/app/issues/12"))
-  t.expect(ip.contains("2. boom"))
-  t.expect(ip.contains("Labels: bug, p1"))
-  t.expect(ip.contains("tests"))
-  t.expect(ip.contains("Don't push"))
+  for part in ["https://github.com/acme/app/issues/12", "2. boom", "Labels: bug, p1", "tests", "Don't push"] {
+    t.expect(ip.contains(part), part)
+  }
   var big = i
   big.body = String(repeating: "x", count: 20_000) + "END"
   let bp = GitHubAssign.prompt(for: big)
@@ -253,14 +251,12 @@ func githubTests(_ t: T) throws {
   t.expect(!GitHubAssign.prompt(for: nobody).contains("---"))
   let pp = GitHubAssign.prompt(for: p)
   t.expect(pp.hasPrefix("Review/continue GitHub PR #34: Add dark mode"), pp)
-  t.expect(pp.contains("https://github.com/acme/app/pull/34"))
-  t.expect(pp.contains("`feat/dark-mode` → `main`"))
-  t.expect(pp.contains("Implements dark mode."))
-  t.expect(pp.contains("CI failing"))
-  t.expect(pp.contains("changes requested"))
-  t.expect(pp.contains("draft"))
-  t.expect(pp.contains("gh pr view 34 --comments"))
-  t.expect(pp.contains("gh pr diff 34"))
+  for part in [
+    "https://github.com/acme/app/pull/34", "`feat/dark-mode` → `main`", "Implements dark mode.",
+    "CI failing", "changes requested", "draft", "gh pr view 34 --comments", "gh pr diff 34"
+  ] {
+    t.expect(pp.contains(part), part)
+  }
 
   // MARK: remote helpers
   t.eq(GitHubAssign.ownerRepo(fromPRURL: "https://github.com/acme/app/pull/34"), "acme/app")
@@ -629,10 +625,8 @@ private func githubPRSafetyTests(_ t: T, repo: String, prSHA: String) throws {
     repo: repo, item: pr8, branch: "feat-8", worktree: true, root: "sibling", deferUpdate: true)
   {
     t.eq(r.pendingUpdate, c3c)
-    if case .failure(let e) = GitHubAssign.fastForward(r.cwd, to: c3c) {
+    t.failure(GitHubAssign.fastForward(r.cwd, to: c3c), "fast-forwarded over an ignored local file") { e in
       t.expect(e.message.contains(".env"), e.message)
-    } else {
-      t.fail("fast-forwarded over an ignored local file")
     }
     t.eq(try? String(contentsOfFile: wt82 + "/.env", encoding: .utf8), "secret\n")
     t.eq(rev(r.cwd, ["rev-parse", "HEAD"]), c3b)

@@ -6,6 +6,9 @@ import WalrusCore
 /// unique marker from the chosen checkout. The fixture echoes its cwd and first prompt.
 @MainActor enum HandoffFlow {
   static func run(_ model: AppModel) throws {
+    func require(_ ok: Bool, _ failure: @autoclosure () -> String) throws {
+      if !ok { throw HandoffSummary.Failure(failure()) }
+    }
     let root = model.store.stateURL.deletingLastPathComponent()
     guard Snapshots.isIsolatedRun, let python = Shell.which("python3") else {
       throw HandoffSummary.Failure("HandoffFlow needs an isolated store and python3.")
@@ -46,18 +49,14 @@ import WalrusCore
       AgentOffer(id: receiver.id, name: receiver.name, modes: [SessionChoice(id: "plan", name: "Plan")]),
     ]
     model.openHandoff(source)
-    guard model.handoffDraft?.summarizer == receiver.id else {
-      throw HandoffSummary.Failure("The default summarizer ignored the available read-only provider.")
-    }
+    try require(model.handoffDraft?.summarizer == receiver.id, "The default summarizer ignored the available read-only provider.")
     model.dismissHandoff()
     model.previewInstalledAgents(nil)
     model.statusOffers = nil
 
     let savedItems = model.store.loadTranscript(source.id)
     func wait(_ description: String, until condition: () -> Bool) throws {
-      guard Snapshots.wait(upTo: 195, step: 0.05, until: condition) else {
-        throw HandoffSummary.Failure("Timed out waiting for \(description).")
-      }
+      try require(Snapshots.wait(upTo: 195, step: 0.05, until: condition), "Timed out waiting for \(description).")
     }
     let liveSummarizer = ProcessInfo.processInfo.environment["WALRUS_HANDOFF_SUMMARIZER"]
     let liveRecipient = ProcessInfo.processInfo.environment["WALRUS_HANDOFF_RECIPIENT"]
@@ -74,10 +73,9 @@ import WalrusCore
       draft.summarizer = liveSummarizer ?? writer.id
       model.summarizeHandoff(draft)
       try wait("the brief") { draft.phase != .summarizing }
-      guard draft.phase == .review, draft.brief.contains("Ledger.swift"),
-        !fresh || draft.brief.contains("DecimalTests.swift") else {
-        throw HandoffSummary.Failure(draft.error ?? "The brief lost the source file reference.")
-      }
+      try require(
+        draft.phase == .review && draft.brief.contains("Ledger.swift") && (!fresh || draft.brief.contains("DecimalTests.swift")),
+        draft.error ?? "The brief lost the source file reference.")
       draft.brief += "\nCheck the negative case too."
       if liveRecipient != nil {
         draft.brief += "\nFor this verification turn only, read handoff-check.txt in your current directory and reply with just its contents."
@@ -88,13 +86,9 @@ import WalrusCore
       model.statusUpdatePending = true
       model.launchHandoff(draft)
       model.statusUpdatePending = false
-      guard draft.phase == .review, draft.error != nil, !model.preparingSessions else {
-        throw HandoffSummary.Failure("A new handoff started during an update.")
-      }
+      try require(draft.phase == .review && draft.error != nil && !model.preparingSessions, "A new handoff started during an update.")
       model.launchHandoff(draft)
-      guard model.preparingSessions, model.preparingThreadWorkspaces == 1 else {
-        throw HandoffSummary.Failure("Termination could interrupt checkout creation.")
-      }
+      try require(model.preparingSessions && model.preparingThreadWorkspaces == 1, "Termination could interrupt checkout creation.")
       model.launchHandoff(draft)
       try wait("recipient launch") { model.handoffDraft == nil || draft.error != nil }
       let new = model.threads.filter { !oldIDs.contains($0.id) }
@@ -102,34 +96,27 @@ import WalrusCore
         !model.preparingSessions, thread.isWorktree == fresh, (thread.cwd == source.cwd) != fresh, thread.agent == recipientID
       else { throw HandoffSummary.Failure(draft.error ?? "Unexpected destination.") }
       let hasPendingFile = FileManager.default.fileExists(atPath: (thread.cwd as NSString).appendingPathComponent(pending))
-      guard hasPendingFile == (!fresh || carry) else {
-        throw HandoffSummary.Failure("Destination has unexpected uncommitted files.")
-      }
+      try require(hasPendingFile == (!fresh || carry), "Destination has unexpected uncommitted files.")
       try wait("the recipient reply") { !session.isBusy }
-      guard session.items.first(where: { $0.kind == .user })?.text == draft.brief else {
-        throw HandoffSummary.Failure("The edited brief was not the receiving thread’s first message.")
-      }
+      try require(session.items.first { $0.kind == .user }?.text == draft.brief,
+        "The edited brief was not the receiving thread’s first message.")
       let reply = session.latestAssistantReply.trimmingCharacters(in: .whitespacesAndNewlines)
       if liveRecipient != nil {
         let expected = fresh && !carry ? committedMarker : dirtyMarker
-        guard reply.contains(expected) else {
-          throw HandoffSummary.Failure(session.lastError ?? "The live recipient did not return the checkout marker.")
-        }
+        try require(reply.contains(expected), session.lastError ?? "The live recipient did not return the checkout marker.")
       } else {
         let lines = reply.split(separator: "\n", maxSplits: 1).map(String.init)
-        guard lines.count == 2, Git.canonicalPath(lines[0]) == Git.canonicalPath(thread.cwd),
-          lines[1] == draft.brief else {
-          throw HandoffSummary.Failure(session.lastError ?? "The receiver reported a different cwd or first prompt.")
-        }
+        try require(
+          lines.count == 2 && Git.canonicalPath(lines[0]) == Git.canonicalPath(thread.cwd) && lines[1] == draft.brief,
+          session.lastError ?? "The receiver reported a different cwd or first prompt.")
       }
-      guard model.existingSession(source.id) === live, live?.items == (fresh ? liveItems : nil),
-        model.store.loadTranscript(source.id) == savedItems else {
-        throw HandoffSummary.Failure("The source session or transcript changed.")
-      }
+      try require(
+        model.existingSession(source.id) === live && live?.items == (fresh ? liveItems : nil)
+          && model.store.loadTranscript(source.id) == savedItems, "The source session or transcript changed.")
       // An error after acceptance must not offer the same brief in the composer again.
       session.status = .error
       model.finishHandoff(to: thread, brief: draft.brief)
-      guard model.drafts[thread.id] == nil else { throw HandoffSummary.Failure("Duplicated an accepted brief.") }
+      try require(model.drafts[thread.id] == nil, "Duplicated an accepted brief.")
       session.terminateNow()
       print("PASS edited handoff delivered once in \(fresh ? "fresh worktree" : "source folder"), carry=\(carry)")
     }
@@ -144,9 +131,8 @@ import WalrusCore
     cachedDraft.summarizer = writer.id
     model.summarizeHandoff(cachedDraft)
     try wait("the cached brief") { cachedDraft.phase != .summarizing }
-    guard cachedDraft.phase == .review, cachedDraft.brief.contains("Ledger.swift"), mirror.items.isEmpty else {
-      throw HandoffSummary.Failure(cachedDraft.error ?? "The empty mirror hid its saved transcript.")
-    }
+    try require(cachedDraft.phase == .review && cachedDraft.brief.contains("Ledger.swift") && mirror.items.isEmpty,
+      cachedDraft.error ?? "The empty mirror hid its saved transcript.")
     model.dismissHandoff()
     print("PASS an empty source mirror uses its saved transcript")
 
@@ -155,9 +141,7 @@ import WalrusCore
     let session = model.session(for: rejected, cachedItems: [])
     session.status = .error
     model.finishHandoff(to: rejected, brief: "Keep my edits")
-    guard model.drafts[rejected.id] == "Keep my edits" else {
-      throw HandoffSummary.Failure("A failed recipient send discarded the edited brief.")
-    }
+    try require(model.drafts[rejected.id] == "Keep my edits", "A failed recipient send discarded the edited brief.")
     print("PASS uncertain delivery retains the edited brief for manual retry")
   }
 

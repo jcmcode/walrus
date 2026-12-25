@@ -5,10 +5,6 @@ private let copyPath = ".agents/skills/demo"
 private let linkPath = ".claude/skills/demo"
 private typealias JSON = [String: Any]
 
-private func chat(_ project: Project, _ path: String) -> ThreadInfo {
-  ThreadInfo(projectID: project.id, agent: "test", cwd: path, isWorktree: project.path != path)
-}
-
 /// Every file and link below the skill folders with its identity, so a folder that was taken
 /// away and put back counts as changed too.
 private func contents(_ dir: URL) -> [String: String] {
@@ -27,8 +23,6 @@ private func contents(_ dir: URL) -> [String: String] {
 }
 
 private extension SkillFixture {
-  var settings: URL { store.directory.appendingPathComponent("project-skills.json") }
-  func has(_ dir: URL, _ path: String) -> Bool { (try? fm.attributesOfItem(atPath: dir.path + "/" + path)) != nil }
   func rules(_ dir: URL) -> String { (try? String(contentsOf: dir.appendingPathComponent(".git/info/exclude"), encoding: .utf8)) ?? "" }
 
   /// A skill made by hand, with the link Claude needs and something no library has.
@@ -74,7 +68,7 @@ func skillForeignTests(_ t: T) throws {
         let before = contents(there)
         switch action {
         case "refresh": _ = try f.row(projects, f.project.id)
-        case "launch": try f.store.beforeLaunch(chat(project, there.path), project: project)
+        case "launch": try f.store.beforeLaunch(skillChat(project, there.path), project: project)
         default:
           let row = try f.row(projects, f.project.id)
           try f.store.choose(row, scope: action == "off" ? SkillScope() : nil)
@@ -116,7 +110,7 @@ func skillOwnFolderTests(_ t: T) throws {
         let row = try f.row([project], project.id)
         t.expect(row.issues.contains { $0.message.contains("An existing skill takes precedence.") }, "\(row.issues.map(\.message))")
         t.eq(contents(dir), before)
-        try f.store.beforeLaunch(chat(project, dir.path), project: project)
+        try f.store.beforeLaunch(skillChat(project, dir.path), project: project)
         t.eq(contents(dir), before)
       }
       if git {
@@ -146,15 +140,13 @@ func skillOwnFolderTests(_ t: T) throws {
 /// away keeps it, and a snapshot of all changes carries it.
 func skillOwnRemovalTests(_ t: T) throws {
   func fixture(_ body: (SkillFixture, URL, [Project]) throws -> Void) throws {
-    try withDirectory("own-tree") { base in
-      let f = try SkillFixture(base)
-      try f.add()
+    try withAddedSkill("own-tree") { f, base in
       let tree = base.appendingPathComponent("ext")
       try git(f.repo, "worktree", "add", "-qb", "ext", tree.path)
       let projects = [f.project, Project(name: "Ext", path: tree.path)]
       _ = try f.store.refresh(projects: projects, threads: [])
       Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
-      defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      defer { forgetRemovalRecovery() }
       try body(f, tree, projects)
     }
   }
@@ -187,9 +179,7 @@ func skillOwnRemovalTests(_ t: T) throws {
 func skillHandMovedTests(_ t: T) throws {
   for kind in ["renamed", "copied", "project", "project-deleted", "project-renamed", "worktree", "worktree-deleted"] {
     for edited in [false, true] {
-      try withDirectory("hand") { base in
-        let f = try SkillFixture(base)
-        try f.add()
+      try withAddedSkill("hand") { f, base in
         let tree = base.appendingPathComponent("tree")
         if kind.hasPrefix("worktree") { try git(f.repo, "worktree", "add", "-qb", "tree", tree.path) }
         let from = Project(name: "From", path: kind.hasPrefix("worktree") ? tree.path : f.repo.path)
@@ -211,7 +201,7 @@ func skillHandMovedTests(_ t: T) throws {
         let before = contents(there).filter { $0.key.hasPrefix(folder) }
 
         Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
-        defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+        defer { forgetRemovalRecovery() }
         // The shared rule still hides one moved between worktrees.
         if !kind.hasPrefix("worktree") {
           let made = try Git.createSubagentWorktree(parentCWD: there.path, branch: "child", root: "sibling", changes: .all, skills: f.store).get()
@@ -224,7 +214,7 @@ func skillHandMovedTests(_ t: T) throws {
         }
         let projects = [from, into].filter { f.fm.fileExists(atPath: $0.path) }
         for _ in 0..<2 {
-          try f.store.beforeLaunch(chat(into, into.path), project: into)
+          try f.store.beforeLaunch(skillChat(into, into.path), project: into)
           t.eq(contents(there).filter { $0.key.hasPrefix(folder) }, before)
           _ = try f.store.refresh(projects: projects, threads: [])
           t.eq(contents(there).filter { $0.key.hasPrefix(folder) }, before)
@@ -242,9 +232,7 @@ func skillHandMovedTests(_ t: T) throws {
 func skillPutBackTests(_ t: T) throws {
   for tool in ["mv", "cp", "ditto", "tar"] {
     for kind in ["on", "on-replaced", "off", "removed", "project-gone"] {
-      try withDirectory("put-back") { base in
-        let f = try SkillFixture(base)
-        try f.add()
+      try withAddedSkill("put-back") { f, base in
         let row = try f.refresh()
         let aside = base.appendingPathComponent("aside"), skills = f.copy.deletingLastPathComponent()
         try f.fm.createDirectory(at: aside, withIntermediateDirectories: false)
@@ -272,7 +260,7 @@ func skillPutBackTests(_ t: T) throws {
         try transfer(aside, skills)
         let before = contents(f.repo).filter { $0.key.hasPrefix(copyPath) }
         for _ in 0..<2 {
-          try f.store.beforeLaunch(chat(f.project, f.repo.path), project: f.project)
+          try f.store.beforeLaunch(skillChat(f.project, f.repo.path), project: f.project)
           t.eq(contents(f.repo).filter { $0.key.hasPrefix(copyPath) }, before)
           _ = try f.store.refresh(projects: projects, threads: [])
           t.eq(contents(f.repo).filter { $0.key.hasPrefix(copyPath) }, before)
@@ -295,9 +283,7 @@ func skillPutBackTests(_ t: T) throws {
 /// anew. It stays, Git shows it, the row says what to do, and doing that puts things right.
 func skillLeftBehindTests(_ t: T) throws {
   for kind in ["missing", "damaged", "older", "backup", "stash"] {
-    try withDirectory("left-behind") { base in
-      let f = try SkillFixture(base)
-      try f.add()
+    try withAddedSkill("left-behind") { f, base in
       let old = try Data(contentsOf: f.settings)
       _ = try f.refresh()
       let story = f.copy.appendingPathComponent("output/story.txt")
@@ -349,9 +335,7 @@ func skillLeftBehindTests(_ t: T) throws {
     }
   }
   // Without Git the row has to say it as well.
-  try withDirectory("plain-restored") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("plain-restored") { f, base in
     let plain = base.appendingPathComponent("plain"), project = Project(name: "Plain", path: plain.path)
     try f.fm.createDirectory(at: plain, withIntermediateDirectories: false)
     try f.store.choose(f.refresh(), scope: SkillScope(projects: [project.id]))
@@ -369,10 +353,7 @@ func skillLeftBehindTests(_ t: T) throws {
     t.eq(f.store.verifiedPaths(in: plain.path).count, 2)
   }
   // A folder the user committed is theirs, also once they stop tracking it.
-  try withDirectory("adopted") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("adopted", placed: true) { f, _ in
     try git(f.repo, "add", "-f", ".agents")
     try git(f.repo, "commit", "-qm", "adopt")
     _ = try f.refresh()
@@ -384,10 +365,7 @@ func skillLeftBehindTests(_ t: T) throws {
     t.expect(f.has(f.repo, copyPath + "/SKILL.md"))
   }
   // A record from before the checkout's identity was kept: the next refresh adds it.
-  try withDirectory("no-root") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("no-root", placed: true) { f, base in
     try f.editState { state in
       state["copies"] = (state["copies"] as! [JSON]).map { $0.filter { $0.key != "root" } }
     }
@@ -447,7 +425,7 @@ func skillLostGenerationTests(_ t: T) throws {
         if end != "on" { try f.store.choose(f.refresh(), scope: end == "off" ? SkillScope() : nil) }
         let mine = dirs.map { contents($0).filter { $0.key.hasPrefix(copyPath) } }
         for _ in 0..<2 {
-          let rows = try f.store.refresh(projects: [f.project], threads: [chat(f.project, tree)])[f.project.id] ?? []
+          let rows = try f.store.refresh(projects: [f.project], threads: [skillChat(f.project, tree)])[f.project.id] ?? []
           t.eq(dirs.map { contents($0).filter { $0.key.hasPrefix(copyPath) } }, mine)
           for dir in dirs {
             t.expect(Shell.run(["git", "status", "--porcelain", "-uall"], cwd: dir.path).stdout.contains(copyPath), label + ": hidden")
@@ -460,7 +438,7 @@ func skillLostGenerationTests(_ t: T) throws {
         }
         if how != "number" { for dir in dirs { t.eq(generations(dir).count, 1) } }
         Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
-        defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+        defer { forgetRemovalRecovery() }
         let left = try Git.stageAll(f.repo.path).get()
         t.expect(Shell.run(["git", "diff", "--cached", "--name-only"], cwd: f.repo.path).stdout.contains(copyPath), label)
         t.expect(!Shell.run(["git", "diff", "--cached", "--name-only"], cwd: f.repo.path).stdout.contains(".walrus-"), label)
@@ -480,9 +458,7 @@ func skillLostGenerationTests(_ t: T) throws {
 func skillInterruptedTests(_ t: T) throws {
   for kind in ["placing", "removing"] {
     for own in [true, false] {
-      try withDirectory("interrupted") { base in
-        let f = try SkillFixture(base)
-        try f.add()
+      try withAddedSkill("interrupted") { f, _ in
         let row = try f.refresh()
         let id = UUID(), stage = f.store.directory.appendingPathComponent("skill-copies")
         let staged = stage.appendingPathComponent("walrus-skill-" + id.uuidString)
@@ -519,10 +495,7 @@ func skillInterruptedTests(_ t: T) throws {
 /// Settings that couldn't be read were set aside. A skill Walrus never had is carried, and the
 /// refusal for one it had names ways out that work.
 func skillSetAsideTests(_ t: T) throws {
-  try withDirectory("set-aside") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("set-aside", placed: true) { f, _ in
     try skillWrite(f.settings, "{")
     func spawn(_ branch: String) -> Result<SubagentWorktreeResult, GitError> {
       Git.createSubagentWorktree(parentCWD: f.other.path, branch: branch, root: "sibling", changes: .all, skills: f.store)
@@ -546,9 +519,7 @@ func skillRelocatedTests(_ t: T) throws {
   for git in [true, false] {
     for kind in ["link", "capitals", "parent-capitals", "clone"] {
       for launches in [false, true] {
-        try withDirectory("relocated") { base in
-          let f = try SkillFixture(base)
-          try f.add()
+        try withAddedSkill("relocated") { f, base in
           let parent = base.appendingPathComponent("folder"), old = parent.appendingPathComponent("app")
           try f.fm.createDirectory(at: old, withIntermediateDirectories: true)
           func sh(_ args: String...) throws {
@@ -579,7 +550,7 @@ func skillRelocatedTests(_ t: T) throws {
           }
           let label = "\(kind) git \(git) launch \(launches)"
           if launches {
-            try f.store.beforeLaunch(chat(project, project.path), project: project)
+            try f.store.beforeLaunch(skillChat(project, project.path), project: project)
             t.eq(f.store.warning(for: project.id), nil)
           }
           for _ in 0..<2 {
@@ -591,7 +562,7 @@ func skillRelocatedTests(_ t: T) throws {
             f.clean(t, now)
             try skillWrite(now.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
             Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
-            defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+            defer { forgetRemovalRecovery() }
             t.eq(try Git.stageAll(now.path).get(), nil)
             t.eq(Shell.run(["git", "diff", "--cached", "--name-only"], cwd: now.path).stdout, ".gitignore\n")
           }
@@ -608,10 +579,7 @@ func skillRelocatedTests(_ t: T) throws {
 func skillChoiceTests(_ t: T) throws {
   for keep in [true, false] {
     for changed in [false, true] {
-      try withDirectory("choice") { base in
-        let f = try SkillFixture(base)
-        try f.add()
-        _ = try f.refresh()
+      try withAddedSkill("choice", placed: true) { f, _ in
         let file = f.copy.appendingPathComponent("SKILL.md")
         let edited = skillMarkdown("demo", "my edit"), first = skillMarkdown("demo")
         try skillWrite(file, edited)
@@ -662,7 +630,7 @@ private func skillLife(_ t: T, _ label: String, known: Bool, in make: (_ body: (
       let row = try f.refresh()
       for (key, value) in [("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgSign", "false")] { try git(f.repo, "config", key, value) }
       Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
-      defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      defer { forgetRemovalRecovery() }
       func says(_ row: SkillRow) -> Bool { row.issues.contains { $0.message.contains("can’t confirm") } }
       func show() throws {
         try skillWrite(f.repo.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
@@ -684,7 +652,7 @@ private func skillLife(_ t: T, _ label: String, known: Bool, in make: (_ body: (
       case "enabled", "launch":
         for _ in 0..<2 {
           if step == "launch" {
-            try f.store.beforeLaunch(chat(f.project, f.repo.path), project: f.project)
+            try f.store.beforeLaunch(skillChat(f.project, f.repo.path), project: f.project)
             t.eq(f.store.warning(for: f.project.id) == nil, known)
           } else { t.eq(try says(f.refresh()), !known) }
         }
@@ -781,10 +749,7 @@ func skillDiskTests(_ t: T) throws {
     }
   }
   // Only an older copy can't be confirmed. It stays, and the row says where.
-  try withDirectory("disk-retired") { base in
-    let f = try SkillFixture(base)
-    try f.add()
-    _ = try f.refresh()
+  try withAddedSkill("disk-retired", placed: true) { f, _ in
     try skillWrite(f.original, skillMarkdown("demo", "New"))
     _ = try f.refresh()
     try f.editState { state in
@@ -808,10 +773,7 @@ func skillDiskTests(_ t: T) throws {
   }
   // A record with only a number proves nothing about a folder that moved, unless the number fits.
   for number in [true, false] {
-    try withDirectory("disk-moved") { base in
-      let f = try SkillFixture(base)
-      try f.add()
-      _ = try f.refresh()
+    try withAddedSkill("disk-moved", placed: true) { f, base in
       let state = try JSONSerialization.jsonObject(with: Data(contentsOf: f.settings))
       try JSONSerialization.data(withJSONObject: editStamps(state) { stamp in
         stamp["volume"] = nil

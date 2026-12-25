@@ -196,13 +196,12 @@ func gitGraphCommandTests(_ t: T) throws {
   // Offshoot branch tip node
   let featCmds = GitGraphCommands.suggestions(for: byHash["f222222"]!, in: graph)
   let featStrings = featCmds.map(\.command)
-  t.expect(featStrings.contains("git show f222222"))
-  t.expect(featStrings.contains("git diff f222222..HEAD"))
-  t.expect(featStrings.contains("git diff main...feat/login"))
-  t.expect(featStrings.contains("git switch feat/login"))
-  t.expect(featStrings.contains("git merge feat/login"))
-  t.expect(featStrings.contains("git rebase main feat/login"))
-  t.expect(featStrings.contains("git cherry-pick f222222"))
+  for part in [
+    "git show f222222", "git diff f222222..HEAD", "git diff main...feat/login", "git switch feat/login",
+    "git merge feat/login", "git rebase main feat/login", "git cherry-pick f222222"
+  ] {
+    t.expect(featStrings.contains(part), part)
+  }
   t.expect(featCmds.allSatisfy { !$0.explanation.isEmpty })
 
   // Historical non-tip node on slash-named branch `feat/login` still resolves `feat/login`!

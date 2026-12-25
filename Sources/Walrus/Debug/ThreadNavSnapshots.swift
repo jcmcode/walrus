@@ -21,9 +21,7 @@ enum ThreadNavSnapshots: SnapshotArea {
     let errored = thread(p2, "agy", "Add streaming diff benchmarks", age: 3600)
     let unread2 = thread(p2, "claude", "Tighten retry backoff", age: 7200)
 
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-nav-snap-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let model = Snapshots.scratchModel(in: tmp)
+    let model = Snapshots.scratchModel("nav-snap")
     model.projects = [p1, p2]
     model.threads = [quiet, unread, waiting, errored, unread2]
     // No window here: stand in for "the main window has the keyboard", and run the hook the
@@ -57,10 +55,9 @@ enum ThreadNavSnapshots: SnapshotArea {
       }
     }
 
-    final class Tally { var failures = 0 }
-    let tally = Tally()
+    var failures = 0
     func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
-      if !ok { tally.failures += 1 }
+      if !ok { failures += 1 }
       print("\(ok ? "PASS" : "FAIL") threadnav \(name)\(ok ? "" : " — \(detail())")")
     }
 
@@ -531,6 +528,6 @@ enum ThreadNavSnapshots: SnapshotArea {
     } else {
       print("NOTE threadnav main menu not available in this run")
     }
-    if tally.failures > 0 { exit(EXIT_FAILURE) }
+    if failures > 0 { exit(EXIT_FAILURE) }
   }
 }

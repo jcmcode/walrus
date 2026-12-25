@@ -4,18 +4,19 @@ import WalrusCore
 @MainActor enum SkillSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
     let fm = FileManager.default
-    let dir = fm.temporaryDirectory.appendingPathComponent("walrus-skills-snapshot-\(UUID())")
-    defer { try? fm.removeItem(at: dir) }
+    let dir = Snapshots.tempDirectory("skills-snapshot")
     let model = Snapshots.scratchModel(in: dir)
     let project = Project(name: "atlas", path: "/tmp/atlas")
     let other = Project(name: "maps", path: "/tmp/maps")
     model.projects = [project, other]
     model.showsThreadList = false
     let shots = Snapshots.Renderer(dir: r.dir, model: model)
-    model.projectSkills.previewOpen = true
-    shots.shot("skills-empty", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 382)) {
-      SidebarView(allProjectsOverride: false)
+    let narrow = Theme.sidebarWidthRange.lowerBound
+    func sidebar(_ name: String, height: CGFloat, width: CGFloat = Theme.sidebarDefaultWidth) {
+      shots.shot("skills-\(name)", CGSize(width: width, height: height)) { SidebarView(allProjectsOverride: false) }
     }
+    model.projectSkills.previewOpen = true
+    sidebar("empty", height: 382, width: narrow)
     do {
       let url = dir.appendingPathComponent("check-layout")
       try fm.createDirectory(at: url.appendingPathComponent("scripts"), withIntermediateDirectories: true)
@@ -29,12 +30,8 @@ import WalrusCore
       var delivered = false
       let events = SkillEvents(url) { delivered = true }
       try Data("#!/bin/sh\ntrue\n".utf8).write(to: script, options: .atomic)
-      let deadline = Date().addingTimeInterval(5)
-      withExtendedLifetime(events) {
-        while !delivered && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
-      }
-      if delivered { print("PASS Skills recursive file change") }
-      else { Snapshots.record("FAIL Skills recursive file change") }
+      withExtendedLifetime(events) { _ = Snapshots.wait(upTo: 5, step: 0.02) { delivered } }
+      Snapshots.pass(delivered, "Skills recursive file change")
       shots.shot("skills-review", CGSize(width: 464, height: 305)) {
         SkillReview(project: project, item: item)
       }
@@ -53,37 +50,23 @@ import WalrusCore
         SkillRow("team-style", url: dir.appendingPathComponent("team-style"), source: "Project · .agents"),
         SkillRow("writing", url: dir.appendingPathComponent("writing"), source: "Home · .claude")
       ]
-      shots.shot("skills-list", CGSize(width: Theme.sidebarDefaultWidth, height: 608)) {
-        SidebarView(allProjectsOverride: false)
-      }
-      shots.shot("skills-list-full", CGSize(width: Theme.sidebarDefaultWidth, height: 710)) {
-        SidebarView(allProjectsOverride: false)
-      }
-      shots.shot("skills-narrow", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 708)) {
-        SidebarView(allProjectsOverride: false)
-      }
+      sidebar("list", height: 608)
+      sidebar("list-full", height: 710)
+      sidebar("narrow", height: 708, width: narrow)
       let chosen = row
       row.issues = [SkillIssue("/tmp/atlas", "Edited copy that Git doesn’t ignore", edit: "b")]
       model.projectSkills.rows[project.id] = [row]
-      shots.shot("skills-shown", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 560)) {
-        SidebarView(allProjectsOverride: false)
-      }
+      sidebar("shown", height: 560, width: narrow)
       row.issues = [SkillIssue("/tmp/atlas", "An existing skill takes precedence. Its files match, but Walrus can’t tell whether it put them there. Delete that folder to use Walrus’s copy. Walrus pauses this name across the repository.")]
       model.projectSkills.rows[project.id] = [row]
-      shots.shot("skills-left", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 560)) {
-        SidebarView(allProjectsOverride: false)
-      }
+      sidebar("left", height: 560, width: narrow)
       row.issues = [SkillIssue("/tmp/atlas", "Saved files from this skill", output: true)]
       model.projectSkills.rows[project.id] = [row]
-      shots.shot("skills-output", CGSize(width: Theme.sidebarDefaultWidth, height: 450)) {
-        SidebarView(allProjectsOverride: false)
-      }
+      sidebar("output", height: 450)
       shots.shot("skills-projects", CGSize(width: 400, height: 254)) { SkillChooser(row: chosen).fixedSize() }
       model.projectSkills.previewOpen = false
       model.projectSkills.warnings[project.id] = "Start a new chat to use updated skills."
-      shots.shot("skills-warning", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 390)) {
-        SidebarView(allProjectsOverride: false)
-      }
+      sidebar("warning", height: 390, width: narrow)
       model.projects = [project, Project(name: "docs", path: project.path + "/docs")]
       shots.shot("skills-nested", CGSize(width: 400, height: 350)) { SkillChooser(row: chosen).fixedSize() }
       model.projectSkills.previewOpen = true
@@ -91,12 +74,8 @@ import WalrusCore
       row = SkillRow(item.name, url: url, summary: info, hash: "a", scope: SkillScope())
       row.issues = [SkillIssue(url.path, "Saved edited copy", edit: "a", output: true)]
       model.projectSkills.rows[project.id] = [row]
-      shots.shot("skills-saved-edit", CGSize(width: Theme.sidebarDefaultWidth, height: 560)) {
-        SidebarView(allProjectsOverride: false)
-      }
-      if model.projectSkills.store == nil && model.subagentCoordinator.skillStore == nil {
-        print("PASS Skills snapshot isolation")
-      } else { Snapshots.record("FAIL Skills snapshot isolation") }
+      sidebar("saved-edit", height: 560)
+      Snapshots.pass(model.projectSkills.store == nil && model.subagentCoordinator.skillStore == nil, "Skills snapshot isolation")
     } catch { Snapshots.record("FAIL Skills preview: \(error)") }
     quitWhileScanning(model, in: dir)
     model.store.flush()
@@ -109,9 +88,7 @@ import WalrusCore
     let repo = dir.appendingPathComponent("repo"), pipe = dir.appendingPathComponent("pipe")
     func git(_ args: String...) { _ = Shell.run(["git", "-C", repo.path] + args) }
     func wait(_ seconds: TimeInterval, _ done: () -> Bool) -> Bool {
-      let end = Date().addingTimeInterval(seconds)
-      while !done() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
-      return done()
+      Snapshots.wait(upTo: seconds, step: 0.02, until: done)
     }
     do {
       try fm.createDirectory(at: repo, withIntermediateDirectories: true)
@@ -139,8 +116,8 @@ import WalrusCore
       let took = Date().timeIntervalSince(start)
       let saved = !fm.fileExists(atPath: store.library.appendingPathComponent("demo").path)
       let result = "Skills removal kept when quitting during a scan"
-      if scanning && saved && skills.busy && took < 1 { print("PASS " + result) }
-      else { Snapshots.record("FAIL \(result): scanning \(scanning), saved \(saved), \(took)s") }
+      Snapshots.pass(scanning && saved && skills.busy && took < 1, result,
+        else: "\(result): scanning \(scanning), saved \(saved), \(took)s")
       // The scan still held up here knows nothing about a change that fails meanwhile.
       skills.perform { _ in throw SkillProblem("The copy changed.") }
       _ = wait(5) { skills.error != nil }
@@ -151,14 +128,13 @@ import WalrusCore
         if fd >= 0 { close(fd) }
         return !skills.busy
       }
-      if skills.rows[project.id]?.contains(where: { $0.source == nil }) == true || skills.busy {
-        Snapshots.record("FAIL Skills list after the removal")
-      } else { print("PASS Skills list after the removal") }
+      Snapshots.pass(skills.rows[project.id]?.contains(where: { $0.source == nil }) != true && !skills.busy,
+        "Skills list after the removal")
       let kept = skills.error == "The copy changed."
       skills.perform { _ in }
       _ = wait(20) { !skills.busy }
-      if duringScan && kept && skills.error == nil { print("PASS Skills error kept until the next change") }
-      else { Snapshots.record("FAIL Skills error: during a scan \(duringScan), kept \(kept), then \(skills.error ?? "none")") }
+      Snapshots.pass(duringScan && kept && skills.error == nil, "Skills error kept until the next change",
+        else: "Skills error: during a scan \(duringScan), kept \(kept), then \(skills.error ?? "none")")
     } catch { Snapshots.record("FAIL Skills quit check: \(error.localizedDescription)") }
   }
 }

@@ -74,9 +74,7 @@ func adapterInstallGuardTests(_ t: T) throws {
 
 /// Status can use a ready adapter while another package installs. It must never start or join npm.
 func statusAdapterSessionTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     try statusAgentScript.write(to: rig.script, atomically: true, encoding: .utf8)
     let fm = FileManager.default
     let dir = rig.dir.appendingPathComponent("adapters")

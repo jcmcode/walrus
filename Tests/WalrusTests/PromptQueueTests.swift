@@ -4,9 +4,7 @@ import WalrusCore
 /// Queued follow-ups that survive Stop and a crash, retry of an interrupted prompt, and the
 /// turn timer, against the scriptable fake agent (direct sessions).
 func promptQueueTests(_ t: T) throws {
-  MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  withFakeAgent(t) { rig in
 
     @MainActor final class Inbox {
       var prompts: [ReturnedPrompt] = []
@@ -924,29 +922,34 @@ func sessionWireTests(_ t: T) throws {
   }
 }
 
+// File scope: two classes local to one `withFakeAgent` closure get the same Objective-C name.
+@MainActor private final class HostWindow {
+  var mirrors: [UUID: ThreadSession] = [:]
+  var returned: [String] = []
+}
+
+@MainActor private final class ReceiptWindow {
+  var mirror: ThreadSession?
+  var returned: [ReturnedPrompt] = []
+  var confirmed: [String] = []
+}
+
 /// The same features through a real session host, then against a host and a window that
 /// each play the older build.
 func sessionHostQueueTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let helper = Bundle.main.executableURL!
     let pidfile = rig.dir.appendingPathComponent("hosted.pid").path
     let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
     let project = Project(name: "Test", path: rig.dir.path)
-    var config = WalrusConfig()
-    config.agents = [spec]
+    let config = WalrusConfig(agents: [spec])
 
-    @MainActor final class Window {
-      var mirrors: [UUID: ThreadSession] = [:]
-      var returned: [String] = []
-    }
     var round = 0
     // A host killed to play a crash can't remove its bridge socket from /tmp.
     var bridges: [String] = []
     defer { for path in bridges { try? FileManager.default.removeItem(atPath: path) } }
     /// A host with its own store, and a window attached to it.
-    @MainActor func open(host: [String]? = nil, window: [String]? = nil) throws -> (SessionHostClient, ThreadSession, Window) {
+    @MainActor func open(host: [String]? = nil, window: [String]? = nil) throws -> (SessionHostClient, ThreadSession, HostWindow) {
       round += 1
       let dir = rig.dir.appendingPathComponent("round-\(round)")
       let store = makeStore(in: dir)
@@ -957,7 +960,7 @@ func sessionHostQueueTests(_ t: T) throws {
       bridges.append(bridge)
       let client = try SessionHostClient(helper: helper, store: store, handoffs: dir.appendingPathComponent("handoffs"),
         bridgePath: bridge, hostFeatures: host, windowFeatures: window)
-      let state = Window()
+      let state = HostWindow()
       client.sessionForDelivery = { [weak client] info in
         if let s = state.mirrors[info.id] { return s }
         guard let client else { return nil }
@@ -1381,22 +1384,17 @@ func sessionHostQueueTests(_ t: T) throws {
       store.seed(project, [thread])
       store.flush()
       let bridge = "/tmp/walrus-queue-test-\(UUID()).sock"
-      @MainActor final class Seen {
-        var mirror: ThreadSession?
-        var returned: [ReturnedPrompt] = []
-        var confirmed: [String] = []
-      }
       /// A window whose process is `owner`, so killing that plays a crash. Without
       /// `receipts` it takes prompts back but never says it saved them, as a window does
       /// whose draft write failed, or that died just before it could.
-      @MainActor func attach(window: [String]? = nil, grace: TimeInterval = 60) throws -> (SessionHostClient, Seen, Process) {
+      @MainActor func attach(window: [String]? = nil, grace: TimeInterval = 60) throws -> (SessionHostClient, ReceiptWindow, Process) {
         let owner = Process()
         owner.executableURL = URL(fileURLWithPath: "/bin/sleep")
         owner.arguments = ["120"]
         try owner.run()
         let client = try SessionHostClient(helper: helper, store: store, handoffs: dir.appendingPathComponent("handoffs"),
           bridgePath: bridge, grace: grace, owner: owner.processIdentifier, windowFeatures: window)
-        let seen = Seen()
+        let seen = ReceiptWindow()
         client.sessionForDelivery = { [weak client] info in
           if let s = seen.mirror { return s }
           guard let client else { return nil }
