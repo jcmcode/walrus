@@ -23,46 +23,16 @@ extension Git {
         input: String(decoding: data, as: UTF8.self), cwd: path, timeout: 60, env: Shell.gitEnvironment()))
     }
 
-    /// The files whose bytes or permissions couldn't be put back.
-    func restore(at path: String, work: String) -> [String] {
+    /// The files whose private permissions couldn't be put back.
+    func restrict(at path: String) -> [String] {
       let base = canonicalPath(path)
-      let restricted = Set(restricted)
-      let files = restricted.union(raw.keys)
-      guard !files.isEmpty else { return [] }
-      // Process arguments can decompose accented names. Match Git's tree directly.
-      guard !work.isEmpty, work.allSatisfy(\.isHexDigit) else { return files.sorted() }
-      let tree = g(path, ["ls-tree", "-rz", work])
-      guard tree.ok else { return files.sorted() }
-      var blobs = [String: String]()
-      for entry in tree.stdout.split(separator: "\0") where entry.hasPrefix("100") {
-        let parts = entry.split(separator: "\t", maxSplits: 1)
-        guard parts.count == 2, let oid = parts[0].split(separator: " ").last else { continue }
-        // Two entries that look the same: neither can be told from the other.
-        if files.contains(String(parts[1])), blobs.updateValue(String(oid), forKey: String(parts[1])) != nil { blobs[String(parts[1])] = "" }
+      return restricted.filter { file in
+        let fd = open(base + "/" + file, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return true }
+        defer { close(fd) }
+        var info = stat()
+        return !(fstat(fd, &info) == 0 && info.st_mode & S_IFMT == S_IFREG && info.st_nlink == 1 && fchmod(fd, 0o600) == 0)
       }
-      return files.filter { !restore($0, id: blobs[$0], in: base, path: path) }.sorted()
-    }
-
-    private func restore(_ file: String, id: String?, in base: String, path: String) -> Bool {
-      let parts = file.split(separator: "/", omittingEmptySubsequences: false)
-      guard !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." || $0.lowercased() == ".git" }),
-        !file.contains("\0"), let id, !id.isEmpty, raw[file] == nil || raw[file] == id else { return false }
-      let fd = open(base + "/" + file, O_RDWR | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
-      guard fd >= 0 else { return false }
-      defer { close(fd) }
-      var info = stat()
-      guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { return false }
-      if restricted.contains(file), fchmod(fd, 0o600) != 0 { return false }
-      guard raw[file] != nil else { return true }
-      let blob = Shell.runBytes(["git", "cat-file", "blob", id], cwd: path, timeout: 120, env: Shell.gitEnvironment())
-      guard blob.result.ok else { return false }
-      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-      do {
-        if Int(info.st_size) == blob.stdout.count, try (handle.readToEnd() ?? Data()) == blob.stdout { return true }
-        try handle.truncate(atOffset: 0)
-        try handle.write(contentsOf: blob.stdout)
-        return true
-      } catch { return false }
     }
 
     /// Renames only. The files that couldn't be, or that aren't there under either name.
