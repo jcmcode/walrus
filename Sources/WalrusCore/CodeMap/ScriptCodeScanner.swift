@@ -1062,7 +1062,7 @@ struct ScriptCodeScanner: CodeScanner {
       if s.token(end).is(":") { return typeName((end + 1)..<|arrow).map { .typed($0, at: open) } }
       guard s.token(arrow + 1).is("{") else { return value(arrow + 1, depth: depth + 1) }
       // Its first `return` outside any other braces.
-      return s.firstReturn(from: arrow + 2, to: s.closing(arrow + 1) - 1).flatMap { value($0, depth: depth + 1) }
+      return s.firstReturn(from: arrow + 2, limit: min(s.closing(arrow + 1) - 1, arrow + 600)).flatMap { value($0, depth: depth + 1) }
     }
     guard let (chain, p) = expression(start, depth: depth) else { return nil }
     let t = s.token(p)

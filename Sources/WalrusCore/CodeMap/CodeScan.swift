@@ -387,9 +387,8 @@ struct ScanState {
     token(p).isOpen ? closing(p) : max(p + 1, closingAngle(p))
   }
 
-  func firstReturn(from start: Int, to end: Int) -> Int? {
+  func firstReturn(from start: Int, limit: Int) -> Int? {
     var p = start
-    let limit = min(end, start + 600)
     while p < limit, !token(p).isWord("return") { p = closing(p) }
     return p < limit ? p + 1 : nil
   }

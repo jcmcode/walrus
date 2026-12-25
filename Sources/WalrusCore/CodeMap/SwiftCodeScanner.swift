@@ -531,7 +531,7 @@ struct SwiftCodeScanner: CodeScanner {
     }
     if !s.token(p).isWord("return"), let found = value(p, depth: depth + 1, upTo: end) { return found }
     // Several statements: the first `return` that is the closure's own.
-    return s.firstReturn(from: p, to: end).flatMap { value($0, depth: depth + 1) }
+    return s.firstReturn(from: p, limit: min(end, p + 600)).flatMap { value($0, depth: depth + 1) }
   }
 
   /// `oldValue` and `newValue` are what the property is.

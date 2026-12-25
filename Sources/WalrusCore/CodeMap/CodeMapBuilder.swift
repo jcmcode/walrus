@@ -94,8 +94,10 @@ final class CodeMapBuilder {
     }
 
     for n in symbols.indices where isType(n) && symbols[n].word == "class" {
-      if firstInHierarchy(from: n, includingSelf: false, { symbols[$0].kind == .extension ? $0 : nil }) != nil {
-        fromSystem.insert(n)
+      var next = parents[n] ?? [], seen: Set<Int> = []
+      while let one = next.popLast(), seen.insert(one).inserted {
+        if symbols[one].kind == .extension { fromSystem.insert(n) }
+        next += parents[one] ?? []
       }
     }
 
