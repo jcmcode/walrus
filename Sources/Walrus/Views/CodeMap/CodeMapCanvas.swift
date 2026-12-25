@@ -1,14 +1,12 @@
 import SwiftUI
 import WalrusCore
 
-/// A scope drawn as boxes in columns, users on the left and what they use on the right. Only the
-/// strongest lines show until a box is pointed at or selected: every line at once is a tangle.
+/// Scope as boxes in columns (callers left, callees right); only main edges show until hover/selection.
 struct CodeMapCanvas: View {
   let model: CodeMapModel
-  /// Gives the map the keyboard, which the search field may have.
+  /// Reclaims keyboard focus from the search field.
   let takeKeys: () -> Void
 
-  /// The map goes on past the right edge.
   @State private var hasMore = false
 
   private static let boxHeight: CGFloat = 46
@@ -51,7 +49,7 @@ struct CodeMapCanvas: View {
 
   private func scaled(_ r: CGRect, _ by: CGFloat) -> CGRect { CGRect(x: r.minX * by, y: r.minY * by, width: r.width * by, height: r.height * by) }
 
-  /// The edge fades, and says what is past it, so lines don't seem to lead nowhere.
+  /// Right-edge fade and cue when more columns extend off-screen.
   private var more: some View {
     ZStack(alignment: .topTrailing) {
       LinearGradient(colors: [Theme.bg.opacity(0), Theme.bg], startPoint: .leading, endPoint: .trailing).frame(width: 56)
@@ -72,11 +70,10 @@ struct CodeMapCanvas: View {
 
   // MARK: Places
 
-  /// Follows the room there is, not the zoom: zooming in must not move the boxes about.
+  /// Sized to viewport width, not zoom, so zooming doesn't reflow boxes.
   private func widths(_ viewport: CGSize) -> CodeMapWidths {
     let w = CodeMapWidths(columns: columns, viewport: viewport.width)
-    // A scroll bar that is always there takes its strip from a narrow map, and the last column
-    // would lose its edge to it.
+    // Reserve legacy scrollbar width so it doesn't clip the last column of a narrow map.
     guard w.isNarrow, NSScroller.preferredScrollerStyle == .legacy, contentSize(w).height * w.fit > viewport.height else { return w }
     return CodeMapWidths(columns: columns, viewport: viewport.width - NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy))
   }
@@ -105,8 +102,7 @@ struct CodeMapCanvas: View {
       origin: CGPoint(x: x(n % apartColumns, w), y: mapHeight + 34 + CGFloat(n / apartColumns) * (Self.boxHeight + Self.rowGap)), size: size)
   }
 
-  /// For checks: a box in the scroll view's content, which is centered when it is smaller than
-  /// the view.
+  /// Box frame in scroll content coordinates (centered when smaller than viewport); used by tests.
   func rect(_ node: Int, in viewport: CGSize) -> CGRect {
     let w = widths(viewport), size = contentSize(w), scale = model.zoom ?? w.fit
     return scaled(frame(node, w), scale)
@@ -141,8 +137,8 @@ struct CodeMapCanvas: View {
         .frame(width: place.width, height: place.height)
         .contentShape(Rectangle())
         .onHover { inside in if inside { model.hovered = node.id } else if model.hovered == node.id { model.hovered = nil } }
-        // Both end on the second click, and by then the first may have changed the screen: this
-        // box's number would then select another one there.
+        // Double-click also fires the single-tap gesture after navigation; guard against
+        // selecting a node ID in the new scope.
         .gesture(TapGesture(count: 2).onEnded { open(node) })
         .simultaneousGesture(
           TapGesture().onEnded {
@@ -193,7 +189,7 @@ struct CodeMapCanvas: View {
         for edge in edges {
           let touches = lit != nil && (edge.from == lit || edge.to == lit)
           guard touches == (pass == 1) else { continue }
-          // Unlit: only what gives the shape. A member's line says nothing on its own.
+          // When unlit, draw only main non-member edges.
           if !touches, !edge.isMain || edge.links.isEmpty { continue }
           let width = edge.links.isEmpty ? 1 : 1 + 3 * log(Double(edge.weight) + 1) / log(strongest + 2)
           let color = !touches ? Theme.borderStrong.opacity(lit == nil ? 1 : 0.35) : edge.from == lit ? Theme.blue : Theme.green
@@ -214,8 +210,7 @@ struct CodeMapCanvas: View {
     .accessibilityHidden(true)
   }
 
-  /// From the user's edge to the used one's. Against the grain (they use each other) it leaves
-  /// and arrives on the sides that face, and within a column it bows out to the right.
+  /// Cubic edge from caller to callee; reverse edges use facing sides, same-column edges bow right.
   private func curve(_ edge: CodeMapScope.Edge, _ w: CodeMapWidths) -> (Path, tip: CGPoint, back: Bool) {
     let a = frame(edge.from, w), b = frame(edge.to, w)
     var path = Path()
@@ -236,12 +231,11 @@ struct CodeMapCanvas: View {
   }
 }
 
-/// One box: a folder, a file, a type or a function.
 struct CodeMapBox: View {
   let node: CodeMapScope.Node
   let selected: Bool
   let dimmed: Bool
-  /// Little room: a file goes without its extension, which the icon and the tooltip make up for.
+  /// Drops file extensions when space is tight.
   var narrow = false
   @State private var hover = false
 
@@ -265,7 +259,7 @@ struct CodeMapBox: View {
         selected ? Theme.accent : Theme.border, style: StrokeStyle(lineWidth: selected ? 1.5 : 1, dash: outside && !selected ? [4, 3] : []))
     }
     .opacity(dimmed ? 0.3 : 1)
-    // Opaque under it all, dimmed or not, so no line runs through the names.
+    // Opaque backing so edges don't show through dimmed boxes.
     .background(Theme.bg, in: shape)
     .onHover { hover = $0 }
     .help(help)
@@ -275,7 +269,7 @@ struct CodeMapBox: View {
     narrow && node.kind == .file && node.word == "file" ? (node.title as NSString).deletingPathExtension : node.title
   }
 
-  /// Where it is, whole, rather than the end of that and how big it is.
+  /// Drops the size suffix first when narrow so the path stays readable.
   @ViewBuilder private var subtitle: some View {
     if narrow, let dot = node.subtitle.range(of: " · ") {
       ViewThatFits(in: .horizontal) {
@@ -283,7 +277,7 @@ struct CodeMapBox: View {
         Text(node.subtitle[..<dot.lowerBound]).truncationMode(.middle)
       }
     } else {
-      // A place is told by its end, a list of names by its start.
+      // Paths truncate at head; name lists at tail.
       Text(node.subtitle).truncationMode(node.word == "together" ? .tail : .head)
     }
   }
@@ -297,7 +291,6 @@ struct CodeMapBox: View {
   }
 }
 
-/// A kind of box or name.
 struct CodeMapIcon: View {
   let kind: CodeSymbolKind?
   var word = ""

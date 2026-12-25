@@ -1,16 +1,16 @@
 import Foundation
 
 extension Git {
-  /// Data Git's checkout step cannot recover from a tree alone. Paths are repository
-  /// input, including when the notes were written by another version of Walrus.
+  /// What Git's checkout cannot recover from a tree alone. Paths are untrusted repository input,
+  /// even in notes from another Walrus version.
   struct WorktreeExtras: Codable, Equatable {
     var raw: [String: String] = [:]
     var restricted: [String] = []
     var retainsHistory = false
-    /// The saved tree has every file's own bytes. Notes from an older build may have what Git
-    /// would commit instead.
+    /// The saved tree has every file's own bytes. Older notes may have what Git would commit
+    /// instead.
     var exact: Bool?
-    /// How a name was written on a disk that ignores case, where Git has it another way.
+    /// The disk's spelling of names Git has in another case.
     var spellings: [String: String]?
     var empty: Bool { raw.isEmpty && restricted.isEmpty && !retainsHistory && exact != true && spellings == nil }
 
@@ -23,7 +23,7 @@ extension Git {
         input: String(decoding: data, as: UTF8.self), cwd: path, timeout: 60, env: Shell.gitEnvironment()))
     }
 
-    /// The files whose private permissions couldn't be put back.
+    /// Returns the files whose private permissions couldn't be put back.
     func restrict(at path: String) -> [String] {
       let base = canonicalPath(path)
       return restricted.filter { file in
@@ -35,7 +35,7 @@ extension Git {
       }
     }
 
-    /// Renames only. The files that couldn't be, or that aren't there under either name.
+    /// Renames only. Returns the files that couldn't be, or that aren't there under either name.
     func respell(at path: String) -> [String] {
       let base = canonicalPath(path)
       return (spellings ?? [:]).sorted { $0.key < $1.key }.filter { name, wanted in
@@ -53,8 +53,8 @@ extension Git {
     }
   }
 
-  /// Exclude only history reachable outside this registration. Running --reflog
-  /// in the linked checkout itself would let its own HEAD log vouch for its safety.
+  /// Exclude only history reachable outside this registration. --reflog in the linked checkout
+  /// itself would let its own HEAD log vouch for its safety.
   static func privateCommits(_ path: String, main: String, head: String) throws(GitError) -> [String] {
     let log = try checked(g(path, ["--no-optional-locks", "reflog", "show", "--format=%H", "HEAD"]))
     let refs = try checked(g(path, ["for-each-ref", "--format=%(objectname)", "refs/worktree/"]))
@@ -70,8 +70,8 @@ extension Git {
     return tips
   }
 
-  /// A named removal can save edits, but the same physical and Git checks
-  /// must succeed before offering it. Never ask Git to run in a parked folder.
+  /// The same physical and Git checks a named removal runs. Never ask Git to run in a parked
+  /// folder.
   package static func previewWorktreeRemoval(_ path: String) -> Result<String?, GitError> {
     do throws(GitError) {
       guard !removalPending(path), let main = mainWorktreePath(path),
@@ -100,7 +100,7 @@ extension Git {
          inventory: RemovalInventory, lockedIndex: String? = nil) throws(GitError) {
       let tree = try checked(g(path, ["rev-parse", "--verify", "\(head)^{tree}"]))
       if let lockedIndex {
-        // Git must not write to the locked real index during the post-rename check.
+        // Git must not write to the locked real index.
         let copy = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-index-\(UUID())")
         defer { try? FileManager.default.removeItem(at: copy) }
         do { try FileManager.default.copyItem(atPath: lockedIndex, toPath: copy.path) }

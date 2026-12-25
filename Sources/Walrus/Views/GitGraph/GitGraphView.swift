@@ -11,12 +11,11 @@ final class GitGraphModel {
   let cwd: String
   var graph: GitGraphData?
   var loading = false
-  /// Every folder of the repository, read with the graph: what can be done with a branch
-  /// depends on where it is open.
+  /// Loaded with the graph because available branch actions depend on open worktrees.
   var worktrees: [GitWorktree] = []
   var unfinished: GitUnfinishedOperation?
   var selectedHash: String?
-  /// The branch picked by name, for a commit that several point at.
+  /// Disambiguates when multiple branches point at the selected commit.
   var selectedBranchID: String?
   var detailCache: [String: GitCommitDetail] = [:]
   var loadingDetailHash: String?
@@ -26,17 +25,17 @@ final class GitGraphModel {
   private(set) var scope = GitGraphScope.all
   var copiedCommandID: String?
   var copiedHash = false
-  /// Bumped after each initial/manual load so the view scrolls HEAD into view and grabs focus.
+  /// Bumped on full load to scroll HEAD into view and focus the list.
   var initialScrollToken = 0
-  /// Bumped when a quiet reload selected what an operation made, which may be out of view.
+  /// Bumped when a quiet reload selects an operation's target commit.
   var revealToken = 0
-  /// The folder is gone (its worktree was removed), so there is nothing here to go back to.
+  /// Set when `cwd` no longer exists (e.g. removed worktree).
   var folderGone = false
   let isStaticPreview: Bool
 
-  /// Whether a chat owns the folder, which then has to stay on its branch. Read after each load.
+  /// Whether a chat pins this folder to its branch; re-read on each load.
   @ObservationIgnored var keepsBranch: () -> Bool = { false }
-  /// Selected once a load that shows it is done; until then the old graph is on screen.
+  /// Target commit to select once the in-flight load finishes.
   @ObservationIgnored private var pendingSelection: String?
   @ObservationIgnored private var loadTask: Task<Void, Never>?
   @ObservationIgnored private var detailTask: Task<Void, Never>?
@@ -48,7 +47,7 @@ final class GitGraphModel {
     self.isStaticPreview = false
   }
 
-  /// Snapshot / preview initializer with pre-populated graph and details (no shell calls).
+  /// Static preview initializer (no shell calls).
   init(
     cwd: String,
     previewGraph: GitGraphData?,
@@ -103,13 +102,11 @@ final class GitGraphModel {
     copyHashTask?.cancel()
   }
 
-  /// The branches whose latest commit is the selected one, local ones first.
   var selectedBranches: [GitBranchSummary] {
     guard let graph, let hash = selectedNode?.commit.hash else { return [] }
     return graph.branches.filter { $0.tipHash == hash && (showRemotes || !$0.isRemote) }
   }
 
-  /// Reload with other branches, landing on the scoped branch's latest commit.
   func show(_ scope: GitGraphScope) {
     guard !isStaticPreview else { return }
     self.scope = scope
@@ -125,15 +122,14 @@ final class GitGraphModel {
 
   func toggleRemotes() {
     showRemotes.toggle()
-    // The graph was drawn from remote branches too, so hiding only their names isn't enough.
+    // Remote branches affect layout lanes, so reload rather than just hiding labels.
     refresh()
   }
 
-  /// A `quiet` reload (after an operation, or on coming back to the app) keeps the scroll
-  /// position, the keyboard and the selection, unless `select` names a commit to go to.
+  /// `quiet` preserves scroll, focus, and selection unless `select` names a commit.
   func refresh(quiet: Bool = false, select wanted: String? = nil) {
     guard !isStaticPreview else { return }
-    // One operation can ask twice, and the second load cancels the first.
+    // Preserve `wanted` across back-to-back reloads where the second cancels the first.
     if let wanted { pendingSelection = wanted }
     let quiet = quiet && graph != nil
     loadTask?.cancel()
@@ -178,14 +174,12 @@ final class GitGraphModel {
           self.selectedHash = data.headHash ?? data.nodes.first?.commit.hash
         }
         guard let selected = self.selectedHash else { return }
-        // What a commit changed is fixed, but the branches that hold it aren't. Its details
-        // stay on show until the new ones arrive.
+        // Keep the selected commit's details visible while refreshing its containing branches.
         if !same { self.detailCache = self.detailCache.filter { $0.key == selected } }
         self.loadDetailIfNeeded(for: selected, immediate: true, again: !same)
         return
       }
       if let wanted, known(wanted) { self.selectedHash = wanted }
-      // Preserve selection if it still exists, otherwise focus HEAD (or newest commit).
       if let cur = self.selectedHash, known(cur) {
         self.loadDetailIfNeeded(for: cur, immediate: true)
       } else {
@@ -208,21 +202,11 @@ final class GitGraphModel {
   }
 
   func moveSelection(by delta: Int) -> String? {
-    let list = visibleNodes
-    guard !list.isEmpty else { return nil }
-    let nextIndex: Int
-    if let curIndex = list.firstIndex(where: { $0.commit.hash == selectedHash }) {
-      nextIndex = min(max(curIndex + delta, 0), list.count - 1)
-    } else {
-      // Previous selection is filtered out — land cleanly on the first (or last) match.
-      nextIndex = delta >= 0 ? 0 : list.count - 1
-    }
-    let target = list[nextIndex].commit.hash
+    guard let target = visibleNodes.steppedID(from: selectedHash, by: delta) else { return nil }
     select(target)
     return target
   }
 
-  /// The next commit of the same branch line, past everything drawn between them.
   func moveAlongLine(newer: Bool) -> String? {
     guard let graph, let node = selectedNode,
       let next = graph.neighborOnLine(of: node, newer: newer)?.commit.hash else { return nil }
@@ -237,7 +221,7 @@ final class GitGraphModel {
     let dir = cwd
     detailTask = Task {
       if !immediate {
-        // Brief debounce prevents spawning git subprocesses on every repeat tick when holding ↑/↓.
+        // Debounce key-repeat ↑/↓ to avoid spawning git per tick.
         try? await Task.sleep(nanoseconds: 100_000_000)
         guard !Task.isCancelled else { return }
       }
@@ -275,26 +259,23 @@ final class GitGraphModel {
 
 // MARK: - Main Screen
 
-/// The repository's branches and commits as a graph: `main` as a straight line, other branches
-/// beside it, and a panel with what the selected commit did and what can be done with it. Every
-/// change goes to `GitOperationSheet` first; nothing here runs git by itself.
+/// Branch and commit graph. All mutations route through `GitOperationSheet`.
 struct GitGraphView: View {
   @Environment(AppModel.self) private var appModel
   let project: Project
   let cwd: String
   @State private var model: GitGraphModel
   @State private var tab = GitGraphInspectorTab.commit
-  /// Kept here so the chosen group survives moving to another commit.
+  /// Persists across commit selection changes.
   @State private var commandCategory: GitCommandSuggestion.Category?
   @State private var keyShown = false
   @State private var switching = false
-  /// The outcome whose commit was already selected, so later reloads leave the selection alone.
+  /// Tracks the last applied outcome so subsequent reloads don't hijack selection.
   @State private var shownOutcome: UUID?
-  /// Chats that work in this folder, for an unfinished merge or rebase.
   @State private var helpers: [ThreadInfo] = []
   @FocusState private var listFocused: Bool
 
-  /// Below this the panel goes under the graph: side by side, neither would be readable.
+  /// Width threshold below which the inspector stacks underneath.
   private static let stackedBelow: CGFloat = 640
   private static let quickBranches = 6
 
@@ -304,7 +285,7 @@ struct GitGraphView: View {
     _model = State(initialValue: GitGraphModel(cwd: cwd))
   }
 
-  /// Snapshot / preview initializer with pre-populated graph state. A nil graph is still loading.
+  /// Static preview initializer; `nil` graph renders the loading state.
   init(
     project: Project,
     cwd: String,
@@ -347,7 +328,7 @@ struct GitGraphView: View {
     }
     .themedSurface(.content)
     .onAppear {
-      // Already seen, or done before this graph opened: it doesn't move the selection.
+      // Ignore pre-existing outcomes so opening the graph doesn't move selection.
       shownOutcome = appModel.gitOperationOutcome?.id
       model.keepsBranch = { [cwd, weak appModel] in
         appModel.map { $0.worktreeOwnerBlocker(cwd, users: $0.checkoutUsers(cwd)) != nil } ?? false
@@ -362,7 +343,7 @@ struct GitGraphView: View {
     .onKeyPress(.escape) { escape(refocusList: true) }
     .onChange(of: appModel.gitRevision) { reload() }
     .onChange(of: appModel.switchedCheckout?.revision) { reload() }
-    // Commits and branches change in terminals and other apps. Coming back is when it matters.
+    // Refresh on app activation to pick up external git changes.
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in reload() }
     .onChange(of: model.unfinished, initial: true) {
       let root = model.graph?.repoRoot ?? cwd
@@ -383,30 +364,12 @@ struct GitGraphView: View {
     model.refresh(quiet: true, select: fresh ? outcome?.result.commit : nil)
   }
 
-  /// What a button or a menu item asks for. Only going to another folder happens at once.
   private func perform(_ action: GitGraphAction) {
-    switch action.kind {
-    case .review(let operation):
-      appModel.reviewGitOperation(operation, project: project.id, cwd: cwd)
-    case .goTo(let path):
-      go(to: path)
-    case .removeWorktree(let path):
-      // A chat's own worktree is taken down with the chat's settings and recovery in mind, by
-      // the same dialog the sidebar uses.
-      let owner = appModel.threads.first {
-        $0.isWorktree && Git.canonicalPath($0.effectiveWorktreePath) == Git.canonicalPath(path)
-          && appModel.worktreeRelease(for: $0) != nil
-      }
-      if let owner {
-        appModel.worktreeRemovalRequest = owner.id
-      } else {
-        appModel.reviewGitOperation(.removeWorktree(path: path), project: project.id, cwd: cwd)
-      }
-    }
+    appModel.performGitGraphAction(action, project: project, cwd: cwd)
   }
 
   private func go(to path: String) {
-    // Keep the project's spelling of its folder (/tmp and /private/tmp are the same one).
+    // Keep project.path's spelling when paths only differ by symlink.
     let isProject = Git.canonicalPath(project.path) == Git.canonicalPath(path)
     appModel.openGitGraph(project, cwd: isProject ? project.path : path)
   }
@@ -455,7 +418,7 @@ struct GitGraphView: View {
           notice("Detached HEAD", help: "Commit \(String((g.headHash ?? "HEAD").prefix(7))) is checked out, not a branch")
         }
         if g.workingTreeDirty > 0 {
-          // The chat in front can be on another machine; this is the checkout here.
+          // Active chat may be remote; only link to Changes when the local inspector is available.
           let opens = appModel.offersInspector
           Button { appModel.openChanges() } label: {
             notice("\(g.workingTreeDirty) uncommitted",
@@ -489,7 +452,6 @@ struct GitGraphView: View {
     .frame(height: 42)
   }
 
-  /// The folder and its branch, and the way to another of either.
   private var folderButton: some View {
     let graph = model.graph
     let branch = graph?.currentBranch
@@ -497,7 +459,7 @@ struct GitGraphView: View {
     return Button { switching = true } label: {
       HStack(spacing: 5) {
         Image(systemName: isWorktreeCheckout ? "square.stack.3d.up" : "arrow.triangle.branch").font(.system(size: 10))
-        // A worktree is usually named after its branch; saying both would only push things out.
+        // Omit folder name when it duplicates the branch name.
         if isWorktreeCheckout, branch.map({ !Self.names($0, folder) }) ?? true {
           Text(folder).font(Theme.ui(12)).truncationMode(.middle)
         }
@@ -549,11 +511,12 @@ struct GitGraphView: View {
       case .loaded:
         loadedBody(graph)
       case .notARepo:
-        emptyState(
+        GitScreenMessage(
           symbol: "questionmark.folder",
           title: "Not a Git repository",
-          message: "Create a repository here to start recording commits and branches.",
-          suggestions: [
+          message: "Create a repository here to start recording commits and branches."
+        ) {
+          commands([
             GitCommandSuggestion(
               category: .navigate,
               title: "Create a repository",
@@ -568,15 +531,16 @@ struct GitGraphView: View {
               explanation: "Shows whether this folder is inside a Git repository.",
               isReadOnly: true
             ),
-          ]
-        )
+          ])
+        }
       case .emptyRepo:
         let branch = graph.currentBranch ?? "main"
-        emptyState(
+        GitScreenMessage(
           symbol: "tray",
           title: "No commits yet",
-          message: "The graph starts with your first commit on `\(branch)`.",
-          suggestions: [
+          message: "The graph starts with your first commit on `\(branch)`."
+        ) {
+          commands([
             GitCommandSuggestion(
               category: .inspect,
               title: "See what would be committed",
@@ -591,16 +555,16 @@ struct GitGraphView: View {
               explanation: "Records every file here as the first commit on `\(branch)`.",
               isReadOnly: false
             ),
-          ]
-        )
+          ])
+        }
       case .error(let msg):
-        emptyState(
+        GitScreenMessage(
           symbol: "exclamationmark.triangle",
           title: "Couldn't read Git history",
-          message: msg,
-          suggestions: [],
-          showRetry: true
-        )
+          message: msg
+        ) {
+          GitScreenButton(title: "Try Again", symbol: "arrow.clockwise") { model.refresh() }
+        }
       }
     } else {
       GitScreenMessage(symbol: nil, title: "Loading commits…")
@@ -655,7 +619,6 @@ struct GitGraphView: View {
   // MARK: Branches
 
   private func branchBar(_ graph: GitGraphData, scrollProxy: ScrollViewProxy) -> some View {
-    // A few to click on. The rest are in the list, where they can be searched.
     let shownBranches = graph.branches.filter { model.showRemotes || !$0.isRemote }.prefix(Self.quickBranches)
     let selectedHash = model.selectedNode?.commit.hash
     return HStack(spacing: 6) {
@@ -684,7 +647,6 @@ struct GitGraphView: View {
           }
         }
       }
-      // More of them continue past the edge.
       .mask {
         HStack(spacing: 0) {
           Color.black
@@ -740,14 +702,8 @@ struct GitGraphView: View {
 
       ScrollView {
         if rows.isEmpty {
-          VStack(spacing: 12) {
-            Text("No commits match “\(model.query)”")
-              .font(Theme.ui(13, .medium)).foregroundStyle(Theme.textDim)
-              .multilineTextAlignment(.center)
-            GitScreenButton(title: "Clear Filter", action: clearFilter)
-          }
-          .frame(maxWidth: .infinity)
-          .padding(.horizontal, 20).padding(.top, 72)
+          noFilterMatches("No commits match “\(model.query)”", clear: clearFilter)
+            .padding(.top, 72)
         } else if filtering {
           VStack(spacing: 0) {
             ForEach(rows) { row($0, graph, selected: activeSelectedHash, railWidth: 28, inlineDot: true) }
@@ -880,7 +836,7 @@ struct GitGraphView: View {
     }
   }
 
-  /// Types the command in a new terminal here, which is behind the graph. The user runs it.
+  /// Closes the graph and types the command in a terminal without running it.
   private func openTerminal(_ suggestion: GitCommandSuggestion) {
     appModel.closeGitGraph()
     appModel.openTerminal(in: cwd, typing: suggestion.command)
@@ -888,35 +844,21 @@ struct GitGraphView: View {
 
   // MARK: Empty / Error State
 
-  private func emptyState(
-    symbol: String,
-    title: String,
-    message: String,
-    suggestions: [GitCommandSuggestion],
-    showRetry: Bool = false
-  ) -> some View {
-    GitScreenMessage(symbol: symbol, title: title, message: message) {
-      if showRetry {
-        GitScreenButton(title: "Try Again", symbol: "arrow.clockwise") { model.refresh() }
-      }
-      if !suggestions.isEmpty {
-        VStack(alignment: .leading, spacing: 14) {
-          ForEach(suggestions) { s in
-            GitCommandRow(suggestion: s, copied: model.copiedCommandID == s.id, onOpenTerminal: { openTerminal(s) }) {
-              model.copyCommand(s)
-            }
-          }
+  private func commands(_ suggestions: [GitCommandSuggestion]) -> some View {
+    VStack(alignment: .leading, spacing: 14) {
+      ForEach(suggestions) { s in
+        GitCommandRow(suggestion: s, copied: model.copiedCommandID == s.id, onOpenTerminal: { openTerminal(s) }) {
+          model.copyCommand(s)
         }
-        .frame(maxWidth: 420)
-        .padding(.top, 8)
       }
     }
+    .frame(maxWidth: 420)
+    .padding(.top, 8)
   }
 }
 
 // MARK: - Branch Button
 
-/// One branch in the bar over the graph; a click goes to its latest commit.
 private struct GitBranchButton: View {
   let branch: GitBranchSummary
   let main: String?
@@ -964,8 +906,7 @@ private struct GitBranchButton: View {
 
 // MARK: - Commit Graph Row
 
-/// The message leads and always starts at the same edge; branch names sit under it with the
-/// author, so a long one never pushes the message aside.
+/// Keeps subjects aligned on line 1; refs and author sit below so long refs never shift subjects.
 private struct GitGraphRow: View {
   let node: GitGraphNode
   let isSelected: Bool
@@ -1006,7 +947,6 @@ private struct GitGraphRow: View {
         }
         HStack(spacing: 7) {
           if labels.count > 1 {
-            // As many names as fit whole; the rest are counted.
             ViewThatFits(in: .horizontal) {
               if labels.count > 2 { names(labels, showing: 3, laneColor) }
               names(labels, showing: 2, laneColor)
@@ -1066,8 +1006,7 @@ private struct GitGraphRow: View {
   }
 }
 
-/// A branch, tag or HEAD on a commit. A remote branch at the same commit as the local branch
-/// of that name is told by a cloud on the local one instead of repeating the name.
+/// Folds remote refs matching a local branch at the same commit into a cloud badge.
 struct GitRefLabel: Identifiable {
   let ref: GitRef
   var remotes: [String] = []
@@ -1084,7 +1023,7 @@ struct GitRefLabel: Identifiable {
       folded.formUnion(same)
       out.append(GitRefLabel(ref: ref, remotes: same))
     }
-    // Local branches first, then remote-only ones, then tags: the order people look for them.
+    // Order: local branches, remote-only branches, tags.
     let tags = out.filter { $0.ref.kind == .tag }
     return out.filter { $0.ref.kind != .tag }
       + remotes.filter { !folded.contains($0.name) }.map { GitRefLabel(ref: $0) } + tags
@@ -1102,27 +1041,31 @@ struct GitRefLabel: Identifiable {
   }
 }
 
-private struct GitRefLabelView: View {
+/// `compact` uses narrower sizing for Source Control.
+struct GitRefLabelView: View {
   let label: GitRefLabel
   let laneColor: Color
+  var compact = false
 
   var body: some View {
     let ref = label.ref
     let here = ref.isCurrent || ref.kind == .head
-    let branch = here || ref.kind == .local
-    let tint = ref.kind == .head ? Theme.amber : laneColor
-    HStack(spacing: 4) {
+    let branch = compact || here || ref.kind == .local
+    let tint = ref.kind == .head ? Theme.amber : ref.kind == .tag && compact ? Theme.textMuted : laneColor
+    let iconSize: CGFloat = compact ? 8 : 9
+    HStack(spacing: compact ? 3 : 4) {
       if here { icon("checkmark", 8, .bold) }
-      if ref.kind == .remote { icon("cloud", 9) }
-      if ref.kind == .tag { icon("tag", 9) }
-      Text(ref.name.middleTruncated(to: 28)).font(Theme.mono(10.5, here ? .semibold : .medium))
-      if !label.remotes.isEmpty { icon("cloud", 9).opacity(0.75) }
+      if ref.kind == .remote { icon("cloud", iconSize) }
+      if ref.kind == .tag { icon("tag", iconSize) }
+      Text(ref.name.middleTruncated(to: compact ? 14 : 28))
+        .font(Theme.mono(compact ? 10 : 10.5, here ? .semibold : .medium))
+      if !label.remotes.isEmpty { icon("cloud", iconSize).opacity(0.75) }
     }
     .foregroundStyle(here ? tint.contrastingInk : branch ? tint : Theme.textMuted)
     .lineLimit(1).truncationMode(.middle)
-    .padding(.horizontal, branch ? 5 : 0).frame(height: 16)
+    .padding(.horizontal, branch ? 5 : 0).frame(height: compact ? 15 : 16)
     .background(
-      here ? tint : branch ? tint.opacity(0.13) : .clear,
+      here ? tint : branch ? tint.opacity(compact ? 0.14 : 0.13) : .clear,
       in: RoundedRectangle(cornerRadius: Theme.corner(4)))
     .layoutPriority(1)
     .help(label.help)

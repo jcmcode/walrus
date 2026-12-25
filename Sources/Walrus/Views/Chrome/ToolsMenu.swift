@@ -1,8 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// The top bar's Tools button: everything that isn't about the open chat, named and explained,
-/// instead of a row of icons to memorize. The same commands stay in the menu bar and ⌘K.
+/// Top-bar popover for workspace-level tools not tied to the open chat.
 struct ToolsButton: View {
   @Environment(AppModel.self) private var model
   @State private var open = false

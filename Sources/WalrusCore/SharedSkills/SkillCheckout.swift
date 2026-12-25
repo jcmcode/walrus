@@ -6,7 +6,7 @@ struct SkillCopy: Codable, Equatable {
   let name: String
   var common: String?
   var prefix: String?
-  /// The checkout folder itself. When it moves, this is how its copies are known again.
+  /// The checkout folder itself: how its copies are recognized after it moves.
   var root: SkillStamp?
   var copy: SkillStamp?
   var link: SkillStamp?
@@ -19,7 +19,7 @@ struct SkillCopy: Codable, Equatable {
   var linkStage: LinkStage?
   var stageParent: String?
   var removing: Bool?
-  /// Leave a durable reminder until the shared rules have been reconciled.
+  /// A durable reminder until the shared rules have been reconciled.
   var withdrawn: Bool?
   var retired: [RetiredSkill]?
   var output: [String]?
@@ -82,8 +82,8 @@ struct SkillCheckout {
     return n == item.target.utf8.count && bytes.prefix(n).elementsEqual(item.target.utf8)
   }
 
-  /// Only this exact shared layout is allowed. All access still goes through
-  /// the pinned .agents descriptors, never through the checkout link.
+  /// Only this exact shared layout is allowed. Access still goes through the pinned .agents
+  /// descriptors, never the checkout link.
   func shared() throws -> Bool {
     guard try root.info(".claude") != nil, let provider = try? SkillFolder(".claude", in: root.fd),
       try provider.info(".git") == nil, let entry = try provider.info("skills"), entry.st_mode & S_IFMT == S_IFLNK
@@ -118,9 +118,9 @@ struct SkillCheckout {
     return paths
   }
 
-  /// Whether Walrus placed what is at this path (`SkillOwnership`). Nothing there counts too.
-  /// `previous` has the records of this skill elsewhere, in case the whole checkout moved.
-  /// Throws when the disk can't be confirmed. That is no user's folder to make way for either.
+  /// Whether Walrus placed what is at this path (`SkillOwnership`); nothing there counts too.
+  /// `previous` has this skill's records elsewhere, in case the whole checkout moved. Throws when
+  /// the disk can't be confirmed: that is no user's folder to make way for either.
   func recognize(_ item: inout SkillCopy, previous: [SkillCopy] = []) throws -> Bool {
     let name = item.name
     if let agents = try parent(".agents", create: false), let current = try agents.info(name) {
@@ -134,7 +134,7 @@ struct SkillCheckout {
     }
     if try !shared(), let claude = try? parent(".claude", create: false), let link = try claude.info(name) {
       // A link with Walrus's exact target belongs to the copy, whoever made it. Without a folder
-      // there it leads nowhere, so it is no skill of the user's either.
+      // there it leads nowhere, so it is no skill of the user's.
       var candidate = item
       candidate.link = SkillStamp(link, hash: item.target)
       guard try matchesLink(candidate, claude) else { return false }
@@ -143,8 +143,8 @@ struct SkillCheckout {
     return true
   }
 
-  /// Said on top of "An existing skill takes precedence", because the folder may be a copy of
-  /// Walrus's that a stash or a backup brought back, or whose record was lost.
+  /// Added to "An existing skill takes precedence": the folder may be a Walrus copy that a stash or
+  /// backup brought back, or whose record was lost.
   func resembles(_ name: String, original: SkillFiles?, previous: [SkillCopy]) -> Bool {
     guard let agents = try? parent(".agents", create: false), let folder = try? SkillFolder(name, in: agents.fd) else { return false }
     var stamps = previous.compactMap(\.copy)
@@ -169,8 +169,8 @@ struct SkillCheckout {
     return parent
   }
 
-  /// The exchange is the publication point. Decide which generation is live
-  /// by identity, then queue the old files for separately resumable cleanup.
+  /// The exchange is the publication point. Decide which generation is live by identity, then queue
+  /// the old files for separately resumable cleanup.
   private func recover(_ item: inout SkillCopy, agents: SkillFolder?) throws {
     guard let id = item.staging else { return }
     let parent = item.stageParent ?? git?.common ?? path
@@ -235,8 +235,8 @@ struct SkillCheckout {
     if tracked && git?.tracksCopy(name) == true {
       item.copy = nil
     } else if let current, let stamp = item.copy, stamp.owns(current), let agents {
-      // Old receipts only had a whole-directory digest. When the original
-      // still matches, it supplies the placed paths even after a script ran.
+      // Old receipts only had a whole-directory digest. When the original still matches, it
+      // supplies the placed paths even after a script ran.
       let baseline: SkillStamp
       if stamp.files == nil, let desired, desired.hash == stamp.hash {
         baseline = SkillStamp(current, hash: stamp.hash, files: desired.manifest)
@@ -290,8 +290,8 @@ struct SkillCheckout {
         || git.shows(targets) != false {
         do { try git.checkIgnored(name, files: desired, shared: shared) }
         catch let shown as SkillShown {
-          // Edits were returned above, so what is still here is unchanged. Take it back before
-          // someone stages it. Its script output goes to the saved files.
+          // Edits were returned above, so this is unchanged: take it back before someone stages it.
+          // Its script output goes to the saved files.
           if item.copy != nil || item.link != nil {
             _ = try reconcile(&item, desired: nil, store: store, restoring: [], save: save)
           }
@@ -374,7 +374,7 @@ struct SkillCheckout {
     }
 
     let live = agents.flatMap { try? SkillFolder(name, in: $0.fd) }
-    // Old generations sit beside the skills folder, under an ignore rule of their own.
+    // Old generations sit beside the skills folder, under their own ignore rule.
     let exposed = item.retired?.contains { old in
       guard old.parent.hasPrefix(path + "/.agents/.walrus-") else { return false }
       let relative = String(old.path.dropFirst(path.count + 1))
@@ -388,8 +388,8 @@ struct SkillCheckout {
         remaining.append(old)
         continue
       }
-      // The disk is known and this isn't the folder Walrus put aside, as after a stash. It is no
-      // copy to clean up any more, and the Skills list shows the folder.
+      // The disk is known and this isn't the folder Walrus put aside, as after a stash: no longer a
+      // copy to clean up. The Skills list shows the folder.
       if old.parent.hasPrefix(path + "/.agents/.walrus-"), let info = try? SkillFolder(old.parent).info(old.name),
         old.stamp.match(info) == .other { continue }
       do {
@@ -398,8 +398,8 @@ struct SkillCheckout {
           current = try? SkillFolder(last.path)
         }
         if try !old.clean(live: current) {
-          // Offload any files unique to a retired generation before the
-          // checkout can be discarded. Journal the destination first.
+          // Offload files unique to a retired generation before the checkout can be discarded.
+          // Journal the destination first.
           if old.parent.hasPrefix(path + "/.agents/.walrus-") {
             let destination = try staging(store.directory)
             let saved = destination + "/" + old.name

@@ -1,17 +1,17 @@
 import Foundation
 
-/// Host interface connecting `SubagentCoordinator` to `AppModel` (or a test harness).
+/// Implemented by `AppModel` and test harnesses.
 @MainActor
 public protocol SubagentHost: AnyObject {
   var config: WalrusConfig { get }
   func threadInfo(for id: UUID) -> ThreadInfo?
   func childThreads(of parentID: UUID) -> [ThreadInfo]
   func allThreads() -> [ThreadInfo]
-  /// Project folders: like a thread's cwd, a checkout opened as a project must survive.
+  /// Like a thread's cwd, a checkout opened as a project must survive.
   func projectPaths() -> [String]
   func unsavedWorktreeMessage(_ path: String) -> String?
   func subagentProjects() -> [Project]
-  /// Publish the anchor and the device path together so a session can never start in the copy.
+  /// Publish the anchor and the device path together, so a session can never start in the copy.
   func storeRemoteSubagent(_ thread: ThreadInfo) throws
   func createSubagentThread(
     parent: ThreadInfo, agent: String, title: String, role: String?, cwd: String,
@@ -21,11 +21,10 @@ public protocol SubagentHost: AnyObject {
   ) -> ThreadInfo
   func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession
   func existingSession(_ id: UUID) -> ThreadSession?
-  /// The project's new-worktree setup and the checkout it copies from, when it has one.
+  /// With the checkout it copies from.
   func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)?
-  /// Surface a subagent's worktree setup failure or fork-PR skip to the user.
   func reportWorktreeSetup(_ notice: WorktreeSetupNotice)
-  /// `finish_agent_worktree remove` took a subagent's checkout away; the thread stays.
+  /// The checkout is gone; the thread stays.
   func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice)
 }
 
@@ -40,21 +39,15 @@ extension SubagentHost {
   public func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {}
 }
 
-/// Orchestrates cross-agent subagent sessions inside Walrus.
-///
-/// Each child is a persistent `ThreadSession` and can spawn its own subagents
-/// up to `config.subagentMaxDepth`.
+/// Each child is a persistent `ThreadSession` and can spawn its own subagents up to
+/// `config.subagentMaxDepth`.
 @MainActor
 public final class SubagentCoordinator {
   public weak var host: (any SubagentHost)?
   public let bridge: SubagentBridgeServer
-  /// Maximum simultaneously active child subagents per parent thread.
   public var maxConcurrentPerParent = 8
-  /// Default wait timeout in seconds when omitted by the caller.
-  public var defaultTimeoutSeconds: Double = 600
-  /// Where per-thread Terminal UI plugin/MCP files are staged.
   public var stagingBaseDir: URL
-  /// Whether an agent is on this Mac; not-installed agents aren't offered as subagents.
+  /// Not-installed agents aren't offered as subagents.
   package var installedCheck: (AgentSpec) -> Bool = { $0.isInstalled } {
     didSet { installedCache = [:] }
   }
@@ -73,16 +66,14 @@ public final class SubagentCoordinator {
   private var waiters: [UUID: Waiter] = [:]
   private let catalogURL: URL?
   private let catalogWrites = DispatchQueue(label: "walrus.agent-catalog")
-  /// Disk entries are useful for discovery, but only a live advertisement can validate a request.
+  /// Disk entries help discovery, but only a live advertisement can validate a request.
   private var verifiedAgents = Set<String>()
-  /// What each agent offered the last time one of its sessions connected, so
-  /// callers can pick a model, mode and effort before spawning. Agents only advertise
-  /// these once a session exists, so an agent no thread has run yet is absent.
+  /// What each agent offered when one of its sessions last connected, so callers can pick options
+  /// before spawning. An agent no thread has run yet is absent.
   private var catalog: [String: AgentOptions]
-  /// Sessions started only to read what an agent offers (`lookUpOptions`), by agent.
+  /// Sessions started only to read what an agent offers, by agent.
   private var lookups: [String: Lookup] = [:]
-  /// Agents already looked up by this process, so one that fails isn't started again at
-  /// every glance. A chat with it records its options like any other.
+  /// Already looked up by this process, so one that fails isn't started again at every glance.
   private var lookedUp = Set<String>()
 
   private struct Lookup {
@@ -93,43 +84,38 @@ public final class SubagentCoordinator {
   private struct AgentOptions: Codable, Equatable, Sendable {
     var models: [SessionChoice] = []
     var modes: [SessionChoice] = []
-    /// Older hosts could cache only the modes their last subagent was allowed to use.
+    /// Older hosts could cache only the modes their last subagent was allowed.
     var modesAreComplete: Bool?
-    /// Effort levels differ per model, so they're kept for each model seen.
+    /// Effort levels differ per model.
     var effortsByModel: [String: [String]] = [:]
     var effortsWithoutModel: [String]?
     var effortID: String?
-    /// Every other setting, per model like efforts (see `AgentOffer.settingsByModel`).
-    /// Optional: catalogs written by older builds don't have them.
+    /// Every other setting, per model (see `AgentOffer.settingsByModel`). Nil in older catalogs.
     var settingsByModel: [String: [SessionSetting]]?
     var settingsWithoutModel: [SessionSetting]?
     /// The model a new session last started on when none was asked for.
     var startModel: String?
   }
 
-  /// A checkout occupies a child slot before its ThreadSession exists. Tickets let a
-  /// cancellation invalidate an old checkout without releasing a later spawn's slot.
+  /// A checkout occupies a child slot before its ThreadSession exists. Tickets let a cancellation
+  /// invalidate an old checkout without releasing a later spawn's slot.
   private var pendingSpawns: [UUID: Set<UUID>] = [:]
-  /// `finish_agent_worktree remove`s under way, by the checkout's canonical path, with the
-  /// threads each one stops. The removal awaits several times (setup, processes, git), so
-  /// another removal, a `send_to_agent` or a delete of the thread could otherwise start
-  /// in between and act on a checkout that is half gone.
+  /// `finish_agent_worktree remove`s under way, by canonical checkout path, with the threads each
+  /// stops. The removal awaits several times, so another removal, a `send_to_agent` or a delete
+  /// could otherwise act on a checkout that is half gone.
   private var worktreeRemovals: [String: Set<UUID>] = [:]
   private var removedRemoteWorktrees = Set<UUID>()
   private var removalWaiters: [CheckedContinuation<Void, Never>] = []
-  /// Threads whose subagents `noteSessionCancelled` is stopping right now.
   private var cancelling: Set<UUID> = []
   private var lastStopReason: [UUID: String] = [:]
   private var lastErrorMessage: [UUID: String] = [:]
-  /// Callers can supply a walrus-mcp executable when automatic discovery is unavailable.
+  /// For when automatic discovery is unavailable.
   private let helperPath: String?
-  /// Hosts the `browser_*` tools' pages: the GUI's pages, the session host's relay to them,
-  /// or `acp-smoke`'s headless pages. Nil means no browser tools.
+  /// Hosts the `browser_*` tools' pages. Nil means no browser tools.
   public var browser: (any BrowserDriver)?
 
-  /// `bridge`, `catalogURL` and `stagingBaseDir` have no defaults on purpose: a caller that
-  /// left them out could touch the user's real socket, `bridge.key`, model catalog or staged
-  /// session files. Pass temporary paths (or nil for `catalogURL`) and an ephemeral key to isolate.
+  /// `bridge`, `catalogURL` and `stagingBaseDir` have no defaults on purpose: a caller that left
+  /// them out could touch the user's real socket, `bridge.key`, catalog or staged files.
   public init(
     bridge: SubagentBridgeServer, helperPath: String? = nil,
     catalogURL: URL?, stagingBaseDir: URL
@@ -149,29 +135,29 @@ public final class SubagentCoordinator {
 
   public var resolvedHelperPath: String? { helperPath ?? Self.resolveHelperExecutable() }
 
-  /// Snapshot of how ready each configured agent is for Chat (ACP) and Terminal UI.
+  /// How ready an agent is for Chat (ACP) and Terminal UI.
   public struct AgentReadiness: Identifiable, Hashable, Sendable {
     public let id: String
     public let name: String
     public let enabled: Bool
-    /// Chat can launch the ACP command or install its managed adapter on demand.
+    /// The ACP command is there, or its managed adapter can be installed on demand.
     public let acpReady: Bool
     public let acpInstalled: Bool
-    /// True when an npm-distributed adapter is used (requires Node 22+).
+    /// Requires Node 22+.
     public let usesNpmAdapter: Bool
-    /// True when the required Node.js 22+ runtime is present (always true for non-npm agents).
+    /// Always true for non-npm agents.
     public let nodeReady: Bool
     public let tuiInstalled: Bool
     public let tuiMCPSupported: Bool
 
-    /// Prefer agents with an installed ACP command or a local Terminal UI CLI and an installable
-    /// adapter. Bare Node.js and npm alone do not identify an installed agent.
+    /// An ACP command, or a Terminal UI CLI with an installable adapter. Node.js and npm alone
+    /// don't identify an installed agent.
     public var isInstalled: Bool {
       acpReady && (acpInstalled || tuiInstalled)
     }
   }
 
-  /// Inspect agent binaries off the main actor for Settings / Setup UI and smart defaults.
+  /// Off the main actor.
   public nonisolated static func probeReadiness(for agents: [AgentSpec]) -> [AgentReadiness] {
     probeReadiness(
       for: agents, resolveACP: { ACPAgent.resolve($0) != nil },
@@ -206,7 +192,7 @@ public final class SubagentCoordinator {
     }
   }
 
-  /// Resolve the `walrus-mcp` helper executable shipped beside Walrus (or in SwiftPM build output).
+  /// Shipped beside Walrus, or in SwiftPM build output.
   public static func resolveHelperExecutable(bundleURL: URL? = Bundle.main.executableURL) -> String? {
     var candidates: [String] = []
     if let env = ProcessInfo.processInfo.environment["WALRUS_MCP_BIN"], !env.isEmpty {
@@ -222,8 +208,8 @@ public final class SubagentCoordinator {
     return candidates.first(where: FileManager.default.isExecutableFile(atPath:)) ?? Shell.which("walrus-mcp")
   }
 
-  /// Explicitly opt in only the app and a compatible session host. Smoke tests,
-  /// catalog lookups and isolated runs have no access to the user's servers.
+  /// Only the app and a compatible session host opt in. Smoke tests, catalog lookups and isolated
+  /// runs have no access to the user's servers.
   package var skillStore: SkillStore?
   package var sharedMCP: SharedMCPStore?
 
@@ -262,34 +248,32 @@ public final class SubagentCoordinator {
     return result
   }
 
-  /// The subagent tools: on in Settings, allowed for this agent, and below the nesting limit.
+  /// On in Settings, allowed for this agent, and below the nesting limit.
   public func offersSubagentTools(to thread: ThreadInfo, config: WalrusConfig) -> Bool {
     guard !thread.isHidden, !thread.isRemote, config.subagentsEnabled else { return false }
     if let spec = config.agent(thread.agent), !spec.canInvokeSubagents { return false }
     return (thread.subagentDepth ?? 0) < max(0, config.subagentMaxDepth)
   }
 
-  /// The browser tools: on in Settings and something hosts the pages. Subagents at any depth get them.
+  /// On in Settings and something hosts the pages. Subagents at any depth get them.
   public func offersBrowser(to thread: ThreadInfo, config: WalrusConfig) -> Bool {
     !thread.isHidden && !thread.isRemote && config.browserEnabled && browser != nil
   }
 
-  /// A Ramble planner only proposes tasks: agent tools would let it start them itself, and it
-  /// has no business browsing. Everyone else gets the server when any walrus tool applies.
+  /// A Ramble planner only proposes tasks: agent tools would let it start them itself. Everyone
+  /// else gets the server when any walrus tool applies.
   func offersTools(to thread: ThreadInfo, config: WalrusConfig) -> Bool {
     offersSubagentTools(to: thread, config: config) || offersBrowser(to: thread, config: config)
   }
 
-  /// Pre-register persisted threads on app launch so live tmux Terminal UI sessions
-  /// transparently reconnect and re-authenticate after a Walrus restart.
+  /// So live tmux Terminal UI sessions re-authenticate after a Walrus restart.
   public func registerExistingThreads(_ threads: [ThreadInfo]) {
     for t in threads where !t.archived && !t.isHidden && !t.isRemote {
       bridge.register(threadID: t.id, depth: t.subagentDepth ?? 0)
     }
   }
 
-  /// Augment a Terminal UI launch command (`claude`, `codex`, `agy`) with per-session
-  /// Walrus MCP + `walrus-subagents` skill injection without touching global agent configs.
+  /// Injects Walrus's MCP and skill per session, without touching global agent configs.
   public func tuiLaunchCommand(baseCommand: String, spec: AgentSpec, thread: ThreadInfo,
     report: (MCPLaunch) -> Void = { _ in }) -> String {
     guard !thread.isHidden, let cliKind = Self.detectCLIKind(baseCommand: baseCommand, spec: spec) else { return baseCommand }
@@ -315,11 +299,9 @@ public final class SubagentCoordinator {
     }
     switch cliKind {
     case .claude:
-      guard
-        let pluginDir = try? SubagentSkill.stageClaudePlugin(
-          threadID: thread.id, socketPath: bridge.socketPath, token: token,
-          helperExecutable: helper, baseDir: stagingBaseDir, entries: entries)
-      else { return failed() }
+      guard let pluginDir = try? SubagentSkill.stageClaudePlugin(
+        threadID: thread.id, socketPath: bridge.socketPath, token: token, helperExecutable: helper,
+        baseDir: stagingBaseDir, entries: entries) else { return failed() }
       return Self.insertAfterFirstToken("--plugin-dir " + Shell.quote(pluginDir.path), in: baseCommand)
 
     case .codex:
@@ -329,11 +311,9 @@ public final class SubagentCoordinator {
       return Self.insertAfterFirstToken(flags.map(Shell.quote).joined(separator: " "), in: baseCommand)
 
     case .agy:
-      guard
-        let rootDir = try? SubagentSkill.stageAgyPlugin(
-          threadID: thread.id, socketPath: bridge.socketPath, token: token,
-          helperExecutable: helper, baseDir: stagingBaseDir, entries: entries)
-      else { return failed() }
+      guard let rootDir = try? SubagentSkill.stageAgyPlugin(
+        threadID: thread.id, socketPath: bridge.socketPath, token: token, helperExecutable: helper,
+        baseDir: stagingBaseDir, entries: entries) else { return failed() }
       return Self.insertAfterFirstToken("--add-dir " + Shell.quote(rootDir.path), in: baseCommand)
     }
   }
@@ -344,7 +324,7 @@ public final class SubagentCoordinator {
 
   private enum CLIKind: String { case claude, codex, agy }
 
-  /// The command's executable name decides; the agent id is the fallback for wrappers.
+  /// The executable name decides; the agent id is the fallback for wrappers.
   private nonisolated static func detectCLIKind(baseCommand: String, spec: AgentSpec) -> CLIKind? {
     let firstToken = CommandLine.split(baseCommand).first.map {
       ($0 as NSString).lastPathComponent.lowercased()
@@ -359,7 +339,7 @@ public final class SubagentCoordinator {
 
   // MARK: - Session lifecycle notifications (forwarded from AppModel / host)
 
-  /// Record what `session`'s agent advertises (wire to `ThreadSession.onOptionsChange`).
+  /// Wire to `ThreadSession.onOptionsChange`.
   public func noteOptions(from session: ThreadSession) {
     // The catalog says what subagents get on this Mac; another device's CLI can differ.
     guard !session.thread.isRemote else { return }
@@ -371,7 +351,7 @@ public final class SubagentCoordinator {
     verifiedAgents.insert(agent)
     var o = catalog[agent] ?? AgentOptions()
     o.models = session.models
-    // The full list (not the narrowed one a subagent sees): user threads offer every mode.
+    // Not the narrowed list a subagent sees.
     o.modes = session.advertisedModes.isEmpty ? session.modes : session.advertisedModes
     o.modesAreComplete = true
     let effort = session.effortSetting
@@ -382,30 +362,28 @@ public final class SubagentCoordinator {
     if let model = session.currentModel, offeredModels.contains(model) {
       o.effortsByModel[model] = levels
     }
-    // A model without effort choices doesn't mean the agent has none: keep the
-    // setting id while another offered model still lists levels.
+    // This model lacking effort choices doesn't mean the agent has none: keep the setting id while
+    // another offered model lists levels.
     if let id = effort?.id {
       o.effortID = id
     } else if !o.effortsByModel.values.contains(where: { !$0.isEmpty }) {
       o.effortID = nil
     }
-    // Kept with the value a new session starts with, not this thread's pick: turning
-    // ultracode on in one chat must not make it look on in the next new one.
-    // A restored thread can't say what that is, so this model's own entry stands; another
-    // model's may be out of date.
+    // Kept with the value a new session starts with, not this thread's pick: turning ultracode on
+    // in one chat must not make it look on in the next. A restored thread can't say what that is,
+    // so this model's own entry stands; another model's may be out of date.
     let known = o.settingsByModel ?? [:]
     let own = session.currentModel.flatMap { known[$0] } ?? []
     let earlier = own + (o.settingsWithoutModel ?? [])
       + known.sorted { $0.key < $1.key }.flatMap(\.value)
     let others = session.settings.filter { $0.id != effort?.id }.map { s in
       var s = s
-      func value(in list: [SessionSetting]) -> String? { list.first { $0.id == s.id }?.current }
       if session.currentModel == session.newSessionModel, let start = session.newSessionSettings[s.id] {
         s.current = start
-      } else if let recorded = value(in: own) {
+      } else if let recorded = own.first(where: { $0.id == s.id })?.current {
         s.current = recorded
       } else if session.newSessionModel != nil, session.thread.settings?[s.id] == nil {
-        // A new session moved to this model, and nobody picked a value: it is the model's own.
+        // A new session moved to this model and nobody picked a value: it is the model's own.
       } else {
         s.current = earlier.first { $0.id == s.id && $0.current != nil }?.current
       }
@@ -422,12 +400,12 @@ public final class SubagentCoordinator {
     saveCatalog()
   }
 
-  /// Record what an agent said about its models all at once (`listModelSettings`).
+  /// From `listModelSettings`.
   private func noteModelSettings(_ listed: [String: [SessionSetting]], agent: String) {
     guard var o = catalog[agent] else { return }
     for m in o.models {
       guard let settings = listed[m.id] else { continue }
-      // The session itself said what its start model is set to; that beats the listing.
+      // The session itself said what its start model is set to, which beats the listing.
       if m.id == o.startModel, o.settingsByModel?[m.id] != nil { continue }
       let effort = ThreadSession.matchSetting("effort", in: settings)
       o.effortsByModel[m.id] = effort?.choices.map(\.id)
@@ -438,7 +416,7 @@ public final class SubagentCoordinator {
     saveCatalog()
   }
 
-  /// What `spec`'s sessions last advertised (empty lists when no session has connected yet).
+  /// Empty lists when no session has connected yet.
   public func offer(for spec: AgentSpec) -> AgentOffer {
     let known = catalog[spec.id]
     return AgentOffer(
@@ -449,7 +427,7 @@ public final class SubagentCoordinator {
       startModel: known?.startModel)
   }
 
-  /// A legacy subagent-only list cannot establish that the agent lacks a read-only mode.
+  /// A legacy subagent-only list can't establish that the agent lacks a read-only mode.
   public func knownModes(agent: String) -> [SessionChoice]? {
     guard let entry = catalog[agent], !entry.modes.isEmpty else { return nil }
     if entry.modesAreComplete != true, ThreadSession.offeredModes(entry.modes, subagent: true) == entry.modes {
@@ -458,23 +436,19 @@ public final class SubagentCoordinator {
     return entry.modes
   }
 
-  /// Drop what an agent advertised (its command or package changed).
+  /// Its command or package changed.
   public func forgetOptions(agent: String) {
     lookedUp.remove(agent)
     if let old = lookups.removeValue(forKey: agent) { old.session.shutdown() }
     dropOptions(agent: agent)
   }
 
-  /// How long an agent may take to say what it offers.
   public nonisolated static let lookupTimeout: TimeInterval = 30
 
-  /// Learn what `spec` offers before any chat has used it, so a new chat can show its
-  /// settings as soon as it is picked: start it once in Walrus' own empty folder, read what
-  /// the new session advertises, and stop it. No prompt is sent. Where that is harmless
-  /// (`canVisitModels`) it also selects each model, since they differ in what they have;
-  /// Cursor lists that itself.
-  /// Returns at once when the settings are known, were already asked for, or the adapter
-  /// would have to be installed first.
+  /// Learn what `spec` offers before any chat has used it: start it once in Walrus' own empty
+  /// folder, read what the session advertises, and stop it. No prompt is sent. Where harmless
+  /// (`canVisitModels`) it also selects each model, since they differ. Returns at once when the
+  /// settings are known or already asked for, or the adapter isn't installed.
   public func lookUpOptions(for spec: AgentSpec, timeout: TimeInterval = lookupTimeout) async {
     if let running = lookups[spec.id] { return await running.task.value }
     guard let catalogURL, spec.enabled, Self.needsLookup(offer(for: spec), of: spec), lookedUp.insert(spec.id).inserted else { return }
@@ -482,7 +456,7 @@ public final class SubagentCoordinator {
     let session = ThreadSession(
       thread: ThreadInfo(projectID: UUID(), agent: spec.id, title: "Agent options", cwd: dir.path), spec: spec)
     session.onOptionsChange = { [weak self] s in
-      // Not after `forgetOptions`: the command it ran is no longer this agent's.
+      // After `forgetOptions` the command it ran is no longer this agent's.
       guard let self, self.lookups[spec.id]?.session === s else { return }
       self.noteOptions(from: s)
     }
@@ -505,7 +479,7 @@ public final class SubagentCoordinator {
         deadline.cancel()
         await session.terminate()
       } else if !ready {
-        // Its adapter is still being installed: ask again the next time it is picked.
+        // Its adapter is still being installed: ask again next time.
         self?.lookedUp.remove(spec.id)
       }
       if let self, self.lookups[spec.id]?.session === session { self.lookups[spec.id] = nil }
@@ -514,18 +488,16 @@ public final class SubagentCoordinator {
     await task.value
   }
 
-  /// Whether selecting a model in a throwaway session leaves nothing behind. Checked for
-  /// these adapters; Cursor instead saves a model set over ACP as the user's own default.
+  /// Whether selecting a model in a throwaway session leaves nothing behind. Checked for these
+  /// adapters; Cursor saves a model set over ACP as the user's default.
   package nonisolated static func canVisitModels(_ spec: AgentSpec) -> Bool {
     spec.command.contains { ["claude-agent-acp", "codex-acp"].contains(($0 as NSString).lastPathComponent) }
   }
 
-  /// Whether a lookup could add to what `offer` says about `spec`.
   public nonisolated static func needsLookup(_ offer: AgentOffer, of spec: AgentSpec) -> Bool {
     !((canVisitModels(spec) || ACPAgent.isCursor(spec)) && !offer.models.isEmpty ? offer.knowsEveryModel : offer.knowsSettings)
   }
 
-  /// Stop lookups still running (quitting).
   public func stopLookups() {
     let running = lookups.values.map(\.session)
     lookups = [:]
@@ -546,7 +518,7 @@ public final class SubagentCoordinator {
     }
   }
 
-  /// Finish queued snapshots before quitting or reopening the catalog in a test.
+  /// For quitting, or reopening the catalog in a test.
   public func flushCatalog() { catalogWrites.sync {} }
 
   public func noteTurnFinished(_ threadID: UUID, stopReason: String?) {
@@ -555,8 +527,8 @@ public final class SubagentCoordinator {
     checkWaiters(changedThread: threadID)
   }
 
-  /// A permission prompt is waiting for the user. A subagent can't get past it on its own,
-  /// so a parent's wait returns and reports `needs_input` rather than hanging until timeout.
+  /// A subagent can't get past a permission prompt on its own, so its parent's wait returns
+  /// `needs_input` rather than hanging until timeout.
   public func noteNeedsInput(_ threadID: UUID) {
     checkWaiters(changedThread: threadID)
   }
@@ -566,8 +538,8 @@ public final class SubagentCoordinator {
     checkWaiters(changedThread: threadID)
   }
 
-  /// Forget the spawns `threadID` has under way without stopping the subagents it already
-  /// has: its worktree is going, and those in another checkout can carry on.
+  /// Forget `threadID`'s spawns under way without stopping its existing subagents: its worktree is
+  /// going, and those in another checkout can carry on.
   public func dropPendingSpawns(of threadID: UUID) {
     pendingSpawns.removeValue(forKey: threadID)
     checkWaiters(changedThread: threadID)
@@ -577,13 +549,12 @@ public final class SubagentCoordinator {
     // Saved threads whose parents form a loop must not recurse forever.
     guard cancelling.insert(threadID).inserted else { return }
     defer { cancelling.remove(threadID) }
-    // Also cancel active children when a parent thread is cancelled.
     pendingSpawns.removeValue(forKey: threadID)
     guard let host else { return }
     for child in host.childThreads(of: threadID) {
-      // A busy child's `onCancel` comes back here for its own children. One that ended its
-      // turn may still have started agents that run (or are being checked out) in the background.
-      // A prompt held back by a mode change leaves a session idle, and would run after the stop.
+      // A busy child's `onCancel` comes back here for its own children. One that ended its turn may
+      // still have background agents. A prompt held by a mode change leaves a session idle, and
+      // would run after the stop.
       if let s = host.existingSession(child.id), s.isBusy || s.hasPendingPrompts {
         s.cancel()
       } else {
@@ -593,16 +564,14 @@ public final class SubagentCoordinator {
     checkWaiters(changedThread: threadID)
   }
 
-  /// Return once no `finish_agent_worktree remove` touching `ids` is under way. A delete of
-  /// the thread (`host/delete`) and the window's own removal (`host/prepareWorktreeRemoval`)
-  /// wait here, so neither runs git on a checkout the coordinator is still removing.
+  /// Deletes (`host/delete`) and the window's own removal (`host/prepareWorktreeRemoval`) wait
+  /// here, so neither runs git on a checkout the coordinator is still removing.
   public func waitForWorktreeRemovals(for ids: Set<UUID>) async {
     while worktreeRemovals.values.contains(where: { !$0.isDisjoint(with: ids) }) {
       await withCheckedContinuation { removalWaiters.append($0) }
     }
   }
 
-  /// Whether `thread` works in a checkout a `finish_agent_worktree remove` is taking away.
   package func isRemovingWorktree(of thread: ThreadInfo) -> Bool {
     worktreeRemovals.contains { path, ids in
       ids.contains(thread.id) || (!thread.isRemote && path.hasPrefix("/") && WorktreeRelease.uses(thread, root: path))
@@ -611,17 +580,15 @@ public final class SubagentCoordinator {
 
   private func endWorktreeRemoval(_ path: String) {
     worktreeRemovals[path] = nil
-    // Each waiter checks again for its own threads.
     let waiting = removalWaiters
     removalWaiters.removeAll()
     for waiter in waiting { waiter.resume() }
   }
 
-  /// Get `ids`' threads out of their checkout before the window removes it while they
-  /// stay (Remove Worktree, archiving). With `requireIdle`, a thread mid-turn (or with a
-  /// prompt or spawn on its way) is named and nothing is stopped. Otherwise every agent is
-  /// stopped and has exited, every setup has ended and no `finish_agent_worktree remove` of
-  /// theirs is still running when this returns.
+  /// Get `ids`' threads out of their checkout before the window removes it. With `requireIdle`, a
+  /// thread mid-turn (or with a prompt or spawn on its way) is named and nothing is stopped.
+  /// Otherwise every agent has exited, and every setup and `finish_agent_worktree remove` of theirs
+  /// has ended, on return.
   package func prepareWorktreeRemoval(ids: [UUID], requireIdle: Bool) async -> WorktreeRemovalPrep {
     let sessions = ids.compactMap { id in host?.existingSession(id).map { (id, $0) } }
     if requireIdle {
@@ -631,7 +598,7 @@ public final class SubagentCoordinator {
       }
       if let busy { return .busy(busy) }
     }
-    // Each stops at once; the group returns once every agent process has exited.
+    // The group returns once every agent process has exited.
     await withTaskGroup(of: Void.self) { group in
       for (_, session) in sessions { group.addTask { @MainActor in await session.shutdownAndWait() } }
       for id in ids { dropPendingSpawns(of: id) }
@@ -660,7 +627,7 @@ public final class SubagentCoordinator {
       return bridgeMeta(for: caller)
     case "bridge/call":
       guard let tool = params["tool"]?.string else {
-        throw RPCError(code: RPCError.invalidParams, message: "Missing tool name")
+        throw RPCError.invalid("Missing tool name")
       }
       return await dispatchTool(caller: caller, tool: tool, args: params["arguments"] ?? .object([:]))
     default:
@@ -668,7 +635,6 @@ public final class SubagentCoordinator {
     }
   }
 
-  /// Whether `spec`, spawned by `caller`, would get the subagent tools (`offersSubagentTools`).
   private func canNest(_ spec: AgentSpec, below caller: SubagentCaller, config: WalrusConfig) -> Bool {
     spec.canInvokeSubagents && caller.depth + 1 < config.subagentMaxDepth
   }
@@ -720,7 +686,7 @@ public final class SubagentCoordinator {
       "canSpawn": .bool(subagentTools && (!agents.isEmpty || devices.contains { $0["agents"]?.array?.isEmpty == false })),
       "worktreePolicy": .string(host.config.subagentWorktreePolicy.rawValue),
       "features": .array(BridgeFeatures.offered(pageTools: browser?.supportsPageTools ?? true).map { .string($0) }),
-      // Which tool families `walrus-mcp` lists for this caller (an unknown thread gets neither).
+      // The tool families `walrus-mcp` lists for this caller.
       "subagentTools": .bool(subagentTools),
       "browser": .bool(thread.map { offersBrowser(to: $0, config: host.config) } ?? false),
     ]
@@ -734,8 +700,7 @@ public final class SubagentCoordinator {
     defer { activeCalls -= 1 }
     if BrowserTools.isBrowserTool(tool) { return await handleBrowserTool(caller: caller, tool: tool, args: args) }
     do {
-      // A token can exist for the browser alone (subagents off, "Can invoke" off, or the nesting
-      // limit reached). Hiding the tools in tools/list isn't enough: refuse them here too.
+      // A token can exist for the browser alone, so hiding the tools in tools/list isn't enough.
       try requireSubagentTools(caller)
       let payload: JSON
       switch tool {
@@ -761,12 +726,11 @@ public final class SubagentCoordinator {
 
   // MARK: - Tool implementations
 
-  /// `browser_*`: the same caller checks as the subagent tools (a known thread, never a
-  /// Ramble planner), then the page host does the work.
+  /// The same caller checks as the subagent tools, then the page host does the work.
   private func handleBrowserTool(caller: SubagentCaller, tool: String, args: JSON) async -> JSON {
     do {
       let (host, thread) = try requireParent(caller)
-      // An archived thread (or one under an archived parent) can't reopen a pane.
+      // An archived thread can't reopen a pane.
       try requireActiveLineage(thread, host: host)
       guard host.config.browserEnabled else { throw CoordinatorError("The Walrus browser is turned off in Walrus Settings.") }
       guard let browser else { throw CoordinatorError("The Walrus browser isn't available in this session.") }
@@ -789,7 +753,6 @@ public final class SubagentCoordinator {
           "id": .string(spec.id),
           "name": .string(spec.name),
           "is_self": .bool(spec.id == parent.agent),
-          // Whether it could orchestrate subagents of its own when spawned from here.
           "can_spawn_subagents": .bool(canNest(spec, below: caller, config: host.config)),
           "modes": modes.ids,
           "default_mode": modes.defaultMode,
@@ -906,8 +869,7 @@ public final class SubagentCoordinator {
             return (anchor, wt)
           }
         }.value
-        let reserved = pendingSpawns[parent.id]?.remove(ticket) != nil
-        if pendingSpawns[parent.id]?.isEmpty == true { pendingSpawns[parent.id] = nil }
+        let reserved = releaseSpawn(ticket, of: parent.id)
         let (anchor, wt) = try created.get()
         let child: ThreadInfo
         do {
@@ -932,8 +894,8 @@ public final class SubagentCoordinator {
         }
         let session = host.sessionForSubagent(child)
         session.send(prompt)
-        // A stale device check can advertise a CLI that's gone. Cover background starts
-        // too, but never discard a checkout after the agent has received a session.
+        // A stale device check can advertise a CLI that's gone. Cover background starts too, but
+        // never discard a checkout after the agent has received a session.
         let startup = Task {
           await session.waitForConnection()
           guard session.status == .error, session.thread.acpSessionID == nil,
@@ -953,10 +915,8 @@ public final class SubagentCoordinator {
           parentCWD: parentCWD, branch: slug, root: worktreeRoot,
           base: requestedBase, changes: changesMode, skills: skills)
       }.value
-      // Creation always returns a Result. Release this ticket on both paths, before
-      // publishing the child or waiting for its turn.
-      let reserved = pendingSpawns[parent.id]?.remove(ticket) != nil
-      if pendingSpawns[parent.id]?.isEmpty == true { pendingSpawns.removeValue(forKey: parent.id) }
+      // Release this ticket on both paths, before publishing the child or waiting for its turn.
+      let reserved = releaseSpawn(ticket, of: parent.id)
       switch created {
       case .success(let wt):
         do {
@@ -981,16 +941,16 @@ public final class SubagentCoordinator {
       worktreePath: worktree?.worktreePath, worktreeBaseSHA: worktree?.baseSHA,
       worktreeBaselineSHA: worktree?.baselineSHA, model: model, mode: mode,
       settings: effort.map { ["effort": $0] })
-    // Past the last point this spawn can be abandoned, so the checkout may now gain files.
+    // Past the last point this spawn can be abandoned, so the checkout may gain files.
     if let worktree, let folder = FreshWorktrees.claimedFolder(worktree.freshToken, at: child.effectiveWorktreePath),
       let plan = host.worktreeSetup(forProject: child.projectID) {
       let (path, name) = (child.effectiveWorktreePath, Tmux.threadSessionName(child.id))
       if plan.setup.isWithheld(for: child, lookup: { host.threadInfo(for: $0) }) {
-        // Cut from a fork pull request's thread, however many spawns ago: still the fork's code.
+        // However many spawns ago, it is still the fork's code.
         NSLog("walrus: worktree setup skipped for subagent %@: it descends from a fork pull request's thread", name)
         host.reportWorktreeSetup(WorktreeSetupNotice(thread: child))
       } else {
-        // Tracked, so deleting the child stops it; its result is read, so no status file is left.
+        // Tracked, so deleting the child stops it.
         WorktreeSetupRuns.start(thread: child.id, setup: plan.setup, from: plan.source, to: path, folder: folder, session: name,
           skillDirectory: skillStore?.directory) { [weak self] update in
           NSLog("walrus: worktree setup for subagent %@: %@", name, update.lines.joined(separator: " | "))
@@ -1006,6 +966,13 @@ public final class SubagentCoordinator {
     return await waitAndSummarize(child, host: host, timeout: timeout)
   }
 
+  /// False when a cancellation already invalidated the ticket.
+  private func releaseSpawn(_ ticket: UUID, of parent: UUID) -> Bool {
+    let held = pendingSpawns[parent]?.remove(ticket) != nil
+    if pendingSpawns[parent]?.isEmpty == true { pendingSpawns[parent] = nil }
+    return held
+  }
+
   private func handleSendToAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
     let idRaw = try requireChildID(args)
@@ -1019,8 +986,8 @@ public final class SubagentCoordinator {
       throw CoordinatorError(
         "Subagent '\(childIDStr)' can't continue: its worktree is being removed (finish_agent_worktree remove).")
     }
-    // After finish_agent_worktree remove the thread still points into the deleted
-    // checkout; the agent would fail to start there with a less useful error.
+    // After a removal the thread still points into the deleted checkout, and the agent would fail
+    // with a less useful error.
     if child.isRemote {
       guard !removedRemoteWorktrees.contains(child.id) else { throw CoordinatorError("The device worktree was removed.") }
       _ = try deviceWorktree(child, host: host)
@@ -1031,9 +998,8 @@ public final class SubagentCoordinator {
             ?? "Spawn a new subagent to continue")
           + ", or ask the user to recreate the worktree from the subagent's menu in Walrus.")
     }
-    // A subagent that inherited its parent's folder loses it when the parent's worktree is
-    // removed (or that subdirectory is deleted). Queued, the message would wait on a start
-    // that can only fail.
+    // A subagent that inherited its parent's folder loses it with the parent's worktree. Queued,
+    // the message would wait on a start that can only fail.
     if !child.isRemote, let missing = child.missingFolderMessage {
       throw CoordinatorError(
         "Subagent '\(childIDStr)' can't continue: \(missing) "
@@ -1043,8 +1009,8 @@ public final class SubagentCoordinator {
     }
 
     let session = host.sessionForSubagent(child)
-    // Its requested mode couldn't be applied: a follow-up would just sit in the
-    // held queue (and hang this wait), so report the mode error instead.
+    // Its requested mode couldn't be applied: a follow-up would sit in the held queue and hang this
+    // wait.
     if session.modeRestoreFailed {
       throw CoordinatorError(session.lastError ?? "Subagent is waiting for a valid mode.")
     }
@@ -1056,10 +1022,10 @@ public final class SubagentCoordinator {
     return await waitAndSummarize(child, host: host, timeout: timeout)
   }
 
-  /// Waits for `child`'s turn, then reports it, noting a timeout so the caller checks back.
+  /// A timeout is noted, so the caller checks back.
   private func waitAndSummarize(_ child: ThreadInfo, host: any SubagentHost, timeout: Double) async -> JSON {
     let timedOut = await waitUntilDone(threadIDs: [child.id], mode: .all, timeout: timeout)
-    var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: true)
+    var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host)
     if timedOut {
       out["timed_out"] = true
       out["note"] = "Subagent is still running. Call wait_agents or agent_status to check back."
@@ -1084,7 +1050,7 @@ public final class SubagentCoordinator {
     let timedOut = await waitUntilDone(
       threadIDs: Set(targets.map(\.id)), mode: mode, timeout: clampedTimeout(args["timeout_seconds"]))
     let results = targets.map { t in
-      JSON.object(summarizeChild(host.threadInfo(for: t.id) ?? t, host: host, includeOutput: true))
+      JSON.object(summarizeChild(host.threadInfo(for: t.id) ?? t, host: host))
     }
     return ["subagents": .array(results), "timed_out": .bool(timedOut)]
   }
@@ -1093,9 +1059,8 @@ public final class SubagentCoordinator {
     let (host, parent) = try requireParent(caller)
     if let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty {
       let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
-      var out = summarizeChild(child, host: host, includeOutput: true)
+      var out = summarizeChild(child, host: host)
       if let s = host.existingSession(child.id), s.isConnected {
-        // Ids, the values the tools accept.
         let offered = ["models": s.models, "modes": s.modes, "efforts": s.effortSetting?.choices ?? []]
           .filter { !$0.value.isEmpty }
         if !offered.isEmpty { out["available"] = .object(offered.mapValues { .array($0.map { .string($0.id) }) }) }
@@ -1119,7 +1084,7 @@ public final class SubagentCoordinator {
       noteSessionCancelled(child.id)
     }
     var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
-    // Agents below may take a moment to stop; don't advise waiting for what was just cancelled.
+    // Don't advise waiting for what was just cancelled.
     out["note"] = nil
     return .object(out)
   }
@@ -1139,18 +1104,18 @@ public final class SubagentCoordinator {
     let mode = session.isConnected || child.isRemote
       ? requestedMode : try resolveCatalogMode(requestedMode, agent: child.agent)
     if let mode {
-      // A turn running in a restrictive mode would get its remaining permission
-      // prompts auto-approved the moment the mode turns permissive.
+      // A turn running in a restrictive mode would get its remaining permission prompts
+      // auto-approved the moment the mode turns permissive.
       if session.isBusy, session.hasRestrictiveMode, !ThreadSession.isRestrictiveMode(mode) {
         throw CoordinatorError(
           "The subagent is mid-turn in a restrictive mode. Wait for it (wait_agents) or cancel it before switching to a less restrictive mode.")
       }
-      // Never auto-approve while switching into a restrictive mode; re-enable
-      // only once the agent confirms a permissive one.
+      // Never auto-approve while switching into a restrictive mode; re-enable only once the agent
+      // confirms a permissive one.
       if ThreadSession.isRestrictiveMode(mode) { session.autoApprovePermissions = false }
     }
-    // Auto-approval follows the mode only, so a call that leaves the mode alone
-    // must not touch it (another call may be mid-switch into a restrictive one).
+    // A call that leaves the mode alone must not touch auto-approval: another may be mid-switch
+    // into a restrictive mode.
     defer {
       if mode != nil {
         session.autoApprovePermissions = self.host?.config.subagentAutoApprove == true && !session.hasRestrictiveMode
@@ -1177,8 +1142,8 @@ public final class SubagentCoordinator {
     return (RemoteGit.Worktree(copy: copy, path: path, branch: branch, baseSHA: base, baselineSHA: start), device)
   }
 
-  /// A turn on the device that nobody has asked to end. Cleanup there makes sure of the agent
-  /// itself (`RemoteGit.removeWorktree`).
+  /// A turn on the device that nobody has asked to end. `RemoteGit.removeWorktree` makes sure of
+  /// the agent itself.
   private func isWorkingThere(_ child: ThreadInfo) -> Bool {
     child.remoteTurn == true && host?.existingSession(child.id)?.endRequested != true
   }
@@ -1337,26 +1302,16 @@ public final class SubagentCoordinator {
         throw CoordinatorError(err.message)
       case .success(.alreadyUpToDate(let parentPath, let parentBranch, let childBranch)):
         return [
-          "subagent_id": .string(childIDStr),
-          "action": "merge",
-          "merged": false,
-          "already_up_to_date": true,
-          "parent_path": .string(parentPath),
-          "parent_branch": .string(parentBranch),
-          "child_branch": .string(childBranch),
-          "commits_merged": 0,
+          "subagent_id": .string(childIDStr), "action": "merge", "merged": false, "already_up_to_date": true,
+          "parent_path": .string(parentPath), "parent_branch": .string(parentBranch),
+          "child_branch": .string(childBranch), "commits_merged": 0,
         ]
       case .success(
         .merged(let parentPath, let parentBranch, let childBranch, let mergeSHA, let commitsMerged, let summary)):
         var out: [String: JSON] = [
-          "subagent_id": .string(childIDStr),
-          "action": "merge",
-          "merged": true,
-          "parent_path": .string(parentPath),
-          "parent_branch": .string(parentBranch),
-          "child_branch": .string(childBranch),
-          "merge_sha": .string(mergeSHA),
-          "commits_merged": .int(commitsMerged),
+          "subagent_id": .string(childIDStr), "action": "merge", "merged": true,
+          "parent_path": .string(parentPath), "parent_branch": .string(parentBranch),
+          "child_branch": .string(childBranch), "merge_sha": .string(mergeSHA), "commits_merged": .int(commitsMerged),
         ]
         if !summary.isEmpty { out["summary"] = .string(summary) }
         return .object(out)
@@ -1380,13 +1335,13 @@ public final class SubagentCoordinator {
       }
       guard let wtRoot else { throw CoordinatorError("Missing local worktree path.") }
       let canonicalWT = Git.canonicalPath(wtRoot)
-      // One removal per checkout. Its thread is also refused `send_to_agent` meanwhile, and a
-      // delete of it waits (`waitForWorktreeRemovals`).
+      // One removal per checkout. `send_to_agent` to its thread is refused meanwhile, and a delete
+      // waits (`waitForWorktreeRemovals`).
       guard worktreeRemovals[canonicalWT] == nil else {
         throw CoordinatorError("Worktree '\(wtRoot)' is already being removed.")
       }
-      // Same owners `ThreadDeletion` protects: archived threads come back with their
-      // cwd, and a project opened on this checkout would point at a missing folder.
+      // Same owners `ThreadDeletion` protects: archived threads come back with their cwd, and a
+      // project opened on this checkout would point at a missing folder.
       @MainActor func refusal(_ child: ThreadInfo) -> String? {
         if let reason = host.unsavedWorktreeMessage(wtRoot) { return reason }
         guard isSettled(child.id) else {
@@ -1413,8 +1368,8 @@ public final class SubagentCoordinator {
         }
         if let refused = refusal(current) { throw CoordinatorError("\(refused) The worktree was kept.") }
       }
-      // Stop any idle agent process sitting inside the worktree before removing the
-      // directory, and any spawn of its own that hasn't made a session yet.
+      // Stop any idle agent inside the worktree first, and any spawn of its own without a session
+      // yet.
       pendingSpawns.removeValue(forKey: child.id)
       host.existingSession(child.id)?.shutdown()
       var out: [String: JSON] = [
@@ -1424,20 +1379,18 @@ public final class SubagentCoordinator {
         "branch_kept": true,
       ]
       if let branch = child.branch { out["branch"] = .string(branch) }
-      guard FileManager.default.fileExists(atPath: wtRoot) else {
-        out["removed"] = false
-        out["already_removed"] = true
-        return .object(out)
+      func alreadyRemoved() -> JSON {
+        .object(out.merging(["removed": false, "already_removed": true]) { $1 })
       }
-      // The agent was only told to stop, and its worktree setup may still be running. Nothing
-      // is removed while anything runs in the folder.
+      guard FileManager.default.fileExists(atPath: wtRoot) else { return alreadyRemoved() }
+      // The agent was only told to stop, and its worktree setup may still be running. Nothing is
+      // removed while anything runs in the folder.
       await WorktreeSetupRuns.cancelAndWait([child.id])
       if let running = await CheckoutProcesses.waitUntilEmpty(wtRoot) {
         throw CoordinatorError("Worktree '\(wtRoot)' was kept. \(running) Stop it and call finish_agent_worktree remove again.")
       }
-      // Everything above may have changed while this waited: the thread deleted or moved,
-      // another thread or project opened in the checkout, the user restarting the agent, or
-      // the folder already gone.
+      // Anything may have changed during the wait: the thread deleted or moved, another thread or
+      // project opened in the checkout, the agent restarted, the folder gone.
       guard let current = self.host?.threadInfo(for: child.id), current.isWorktree,
         Git.canonicalPath(current.effectiveWorktreePath) == canonicalWT
       else {
@@ -1449,14 +1402,10 @@ public final class SubagentCoordinator {
           "Worktree '\(wtRoot)' was kept: subagent '\(childIDStr)' was started again while it was stopping.")
       }
       guard !Git.removalPending(wtRoot) else { throw CoordinatorError("Worktree removal pending at \(wtRoot).") }
-      guard FileManager.default.fileExists(atPath: wtRoot) else {
-        out["removed"] = false
-        out["already_removed"] = true
-        return .object(out)
-      }
+      guard FileManager.default.fileExists(atPath: wtRoot) else { return alreadyRemoved() }
       // The subagent stays, so note what recreating its worktree needs (`Git.recreateWorktree`).
       switch await Task.detached(operation: { () -> Result<String?, GitError> in
-        // A worktree the user has put at the same path since isn't the subagent's to remove.
+        // A worktree the user has since put at the same path isn't the subagent's to remove.
         guard current.branch?.hasPrefix(Git.subagentBranchPrefix) != true
           || Git.isSubagentCheckout(repo: parentCWD, thread: current)
         else { return .failure(GitError("It isn't the worktree Walrus made for this subagent any more.")) }
@@ -1465,7 +1414,7 @@ public final class SubagentCoordinator {
       case .failure(let err):
         throw CoordinatorError("Failed to remove worktree '\(wtRoot)': \(err.message)")
       case .success(let savedBranch):
-        // The window shows the thread without its checkout now, not at its next scan.
+        // So the window doesn't wait for its next scan.
         self.host?.noteWorktreeRemoved(WorktreeRemovedNotice(
           thread: self.host?.threadInfo(for: child.id) ?? current, path: wtRoot, savedBranch: savedBranch))
         out["removed"] = true
@@ -1490,13 +1439,13 @@ public final class SubagentCoordinator {
     return !s.isBusy && s.queued.isEmpty
   }
 
-  /// Waits also end on a subagent blocked on the user (see `noteNeedsInput`). Merging,
-  /// removing and the concurrency limit keep `isSettled`: answering the prompt resumes it.
+  /// Waits also end on a subagent blocked on the user (see `noteNeedsInput`). Merging, removing and
+  /// the concurrency limit keep `isSettled`: answering the prompt resumes it.
   private func isWaitOver(_ threadID: UUID) -> Bool {
     isSettled(threadID) || host?.existingSession(threadID)?.status == .needsInput
   }
 
-  /// Returns `true` if timed out before the wait condition was met.
+  /// Returns whether it timed out first.
   private func waitUntilDone(threadIDs: Set<UUID>, mode: WaitMode, timeout: Double) async -> Bool {
     func satisfied() -> Bool {
       switch mode {
@@ -1529,7 +1478,7 @@ public final class SubagentCoordinator {
         finish(timedOut: true)
       }
 
-      // Re-check immediately in case state changed while registering.
+      // State may have changed while registering.
       if satisfied() { finish(timedOut: false) }
     }
   }
@@ -1540,14 +1489,10 @@ public final class SubagentCoordinator {
 
   // MARK: - Helpers
 
-  private struct CoordinatorError: LocalizedError {
-    let message: String
-    init(_ message: String) { self.message = message }
-    var errorDescription: String? { message }
-  }
+  private typealias CoordinatorError = MessageError
 
-  /// The main actor can serve other bridge calls and lifecycle changes during checkout.
-  /// Validate this context both at admission and immediately before registering the child.
+  /// Other calls can run during checkout, so validate at admission and again immediately before
+  /// registering the child.
   private func spawnContext(_ caller: SubagentCaller, agent rawAgent: String, device: String? = nil) throws
     -> (any SubagentHost, ThreadInfo, AgentSpec, Target?)
   {
@@ -1612,7 +1557,7 @@ public final class SubagentCoordinator {
     }
   }
 
-  /// The subagent tools apply to this caller; the specific reason when they don't.
+  /// Throws the specific reason the subagent tools don't apply.
   private func requireSubagentTools(_ caller: SubagentCaller) throws {
     let (host, thread) = try requireParent(caller)
     guard !offersSubagentTools(to: thread, config: host.config) else { return }
@@ -1636,8 +1581,7 @@ public final class SubagentCoordinator {
     return (host, parent)
   }
 
-  /// Agents other agents may launch: on, allowed as subagents, and installed, so
-  /// built-ins the user doesn't have are never offered.
+  /// On, allowed as subagents, and installed.
   private func subagentChoices(_ config: WalrusConfig, on device: RemoteDevice? = nil) -> [AgentSpec] {
     config.availableAgents { spec in
       if let device { return device.agents?.contains(spec.id) == true }
@@ -1645,7 +1589,7 @@ public final class SubagentCoordinator {
     }.filter(\.allowAsSubagent)
   }
 
-  /// PATH lookups are cheap but tool calls can come in bursts; reuse answers briefly.
+  /// PATH lookups are cheap but tool calls come in bursts; reuse answers briefly.
   private func installedNow(_ spec: AgentSpec) -> Bool {
     let now = Date()
     if let hit = installedCache[spec], now.timeIntervalSince(hit.at) < 30 { return hit.ok }
@@ -1691,8 +1635,8 @@ public final class SubagentCoordinator {
     return value
   }
 
-  /// An argument that may be left out: nil when absent or null, else its trimmed string as
-  /// `parse` reads it. `invalid` words the error, given the value as the caller wrote it.
+  /// Nil when absent or null, else its trimmed string as `parse` reads it. `invalid` words the
+  /// error, given the value as the caller wrote it.
   private static func optionalArgument<T>(
     _ raw: JSON?, _ parse: (String) -> T?, invalid: (String) -> String
   ) throws -> T? {
@@ -1703,12 +1647,12 @@ public final class SubagentCoordinator {
     return value
   }
 
-  /// A null default lets callers distinguish an agent-selected default from an offered mode ID.
   /// Subagents only run in the agent's auto mode or its full-access mode.
   private func subagentModes(for agent: String) -> [SessionChoice] {
     ThreadSession.offeredModes(catalog[agent]?.modes ?? [], subagent: true)
   }
 
+  /// A null default distinguishes an agent-selected default from an offered mode ID.
   private func spawnModes(for agent: String) -> (ids: JSON, defaultMode: JSON) {
     let modes = subagentModes(for: agent)
     let preferred = ThreadSession.preferredAutoModeID(in: modes)
@@ -1726,12 +1670,10 @@ public final class SubagentCoordinator {
   }
 
   private func clampedTimeout(_ j: JSON?) -> Double {
-    let raw = j?.double ?? j?.int.map(Double.init) ?? defaultTimeoutSeconds
-    return min(max(raw, 1), 1800)
+    min(max(j?.double ?? 600, 1), 1800)
   }
 
-  /// `needs_input` is its own state: such a subagent isn't making progress, and nobody
-  /// answers its prompt unless the user does (its mode doesn't auto-approve).
+  /// `needs_input` is its own state: such a subagent makes no progress until the user answers.
   private static func stateName(_ session: ThreadSession?) -> String {
     switch session?.status ?? .idle {
     case .needsInput: return "needs_input"
@@ -1742,12 +1684,13 @@ public final class SubagentCoordinator {
     }
   }
 
-  /// Agents that haven't finished (working, or waiting for the user) anywhere below `threadID`.
+  /// Working, or waiting for the user, anywhere below `threadID`.
   private func runningDescendants(of threadID: UUID, host: any SubagentHost) -> Int {
     ThreadInfo.subtree(rootedAt: threadID, in: host.allThreads())
       .filter { $0.id != threadID && !isSettled($0.id) }.count
   }
 
+  /// `thread` as given: a caller that waited since reading it looks it up again.
   private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true) -> [String: JSON] {
     let session = host.existingSession(thread.id)
     let state = Self.stateName(session)
@@ -1796,8 +1739,8 @@ public final class SubagentCoordinator {
     }
     if let model = session?.currentModel ?? thread.model { obj["model"] = .string(model) }
     if let mode = session?.currentMode ?? thread.mode { obj["mode"] = .string(mode) }
-    // Live value when connected; otherwise the saved request, stored under
-    // "effort" until the agent's own option id is known.
+    // Live when connected; otherwise the saved request, stored under "effort" until the agent's own
+    // option id is known.
     let live = session?.isConnected == true ? session?.effortSetting : nil
     let effortID = session?.effortSetting?.id ?? (thread.isRemote ? nil : catalog[thread.agent]?.effortID)
     if let effort = live?.current ?? thread.settings?["effort"] ?? effortID.flatMap({ thread.settings?[$0] }) {
@@ -1807,8 +1750,8 @@ public final class SubagentCoordinator {
     let running = runningDescendants(of: thread.id, host: host)
     if running > 0 {
       obj["running_subagents"] = .int(running)
-      // Nothing wakes an orchestrator when its background subagents finish, so "idle" alone
-      // would read as all of the delegated work being done.
+      // Nothing wakes an orchestrator when its background subagents finish, so "idle" alone would
+      // read as all delegated work being done.
       if state == "idle" {
         obj["note"] = .string(
           "It ended its turn before its own subagents finished (\(running) unfinished), so this output may be incomplete. "
@@ -1816,8 +1759,8 @@ public final class SubagentCoordinator {
       }
     }
     if let reason = lastStopReason[thread.id] { obj["stop_reason"] = .string(reason) }
-    // The live session is authoritative: it clears its error on recovery (e.g. a
-    // mode picked after a failed one), which never reaches the cached copy.
+    // The live session is authoritative: it clears its error on recovery, which never reaches the
+    // cached copy.
     if let err = session.map({ $0.lastError }) ?? lastErrorMessage[thread.id], !err.isEmpty {
       obj["error"] = .string(err)
     }
@@ -1830,14 +1773,12 @@ public final class SubagentCoordinator {
     return obj
   }
 
-  /// Items emitted during the latest turn (after the most recent user message).
+  /// After the most recent user message.
   public static func itemsSinceLastUser(_ items: [ChatItem]) -> [ChatItem] {
-    guard let idx = items.lastIndex(where: { $0.kind == .user }) else { return items }
-    let next = items.index(after: idx)
-    return next < items.endIndex ? Array(items[next...]) : []
+    Array(items[((items.lastIndex { $0.kind == .user } ?? -1) + 1)...])
   }
 
-  /// Concatenated assistant reply text from the latest turn, capped to protect parent context.
+  /// From the latest turn, capped to protect parent context.
   public static func latestAssistantOutput(in items: [ChatItem], maxChars: Int = 32_000) -> String {
     let text = itemsSinceLastUser(items).filter { $0.kind == .assistant }.map(\.text)
       .joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)

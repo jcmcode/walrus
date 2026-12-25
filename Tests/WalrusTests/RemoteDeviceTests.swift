@@ -492,8 +492,7 @@ func remoteCommandTests(_ t: T) throws {
       "line\nbreak",
     ]
     let echoAgent = dir.appendingPathComponent("echo-agent")
-    try "#!/bin/sh\npwd -P\nprintf '%s\\n' \"$@\"\n".write(to: echoAgent, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: echoAgent.path)
+    try writeScript(echoAgent.path, "#!/bin/sh\npwd -P\nprintf '%s\\n' \"$@\"\n")
     let spec = AgentSpec(id: "echo", name: "Echo", command: [echoAgent.path, "it's", "a $(touch \(marker.path))"])
 
     // Fake ssh for RemoteConnection.folder (which wraps RemoteCommand.list).
@@ -512,8 +511,7 @@ func remoteCommandTests(_ t: T) throws {
       unset ZDOTDIR ENV BASH_ENV
       exec /bin/sh -c "$1"
       """
-    try fakeSSHBody.write(to: fakeSSH, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeSSH.path)
+    try writeScript(fakeSSH.path, fakeSSHBody)
     RemoteCommand.testExecutable = fakeSSH.path
     let listDev = RemoteDevice(name: "QuoteBox", destination: "alice@quotebox")
 
@@ -717,15 +715,21 @@ sys.exit(rc)
 """#
 
 func remoteSessionTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
 
     let prevSSH = RemoteCommand.testExecutable
     defer { RemoteCommand.testExecutable = prevSSH }
 
     let fakeHome = rig.dir.appendingPathComponent("fake-home")
     let ctrlDir = rig.dir.appendingPathComponent("ctrl")
+    /// While it exists the fake ssh can't reach the device.
+    let unreachable = ctrlDir.appendingPathComponent("unreachable")
+    /// Kills the ssh that holds the link to the device.
+    func cutConnection() {
+      let pid = (try? String(contentsOf: ctrlDir.appendingPathComponent("ssh.pid"), encoding: .utf8))
+        .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+      if let pid { kill(pid, SIGKILL) }
+    }
     let remoteWorkdir = rig.dir.appendingPathComponent("remote-repo")
     let supportDir = rig.dir.appendingPathComponent("support")
     for d in [fakeHome, ctrlDir, remoteWorkdir, supportDir] {
@@ -754,8 +758,7 @@ func remoteSessionTests(_ t: T) throws {
       [ -f \(RemoteCommand.quote(ctrlDir.path))/unreachable ] && { echo "ssh: connect to host fakebox: Network is unreachable" >&2; exit 255; }
       exec /bin/sh -c "$cmd"
       """
-    try sshBody.write(to: fakeSSH, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeSSH.path)
+    try writeScript(fakeSSH.path, sshBody)
     RemoteCommand.testExecutable = fakeSSH.path
 
     func relayPIDs() -> [Int32] {
@@ -863,8 +866,7 @@ func remoteSessionTests(_ t: T) throws {
       let pidfile = rig.dir.appendingPathComponent("remote-agent.pid").path
       let agentLine = [rig.python, rig.script.path, pidfile, "--log"].map(RemoteCommand.quote).joined(separator: " ")
       let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, relayPath.path, agentLine])
-      var config = WalrusConfig()
-      config.agents = [spec]
+      var config = WalrusConfig(agents: [spec])
       config.devices = [device]
       config.remoteDevicesEnabled = true
 
@@ -928,13 +930,7 @@ func remoteSessionTests(_ t: T) throws {
       let spec = AgentSpec(id: "fake", name: "Fake",
         command: [rig.python, rig.script.path, pidfile, "--log", "--replay", "--steer"])
       let config = remoteConfig([device])
-      let unreachable = ctrlDir.appendingPathComponent("unreachable")
       func agentPID() -> Int32? { (try? String(contentsOfFile: pidfile, encoding: .utf8)).flatMap { Int32($0) } }
-      func cutConnection() {
-        let pid = (try? String(contentsOf: ctrlDir.appendingPathComponent("ssh.pid"), encoding: .utf8))
-          .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if let pid { kill(pid, SIGKILL) }
-      }
       var ends = 0
       @MainActor func open(_ thread: ThreadInfo, _ items: [ChatItem] = []) -> ThreadSession {
         let s = ThreadSession(thread: thread, spec: spec, cachedItems: items)
@@ -1069,13 +1065,7 @@ func remoteSessionTests(_ t: T) throws {
       let otherPID = rig.dir.appendingPathComponent("other-agent.pid").path
       let other = AgentSpec(id: "other", name: "Other", command: [rig.python, rig.script.path, otherPID])
       var config = remoteConfig([device])
-      let unreachable = ctrlDir.appendingPathComponent("unreachable")
       func history() -> String { (try? String(contentsOfFile: pidfile + ".history", encoding: .utf8)) ?? "" }
-      func cutConnection() {
-        let pid = (try? String(contentsOf: ctrlDir.appendingPathComponent("ssh.pid"), encoding: .utf8))
-          .flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-        if let pid { kill(pid, SIGKILL) }
-      }
       var ends = 0
       @MainActor func open(_ thread: ThreadInfo, _ items: [ChatItem] = []) -> ThreadSession {
         let s = ThreadSession(thread: thread, spec: spec, cachedItems: items)
@@ -1259,8 +1249,7 @@ func remoteSessionTests(_ t: T) throws {
       let orphanProject = Project.remote(on: unknownDev, folder: "/srv/ghost", in: supportDir)
       let pidfile = rig.dir.appendingPathComponent("never-launched.pid").path
       let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
-      var config = WalrusConfig()
-      config.agents = [spec]
+      var config = WalrusConfig(agents: [spec])
       config.devices = []  // device missing
       config.remoteDevicesEnabled = true
 
@@ -1289,15 +1278,13 @@ func remoteSessionTests(_ t: T) throws {
       try RemoteAnchor.prepare(project)
       let pidfile = rig.dir.appendingPathComponent("old-host-agent.pid").path
       let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
-      var config = WalrusConfig()
-      config.agents = [spec]
+      var config = WalrusConfig(agents: [spec])
       config.devices = [device]
       config.remoteDevicesEnabled = true
 
       let thread = ThreadInfo(projectID: project.id, agent: "fake", cwd: project.path)
       let store = makeStore(in: rig.dir.appendingPathComponent("old-host-store"))
       store.seed(project, [thread])
-      store.flush()
       let handoffs = rig.dir.appendingPathComponent("old-host-handoffs")
       let bridge = "/tmp/walrus-remote-test-\(UUID()).sock"
       defer { try? FileManager.default.removeItem(atPath: bridge) }
@@ -1309,16 +1296,10 @@ func remoteSessionTests(_ t: T) throws {
 
       var returned: [ReturnedPrompt] = []
       var accepted: [String] = []
-      var mirrorRef: ThreadSession?
-      client.sessionForDelivery = { [weak client] info in
-        if let m = mirrorRef, m.thread.id == info.id { return m }
-        guard let client else { return nil }
-        let m = client.session(info, spec: spec, cached: [])
+      Mirrors().serve(client, spec: { _ in spec }) { m in
         m.configurePermissions(config: config, project: project)  // as the app does
         m.onPromptsReturned = { _, prompts in returned += prompts }
         m.onSubmissionAccepted = { _, id in accepted.append(id) }
-        mirrorRef = m
-        return m
       }
       try client.start()
       try client.configure(config, projects: [project])
@@ -1354,8 +1335,7 @@ func remoteSessionTests(_ t: T) throws {
       try RemoteAnchor.prepare(project)
       let pidfile = rig.dir.appendingPathComponent("hosted-agent.pid").path
       let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
-      var config = WalrusConfig()
-      config.agents = [spec]
+      var config = WalrusConfig(agents: [spec])
       config.subagentsEnabled = false
       config.browserEnabled = false
       let thread = ThreadInfo(projectID: project.id, agent: "fake", cwd: project.path)
@@ -1365,13 +1345,7 @@ func remoteSessionTests(_ t: T) throws {
       let client = try SessionHostClient(helper: Bundle.main.executableURL!, store: store,
         handoffs: rig.dir.appendingPathComponent("hosted-handoffs"), bridgePath: bridge)
       defer { try? client.quit() }
-      var mirrorRef: ThreadSession?
-      client.sessionForDelivery = { [weak client] info in
-        if let m = mirrorRef { return m }
-        mirrorRef = client?.session(info, spec: spec, cached: [])
-        mirrorRef?.configurePermissions(config: config, project: project)
-        return mirrorRef
-      }
+      Mirrors().serve(client, spec: { _ in spec }) { $0.configurePermissions(config: config, project: project) }
       try client.start()
       // Started before devices and projects existed, as a running app's host was.
       try client.configure(config, projects: [])
@@ -1408,8 +1382,7 @@ func remoteSessionTests(_ t: T) throws {
       }
 
       let fakeNode = binDir.appendingPathComponent("node")
-      try relaylessNode.write(to: fakeNode, atomically: true, encoding: .utf8)
-      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeNode.path)
+      try writeScript(fakeNode.path, relaylessNode)
 
       let fakeNpm = binDir.appendingPathComponent("npm")
       let npmBody = """
@@ -1427,8 +1400,7 @@ func remoteSessionTests(_ t: T) throws {
         EOF
         chmod +x node_modules/.bin/fake-adapter
         """
-      try npmBody.write(to: fakeNpm, atomically: true, encoding: .utf8)
-      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeNpm.path)
+      try writeScript(fakeNpm.path, npmBody)
 
       let npmSpec = AgentSpec(
         id: "fake-npm", name: "FakeNPM",

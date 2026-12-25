@@ -11,7 +11,6 @@ func worktreeRecreateTests(_ t: T) throws {
   _ = Git.stageAll(dir)
   t.expect(Git.commit(dir, message: "base").isOK)
   let fm = FileManager.default
-  func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
   func refs(_ pattern: String) -> [String] {
     rev(dir, ["for-each-ref", "--format=%(refname)", pattern]).split(separator: "\n").map(String.init)
   }
@@ -30,7 +29,7 @@ func worktreeRecreateTests(_ t: T) throws {
   t.expect(cleanNotes.first?.hasSuffix("/head") == true)
   t.eq(rev(dir, ["rev-parse", "--verify", cleanNotes.first ?? "missing"]), cleanHead)
   t.eq(try Git.recreateWorktree(repo: dir, path: clean, branch: "feat/clean").get(), RecreatedWorktree())
-  t.eq(read(clean + "/work.txt"), "w\n")
+  t.eq(fileText(clean + "/work.txt"), "w\n")
   t.eq(rev(clean, ["branch", "--show-current"]), "feat/clean")
   t.eq(rev(clean, ["status", "--porcelain"]), "")
   t.eq(refs("refs/walrus/removed/"), [])
@@ -67,9 +66,9 @@ func worktreeRecreateTests(_ t: T) throws {
   var expected = RecreatedWorktree()
   expected.restoredChanges = true
   t.eq(try Git.recreateWorktree(repo: dir, path: dirty, branch: "feat/dirty").get(), expected)
-  t.eq(read(dirty + "/committed.txt"), "c2\n")
-  t.eq(read(dirty + "/staged.txt"), "s\n")
-  t.eq(read(dirty + "/untracked.txt"), "u\n")
+  t.eq(fileText(dirty + "/committed.txt"), "c2\n")
+  t.eq(fileText(dirty + "/staged.txt"), "s\n")
+  t.eq(fileText(dirty + "/untracked.txt"), "u\n")
   t.expect(!fm.fileExists(atPath: dirty + "/gone.txt"))
   t.eq(rev(dirty, ["status", "--porcelain"]), statusBefore)
   t.eq(Git.commitsAhead(dir, base: "main", branch: "feat/dirty"), 1)
@@ -154,7 +153,7 @@ func worktreeRecreateTests(_ t: T) throws {
   let movedBack = try Git.recreateWorktree(repo: dir, path: moved, branch: "feat/moved").get()
   t.expect(!movedBack.restoredChanges)
   t.eq(movedBack.recoveryBranch, movedSaved)
-  t.eq(read(moved + "/base.txt"), "base\n")
+  t.eq(fileText(moved + "/base.txt"), "base\n")
   t.eq(rev(dir, ["show", "\(movedSaved ?? "missing"):base.txt"]), "edited")
   t.eq(refs("refs/walrus/removed/"), [])
 
@@ -181,7 +180,7 @@ func worktreeRecreateTests(_ t: T) throws {
   let byHand = try add("feat/by-hand")
   try fm.removeItem(atPath: byHand)
   t.expect(Git.recreateWorktree(repo: dir, path: byHand, branch: "feat/by-hand").isOK)
-  t.eq(read(byHand + "/base.txt"), "base\n")
+  t.eq(fileText(byHand + "/base.txt"), "base\n")
 
   // A branch checked out somewhere else is refused, and nothing is left at the path.
   let elsewhere = try add("feat/elsewhere")
@@ -225,7 +224,7 @@ func worktreeRecreateTests(_ t: T) throws {
   let partialBack = try Git.recreateWorktree(repo: dir, path: partial, branch: "feat/partial").get()
   t.expect(partialBack.restoredChanges)
   t.eq(partialBack.recoveryBranch, partialSaved)
-  t.eq(read(partial + "/base.txt"), "working version\n")
+  t.eq(fileText(partial + "/base.txt"), "working version\n")
   t.eq(rev(dir, ["show", "\(partialSaved ?? "missing")^:base.txt"]), "staged version")
   sh(dir, ["branch", "-D", partialSaved ?? "missing"])
 
@@ -442,7 +441,6 @@ private func worktreeRecreateGuardTests(_ t: T, dir: String, wtRoot: String) thr
 private func worktreeRecreatePathFormTests(_ t: T, dir: String, wtRoot: String) throws {
   let wtRoot = Git.canonicalPath(wtRoot)  // as git lists it: /private/var, not /var
   let fm = FileManager.default
-  func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
   var restored = RecreatedWorktree()
   restored.restoredChanges = true
   let ignoresCase = (try? URL(fileURLWithPath: wtRoot).resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
@@ -457,7 +455,7 @@ private func worktreeRecreatePathFormTests(_ t: T, dir: String, wtRoot: String) 
     t.expect(caseSaved != nil)
     let lower = wtRoot + "/casewt"
     t.eq(try Git.recreateWorktree(repo: dir, path: lower, branch: "feat/case").get(), restored)
-    t.eq(read(lower + "/wip.txt"), "w\n")
+    t.eq(fileText(lower + "/wip.txt"), "w\n")
     t.eq(removedNotes(dir), [])
     t.eq(rev(dir, ["for-each-ref", "refs/heads/\(caseSaved ?? "missing")"]), "")
     // Forgetting under a third spelling drops them too, and keeps the recovery branch.
@@ -495,7 +493,7 @@ private func worktreeRecreatePathFormTests(_ t: T, dir: String, wtRoot: String) 
   write(nfd, "wip.txt", "u\n")
   t.expect(try Git.removeWorktreeKeepingThreads(path: nfd).get() != nil)
   t.eq(try Git.recreateWorktree(repo: dir, path: nfc, branch: "feat/unicode").get(), restored)
-  t.eq(read(nfc + "/wip.txt"), "u\n")
+  t.eq(fileText(nfc + "/wip.txt"), "u\n")
   t.eq(removedNotes(dir), [])
   let unicodeSaved = try Git.removeWorktreeKeepingThreads(path: nfc).get()
   t.eq(removedNotes(dir).count, 5)
@@ -529,7 +527,7 @@ private func worktreeRecreatePathFormTests(_ t: T, dir: String, wtRoot: String) 
     t.eq(removedNotes(dir).filter { $0.hasPrefix(oldBase + "/") }.count, 4)
   }
   t.eq(try Git.recreateWorktree(repo: dir, path: legacy, branch: "feat/legacy").get(), restored)
-  t.eq(read(legacy + "/wip.txt"), "l\n")
+  t.eq(fileText(legacy + "/wip.txt"), "l\n")
   t.eq(removedNotes(dir), [])
   t.eq(rev(dir, ["for-each-ref", "refs/heads/\(legacySaved ?? "missing")"]), "")
 }
@@ -538,7 +536,6 @@ private func worktreeRecreatePathFormTests(_ t: T, dir: String, wtRoot: String) 
 private func worktreeRecreateRestoreTests(_ t: T, dir: String, wtRoot: String) throws {
   let wtRoot = Git.canonicalPath(wtRoot)  // as git lists it: /private/var, not /var
   let fm = FileManager.default
-  func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
   func add(_ branch: String) throws -> String { try Git.addWorktree(repo: dir, branch: branch, root: wtRoot).get() }
   func branchExists(_ name: String) -> Bool {
     Shell.run(["git", "-C", dir, "show-ref", "--verify", "--quiet", "refs/heads/\(name)"]).ok
@@ -572,7 +569,7 @@ private func worktreeRecreateRestoreTests(_ t: T, dir: String, wtRoot: String) t
   t.eq(customBack.recoveryBranch, nil as String?)
   t.expect(branchExists("walrus-wt-delete-custom"))
   t.expect(branchExists(customSaved))
-  t.eq(read(custom + "/wip.txt"), "c\n")
+  t.eq(fileText(custom + "/wip.txt"), "c\n")
   t.eq(removedNotes(dir), [])
   sh(dir, ["branch", "-D", "walrus-wt-delete-custom", customSaved])
 
@@ -588,8 +585,8 @@ private func worktreeRecreateRestoreTests(_ t: T, dir: String, wtRoot: String) t
   t.expect(hookedBack.restoredChanges)
   t.expect(!hookedBack.restoreFailed)
   t.eq(hookedBack.recoveryBranch, hookedSaved)
-  t.eq(read(hooked + "/base.txt"), "saved edit\n")
-  t.eq(read(hooked + "/hook-made.txt"), "made\n")
+  t.eq(fileText(hooked + "/base.txt"), "saved edit\n")
+  t.eq(fileText(hooked + "/hook-made.txt"), "made\n")
   t.expect(branchExists(hookedSaved ?? "missing"))
   t.eq(removedNotes(dir), [])
   sh(dir, ["branch", "-D", hookedSaved ?? "missing"])
@@ -610,8 +607,8 @@ private func worktreeRecreateRestoreTests(_ t: T, dir: String, wtRoot: String) t
   t.expect(removedNotes(dir).contains { $0.hasSuffix("/work") })
   t.expect(!lockedBack.recreatedBranch)
   t.eq(lockedBack.recoveryBranch, lockedSaved)
-  t.eq(read(locked + "/base.txt"), "locked edit\n")
-  t.eq(read(locked + "/untracked.txt"), "u\n")
+  t.eq(fileText(locked + "/base.txt"), "locked edit\n")
+  t.eq(fileText(locked + "/untracked.txt"), "u\n")
   t.eq(rev(dir, ["show", "\(lockedSaved ?? "missing"):base.txt"]), "locked edit")
   t.eq(rev(dir, ["show", "\(lockedSaved ?? "missing"):untracked.txt"]), "u")
   sh(dir, ["branch", "-D", lockedSaved ?? "missing"])

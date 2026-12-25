@@ -196,13 +196,12 @@ func gitGraphCommandTests(_ t: T) throws {
   // Offshoot branch tip node
   let featCmds = GitGraphCommands.suggestions(for: byHash["f222222"]!, in: graph)
   let featStrings = featCmds.map(\.command)
-  t.expect(featStrings.contains("git show f222222"))
-  t.expect(featStrings.contains("git diff f222222..HEAD"))
-  t.expect(featStrings.contains("git diff main...feat/login"))
-  t.expect(featStrings.contains("git switch feat/login"))
-  t.expect(featStrings.contains("git merge feat/login"))
-  t.expect(featStrings.contains("git rebase main feat/login"))
-  t.expect(featStrings.contains("git cherry-pick f222222"))
+  for part in [
+    "git show f222222", "git diff f222222..HEAD", "git diff main...feat/login", "git switch feat/login",
+    "git merge feat/login", "git rebase main feat/login", "git cherry-pick f222222"
+  ] {
+    t.expect(featStrings.contains(part), part)
+  }
   t.expect(featCmds.allSatisfy { !$0.explanation.isEmpty })
 
   // Historical non-tip node on slash-named branch `feat/login` still resolves `feat/login`!
@@ -259,29 +258,25 @@ func gitGraphRepoTests(_ t: T) throws {
 
   // 3. Populate repo with main, a merged branch, an unmerged branch, and a dirty file
   try "v1\n".write(toFile: dir + "/README.md", atomically: true, encoding: .utf8)
-  try git(dir, ["add", "README.md"])
-  try git(dir, ["commit", "-m", "Initial commit"])
+  try gitCommit(dir, "Initial commit", "README.md")
   let rootHash = try git(dir, ["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
 
   // Merged branch `feat/ui`
   try git(dir, ["checkout", "-b", "feat/ui"])
   try "ui\n".write(toFile: dir + "/ui.swift", atomically: true, encoding: .utf8)
-  try git(dir, ["add", "ui.swift"])
-  try git(dir, ["commit", "-m", "Add UI panel"])
+  try gitCommit(dir, "Add UI panel", "ui.swift")
 
   // Advance main and merge feat/ui with --no-ff
   try git(dir, ["checkout", "main"])
   try "core\n".write(toFile: dir + "/core.swift", atomically: true, encoding: .utf8)
-  try git(dir, ["add", "core.swift"])
-  try git(dir, ["commit", "-m", "Add core engine"])
+  try gitCommit(dir, "Add core engine", "core.swift")
   try git(dir, ["merge", "--no-ff", "feat/ui", "-m", "Merge feat/ui into main"])
   let mergeHash = try git(dir, ["rev-parse", "HEAD"]).trimmingCharacters(in: .whitespacesAndNewlines)
 
   // Unmerged branch `feat/auth`
   try git(dir, ["checkout", "-b", "feat/auth"])
   try "auth\n".write(toFile: dir + "/auth.swift", atomically: true, encoding: .utf8)
-  try git(dir, ["add", "auth.swift"])
-  try git(dir, ["commit", "-m", "Add auth middleware"])
+  try gitCommit(dir, "Add auth middleware", "auth.swift")
 
   // Uncommitted working tree change
   try "wip\n".write(toFile: dir + "/wip.txt", atomically: true, encoding: .utf8)

@@ -3,22 +3,18 @@ import Observation
 import SwiftUI
 import WalrusCore
 
-/// A thread's "Terminal UI" mode: the agent's own TUI (`claude --resume <id>`, `codex resume <id>`,
-/// …) runs in a tmux session on the walrus socket and replaces the transcript + composer in that
-/// thread's pane. The mode itself is `ThreadSession.handedOff` (persisted as
-/// `ThreadInfo.terminalHandoff`), so it survives relaunch; while it's on, the app's ACP agent stays
-/// stopped. Switching back to Chat stops the TUI and reloads the conversation over ACP.
+/// "Terminal UI" mode: the agent's own TUI runs in a tmux session in place of the chat. The mode is
+/// `ThreadSession.handedOff` (persisted as `ThreadInfo.terminalHandoff`); meanwhile the app's ACP
+/// agent stays stopped. Switching back stops the TUI and reloads the conversation over ACP.
 @MainActor
 @Observable
 final class AgentTUIState {
   static let shared = AgentTUIState()
-  /// Threads leaving Terminal UI: the TUI is being stopped before the chat reloads. They already
-  /// show the chat (composer disabled) so the switch feels instant.
+  /// The TUI is still stopping; the chat already shows (composer disabled) so it feels instant.
   fileprivate(set) var returning: Set<UUID> = []
-  /// Restored TUI threads whose tmux session has already been checked this run, so switching
-  /// back to them mounts the terminal on the first frame without a blank flash.
+  /// Restored TUIs already checked this run: switching back mounts without a blank flash.
   fileprivate(set) var reconciled: Set<UUID> = []
-  /// When each thread's TUI was started during this app run.
+  /// This run only.
   @ObservationIgnored fileprivate var started: [UUID: Date] = [:]
   /// First message for a thread started directly in Terminal UI, passed to the TUI on launch.
   @ObservationIgnored fileprivate var initialPrompt: [UUID: String] = [:]
@@ -30,15 +26,14 @@ final class AgentTUIState {
 
 @MainActor
 enum OpenInTerminal {
-  /// A TUI that exits sooner than this after starting probably failed (bad resume id, missing
-  /// CLI): keep its pane showing "exited" instead of silently flipping back to chat.
+  /// An earlier exit probably means a failure: keep showing "exited", don't flip back to chat.
   static let quickExit: TimeInterval = 3
 
   static func sessionName(_ t: ThreadInfo) -> String {
     Tmux.sessionName("tui-" + t.id.uuidString.lowercased())
   }
 
-  /// The command that starts the agent's TUI on this conversation (fresh when it has none yet).
+  /// Resumes this conversation, or starts fresh when it has none yet.
   nonisolated static func command(
     for t: ThreadInfo, spec: AgentSpec, initialPrompt: String?, claudeHasSession: (String, String) -> Bool
   ) -> String {
@@ -47,7 +42,7 @@ enum OpenInTerminal {
     let separator = endsOptionsBeforePrompt(spec) ? " --" : ""
     let prompt = initialPrompt.map { separator + " " + Shell.quote($0) } ?? ""
     if let id = t.acpSessionID, let r = spec.resumeCommand {
-      // Claude never saved an empty chat. Continue on the same id when the TUI first writes it.
+      // Claude never saved an empty chat: continue on the same id once the TUI first writes it.
       if isClaude(spec), !claudeHasSession(id, t.cwd) {
         return tui + " --session-id " + Shell.quote(id) + prompt
       }
@@ -56,7 +51,7 @@ enum OpenInTerminal {
     return tui + prompt
   }
 
-  /// Resolve the displayed command and its private bridge flags once, when a terminal launches.
+  /// Resolves the displayed command and its private bridge flags once, when a terminal launches.
   static func launchCommand(for session: ThreadSession, model: AppModel) async -> TerminalLaunch {
     let thread = session.thread, spec = session.spec
     let name = sessionName(thread)
@@ -81,8 +76,8 @@ enum OpenInTerminal {
     }
     launch = ACPAgent.trustingWorkspace(tuiCommand: launch)
     // Like chat agents (ACPAgent), the TUI gets the `open` shim and is marked as an agent, so
-    // nothing it opens or launches takes the user's focus. Codex rebuilds PATH in a login
-    // shell for each command, so its copy is pinned through its own config as well.
+    // nothing it launches takes the user's focus. Codex rebuilds PATH in a login shell for each
+    // command, so its copy is also pinned through its own config.
     var environment = [LaunchActivation.agentMarker: "1"]
     if let path = await Task.detached(operation: { AgentShims.prepending(to: Shell.environment["PATH"]) }).value {
       environment["PATH"] = path
@@ -94,7 +89,6 @@ enum OpenInTerminal {
     return TerminalLaunch(label: base, command: launch, environment: environment, mcp: revision ?? MCPLaunch(ids: []))
   }
 
-  /// Agents whose TUI takes a first prompt as a positional argument.
   static func acceptsInitialPrompt(_ spec: AgentSpec) -> Bool {
     ["claude", "codex", "grok", "cursor-agent", "agent"].contains(tuiExecutable(spec))
   }
@@ -109,9 +103,8 @@ enum OpenInTerminal {
     return (cmd as NSString).lastPathComponent
   }
 
-  /// Prepare a brand-new thread to open straight into its agent's TUI (before any view shows it).
-  /// Claude gets a fresh conversation id up front (`claude --session-id`), so switching to chat
-  /// later loads the same conversation.
+  /// Before any view shows it. Claude gets a conversation id up front (`claude --session-id`), so
+  /// switching to chat later loads the same conversation.
   static func startInTerminalUI(_ t: inout ThreadInfo, spec: AgentSpec, prompt: String) {
     t.terminalHandoff = true
     if isClaude(spec) { t.acpSessionID = UUID().uuidString.lowercased() }
@@ -120,14 +113,12 @@ enum OpenInTerminal {
     if !p.isEmpty, acceptsInitialPrompt(spec) { AgentTUIState.shared.initialPrompt[t.id] = p }
   }
 
-  /// The thread's TUI was stopped after it launched: a remount must not send its first prompt
-  /// a second time.
+  /// The TUI was stopped after it launched: a remount must not send its first prompt again.
   static func forgetInitialPrompt(_ id: UUID) { AgentTUIState.shared.initialPrompt[id] = nil }
 
-  /// The thread's folder went away with its TUI: a later start resumes the conversation and
-  /// must not send the first prompt a second time, and the stopped TUI is neither "just
-  /// started" nor already checked. Call only once the folder is really gone: a removal that
-  /// was refused keeps all of it.
+  /// The thread's folder went away with its TUI: a later start resumes the conversation, must not
+  /// send the first prompt again, and counts neither as "just started" nor as already checked. Call
+  /// only once the folder is really gone: a refused removal keeps all of it.
   static func forgetTUIState(_ id: UUID) {
     let state = AgentTUIState.shared
     state.initialPrompt[id] = nil
@@ -145,8 +136,7 @@ enum OpenInTerminal {
       && !AgentTUIState.shared.returning.contains(session.thread.id)
   }
 
-  /// Switch the thread's pane to the agent's own TUI, continuing this conversation. Focuses the
-  /// TUI if it's already showing.
+  /// Continues this conversation in the agent's own TUI, or focuses it if already showing.
   static func open(session: ThreadSession, model: AppModel) {
     let t = session.thread
     let name = sessionName(t)
@@ -154,16 +144,15 @@ enum OpenInTerminal {
       TerminalCache.shared.states[name]?.requestFocus()
       return
     }
-    // The agent's own TUI would resume the new session without the earlier conversation:
-    // the handoff only travels with a chat message (`AgentHandoff`).
+    // A pending handoff only travels with a chat message (`AgentHandoff`); the TUI would miss it.
     guard canSwitch(session, model: model), session.thread.pendingAgentHandoff == nil else { return }
-    // A TUI that ended earlier left a dead surface behind: start over.
+    // A TUI that ended earlier left a dead surface behind.
     if TerminalCache.shared.ended.contains(name) { TerminalCache.shared.remove(name) }
     AgentTUIState.shared.started[t.id] = Date()
     session.handedOff = true  // stops the ACP agent; the pane swaps to AgentTUIView
   }
 
-  /// Leave the TUI: stop its tmux session and reload the conversation in the app's agent.
+  /// Stops the TUI's tmux session and reloads the conversation in the app's agent.
   static func resumeHere(session: ThreadSession, model: AppModel) {
     let state = AgentTUIState.shared
     let id = session.thread.id
@@ -206,14 +195,14 @@ enum OpenInTerminal {
     setTerminalUI(!session.handedOff, session: session, model: model)
   }
 
-  /// Menu / palette entry point: acts on the selected pane's thread at call time.
+  /// Acts on the selected pane's thread at call time.
   static func toggleSelected(model: AppModel) {
     guard let t = model.selectedThread else { return }
     if let s = model.existingSession(t.id) { return toggle(session: s, model: model) }
     Task { if let s = await model.loadSession(for: t) { toggle(session: s, model: model) } }
   }
 
-  /// The TUI process exited (e.g. `/exit`): go back to chat, unless it died right away.
+  /// The TUI exited (e.g. `/exit`): go back to chat, unless it died right away.
   static func tuiEnded(session: ThreadSession, model: AppModel) {
     guard session.handedOff else { return }
     if let started = AgentTUIState.shared.started[session.thread.id],
@@ -231,9 +220,8 @@ enum OpenInTerminal {
     TerminalCache.shared.remove(name)
   }
 
-  /// A thread restored in Terminal UI mode: a TUI whose process already exited (dead pane) is
-  /// cleared so it starts fresh; if there's also no conversation id it would only start an
-  /// unrelated fresh TUI, so put the thread back in chat instead.
+  /// A restored TUI that already exited (dead pane) is cleared so it starts fresh. Without a
+  /// conversation id that would be unrelated, so the thread goes back to chat.
   static func reconcile(session: ThreadSession, model: AppModel) async {
     let t = session.thread
     let state = AgentTUIState.shared
@@ -251,8 +239,7 @@ enum OpenInTerminal {
     }.value
     guard !Task.isCancelled, session.handedOff, !state.isReconciled(t.id) else { return }
     state.reconciled.insert(t.id)
-    // The view only mounts the terminal after this returns, so a cleared session simply starts
-    // fresh; one without a conversation id goes back to chat instead.
+    // The view mounts the terminal only after this returns.
     if alive == false, t.acpSessionID == nil { resumeHere(session: session, model: model) }
   }
 
@@ -261,7 +248,6 @@ enum OpenInTerminal {
   }
 }
 
-/// "Chat | Terminal UI" segmented switch for one thread. Reusable (pane chrome, top bar).
 struct ThreadModeSwitch: View {
   @Environment(AppModel.self) private var model
   let session: ThreadSession
@@ -274,8 +260,7 @@ struct ThreadModeSwitch: View {
       segment("Chat", symbol: "bubble.left", active: !tui) {
         OpenInTerminal.setTerminalUI(false, session: session, model: model)
       }
-      // Not the "terminal" glyph: that is the top bar's terminal beside the chat (⌘T), a
-      // different thing. This is the agent's own app running in place of the chat.
+      // Not the "terminal" glyph: that is the top bar's terminal beside the chat (⌘T).
       segment(
         "Terminal UI", symbol: "text.and.command.macwindow", help: "Agent's own terminal UI (⇧⌘T)", active: tui
       ) {
@@ -312,12 +297,11 @@ struct ThreadModeSwitch: View {
   }
 }
 
-/// The pane content in Terminal UI mode: a slim header (agent, command, mode switch) over the
-/// agent's TUI in an embedded Ghostty terminal.
+/// A slim header over the agent's TUI in an embedded Ghostty terminal.
 struct AgentTUIView: View {
   @Environment(AppModel.self) private var model
   let session: ThreadSession
-  /// Snapshot override: render the chrome without a live terminal.
+  /// For snapshots: render the chrome without a live terminal.
   var preview = false
 
   private var cache: TerminalCache { .shared }

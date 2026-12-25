@@ -1,10 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Light markdown coloring for the Code view: headings, fenced and inline code, links, list
-/// markers, quotes and emphasis. It only changes attributes, never characters, so typing,
-/// undo and the caret are unaffected. Restyles the whole text per edit, which is fast for
-/// documents of a few thousand lines; very large ones stay plain.
+/// Only changes attributes, never characters, so typing, undo and the caret are unaffected.
+/// Restyles the whole text per edit; very large documents stay plain.
 @MainActor
 enum MarkdownSourceStyler {
   static let maxLength = 300_000
@@ -43,8 +41,7 @@ enum MarkdownSourceStyler {
     let italic = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
     let s = storage.string
 
-    // Fenced code first: nothing inside a fence is styled as markdown.
-    // A fence closes only on the same marker it opened with (``` or ~~~).
+    // First: nothing in a fence is styled. It closes only on its own marker (``` or ~~~).
     var fenced: [NSRange] = []
     var open: (range: NSRange, marker: String)?
     for m in fence.matches(in: s, range: full) {
@@ -61,10 +58,15 @@ enum MarkdownSourceStyler {
       fenced.append(NSRange(location: start.range.location, length: full.length - start.range.location))
     }
     for r in fenced { storage.addAttribute(.foregroundColor, value: code, range: r) }
-    func outsideCode(_ r: NSRange) -> Bool { !fenced.contains { NSIntersectionRange($0, r).length > 0 } }
 
     func each(_ re: NSRegularExpression, _ body: (NSRange) -> Void) {
-      for m in re.matches(in: s, range: full) where outsideCode(m.range) { body(m.range) }
+      // Both lists are in document order, so each fence is passed at most once per pattern.
+      var remaining = fenced[...]
+      for match in re.matches(in: s, range: full) {
+        while let first = remaining.first, NSMaxRange(first) <= match.range.location { remaining = remaining.dropFirst() }
+        if let first = remaining.first, NSIntersectionRange(first, match.range).length > 0 { continue }
+        body(match.range)
+      }
     }
     each(quote) { storage.addAttribute(.foregroundColor, value: muted, range: $0) }
     each(rule) { storage.addAttribute(.foregroundColor, value: muted, range: $0) }

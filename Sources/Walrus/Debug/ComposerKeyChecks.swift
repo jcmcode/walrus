@@ -13,8 +13,7 @@ enum ComposerKeyChecks {
     s.updateSpec(AgentSpec(id: "check", name: "Check", command: ["/usr/bin/false"]))
     s.modes = sample.modes
     s.currentMode = sample.currentMode
-    var failures: [String] = []
-    func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
+    let failures = CheckFailures(), expect = failures.expect
     func settle() { Snapshots.spin(0.15) }
 
     // A second thread of the same project, loaded, whose prompt the first can recall.
@@ -34,28 +33,16 @@ enum ComposerKeyChecks {
     }
 
     let (window, editor) = mount(s, in: r.model, size: CGSize(width: 700, height: 160))
-    defer {
-      window.contentView = nil
-      window.close()
-    }
+    defer { window.discard() }
     guard let tv = editor else {
       print("composer keys: FAILED: no editor in the composer")
       Snapshots.record("composer keys: no editor in the composer")
       return
     }
-    /// The characters a real press of each key carries. An event with none matches every menu
-    /// item that has no shortcut: a plain Tab the composer passed on chose "About Walrus" and
-    /// put the About panel in the middle of the user's screen until the run ended.
-    let characters: [UInt16: String] = [
-      36: "\r", 48: "\t",
-      125: String(UnicodeScalar(NSDownArrowFunctionKey)!), 126: String(UnicodeScalar(NSUpArrowFunctionKey)!),
-    ]
     func press(_ keyCode: UInt16, _ flags: NSEvent.ModifierFlags) {
-      guard let chars = characters[keyCode] else {
-        failures.append("no characters known for key \(keyCode)")
-        return
+      guard let e = Snapshots.keyDown(code: keyCode, flags, in: window) else {
+        return expect(false, "no characters known for key \(keyCode)")
       }
-      guard let e = Snapshots.keyDown(chars, code: keyCode, flags, in: window) else { return }
       tv.keyDown(with: e)
       settle()
     }
@@ -108,7 +95,7 @@ enum ComposerKeyChecks {
       popup.completeMention("Sources/App.swift")
       expect(applied == "@Sources/App.swift ", "completion still blocked after unmarking")
     } else {
-      failures.append("missing composer editor sync")
+      expect(false, "missing composer editor sync")
     }
     tv.selectAll(nil)
     // Typing reaches the model's drafts, and through `didSet` the draft store.
@@ -195,17 +182,14 @@ enum ComposerKeyChecks {
 
     peerChecks(r, expect: expect)
 
-    print(failures.isEmpty ? "composer keys: ok" : failures.map { "composer keys: FAILED: \($0)" }.joined(separator: "\n"))
-    failures.forEach { Snapshots.record("composer keys: \($0)") }
+    failures.report("composer keys", failed: "composer keys: FAILED: ")
   }
 
   /// A composer for `session` in a hidden window, and its editor once SwiftUI has mounted it.
   private static func mount(
     _ session: ThreadSession, in model: AppModel, size: CGSize
   ) -> (NSWindow, ComposerNSTextView?) {
-    let composer = ComposerView(session: session).environment(model).frame(width: size.width, height: size.height)
-    let host = NSHostingView(rootView: composer)
-    let window = Snapshots.hiddenWindow(host, size: size)
+    let (window, host) = Snapshots.mount(ComposerView(session: session), model, size: size)
     Snapshots.spin(0.15)
     return (window, host.firstDescendant(of: ComposerNSTextView.self))
   }
@@ -214,14 +198,12 @@ enum ComposerKeyChecks {
   /// A late successful answer exercises the send even when the probe ignored cancellation.
   private static func peerChecks(_ r: Snapshots.Renderer, expect: (Bool, String) -> Void) {
     // Outside the snapshot folder, which holds only PNGs, and removed when the check ends.
-    let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-composer-check-\(UUID().uuidString)")
+    let scratch = Snapshots.tempDirectory("composer-check")
     let model = Snapshots.scratchModel(in: scratch)
     let project = Project(name: "Composer checks", path: r.dir.path)
     let thread = ThreadInfo(projectID: project.id, agent: "check", title: "peers", cwd: project.path)
     let other = ThreadInfo(projectID: project.id, agent: "check", title: "other", cwd: project.path)
-    model.projects = [project]
-    model.threads = [thread, other]
-    model.selection = thread.id
+    model.stage([project], [thread, other])
     let c = model.session(for: thread, cachedItems: [])
     c.updateSpec(AgentSpec(id: "check", name: "Check", command: ["/usr/bin/false"]))
     c.onError = nil
@@ -253,8 +235,7 @@ enum ComposerKeyChecks {
       Self.mount(session, in: owner ?? model, size: CGSize(width: 600, height: 120))
     }
     func unmount(_ w: NSWindow) {
-      w.contentView = nil
-      w.close()
+      w.discard()
       wait()
     }
     func returnNow(_ tv: ComposerNSTextView, _ w: NSWindow) {
@@ -379,8 +360,7 @@ enum ComposerKeyChecks {
     // to this check. A child waiting for its fake adapter to initialize is busy on the host.
     guard let helper = ProcessInfo.processInfo.environment["WALRUS_MCP_BIN"], !helper.isEmpty else { return }
     do {
-      let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-stop-\(UUID())")
-      defer { try? FileManager.default.removeItem(at: dir) }
+      let dir = Snapshots.tempDirectory("stop")
       let store = Store(stateURL: dir.appendingPathComponent("state.json"), threadsDir: dir.appendingPathComponent("threads"))
       let client = try SessionHostClient(helper: URL(fileURLWithPath: helper), store: store,
         handoffs: dir.appendingPathComponent("handoffs"), bridgePath: "/tmp/walrus-stop-\(UUID()).sock")

@@ -1,10 +1,9 @@
 import Foundation
 
-/// Files in a working directory (tracked + untracked, respecting .gitignore when in a repo).
-/// Synchronous: call off the main thread.
+/// Tracked + untracked files, respecting .gitignore in a repo. Synchronous: call off the main
+/// thread.
 public enum FileIndex {
-  /// The files plus, when the listing failed, a short reason. An empty `files` with a nil
-  /// `error` is a genuinely empty folder; views show the error instead of an unexplained blank.
+  /// Empty `files` with a nil `error` is a genuinely empty folder.
   public struct Listing: Equatable, Sendable {
     public var files: [String]
     public var error: String?
@@ -14,9 +13,8 @@ public enum FileIndex {
     }
   }
 
-  /// `git ls-files` on a huge monorepo can take well over 10 s the first time (cold cache), and
-  /// the index is the only source of truth inside a repository (see below), so give it room
-  /// before reporting a timeout.
+  /// `git ls-files` on a huge monorepo can take well over 10 s with a cold cache, and nothing else
+  /// can stand in for it inside a repository.
   public static let listTimeout: TimeInterval = 30
 
   public static func list(cwd: String, limit: Int = 20000) -> [String] {
@@ -30,11 +28,9 @@ public enum FileIndex {
       return Listing(files: r.stdout.utf8.split(separator: 0, maxSplits: limit).prefix(limit)
         .map { String(decoding: $0, as: UTF8.self) })
     }
-    /// git failing inside a repository (a timeout on a huge tree, a broken index) must not fall
-    /// back to a walk: it knows no `.gitignore` and would list ignored files such as `.env`.
-    /// Same rule as `FileContentSearch`. Say why the list is empty instead.
+    /// git failing inside a repository must not fall back to a walk, which knows no `.gitignore`
+    /// and would list files such as `.env`. Same rule as `FileContentSearch`.
     if FileContentSearch.isRepository(cwd) { return Listing(files: [], error: failureMessage(r)) }
-    // Outside a repository, skip hidden and expensive directories.
     var out: [String] = []
     let skip = skippedDirectories
     let base = URL(fileURLWithPath: cwd)
@@ -51,7 +47,7 @@ public enum FileIndex {
     return Listing(files: out)
   }
 
-  /// One line for a failed `git ls-files`: a timeout, or the first line git printed.
+  /// A timeout, or the first line git printed.
   package static func failureMessage(_ r: Shell.Result) -> String {
     if r.status == 124 { return "Listing files timed out" }
     let first = r.stderr.split(whereSeparator: \.isNewline)
@@ -59,12 +55,12 @@ public enum FileIndex {
     return "Couldn't list files: " + (first ?? "git exited with status \(r.status)")
   }
 
-  /// Directories not worth walking outside a repository, where no ignore rules say so.
+  /// Outside a repository, where no ignore rules say so.
   package static let skippedDirectories: Set<String> = [
     ".git", "node_modules", ".build", "target", "build", "dist", ".venv",
   ]
 
-  /// Simple fuzzy score (subsequence match, bonuses for basename / consecutive chars). nil = no match.
+  /// Subsequence match with bonuses for basename / consecutive chars. nil = no match.
   public static func score(_ query: String, _ path: String) -> Int? {
     score(lowercaseQuery: query.lowercased(), path: path)
   }
@@ -92,8 +88,8 @@ public enum FileIndex {
     package let score: Int
   }
 
-  /// Keep only the best requested hits and one batch of candidates. Stable sorting
-  /// preserves index order for ties, including when later batches score equally.
+  /// Keeps only the best hits and one batch of candidates. Stable sorting preserves index order for
+  /// ties across batches.
   package static func matches(_ paths: [String], query: String, limit: Int, showInitial: Bool = false) -> [Match] {
     guard limit > 0 else { return [] }
     if query.isEmpty { return showInitial ? paths.prefix(limit).map { Match(path: $0, score: 0) } : [] }

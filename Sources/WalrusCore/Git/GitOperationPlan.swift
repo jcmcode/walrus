@@ -1,20 +1,17 @@
 import Foundation
 
 extension Git {
-  /// Reads only. `cwd` is the folder the user is looking at; the plan's `checkout` may differ.
+  /// Reads only. `cwd` is the folder the user is looking at; the plan's `checkout` may differ. Run
+  /// the returned `operation`: it is the one asked for with full commit IDs, and no fast-forward
+  /// where there can't be one.
   ///
-  /// A blocked plan keeps its pictures whenever they still say something true about what was
-  /// asked. `after` is nil when nothing would move (already up to date) or when Git was never
-  /// asked what would come out (merges in the range, no shared history). With a conflict,
-  /// `after` is what the operation gives once the conflict is resolved.
+  /// A blocked plan keeps pictures that still say something true. `after` is nil when nothing would
+  /// move or Git was never asked what would come out (merges in the range, no shared history). With
+  /// a conflict, it is the result once that is resolved.
   ///
-  /// The plan's `operation` is the one asked for made exact: commit IDs in full, and no
-  /// fast-forward where there can't be one. Run that one.
-  ///
-  /// Two reads of an unchanged repository are equal, so nothing here depends on the time or
-  /// on the order of a dictionary.
-  /// `repo` (the project's folder) and `worktreeRoot` (`config.worktreeRoot`) are where
-  /// `runOperation` puts a new worktree, so the command shown names the same folder.
+  /// Two reads of an unchanged repository are equal, so nothing here depends on the time or on
+  /// dictionary order. `repo` and `worktreeRoot` are where `runOperation` puts a new worktree, so
+  /// the command shown names the same folder.
   package static func planOperation(
     _ operation: GitOperation, cwd: String, repo: String? = nil, worktreeRoot: String = "sibling"
   ) -> GitOperationPlan {
@@ -25,7 +22,7 @@ extension Git {
     return planner.plan
   }
 
-  /// A merge, rebase or the like that was started in this checkout and not finished.
+  /// The rebase first: it stops on a conflict with CHERRY_PICK_HEAD set too.
   package static func unfinishedOperation(_ cwd: String) -> GitUnfinishedOperation? {
     guard let dir = absoluteGitDir(cwd) else { return nil }
     func has(_ name: String) -> Bool { FileManager.default.fileExists(atPath: dir + "/" + name) }
@@ -38,7 +35,7 @@ extension Git {
     // The rebase first: it stops on a conflict with CHERRY_PICK_HEAD set too.
     if has("rebase-merge") || has("rebase-apply") {
       name = has("rebase-apply/applying") ? "patch" : "rebase"
-      // HEAD is detached meanwhile, so the branch is only named here.
+      // HEAD is detached meanwhile, so only this names the branch.
       if let head = read("rebase-merge/head-name") ?? read("rebase-apply/head-name"), head.hasPrefix("refs/heads/") {
         branch = String(head.dropFirst(11))
       }
@@ -60,8 +57,7 @@ extension Git {
   }
 }
 
-/// Fills in one plan. Blockers are found in order of how fundamental they are, and the first
-/// one is the one shown.
+/// Blockers are found most fundamental first, and the first one is shown.
 private struct GitOperationPlanner {
   var plan: GitOperationPlan
   fileprivate var repo: String?
@@ -70,15 +66,15 @@ private struct GitOperationPlanner {
   /// The top of the checkout the user is looking at.
   private var root: String
   private var trees: [GitWorktree] = []
-  /// The repository's own checkout. Nil when it is bare: then every folder is a linked one.
+  /// Nil when the repository is bare: then every folder is a linked one.
   private var mainFolder: GitWorktree?
-  /// Every local and remote branch and tag, by full ref. A tag's value can be a tag object.
+  /// By full ref. A tag's value can be a tag object.
   private var refs: [String: String] = [:]
-  /// The local branch that already follows a remote one, by the remote's full ref.
+  /// By the remote's full ref.
   private var followers: [String: String] = [:]
   private var labels = GitPreviewLabels()
 
-  /// A rebase of more commits than this isn't tried out: each one costs a Git process.
+  /// Beyond this a rebase isn't tried out: each commit costs a Git process.
   private static let mostRebased = 200
   private static let rows = 7
 
@@ -99,7 +95,7 @@ private struct GitOperationPlanner {
     case .merge(let source, let target, let fastForward): planMerge(source, into: target, fastForward: fastForward)
     case .rebase(let branch, let onto): planRebase(branch, onto: onto)
     }
-    // Whatever the operation found missing, these are the reasons behind it.
+    // These are the reasons behind whatever the operation found missing.
     if let unreadable {
       plan.blocker = .init(unreadable)
     } else if !refs.keys.contains(where: { $0.hasPrefix("refs/heads/") || $0.hasPrefix("refs/remotes/") }),
@@ -109,7 +105,6 @@ private struct GitOperationPlanner {
     }
   }
 
-  /// Why the repository can't be used, or nil.
   private mutating func read() -> String? {
     guard let top = Git.topLevel(cwd) else { return "This folder isn't in a Git repository." }
     let listed = Git.worktrees(cwd)
@@ -149,7 +144,7 @@ private struct GitOperationPlanner {
     tree?.head.flatMap { $0.allSatisfy { $0 == "0" } ? nil : $0 }
   }
 
-  /// The main branch where this repository has it: its own, else origin's copy.
+  /// This repository's own, else origin's copy.
   private var mainRef: GitBranchName? {
     guard let main = plan.mainBranch else { return nil }
     let local = GitBranchName(main), remote = GitBranchName("origin/" + main, remote: true)
@@ -162,8 +157,8 @@ private struct GitOperationPlanner {
     return branch.name == main && !branch.remote || branch.remote && branch.name == "origin/" + main
   }
 
-  /// How to write a branch in a command: its short name, unless Git would read that as
-  /// something else (a tag of the same name, an option, a commit ID).
+  /// A branch's short name in a command, unless Git would read that as something else (a tag, an
+  /// option, a commit ID).
   private func argument(_ branch: GitBranchName) -> String {
     let name = branch.name
     let meaning = ["refs/", "refs/tags/", "refs/heads/", "refs/remotes/"].map { $0 + name }.first { refs[$0] != nil }
@@ -192,8 +187,8 @@ private struct GitOperationPlanner {
     if let main = plan.mainBranch { say(.main, main, "Doesn't move.") }
   }
   private mutating func sayRemote() { say(.remote, "Remote", "Nothing leaves this Mac.") }
-  /// `new` is the commit the branch moves to when it exists already. On a remote, moving the
-  /// branch back would leave the two apart, so `undoBlocker` refuses from the start.
+  /// `new` is where the branch moves, when known. If that is on a remote, moving back would leave
+  /// the two apart, so `undoBlocker` refuses from the start.
   private mutating func sayUndo(moving branch: String, backTo old: String, from new: String?) {
     if let new, let remote = Git.output(
       Git.g(root, ["for-each-ref", "--count=1", "--format=%(refname:strip=2)", "--contains", new, "refs/remotes"]))
@@ -209,8 +204,8 @@ private struct GitOperationPlanner {
     say(.files, "Files", changed == 0 ? "No files change." : "\(count(changed, "file")) \(verb) in \(Git.shownPath(plan.checkout)).")
   }
 
-  /// The tip of `branch`, remembered as something the review depends on and labelled in the
-  /// pictures. Blocks when there is no such branch.
+  /// Remembered as something the review depends on and labelled in the pictures. Blocks when there
+  /// is no such branch.
   private mutating func tip(_ branch: GitBranchName) -> String? {
     guard let commit = refs[branch.fullRef] else {
       block("There's no \(branch.remote ? "remote " : "")branch named \(branch.name).", fix: .close)
@@ -227,8 +222,8 @@ private struct GitOperationPlanner {
     labels.set(main, to: commit)
   }
 
-  /// The folder being looked at, as the place the operation happens. Nil (and blocked) when
-  /// it has no commit to come from.
+  /// The folder being looked at, as where the operation happens. Nil (and blocked) without a
+  /// commit.
   private mutating func useCurrentFolder() -> String? {
     guard let head = commit(of: here) else {
       block("The branch in this folder has no commits yet. Make the first one, then try again.")
@@ -241,13 +236,13 @@ private struct GitOperationPlanner {
     return head
   }
 
-  /// The folder that has `branch` checked out: a merge or rebase of it runs there.
+  /// A merge or rebase of `branch` runs where it is checked out.
   private mutating func useFolder(of branch: String) {
     let open = trees.filter { $0.branch == branch && !isGone($0) }
     guard let tree = open.first(where: { $0.path == root }) ?? open.first else {
       if !blockIfRebasing(branch) {
-        // A linked folder usually belongs to a chat, which keeps its branch. The project's own
-        // folder is the one to switch.
+        // A linked folder usually belongs to a chat, which keeps its branch: switch the project's
+        // own.
         if let project = mainFolder, project.path != root, !isGone(project) {
           block("\(branch) isn't open in any folder. Switch the project folder to it first.", fix: .goTo(path: project.path))
         } else {
@@ -272,7 +267,7 @@ private struct GitOperationPlanner {
     tree.isPrunable || !FileManager.default.fileExists(atPath: tree.path)
   }
 
-  /// A branch in the middle of a rebase looks checked out nowhere, but Git still holds it.
+  /// It looks checked out nowhere, but Git still holds it.
   private mutating func blockIfRebasing(_ branch: String) -> Bool {
     for tree in trees where tree.isDetached && !isGone(tree) {
       guard let unfinished = Git.unfinishedOperation(tree.path), unfinished.branch == branch else { continue }
@@ -294,7 +289,7 @@ private struct GitOperationPlanner {
     }
   }
 
-  /// `ignored` also looks for the files `git worktree remove` deletes without a word.
+  /// `ignored` also finds the files `git worktree remove` silently deletes.
   private func status(_ path: String, ignored: Bool = false) -> (status: GitStatus, ignored: Bool)? {
     let args = ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "-z"]
     let r = Git.g(path, args + (ignored ? ["--ignored"] : []))
@@ -302,7 +297,7 @@ private struct GitOperationPlanner {
     return (Git.parseStatus(r.stdout), r.stdout.split(separator: "\0").contains { $0.hasPrefix("! ") })
   }
 
-  /// Merge and rebase need tracked files clean. True when they are.
+  /// Merge and rebase need tracked files clean.
   private mutating func requireClean(_ branch: String) -> Bool {
     guard let status = status(plan.checkout)?.status else {
       block("Git couldn't read the changes in \(Git.shownPath(plan.checkout)).")
@@ -339,7 +334,7 @@ private struct GitOperationPlanner {
     return r.ok ? r.stdout.split(separator: "\0").map(String.init) : nil
   }
 
-  /// The pictures, and only the marks that can be seen in them.
+  /// Keeps only the marks that can be seen in the pictures.
   private mutating func draw(
     _ history: GitPreviewHistory, before: GitPreviewLabels, after: (rows: [GitGraphCommit], labels: GitPreviewLabels)?,
     marks: [String: GitOperationPlan.Mark] = [:]
@@ -353,8 +348,8 @@ private struct GitOperationPlanner {
 
   // MARK: - Moving this folder
 
-  /// What switching, checking out and starting a branch share: the files here change from
-  /// `head` to `commit`, and uncommitted edits either come along or are in the way.
+  /// Shared by switching, checking out and starting a branch: files change from `head` to `commit`,
+  /// and uncommitted edits come along or are in the way.
   private mutating func moveFolder(from head: String, to commit: String, named name: String) -> Int? {
     blockIfUnfinished()
     if plan.branch == nil, head != commit, let lost = Int(
@@ -386,8 +381,7 @@ private struct GitOperationPlanner {
     return changed?.count
   }
 
-  /// Paths of `edited` that `changed` touches, counting a file where the other side has a
-  /// folder.
+  /// Counts a file where the other side has a folder.
   private func overlap(_ edited: Set<String>, _ changed: Set<String>) -> [String] {
     func parents(_ path: String) -> [String] {
       var out: [String] = [], p = path[...]
@@ -464,7 +458,7 @@ private struct GitOperationPlanner {
     }
   }
 
-  /// A start point is a commit ID. Anything else could be read as an option or a range.
+  /// Anything but a commit ID could be read as an option or a range.
   private mutating func resolve(_ commit: String) -> String? {
     guard GitGraph.isValidHash(commit), let id = Git.commitID(root, commit) else {
       block("There's no commit \(short(commit)) in this repository.", fix: .close)
@@ -473,7 +467,7 @@ private struct GitOperationPlanner {
     return id
   }
 
-  /// `commit` in full, for a command: a branch can be named like a short ID, and would win.
+  /// In full: a branch can be named like a short ID, and would win.
   private func resolvedID(_ commit: String) -> String {
     (GitGraph.isValidHash(commit) ? Git.commitID(root, commit) : nil) ?? commit
   }
@@ -571,7 +565,7 @@ private struct GitOperationPlanner {
     say(.undo, "Undo", "Undo switches back to \(currentName). The new branch stays.")
   }
 
-  /// A path that is taken is for `runOperation` to refuse.
+  /// `runOperation` refuses a path that is taken.
   private mutating func planNewWorktree(_ branch: String, start: String?) {
     let name = branch.isEmpty ? "a new branch" : branch
     plan.title = branch.isEmpty ? "Create a worktree" : "Open \(name) in a new worktree"
@@ -604,8 +598,8 @@ private struct GitOperationPlanner {
         "Your \(count(status.dirtyCount, "uncommitted edit")) \(status.dirtyCount == 1 ? "stays" : "stay") in this folder.")
     }
 
-    // Against main and not this folder's commit: nothing here moves, and an agent committing
-    // here meanwhile is no reason to ask again.
+    // Against main, not this folder's commit: nothing here moves, and an agent committing meanwhile
+    // is no reason to ask again.
     var after = labels
     if start != nil, !branch.isEmpty, refs["refs/heads/" + branch] == nil {
       after.local[branch] = to
@@ -633,7 +627,7 @@ private struct GitOperationPlanner {
     plan.actionTitle = "Remove worktree"
     plan.checkout = shown
     plan.branch = tree?.branch
-    // Without `--force`, so that typing it can't lose the edits Walrus would have saved.
+    // Without `--force`, so typing it can't lose the edits Walrus would have saved.
     plan.command = "git worktree remove \(quoted(shown))"
     guard let tree else { return block("There's no worktree at \(Git.shownPath(path)).", fix: .close) }
     if tree.path == mainFolder?.path {
@@ -755,7 +749,7 @@ private struct GitOperationPlanner {
       let id = "preview:1"
       let kind = source.remote ? "remote-tracking branch" : "branch"
       let into = ["main", "master"].contains(target) ? "" : " into \(target)"
-      // The newest parent's date: a plan must not depend on when it was read.
+      // A plan must not depend on when it was read.
       let date = max(history.source.first?.date ?? .distantPast, history.target.first?.date ?? history.tail.first?.date ?? .distantPast)
       rows.insert(
         GitGraphCommit(
@@ -779,7 +773,7 @@ private struct GitOperationPlanner {
       say(.branch, target, move)
     }
     say(.history, "History", "No existing commits change.")
-    // How many files a merge changes isn't known until its conflicts are resolved.
+    // Not known until the conflicts are resolved.
     if open, let result { sayFiles(changedPaths(base, result)?.count) }
     sayRemote()
     sayUndo(moving: target, backTo: base, from: forward ? incoming : nil)
@@ -802,7 +796,7 @@ private struct GitOperationPlanner {
     guard let old = tip(name), let base = tip(onto) else { return }
     includeMain()
 
-    // One row fewer than usual: `after` draws the branch's commits twice.
+    // One row fewer: `after` draws the branch's commits twice.
     let history = GitPreviewHistory.load(
       root, source: old, target: base, main: mainTip, rows: Self.rows - 1, loaded: Self.mostRebased)
     let own = history.source
@@ -860,7 +854,7 @@ private struct GitOperationPlanner {
     var after = labels
     after.local[branch] = copies.first?.hash ?? base
     if open { after.head = after.local[branch] }
-    // Everything stays on screen, the old commits off to the side below the target's.
+    // The old commits stay on screen, off to the side below the target's.
     let ghosts = own.prefix(history.sourceShown)
     let rows = history.top + copies.prefix(max(1, history.sourceShown)) + history.target + ghosts + history.tail
     plan.movedBranches = [branch]
@@ -898,7 +892,7 @@ private struct GitOperationPlanner {
     sayUndo(moving: branch, backTo: old, from: copies == 0 ? refs[onto.fullRef] : nil)
   }
 
-  /// The commits as the rebase would write them, newest first like `originals`.
+  /// As the rebase would write them, newest first.
   private func copyRows(_ originals: [GitGraphCommit], onto: String) -> [GitGraphCommit] {
     originals.enumerated().map { i, original in
       let n = originals.count - i  // oldest is 1
@@ -908,9 +902,9 @@ private struct GitOperationPlanner {
     }
   }
 
-  /// Who else has the commits a rebase replaces: remotes, which need a force push after, and
-  /// other local branches, which keep the old ones. Their labels are drawn when they sit on
-  /// one of those commits, because that is why the commit doesn't go away.
+  /// Who else has the commits a rebase replaces: remotes, which need a force push after, and other
+  /// local branches, which keep the old ones. Labelled when they sit on one of those commits,
+  /// because that is why it doesn't go away.
   private mutating func noteOthers(on branch: String, onto: GitBranchName, oldest: String, range: Set<String>) {
     let r = Git.g(root, ["for-each-ref", "--contains", oldest, "--format=%(refname)", "refs/heads", "refs/remotes"])
     let holders = r.stdout.split(separator: "\n").map(String.init).filter { $0 != "refs/heads/" + branch && refs[$0] != nil }

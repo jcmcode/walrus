@@ -1,10 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// Pure layout math for the unified top bar: a leading cluster (title, agent, branch),
-/// a search field centered over the content column, and trailing action icons.
-/// The search field shrinks, and finally collapses to an icon, before the title gets
-/// less than `minLeading` points — so the title/agent badge are never overlapped by search.
+/// Shrink search to an icon before encroaching on the title's minLeading points.
 public struct TopBarLayout: Equatable, Sendable {
   /// Search field width; nil → collapsed to an icon button in the trailing cluster.
   public var searchWidth: CGFloat?
@@ -19,11 +16,7 @@ public struct TopBarLayout: Equatable, Sendable {
     self.leadingMaxWidth = leadingMaxWidth
   }
 
-  /// - Parameters:
-  ///   - width: full bar width.
-  ///   - contentStart: x where the content column begins (end of the sidebar segment).
-  ///   - trailingWidth: width of the trailing action cluster incl. its padding.
-  ///   - gap: minimum spacing between clusters.
+  /// contentStart marks the sidebar edge. trailingWidth includes padding.
   public static func compute(
     width: CGFloat, contentStart: CGFloat, trailingWidth: CGFloat,
     preferredSearch: CGFloat = 340, minSearch: CGFloat = 180, minLeading: CGFloat = 220,
@@ -32,8 +25,7 @@ public struct TopBarLayout: Equatable, Sendable {
     let contentEnd = max(contentStart, width - trailingWidth)
     let available = contentEnd - contentStart
     let center = contentStart + available / 2
-    // The field lives between [title's minimum room] and [trailing icons]; it prefers the
-    // center of the content column but slides right (then shrinks) to keep the title readable.
+    // Prefer the content center, sliding right before shrinking.
     let leftLimit = contentStart + minLeading + gap
     let rightLimit = contentEnd - gap
     let room = rightLimit - leftLimit
@@ -49,7 +41,6 @@ public struct TopBarLayout: Equatable, Sendable {
   }
 }
 
-/// Compact git summary for the activity rail and status bar.
 public struct GitSyncSummary: Equatable, Sendable {
   public var branch: String
   public var changed: Int
@@ -94,7 +85,6 @@ public struct GitSyncSummary: Equatable, Sendable {
   }
 }
 
-/// Stepping for the status bar's chat font size control.
 public enum FontSizeStep {
   public static let range: ClosedRange<Double> = 10...20  // matches the Settings slider
 

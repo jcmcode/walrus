@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// How much room the card has. A pane can be split until only a few lines of code show.
+/// How much room the card has. A pane can be split until only a few lines show.
 @MainActor
 @Observable
 final class EditorAskRoom {
@@ -10,8 +10,7 @@ final class EditorAskRoom {
   var short = false
 }
 
-/// Keeps the "Ask Agent" card at the selected lines of one pane: under them, following a scroll or a new
-/// selection. A view over the editor like the autocomplete list, and not a popover, whose window
+/// Keeps the "Ask Agent" card under the selected lines of one pane. Not a popover, whose window
 /// would close at the first click in the code being asked about.
 @MainActor
 final class EditorAskController {
@@ -110,8 +109,7 @@ final class EditorAskController {
     return card.frame.contains(holder.convert(event.locationInWindow, from: nil))
   }
 
-  /// Back to the code with nothing typed: the card has served its purpose. With a question in
-  /// it, it stays, so other lines can be picked for that question.
+  /// Closes an empty card. With a question in it, it stays, so other lines can be picked.
   func codeClicked() {
     guard isOpen, let doc = host?.doc, !doc.askWorking,
       doc.askText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -119,7 +117,7 @@ final class EditorAskController {
     dismiss()
   }
 
-  /// Put it away. What was typed stays with the document.
+  /// What was typed stays with the document.
   func dismiss() {
     host?.doc?.asking = false
     host?.doc?.askError = nil
@@ -130,9 +128,8 @@ final class EditorAskController {
     return view.isDescendant(of: card)
   }
 
-  /// The user is still at this editor: it is on screen, and nothing else took the keyboard
-  /// while a question was on its way. The field gives it up meanwhile, to the window or, after a
-  /// click on Send, to the panel.
+  /// It is on screen, and nothing else took the keyboard while a question was on its way. The field
+  /// gives it up meanwhile, to the window or, after a click on Send, to the panel.
   func isAttended(in model: AppModel) -> Bool {
     guard card != nil, let container = host?.scroll.superview, let window = container.window else { return false }
     if let view = window.firstResponder as? NSView, view.isDescendant(of: container) { return true }
@@ -144,8 +141,8 @@ final class EditorAskController {
   private final class CardView: NSHostingView<AnyView> {
     weak var controller: EditorAskController?
 
-    /// ⌘⏎, only while the card has the keyboard: typed in the chat beside it, it is not about
-    /// this card. Not a SwiftUI shortcut, whose idea of the focus can trail the window's.
+    /// ⌘⏎, only while the card has the keyboard: typed in the chat beside it, it is not about this
+    /// card. Not a SwiftUI shortcut, whose idea of the focus can trail the window's.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
       if event.type == .keyDown, event.keyCode == 36 || event.keyCode == 76,
         event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
@@ -162,11 +159,11 @@ final class EditorAskController {
 }
 
 /// "What should the agent do with these lines?", at those lines. It says what will be sent and
-/// where it goes: the file and lines, the branch they are on, and the chat.
+/// where it goes: the file and lines, their branch, and the chat.
 struct EditorAskCard: View {
   @Environment(AppModel.self) private var model
   @Bindable var doc: MarkdownDocument
-  /// The pane it is about: its selection is what is sent, whichever pane is in use.
+  /// The pane whose selection is sent, whichever pane is in use.
   let host: CodeEditorHost
   var room = EditorAskRoom()
   let close: () -> Void
@@ -327,7 +324,7 @@ struct EditorAskCard: View {
     }
   }
 
-  /// One click each, sent as they are: what is typed above stays there.
+  /// Sent as they are: what is typed above stays there.
   private var quickAsks: some View {
     ViewThatFits(in: .horizontal) {
       quickRow(EditorQuickAsk.allCases, handOff: "Hand Off as New Task…")
@@ -373,8 +370,7 @@ struct EditorAskCard: View {
     model.openEditorTask(doc, instruction: asked, in: host) { [doc] in if doc.askText == asked { doc.askText = "" } }
   }
 
-  /// Only when the question was asked for, in the pane in use. After this update: the view is not
-  /// in the window while it first appears.
+  /// Only when asked for, in the pane in use. Deferred: the view isn't in the window yet.
   private func takeKeyboard() {
     doc.askServed = doc.askRequests
     DispatchQueue.main.async {

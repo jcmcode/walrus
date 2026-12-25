@@ -2,51 +2,59 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Elapsed time beside "Working…". It ticks once a second for as long as a turn runs, so
-/// it must cost SwiftUI nothing: an AppKit view redraws its own string on a timer, with no
-/// state change, no body pass and no layout. Its size is fixed (and the digits are
-/// monospaced), so a new second can't move anything around it. A `TimelineView` here would
-/// re-lay out the transcript on every tick (see `IslandEqualizer`).
+/// Layer-backed so a tick never invalidates the surrounding transcript.
 struct TurnElapsedLabel: NSViewRepresentable {
   let started: Date
-  static let size = CGSize(width: 64, height: 14)
+  var font: NSFont = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+  var color = Theme.textFaint
+  /// “Working…” reserves a fixed width. Subagent chips hug their text.
+  var fixedSize: CGSize? = CGSize(width: 64, height: 14)
+  var format: (TimeInterval) -> String = { TurnDuration.label($0) ?? "" }
+  /// A width change asks SwiftUI to measure a chip again.
+  var revision = 0
+  var onResize: (() -> Void)?
 
-  func makeNSView(context: Context) -> ElapsedView { ElapsedView(started: started) }
+  func makeNSView(context: Context) -> ElapsedView { ElapsedView(label: self) }
 
-  func updateNSView(_ view: ElapsedView, context: Context) {
-    view.started = started
-    view.color = NSColor(Theme.textFaint)
+  func updateNSView(_ view: ElapsedView, context: Context) { view.update(self) }
+
+  func sizeThatFits(_ proposal: ProposedViewSize, nsView: ElapsedView, context: Context) -> CGSize? {
+    nsView.intrinsicContentSize
   }
 
-  func sizeThatFits(_ proposal: ProposedViewSize, nsView: ElapsedView, context: Context) -> CGSize? { Self.size }
-
-  /// The string lives in a text layer that is set once a second. Drawing it in `draw(_:)`
-  /// instead redrew it with every frame of the spinner beside it.
   final class ElapsedView: NSView {
-    var started: Date { didSet { if started != oldValue { tick() } } }
-    var color = NSColor(Theme.textFaint) { didSet { if color != oldValue { shown = ""; tick() } } }
-    private var timer: Timer?
-    private var shown = ""
     private let text = CATextLayer()
+    private var timer: Timer?
+    private var label: TurnElapsedLabel
+    private var ink: NSColor
+    private var shown = ""
+    private var measured = CGSize.zero
 
-    init(started: Date) {
-      self.started = started
-      super.init(frame: NSRect(origin: .zero, size: TurnElapsedLabel.size))
+    init(label: TurnElapsedLabel) {
+      self.label = label
+      ink = NSColor(label.color)
+      super.init(frame: CGRect(origin: .zero, size: label.fixedSize ?? .zero))
       wantsLayer = true
       layerContentsRedrawPolicy = .never
-      text.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-      text.fontSize = 11
       text.alignmentMode = .left
-      text.actions = ["contents": NSNull(), "string": NSNull(), "foregroundColor": NSNull()]
-      text.frame = CGRect(origin: .zero, size: TurnElapsedLabel.size)
+      text.actions = ["contents": NSNull(), "string": NSNull(), "foregroundColor": NSNull(), "bounds": NSNull(), "position": NSNull()]
       layer?.addSublayer(text)
+      tick(force: true)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    override var intrinsicContentSize: NSSize { TurnElapsedLabel.size }
+    override var intrinsicContentSize: NSSize { label.fixedSize ?? measured }
 
-    /// Only a view in a window ticks: a transcript that is closed stops its timer.
+    func update(_ next: TurnElapsedLabel) {
+      let color = NSColor(next.color)
+      let changed = label.started != next.started || label.font != next.font || ink != color || label.fixedSize != next.fixedSize
+      label = next
+      ink = color
+      if changed { tick(force: true) }
+    }
+
+    /// Only a view in a window ticks.
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
       timer?.invalidate()
@@ -67,19 +75,33 @@ struct TurnElapsedLabel: NSViewRepresentable {
       if let window { text.contentsScale = window.backingScaleFactor }
     }
 
-    private func tick() {
-      // A clock set back mid-turn gives a negative time: show zero rather than nothing.
-      let label = TurnDuration.label(max(0, Date().timeIntervalSince(started))) ?? ""
-      guard label != shown else { return }
-      shown = label
-      text.foregroundColor = color.cgColor
-      text.string = label
+    private func tick(force: Bool = false) {
+      let value = label.format(max(0, Date().timeIntervalSince(label.started)))
+      guard force || value != shown else { return }
+      shown = value
+      text.string = value
+      if force {
+        text.font = label.font
+        text.fontSize = label.font.pointSize
+        text.foregroundColor = ink.cgColor
+      }
+      if let fixed = label.fixedSize {
+        text.frame = CGRect(origin: .zero, size: fixed)
+      } else {
+        let size = (value as NSString).size(withAttributes: [.font: label.font])
+        let fit = CGSize(width: ceil(size.width), height: ceil(size.height))
+        guard fit != measured else { return }
+        let widthChanged = fit.width != measured.width
+        measured = fit
+        text.frame = CGRect(origin: .zero, size: fit)
+        invalidateIntrinsicContentSize()
+        if widthChanged { DispatchQueue.main.async { [weak self] in self?.label.onResize?() } }
+      }
     }
   }
 }
 
-/// Shown under the error that ended a turn, while it is the last thing in the transcript.
-/// The label says what it does: the agent starts the prompt over, it does not resume.
+/// Only while the error is last in the transcript. The agent starts the prompt over, not resumes.
 struct RetryPromptBar: View {
   let action: () -> Void
 
@@ -105,7 +127,6 @@ struct RetryPromptBar: View {
   }
 }
 
-/// Send now, edit and remove for one waiting follow-up in the composer's queued bar.
 struct QueuedRowControls: View {
   /// Nil when the agent can't take a follow-up mid-turn (or one is already on its way).
   let steer: (() -> Void)?

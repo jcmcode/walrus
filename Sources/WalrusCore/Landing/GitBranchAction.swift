@@ -1,17 +1,16 @@
 import Foundation
 
-/// What the palette and the rail's branch menu offer for the branch being worked in. Built only
-/// from what the window's Git poll already knows, so showing it never runs git.
+/// What the palette and the rail's branch menu offer for the current branch. Built only from what
+/// the Git poll already knows, so showing it never runs git.
 package struct GitBranchAction: Equatable, Identifiable, Sendable {
   package let id: String
   /// "Merge fix-login into main…"
   package let title: String
-  /// "Merge into main…", where the branch is already named beside it.
+  /// "Merge into main…", where the branch is named beside it.
   package let shortTitle: String
   package let operation: GitOperation
 
-  /// Empty on the main branch itself and on a detached HEAD: there is nothing to land, and
-  /// main is never rebased.
+  /// Empty on main (never rebased, nothing to land) and on a detached HEAD.
   package static func actions(branch: String?, main: String?) -> [GitBranchAction] {
     guard let branch, let main, !branch.isEmpty, !main.isEmpty, branch != main else { return [] }
     return [

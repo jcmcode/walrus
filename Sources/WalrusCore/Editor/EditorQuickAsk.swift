@@ -1,7 +1,6 @@
 import Foundation
 
-/// The questions one click asks about the code on screen. Each is a plain instruction the user
-/// could have typed, and shows in the chat as sent.
+/// Show quick asks verbatim in chat.
 package enum EditorQuickAsk: String, CaseIterable, Sendable {
   case explain, review, fix, tests
 
@@ -47,8 +46,7 @@ extension EditorHandoff {
 
   static let maxNamedFiles = 40
 
-  /// A whole set of changes, named and not quoted: it can be any size, and the agent has git.
-  /// `base` is the commit a branch review compares with; nil is the uncommitted work.
+  /// Name changes for Git lookup to avoid quoting unbounded diffs. Nil base means uncommitted work.
   package static func explain(changes files: [GitFileChange], base: BranchBase?) -> String {
     // A partly staged file is listed twice. A line break in a name must not start a line here.
     var seen = Set<String>()

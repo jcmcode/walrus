@@ -1,41 +1,40 @@
 import Foundation
 
-/// Which processes are running inside a folder (their working directory is in it). Asked
-/// before a worktree is removed while its threads stay: an agent told to stop takes a moment
-/// to exit, the session host may run one this window never opened, and anything still writing
-/// would leave files behind in a folder git has just deleted.
+/// Which processes have their working directory inside a folder. Asked before a worktree is removed
+/// while its threads stay: a stopped agent takes a moment to exit, the session host may run one
+/// this window never opened, and anything still writing would leave files in a folder git has just
+/// deleted.
 public enum CheckoutProcesses {
   public struct Running: Equatable, Sendable {
     public var pid: Int32
     public var command: String
   }
 
-  /// The user's processes whose working directory is `root` or inside it, other than this
-  /// one. Nil when that couldn't be read: "couldn't tell" must never pass for "nothing runs".
+  /// The user's processes in `root`, other than this one. Nil when that couldn't be read: "couldn't
+  /// tell" must never pass for "nothing runs".
   public static func running(in root: String, timeout: TimeInterval = 5) -> [Running]? {
     listing(snapshot(timeout: timeout), root: root, own: ProcessInfo.processInfo.processIdentifier)
   }
 
-  /// One listing for the bulk confirmation. The actual removal asks again per checkout.
+  /// For the bulk confirmation. The removal asks again per checkout.
   package static func snapshot(timeout: TimeInterval = 5) -> Shell.Result {
-    // `-F pcn`: one field per line, a process's `p` and `c` lines before its files' `n` lines.
+    // One field per line: a process's `p` and `c` lines before its files' `n` lines.
     return Shell.run(["/usr/sbin/lsof", "-a", "-u", NSUserName(), "-d", "cwd", "-F", "pcn"], timeout: timeout)
   }
 
-  /// What one lsof run says runs in `root`, or nil when it says nothing reliable.
+  /// Nil when the run says nothing reliable.
   package static func listing(_ r: Shell.Result, root: String, own: Int32) -> [Running]? {
-    // lsof exits 1 when some file couldn't be read, with the rest listed. Anything else is
-    // no listing at all: not found (127), cut off by the timeout (124), killed by a signal.
+    // lsof exits 1 when some file couldn't be read, with the rest listed. Anything else is no
+    // listing: not found (127), timeout (124), killed by a signal.
     guard r.status == 0 || r.status == 1, !r.truncated else { return nil }
-    // This process always has a working directory, so a listing without it was cut short or
-    // never produced.
+    // This process always has a working directory, so a listing without it was cut short.
     guard r.stdout.split(separator: "\n").contains(where: { $0 == "p\(own)" }) else { return nil }
     return parse(r.stdout, root: root).filter { $0.pid != own }
   }
 
   package static func parse(_ output: String, root: String) -> [Running] {
-    // lsof may use a different spelling from the caller. Keep the byte matcher for
-    // ambiguous escapes, with a volume-aware comparison for differently cased names.
+    // lsof may spell the path differently: byte matching for ambiguous escapes, a volume-aware
+    // comparison for case.
     let path = Git.canonicalPath(root)
     let folds = Git.volumeIgnoresCase(path)
     let key = Git.checkoutKey(path, ignoringCase: folds)
@@ -71,11 +70,10 @@ public enum CheckoutProcesses {
     return found
   }
 
-  /// The bytes an `lsof -F` value stands for, as one list of readings per escape. lsof writes
-  /// `\\` for a backslash, `\b \f \n \r \t` for those controls, `^@` to `^_` for the other
-  /// controls below a space, and `\xHH` for any other byte it won't print (DEL, and anything
-  /// past ASCII outside a UTF-8 locale). It doesn't escape `^` itself, so `^A` reads either
-  /// as the control (first) or as the two characters.
+  /// The bytes an `lsof -F` value stands for, as one list of readings per escape. lsof writes `\\`
+  /// for a backslash, `\b \f \n \r \t` for those controls, `^@` to `^_` for the other controls
+  /// below a space, and `\xHH` for any other byte it won't print. It doesn't escape `^` itself, so
+  /// `^A` reads as the control (first) or as the two characters.
   static func lsofReadings(_ value: Substring) -> [[[UInt8]]] {
     let bytes = Array(value.utf8)
     func hex(_ b: UInt8) -> UInt8? {
@@ -111,10 +109,9 @@ public enum CheckoutProcesses {
     return out
   }
 
-  /// Whether some reading of the lsof name `value` is `base` or inside it.
   static func lsofName(_ value: Substring, isAt base: [UInt8]) -> Bool {
     guard !value.isEmpty else { return false }
-    // How much of `base` each reading so far has matched; `inside` once a `/` followed all of it.
+    // How much of `base` each reading has matched; `inside` once a `/` followed all of it.
     let inside = Int.max
     var states: Set<Int> = [0]
     for readings in lsofReadings(value) {
@@ -141,8 +138,8 @@ public enum CheckoutProcesses {
     return states.contains(base.count) || states.contains(inside)
   }
 
-  /// Poll until nothing runs in `root`. Nil once it is empty; otherwise, after `timeout`,
-  /// why the checkout must be left alone: what still runs there, or that it couldn't be checked.
+  /// Nil once nothing runs in `root`; otherwise, after `timeout`, why the checkout must be left
+  /// alone.
   public static func waitUntilEmpty(_ root: String, timeout: TimeInterval = 8) async -> String? {
     let deadline = Date().addingTimeInterval(timeout)
     while true {

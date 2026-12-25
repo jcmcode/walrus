@@ -1,25 +1,20 @@
 import AppKit
 import WalrusCore
 
-/// Cleans up after a full-screen exit that AppKit never finished (see `FullScreenExitRepair`
-/// for the failure). One per window, owned by its `WindowChrome`.
-///
-/// It checks twice: `stallDeadline` (plus `stallConfirmation`) after the exit began, in case the
-/// end is never announced, and `settleDelay` after it was announced, in case the picture window
-/// outlived it. A healthy exit leaves nothing for either check to find, so both do nothing.
+/// Recovers from stalled AppKit full-screen exits (see `FullScreenExitRepair`). One per window.
+/// Checks after `stallDeadline` + `stallConfirmation` if exit never finishes, and after
+/// `settleDelay` once it does in case the snapshot window outlives the transition.
 @MainActor
 final class FullScreenExitGuard {
   private weak var window: NSWindow?
-  /// The app's windows when the window went into full screen, or when the exit began for one
-  /// that was already there at launch. Weak boxes, so a window that died in between can't make
-  /// a new one at the same address look old.
+  /// Windows present before full-screen (or at exit start if already full-screen at launch).
+  /// Held weakly so a closed window's reused address isn't mistaken for an existing window.
   private var before: [WeakWindow] = []
   private var hasBaseline = false
   /// Bumped by every event, so a check scheduled before it is dropped.
   private var generation = 0
   private var closed = false
-  /// An exit was announced and its end wasn't. Until it is, AppKit drops every mouse event in
-  /// the app, in all of its windows.
+  /// True while exit is uncompleted; until `didExitFullScreen` posts, AppKit drops all mouse events.
   private var exiting = false
   private var observers: [NSObjectProtocol] = []
 
@@ -53,9 +48,8 @@ final class FullScreenExitGuard {
       guard $0.hasBaseline else { return }
       $0.check(after: $0.settleDelay) { $0.repair() }
     }
-    // Going back into full screen, or closing, makes a pending check stale. `closed` is
-    // cleared here and not when the exit begins: closing a full-screen window announces the
-    // close first, and that window must stay closed.
+    // Clear `closed` on re-entry, not exit start: closing a full-screen window posts `willClose`
+    // before `willExitFullScreen`, and a closing window must stay closed.
     on(NSWindow.willEnterFullScreenNotification) {
       $0.generation += 1
       $0.closed = false
@@ -94,8 +88,7 @@ final class FullScreenExitGuard {
     }
   }
 
-  /// Says what AppKit never did, or the window that comes back can't be clicked. A real end that
-  /// still arrives afterwards does no harm.
+  /// Synthesizes `didExitFullScreen` so AppKit resumes mouse delivery; a late real notification is harmless.
   private func endExit() {
     guard exiting, let window else { return }
     exiting = false
@@ -122,8 +115,7 @@ final class FullScreenExitGuard {
       isVisible: window.isVisible, isMiniaturized: window.isMiniaturized, appHidden: NSApp.isHidden, closed: closed)
     if restore {
       window.orderFront(nil)
-      // The user just asked this window to leave full screen, so it takes the keyboard again,
-      // but only in an app that already has it: this must never pull Walrus forward.
+      // Reclaim key focus only if Walrus is already active; never steal focus.
       if NSApp.isActive { window.makeKey() }
     }
     before = []

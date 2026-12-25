@@ -1,8 +1,6 @@
 import Foundation
 
-/// Pinned threads form a block at the top of a project's sidebar list. The block has its own
-/// order (`Project.pinnedThreads`), separate from `threadOrder`, so unpinning returns a thread
-/// to where it was. An archived thread keeps its pin for when it is restored.
+/// Separate pin order preserves sidebar position on unpin. Archive retains pins for restore.
 extension Project {
   public func isPinned(_ id: UUID) -> Bool { pinnedThreads?.contains(id) == true }
 

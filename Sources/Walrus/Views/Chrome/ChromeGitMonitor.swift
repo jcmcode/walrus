@@ -2,19 +2,14 @@ import Foundation
 import Observation
 import WalrusCore
 
-/// Lets an open DiffPanel stand in for the chrome's own `git status` poll on the same
-/// directory: the panel already runs a richer status every few seconds, so a second
-/// subprocess for the same checkout only costs CPU.
+/// Shares an open `DiffPanel`'s `git status` poll with the chrome to avoid duplicate subprocesses.
 @MainActor
 enum GitStatusShare {
-  /// Directory -> when an open DiffPanel last finished a status poll there.
   private static var polled: [String: Date] = [:]
   private static var panels: [String: Int] = [:]
-  /// Directory -> the summary of a panel's last changed status, so a chrome that starts
-  /// watching a covered checkout (or reset its own on a selection change) has one to show.
+  /// Cached summary per directory so a newly attached monitor has data immediately.
   private static var latest: [String: GitSyncSummary] = [:]
-  /// Kept with their owner held weakly, so a monitor that is gone (SwiftUI builds and drops
-  /// one on every `RootView.init`) is forgotten at the next registration.
+  /// Weak-owned listeners; SwiftUI recreates monitors on `RootView.init` and stale ones are pruned.
   private static var listeners: [(owner: () -> AnyObject?, body: (String, GitSyncSummary) -> Void)] = []
 
   static func panelAppeared(_ cwd: String) { panels[cwd, default: 0] += 1 }
@@ -37,12 +32,10 @@ enum GitStatusShare {
     }
   }
 
-  /// The covering panel's latest summary for `cwd`, if a panel is open there.
   static func summary(for cwd: String) -> GitSyncSummary? {
     panels[cwd] != nil ? latest[cwd] : nil
   }
 
-  /// True while a panel has polled `cwd` recently enough that the chrome can skip its own run.
   static func isCovered(_ cwd: String, within seconds: TimeInterval) -> Bool {
     guard panels[cwd] != nil, let at = polled[cwd] else { return false }
     return Date().timeIntervalSince(at) < seconds
@@ -54,11 +47,7 @@ enum GitStatusShare {
   }
 }
 
-/// Lightweight git state for the window chrome (activity rail, top bar, status bar):
-/// polls `git status` for the selected thread's directory and the branch's PR via `gh`,
-/// and runs the rail's quick push / pull / fetch actions. The DiffPanel keeps its own
-/// richer model; this one only needs counts and sync state. Polling pauses while Walrus
-/// is in the background and backs off while nothing changes.
+/// Chrome git status/PR poller and quick push/pull/fetch runner. Pauses in background and backs off when idle.
 @MainActor
 @Observable
 final class ChromeGitMonitor {
@@ -70,22 +59,20 @@ final class ChromeGitMonitor {
     var at = Date()
   }
 
-  /// The one polling for the window (SwiftUI builds and drops others), for the palette and
-  /// commands that have something to say in the status bar.
+  /// The active window's monitor (SwiftUI builds and drops others), used by palette/commands.
   private(set) static weak var shown: ChromeGitMonitor?
 
   private(set) var cwd: String?
   /// SwiftUI can display one frame of the old poll before the new watch task begins.
   func summary(in directory: String?) -> GitSyncSummary? { directory == cwd ? summary : nil }
 
-  /// What can be done with the branch checked out in `directory`, as far as the poll knows.
   func branchActions(in directory: String?) -> [GitBranchAction] {
     guard let summary = summary(in: directory), !summary.detached else { return [] }
     return GitBranchAction.actions(branch: summary.branch, main: mainBranch)
   }
 
   var summary: GitSyncSummary?
-  /// The repository's main branch, read once per checkout. What can be merged where depends on it.
+  /// Read once per checkout to determine available merge targets.
   private(set) var mainBranch: String?
   var pr: PullRequest?
   /// "push" | "pull" | "fetch" while running.
@@ -96,7 +83,7 @@ final class ChromeGitMonitor {
   @ObservationIgnored private var refreshGeneration = 0
   @ObservationIgnored private var forcePRRefresh = false
   private let prPoller = BranchPullRequestPoller(interval: 90)
-  /// Consecutive polls that found the same status; stretches the interval.
+  /// Consecutive unchanged polls; drives poll-interval backoff.
   @ObservationIgnored private var unchangedPolls = 0
 
   init() {
@@ -111,16 +98,26 @@ final class ChromeGitMonitor {
     }
   }
 
-  /// 4s while the tree is changing, easing to 10s after a minute of no change. A return
-  /// to the foreground or a git action refreshes at once whatever the interval.
+  /// 4s while changing, easing to 10s after 10 unchanged polls (foregrounding/actions refresh immediately).
   nonisolated static func pollInterval(unchanged: Int) -> Duration {
     .seconds(min(4 + max(0, unchanged - 10), 10))
   }
 
-  /// Git isn't asked about a remote thread's anchor: with a repository in a folder above it
-  /// (dotfiles kept in the home folder) it would answer for that one.
+  /// Excludes remote anchors so git doesn't walk up to an unrelated ancestor repo (e.g. home dotfiles).
   nonisolated static func watchable(_ cwd: String?) -> String? {
     cwd.flatMap { RemoteAnchor.isAnchor($0) ? nil : $0 }
+  }
+
+  nonisolated static func pullHelp(_ s: GitSyncSummary?) -> String {
+    guard let s, s.hasUpstream else { return "Pull · no upstream" }
+    return s.behind > 0 ? "Pull \(s.behind) commit\(s.behind == 1 ? "" : "s") (fast-forward)" : "Pull · up to date"
+  }
+
+  nonisolated static func pushHelp(_ s: GitSyncSummary?) -> String {
+    guard let s else { return "Push" }
+    if s.detached { return "Push · detached HEAD" }
+    if !s.hasUpstream { return "Publish \(s.branch)" }
+    return s.ahead > 0 ? "Push \(s.ahead) commit\(s.ahead == 1 ? "" : "s")" : "Push · up to date"
   }
 
   /// Poll loop; run from `.task(id: cwd)` so it cancels when the selection changes.
@@ -147,8 +144,7 @@ final class ChromeGitMonitor {
       mainBranch = main
     }
     while !Task.isCancelled {
-      // An open DiffPanel on this checkout already polls it; reuse its result. Without a
-      // shared summary yet (a panel's unchanged polls carry none), run our own once.
+      // Reuse an open DiffPanel's poll once it has shared a summary.
       if GitStatusShare.isCovered(cwd, within: 10), adoptShared(cwd) {
         // The PR can change while the tree doesn't; the poller throttles the `gh` calls.
         updatePR()
@@ -159,7 +155,6 @@ final class ChromeGitMonitor {
     }
   }
 
-  /// Takes the covering panel's summary when ours is missing; false if there is none.
   private func adoptShared(_ cwd: String) -> Bool {
     if summary != nil { return true }
     guard let shared = GitStatusShare.summary(for: cwd) else { return false }
@@ -168,7 +163,6 @@ final class ChromeGitMonitor {
     return true
   }
 
-  /// Sample state for design snapshots.
   func preview(
     cwd: String, summary: GitSyncSummary?, pr: PullRequest?, message: Message? = nil, mainBranch: String? = nil
   ) {
@@ -228,8 +222,7 @@ final class ChromeGitMonitor {
       switch r {
       case .success(let text): message = Message(text: text, isError: false)
       case .failure(let e):
-        // The bar is one truncated line: a refused sign-in gets a short sentence that fits,
-        // and the full text goes in the tooltip.
+        // Status bar is one truncated line; shorten auth prompts and put full text in tooltip.
         message = GitRemoteFailure.refusedPrompt(e.message)
           ? Message(text: "Sign-in needed: run git fetch in a terminal", isError: true, detail: e.message)
           : Message(text: e.message, isError: true)
@@ -239,7 +232,7 @@ final class ChromeGitMonitor {
     }
   }
 
-  /// Something that happened outside the monitor, in the same place as a push's result.
+  /// Displays an external status message in the status bar.
   func show(_ text: String, isError: Bool) {
     message = Message(text: text, isError: isError)
     Task { await expireMessage() }

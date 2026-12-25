@@ -2,9 +2,6 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Sidebar header for project spaces: the active project (accent rule, name, path) with a
-/// chevron that opens the list of all projects. Background projects that need you show a
-/// badge here so you notice them without opening the list.
 struct ProjectSwitcher: View {
   @Environment(AppModel.self) private var model
   @State private var open = false
@@ -55,7 +52,6 @@ struct ProjectSwitcher: View {
     .padding(.horizontal, 8).padding(.top, 4)
   }
 
-  /// Everything happening outside the active project, summed.
   private var backgroundActivity: ProjectActivity {
     model.projectActivity.reduce(into: ProjectActivity()) { sum, entry in
       guard entry.key != model.activeProjectID else { return }
@@ -66,8 +62,6 @@ struct ProjectSwitcher: View {
   }
 }
 
-/// The switcher's list: every project with its live activity and ⌃N shortcut, then
-/// Add Project and the All Projects toggle. Clicking a row switches to that project.
 struct ProjectSwitcherList: View {
   @Environment(AppModel.self) private var model
   @AppStorage("sidebarAllProjects") private var allProjects = false
@@ -157,7 +151,6 @@ private struct ProjectSwitcherRow: View {
   }
 }
 
-/// Hover-highlighted full-width row button used in the switcher list.
 private struct SwitcherButtonRow<Label: View>: View {
   var selected = false
   let action: () -> Void
@@ -178,7 +171,6 @@ private struct SwitcherButtonRow<Label: View>: View {
   }
 }
 
-/// Running count, needs-input marker and unread notifications for a project.
 struct ProjectActivityBadges: View {
   let activity: ProjectActivity
   /// Dots only (the sidebar header has little room).
@@ -209,7 +201,7 @@ struct ProjectActivityBadges: View {
   }
 }
 
-/// Context menu shared by the switcher, its rows and the grouped sidebar's project headers.
+/// Shared by the switcher, its rows, and grouped sidebar project headers.
 struct ProjectContextMenu: View {
   @Environment(AppModel.self) private var model
   let project: Project
@@ -231,7 +223,7 @@ struct ProjectContextMenu: View {
         Button {
           model.editSidebar(in: current.id) { $0.color = key }
         } label: {
-          checkLabel(key.capitalized, checked: ProjectColors.key(for: current) == key)
+          CheckMenuLabel(key.capitalized, checked: ProjectColors.key(for: current) == key)
         }
       }
     }
@@ -241,14 +233,14 @@ struct ProjectContextMenu: View {
       } label: {
         let fallback = model.preferredAgent(for: current, includeProjectDefault: false)
         let label = "Use App Preference (\(model.config.agent(fallback)?.name ?? "none"))"
-        checkLabel(label, checked: current.defaultAgent == nil)
+        CheckMenuLabel(label, checked: current.defaultAgent == nil)
       }
       Divider()
       ForEach(model.availableAgents(in: current)) { a in
         Button {
           model.editSidebar(in: current.id) { $0.defaultAgent = a.id }
         } label: {
-          checkLabel(a.name, checked: current.defaultAgent == a.id)
+          CheckMenuLabel(a.name, checked: current.defaultAgent == a.id)
         }
       }
     }
@@ -273,9 +265,5 @@ struct ProjectContextMenu: View {
     }
     Divider()
     Button("Remove Project…", role: .destructive) { model.projectPrompts.removal = current }
-  }
-
-  @ViewBuilder private func checkLabel(_ title: String, checked: Bool) -> some View {
-    if checked { Label(title, systemImage: "checkmark") } else { Text(title) }
   }
 }

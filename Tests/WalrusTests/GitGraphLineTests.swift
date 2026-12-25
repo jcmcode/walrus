@@ -141,11 +141,7 @@ func gitGraphScopeTests(_ t: T) throws {
   // Real repository: one branch and main, without the other branch.
   let dir = makeRepo()
   defer { try? FileManager.default.removeItem(atPath: dir) }
-  func commit(_ name: String) throws {
-    try "x\n".write(toFile: dir + "/\(name)", atomically: true, encoding: .utf8)
-    try git(dir, ["add", name])
-    try git(dir, ["commit", "-m", name])
-  }
+  func commit(_ name: String) throws { try commitFile(dir, name, "x\n", name) }
   try commit("base")
   for branch in ["one", "two"] {
     try git(dir, ["checkout", "-b", branch, "main"])

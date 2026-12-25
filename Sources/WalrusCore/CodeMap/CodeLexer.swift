@@ -22,11 +22,13 @@ struct CodeToken: Sendable {
 
   func `is`(_ mark: String) -> Bool { kind == .mark && text == mark }
   func isWord(_ word: String) -> Bool { kind == .word && text == word }
+  var isOpen: Bool { kind == .mark && (text == "(" || text == "[" || text == "{") }
+  var isClose: Bool { kind == .mark && (text == ")" || text == "]" || text == "}") }
+  var isDot: Bool { kind == .mark && (text == "." || text == "?.") }
 }
 
-/// Splits Swift, TypeScript and JavaScript into tokens. Unlike `Syntax`, which colors with
-/// regular expressions, it follows string interpolation, template strings, regex literals and
-/// JSX: one brace taken from the wrong side of a string would shift every scope after it.
+/// Track interpolation, templates, regexes and JSX because one misread brace shifts all later
+/// scopes.
 struct CodeLexer {
   enum Dialect { case swift, script, markup }
 
@@ -173,6 +175,9 @@ struct CodeLexer {
     "-=", "*=", "/=", "::",
   ]
 
+  private static let headKeywords: Set<String> = ["if", "while", "for", "with"]
+  private static let beforeRegex: Set<String> = ["=", "(", ",", ":"]
+
   private mutating func mark() {
     // The second character of any of them, so most are told by one look.
     let next = at(1)
@@ -183,7 +188,7 @@ struct CodeLexer {
       return
     }
     if at() == 40 {
-      heads.append(out.last.map { $0.kind == .word && ["if", "while", "for", "with"].contains($0.text) } ?? false)
+      heads.append(out.last.map { $0.kind == .word && Self.headKeywords.contains($0.text) } ?? false)
     } else if at() == 41 {
       closedHead = heads.popLast() ?? false
     }
@@ -210,7 +215,7 @@ struct CodeLexer {
       return true
     }
     // `/[{"]/`: a bare regex, where a value starts and with no space after the slash.
-    if c == 47, at(1) != 32, let last = out.last, ["=", "(", ",", ":"].contains(last.text), last.kind == .mark { return regex() }
+    if c == 47, at(1) != 32, let last = out.last, last.kind == .mark, Self.beforeRegex.contains(last.text) { return regex() }
     guard at(hashes) == 34 else { return false }
     let long = at(hashes + 1) == 34 && at(hashes + 2) == 34
     let quotes = long ? 3 : 1
@@ -297,8 +302,7 @@ struct CodeLexer {
     case 47 where expectsValue:
       return regex()
     case 60 where jsx && !noElements && expectsValue && opensElement():
-      // Generics can look like an element. One that never ends wasn't, and would take the rest
-      // of the file with it.
+      // Reject unterminated elements so generics can't swallow the rest of the file.
       let start = (i, line, fresh, spaced, out.count, heads)
       if !element() {
         noElements = true
@@ -348,11 +352,13 @@ struct CodeLexer {
     guard p < source.count else { return false }
     if source[p] == 44 || source[p] == 61 { return false }
     if source[p] == 62, p + 1 < source.count, source[p + 1] == 40 { return false }
-    if source[(i + 1)...].starts(with: Array("const ".utf8)) { return false }
-    return !source[p...].starts(with: Array("extends ".utf8))
+    if source[(i + 1)...].starts(with: Self.constPrefix) { return false }
+    return !source[p...].starts(with: Self.extendsPrefix)
   }
 
-  /// Reads an element, and says whether it ended.
+  private static let constPrefix = Array("const ".utf8)
+  private static let extendsPrefix = Array("extends ".utf8)
+
   private mutating func element() -> Bool {
     depth += 1
     defer { depth -= 1 }
@@ -400,7 +406,6 @@ struct CodeLexer {
     return false
   }
 
-  /// `<Select<Option> value={…}>`
   private mutating func typeArguments() {
     var level = 0
     repeat {

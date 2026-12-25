@@ -2,8 +2,6 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Square icon button used across the top bar, activity rail and status bar:
-/// flat, 4pt radius, hover fill, accent tint when active, optional count badge.
 struct ChromeIconButton: View {
   let symbol: String
   let help: String
@@ -55,7 +53,6 @@ struct ChromeIconButton: View {
   }
 }
 
-/// Tiny count badge (mono, square-ish, no capsule).
 struct ChromeBadge: View {
   let text: String
   let color: Color
@@ -70,7 +67,6 @@ struct ChromeBadge: View {
   }
 }
 
-/// Flat metadata chip: symbol, mono or UI text, hairline border.
 struct ChromeChip: View {
   let text: String
   let symbol: String
@@ -90,11 +86,146 @@ struct ChromeChip: View {
   }
 }
 
+struct CheckMenuLabel: View {
+  let title: String
+  let symbol: String?
+  let detail: String?
+
+  init(_ title: String, checked: Bool, symbol: String? = nil, detail: String? = nil) {
+    self.title = title
+    self.symbol = checked ? "checkmark" : symbol
+    self.detail = detail
+  }
+
+  var body: some View {
+    if let symbol {
+      Label { text } icon: { Image(systemName: symbol) }
+    } else {
+      text
+    }
+  }
+
+  @ViewBuilder private var text: some View {
+    Text(title)
+    if let detail { Text(detail) }
+  }
+}
+
+/// Focus and key handling stay on the caller's text field. The sidebar's close button
+/// dismisses the whole filter, so it remains visible even with an empty query.
+struct FilterBar<Field: View>: View {
+  enum Style { case sidebar, git, settings }
+  let style: Style
+  let focused: Bool
+  let clear: (() -> Void)?
+  @ViewBuilder let field: Field
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: Theme.radius)
+    let stroke = focused ? Theme.accent.opacity(0.7) : Theme.border
+    HStack(spacing: 6) {
+      Image(systemName: "magnifyingglass")
+        .font(.system(size: style == .sidebar ? 10.5 : 11))
+        .foregroundStyle(Theme.textMuted)
+      field
+        .textFieldStyle(.plain)
+        .font(Theme.ui(12))
+        .foregroundStyle(Theme.text)
+      if let clear {
+        Button(action: clear) {
+          Image(systemName: style == .settings ? "xmark.circle.fill" : "xmark")
+            .font(style == .settings ? .system(size: 11) : .system(size: 9, weight: .semibold))
+            .foregroundStyle(Theme.textMuted)
+            .frame(width: 16, height: 16)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(style == .settings ? "Clear search" : style == .git ? "Clear filter" : "Close filter")
+      }
+    }
+    .padding(.leading, 8).padding(.trailing, 5)
+    .frame(height: style == .git ? 26 : 28)
+    .themedSurface(.field, in: shape)
+    .overlay {
+      if style == .settings { shape.strokeBorder(stroke, lineWidth: 1) }
+      else { shape.stroke(stroke, lineWidth: 1) }
+    }
+  }
+}
+
+struct SheetForm<Header: View, Content: View, Footer: View>: View {
+  let width: CGFloat
+  let working: Bool
+  @ViewBuilder let header: Header
+  @ViewBuilder let content: Content
+  @ViewBuilder let footer: Footer
+
+  var body: some View {
+    VStack(spacing: 0) {
+      header.sheetBar(vertical: 13)
+      Hairline()
+      content.padding(18)
+      Hairline()
+      footer.sheetBar(vertical: 12)
+    }
+    .background(Theme.bg)
+    .frame(width: width)
+    .disabled(working)
+    .interactiveDismissDisabled(working)
+  }
+}
+
+extension View {
+  @MainActor func sheetBar(vertical: CGFloat, horizontal: CGFloat = 18) -> some View {
+    padding(.horizontal, horizontal).padding(.vertical, vertical).background(Theme.sidebar)
+  }
+
+  @MainActor func sheetSecondary(_ weight: Font.Weight = .medium) -> some View {
+    buttonStyle(.plain)
+      .font(Theme.ui(12, weight))
+      .foregroundStyle(Theme.textDim)
+      .padding(.horizontal, 12).padding(.vertical, 6)
+      .outlined(Theme.raised, radius: Theme.radius)
+  }
+}
+
+/// Rounded content frame for flat themes; disabled on glass themes where chrome floats.
+struct ContentSheet: ViewModifier {
+  let enabled: Bool
+
+  func body(content: Content) -> some View {
+    let shape = RoundedRectangle(cornerRadius: enabled ? Theme.radiusLarge : 0, style: .continuous)
+    content
+      .background(enabled ? Theme.bg : .clear)
+      .clipShape(shape)
+      .overlay { shape.strokeBorder(enabled ? Theme.border : .clear, lineWidth: 1).allowsHitTesting(false) }
+  }
+}
+
 extension NSPasteboard {
-  /// Replaces the general pasteboard with plain text, for the panels' copy buttons and menus.
   @MainActor static func copyText(_ s: String) {
     general.clearContents()
     general.setString(s, forType: .string)
+  }
+}
+
+/// The enclosing message keeps its actions visible while the checkmark is showing.
+struct CopyTextButton<Label: View>: View {
+  let text: String
+  @Binding var copied: Bool
+  var duration = 1.5
+  @ViewBuilder let label: (Image) -> Label
+
+  var body: some View {
+    Button {
+      NSPasteboard.copyText(text)
+      copied = true
+      DispatchQueue.main.asyncAfter(deadline: .now() + duration) { copied = false }
+    } label: {
+      label(Image(systemName: copied ? "checkmark" : "doc.on.doc"))
+        .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+    }
+    .buttonStyle(.plain)
   }
 }
 
@@ -114,12 +245,9 @@ struct ChromeDragArea: NSViewRepresentable {
   func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-/// Configures the hosting NSWindow: hidden transparent title bar with full-size content,
-/// no system toolbar, the theme's window background, and the traffic lights vertically
-/// centered in our top bar. Reports full-screen state so the bar can drop the traffic-light
-/// inset. Flat themes get an opaque `Theme.bg` window; glass themes a non-opaque, clear one
-/// so `WindowBackdrop`'s behind-window blur shows the desktop. Pass the theme values in from
-/// a view body so a theme switch re-runs `updateNSView`.
+/// Configures the hosting `NSWindow` for our custom top bar, centered traffic lights, and theme
+/// opacity (clear/non-opaque on glass so `WindowBackdrop` shows the desktop). Pass theme values
+/// from a view body so theme switches re-run `updateNSView`.
 struct WindowChrome: NSViewRepresentable {
   @Binding var fullScreen: Bool
   let glass: Bool
@@ -144,10 +272,8 @@ struct WindowChrome: NSViewRepresentable {
     var glass = false
     var background = Theme.bg
     private var observers: [NSObjectProtocol] = []
-    /// Notices a full-screen exit that never finishes and cleans up after it.
     private var exitGuard: FullScreenExitGuard?
 
-    /// Opaque palette color for flat themes; clear + non-opaque for glass.
     func applyBackground() {
       guard let w = window else { return }
       let wasOpaque = w.isOpaque

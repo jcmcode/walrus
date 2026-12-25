@@ -1,7 +1,7 @@
 import Foundation
 
-/// Multiple skills share these parents. Their ownership outlives an individual
-/// receipt. Only an unchanged directory we created may be removed with rmdir.
+/// Parent folders shared by several skills, so their ownership outlives a receipt. Only an
+/// unchanged directory we created may be removed, with rmdir.
 struct SkillLayout: Codable, Equatable {
   let project: UUID
   var folders = [String: SkillStamp]()
@@ -29,8 +29,8 @@ extension SkillStore {
     }
   }
 
-  /// Called under the checkout lock. mkdirat winning the race, not the
-  /// absence of an earlier stat result, confers ownership.
+  /// Called under the checkout lock. mkdirat winning the race, not an earlier stat, confers
+  /// ownership.
   func ensureFolders(_ checkout: SkillCheckout, project: UUID, agents: Bool, shared: Bool) throws {
     let providers = (agents || shared ? [".agents"] : []) + (shared ? [] : [".claude"])
     for provider in providers {
@@ -53,8 +53,8 @@ extension SkillStore {
     }
   }
 
-  /// The exchanged directory must stay exactly three levels below the
-  /// checkout. A running process can continue using ../../../ for its root.
+  /// The exchanged directory must stay exactly three levels below the checkout: a running process
+  /// can keep using ../../../ for its root.
   func history(_ checkout: SkillCheckout, project: UUID) throws -> String {
     var layout = try locked { $0.layouts[checkout.path] } ?? SkillLayout(project: project)
     let id = layout.history ?? UUID()
@@ -79,9 +79,9 @@ extension SkillStore {
     return checkout.path + "/" + relative
   }
 
-  /// Claude normally falls back to main when this folder is absent. Mirror
-  /// personal skills only where Git already ignores the link. A shared rule
-  /// for a personal name would hide the original from Git as well.
+  /// Claude falls back to main when this folder is absent. Mirror personal skills only where Git
+  /// already ignores the link: a shared rule for a personal name would hide the original from Git
+  /// too.
   func finishLayout(_ checkout: SkillCheckout, project: UUID, main: String?, active: Bool,
     known: Set<String>) throws -> String? {
     let path = checkout.path
@@ -106,8 +106,8 @@ extension SkillStore {
         guard let folder = try? SkillFolder(name, in: source.fd),
           try folder.info("SKILL.md") != nil else {
           if let info = try source.info(name), info.st_mode & S_IFMT == S_IFLNK {
-            // Main can publish a link after we read 'known'. Its link
-            // identity is journalled before rename, so re-read after stat.
+            // Main can publish a link after we read 'known'. Its identity is journalled before the
+            // rename, so re-read after stat.
             let managed = try locked { state in
               state.copies.contains { $0.path == main && $0.name == name && $0.link?.owns(info) == true }
             }

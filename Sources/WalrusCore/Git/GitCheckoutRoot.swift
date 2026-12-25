@@ -1,11 +1,11 @@
 import Foundation
 
 extension Git {
-  /// The checkout of `repo`'s repository that `path` (a file or folder) is in: the main one or a
-  /// linked worktree, wherever it is, one inside another checkout included. Nil when it is in none.
+  /// The checkout of `repo`'s repository that `path` is in: the main one or a linked worktree,
+  /// wherever it is. Nil when it is in none.
   ///
-  /// Read from the `.git` entries on the way up, without running git: menus ask this. A
-  /// submodule's or an unrelated nested repository's entry leads somewhere else and is passed by.
+  /// Read from the `.git` entries on the way up, without running git: menus ask this. A submodule's
+  /// or unrelated nested repository's entry is passed by.
   package static func checkoutRoot(of path: String, in repo: String) -> String? {
     guard let home = nearestGit(from: canonicalPath(repo), where: { _ in true })?.common else { return nil }
     return nearestGit(from: canonicalPath(path)) { $0 == home }?.root
@@ -20,8 +20,8 @@ extension Git {
     }
   }
 
-  /// The repository a checkout's `.git` belongs to: itself, or for a linked worktree the one its
-  /// `commondir` names. Nil without a `.git`.
+  /// The repository a checkout's `.git` belongs to; for a linked worktree, the one its `commondir`
+  /// names.
   private static func commonDirectory(ofCheckout folder: String) -> String? {
     let entry = (folder as NSString).appendingPathComponent(".git")
     var isFolder: ObjCBool = false

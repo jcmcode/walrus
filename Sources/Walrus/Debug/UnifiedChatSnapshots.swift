@@ -7,9 +7,7 @@ import WalrusCore
 @MainActor
 enum UnifiedChatSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-snap-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let model = Snapshots.scratchModel(in: tmp)
+    let model = Snapshots.scratchModel("snap")
     // Seed built-in agents so the snapshots never depend on the user's local config.
     let defaults = WalrusConfig()
     var cfg = model.config
@@ -131,8 +129,7 @@ enum UnifiedChatSnapshots: SnapshotArea {
     session.commands = [SessionChoice(id: "review", name: "review")]
     let newChat = NewChatView(project: project, previewOffers: offers, previewText: "See @App then test",
       previewAgent: "claude", previewIsRepository: true)
-    let host = NSHostingView(rootView: newChat.environment(model))
-    let window = Snapshots.hiddenWindow(host, size: CGSize(width: 760, height: 620))
+    let (window, host) = Snapshots.mount(newChat, model, size: CGSize(width: 760, height: 620))
     Snapshots.spin(0.3)
     if let editor = host.firstDescendant(of: ComposerNSTextView.self) {
       func accept() {
@@ -239,12 +236,7 @@ enum UnifiedChatSnapshots: SnapshotArea {
   }
 
   private static func check(_ ok: Bool, _ what: String) {
-    if ok {
-      print("PASS unified: \(what)")
-    } else {
-      print("FAIL unified: \(what)")
-      Snapshots.record("unified: \(what)")
-    }
+    Snapshots.check(ok, "unified: \(what)")
   }
 
   /// New Thread makes the kind Settings picks and the other kind is one step away; picking a

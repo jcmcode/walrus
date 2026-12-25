@@ -1,8 +1,8 @@
 import Foundation
 
-/// Which folder or link a record is about: the disk, file number and creation time. The first
-/// is the volume's own ID, because macOS hands out device numbers as disks are mounted. Like
-/// `Git.DirectoryID`, but from the result of a `stat` on a pinned folder, and for links too.
+/// Identifies a folder or link: the disk, file number and creation time. The disk is the volume's
+/// own ID, because macOS hands out device numbers as disks are mounted. Like `Git.DirectoryID`, but
+/// from a `stat` on a pinned folder, and for links too.
 struct SkillStamp: Codable, Equatable {
   let device: Int32
   let inode: UInt64
@@ -10,8 +10,8 @@ struct SkillStamp: Codable, Equatable {
   let nanos: Int
   let hash: String
   let files: [String: String]?
-  /// Empty when the volume has no ID, as on some network disks. Missing in records of builds
-  /// that kept only the device number, until `SkillState.identifyDisks` fills it in.
+  /// Empty when the volume has no ID, as on some network disks. Missing in old records with only a
+  /// device number, until `SkillState.identifyDisks` fills it in.
   let volume: String?
 
   init(_ info: stat, hash: String, files: [String: String]? = nil) {
@@ -26,8 +26,8 @@ struct SkillStamp: Codable, Equatable {
 
   enum Match {
     case same, other
-    /// The same file number and creation time, on a disk that can't be told to be the same one.
-    /// Nothing may be removed then, and nothing Walrus hid from Git may show up.
+    /// Same file number and creation time, on a disk that can't be confirmed. Nothing may be
+    /// removed then, and nothing Walrus hid from Git may show up.
     case unsure
   }
 
@@ -40,7 +40,7 @@ struct SkillStamp: Codable, Equatable {
 
   func owns(_ info: stat) -> Bool { match(info) == .same }
 
-  /// Read each time: a number that was one disk's can be another's a moment later.
+  /// Read each time: device numbers get reused.
   static func volume(_ device: Int32) -> String? {
     var disks: [Darwin.statfs] = Array(repeating: .init(), count: max(0, Int(getfsstat(nil, 0, MNT_NOWAIT))) + 4)
     let count = getfsstat(&disks, Int32(disks.count * MemoryLayout<Darwin.statfs>.stride), MNT_NOWAIT)
@@ -58,7 +58,7 @@ struct SkillStamp: Codable, Equatable {
     return id.map { String(format: "%02X", $0) }.joined()
   }
 
-  /// Only for a record that has just a device number, and only at the place it is about.
+  /// Only for a record with just a device number, and only at the place it is about.
   fileprivate func identified(at path: String) -> SkillStamp {
     var info = stat()
     guard volume == nil, lstat(path, &info) == 0, inode == info.st_ino, seconds == info.st_birthtimespec.tv_sec,
@@ -83,8 +83,8 @@ extension SkillState {
       || saved.contains { lacks($0.stamp) }
   }
 
-  /// Records from before the volume's ID was kept get it while the folder they name is still
-  /// there with the same file number and creation time.
+  /// Old records get the volume's ID while the folder they name is still there with the same file
+  /// number and creation time.
   mutating func identifyDisks() {
     for i in copies.indices {
       let copy = copies[i], live = copy.path + "/.agents/skills/" + copy.name

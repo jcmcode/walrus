@@ -1,16 +1,14 @@
 import SwiftUI
 import WalrusCore
 
-/// Beside the map: what this level is, or why the selected box is connected to each of its
-/// neighbors, down to the line.
+/// Inspector sidebar showing scope summary or the selected node's line-level connections.
 struct CodeMapDetails: View {
   let model: CodeMapModel
   let map: CodeMap
   let open: (String, Int) -> Void
-  /// The neighbor whose reasons show.
   @State private var opened: Set<Reason> = []
 
-  /// Two boxes can use each other, so which way matters.
+  /// Includes direction since two nodes can reference each other.
   private struct Reason: Hashable {
     var heading: String
     var node: Int
@@ -19,8 +17,7 @@ struct CodeMapDetails: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 18) {
-        // One value for all of it: rows are drawn again on their way out, when the model already
-        // has the next screen, whose boxes have other numbers.
+        // Pass `model.scope` through so exiting rows don't index into the next screen's node IDs.
         if let node = model.selectedNode { box(node, in: model.scope) } else { level }
       }
       .padding(16)
@@ -36,10 +33,9 @@ struct CodeMapDetails: View {
     let s = model.shown.summary
     let place = model.trail.last ?? .root
     func count(_ n: Int, _ one: String) -> String { "\(n.formatted()) \(one)\(n == 1 ? "" : "s")" }
-    var isFile = false
-    switch place {
-    case .file, .part: isFile = true
-    default: break
+    let isFile = switch place {
+    case .file, .part: true
+    default: false
     }
     return Group {
       VStack(alignment: .leading, spacing: 5) {
@@ -66,7 +62,6 @@ struct CodeMapDetails: View {
     }
   }
 
-  /// Where the code of a place starts. A folder has none.
   private func start(of place: CodeMapPlace) -> (path: String, line: Int)? {
     switch place {
     case .file(let path): (path, 1)
@@ -106,7 +101,6 @@ struct CodeMapDetails: View {
     neighbors("Uses", scope, scope.edges.filter { $0.from == node.id && !$0.links.isEmpty }, \.to)
   }
 
-  /// What is in part of a file, to go straight to one of them.
   private func inside(_ place: CodeMapPlace) -> some View {
     let all = map.symbols(at: place, model.outline)
     // "and 1 more" would take the room of the one it hides.
@@ -132,14 +126,13 @@ struct CodeMapDetails: View {
           let isOpen = opened.contains(reason)
           CodeMapRow(
             icon: there.kind, word: there.word, title: there.title, detail: edge.weight == 1 ? "1 place" : "\(edge.weight) places", disclosed: isOpen
-          ) { if isOpen { opened.remove(reason) } else { opened.insert(reason) } }
+          ) { opened.formSymmetricDifference([reason]) }
           if isOpen { reasons(edge) }
         }
       }
     }
   }
 
-  /// The strongest links behind a line: who uses what, and where.
   private func reasons(_ edge: CodeMapScope.Edge) -> some View {
     let links = edge.links.map { map.links[$0] }.sorted { $0.lines.count > $1.lines.count }
     return VStack(alignment: .leading, spacing: 7) {
@@ -163,13 +156,12 @@ struct CodeMapDetails: View {
   }
 }
 
-/// A name that leads somewhere, with a count or place at its end.
 struct CodeMapRow: View {
   let icon: CodeSymbolKind?
   var word = ""
   let title: String
   var detail = ""
-  /// Nil for a row that goes somewhere instead of opening.
+  /// Non-nil for expandable rows; nil for navigation rows.
   var disclosed: Bool?
   let action: () -> Void
   @State private var hover = false

@@ -1,18 +1,16 @@
 import SwiftUI
 import WalrusCore
 
-/// Confirms switching a thread's agent mid-conversation. It says plainly what the new agent
-/// will and won't get: a fitted text record of the chat goes with the next message, while
-/// attachments, tool state and the old agent's reasoning stay behind. "Show handoff" is the
-/// exact block the session will send (rebuilt at send time from the same rows).
+/// Confirms switching a thread's agent mid-conversation. A fitted text record of the chat goes with
+/// the next message; attachments, tool state and the old agent's reasoning stay behind. "Show
+/// handoff" is the exact block the session will send (rebuilt at send time from the same rows).
 struct AgentSwitchSheet: View {
   @Environment(AppModel.self) private var model
-  let request: AgentSwitchRequest
+  @Bindable var request: AgentSwitchRequest
   @State private var showText = false
 
   var body: some View {
-    @Bindable var request = request
-    let agents = (model.threadInfo(for: request.threadID).map(model.switchChoices) ?? []).filter { $0.id != request.from }
+    let agents = (model.threadInfo(for: request.threadID).map(model.availableAgents(for:)) ?? []).filter { $0.id != request.from }
     VStack(spacing: 0) {
       Form {
         Section {

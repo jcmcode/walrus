@@ -2,22 +2,20 @@ import Foundation
 
 /// What became of a subagent's branch once its worktree was gone.
 public enum SubagentBranchCleanup: Equatable, Sendable {
-  /// Deleted: its work is on another branch or a tag. A hidden backup ref still holds it.
+  /// Its work is on another branch or a tag. A hidden backup ref still holds it.
   case deleted
-  /// Kept, with this many commits that are nowhere else.
+  /// With this many commits that are nowhere else.
   case kept(commits: Int)
-  /// Nothing was decided: no such branch, not one Walrus made, in use somewhere, or git
-  /// couldn't say. Left exactly as it was.
+  /// No such branch, not one Walrus made, in use, or git couldn't say.
   case untouched
 }
 
-/// Work of a subagent that hasn't landed anywhere, for the warnings about deleting its chat.
+/// For the warnings about deleting a subagent's chat.
 public struct UnmergedSubagentWork: Equatable, Sendable {
   public var title: String
   public var branch: String
-  /// Commits that are nowhere else.
+  /// That are nowhere else.
   public var commits: Int
-  /// Its worktree holds changes nobody committed.
   public var uncommitted: Bool
 
   public init(title: String, branch: String, commits: Int, uncommitted: Bool) {
@@ -27,8 +25,8 @@ public struct UnmergedSubagentWork: Equatable, Sendable {
     self.uncommitted = uncommitted
   }
 
-  /// What a delete confirmation says before anything goes. Nil when everything has landed.
-  /// `work` is nil when that couldn't be checked.
+  /// For a delete confirmation. Nil when everything has landed; `work` is nil when that couldn't be
+  /// checked.
   public static func warning(_ work: [UnmergedSubagentWork]?) -> String? {
     guard let work else {
       return "Walrus couldn’t check whether all subagent work is merged. Whatever isn’t is kept on Git branches."
@@ -44,26 +42,25 @@ public struct UnmergedSubagentWork: Equatable, Sendable {
       + "but no thread will point to it any more."
   }
 
-  /// "a, b and 2 more": short enough for a notification's two lines.
+  /// "a, b and 2 more": fits a notification's two lines.
   public static func branchList(_ branches: [String]) -> String {
     branches.prefix(2).joined(separator: ", ") + (branches.count > 2 ? " and \(branches.count - 2) more" : "")
   }
 }
 
-// A subagent works on a branch Walrus named and nobody asked for. Once its chat is archived or
-// deleted the branch is only worth keeping if it still holds work. `git branch -d` can't tell:
-// it compares with the main checkout's HEAD, while a subagent's work is merged into its
-// parent's branch, and the snapshot of the parent's uncommitted edits it started from is never
-// merged anywhere.
+// Once a subagent's chat is archived or deleted, its branch is only worth keeping if it still holds
+// work. `git branch -d` can't tell: it compares with the main checkout's HEAD, while a subagent's
+// work is merged into its parent's branch, and the snapshot of the parent's uncommitted edits it
+// started from is never merged anywhere.
 extension Git {
-  /// What every branch Walrus makes for a subagent starts with. Only these are ever cleaned up.
+  /// Only branches with this prefix are ever cleaned up.
   package static let subagentBranchPrefix = "subagent/"
 
   /// Where a deleted subagent branch's last commit stays reachable.
   package static let deletedSubagentRefs = "refs/walrus/deleted/"
 
-  /// One at a time: two branches on the same commits each vouch for the other, so checking
-  /// both before deleting either would delete both.
+  /// One at a time: two branches on the same commits vouch for each other, so checking both before
+  /// deleting either would delete both.
   private static let subagentBranchLock = NSLock()
 
   /// A branch or tag, exactly as git stores its name.
@@ -80,9 +77,9 @@ extension Git {
     case unknown
   }
 
-  /// Delete a subagent's branch if its work is somewhere else (see `verdict`), leaving a
-  /// backup ref. `requireNote` (archiving, where the thread can come back) also needs the
-  /// noted commit `recreateWorktree` makes the branch again from.
+  /// Deletes the branch if its work is somewhere else (see `verdict`), leaving a backup ref.
+  /// `requireNote` (archiving, where the thread can come back) also needs the noted commit
+  /// `recreateWorktree` uses.
   public static func cleanUpSubagentBranch(
     repo: String, thread: ThreadInfo, landedIn: [String] = [], requireNote: Bool
   ) -> SubagentBranchCleanup {
@@ -109,14 +106,14 @@ extension Git {
     guard refTransaction(repo, [
       "update \(deletedSubagentRefs)\(branch)-\(tip.prefix(12)) \(tip)", "delete refs/heads/\(branch) \(tip)",
     ]) else { return .untouched }
-    // As `git branch -d` does. Fails when the branch had no settings, which is the usual case.
+    // As `git branch -d` does. Fails when the branch had no settings, the usual case.
     _ = g(repo, ["config", "--local", "--remove-section", "branch.\(branch)"])
     return .deleted
   }
 
-  /// What deleting `threads` would leave on branches or in recovery branches, without
-  /// changing anything. Nil when git couldn't say. In order, as the deletion goes: a branch that would be gone no longer
-  /// vouches for the next one.
+  /// What deleting `threads` would leave on branches or recovery branches, changing nothing. Nil
+  /// when git couldn't say. In deletion order: a branch that would be gone no longer vouches for
+  /// the next.
   public static func unmergedSubagentWork(
     repo: String, threads: [ThreadInfo], landedIn: [UUID: [String]]
   ) -> [UnmergedSubagentWork]? {
@@ -149,10 +146,10 @@ extension Git {
           }
         }
       } else if entryExists(path) {
-        return nil  // not recognizably the subagent's, so no telling what is in it
+        return nil  // not recognizably the subagent's
       } else {
-        // Removed earlier with changes in it, and never recreated: they are on the recovery
-        // branch its note names.
+        // Removed earlier with changes in it and never recreated: they are on the recovery branch
+        // its note names.
         uncommitted = removedWorktreeRefBases(path).contains { base in
           output(g(repo, ["symbolic-ref", "--quiet", "--no-recurse", "\(base)/recovery"]))
             .flatMap(recoveryBranch(fromNote:))
@@ -165,15 +162,14 @@ extension Git {
     return found
   }
 
-  /// Whether the folder at the subagent's worktree path is still the checkout Walrus made for
-  /// it. The path alone doesn't say: once the worktree is gone or moved, the user (or another
-  /// tool) can put a worktree there, even one of another repository. So this asks the folder
-  /// itself, not this repository's list, and looks for the mark left when it was made.
+  /// The folder is still the checkout Walrus made for the subagent. The path alone doesn't say:
+  /// once the worktree is gone, someone can put another there, even of another repository. So ask
+  /// the folder itself for the mark left when it was made.
   public static func isSubagentCheckout(repo: String, thread: ThreadInfo) -> Bool {
     guard let branch = ownSubagentBranch(thread) else { return false }
     let path = thread.effectiveWorktreePath
     var info = stat()
-    // A link in its place leads to a checkout somewhere else.
+    // A link leads to a checkout somewhere else.
     guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return false }
     guard let top = topLevel(path), canonicalPath(top) == canonicalPath(path),
       let common = gitDir(path, "--git-common-dir"), let expected = gitDir(repo, "--git-common-dir"),
@@ -183,17 +179,17 @@ extension Git {
     if entryExists(own + "/" + subagentMark) {
       return (try? String(contentsOfFile: own + "/" + subagentMark, encoding: .utf8)) == branch
     }
-    // Made before checkouts were marked. Not one Walrus noted removing: whoever put this here
-    // since, even on the same branch, it wasn't for the subagent.
+    // Made before checkouts were marked. If Walrus noted removing it, whatever is here now wasn't
+    // made for the subagent.
     let removed = removedWorktreeRefBases(path).contains {
       g(repo, ["rev-parse", "--verify", "--quiet", "\($0)/head^{commit}"]).ok
     }
     return !removed && currentBranch(path) == branch
   }
 
-  /// Clearing a previous chat's notes would make this look like an unmarked
-  /// legacy subagent checkout. An empty mark explicitly rejects that fallback.
-  /// A real spawn replaces it with its branch before publishing the thread.
+  /// Clearing a previous chat's notes would make this look like an unmarked legacy subagent
+  /// checkout; an empty mark rejects that. A real spawn replaces it with its branch before
+  /// publishing the thread.
   static func markReplacement(_ path: String, repo: String, bases: [String]) throws(GitError) {
     guard let name = checkedOutBranch(path), name.hasPrefix(subagentBranchPrefix),
       bases.contains(where: { commitID(repo, $0 + "/head") != nil }) else { return }
@@ -207,8 +203,8 @@ extension Git {
     catch { throw GitError("Cannot protect the new checkout at \(path) from an older chat. \(error.localizedDescription)") }
   }
 
-  /// Note in a checkout's own Git folder, which goes with it, that Walrus made it for the
-  /// subagent on `branch`. The agent may switch branches; the mark stays.
+  /// Kept in the checkout's own Git folder, which goes with it. The agent may switch branches; the
+  /// mark stays.
   static func markSubagentCheckout(_ path: String, branch: String) {
     guard branch.hasPrefix(subagentBranchPrefix), let own = gitDir(path, "--git-dir") else { return }
     try? branch.write(toFile: own + "/" + subagentMark, atomically: true, encoding: .utf8)
@@ -220,21 +216,19 @@ extension Git {
     output(g(path, ["rev-parse", "--path-format=absolute", which]))
   }
 
-  /// The branch Walrus made for a subagent that has a worktree of its own.
   private static func ownSubagentBranch(_ thread: ThreadInfo) -> String? {
     guard thread.isSubagent, thread.isWorktree, let branch = thread.branch, branch.hasPrefix(subagentBranchPrefix)
     else { return nil }
     return branch
   }
 
-  /// Whether everything on `branch` (or on `head`, for a detached checkout) is somewhere else. Either each commit is on another local
-  /// branch or a tag (the baseline snapshot Walrus committed at the spawn aside), or merging
-  /// the branch into one of `landedIn` would change nothing, which a squash merge or a
-  /// cherry-pick leaves behind.
+  /// Whether everything on `branch` (or `head`, for a detached checkout) is somewhere else: each
+  /// commit is on another local branch or a tag (the spawn's baseline snapshot aside), or merging
+  /// into one of `landedIn` would change nothing, as after a squash merge or cherry-pick.
   ///
-  /// Not accepted: recovery branches (the user's to delete once looked at), remote-tracking
-  /// refs (the next `fetch --prune` can drop them), symbolic refs (they can point back at this
-  /// very branch), and `git cherry`, which ignores whitespace even inside a string.
+  /// Not accepted: recovery branches (the user's to delete), remote-tracking refs (`fetch --prune`
+  /// can drop them), symbolic refs (they can point back at this branch), and `git cherry`, which
+  /// ignores whitespace even inside a string.
   private static func verdict(
     on branch: String?, at head: String? = nil, of thread: ThreadInfo, repo: String, landedIn: [String],
     gone: Set<String> = []
@@ -248,7 +242,7 @@ extension Git {
       return Holder(oid: String(parts[0]), name: String(parts[1]), isSymbolic: parts.count > 2 && !parts[2].isEmpty)
     }
     // By its stored name. On a disk that ignores case, looking `subagent/x` up also finds the
-    // user's `Subagent/X`; then nothing here can be trusted to be about this branch.
+    // user's `Subagent/X`, and then nothing here is surely about this branch.
     let tip: String
     if let ref {
       let named = refs.filter { $0.name.caseInsensitiveCompare(ref) == .orderedSame }
@@ -280,9 +274,8 @@ extension Git {
     return .work(commits: only.count)
   }
 
-  /// Whether merging `commit` into `target` would leave `target`'s files exactly as they are.
-  /// Merged in an empty repository that only borrows this one's objects: a merge driver set up
-  /// here ("ours") could drop the commit's changes and make them look like nothing.
+  /// Merged in an empty repository that borrows this one's objects: a merge driver set up here
+  /// ("ours") could drop the commit's changes and make them look like nothing.
   private static func mergeAddsNothing(_ commit: String, to target: String, repo: String) -> Bool {
     guard let git = Shell.which("git"), let common = gitDir(repo, "--git-common-dir"),
       let tree = output(g(repo, ["--no-replace-objects", "rev-parse", "--verify", "--quiet", "\(target)^{tree}"]))
@@ -301,29 +294,29 @@ extension Git {
       (try? FileManager.default.createDirectory(atPath: scratch + "/objects/info", withIntermediateDirectories: true)) != nil,
       (try? (common + "/objects\n").write(toFile: scratch + "/objects/info/alternates", atomically: true, encoding: .utf8)) != nil
     else { return false }
-    // `/dev/null`: the user's own attributes file is read even with no configuration.
+    // The user's own attributes file is read even with no configuration.
     return output(run([
       "-c", "core.attributesFile=/dev/null", "-C", scratch, "merge-tree", "--write-tree", "--no-messages", target, commit,
     ])) == tree
   }
 
-  /// `commit` (its ID, then its parents) is the snapshot of the parent's uncommitted edits a
-  /// spawn committed on top of the base. The parent's work, not the subagent's.
+  /// The snapshot of the parent's uncommitted edits a spawn committed on top of the base: the
+  /// parent's work. `commit` is its ID, then its parents.
   private static func isBaselineSnapshot(_ commit: [String], of thread: ThreadInfo) -> Bool {
     guard let base = thread.worktreeBaseSHA, let baseline = thread.worktreeBaselineSHA, base != baseline
     else { return false }
     return commit == [baseline, base]
   }
 
-  /// Checked out somewhere, or about to be written by an operation. Unreadable counts as yes.
+  /// Checked out, or about to be written by an operation. Unreadable counts as yes.
   static func isInUse(_ branch: String, repo: String) -> Bool {
     let checkouts = worktrees(repo)
     return checkouts.isEmpty || checkouts.contains { $0.branch?.caseInsensitiveCompare(branch) == .orderedSame }
       || isReservedByOperation(branch, repo: repo)
   }
 
-  /// A rebase or bisect under way in any checkout will write `branch` when it ends, though
-  /// that checkout reads as detached meanwhile. Unreadable counts as yes.
+  /// A rebase or bisect in any checkout will write `branch` when it ends, though that checkout
+  /// reads as detached meanwhile. Unreadable counts as yes.
   private static func isReservedByOperation(_ branch: String, repo: String) -> Bool {
     guard let common = output(g(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])) else { return true }
     let fm = FileManager.default

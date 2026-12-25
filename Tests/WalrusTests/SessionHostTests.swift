@@ -2,9 +2,7 @@ import Foundation
 import WalrusCore
 
 func sessionHostTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let helper = Bundle.main.executableURL!
     let store = makeStore(in: rig.dir)
     let handoffs = rig.dir.appendingPathComponent("handoffs")
@@ -13,8 +11,7 @@ func sessionHostTests(_ t: T) throws {
     let childPID = rig.dir.appendingPathComponent("child.pid").path
     let node = rig.dir.appendingPathComponent("node")
     func setNodeVersion(_ version: String) throws {
-      try "#!/bin/sh\nprintf '%s\\n' \(version)\n".write(to: node, atomically: true, encoding: .utf8)
-      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: node.path)
+      try writeScript(node.path, "#!/bin/sh\nprintf '%s\\n' \(version)\n")
     }
     try setNodeVersion("v20.0.0")
     let parentSpec = AgentSpec(id: "parent", name: "Parent", command: [rig.python, rig.script.path, pidfile],
@@ -28,23 +25,16 @@ func sessionHostTests(_ t: T) throws {
     index.threads = [thread]
     store.save(index)
     store.flush()
-    var config = WalrusConfig()
-    config.agents = [parentSpec, childSpec]
+    var config = WalrusConfig(agents: [parentSpec, childSpec])
     config.subagentsEnabled = true
     config.subagentAutoApprove = false
 
-    var mirrors: [UUID: ThreadSession] = [:]
+    let mirrors = Mirrors()
     var completions: [UUID] = []
     @MainActor func open(_ build: String?, grace: TimeInterval? = nil, owner: pid_t? = nil) throws -> SessionHostClient {
       let client = try SessionHostClient(helper: helper, store: store, handoffs: handoffs, bridgePath: bridge,
         guiBuild: build, grace: grace, owner: owner)
-      client.sessionForDelivery = { [weak client] info in
-        if let s = mirrors[info.id] { return s }
-        guard let client, let spec = config.agent(info.agent) else { return nil }
-        let s = client.session(info, spec: spec, cached: [])
-        mirrors[info.id] = s
-        return s
-      }
+      mirrors.serve(client) { config.agent($0.agent) }
       client.onTurnEnd = { info, _, _ in completions.append(info.id) }
       try client.start()
       try client.configure(config, projects: [project])
@@ -116,7 +106,7 @@ func sessionHostTests(_ t: T) throws {
     try FileManager.default.moveItem(at: saved, to: handoffs)
     t.eq(original.agentPID, pid)
     try first.handOff()
-    mirrors.removeAll()
+    mirrors.sessions.removeAll()
     try Data().write(to: URL(fileURLWithPath: childPID + ".ready"))
     t.expect(rig.wait { spawned != nil || spawnError != nil }, "spawn completes with no GUI")
     t.eq(spawned?["isError"]?.bool, false)
@@ -125,11 +115,11 @@ func sessionHostTests(_ t: T) throws {
     defer { try? second.quit() }
     t.eq(second.hostBuild, "100")
     t.expect(second.isStale, "attach identifies the surviving process, even after the GUI build changed")
-    guard let restored = mirrors[thread.id] else { return t.fail("running thread restored without opening a pane") }
+    guard let restored = mirrors.sessions[thread.id] else { return t.fail("running thread restored without opening a pane") }
     t.eq(restored.agentPID, pid)
     t.eq(restored.status, .needsInput)
     t.eq(restored.queued, ["count"])
-    t.eq(mirrors.values.filter { $0.thread.parentThreadID == thread.id }.count, 1)
+    t.eq(mirrors.sessions.values.filter { $0.thread.parentThreadID == thread.id }.count, 1)
     t.eq(completions.count, 1)
     t.eq(try second.retireIfIdle(mirrorsIdle: true), false)
     restored.respond(optionID: "deny")
@@ -151,13 +141,13 @@ func sessionHostTests(_ t: T) throws {
     }
     t.expect(try waitForRetirement(second), "the host can retire once its last delivery is acknowledged")
     t.expect(!FakeAgentRig.alive(pid), "retirement stops the original adapter")
-    index.threads = mirrors.values.map(\.thread)
+    index.threads = mirrors.sessions.values.map(\.thread)
     store.save(index)
     store.flush()
     let dormant = second.sessionForDelivery!(ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path))!
     let fresh = try open("101")
     defer { try? fresh.quit() }
-    fresh.reconnect(Array(mirrors.values))
+    fresh.reconnect(Array(mirrors.sessions.values))
     t.expect(!fresh.isStale)
     t.expect(rig.wait { restored.isConnected && restored.agentPID != pid && restored.status == .idle })
     t.eq(restored.thread.acpSessionID, "saved-parent")
@@ -172,7 +162,7 @@ func sessionHostTests(_ t: T) throws {
       store.saveTranscript(info.id, saved)
       store.flush()
       let mirror = fresh.session(info, spec: parentSpec, cached: shown)
-      mirrors[info.id] = mirror
+      mirrors.sessions[info.id] = mirror
       mirror.connect()
       mirror.connect()  // views connect on every appearance; only one goes out
       t.expect(rig.wait { mirror.isConnected && mirror.status == .idle })
@@ -190,7 +180,7 @@ func sessionHostTests(_ t: T) throws {
     // A delete is answered once the agent has exited, so worktree cleanup can't race it.
     let deletedInfo = ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path)
     let deleted = fresh.session(deletedInfo, spec: parentSpec, cached: [])
-    mirrors[deletedInfo.id] = deleted
+    mirrors.sessions[deletedInfo.id] = deleted
     deleted.connect()
     t.expect(rig.wait { deleted.isConnected && deleted.agentPID != nil })
     let deletedPID = deleted.agentPID
@@ -201,7 +191,7 @@ func sessionHostTests(_ t: T) throws {
       deleteAnswered = !FakeAgentRig.alive(deletedPID)
     }
     t.expect(rig.wait { deleteAnswered }, "the agent was gone when the delete was answered")
-    mirrors[deletedInfo.id] = nil
+    mirrors.sessions[deletedInfo.id] = nil
     let freshPID = restored.agentPID
     restored.send("perm2")
     t.expect(rig.wait { restored.permission != nil })
@@ -212,8 +202,8 @@ func sessionHostTests(_ t: T) throws {
     t.expect((try FileManager.default.contentsOfDirectory(atPath: handoffs.path)).isEmpty)
     let idle = try open(nil)
     t.expect(!idle.isStale, "unbundled builds skip stale detection")
-    idle.reconnect(Array(mirrors.values))
-    t.expect(rig.wait { restored.isConnected && mirrors.values.allSatisfy { !$0.isBusy } })
+    idle.reconnect(Array(mirrors.sessions.values))
+    t.expect(rig.wait { restored.isConnected && mirrors.sessions.values.allSatisfy { !$0.isBusy } })
     t.eq(restored.permission, nil)
     t.eq(restored.queued, [])
     t.eq(restored.thread.acpSessionID, "saved-parent")
@@ -226,13 +216,13 @@ func sessionHostTests(_ t: T) throws {
       "an idle update can adopt the newly bundled host")
 
     // A nil bootstrap build produces the same v1 attach packet as a legacy helper.
-    mirrors.removeAll()
+    mirrors.sessions.removeAll()
     let old = try open(nil)
     let busy = old.sessionForDelivery!(thread)!
     busy.send("perm2")
     t.expect(rig.wait { busy.permission != nil })
     try old.handOff()
-    mirrors.removeAll()
+    mirrors.sessions.removeAll()
     let legacy = try open("102")
     defer { try? legacy.quit() }
     t.eq(legacy.hostBuild, nil)
@@ -241,7 +231,7 @@ func sessionHostTests(_ t: T) throws {
     t.eq(try legacy.retireIfIdle(mirrorsIdle: true), false)  // host sees the permission even if the GUI missed it
     // A reclaimed host keeps its recovery record in case this window crashes.
     t.eq((try FileManager.default.contentsOfDirectory(atPath: handoffs.path)).count, 1)
-    guard let reclaimed = mirrors[thread.id] else { return t.fail("legacy mirror missing") }
+    guard let reclaimed = mirrors.sessions[thread.id] else { return t.fail("legacy mirror missing") }
     t.eq(reclaimed.agentPID, busy.agentPID)
     reclaimed.respond(optionID: "deny")
     t.expect(rig.wait { reclaimed.permission != nil }, "the second prompt replaces the answered one")
@@ -264,7 +254,7 @@ func sessionHostTests(_ t: T) throws {
       owner.terminate()
       owner.waitUntilExit()
     }
-    mirrors.removeAll()
+    mirrors.sessions.removeAll()
     var owner = try stand_in()
     var doomed = try open("103", grace: 60, owner: owner.processIdentifier)
     let working = doomed.sessionForDelivery!(thread)!
@@ -274,9 +264,9 @@ func sessionHostTests(_ t: T) throws {
     crash(doomed, owner)
     RunLoop.main.run(until: Date().addingTimeInterval(1))
     t.expect(FakeAgentRig.alive(workingPID), "a busy agent outlives a crashed window")
-    mirrors.removeAll()
+    mirrors.sessions.removeAll()
     let relaunched = try open("103")
-    guard let resumed = mirrors[thread.id] else { return t.fail("relaunch did not reattach the busy thread") }
+    guard let resumed = mirrors.sessions[thread.id] else { return t.fail("relaunch did not reattach the busy thread") }
     t.eq(resumed.agentPID, workingPID)
     t.eq(resumed.status, .needsInput)
     resumed.respond(optionID: "deny")
@@ -287,7 +277,7 @@ func sessionHostTests(_ t: T) throws {
     t.expect(!FakeAgentRig.alive(workingPID))
 
     // Nobody comes back: the host stops its agents once the grace period runs out.
-    mirrors.removeAll()
+    mirrors.sessions.removeAll()
     owner = try stand_in()
     doomed = try open("104", grace: 1, owner: owner.processIdentifier)
     let abandoned = doomed.sessionForDelivery!(thread)!
@@ -306,7 +296,7 @@ func sessionHostTests(_ t: T) throws {
     }, "with no window to deliver to, the host saves the threads' final state")
 
     // An idle host has nothing to finish, so it stops as soon as its window dies.
-    mirrors.removeAll()
+    mirrors.sessions.removeAll()
     owner = try stand_in()
     doomed = try open("105", grace: 60, owner: owner.processIdentifier)
     let resting = doomed.sessionForDelivery!(thread)!
@@ -318,7 +308,7 @@ func sessionHostTests(_ t: T) throws {
 
     // After the link is lost, later controls fail rather than run on a new connection in a
     // context the user never saw, and optimistic state goes back to what the host confirmed.
-    mirrors.removeAll()
+    mirrors.sessions.removeAll()
     let lost = try open("106")
     let asking = lost.sessionForDelivery!(thread)!
     asking.send("perm2")
@@ -393,9 +383,7 @@ private func occupy(_ folder: String, seconds: Int) throws -> Process {
 /// in-process coordinator: concurrent removals, re-checks after each wait, and threads whose
 /// folder is gone.
 private func worktreeRemovalCoordinatorTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let fm = FileManager.default
     let repo = makeRepo()
     let wtRoot = scratchDir("removal-wts")
@@ -406,13 +394,11 @@ private func worktreeRemovalCoordinatorTests(_ t: T) throws {
     try fm.createDirectory(atPath: repo + "/pkg", withIntermediateDirectories: true)
     write(repo, "a.txt", "x\n")
     write(repo, "pkg/b.txt", "y\n")
-    try git(repo, ["add", "-A"])
-    try git(repo, ["commit", "-q", "-m", "init"])
+    try gitCommit(repo, "init")
 
     let pidfile = rig.dir.appendingPathComponent("agent.pid").path
     let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
-    var config = WalrusConfig()
-    config.agents = [spec]
+    var config = WalrusConfig(agents: [spec])
     config.subagentsEnabled = true
     config.subagentAutoApprove = true
     config.worktreeRoot = wtRoot
@@ -635,9 +621,7 @@ private func worktreeRemovalCoordinatorTests(_ t: T) throws {
 /// `SessionHostFeature.worktreeControl` across the socket: the host's prepare answers,
 /// `worktreeRemovedNotices` for windows that list it, and both kinds of older peer.
 private func worktreeControlHostTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let fm = FileManager.default
     let repo = makeRepo()
     let wtRoot = scratchDir("host-removal-wts")
@@ -646,8 +630,7 @@ private func worktreeControlHostTests(_ t: T) throws {
       try? fm.removeItem(atPath: wtRoot)
     }
     write(repo, "a.txt", "x\n")
-    try git(repo, ["add", "-A"])
-    try git(repo, ["commit", "-q", "-m", "init"])
+    try gitCommit(repo, "init")
 
     let helper = Bundle.main.executableURL!
     let store = makeStore(in: rig.dir)
@@ -655,29 +638,21 @@ private func worktreeControlHostTests(_ t: T) throws {
     let hostBridge = "/tmp/walrus-wtc-\(UUID().uuidString.prefix(8)).sock"
     let pidfile = rig.dir.appendingPathComponent("agent.pid").path
     let spec = AgentSpec(id: "fake", name: "Fake", command: [rig.python, rig.script.path, pidfile])
-    var config = WalrusConfig()
-    config.agents = [spec]
+    var config = WalrusConfig(agents: [spec])
     config.subagentsEnabled = true
     config.subagentAutoApprove = true
     config.worktreeRoot = wtRoot
     let project = Project(name: "Repo", path: repo)
     let parent = ThreadInfo(projectID: project.id, agent: "fake", title: "Parent", cwd: repo)
     store.seed(project, [parent])
-    store.flush()
 
-    var mirrors: [UUID: ThreadSession] = [:]
+    let mirrors = Mirrors()
     var notices: [WorktreeRemovedNotice] = []
     @MainActor func open(hostFeatures: [String]? = nil, windowFeatures: [String]? = nil) throws -> SessionHostClient {
-      mirrors.removeAll()
+      mirrors.sessions.removeAll()
       let c = try SessionHostClient(helper: helper, store: store, handoffs: handoffs, bridgePath: hostBridge,
         guiBuild: "1", hostFeatures: hostFeatures, windowFeatures: windowFeatures)
-      c.sessionForDelivery = { [weak c] info in
-        if let s = mirrors[info.id] { return s }
-        guard let c, let spec = config.agent(info.agent) else { return nil }
-        let s = c.session(info, spec: spec, cached: [])
-        mirrors[info.id] = s
-        return s
-      }
+      mirrors.serve(c) { config.agent($0.agent) }
       c.onWorktreeRemovedNotice = { notices.append($0) }
       try c.start()
       try c.configure(config, projects: [project])
@@ -750,7 +725,7 @@ private func worktreeControlHostTests(_ t: T) throws {
     legacyWindow.settle()
     RunLoop.main.run(until: Date().addingTimeInterval(0.5))
     t.expect(notices.isEmpty, "an older window receives no worktreeRemovedNotices: \(notices)")
-    t.expect(unseen.map { mirrors[$0.id] != nil } == true, "it still receives the subagent's delivery")
+    t.expect(unseen.map { mirrors.sessions[$0.id] != nil } == true, "it still receives the subagent's delivery")
     // The host still answers its prepare (the host lists the feature).
     t.eq(prepare(legacyWindow, [parent.id], requireIdle: true), .ready)
     try legacyWindow.quit()

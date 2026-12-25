@@ -16,14 +16,14 @@ final class HandoffDraft: Identifiable {
   var includeChanges = false
   var canCreateWorktree = false
   var sourceBranch: String?
-  /// What the new chat should know. A summary of the source chat, or code from the editor.
+  /// What the new chat should know: a summary of the source chat, or code from the editor.
   var brief = ""
   /// What it should do, in the user's words. Sent after the brief.
   var instruction = ""
-  /// Files of the source checkout that a new worktree won't have unless they are carried.
+  /// Files of the source checkout that a new worktree won't have unless carried.
   var uncommitted = 0
-  /// Set for a new task from the editor: the code it is about, as a title names it. There is no
-  /// chat to sum up then, and `source` only says which checkout to start from.
+  /// For a new task from the editor: the code it is about, as a title names it. There is no chat to
+  /// sum up then, and `source` only says which checkout to start from.
   var subject: String?
   /// That code's file: a new worktree has to have it.
   var file: URL?
@@ -39,7 +39,7 @@ final class HandoffDraft: Identifiable {
     self.summarizer = summarizer
   }
 
-  /// Exactly what the new chat is sent: the two fields of the sheet.
+  /// Exactly what the new chat is sent.
   var message: String { EditorHandoff.task(context: brief, instruction: instruction) }
 
   /// A task from the editor is only code until it says what to do with it.
@@ -58,7 +58,7 @@ final class HandoffDraft: Identifiable {
 
 extension AppModel {
   func canHandOff(_ source: ThreadInfo) -> Bool {
-    // The brief's new thread would start in a checkout that is missing or on its way out.
+    // The brief's new thread would start in a checkout that is missing or going away.
     !source.isHidden && source.terminalHandoff != true && !worktreeUnavailable(source.id)
       && !isRemote(source)  // the summarizer and the workspace both need its checkout
   }
@@ -81,8 +81,8 @@ extension AppModel {
     readCheckout(for: draft)
   }
 
-  /// `file` is what a new task is about: with changes of its own that aren't committed, a new
-  /// worktree carries them unless the user says otherwise. Its agent would read other code.
+  /// `file` is what a new task is about: if it has uncommitted changes, a new worktree carries them
+  /// unless the user says otherwise. Its agent would read other code.
   private func readCheckout(for draft: HandoffDraft, file: URL? = nil) {
     let cwd = draft.source.cwd
     Task {
@@ -104,8 +104,8 @@ extension AppModel {
     }
   }
 
-  /// "Hand Off as New Task…": what is selected in `doc`, or the file, to a new chat with the
-  /// agent and checkout picked in the sheet. Saved first, like anything an agent is asked about.
+  /// Hands the selection in `doc`, or the file, to a new chat with the agent and checkout picked in
+  /// the sheet. Saved first, like anything an agent is asked about.
   func openEditorTask(
     _ doc: MarkdownDocument, instruction: String = "", in host: CodeEditorHost? = nil, started: (() -> Void)? = nil
   ) {
@@ -167,8 +167,7 @@ extension AppModel {
     }
     draft.phase = .summarizing
     draft.error = nil
-    // A newly attached host mirror can exist before its first delivery of rows.
-    let live = (existingSession(source.id)?.items).flatMap { $0.isEmpty ? nil : $0 }
+    let live = liveItems(source.id)
     let store = self.store
     draft.summaryTask = Task {
       defer {
@@ -184,9 +183,9 @@ extension AppModel {
         }.value
         try Task.checkCancellation()
         guard let prompt else { throw HandoffSummary.Failure("This chat has no transcript to hand off yet.") }
-        // Keep helper history outside the project and its agent configuration. Only the
-        // receiving thread is added to the index or connected through the session host.
-        let directory = store.stateURL.deletingLastPathComponent().appendingPathComponent("handoff")
+        // Keep helper history outside the project and its agent configuration. Only the receiving
+        // thread is added to the index or connected through the session host.
+        let directory = stateDir.appendingPathComponent("handoff")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let info = ThreadInfo(projectID: source.projectID, agent: spec.id, title: "Prepare handoff", cwd: directory.path)
         let session = ThreadSession(thread: info, spec: spec)
@@ -247,7 +246,7 @@ extension AppModel {
         let title = draft.subject.map { EditorHandoff.taskTitle(instruction: draft.instruction, file: $0) }
           ?? (source.title.hasPrefix("Handoff · ") ? source.title : "Handoff · \(source.title)")
         // A handoff from a fork pull request's thread is still the fork's code: no setup. A task
-        // from the editor is whoever's code the checkout holds, not just the chat's it was near.
+        // from the editor is whoever's code the checkout holds, not just the nearby chat's.
         let withheld = isWorktreeSetupWithheld(source)
           || shouldWithholdSetup(from: source.cwd, currentBranch: branch, targetBranch: space.branch)
         let skipped = withheld && space.isWorktree && claimWithheldWorktree(space.freshWorktree, at: space.worktreePath ?? space.cwd, in: project)
@@ -265,8 +264,8 @@ extension AppModel {
     }
   }
 
-  /// A hosted send can return a transport error after the new thread has been opened.
-  /// Keep the reviewed message in its composer. Only the user can retry an uncertain delivery.
+  /// A hosted send can return a transport error after the new thread has opened. Keep the reviewed
+  /// message in its composer: only the user can retry an uncertain delivery.
   func finishHandoff(to thread: ThreadInfo, brief: String) {
     if let session = existingSession(thread.id), session.status == .error,
       !session.items.contains(where: { $0.kind == .user }) {

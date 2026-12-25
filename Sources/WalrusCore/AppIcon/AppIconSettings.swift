@@ -1,7 +1,4 @@
-import Foundation
-
-/// The user's app icon: which glyph, and which colors. `palette` names a preset, or is
-/// `accent` (follows the theme's accent color) or `custom` (the hex fields below).
+/// palette names a preset, the theme accent or custom hex colors.
 public struct AppIconSettings: Codable, Hashable, Sendable {
   public static let accentPalette = "accent"
   public static let customPalette = "custom"

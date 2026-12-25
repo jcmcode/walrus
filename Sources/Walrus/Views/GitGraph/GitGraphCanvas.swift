@@ -1,29 +1,25 @@
 import SwiftUI
 import WalrusCore
 
-/// Shared visual palette and geometry constants for the Git Branch Graph.
 enum GitGraphStyle {
   static let rowHeight: CGFloat = 46
-  /// One line per commit, for the pictures in the review sheet.
+  /// Single-line commit height for the review sheet.
   static let compactRowHeight: CGFloat = 28
   static let leftPadding: CGFloat = 18
   static let rightPadding: CGFloat = 14
 
-  /// Lane spacing compresses slightly when many branches are simultaneously active.
   static func laneSpacing(for laneCount: Int) -> CGFloat {
     if laneCount <= 5 { return 20 }
     if laneCount <= 8 { return 16 }
     return laneCount <= 12 ? 12 : 9
   }
 
-  /// Total horizontal width reserved for the graph rail.
   static func railWidth(for laneCount: Int) -> CGFloat {
     let lanes = max(1, laneCount)
     return leftPadding + CGFloat(lanes - 1) * laneSpacing(for: lanes) + rightPadding + 8
   }
 
-  /// Semantic lane color: index 0 is the `main` spine (`Theme.accent`), 1+ cycle through
-  /// distinct theme colors so branches stay easy to tell apart in dark and light themes.
+  /// Index 0 is the `main` spine (`Theme.accent`); 1+ cycle through 6 offshoot colors.
   @MainActor static func laneColor(_ index: Int) -> Color {
     if index == 0 { return Theme.accent }
     let palette: [Color] = [Theme.green, Theme.purple, Theme.amber, Theme.cyan, Theme.red, Theme.blue]
@@ -31,8 +27,7 @@ enum GitGraphStyle {
   }
 }
 
-/// Geometry and drawing shared by the two layers of `GitGraphCanvas` and the review sheet's
-/// before and after pictures.
+/// Shared geometry and drawing for `GitGraphCanvas` and the review sheet.
 struct GitGraphPainter {
   let graph: GitGraphData
   let spacing: CGFloat
@@ -43,13 +38,12 @@ struct GitGraphPainter {
   let selectedBgColor: Color
   let selectedRingColor: Color
   let headRingColor: Color
-  /// `laneColor` cycles six offshoot colors after the spine, so indices 0...6 cover every lane.
+  /// Indices 0...6 cover the spine plus all 6 cycled offshoot colors.
   let palette: [Color]
-  /// Rows of commits a rebase leaves behind, drawn as dashed grey outlines.
+  /// Rebase-replaced commit rows, drawn as dashed outlines.
   let ghosts: Set<Int>
   let ghostColor: Color
 
-  /// The spacing, padding and background are for a narrower drawing than the full graph's.
   @MainActor init(
     graph: GitGraphData, rowHeight: CGFloat = GitGraphStyle.rowHeight, ghosts: Set<Int> = [],
     laneSpacing: CGFloat? = nil, leftPadding: CGFloat = GitGraphStyle.leftPadding, background: Color? = nil
@@ -75,7 +69,7 @@ struct GitGraphPainter {
     Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
   }
 
-  /// A faint line from each branch's latest commit to its name, which can be a dozen lanes away.
+  /// Faint horizontal guide from a branch tip to its label across wide rails.
   func drawGuides(showRemotes: Bool, _ ctx: GraphicsContext) {
     let end = GitGraphStyle.railWidth(for: graph.laneCount) - 6
     for node in graph.nodes where node.commit.refs.contains(where: { $0.kind != .tag && (showRemotes || $0.kind != .remote) }) {
@@ -86,11 +80,10 @@ struct GitGraphPainter {
     }
   }
 
-  /// One line with its commits, drawn over the dimmed graph.
   func drawLine(_ line: Int, _ ctx: GraphicsContext) {
     let edges = graph.edges(ofLine: line)
     drawEdges(edges, ctx)
-    // The commits it forked from and merged into too: they are where the line leads.
+    // Include fork/merge endpoints so the highlighted line connects cleanly.
     let ends = Set(edges.flatMap { $0.isTruncated ? [$0.fromRow] : [$0.fromRow, $0.toRow] })
     for node in graph.nodes where node.colorIndex == line || ends.contains(node.row) {
       drawNode(node, selected: false, ctx)
@@ -128,7 +121,6 @@ struct GitGraphPainter {
       } else {
         let rowSpan = edge.toRow - edge.fromRow
         if rowSpan <= 1 {
-          // Adjacent rows: smooth monotonic vertical S-curve.
           let midY = (p1.y + p2.y) / 2
           path.addCurve(
             to: p2,
@@ -136,9 +128,8 @@ struct GitGraphPainter {
             control2: CGPoint(x: p2.x, y: midY)
           )
         } else if edge.isMerge || edge.fromLane < edge.toLane {
-          // Merge edge (including a secondary parent curving back inward) or outer branch merge:
-          // exit immediately below `fromRow` so the edge doesn't pass through `fromLane`'s
-          // own first-parent commits below `fromRow`, then drop vertically along `toLane`.
+          // Exit `fromLane` immediately below `fromRow` so the edge doesn't cross its own
+          // first-parent commits, then drop straight along `toLane`.
           let bendEndY = p1.y + rowH * 0.78
           let midY = (p1.y + bendEndY) / 2
           path.addCurve(
@@ -148,8 +139,7 @@ struct GitGraphPainter {
           )
           path.addLine(to: p2)
         } else {
-          // First-parent fork edge (offshoot -> inner lane such as `main`):
-          // drop straight down on the branch's own lane, then curve monotonically into the parent.
+          // First-parent fork: drop on the branch's lane, then curve into the parent.
           let bendStartY = p2.y - rowH * 0.78
           let midY = (bendStartY + p2.y) / 2
           path.addLine(to: CGPoint(x: p1.x, y: bendStartY))
@@ -170,8 +160,7 @@ struct GitGraphPainter {
     }
   }
 
-  /// One commit node. A selected node is drawn again over the static layer: its opaque
-  /// background disc covers the unselected dot underneath.
+  /// Selected nodes redraw over the static layer; an opaque disc masks the dot underneath.
   func drawNode(_ node: GitGraphNode, selected isSelected: Bool, _ ctx: GraphicsContext) {
     let center = CGPoint(x: x(node.lane), y: y(node.row))
     let color = colorFor(node.colorIndex)
@@ -186,7 +175,6 @@ struct GitGraphPainter {
       return
     }
 
-    // Subtle selection halo
     if isSelected {
       let haloR: CGFloat = isHead ? 10.5 : 9.0
       let halo = circle(center, haloR)
@@ -194,7 +182,6 @@ struct GitGraphPainter {
       ctx.stroke(halo, with: .color(selectedRingColor.opacity(0.75)), lineWidth: 1.25)
     }
 
-    // HEAD double-ring indicator in the branch's own lane color (amber when detached)
     let activeHeadColor = graph.isDetachedHead ? headRingColor : color
     if isHead {
       let outer = circle(center, 8)
@@ -207,7 +194,6 @@ struct GitGraphPainter {
     let dot = circle(center, baseR)
 
     if isMerge {
-      // Hollow ring with a small center pip visually signals a merge commit.
       ctx.fill(dot, with: .color(rowBg))
       ctx.stroke(dot, with: .color(color), lineWidth: 2.2)
       ctx.fill(circle(center, 1.8), with: .color(color))
@@ -217,18 +203,14 @@ struct GitGraphPainter {
   }
 }
 
-/// High-DPI vector canvas that draws the vertical `main` spine, offshoot rails, smooth
-/// cubic Bézier fork/merge curves, and commit nodes aligned row-for-row with the commit list.
-///
-/// Two layers, so a selection change redraws one line and not the whole graph: the static
-/// layer (every edge and node) only redraws when the graph or theme changes. It is dimmed, so
-/// the selected commit's line can be followed from where it forked to where it merged.
+/// Draws the commit graph in two layers so selection changes only redraw the active line
+/// and node, not the full static graph.
 struct GitGraphCanvas: View {
   let graph: GitGraphData
   let selectedHash: String?
   var showRemotes = true
 
-  /// Read in `body`, so a theme switch reaches the equatable static layer as a new key.
+  /// Read in `body` so theme changes invalidate the equatable static layer.
   @MainActor static var themeKey: Int {
     var hasher = Hasher()
     hasher.combine(Theme.palette.colorCacheKey)
@@ -256,16 +238,11 @@ struct GitGraphCanvas: View {
   }
 }
 
-/// One layer of the drawing. Equatable, so a selection change in the parent never re-runs the
-/// draw closure of a layer that stays the same.
+/// Equatable canvas layer so unchanged layers skip redrawing on selection changes.
 private struct GitGraphLayer: View, Equatable {
   enum Content: Equatable {
-    /// Every edge and every node, unselected.
     case all(showRemotes: Bool)
-    /// One line at full strength, which stepping along it or moving the pointer down it doesn't
-    /// draw again.
     case line(Int)
-    /// The selected node alone (halo and selected-row background), over its line.
     case selection(GitGraphNode)
   }
 
@@ -289,12 +266,11 @@ private struct GitGraphLayer: View, Equatable {
   }
 }
 
-/// Names the line under the pointer and lights it up, so a line passing through can be told
-/// without scrolling to its end. Holds its own state: moving the pointer never redraws the rows.
+/// Highlights and labels the hovered rail; holds its own state so pointer moves don't redraw rows.
 struct GitGraphRailHover: View {
   let graph: GitGraphData
   let selected: GitGraphNode?
-  /// A click on a commit's row selects it; one on a passing line goes to that line's top commit.
+  /// Click on a commit selects it; click on a passing rail follows to its tip.
   let onSelect: (GitGraphNode) -> Void
   let onFollow: (GitGraphNode) -> Void
   @State private var spot: Spot?
@@ -305,7 +281,7 @@ struct GitGraphRailHover: View {
     let lane: Int
   }
 
-  /// `spot` is where a snapshot puts the pointer.
+  /// `spot` seeds hover state for snapshots.
   init(
     graph: GitGraphData, selected: GitGraphNode?, spot: Spot? = nil, onSelect: @escaping (GitGraphNode) -> Void,
     onFollow: @escaping (GitGraphNode) -> Void
@@ -343,7 +319,7 @@ struct GitGraphRailHover: View {
       if case .active(let point) = phase { next = find(point) }
       if next != spot { spot = next }
     }
-    // Neither a new graph nor a scroll tells the pointer it is now over something else.
+    // A new graph doesn't fire hover exit, so clear stale hover state.
     .onChange(of: graph) { spot = nil }
     .onTapGesture { point in
       let row = Int(point.y / GitGraphStyle.rowHeight)

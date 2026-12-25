@@ -1,12 +1,7 @@
-import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Settings window (⌘,): named pages in a sidebar, with a search that finds a single setting
-/// or docs entry.
-/// It is drawn like the main window (one frame around a content sheet) in the active theme, so
-/// a theme or color change shows here as you make it. Every change is saved to config.json
-/// immediately.
+/// Settings window (⌘,). Drawn in the active theme so live changes preview here; saves config immediately.
 struct SettingsView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -52,7 +47,7 @@ struct SettingsView: View {
           .background(ChromeDragArea())
         page
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .modifier(SettingsSheet(enabled: !glass))
+          .modifier(ContentSheet(enabled: !glass))
           .padding([.trailing, .bottom], glass ? 0 : 8)
       }
     }
@@ -93,20 +88,6 @@ struct SettingsView: View {
   }
 }
 
-/// The page as a rounded sheet set into the window's frame, like the main window's content.
-private struct SettingsSheet: ViewModifier {
-  let enabled: Bool
-
-  func body(content: Content) -> some View {
-    let shape = RoundedRectangle(cornerRadius: enabled ? Theme.radiusLarge : 0, style: .continuous)
-    content
-      .background(enabled ? Theme.bg : .clear)
-      .clipShape(shape)
-      .overlay { shape.strokeBorder(enabled ? Theme.border : .clear, lineWidth: 1).allowsHitTesting(false) }
-  }
-}
-
-/// Something the search found: a setting, or an entry in the docs.
 private enum SearchHit: Hashable {
   case setting(SettingID)
   case doc(DocEntry)
@@ -122,14 +103,11 @@ private enum SearchHit: Hashable {
   var title: String { setting?.title ?? doc?.title ?? "" }
 }
 
-/// The pages by name, or what the search found. ↑ and ↓ in the search field move through
-/// whichever is showing, so the window works without the pointer.
 private struct SettingsSidebar: View {
   @Environment(AppModel.self) private var model
   let tab: SettingsTab
   @Binding var query: String
   let open: (SettingsTab, SearchHit?) -> Void
-  /// The result Return opens, and the one that is open.
   @State private var picked = 0
   @State private var opened: SearchHit?
   @FocusState private var searching: Bool
@@ -177,19 +155,9 @@ private struct SettingsSidebar: View {
   }
 
   private func searchField(_ results: [SearchHit]) -> some View {
-    HStack(spacing: 6) {
-      Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
+    FilterBar(style: .settings, focused: searching, clear: query.isEmpty ? nil : { query = "" }) {
       TextField("Search settings and docs", text: $query, prompt: Text(verbatim: ""))
-        .textFieldStyle(.plain)
-        .font(Theme.ui(12))
-        .foregroundStyle(Theme.text)
-        // Drawn here because the field ignores a color set on its own prompt.
-        .overlay(alignment: .leading) {
-          if query.isEmpty {
-            Text("Search settings and docs").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
-              .allowsHitTesting(false).accessibilityHidden(true)
-          }
-        }
+        .placeholderOverlay("Search settings and docs", shown: query.isEmpty, font: Theme.ui(12))
         .focused($searching)
         .onSubmit { reveal(picked, results) }
         .onKeyPress(.downArrow) { move(1, results) }
@@ -199,21 +167,6 @@ private struct SettingsSidebar: View {
           query = ""
           return .handled
         }
-      if !query.isEmpty {
-        Button { query = "" } label: {
-          Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
-            .frame(width: 16, height: 16).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Clear search")
-      }
-    }
-    .padding(.leading, 8).padding(.trailing, 5)
-    .frame(height: 28)
-    .themedSurface(.field, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay {
-      RoundedRectangle(cornerRadius: Theme.radius)
-        .strokeBorder(searching ? Theme.accent.opacity(0.7) : Theme.border, lineWidth: 1)
     }
     .padding(.horizontal, 10)
   }

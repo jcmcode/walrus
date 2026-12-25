@@ -45,7 +45,6 @@ struct ToolStatusIcon: View {
   }
 }
 
-/// Output of a tool: text, diffs, terminal references.
 struct ToolBody: View {
   let tool: ToolInfo
   var cwd: String? = nil
@@ -53,8 +52,7 @@ struct ToolBody: View {
   var onOpenFile: ((String) -> Void)? = nil
   @State var disclosure = RowDisclosure()
 
-  /// A diff already shows what an edit does. For Claude's Edit and Write the raw input is
-  /// the whole file again as one escaped JSON line, so it starts behind "Show input".
+  /// Beside a diff, Claude's raw Edit/Write input is just the whole file again as escaped JSON.
   private var inputCollapsed: Bool { !disclosure.inputShown && tool.hasDiff }
 
   var body: some View {
@@ -115,11 +113,8 @@ private func normalizePath(_ path: String, cwd: String?) -> String {
   return path
 }
 
-/// Tool output in a small scrolling box.
-///
-/// The text is laid out in full inside the box, so very long output (a failed build's log,
-/// which expands on its own) shows its head and tail with "Show all" (`OutputPreview`).
-/// Copy always copies the whole text.
+/// Tool output in a small scrolling box. The text is laid out in full, so very long output shows
+/// its head and tail with "Show all" (`OutputPreview`). Copy always copies the whole text.
 struct OutputText: View {
   let text: String
   var maxHeight: CGFloat = 220
@@ -159,18 +154,11 @@ struct OutputText: View {
       }
       .frame(height: estimatedHeight)
 
-      Button {
-        NSPasteboard.copyText(text)
-        copied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-      } label: {
-        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-          .font(.system(size: 10))
-          .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+      CopyTextButton(text: text, copied: $copied) { icon in
+        icon.font(.system(size: 10))
           .padding(5)
           .outlined(Theme.panel.opacity(0.9))
       }
-      .buttonStyle(.plain)
       .padding(6)
       .help("Copy output")
     }
@@ -229,9 +217,7 @@ struct ToolRow: View {
   }
 }
 
-/// A tool row's title bar. Its own view so the pointer passing over it re-renders only
-/// the bar: with the hover state on `ToolRow`, every enter and exit also rebuilt an
-/// expanded row's output (`OutputPreview` scans all of it) and its diff's text.
+/// Its own view so hovering doesn't rebuild an expanded row's output or diff text.
 private struct ToolRowHeader: View {
   let tool: ToolInfo
   let cwd: String?
@@ -367,8 +353,7 @@ struct PlanCard: View {
     .padding(12)
     .frame(maxWidth: .infinity, alignment: .leading)
     .outlined(Theme.panel, radius: Theme.radiusLarge)
-    // A menu rather than `.textSelection` on every entry: many small selectable Texts are
-    // the costliest thing to mount in a transcript (see DiffView.block).
+    // Not `.textSelection`: many small selectable Texts are costly to mount (see DiffView.block).
     .contextMenu {
       Button("Copy Plan") { NSPasteboard.copyText(planText) }
     }
@@ -409,8 +394,7 @@ private struct CommandFields: View {
   }
 }
 
-/// What an approval would run or send, in full: long lines wrap instead of running off the
-/// side, and text too long for the card says how much there is before it scrolls.
+/// In full: long lines wrap, and text too long for the card says how much there is.
 private struct ApprovalText: View {
   let text: String
   private static let maxLines = 24
@@ -454,8 +438,7 @@ struct PermissionCard: View {
     return o?.id == firstAllow?.id ? nil : o
   }
 
-  /// Agents title a request with the command itself, cut to fit. The whole command is right
-  /// below, so the title only says what is being asked.
+  /// Agents often use the cut command as the title; the whole command is right below.
   private func title(for request: CommandRequest?) -> String {
     guard request != nil else { return prompt.tool?.title ?? "Permission requested" }
     return device.map { "Run this command on \($0)?" } ?? "Run this command?"
@@ -503,7 +486,7 @@ struct PermissionCard: View {
           // Agents repeat the description as content; anything else they attach still shows.
           if let extra = content(besides: request) { ToolBody(tool: extra, showRaw: false) }
         } else if let t = prompt.tool {
-          // A diff already shows what an edit does, with its raw input behind "Show input".
+          // A diff keeps its raw input behind "Show input".
           ToolBody(tool: t, showRaw: t.hasDiff)
           if !t.hasDiff, let raw = t.rawInput, !raw.isEmpty {
             SectionLabel("Input")

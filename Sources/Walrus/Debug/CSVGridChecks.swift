@@ -8,16 +8,11 @@ import WalrusCore
 enum CSVGridChecks {
   static func run() {
     let size = CGSize(width: 440, height: 220)
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-csv-grid-\(UUID())")
-    do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
-    catch { fail("could not create a scratch project: \(error)") }
-    defer { try? FileManager.default.removeItem(at: dir) }
+    let dir = Snapshots.tempDirectory("csv-grid")
     let model = Snapshots.scratchModel(in: dir)
     let project = Project(name: "Market", path: dir.path)
     let chat = ThreadInfo(projectID: project.id, agent: "codex", title: "Inspect the order", cwd: dir.path)
-    model.projects = [project]
-    model.threads = [chat]
-    model.selection = chat.id
+    model.stage([project], [chat])
     let session = model.session(for: chat, cachedItems: [])
     let draft = "I have a question about this order."
     model.drafts[chat.id] = draft
@@ -29,16 +24,16 @@ enum CSVGridChecks {
     }
     let host = NSHostingView(rootView: preview("item,qty,group\npear,2,fruit\nbean,3,veg"))
     let window = Snapshots.hiddenWindow(host, size: size)
-    defer { window.contentView = nil; window.close() }
+    defer { window.discard() }
 
     func mountedGrid(where ready: (CSVGridView) -> Bool) -> CSVGridView? {
-      let end = Date().addingTimeInterval(3)
-      repeat {
+      var found: CSVGridView?
+      Snapshots.wait(upTo: 3, step: 0.03) {
         host.layoutSubtreeIfNeeded()
-        if let grid = host.firstDescendant(of: CSVGridView.self), ready(grid) { return grid }
-        Snapshots.spin(0.03)
-      } while Date() < end
-      return nil
+        found = host.firstDescendant(of: CSVGridView.self).flatMap { ready($0) ? $0 : nil }
+        return found != nil
+      }
+      return found
     }
     func fail(_ label: String) -> Never { Snapshots.fail("CSV grid \(label)") }
     guard let grid = mountedGrid(where: { $0.numberOfRows == 3 && $0.headerView?.window === window }) else {
@@ -71,9 +66,8 @@ enum CSVGridChecks {
       guard let menu = target.menu(for: event) else { fail("cell had no context menu") }
       return menu
     }
-    func arrow(code: UInt16, character: Int, shift: Bool = false) {
-      let characters = String(UnicodeScalar(character)!)
-      guard let event = Snapshots.keyDown(characters, code: code, shift ? .shift : [], in: window)
+    func arrow(_ code: UInt16, shift: Bool = false) {
+      guard let event = Snapshots.keyDown(code: code, shift ? .shift : [], in: window)
       else { fail("could not create key event") }
       grid.keyDown(with: event)
     }
@@ -97,9 +91,9 @@ enum CSVGridChecks {
     mouse(.leftMouseDown, 1, 0)
     mouse(.leftMouseDown, 3, 2, shift: true)
     expect("A1:C3")
-    arrow(code: 126, character: NSUpArrowFunctionKey, shift: true)
+    arrow(126, shift: true)
     expect("A1:C2")
-    arrow(code: 123, character: NSLeftArrowFunctionKey)
+    arrow(123)
     expect("B2")
     grid.showColumnLabels(true)
     guard grid.tableColumns[2].title == "B · qty", grid.numberOfRows == 3 else { fail("first-row labels") }

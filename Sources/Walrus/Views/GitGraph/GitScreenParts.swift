@@ -1,10 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-// Controls shared by the two repository screens (GitHub and the branch graph), so their
-// headers, tabs and buttons read as one place.
+// Shared controls for the GitHub and branch graph screens.
 
-/// An underlined text tab, like the inspector's Changes and Files.
 struct GitScreenTab: View {
   let title: String
   var count: Int?
@@ -35,7 +33,6 @@ struct GitScreenTab: View {
   }
 }
 
-/// The header's search field. Keys it doesn't take over are left to the screen around it.
 struct GitFilterField: View {
   let placeholder: String
   @Binding var text: String
@@ -47,40 +44,30 @@ struct GitFilterField: View {
   @FocusState private var focused: Bool
 
   var body: some View {
-    let shape = RoundedRectangle(cornerRadius: Theme.radius)
-    HStack(spacing: 6) {
-      Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
+    FilterBar(style: .git, focused: focused, clear: text.isEmpty ? nil : { text = "" }) {
       TextField(placeholder, text: $text)
-        .textFieldStyle(.plain)
-        .font(Theme.ui(12))
-        .foregroundStyle(Theme.text)
         .focused($focused)
         .onKeyPress(.escape) { onEscape?() ?? .ignored }
         .onKeyPress(.downArrow) { onMove(1); return .handled }
         .onKeyPress(.upArrow) { onMove(-1); return .handled }
         .onSubmit(onSubmit)
-      if !text.isEmpty {
-        Button { text = "" } label: {
-          Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-            .frame(width: 16, height: 16)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Clear filter")
-      }
     }
-    .padding(.leading, 8).padding(.trailing, 5)
-    .frame(height: 26)
     .frame(minWidth: 110, maxWidth: maxWidth)
-    .themedSurface(.field, in: shape)
-    .overlay { shape.stroke(focused ? Theme.accent.opacity(0.7) : Theme.border, lineWidth: 1) }
   }
 }
 
-/// A button with a name. The prominent one is the screen's main action; use it once.
+extension Array where Element: Identifiable {
+  /// With no visible selection, Down starts at the top and Up at the bottom.
+  func steppedID(from current: Element.ID?, by delta: Int) -> Element.ID? {
+    guard let i = firstIndex(where: { $0.id == current }) else {
+      return delta >= 0 ? first?.id : last?.id
+    }
+    return self[Swift.min(Swift.max(i + delta, 0), count - 1)].id
+  }
+}
+
 struct GitScreenButton: View {
-  /// Which ends are rounded: a button and the menu beside it read as one control.
+  /// Rounds selected corners so split buttons join seamlessly.
   enum Corners { case all, leading, trailing }
 
   let title: String
@@ -88,7 +75,7 @@ struct GitScreenButton: View {
   var prominent = false
   var key: String?
   var corners = Corners.all
-  /// Gives way in the middle where there isn't room, for a title with branch names in it.
+  /// Allows middle-truncation for long titles (e.g. branch names).
   var truncates = false
   let action: () -> Void
 
@@ -106,7 +93,7 @@ struct GitScreenButton: View {
   }
 }
 
-/// The button's look alone, also for a menu's label.
+/// Button chrome shared by `GitScreenButton` and `Menu` labels.
 struct GitButtonFace<Content: View>: View {
   let prominent: Bool
   var corners = GitScreenButton.Corners.all
@@ -138,10 +125,9 @@ struct GitButtonFace<Content: View>: View {
   }
 }
 
-/// Puts a request in a chat for its agent: a button for the one chat, a menu to pick from several.
 struct GitAskAgentButton: View {
   let title: String
-  /// The help's opening words, such as "Puts the request".
+  /// Tooltip prefix (e.g. "Puts the request").
   let request: String
   let chats: [ThreadInfo]
   let ask: (ThreadInfo) -> Void
@@ -168,7 +154,6 @@ struct GitAskAgentButton: View {
   }
 }
 
-/// A screen with nothing to list: what happened, in one line, and what to do about it.
 struct GitScreenMessage<Actions: View>: View {
   /// Nil shows a spinner.
   let symbol: String?
@@ -186,14 +171,11 @@ struct GitScreenMessage<Actions: View>: View {
       VStack(spacing: 5) {
         Text(title).font(Theme.ui(14, .semibold)).foregroundStyle(Theme.text)
         if !message.isEmpty {
-          InlineCodeText(
-            message, baseFont: Theme.ui(12), monoFont: Theme.mono(11.5), baseColor: Theme.textMuted,
-            codeColor: Theme.textDim
-          )
-          .textSelection(.enabled)
-          .multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: 420)
+          InlineCodeText(raw: message)
+            .textSelection(.enabled)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 420)
         }
       }
       actions()
@@ -209,28 +191,26 @@ extension GitScreenMessage where Actions == EmptyView {
   }
 }
 
-/// Renders backtick-delimited inline code spans (e.g. `` `main` ``) cleanly in monospace
-/// without showing raw backtick characters.
+@MainActor
+func noFilterMatches(_ title: LocalizedStringKey, clear: @escaping () -> Void) -> some View {
+  VStack(spacing: 12) {
+    Text(title)
+      .font(Theme.ui(13, .medium)).foregroundStyle(Theme.textDim)
+      .multilineTextAlignment(.center)
+    GitScreenButton(title: "Clear Filter", action: clear)
+  }
+  .frame(maxWidth: .infinity)
+  .padding(.horizontal, 20)
+}
+
 struct InlineCodeText: View {
   let raw: String
-  let baseFont: Font
-  let monoFont: Font
-  let baseColor: Color
-  let codeColor: Color
-
-  init(_ raw: String, baseFont: Font, monoFont: Font, baseColor: Color, codeColor: Color) {
-    self.raw = raw
-    self.baseFont = baseFont
-    self.monoFont = monoFont
-    self.baseColor = baseColor
-    self.codeColor = codeColor
-  }
+  var baseFont = Theme.ui(12)
+  var monoFont = Theme.mono(11.5)
+  var baseColor = Theme.textMuted
+  var codeColor = Theme.textDim
 
   var body: some View {
-    Text(attributed)
-  }
-
-  private var attributed: AttributedString {
     var result = AttributedString()
     let parts = raw.split(separator: "`", omittingEmptySubsequences: false)
     for (idx, part) in parts.enumerated() where !part.isEmpty {
@@ -240,16 +220,15 @@ struct InlineCodeText: View {
       chunk.foregroundColor = isCode ? codeColor : baseColor
       result.append(chunk)
     }
-    return result
+    return Text(result)
   }
 }
 
-/// Simple wrapping horizontal flow layout for branch and label names (avoids LazyVGrid hangs).
+/// Wrapping flow layout that avoids `LazyVGrid` main-thread hangs.
 struct ChipFlowLayout: Layout {
   var spacing: CGFloat = 5
   var lineSpacing: CGFloat = 5
 
-  /// Each subview's size and wrapped origin, plus the overall size, within `maxWidth`.
   private func arrange(_ subviews: Subviews, maxWidth: CGFloat) -> (frames: [CGRect], size: CGSize) {
     var frames: [CGRect] = []
     var x: CGFloat = 0
@@ -258,7 +237,7 @@ struct ChipFlowLayout: Layout {
     var widest: CGFloat = 0
     for view in subviews {
       var s = view.sizeThatFits(.unspecified)
-      // A name longer than the whole line truncates instead of running out of the panel.
+      // Constrain oversized subviews so they truncate instead of overflowing.
       if s.width > maxWidth { s = view.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil)) }
       if x > 0 && x + s.width > maxWidth {
         x = 0
@@ -288,8 +267,7 @@ struct ChipFlowLayout: Layout {
 }
 
 extension String {
-  /// Cut in the middle to `limit` characters. Branch names differ at both ends, and cutting
-  /// the text itself keeps a label as wide as its name, where a maximum frame would stretch it.
+  /// Truncates in the middle (branch names differ at both ends) without stretching the label frame.
   func middleTruncated(to limit: Int) -> String {
     guard count > limit, limit > 2 else { return self }
     let tail = (limit - 1) / 2

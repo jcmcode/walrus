@@ -1,14 +1,12 @@
 import Foundation
 
-/// How to launch an agent. `command[0]` may contain `$ADAPTERS` (the managed
-/// adapter install dir) and `~`.
+/// command[0] accepts ~ and $ADAPTERS (managed install directory).
 public struct AgentSpec: Codable, Hashable, Sendable, Identifiable {
   public var id: String  // stable key, e.g. "claude"
   public var name: String  // display name
   public var command: [String]  // ACP stdio server command
   public var env: [String: String]
-  /// Command to continue the same conversation in the agent's own TUI.
-  /// `{id}` = ACP session id.
+  /// {id} expands to the ACP session ID for TUI resume.
   public var resumeCommand: String?
   /// Command for a fresh TUI session (used when there's no session id yet).
   public var tuiCommand: String?
@@ -51,10 +49,8 @@ public struct AgentSpec: Codable, Hashable, Sendable, Identifiable {
     allowAsSubagent = try c.decodeIfPresent(Bool.self, forKey: .allowAsSubagent) ?? true
   }
 
-  /// Whether this agent is on this Mac, so built-ins only show up for people who have
-  /// them. Cheap PATH lookups only, safe on the main thread. npm-adapter agents
-  /// (Claude, Codex) count by their own CLI: Walrus pre-installs adapters for every
-  /// enabled agent, so an adapter alone says nothing about the user having the agent.
+  /// Main-thread PATH checks use Claude and Codex CLIs because Walrus preinstalls adapters
+  /// independently.
   public var isInstalled: Bool { Self.isInstalled(self, which: Shell.which(_:path:)) }
 
   package static func isInstalled(_ spec: AgentSpec, which: (String, String?) -> String?) -> Bool {
@@ -85,15 +81,14 @@ public struct AgentSpec: Codable, Hashable, Sendable, Identifiable {
       id: "grok", name: "Grok",
       command: ["grok", "agent", "--no-leader", "stdio"],
       resumeCommand: "grok --resume {id}", tuiCommand: "grok"),
-    // No resume command: Cursor keeps ACP sessions apart from its CLI chats, so
-    // `cursor-agent --resume <acp id>` opens an empty chat. Terminal UI starts a fresh one.
+    // Cursor separates ACP and CLI chats. --resume with an ACP ID opens an empty chat, so start
+    // fresh.
     AgentSpec(
       id: "cursor", name: "Cursor",
       command: ["cursor-agent", "acp"], tuiCommand: "cursor-agent"),
   ]
 
-  /// Built-ins every config saved before `knownDefaultAgents` existed already had, so a user
-  /// who deleted one of these isn't handed it back by the migration.
+  /// Treat legacy built-ins as already offered so migration respects deletions.
   static let legacyDefaultIDs = ["claude", "codex", "agy"]
 }
 
@@ -137,8 +132,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     get { remoteDevices ?? [] }
     set { remoteDevices = newValue.isEmpty ? nil : newValue }
   }
-  /// Settings › Devices: agents may run on `devices`. Off hides the feature, and threads that
-  /// are on a device don't connect.
+  /// Disabling Devices also prevents existing remote threads from connecting.
   public var remoteDevicesEnabled: Bool {
     get { remoteDevicesOn == true }
     set { remoteDevicesOn = newValue ? true : nil }
@@ -159,29 +153,23 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     }
   }
   private static let factoryDefaultAgent = "claude"
-  /// When true, new threads preselect the last agent used (per project, then globally) before
-  /// falling back to `defaultAgent`. When false, new threads always start on `defaultAgent`
-  /// (unless a project sets its own default).
+  /// Prefer the project's last agent, then the global last agent. Disabling recall uses project or
+  /// global defaults.
   public var rememberLastAgent: Bool = true
   /// "sibling" → <repo>.worktrees/<branch>; otherwise an absolute directory.
   public var worktreeRoot: String
-  /// Archiving a thread also removes its worktree (the branch and uncommitted work are kept,
-  /// and the thread can recreate it). Off keeps the checkout on disk. Older configs omit it.
+  /// Optional for older configs. Archive may remove the checkout but preserves the branch and
+  /// uncommitted work for recreation.
   public var archiveRemovesWorktree: Bool = true
   public var notifications: Bool
-  /// Which thread events raise a system banner while `notifications` is on. The in-app feed
-  /// records all of them regardless.
+  /// Banner settings never filter the in-app feed.
   public var notifyNeedsInput: Bool = true
   public var notifyFinished: Bool = true
   public var notifyErrors: Bool = true
-  /// Play a sound with system notifications.
   public var notifySound: Bool = true
-  /// Notify on GitHub PR CI / review changes.
   public var notifyGitHub: Bool = true
-  /// Notify when a usage window gets close to its limit.
   public var notifyUsage: Bool = true
-  /// Agent id → which window the compact usage chip shows ("5h", "7d"; absent or "auto" →
-  /// the window closest to its limit, the original behaviour).
+  /// Per-agent window (5h or 7d). Missing or auto picks the closest limit.
   public var usageCompactWindow: [String: String] = [:]
   public var chatFontSize: Double
   /// Seconds between usage refreshes.
@@ -192,8 +180,7 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     }
     return String(usageRefresh)
   }
-  /// Appearance: accent color (hex), "dark" | "system" mode, monospace font family
-  /// (empty → the font-family from the user's Ghostty config if present, else SF Mono), UI density.
+  /// Hex accent and dark/system mode. An empty font uses Ghostty's family or SF Mono.
   public var accentHex: String
   public var componentFinish = "automatic"
   public var themeSurfaces: [String: ThemeSurfaceOptions] = [:]
@@ -202,13 +189,11 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     set { themeSurfaces[appearance] = newValue == ThemeSurfaceOptions() ? nil : newValue }
   }
   public var appearance: String
-  /// The Walrus icon the Dock, Finder and menu bar show. Unknown glyph or palette ids fall back
-  /// to the classic ones.
+  /// Unknown glyph or palette IDs fall back to classic.
   public var appIcon = AppIconSettings()
   public var monoFont: String
   public var compact: Bool
-  /// Embedded terminals: false → colors and font follow the Walrus theme (no Ghostty
-  /// install needed); true → use the user's own Ghostty config instead.
+  /// Use Walrus theme colors and font unless the user opts into Ghostty config.
   public var terminalUsesGhosttyConfig: Bool = false
   /// Embedded terminal font size in points (Walrus-themed terminals).
   public var terminalFontSize: Double = 13
@@ -228,7 +213,6 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var subagentsSetupComplete: Bool = false
   /// Nil lets installation infer the preference for users of versions that only tracked the file.
   public var globalSubagentSkillEnabled: Bool?
-  /// Agent, model and effort the Ramble planner runs on.
   public var planner: PlannerSettings = PlannerSettings()
   /// Status: master switch, top-bar options and the default run settings (a project may override them).
   public var status: StatusConfig = StatusConfig()
@@ -240,21 +224,15 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   public var browserAutoOpen: Bool = true
   /// Let the Walrus browser open sites other than local addresses (localhost, 127.0.0.1, …).
   public var browserAllowExternal: Bool = false
-  /// Editor for "Open in Editor": an app name or bundle id, or a command template such as
-  /// `zed {path}:{line}` (see `ExternalEditor`). Empty opens files in their default app.
+  /// Accept app names, bundle IDs or ExternalEditor templates. Empty uses the default app.
   public var externalEditor: String = ""
   /// The built-in code editor (`externalEditor` is the app files open in from its menu).
   public var editor: EditorSettings = EditorSettings()
-  /// Which kind of session New Thread (⌘N) makes: a unified chat (pick agent and model in the
-  /// chat, the default) or, when false, an agent session (pick the agent first). The other
-  /// kind is always one step away (⇧⌘N), and each thread keeps its own kind
-  /// (`Project.unifiedThreads`).
+  /// ⌘N defaults to unified chat. ⇧⌘N creates the other kind. Existing threads keep their kind.
   public var unifiedByDefault: Bool = true
-  /// A new unified chat starts in a new worktree (named from its first message) unless the
-  /// user picks Local. Projects that aren't git repositories always start Local.
+  /// Name new worktrees from the first message. Local is optional in Git and mandatory elsewhere.
   public var unifiedWorktreeByDefault: Bool = true
-  /// Built-in agent ids this config has been offered, so new built-ins get added to saved
-  /// agent lists once without resurrecting ones the user deleted.
+  /// Track offered built-ins to respect deletions across upgrades.
   public var knownDefaultAgents: [String] = AgentSpec.defaults.map(\.id)
 
   /// The walrus MCP bridge runs when any of its tool families is on.
@@ -301,13 +279,15 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     func value<T: Decodable>(_ key: CodingKeys, _ fallback: T) throws -> T {
       try c.decodeIfPresent(T.self, forKey: key) ?? fallback
     }
+    // Decode independently so one unknown value can't reset the entire config on save.
+    func tolerant<T: Decodable>(_ key: CodingKeys, _ fallback: T) -> T {
+      (try? c.decodeIfPresent(T.self, forKey: key)) ?? fallback
+    }
     agents = try value(.agents, d.agents)
     remoteDevices = c.lossyArray(RemoteDevice.self, forKey: .remoteDevices, in: "config", decoder: decoder)
-    remoteDevicesOn = (try? c.decodeIfPresent(Bool.self, forKey: .remoteDevicesOn)) ?? nil
-    // Saved configs carry their own agent list, so append built-ins added since it was saved
-    // (e.g. Grok). Ones the config has already seen stay deleted if the user removed them.
-    // Ids compare ignoring case, as subagent dispatch does, so a custom "Cursor" isn't joined
-    // by a built-in "cursor" it would shadow.
+    remoteDevicesOn = try? c.decodeIfPresent(Bool.self, forKey: .remoteDevicesOn)
+    // Append unseen built-ins only. Match IDs case-insensitively like subagent dispatch so custom
+    // agents can't shadow duplicates.
     let savedKnown =
       try c.decodeIfPresent([String].self, forKey: .knownDefaultAgents) ?? AgentSpec.legacyDefaultIDs
     let known = Set(savedKnown.map { $0.lowercased() })
@@ -324,25 +304,22 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     hasExplicitDefaultAgent = savedDefault != nil && (savedExplicit ?? true)
     rememberLastAgent = try value(.rememberLastAgent, d.rememberLastAgent)
     worktreeRoot = try value(.worktreeRoot, d.worktreeRoot)
-    archiveRemovesWorktree = (try? value(.archiveRemovesWorktree, d.archiveRemovesWorktree)) ?? d.archiveRemovesWorktree
+    archiveRemovesWorktree = tolerant(.archiveRemovesWorktree, d.archiveRemovesWorktree)
     notifications = try value(.notifications, d.notifications)
-    // Tolerant on their own: a garbled switch reads as on instead of failing the config.
-    notifyNeedsInput = (try? value(.notifyNeedsInput, d.notifyNeedsInput)) ?? d.notifyNeedsInput
-    notifyFinished = (try? value(.notifyFinished, d.notifyFinished)) ?? d.notifyFinished
-    notifyErrors = (try? value(.notifyErrors, d.notifyErrors)) ?? d.notifyErrors
+    notifyNeedsInput = tolerant(.notifyNeedsInput, d.notifyNeedsInput)
+    notifyFinished = tolerant(.notifyFinished, d.notifyFinished)
+    notifyErrors = tolerant(.notifyErrors, d.notifyErrors)
     notifySound = try value(.notifySound, d.notifySound)
     notifyGitHub = try value(.notifyGitHub, d.notifyGitHub)
     notifyUsage = try value(.notifyUsage, d.notifyUsage)
-    usageCompactWindow =
-      (try? c.decodeIfPresent([String: String].self, forKey: .usageCompactWindow)) ?? [:]
+    usageCompactWindow = tolerant(.usageCompactWindow, d.usageCompactWindow)
     chatFontSize = try value(.chatFontSize, d.chatFontSize)
     usageRefresh = try value(.usageRefresh, d.usageRefresh)
     accentHex = try value(.accentHex, d.accentHex)
-    componentFinish = (try? c.decode(String.self, forKey: .componentFinish)) ?? "automatic"
-    themeSurfaces = (try? c.decode([String: ThemeSurfaceOptions].self, forKey: .themeSurfaces)) ?? [:]
+    componentFinish = tolerant(.componentFinish, d.componentFinish)
+    themeSurfaces = tolerant(.themeSurfaces, d.themeSurfaces)
     appearance = try value(.appearance, d.appearance)
-    // Tolerant: a non-string here must not fail the whole config.
-    appIcon = (try? c.decodeIfPresent(AppIconSettings.self, forKey: .appIcon)) ?? d.appIcon
+    appIcon = tolerant(.appIcon, d.appIcon)
     monoFont = try value(.monoFont, d.monoFont)
     compact = try value(.compact, d.compact)
     terminalUsesGhosttyConfig = try value(.terminalUsesGhosttyConfig, d.terminalUsesGhosttyConfig)
@@ -352,28 +329,19 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
     subagentsEnabled = try value(.subagentsEnabled, d.subagentsEnabled)
     subagentAutoApprove = try value(.subagentAutoApprove, d.subagentAutoApprove)
     subagentMaxDepth = try value(.subagentMaxDepth, d.subagentMaxDepth)
-    // Tolerant: an unknown value (a typo, or a newer build's case after a downgrade)
-    // must not fail the whole config, which would then be saved back as defaults.
-    subagentWorktreePolicy =
-      (try? c.decodeIfPresent(SubagentWorktreePolicy.self, forKey: .subagentWorktreePolicy))
-      ?? d.subagentWorktreePolicy
+    subagentWorktreePolicy = tolerant(.subagentWorktreePolicy, d.subagentWorktreePolicy)
     subagentsSetupComplete = try value(.subagentsSetupComplete, d.subagentsSetupComplete)
     globalSubagentSkillEnabled = try c.decodeIfPresent(Bool.self, forKey: .globalSubagentSkillEnabled)
     planner = try value(.planner, d.planner)
-    status = (try? c.decodeIfPresent(StatusConfig.self, forKey: .status)) ?? d.status
-    // Same tolerance as status: a bad island object must not fail the whole config,
-    // which would then be saved back as defaults.
-    island = (try? c.decodeIfPresent(IslandConfig.self, forKey: .island)) ?? d.island
+    status = tolerant(.status, d.status)
+    island = tolerant(.island, d.island)
     browserEnabled = try value(.browserEnabled, d.browserEnabled)
     browserAutoOpen = try value(.browserAutoOpen, d.browserAutoOpen)
     browserAllowExternal = try value(.browserAllowExternal, d.browserAllowExternal)
-    // Tolerant: a non-string here must not fail the whole config.
-    externalEditor = (try? c.decodeIfPresent(String.self, forKey: .externalEditor)) ?? d.externalEditor
-    editor = (try? c.decodeIfPresent(EditorSettings.self, forKey: .editor)) ?? d.editor
-    // Tolerant like the other switches: a garbled value reads as the default.
-    unifiedByDefault = (try? c.decodeIfPresent(Bool.self, forKey: .unifiedByDefault)) ?? d.unifiedByDefault
-    unifiedWorktreeByDefault =
-      (try? c.decodeIfPresent(Bool.self, forKey: .unifiedWorktreeByDefault)) ?? d.unifiedWorktreeByDefault
+    externalEditor = tolerant(.externalEditor, d.externalEditor)
+    editor = tolerant(.editor, d.editor)
+    unifiedByDefault = tolerant(.unifiedByDefault, d.unifiedByDefault)
+    unifiedWorktreeByDefault = tolerant(.unifiedWorktreeByDefault, d.unifiedWorktreeByDefault)
   }
 
   public func agent(_ id: String) -> AgentSpec? { agents.first { $0.id == id } }
@@ -425,8 +393,7 @@ public enum Paths {
   public static var attachmentsDir: URL { supportDir.appendingPathComponent("attachments") }
   public static var bridgeKeyFile: URL { supportDir.appendingPathComponent("bridge.key") }
   public static var bridgeSessionsDir: URL { supportDir.appendingPathComponent("bridge-sessions") }
-  /// Working directory for Ramble planners: Walrus's own folder, so planner sessions stay out
-  /// of the project's agent history and don't pick up its AGENTS.md / CLAUDE.md.
+  /// Isolate planners from project history and AGENTS.md or CLAUDE.md.
   public static var rambleDir: URL { supportDir.appendingPathComponent("ramble") }
   /// Working directory for Status runs: Walrus's own folder, for the same reasons as `rambleDir`.
   public static var statusDir: URL { supportDir.appendingPathComponent("status") }

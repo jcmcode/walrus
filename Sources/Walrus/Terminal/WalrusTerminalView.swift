@@ -1,16 +1,13 @@
 import AppKit
 import GhosttyTerminal
 
-/// The platform view behind every embedded terminal (`TerminalCache` installs it through
+/// The platform view behind every embedded terminal (installed through
 /// `TerminalViewState.makePlatformView`).
 ///
-/// It accepts the first mouse. Without that, a click on a terminal in a window that isn't key
-/// (Walrus in the background, or a popped-out terminal window in front) only brings the window
-/// forward: AppKit never delivers `mouseDown`, so the terminal never takes the keyboard. The
-/// pane under the click still became the active one (`PaneMouseFocus` sees every click), so the
-/// highlight moved to the terminal while the typing went on landing in the composer it left.
+/// It accepts the first mouse. Otherwise a click on a terminal in a non-key window only brings the
+/// window forward: the pane becomes active (`PaneMouseFocus` sees every click) while typing still
+/// lands in the composer.
 final class WalrusTerminalView: TerminalView {
-  /// The tmux session it shows.
   var sessionName = ""
 
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -21,9 +18,8 @@ final class WalrusTerminalView: TerminalView {
     return taken
   }
 
-  // Keys are followed for `AppModel.runInTerminal`: a shell nobody has typed into shows what its
-  // empty prompt looks like, and one whose last key wasn't Return isn't free. Any doubt counts
-  // as typed.
+  // Keys are followed for `AppModel.runInTerminal`: an untouched shell shows what its empty prompt
+  // looks like, and one whose last key wasn't Return isn't free. Any doubt counts as typed.
 
   override func keyDown(with event: NSEvent) {
     let composing = hasMarkedText()

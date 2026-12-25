@@ -6,6 +6,24 @@ private func links(_ map: CodeMap, from name: String) -> Set<String> {
   Set(map.links.filter { map.title($0.from) == name }.map { "\($0.role.rawValue) \(map.title($0.to))\($0.certain ? "" : "?")" })
 }
 
+/// Checks one map's links from a symbol: each wanted line exactly, no unwanted part of one.
+private struct LinkCheck {
+  let t: T
+  let map: CodeMap
+
+  init(_ t: T, _ map: CodeMap) { (self.t, self.map) = (t, map) }
+
+  func has(_ from: String, in other: CodeMap? = nil, _ wanted: String...) {
+    let found = links(other ?? map, from: from)
+    for one in wanted { t.expect(found.contains(one), "\(from): \(one) not in \(found)") }
+  }
+
+  func hasNot(_ from: String, in other: CodeMap? = nil, _ unwanted: String...) {
+    let found = links(other ?? map, from: from)
+    for one in unwanted { t.expect(!found.contains { $0.contains(one) }, "\(from): \(one) in \(found)") }
+  }
+}
+
 func codeMapLexerTests(_ t: T) throws {
   // Each of these holds a brace or quote that would end the scope around it if misread, and
   // `after` would be lost or put inside `before`.
@@ -318,43 +336,36 @@ func codeMapSystemTests(_ t: T) throws {
     }
     """
   ])
-  func has(_ from: String, in map: CodeMap? = nil, _ wanted: String...) {
-    let found = links(map ?? all, from: from)
-    for one in wanted { t.expect(found.contains(one), "\(from): \(one) not in \(found)") }
-  }
-  func hasNot(_ from: String, in map: CodeMap? = nil, _ unwanted: String...) {
-    let found = links(map ?? all, from: from)
-    for one in unwanted { t.expect(!found.contains { $0.contains(one) }, "\(from): \(one) in \(found)") }
-  }
+  let check = LinkCheck(t, all)
   for name in ["dictionaries", "pairs", "nested", "decoded", "caught", "uniqued", "waited", "bound", "Memo.recall", "Screen.moves", "Screen.sheets"] {
-    has(name, "calls Job.halt")
+    check.has(name, "calls Job.halt")
   }
-  has("pairs", "uses Plan.lead")
-  has("kinds", "calls Kinds.label")
-  has("Screen.init", "uses Screen.picked")
-  has("Screen.surroundings", "uses Plan.lead", "calls Job.halt")
-  has("Screen.sheets", "uses Plan.lead", "uses Plan.jobs")
-  has("Screen.marks", "uses Plan.lead", "calls Job.halt")
-  has("Screen.drops", "uses UTType.job")
-  has("styled", "uses Key.quoted")
-  has("Field.updateNSView", "calls Coordinator.sync", "uses EnvironmentValues.plan")
-  has("Page.fix", "calls NSView.tidy")
-  has("pages", "calls NSView.parts", "uses Page.shownText")
-  hasNot("labels", "shownText")
-  has("boxes", "calls View.boxed?")
+  check.has("pairs", "uses Plan.lead")
+  check.has("kinds", "calls Kinds.label")
+  check.has("Screen.init", "uses Screen.picked")
+  check.has("Screen.surroundings", "uses Plan.lead", "calls Job.halt")
+  check.has("Screen.sheets", "uses Plan.lead", "uses Plan.jobs")
+  check.has("Screen.marks", "uses Plan.lead", "calls Job.halt")
+  check.has("Screen.drops", "uses UTType.job")
+  check.has("styled", "uses Key.quoted")
+  check.has("Field.updateNSView", "calls Coordinator.sync", "uses EnvironmentValues.plan")
+  check.has("Page.fix", "calls NSView.tidy")
+  check.has("pages", "calls NSView.parts", "uses Page.shownText")
+  check.hasNot("labels", "shownText")
+  check.has("boxes", "calls View.boxed?")
   // An optional's own, of that type only.
-  has("optional", "calls Optional.orStop")
+  check.has("optional", "calls Optional.orStop")
   t.eq(all.links.filter { all.title($0.to) == "Optional.orStop" }.flatMap(\.lines).count, 1)
   // `_name` is only ever around a property there is, and isn't called.
-  hasNot("uniqued", "paint")
-  hasNot("Screen.missing", "picked", "other")
+  check.hasNot("uniqued", "paint")
+  check.hasNot("Screen.missing", "picked", "other")
   // What the repository declares itself isn't the system's.
-  hasNot("Bench.use", in: own, "halt")
-  has("Bench.show", in: own, "calls Shade.paint")
-  hasNot("Bench.show", in: own, "halt")
-  hasNot("Bench.other", in: own, "sync", "halt")
-  hasNot("far", "boxed")
-  hasNot("Bench.text", in: own, "halt", "quoted")
+  check.hasNot("Bench.use", in: own, "halt")
+  check.has("Bench.show", in: own, "calls Shade.paint")
+  check.hasNot("Bench.show", in: own, "halt")
+  check.hasNot("Bench.other", in: own, "sync", "halt")
+  check.hasNot("far", "boxed")
+  check.hasNot("Bench.text", in: own, "halt", "quoted")
 }
 
 /// Values that come through another name of `Result`, out of a holder of the system's, and out of
@@ -438,29 +449,23 @@ func codeMapWrappedTests(_ t: T) throws {
     func taken() { Unmanaged<Row>.fromOpaque(1).takeUnretainedValue().open() }
     """
   ])
-  func has(_ from: String, _ wanted: String) {
-    t.expect(links(map, from: from).contains(wanted), "\(from): \(wanted) not in \(links(map, from: from))")
-  }
-  func hasNot(_ from: String, in other: CodeMap? = nil, _ unwanted: String...) {
-    let found = links(other ?? map, from: from)
-    for one in unwanted { t.expect(!found.contains { $0.contains(one) }, "\(from): \(one) in \(found)") }
-  }
+  let check = LinkCheck(t, map)
   // Called with nothing, so it is the `read` that takes nothing.
-  has("Store.named", "uses Row.name")
-  hasNot("Store.named", "Decoy")
-  for name in ["Store.trailing", "Store.written"] { has(name, "calls Row.open") }
+  check.has("Store.named", "uses Row.name")
+  check.hasNot("Store.named", "Decoy")
+  for name in ["Store.trailing", "Store.written"] { check.has(name, "calls Row.open") }
   // The store's own `Result`, by its name and by another.
-  has("Store.own", "uses Result.name")
-  hasNot("Store.own", "Row.name")
-  for name in ["Store.mine", "Store.job"] { hasNot(name, "Row.open") }
-  hasNot("alias", in: own, "open")
-  hasNot("taken", in: own, "open")
+  check.has("Store.own", "uses Result.name")
+  check.hasNot("Store.own", "Row.name")
+  for name in ["Store.mine", "Store.job"] { check.hasNot(name, "Row.open") }
+  check.hasNot("alias", in: own, "open")
+  check.hasNot("taken", in: own, "open")
 
-  has("Events.fired", "calls Events.change")
-  has("Events.kept", "calls Events.change")
-  has("Events.seen", "uses Mark.shown")
-  hasNot("Events.opaque", "change")
-  hasNot("Events.table", "shown")
+  check.has("Events.fired", "calls Events.change")
+  check.has("Events.kept", "calls Events.change")
+  check.has("Events.seen", "uses Mark.shown")
+  check.hasNot("Events.opaque", "change")
+  check.hasNot("Events.table", "shown")
 
   // A condition for the compiler doesn't make a file a program, whose names nobody else sees.
   let conditions = CodeMap.read(sources: [
@@ -479,11 +484,11 @@ func codeMapWrappedTests(_ t: T) throws {
   for one in ["uses Box.item", "uses Root.name"] { t.expect(links(decoded, from: "read").contains(one), "\(one): \(links(decoded, from: "read"))") }
 
   // The closure gets the whole list, and what it returns isn't in one.
-  for name in ["whole", "after", "given", "local", "returned", "keyed", "first"] { has(name, "calls Row.open") }
-  has("numbered", "calls Array.tail")
-  for name in ["each", "forced", "plain", "overload", "bound", "chained", "compact"] { has(name, "calls Row.open") }
-  hasNot("notOne", "Row.name", "Decoy")
-  hasNot("notAll", "tail")
+  for name in ["whole", "after", "given", "local", "returned", "keyed", "first"] { check.has(name, "calls Row.open") }
+  check.has("numbered", "calls Array.tail")
+  for name in ["each", "forced", "plain", "overload", "bound", "chained", "compact"] { check.has(name, "calls Row.open") }
+  check.hasNot("notOne", "Row.name", "Decoy")
+  check.hasNot("notAll", "tail")
 }
 
 /// What a `catch` is given, and which of several of one name a call is of.
@@ -543,17 +548,17 @@ func codeMapCallsTests(_ t: T) throws {
     let from = map.symbols.firstIndex { $0.name == from }!
     return map.outgoing[from].map { map.links[$0] }.filter { map.symbols[$0.to].name == name }.map { map.symbols[$0.to].line }
   }
-  func has(_ from: String, _ wanted: String) { t.expect(links(map, from: from).contains(wanted), "\(from): \(links(map, from: from))") }
-  for name in ["caught", "typed", "named"] { has(name, "calls Fail.tell") }
-  has("caught", "uses Fail.why")
-  has("both", "calls Other.tell")
+  let check = LinkCheck(t, map)
+  for name in ["caught", "typed", "named"] { check.has(name, "calls Fail.tell") }
+  check.has("caught", "uses Fail.why")
+  check.has("both", "calls Other.tell")
   // Only in its own body, and only where the type is said.
   for name in ["after", "bare", "untyped", "beside", "inside", "nested"] { t.expect(to(name, "tell").isEmpty, name) }
   t.expect(!links(map, from: "both").contains("calls Fail.tell"))
-  has("labels", "uses Place.path")
+  check.has("labels", "uses Place.path")
   t.eq(to("labels", "remote"), [7])
   t.eq(to("property", "remote"), [6])
-  has("property", "uses Disk.path")
+  check.has("property", "uses Disk.path")
   t.eq(to("bracketed", "types"), [9])
   t.eq(to("empty", "result"), [11])
   // A property that holds a closure can be called, but without labels.
@@ -561,10 +566,10 @@ func codeMapCallsTests(_ t: T) throws {
   t.eq(to("told", "act"), [13])
   t.eq(to("full", "find"), [15])
   t.eq(to("trailing", "ask"), [17])
-  has("trailing", "uses Place.path")
+  check.has("trailing", "uses Place.path")
   for name in ["without", "condition"] {
     t.expect(to(name, "ask") == [16], "\(name): \(to(name, "ask"))")
-    has(name, "uses Disk.path")
+    check.has(name, "uses Disk.path")
   }
   t.eq(to("needed", "open"), [19])
 }
@@ -779,14 +784,12 @@ func codeMapSettledTests(_ t: T) throws {
     let from = map.symbols.firstIndex { $0.name == from && map.files[$0.file].path == file && $0.parent != nil }!
     return map.outgoing[from].map { map.links[$0] }.filter { map.symbols[$0.to].name == name }.map { map.symbols[$0.to].line }.sorted()
   }
-  func has(_ from: String, _ wanted: String...) {
-    for one in wanted { t.expect(links(map, from: from).contains(one), "\(from) \(one): \(links(map, from: from))") }
-  }
+  let check = LinkCheck(t, map)
   // `A.B.C` is the last, and each of the others.
   t.eq(to("deep", "Inner"), [4])
   t.eq(to("deep", "deep"), [4])
-  has("deep", "uses Outer", "uses Outer.Middle")
-  has("fault", "uses Outer.Fault")
+  check.has("deep", "uses Outer", "uses Outer.Middle")
+  check.has("fault", "uses Outer.Fault")
   // `.x` behind `try`, in a ternary, after `??`, in brackets, and in blocks that are no closures.
   for name in ["either", "set", "given", "guarded"] { t.expect(to(name, "none") + to(name, "error") == [1, 1], name) }
   for name in ["instead", "boxed", "said"] { t.expect(to(name, "none") == [1], name) }
@@ -794,7 +797,7 @@ func codeMapSettledTests(_ t: T) throws {
   t.eq(to("local", "none") + to("local", "error"), [1, 2])
   t.eq(to("choice", "sent"), [1])
   // `.init(…)`, and what a case carries.
-  has("filled", "uses Options.chats")
+  check.has("filled", "uses Options.chats")
   t.eq(to("carried", "none") + to("carried", "error"), [1, 2])
   // A case, not the property of its name. A constant of the type is nothing a value has.
   t.expect(to("made", "text").isEmpty)

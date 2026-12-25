@@ -2,8 +2,8 @@ import AppKit
 import Foundation
 import WalrusCore
 
-/// Address only the installed copy being replaced. Older builds safely ignore the
-/// request and the installer leaves their bundle and running work in place.
+/// Address only the installed copy being replaced. Older builds ignore the request, and the
+/// installer leaves their bundle and running work in place.
 func prepareInstalledAppForUpdate(at path: String) throws {
   let target = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
   guard let identifier = Bundle(url: target)?.bundleIdentifier else { return }
@@ -21,8 +21,8 @@ func prepareInstalledAppForUpdate(at path: String) throws {
   }
 }
 
-/// A surviving host can launch another MCP helper while the GUI is closed. Swap complete
-/// bundles on the destination volume so that executable path is always usable.
+/// A surviving host can launch another MCP helper while the GUI is closed. Swap complete bundles on
+/// the destination volume so that path is always usable.
 func replaceInstalledApp(from sourcePath: String, at destinationPath: String) throws {
   let fm = FileManager.default
   let source = URL(fileURLWithPath: sourcePath)

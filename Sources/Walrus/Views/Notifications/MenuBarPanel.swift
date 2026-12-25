@@ -1,7 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// Menu bar icon: the Walrus logo, with an attention count when a session needs input.
 struct MenuBarLabel: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openWindow) private var openWindow
@@ -19,7 +18,6 @@ struct MenuBarLabel: View {
   }
 }
 
-/// The `.window`-style menu bar panel.
 struct MenuBarContent: View {
   @Environment(AppModel.self) private var model
 
@@ -93,7 +91,7 @@ struct MenuBarPanelView: View {
   }
 
   private var divider: some View {
-    Rectangle().fill(Theme.border).frame(height: 1).padding(.vertical, 4)
+    Hairline().padding(.vertical, 4)
   }
 
   private func sectionTitle(_ s: String) -> some View {

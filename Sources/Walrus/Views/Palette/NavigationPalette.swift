@@ -1,11 +1,8 @@
-import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Command palette entries for things that otherwise need the mouse or a menu: the selected
-/// thread's own actions, pane and thread navigation, and app-wide toggles. Each calls the
-/// same model action as its menu item or button, so the palette can't drift from them.
-/// (Opening a thread in a split is ⌘⏎ on its own palette row, see `PaletteItem.split`.)
+/// Palette entries for thread actions, pane/thread navigation, and app toggles. Delegates to the
+/// same model actions as menus/shortcuts to avoid drift.
 @MainActor
 enum NavigationPalette {
   static func items(
@@ -96,7 +93,6 @@ enum NavigationPalette {
     }
 
     // Moving around.
-    // Listed by the same rule that enables the menu items and the keys (`canNavigate`).
     if model.canNavigate(.cycle(1), from: .palette) {
       add("thread-next", "Next Thread", in: "Navigation", symbol: "chevron.down", shortcut: "⌃⇥") {
         model.cycleThread(by: 1)
@@ -115,7 +111,6 @@ enum NavigationPalette {
         search: "waiting permission error unread"
       ) { model.jumpToNextAttention() }
     }
-    // Panes, through the same commands as their keys (`cyclePane`, `performCloseCommand`).
     let panes = model.workspace.threadIDs.count
     if model.canStepPanes {
       add("pane-next", "Focus Next Pane", in: "Navigation", symbol: "arrow.right.square", shortcut: "⌥⌘→",
@@ -130,9 +125,8 @@ enum NavigationPalette {
       add("chat-close", ChatSwitcher.closeTitle(active, in: model), in: "Navigation", symbol: "xmark.square",
           search: "end session pane beside code") { model.closeAnyPane(active) }
     }
-    // Zoom and close only while the panes are what the window shows, not behind a
-    // board, where ⌘W closes the window and the layout would change unseen.
-    // Nor in Code view, which shows one pane already and where ⌘W may mean a file's tab.
+    // Only offer pane zoom/close when panes are visible (not behind a board or in Code view,
+    // where ⌘W targets the window or a file tab).
     if model.showingWorkspace, !model.showingCode, let active = model.workspace.active, panes > 1 {
       add(
         "zoom", model.workspace.zoomed != nil ? "Restore Panes" : "Zoom Pane", in: "Navigation",
@@ -140,8 +134,6 @@ enum NavigationPalette {
           ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
         shortcut: "⇧⌘↩", search: "maximize split fullscreen"
       ) { model.toggleZoom(active) }
-      // ⌘W's own rule decides what closing means for the pane (a terminal asks before ending
-      // a running process, a browser is hidden, a chat leaves with its companions).
       add("pane-close", "Close Pane", in: "Navigation", symbol: "xmark.square", shortcut: "⌘W",
           search: "split hide") { model.performCloseCommand() }
     }
@@ -154,9 +146,8 @@ enum NavigationPalette {
           search: "cancel interrupt") { session.cancel() }
     }
     guard !thread.archived else { return out }
-    // Rename and Delete belong to the sidebar (its inline editor, its confirmation dialog),
-    // so it has to be showing. Wait for the palette to finish closing, or the title field
-    // would fight the palette's search field for focus.
+    // Rename/Delete live in the sidebar; delay 0.15s so the palette finishes closing before
+    // the sidebar steals focus.
     func askSidebar(_ request: @escaping @MainActor () -> Void) {
       setSidebarVisible(true)
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { request() }

@@ -10,10 +10,12 @@ func csvSelectionTests(_ t: T) throws {
   t.eq(table.copyText(for: range), "\"x\ny\"\t\"a\t\"\"b\"\"\"\t\"\"\nkept")
   let prompt = table.prompt(for: range, path: "path with spaces.csv", intent: .explain)
   t.expect(prompt.hasPrefix("Explain"))
-  t.expect(prompt.contains("File \"path with spaces.csv\", cells B2:D3 (source lines 2–4)."))
-  t.expect(prompt.contains("B2:D2  \"x\\ny\", \"a\\t\\\"b\\\"\", \"\""))
-  t.expect(prompt.contains("B3:D3  \"kept\", <missing>, <missing>"))
-  t.expect(prompt.contains("Record 3:"))
+  for part in [
+    "File \"path with spaces.csv\", cells B2:D3 (source lines 2–4).",
+    "B2:D2  \"x\\ny\", \"a\\t\\\"b\\\"\", \"\"", "B3:D3  \"kept\", <missing>, <missing>", "Record 3:"
+  ] {
+    t.expect(prompt.contains(part), part)
+  }
   t.expect(!prompt.contains("private") && !prompt.contains("other") && !prompt.contains("three"))
   let single = CSVSelection(rowRange: 1...1, columnRange: 3...3)
   t.eq(table.copyText(for: single), "\"\"")

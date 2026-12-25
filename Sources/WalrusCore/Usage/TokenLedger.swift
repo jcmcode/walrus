@@ -1,8 +1,7 @@
 import Foundation
 import SQLite3
 
-/// A thin wrapper over the system SQLite: enough for the ledger and for reading
-/// Antigravity's conversations. Not thread safe; each user serializes its own access.
+/// Each caller must serialize access to this SQLite wrapper.
 package final class SQLiteFile {
   struct Failure: Error, CustomStringConvertible {
     package let description: String
@@ -17,8 +16,7 @@ package final class SQLiteFile {
     let flags = readOnly ? SQLITE_OPEN_READONLY | SQLITE_OPEN_URI : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
     var name = path
     if readOnly {
-      // A database its owner has closed has no -wal file, and SQLite would have to create one
-      // to read it. `immutable` reads the file as it is, so nothing is written beside it.
+      // Use immutable for closed databases so SQLite needn't create a missing -wal file.
       let live = FileManager.default.fileExists(atPath: path + "-wal")
       name = URL(fileURLWithPath: path).absoluteString + (live ? "" : "?immutable=1")
     }
@@ -99,9 +97,8 @@ package final class SQLiteFile {
   }
 }
 
-/// Walrus's own record of token usage. It keeps one row per model request, not per file,
-/// because agents delete old logs (Claude after 30 days) and copy past requests into the logs
-/// of resumed sessions. Holds counts, models and project names only, never any conversation.
+/// Keep one row per request because resumed sessions copy requests and Claude deletes logs after 30
+/// days. Store counts, models and project names only, never conversation text.
 package final class TokenLedger: @unchecked Sendable {
   /// How far into a log the ledger has read, and what the reader needs to carry on from there.
   struct Source: Equatable {
@@ -161,8 +158,7 @@ package final class TokenLedger: @unchecked Sendable {
     }
   }
 
-  /// Saves a log's requests and how far it was read together, so a crash repeats work
-  /// instead of losing or doubling it.
+  /// Commit requests and offsets together so crash recovery can't lose or double-count usage.
   func save(_ events: [TokenEvent], retracted: Set<String> = [], agent: String, id: String, source: Source) throws {
     let state = String(decoding: try JSONEncoder().encode(source.state), as: UTF8.self)
     try lock.withLock {

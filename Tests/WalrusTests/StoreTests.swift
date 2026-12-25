@@ -57,6 +57,8 @@ func storeTests(_ t: T) throws {
   t.expect(slow.waitForTranscript(waited, version: 2))
   t.eq(slow.loadTranscript(waited).first?.text, "latest")
 
+  try transcriptRowChecks(t, store)
+
   let id = s.threads[0].id, other = UUID()
   for i in 0..<100 {
     s.lastAgent = "\(i)"
@@ -397,8 +399,7 @@ func agentReadinessTests(_ t: T) throws {
     let which: (String, String?) -> String? = { name, _ in onPath.contains(name) ? "/usr/local/bin/\(name)" : nil }
     let installed = AgentSpec.defaults.filter { AgentSpec.isInstalled($0, which: which) }.map(\.id)
     t.eq(installed, ["claude", "cursor"])
-    var config = WalrusConfig()
-    config.agents = AgentSpec.defaults
+    var config = WalrusConfig(agents: AgentSpec.defaults)
     config.agents[0].enabled = false
     t.eq(config.availableAgents { AgentSpec.isInstalled($0, which: which) }.map(\.id), ["cursor"])
     let adapterOnly = AgentSpec.defaults.first { $0.id == "codex" }!
@@ -487,4 +488,80 @@ func shellTests(_ t: T) throws {
   let after = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count
   t.expect(after < before + 12, "completed commands kept their pipes open: \(before) to \(after)")
   t.expect(Shell.environment["PATH"]?.contains("/opt/homebrew/bin") == true, "login PATH")
+}
+
+/// Transcripts are coded a row at a time (`TranscriptRows`): the result has to be what one call for
+/// the whole array gives, for good files and bad ones.
+private func transcriptRowChecks(_ t: T, _ store: Store) throws {
+  let id = UUID(), file = store.threadsDir.appendingPathComponent("\(id.uuidString).json")
+  let plain = JSONDecoder()
+  plain.dateDecodingStrategy = .iso8601
+  func save(_ rows: [ChatItem], _ note: String) throws {
+    store.saveTranscript(id, rows)
+    store.flush()
+    t.eq(store.transcriptSaved(id), true)
+    t.expect(store.loadTranscript(id) == rows, note)
+    t.expect(try plain.decode([ChatItem].self, from: Data(contentsOf: file)) == rows, note)
+  }
+
+  let texts = ["plain", "quote \" and \\", "ends in a slash \\", "[{\"a\": 1}, ]", "\\\"", "naïve 🦭\n\t\0", ""]
+  let rows = (0..<600).map { i in
+    ChatItem(id: "r\(i)", kind: .tool, text: texts[i % texts.count],
+      tool: ToolInfo(id: "t\(i)", title: texts[i % texts.count], rawOutput: texts[(i + 1) % texts.count]),
+      date: Date(timeIntervalSince1970: Double(i)))
+  }
+  try save(rows, "more rows than one batch")
+  try save([], "no rows")
+
+  // Swift calls these equal, but the newer spelling is what has to be on disk.
+  for text in ["caf\u{E9}", "cafe\u{301}"] {
+    try save([ChatItem(id: "a", kind: .user, text: text, date: Date(timeIntervalSince1970: 0))], text)
+    t.eq(store.loadTranscript(id).first.map { Array($0.text.utf8) }, Array(text.utf8))
+  }
+
+  // Coding recurses with the nesting, and background threads have small stacks.
+  func nested(_ levels: Int) -> ChatItem {
+    var item = ChatItem(id: "leaf", kind: .assistant, text: "done", date: Date(timeIntervalSince1970: 0))
+    for level in 0..<levels {
+      item = ChatItem(id: "n\(level)", kind: .tool, tool: ToolInfo(id: "n\(level)", title: "Agent",
+        subagent: SubagentInfo(name: "Explore", startedAt: Date(timeIntervalSince1970: 0), children: [item])),
+        date: Date(timeIntervalSince1970: 0))
+    }
+    return item
+  }
+  for levels in [1, 5, 6, 7, 8, 100] {
+    try save((0..<20).map { _ in nested(levels) }, "\(levels) levels of subagents")
+    var loaded = 0
+    let done = DispatchSemaphore(value: 0)
+    DispatchQueue(label: "load").async {
+      loaded = store.loadTranscript(id).count
+      done.signal()
+    }
+    done.wait()
+    t.eq(loaded, 20)
+  }
+
+  // Good or bad, a file reads as it does in one call.
+  let row = #"{"id":"a","kind":"user","text":"}\"]","date":"2026-01-01T00:00:00Z""#
+  func deep(_ n: Int) -> String { row + ",\"x\":" + String(repeating: "[", count: n) + String(repeating: "]", count: n) + "}" }
+  var files = [" [ ] ", "[\n \(row)} ]\n", "[\(row)},\(row)}]", "", "[", "[{}]", "[\(row)", "[\(row)}]x", "[\(row)},]", "[,\(row)}]",
+    "[\(row)}\(row)}]", "[\(row)},1]", "[\(row)},{]", "[\(row)}", "{}", "[1]", "[" + Array(repeating: "{}", count: 100_000).joined(separator: ",") + "]"]
+    .map { Data($0.utf8) }
+  files += [28, 29, 30, 31, 32, 33, 508, 509, 510, 511, 512, 513, 600].map { Data("[\(deep($0))]".utf8) }
+  files += [Data("[\(row)}]".utf16LittleEndian), Data("[".utf8) + Data("\(row)}".utf16LittleEndian) + Data("]".utf8)]
+  var good = 0
+  for (n, data) in files.enumerated() {
+    try data.write(to: file)
+    let expected = try? plain.decode([ChatItem].self, from: data)
+    if expected != nil { good += 1 }
+    t.expect((try? store.loadTranscriptIfPresent(id)) == expected, "file \(n)")
+  }
+  t.expect(good > 5 && good < files.count - 5, "\(good) good files")
+}
+
+private extension Data {
+  init(_ units: [UInt16]) { self = units.reduce(into: Data()) { $0 += [UInt8($1 & 0xFF), UInt8($1 >> 8)] } }
+}
+private extension String {
+  var utf16LittleEndian: [UInt16] { Array(utf16) }
 }

@@ -101,9 +101,8 @@ func gitForkedWorkTests(_ t: T) throws {
   let dir = makeRepo()
   defer { removeCheckout(dir) }
   func commit(_ name: String) -> String {
-    try? name.write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
-    sh(dir, ["add", "-A"])
-    sh(dir, ["commit", "-q", "-m", name])
+    write(dir, name, name)
+    try? gitCommit(dir, name)
     return Git.resolveCommit(dir) ?? ""
   }
   let shared = commit("one")

@@ -7,17 +7,11 @@ import WalrusCore
 @MainActor
 enum CodeMapInputChecks {
   static func run(_ app: AppModel, project: Project, map: CodeMap, function: CodeMapPlace) {
-    var failures: [String] = []
-    func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
+    let failures = CheckFailures(), expect = failures.expect
     var size = CGSize(width: 1000, height: 380)
-    let characters: [UInt16: String] = [
-      36: "\r", 53: "\u{1b}", 123: String(UnicodeScalar(NSLeftArrowFunctionKey)!),
-      124: String(UnicodeScalar(NSRightArrowFunctionKey)!), 126: String(UnicodeScalar(NSUpArrowFunctionKey)!), 125: String(UnicodeScalar(NSDownArrowFunctionKey)!),
-    ]
     let enter: UInt16 = 36, esc: UInt16 = 53, left: UInt16 = 123, right: UInt16 = 124, down: UInt16 = 125, up: UInt16 = 126
     func press(_ code: UInt16, in window: NSWindow) {
-      guard let e = Snapshots.keyDown(characters[code] ?? "", code: code, [], in: window) else { return }
-      window.sendEvent(e)
+      window.press(code)
       Snapshots.spin(0.1)
     }
     func click(_ p: CGPoint, times: Int, in window: NSWindow) {
@@ -34,11 +28,7 @@ enum CodeMapInputChecks {
     func mounted(_ model: CodeMapModel, _ body: (NSWindow) -> Void) {
       app.gitGraphProject = project.id
       app.graphShowsCode = true
-      let window = Snapshots.hiddenWindow(NSHostingView(rootView: CodeMapView(project: project, model: model).environment(app)), size: size)
-      Snapshots.spin(0.3)
-      body(window)
-      window.contentView = nil
-      window.close()
+      Snapshots.mounted(CodeMapView(project: project, model: model), app, size: size, body)
       app.closeGitGraph()
     }
 
@@ -59,7 +49,7 @@ enum CodeMapInputChecks {
       expect(keys.shown.focus == nil && keys.place == outside, "Esc didn't leave a function for where it is")
 
       // Typing, picking the second match, and the keyboard back on the map.
-      if let field = field(in: w.contentView) {
+      if let field = w.contentView?.descendants(of: NSTextField.self).first(where: \.isEditable) {
         w.makeFirstResponder(field)
         field.currentEditor()?.insertText("GitGraph")
         Snapshots.spin(0.2)
@@ -195,16 +185,6 @@ enum CodeMapInputChecks {
     expect(app.gitGraphCWD == "/tmp/worktree", "switching views left the worktree")
     app.closeGitGraph()
 
-    if failures.isEmpty { return print("code map input: ok") }
-    for f in failures {
-      print("FAIL code map input: \(f)")
-      Snapshots.record("code map input: \(f)")
-    }
-  }
-
-  private static func field(in view: NSView?) -> NSTextField? {
-    guard let view else { return nil }
-    if let f = view as? NSTextField, f.isEditable { return f }
-    return view.subviews.lazy.compactMap { field(in: $0) }.first
+    failures.report("code map input")
   }
 }

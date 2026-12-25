@@ -3,8 +3,7 @@ import SwiftUI
 import WalrusCore
 
 extension ThemePalette {
-  /// Keep semantic inks independent of the surface tint. Limit the amount of pigment on
-  /// each layer so even a white or black tint leaves room for labels and selection.
+  /// Tints surfaces while keeping semantic inks untinted and mix fractions low enough to preserve contrast.
   func applying(_ options: ThemeSurfaceOptions) -> Self {
     guard adjustableSurfaces else { return self }
     var result = self
@@ -21,10 +20,8 @@ extension ThemePalette {
     return result.quietedText()
   }
 
-  /// Spreads the three quieter text levels apart so timestamps and paths step back behind
-  /// titles. Each goes as quiet as its target on the background allows while staying readable
-  /// (4.6:1) on this theme's least favorable surface. A see-through window needs brighter ink, so
-  /// there the quietest levels can meet. Themes with fixed surfaces keep their hand-picked inks.
+  /// Computes `textDim/Muted/Faint` targeting 10.5 / 7 / 5.4:1 on `bg` while keeping >= 4.6:1
+  /// on `leastFavorableSurface`.
   private func quietedText() -> Self {
     let limit = leastFavorableSurface
     func ratio(_ ink: Double, _ surface: Double) -> Double {
@@ -46,23 +43,27 @@ extension ThemePalette {
     return result
   }
 
-  /// Luminance of the surface that leaves text the least contrast: a selected row, a changed
-  /// diff line (`Theme.diffAddBg`), or a see-through panel over the worst possible desktop.
-  private var leastFavorableSurface: Double {
+  /// All surfaces text may sit on, including translucent chrome over a worst-case desktop.
+  private var contrastSurfaces: [Color] {
     let desktop: Color = isLight ? .black : .white
     var surfaces = [selected, raised, panel, sidebar, bg, bg.mixed(with: desktop, fraction: 1 - windowOpacity)]
-    for changed in [green, red] {
-      surfaces += [bg, sidebar, panel].map { $0.mixed(with: changed, fraction: isLight ? 0.16 : 0.11) }
-    }
     if material == .glass {
       for role in [SurfaceRole.floating, .panel, .controls] {
         surfaces.append(role.chromeFill(in: self).mixed(with: desktop, fraction: 1 - role.chromeOpacity(in: self)))
       }
     }
+    return surfaces
+  }
+
+  /// Worst-case background luminance across UI surfaces, diff lines, and translucent chrome.
+  private var leastFavorableSurface: Double {
+    var surfaces = contrastSurfaces
+    for changed in [green, red] {
+      surfaces += [bg, sidebar, panel].map { $0.mixed(with: changed, fraction: isLight ? 0.16 : 0.11) }
+    }
     return surfaces.map(\.luminance).reduce(bg.luminance, isLight ? min : max)
   }
 
-  /// This layer covers the whole window, including the narrow gaps between controls.
   var windowOpacity: Double {
     switch material {
     case .opaque: 1
@@ -72,17 +73,10 @@ extension ThemePalette {
     }
   }
 
-  /// The accent also carries small labels. Bring a custom swatch towards the theme ink
-  /// just far enough to read on a selected row or on the least favorable desktop.
+  /// Blends a custom accent toward `text` until it meets 4.5:1 on all surfaces and tinted chips.
   func readableAccent(_ requested: Color) -> Color {
     guard adjustableSurfaces || artwork != nil else { return requested }
-    let desktop: Color = isLight ? .black : .white
-    var surfaces = [selected, raised, panel, sidebar, bg, bg.mixed(with: desktop, fraction: 1 - windowOpacity)]
-    if material == .glass {
-      for role in [SurfaceRole.floating, .panel, .controls] {
-        surfaces.append(role.chromeFill(in: self).mixed(with: desktop, fraction: 1 - role.chromeOpacity(in: self)))
-      }
-    }
+    let surfaces = contrastSurfaces
     let bareLimit = surfaces.map(\.luminance).reduce(bg.luminance, isLight ? min : max)
     for step in 0...20 {
       let ink = step == 0 ? requested : requested.mixed(with: text, fraction: Double(step) / 20)

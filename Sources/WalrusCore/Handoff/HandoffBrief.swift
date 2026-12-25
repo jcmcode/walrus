@@ -1,18 +1,15 @@
 import Foundation
 
-/// Input for the agent that drafts the next session's starting message.
+/// Input for the agent that drafts the next session's starting message, which the person edits.
 ///
-/// The person edits that reply before it is sent, so the model is asked for Markdown only.
-/// One UTF-8 budget covers the prompt. A short transcript is copied through; past the budget,
-/// what remains is the original ask, later user corrections, and the newest rows, still in
-/// order, with a gap marker where rows were left out. Private thoughts stay out. Paths are
-/// relative to the source directory, which is the layout the next session sees even when it
-/// runs in a fresh worktree.
+/// One UTF-8 budget covers the prompt. Past it, what remains is the original ask, later user
+/// corrections and the newest rows, in order, with gap markers. Private thoughts stay out. Paths
+/// are relative to the source directory, the layout the next session sees even in a fresh worktree.
 public enum HandoffBrief {
   private static let budget = 64 * 1024
-  /// Large rows are clipped into this measured size. Short rows are not clipped at all.
+  /// Larger rows are clipped to this.
   private static let rowBytes = 8 * 1024
-  /// Tool bodies stay smaller than a message so a few file reads cannot crowd out the ask.
+  /// Smaller than a message, so a few file reads cannot crowd out the ask.
   private static let evidenceBytes = 2 * 1024
   private static let omission = "(Some transcript rows omitted.)"
   private static let transcriptClose = "</transcript>"
@@ -73,23 +70,21 @@ public enum HandoffBrief {
 
   // MARK: - Which rows fit
 
-  /// Reserve half the transcript for the newest activity when picking user instructions.
-  /// Each selected row changes at most two neighboring gaps, so sizing the prompt takes
-  /// one pass even when a session contains thousands of short messages.
-  /// The rows that fit, and how many of the rows worth showing they are.
+  /// The rows that fit, and how many of those worth showing they are.
   struct Packed {
     var text: String
     var kept: Int
     var total: Int
   }
 
-  /// Shared with `AgentHandoff`, which hands the same fitted record straight to the next agent.
+  /// Reserves half the transcript for the newest activity when picking user instructions. Each
+  /// selected row changes at most two neighboring gaps, so sizing takes one pass.
   static func pack(_ items: [ChatItem], cwd: String, room: Int) -> Packed? {
     let indices = items.indices.filter { present(items[$0]) }
     guard !indices.isEmpty else { return nil }
     var kept: [Int: String] = [:]
     let gapBytes = omission.utf8.count + 1
-    // Count a newline with each row or gap, then credit the absent final newline.
+    // Each row or gap counts a newline; credit the absent final one.
     var remaining = room + 1 - gapBytes
 
     @discardableResult
@@ -130,7 +125,6 @@ public enum HandoffBrief {
 
   // MARK: - Rows
 
-  /// Skip hidden thoughts and empty rows before accounting for gaps in the transcript.
   private static func present(_ item: ChatItem) -> Bool {
     switch item.kind {
     case .thought:
@@ -168,8 +162,8 @@ public enum HandoffBrief {
     return text.map(defuse)
   }
 
-  /// Keep the start and conclusion of long messages. The text is fitted first so a long
-  /// attachment list cannot push the instruction out of the row or past `maxBytes`.
+  /// Keeps the start and conclusion. The text is fitted first, so a long attachment list cannot
+  /// push the instruction out of the row or past `maxBytes`.
   private static func prose(_ item: ChatItem, cwd: String, maxBytes: Int) -> String? {
     let attachments = item.attachments ?? []
     guard hasSubstance(item.text) || !attachments.isEmpty else { return nil }
@@ -221,7 +215,7 @@ public enum HandoffBrief {
         let content = step.content.replacingOccurrences(of: "\n", with: " ")
         return "\(label): \(content)"
       }.joined(separator: "; ")
-      // The pending step is usually last; keep that end when the plan is long.
+      // The pending step is usually last.
       body = fit(joined, keepEnd: true, limit: limit)
     }
     return blank(body) ? nil : "plan: \(body)"
@@ -242,8 +236,8 @@ public enum HandoffBrief {
     let kind = tool.kind.flatMap { blank($0) ? nil : StatusDigest.clip($0, 40) }
     let status = StatusDigest.clip(statusLabel(tool.status), 40)
     let label = kind.map { "\($0), \(status)" } ?? status
-    // Commands stay multi-line (Codex puts the script in the title). Don't flatten them.
-    // A long script keeps its start and its end; a one-line title keeps its start.
+    // Commands stay multi-line (Codex puts the script in the title). A long script keeps its start
+    // and end; a one-line title its start.
     let title = fit(tool.title, keepEnd: tool.title.contains("\n"), limit: min(1024, maxBytes / 2))
     let headBits = [title, pathText].filter { !blank($0) }
     let head = "tool (\(label)): " + headBits.joined(separator: " — ")
@@ -254,8 +248,7 @@ public enum HandoffBrief {
     return head + " — " + evidence
   }
 
-  /// Messages and command output keep their conclusions. The walk stops
-  /// after `limit` bytes, from the front or from each end, so a multi-megabyte log is not copied.
+  /// Stops after `limit` bytes, from the front or each end, so a multi-megabyte log is not copied.
   private static func fit(_ text: String, keepEnd: Bool, limit: Int) -> String {
     guard limit > 0 else { return "" }
     if exceeds(text, limit) {
@@ -283,11 +276,11 @@ public enum HandoffBrief {
 
   // MARK: - Tool evidence
 
-  /// What a tool row actually carries differs by agent. Claude's completed edit has the diff
-  /// in `content` and a one-line success string in `rawOutput`. Codex streams the command as
-  /// the title (often several lines) and the output through `rawOutput`, with only a terminal
-  /// id in `content`. Agy puts `CommandLine` / `Content` in `rawInput` and the diff beside it.
-  /// The first line of stdout is usually a banner; failures and exit codes are at the end.
+  /// Tool rows differ by agent. Claude's completed edit has the diff in `content` and a one-line
+  /// success string in `rawOutput`. Codex streams the command as the title and the output through
+  /// `rawOutput`, with only a terminal id in `content`. Agy puts `CommandLine` / `Content` in
+  /// `rawInput` and the diff beside it. Stdout usually starts with a banner; failures and exit
+  /// codes are at the end.
   private static func toolEvidence(_ tool: ToolInfo, limit: Int) -> String {
     guard limit > 24 else { return "" }
     let cap = min(limit, evidenceBytes)
@@ -308,8 +301,8 @@ public enum HandoffBrief {
     if tool.kind == "execute" || tool.kind == nil, let command = inputs.command, !shown(command, in: tool.title) {
       add(command, keepEnd: false)
     }
-    // A success rawOutput must not replace the diff, or a write that only landed in rawInput.
-    // Reads keep their start; runs keep the end, which is where the failure and the exit code land.
+    // A success rawOutput must not replace the diff, or a write that only landed in rawInput. Reads
+    // keep their start; runs their end, where the failure and exit code land.
     let failed = tool.status == "failed"
     let applied = tool.status == "completed"
     let mutation = tool.kind == "edit" || tool.kind == "delete" || tool.kind == "move"
@@ -360,8 +353,8 @@ public enum HandoffBrief {
     return nil
   }
 
-  /// Full-file `oldText`/`newText` pairs become the changed lines. Identical lines are dropped
-  /// so a one-line edit does not inline the whole file. Files past the scan cap are not diffed.
+  /// Full-file `oldText`/`newText` pairs become the changed lines. Files past the scan cap are not
+  /// diffed.
   private static func diffText(_ tool: ToolInfo, limit: Int) -> String {
     let applied = tool.status == "completed"
     var chunks: [String] = []
@@ -383,8 +376,7 @@ public enum HandoffBrief {
   private static func changedLines(
     old: String?, new: String, limit: Int, applied: Bool, status: String
   ) -> String {
-    // +/- lines mean a completed edit. Anything else is labeled with its status and
-    // shown without those prefixes.
+    // +/- lines mean a completed edit. Anything else is labeled with its status instead.
     if !applied {
       let note = "unconfirmed edit (\(statusLabel(status)))"
       guard hasSubstance(new) else { return note }
@@ -428,8 +420,8 @@ public enum HandoffBrief {
     return out
   }
 
-  /// Command and written body live in `rawInput` JSON (`command`, agy's `CommandLine`,
-  /// `Content`). Skip a body that is too large to parse; the path is already listed.
+  /// From `rawInput` JSON (`command`, agy's `CommandLine`, `Content`). A body too large to parse is
+  /// skipped; the path is already listed.
   private static func inputFields(_ raw: String?) -> (command: String?, body: String?) {
     guard let raw, !exceeds(raw, 24 * 1024), let obj = try? JSON.parse(raw) else { return (nil, nil) }
     func field(_ keys: [String]) -> String? {
@@ -456,8 +448,8 @@ public enum HandoffBrief {
     }
   }
 
-  /// Transcript text is evidence, so a row cannot close the wrapper early, nor the
-  /// `AgentHandoff` block around it.
+  /// Transcript text is evidence: a row must not close the wrapper or the `AgentHandoff` block
+  /// around it.
   static func defuse(_ text: String) -> String {
     var text = text
     if text.range(of: "transcript", options: .caseInsensitive) != nil {
@@ -481,7 +473,7 @@ public enum HandoffBrief {
     var out: [String] = []
     var remaining = budget / 8
     func add(_ raw: String, kind: String?, status: String) {
-      let path = StatusDigest.clipBytes(StatusDigest.clip(displayPath(raw, cwd: cwd), 300), 480)
+      let path = StatusDigest.clipBytes(StatusDigest.clip(stripLine(relative(raw, to: cwd)), 300), 480)
       guard !blank(path), path != "." else { return }
       let rank = fileRank(kind, status)
       if let index = seen[path] {
@@ -515,8 +507,8 @@ public enum HandoffBrief {
     return out
   }
 
-  /// A completed edit outranks a later read. Pending and failed edits stay below that so the
-  /// list does not present them as work that landed.
+  /// Pending and failed edits rank below a read, so the list doesn't present them as work that
+  /// landed.
   private static func fileRank(_ kind: String?, _ status: String) -> Int {
     switch kind {
     case "edit", "delete", "move": return status == "completed" ? 3 : 2
@@ -540,8 +532,8 @@ public enum HandoffBrief {
     var status: String
   }
 
-  /// Diffs before plain locations, and a nested tool keeps its own kind and status. The
-  /// parent's kind is often `think` for a subagent, which would hide a child edit.
+  /// Diffs before plain locations. A nested tool keeps its own kind and status: the parent's is
+  /// often `think`, which would hide a child edit.
   private static func annotatedPaths(_ tool: ToolInfo, limit: Int) -> [ListedPath] {
     var diffs: [ListedPath] = []
     var locations: [ListedPath] = []
@@ -568,13 +560,10 @@ public enum HandoffBrief {
   }
 
   private static func displayPaths(_ tool: ToolInfo, cwd: String) -> [String] {
-    // Keep `path:line` here. The file list strips the line so the same file is listed once.
-    unique(annotatedPaths(tool, limit: 32).map { relative($0.path, to: cwd) })
-  }
-
-  /// `path:line` locations and the checkout root collapse to one repo-relative path.
-  private static func displayPath(_ path: String, cwd: String) -> String {
-    stripLine(relative(path, to: cwd))
+    // Keeps `path:line`; the file list strips the line.
+    var seen = Set<String>()
+    return annotatedPaths(tool, limit: 32).map { relative($0.path, to: cwd) }
+      .filter { !blank($0) && seen.insert($0).inserted }
   }
 
   private static func stripLine(_ path: String) -> String {
@@ -584,7 +573,7 @@ public enum HandoffBrief {
     return String(path[..<colon])
   }
 
-  /// `cwd` is the destination layout: a worktree of this tree uses the same relative paths.
+  /// `cwd` is the destination layout: a worktree of this tree has the same relative paths.
   private static func relative(_ path: String, to cwd: String) -> String {
     let path = path.trimmingCharacters(in: .whitespacesAndNewlines)
     var root = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -595,17 +584,11 @@ public enum HandoffBrief {
     return path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : path
   }
 
-  private static func unique(_ paths: [String]) -> [String] {
-    var seen = Set<String>()
-    return paths.filter { !blank($0) && seen.insert($0).inserted }
-  }
-
-  /// A tool that hasn't reported a status yet is still pending.
   private static func statusLabel(_ status: String) -> String { blank(status) ? "pending" : status }
 
   private static func blank(_ s: String) -> Bool { !hasSubstance(s) }
 
-  /// True when `s` is longer than `limit` bytes. Stops at the limit so a huge log is not walked.
+  /// Stops at the limit so a huge log is not walked.
   private static func exceeds(_ s: String, _ limit: Int) -> Bool {
     limit < 0 || s.utf8.prefix(limit + 1).count > limit
   }

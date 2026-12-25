@@ -1,9 +1,8 @@
 import Foundation
 
-/// Deletes a folder that was found to hold nothing of the user's, without trusting that this
-/// still holds. Take it first, then look at the contents, then `remove`: each file only goes
-/// if it is the very one that was there before anyone looked. Anything new, replaced or
-/// written to since stays where it is.
+/// Deletes a folder found to hold nothing of the user's, without trusting that this still holds.
+/// Take it first, then look at the contents, then `remove`: a file only goes if it is the very one
+/// that was there before anyone looked. Anything new, replaced or written since stays.
 struct UnchangedFiles {
   private struct Stamp: Equatable {
     let device: dev_t, inode: ino_t, mode: mode_t, size: off_t
@@ -31,10 +30,10 @@ struct UnchangedFiles {
   /// True when nothing is left.
   func remove() -> Bool {
     _ = Self.walk(root) { fd, name, path, info in
-      // A folder only goes when it is empty, which `unlinkat` decides for itself.
+      // `unlinkat` itself refuses a folder that isn't empty.
       if info.st_mode & S_IFMT == S_IFDIR { _ = unlinkat(fd, name, AT_REMOVEDIR) }
       else if let known = files[path] {
-        // Look again at the last moment, not at what the listing said.
+        // At the last moment, not what the listing said.
         var now = stat()
         if fstatat(fd, name, &now, AT_SYMLINK_NOFOLLOW) == 0, Stamp(now) == known { _ = unlinkat(fd, name, 0) }
       }
@@ -43,8 +42,8 @@ struct UnchangedFiles {
     return rmdir(root) == 0
   }
 
-  /// Children before their folder. Never follows a link or enters another disk. False when
-  /// anything couldn't be read.
+  /// Children before their folder. Never follows a link or enters another disk. False when anything
+  /// couldn't be read.
   private static func walk(_ root: String, _ visit: (Int32, String, String, stat) -> Bool) -> Bool {
     func inside(_ fd: Int32, _ prefix: String, _ device: dev_t) -> Bool {
       guard let dir = fdopendir(fd) else { close(fd); return false }

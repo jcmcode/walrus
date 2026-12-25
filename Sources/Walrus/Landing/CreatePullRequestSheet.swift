@@ -1,7 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// What the activity rail asked for: a pull request for the checkout the rail is watching.
 struct CreatePullRequestRequest: Identifiable {
   let id = UUID()
   var cwd: String
@@ -11,10 +10,10 @@ struct CreatePullRequestRequest: Identifiable {
 }
 
 extension ChromeGitMonitor {
-  /// Runs `GitHub.createPullRequest` under the rail's busy flag (so it can't overlap the
-  /// push button), then refreshes status and the PR badge. `confirmed` is what the sheet
-  /// showed: nothing is pushed unless the checkout still matches it and every check that
-  /// can be made without writing has passed. Only ever called from the sheet's Create button.
+  /// Runs `GitHub.createPullRequest` under the rail's busy flag (so it can't overlap the push
+  /// button), then refreshes status and the PR badge. `confirmed` is what the sheet showed: nothing
+  /// is pushed unless the checkout still matches it and every check that can be made without
+  /// writing has passed. Only called from the sheet's Create button.
   func createPullRequest(
     cwd: String, confirmed: PullRequestDefaults, title: String, body: String, base: String, draft: Bool
   ) async -> PullRequestOutcome {
@@ -26,15 +25,13 @@ extension ChromeGitMonitor {
     busy = nil
     guard self.cwd == cwd else { return result }
     if case .created = result { show(draft ? "Draft pull request created" : "Pull request created", isError: false) }
-    // Nothing ran. Otherwise even a failed create may have pushed, and the forced refresh
-    // also looks the PR up again.
+    // Nothing ran. Otherwise even a failed create may have pushed: refresh.
     if case .changed = result { return result }
     await refresh(cwd, force: true)
     return result
   }
 }
 
-/// What the rail's branch button offers while the branch has no pull request.
 struct BranchLandingMenu: View {
   let branch: String
   var actions: [GitBranchAction] = []
@@ -84,10 +81,8 @@ private struct BranchLandingMenuItem: View {
   }
 }
 
-/// Create a pull request for the thread's branch: title, description, base and draft. The
-/// footer names where Create will push (one branch, one address) and which repository and
-/// branches the pull request joins, or why it can't. Create validates first, pushes the branch if the remote lacks its latest commits, then runs
-/// `gh pr create`. The description is sent exactly as typed. Sibling of AssignGitHubItemSheet.
+/// The footer names where Create will push and what the pull request joins, or why it can't. Create
+/// validates, pushes the branch if the remote lacks its latest commits, then runs `gh pr create`.
 struct CreatePullRequestSheet: View {
   @Environment(\.dismiss) private var dismiss
   let git: ChromeGitMonitor
@@ -99,8 +94,7 @@ struct CreatePullRequestSheet: View {
   @State private var draft = false
   @State private var error: String?
   @State private var working = false
-  /// True while `gh` is asked where the pull request goes. Create waits for the answer, so
-  /// what it does is on show before it can be pressed.
+  /// `gh` is asked where the pull request goes. Create waits, so that shows before the press.
   @State private var resolving = false
 
   private var canCreate: Bool {
@@ -129,7 +123,8 @@ struct CreatePullRequestSheet: View {
           .font(Theme.mono(12))
         Toggle("Create as draft", isOn: $draft)
       } footer: {
-        if let note {
+        // What Create will do beyond opening the PR, or why it can't.
+        if let note = defaults?.note(base: base) {
           Text(note).font(.caption).foregroundStyle(Theme.textDim)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -164,9 +159,6 @@ struct CreatePullRequestSheet: View {
     .task { await load() }
   }
 
-  /// Says up front what Create will do beyond opening the PR, or why it can't.
-  private var note: String? { defaults?.note(base: base) }
-
   private func load() async {
     guard defaults == nil else { return }
     let cwd = request.cwd
@@ -187,10 +179,9 @@ struct CreatePullRequestSheet: View {
     resolving = true
     let resolved = await Task.detached(priority: .userInitiated) { GitHub.resolveRepository(d, cwd: cwd) }.value
     resolving = false
-    // Create may have run and replaced what is shown while `gh` answered.
+    // Create may have replaced what is shown while `gh` answered.
     guard defaults == d else { return }
-    // The local guess at the base can be wrong (a default branch named `trunk`); GitHub's
-    // answer replaces it unless the field was edited.
+    // The local guess can be wrong (a default branch named `trunk`): unedited, GitHub's wins.
     if let actual = resolved.repository?.defaultBranch, base == d.base { base = actual }
     defaults = resolved
   }
@@ -209,7 +200,7 @@ struct CreatePullRequestSheet: View {
       switch result {
       case .created: dismiss()
       case .changed(let now):
-        // The footer and the button now describe the new state; Create has to be pressed again.
+        // The footer and button describe the new state; Create has to be pressed again.
         defaults = now
         error = "The checkout, or where its pull request goes, is not what this sheet showed, so nothing was "
           + "pushed or created. Check the branch, where it will be pushed and the pull request below, then create again."

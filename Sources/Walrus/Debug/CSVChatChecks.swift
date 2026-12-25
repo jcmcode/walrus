@@ -6,8 +6,7 @@ import WalrusCore
 @MainActor
 enum CSVChatChecks {
   static func run() {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-csv-chat-\(UUID())")
-    defer { try? FileManager.default.removeItem(at: dir) }
+    let dir = Snapshots.tempDirectory("csv-chat")
     do {
       let fm = FileManager.default
       let repo = dir.appendingPathComponent("project")
@@ -48,13 +47,12 @@ enum CSVChatChecks {
       else { throw GitError("The subagent's question landed in the wrong draft.") }
 
       func start(for url: URL, from source: ThreadInfo) throws -> ThreadInfo {
-        var result: Result<ThreadInfo, Error>?
-        Task {
-          do { result = .success(try await model.startCSVChat("Check B2.", path: url.path,
-            in: project, agent: "codex", from: source.id)) }
-          catch { result = .failure(error) }
+        let result = Snapshots.result(upTo: 10, step: 0.02) {
+          do {
+            return Result<ThreadInfo, Error>.success(try await model.startCSVChat(
+              "Check B2.", path: url.path, in: project, agent: "codex", from: source.id))
+          } catch { return .failure(error) }
         }
-        Snapshots.wait(upTo: 10, step: 0.02) { result != nil }
         guard let result else { throw GitError("The CSV chat did not start.") }
         return try result.get()
       }

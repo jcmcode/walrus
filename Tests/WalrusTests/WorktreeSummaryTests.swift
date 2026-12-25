@@ -5,11 +5,7 @@ func worktreeSummaryTests(_ t: T) throws {
   let repo = Git.canonicalPath(makeRepo())
   defer { removeCheckout(repo) }
   let fm = FileManager.default
-  func commit(_ path: String, _ file: String, _ value: String) throws {
-    write(path, file, value)
-    try git(path, ["add", file])
-    try git(path, ["commit", "-qm", value])
-  }
+  func commit(_ path: String, _ file: String, _ value: String) throws { try commitFile(path, file, value, value) }
   func add(_ branch: String) throws -> String {
     try Git.addWorktree(repo: repo, branch: branch, root: "sibling").get()
   }
@@ -209,11 +205,7 @@ func worktreeRebaseTests(_ t: T) throws {
   defer { removeCheckout(repo) }
   try git(repo, ["commit", "--allow-empty", "-qm", "initial"])
   func add(_ branch: String) throws -> String { try Git.addWorktree(repo: repo, branch: branch, root: "sibling").get() }
-  func commit(_ path: String, _ name: String) throws {
-    write(path, name, name)
-    try git(path, ["add", name])
-    try git(path, ["commit", "-qm", name])
-  }
+  func commit(_ path: String, _ name: String) throws { try commitFile(path, name, name, name) }
   let topic = try add("topic")
   let vanished = try add("vanished")
   let fresh = try add("fresh")
@@ -248,12 +240,10 @@ func worktreePreflightTests(_ t: T) throws {
   defer { removeCheckout(repo) }
   let fm = FileManager.default
   write(repo, ".gitignore", "build/\n.env*\n*.db\n*.key\nlocal\n")
-  try git(repo, ["add", ".gitignore"])
-  try git(repo, ["commit", "-qm", "initial"])
+  try gitCommit(repo, "initial", ".gitignore")
   let path = try Git.addWorktree(repo: repo, branch: "topic", root: "sibling").get()
   write(path, "tracked", "original")
-  try git(path, ["add", "tracked"])
-  try git(path, ["commit", "-qm", "topic"])
+  try gitCommit(path, "topic", "tracked")
   try git(repo, ["merge", "--ff-only", "topic"])
   var scan = WorktreeScan()
   let rows = scan.rows(repo: repo, root: "sibling", checkouts: Git.linkedWorktrees(repo), threads: [])

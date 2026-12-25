@@ -2,22 +2,15 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Keyboard navigation between threads: stepping through them and jumping to the one that
-/// needs the user. The ordering rules live in `ThreadNavigation`; this applies them to the
-/// live model. Moving between split panes (⌥⌘←/→) and closing one (⌘W) are
-/// `AppModel.cyclePane` and `performCloseCommand`.
+/// Keyboard navigation between threads: applies `ThreadNavigation`'s ordering to the live model.
 extension AppModel {
-  /// The panes are what the main window shows: not a Ramble, GitHub or
-  /// the branch graph, each of which replaces the workspace (see `RootView.detail`).
+  /// False while a Ramble, GitHub or the branch graph covers it (see `RootView.detail`).
   var showingWorkspace: Bool {
     openRambleID == nil && githubProject == nil && gitGraphProject == nil
       && newChatProject == nil
   }
 
-  /// Threads in the order the sidebar lists them (groups keep their members together):
-  /// the active project's, every project's when the sidebar shows all projects, or the
-  /// Threads tab's, newest first. ⌃Tab
-  /// and ⌘1–9 (`selectThread(number:)`) both read this.
+  /// Threads in sidebar order, which ⌃Tab and ⌘1–9 both step through.
   var navigationThreads: [ThreadInfo] {
     if showsThreadList { return recentThreads }
     if UserDefaults.standard.bool(forKey: "sidebarAllProjects") { return allSidebarThreads }
@@ -28,8 +21,7 @@ extension AppModel {
   /// Every project's open threads, newest first: the sidebar's Threads tab.
   var recentThreads: [ThreadInfo] { ThreadList.recent(threads, projects: projects) }
 
-  /// Every project's sidebar threads. `threads(in:)` already leaves out archived, hidden
-  /// (planner, Status) and subagent threads.
+  /// `threads(in:)` already leaves out archived, hidden (planner, Status) and subagent threads.
   private var allSidebarThreads: [ThreadInfo] { projects.flatMap { sidebarThreads(in: $0) } }
 
   private func sidebarThreads(in project: Project) -> [ThreadInfo] {
@@ -43,8 +35,7 @@ extension AppModel {
     selection = next
   }
 
-  /// Sidebar thread → one of its subagents that is blocked on a permission. A subagent has
-  /// no row of its own, so its owner is where the user is sent.
+  /// Sidebar thread → its subagent blocked on a permission, which has no row of its own.
   private var waitingSubagents: [UUID: UUID] {
     var out: [UUID: UUID] = [:]
     for thread in threads where thread.isSubagent && !thread.isHidden {
@@ -56,8 +47,7 @@ extension AppModel {
     return out
   }
 
-  /// Sessions with a subagent that waits on the user. A subagent has no card or row, so its
-  /// owner is what needs them.
+  /// Sessions with a subagent that waits on the user, which has no card or row of its own.
   var sessionsWaitingOnSubagents: Set<UUID> {
     Set(threads.lazy.filter { $0.isSubagent && !$0.isHidden && self.status(of: $0) == .needsInput }
       .compactMap { IslandActivity.owner(of: $0, in: self.threads) })
@@ -70,15 +60,11 @@ extension AppModel {
     }
   }
 
-  /// Where ⇧⌘J walks from: the active pane, or the chat it belongs to when it is that chat's
-  /// own terminal or browser beside it (as `WorkspaceLayout.watchedPane` reads it), so
-  /// focusing the chat's terminal after a jump doesn't restart the walk. Nil while the active
-  /// pane is out of sight (behind the editor, a board or a new chat): the user isn't at it, so
-  /// it is somewhere to go like any other.
+  /// Where ⇧⌘J walks from: the active pane, or the chat owning that terminal or browser. Nil while
+  /// the active pane is out of sight, which makes it somewhere to go like any other.
   private var attentionCursor: UUID? {
     guard let active = selection, showingWorkspace, !markdownCoveredPanes.contains(active) else { return nil }
-    // Only an owner actually in view: behind its zoomed terminal (or under the markdown
-    // panel) the chat isn't in front, so jumping to it is not "already there".
+    // Behind its zoomed terminal or the markdown panel, the chat isn't in front.
     guard let owner = workspace.owner(of: active), owner != active,
       watchedPane == owner
     else { return active }
@@ -88,8 +74,7 @@ extension AppModel {
   private func nextAttention(in candidates: [ThreadNavigation.Candidate], waiting: [UUID: UUID]) -> UUID? {
     let cursor = attentionCursor
     let arrived = attentionJump.flatMap { $0.thread == cursor ? $0.reason : nil }
-    // The selected thread's own subagent may be what is waiting, with the thread itself
-    // already in front: then the jump is to that subagent, not to "nowhere".
+    // The selected thread's own subagent may be what is waiting: then the jump is to it.
     let childToOpen = cursor.flatMap { waiting[$0] }.map {
       !SubagentNavigator.shared.path.contains(.session(threadID: $0))
     }
@@ -97,31 +82,27 @@ extension AppModel {
       from: cursor, in: candidates, arrivedAs: arrived, currentHasMore: childToOpen == true)
   }
 
-  /// The thread ⇧⌘J would open, or nil when nothing else is waiting. Opening an unread
-  /// thread marks it read, so the reason for the last jump is remembered while that thread
-  /// stays in front (`threadBecameVisible` forgets it once another thread is): the next
-  /// press continues past it rather than starting over.
+  /// The thread ⇧⌘J would open. Opening an unread thread marks it read, so the reason for the last
+  /// jump is remembered while it stays in front: the next press continues past it, not over again.
   var nextAttentionThread: UUID? {
     let waiting = waitingSubagents
     return nextAttention(in: attentionCandidates(waiting: waiting), waiting: waiting)
   }
 
-  /// The chat in front waits on the user, whose keyboard is in the code beside it: the jump is
-  /// then into its message box. Read from `focused`, which a menu item can observe.
+  /// The chat in front waits on the user, whose keyboard is in the code beside it: the jump is into
+  /// its message box. Read from `focused`, which a menu item can observe.
   private var waitsBesideCode: Bool {
     guard showingCode, markdownPanelFocused, let here = attentionCursor, let thread = threadInfo(for: here) else { return false }
     return waitingSubagents[here] != nil
       || ThreadNavigation.Candidate(id: here, status: status(of: thread), unread: false).attention != nil
   }
 
-  /// ⇧⌘J: the next thread waiting on a permission (its own or a subagent's), then errored
-  /// ones, then unread ones, in any project. Always looks across projects: what needs you
-  /// is rarely in the one on screen.
+  /// ⇧⌘J: threads waiting on a permission (or whose subagent is), then errored, then unread ones.
   func jumpToNextAttention() {
     let waiting = waitingSubagents
     let candidates = attentionCandidates(waiting: waiting)
     guard let next = nextAttention(in: candidates, waiting: waiting) else {
-      // The one that waits is on screen already: put the keyboard there to answer it.
+      // The waiting one is already on screen: put the keyboard there to answer it.
       if let here = attentionCursor, candidates.contains(where: { $0.id == here && $0.attention != nil }) {
         focusPaneContent(here)
       } else {
@@ -134,9 +115,7 @@ extension AppModel {
     SubagentNavigator.shared.close()
     selection = next
     attentionJump = reason.map { (next, $0) }
-    // Go straight to the subagent that is asking, as the island does, rather than leave
-    // the user to find it. The thread's own prompt comes first, unless the thread was
-    // already in front (then its prompt is on screen and the subagent is what is left).
+    // Straight to the asking subagent, unless the thread's own prompt hasn't been on screen yet.
     if let child = waiting[next], alreadyInFront || existingSession(next)?.permission == nil {
       SubagentNavigator.shared.open(.session(threadID: child), owner: next)
     }
@@ -145,8 +124,7 @@ extension AppModel {
   /// Another tool keeps the navigation order of the last chat list, but isn't itself that list.
   var threadsTabSelected: Bool { showsThreadList && columnTool == .chats }
 
-  /// ⇧⌘K always reaches Threads from another tool or a hidden column, even when Threads was the
-  /// last chat list.
+  /// Always reaches Threads from another tool or a hidden column.
   func toggleThreadList() {
     guard !projects.isEmpty else { return }
     showMainWindow()
@@ -154,7 +132,6 @@ extension AppModel {
     showChats()
   }
 
-  /// Threads that wait for the user, as the chat list's badge counts them.
   var threadsNeedingYou: Int {
     let waiting = sessionsWaitingOnSubagents
     return ThreadList.needingYou(threads, projects: projects) {
@@ -162,26 +139,19 @@ extension AppModel {
     }
   }
 
-  /// Whether a thread navigation action may run right now: the one rule behind the menu
-  /// items, the key monitor and the palette entries (`NavigationGate`). From a shortcut that
-  /// means the main window has the keyboard with no sheet or palette over it; from anywhere
-  /// it means the action would do something.
-  ///
-  /// `focus` is what has the keyboard, read live when nil. The menu items pass `.other`:
-  /// they can't observe the first responder (so would go stale), and they never receive
-  /// ⌃Tab from a text field anyway, because the key monitor hands that to the field first.
+  /// The one rule behind the menu items, key monitor and palette entries (`NavigationGate`).
+  /// `focus` is what has the keyboard, read live when nil. Menu items pass `.other`: they can't
+  /// observe the first responder, and the key monitor keeps a text field's ⌃Tab from them.
   func canNavigate(
     _ action: NavigationKeys.Action, from source: NavigationGate.Source = .shortcut,
     focus: NavigationGate.Focus? = nil
   ) -> Bool {
-    // The window state is read first, and through `MainWindowFocus`, so a menu item that
-    // asks is re-evaluated when the keyboard moves to another window.
+    // Read first, so a menu item is re-evaluated when the keyboard moves to another window.
     let state = NavigationGate.State(
       mainWindowKey: MainWindowFocus.shared.isKey && mainWindowHasKeyboard,
       sheetAttached: mainWindow?.attachedSheet != nil, paletteOpen: showPalette, focus: focus ?? keyboardFocus)
     let kind: NavigationGate.Action = action == .attention ? .attention : .cycleThreads
-    // `possible` walks every thread (twice for attention), so it runs only once the window
-    // state alone would allow the action.
+    // `possible` walks every thread, so it runs only once the window state allows the action.
     return NavigationGate.allows(kind, from: source, state: state) {
       switch action {
       case .cycle(let offset):
@@ -192,23 +162,15 @@ extension AppModel {
     }
   }
 
-  /// What is being typed into in the main window. ⌃Tab switches threads from a composer
-  /// (the main use of the key) but belongs to any other editable text: an inline rename
-  /// field, a find field, the sidebar filter, a note.
+  /// ⌃Tab switches threads from a composer but belongs to any other editable text.
   var keyboardFocus: NavigationGate.Focus {
     guard let text = mainWindow?.firstResponder as? NSTextView, text.isEditable else { return .other }
     return text is ComposerNSTextView ? .composer : .otherText
   }
 }
 
-/// ⌃Tab / ⌃⇧Tab in a text field that isn't a composer.
-///
-/// The shortcuts themselves are plain menu items (Thread › Next Thread…): the generated
-/// Ghostty config unbinds every chord the app uses (`TerminalThemeConfig.appShortcutUnbinds`),
-/// so a focused terminal no longer claims them first. What a menu item can't do is stand
-/// aside: ⌃Tab in an inline rename field, a find field or the sidebar filter belongs to the
-/// field, but the enabled Next Thread item would take the key equivalent before the field
-/// saw the key. This monitor hands exactly that key to the field.
+/// ⌃Tab / ⌃⇧Tab in a text field that isn't a composer. An enabled Next Thread menu item would take
+/// the key before the field saw it, so this monitor hands exactly that key to the field.
 @MainActor
 enum NavigationKeys {
   private static var monitor: Any?
@@ -221,13 +183,11 @@ enum NavigationKeys {
     }
   }
 
-  /// A thread navigation command, as its menu item and palette entry name it.
   enum Action: Equatable {
     case cycle(Int), attention
   }
 
-  /// The thread step a key chord asks for (⌃Tab forward, ⌃⇧Tab back), apart from any window
-  /// state so it can be checked on its own.
+  /// ⌃Tab forward, ⌃⇧Tab back. Free of window state so it can be checked alone.
   static func cycle(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Int? {
     guard keyCode == 48 else { return nil }
     switch modifiers.intersection([.command, .option, .control, .shift]) {
@@ -237,12 +197,10 @@ enum NavigationKeys {
     }
   }
 
-  /// Only in the main window, with an editable text other than a composer holding the
-  /// keyboard, and only when Next / Previous Thread would otherwise act (`canNavigate`):
-  /// then the field gets the key directly. Everything else is not touched and reaches the
-  /// menu as usual.
+  /// Acts only in the main window, with editable text other than a composer focused, and only when
+  /// Next / Previous Thread would act (`canNavigate`). Everything else reaches the menu untouched.
   private static func handle(_ event: NSEvent, model: AppModel) -> Bool {
-    // The chord first: it is the cheap test, and nearly every key press fails it.
+    // The cheap test first: nearly every key press fails it.
     guard let offset = cycle(keyCode: event.keyCode, modifiers: event.modifierFlags),
       let window = event.window, window === model.mainWindow,
       model.keyboardFocus == .otherText, model.canNavigate(.cycle(offset), focus: .other),
@@ -252,8 +210,7 @@ enum NavigationKeys {
     return true
   }
 
-  /// A menu item's action. Checked again here: the item's disabled state follows the
-  /// model, but AppKit may still deliver its key equivalent before the menu has caught up.
+  /// Checked again: AppKit may deliver the key before the item's disabled state catches up.
   static func run(_ action: Action, model: AppModel) {
     guard model.canNavigate(action, focus: .other) else { return }
     switch action {
@@ -263,11 +220,9 @@ enum NavigationKeys {
   }
 }
 
-/// Thread menu: the sidebar's thread list and the thread-stepping commands.
 struct ThreadNavigationCommands: View {
   let model: AppModel
-  /// Which threads there are to step through depends on the sidebar's scope, which only
-  /// lives in defaults: read here so the items below are enabled again when it changes.
+  /// The scope lives only in defaults: read here so the items below follow it.
   @AppStorage("sidebarAllProjects") private var allProjects = false
 
   var body: some View {

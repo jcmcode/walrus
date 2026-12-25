@@ -1,10 +1,7 @@
-import AppKit
 import SwiftUI
 import WalrusCore
 
-/// The compact, collapsible commit graph under Source Control: the full graph's commits and
-/// lanes, one short row each. Its menus are the full graph's, so every change still goes
-/// through the one review sheet.
+/// Collapsible commit graph in Source Control; reuses full-graph menus so mutations go through the review sheet.
 struct CommitGraphSection: View {
   let cwd: String
 
@@ -15,15 +12,13 @@ struct CommitGraphSection: View {
   @State private var loaded: CommitGraphSnapshot?
   @State private var reloads = 0
   @State private var loading = false
-  /// The height while its edge is dragged; saved when the drag ends.
   @State private var dragHeight: CGFloat?
-  /// What the panel had room for, which can be less than was asked for.
+  /// Actual rendered height, which may be clamped below `storedHeight`.
   @State private var shownHeight = Self.defaultHeight
   private let preview: CommitGraphSnapshot?
 
   private static let defaultHeight: CGFloat = 260
   private static let heights: ClosedRange<CGFloat> = 110...900
-  /// A side bar is narrow, and older history belongs to the full graph.
   nonisolated private static let commitCap = 150
 
   init(cwd: String) {
@@ -37,8 +32,7 @@ struct CommitGraphSection: View {
     self.preview = CommitGraphSnapshot(cwd: cwd, graph: preview, worktrees: worktrees)
   }
 
-  /// Everything that can mean the graph is out of date. A change restarts the watch, which
-  /// reads again; between changes the watch notices commits made elsewhere.
+  /// Task identity that restarts the git poller on relevant UI/repo changes.
   private struct WatchKey: Equatable {
     var cwd: String
     var collapsed: Bool
@@ -55,7 +49,7 @@ struct CommitGraphSection: View {
       reloads: reloads, syncing: git?.busy, summary: git?.summary(in: cwd))
   }
 
-  /// Never another folder's commits, whose menus would act on this one.
+  /// Guard against showing a previous folder's commits whose menus would act on `cwd`.
   private var current: CommitGraphSnapshot? { preview ?? loaded.flatMap { $0.cwd == cwd ? $0 : nil } }
 
   var body: some View {
@@ -75,7 +69,7 @@ struct CommitGraphSection: View {
       header
       if !collapsed { content }
     }
-    // As tall as asked while the panel has room, and it gives way before the files above do.
+    // Yields vertical space to the changed-files list above when constrained.
     .frame(
       minHeight: collapsed ? nil : Self.heights.lowerBound,
       idealHeight: collapsed ? nil : height, maxHeight: collapsed ? nil : height)
@@ -90,7 +84,6 @@ struct CommitGraphSection: View {
 
   // MARK: Reading
 
-  /// Runs only while the section is on screen and open: SwiftUI cancels it otherwise.
   private func watch() async {
     guard preview == nil, !collapsed else { return }
     let dir = cwd
@@ -140,19 +133,18 @@ struct CommitGraphSection: View {
     .frame(height: 30)
   }
 
-  /// The same rules as the window's rail: nothing writes to a locked checkout, one of these
-  /// runs at a time, and Pull goes through the model because it moves HEAD.
+  /// Matches rail rules: disabled when locked/busy; pull routes through `model` because it moves HEAD.
   @ViewBuilder private var syncButtons: some View {
     let s = git?.summary(in: cwd)
     let thread = model.workPlace.flatMap { $0.cwd == cwd ? $0.thread : nil }
     let blocked = model.checkoutLocked(cwd, thread: thread) || git?.busy != nil || s == nil
     button("arrow.triangle.2.circlepath", "Fetch from the remote", busy: git?.busy == "fetch") { git?.fetch() }
       .disabled(blocked)
-    button("arrow.down", pullHelp(s), badge: GitSyncSummary.badge(s?.behind ?? 0), busy: git?.busy == "pull") {
+    button("arrow.down", ChromeGitMonitor.pullHelp(s), badge: GitSyncSummary.badge(s?.behind ?? 0), busy: git?.busy == "pull") {
       if let git { model.pull(git) }
     }
     .disabled(blocked || s?.canPull != true)
-    button("arrow.up", pushHelp(s), badge: GitSyncSummary.badge(s?.ahead ?? 0), busy: git?.busy == "push") {
+    button("arrow.up", ChromeGitMonitor.pushHelp(s), badge: GitSyncSummary.badge(s?.ahead ?? 0), busy: git?.busy == "push") {
       git?.push()
     }
     .disabled(blocked || s?.canPush != true)
@@ -165,18 +157,6 @@ struct CommitGraphSection: View {
       .accessibilityLabel(badge.isEmpty ? help : "\(help), \(badge)")
   }
 
-  private func pullHelp(_ s: GitSyncSummary?) -> String {
-    guard let s, s.hasUpstream else { return "Pull · no upstream" }
-    return s.behind > 0 ? "Pull \(s.behind) commit\(s.behind == 1 ? "" : "s") (fast-forward)" : "Pull · up to date"
-  }
-
-  private func pushHelp(_ s: GitSyncSummary?) -> String {
-    guard let s else { return "Push" }
-    if s.detached { return "Push · detached HEAD" }
-    if !s.hasUpstream { return "Publish \(s.branch)" }
-    return s.ahead > 0 ? "Push \(s.ahead) commit\(s.ahead == 1 ? "" : "s")" : "Push · up to date"
-  }
-
   // MARK: Commits
 
   @ViewBuilder private var content: some View {
@@ -184,7 +164,7 @@ struct CommitGraphSection: View {
       switch current.graph.state {
       case .loaded:
         CommitGraphList(snapshot: current, open: openGraph, perform: perform)
-          // Another folder starts at its own top.
+          // Reset scroll position on checkout change.
           .id(current.cwd)
       case .notARepo: notice("Not a Git repository")
       case .emptyRepo: notice("No commits yet")
@@ -210,27 +190,8 @@ struct CommitGraphSection: View {
     model.openGitGraph(project, cwd: cwd)
   }
 
-  /// What a menu item asks for, as the full graph does it.
   private func perform(_ action: GitGraphAction) {
     guard let project = model.newThreadTarget else { return }
-    switch action.kind {
-    case .review(let operation):
-      model.reviewGitOperation(operation, project: project.id, cwd: cwd)
-    case .goTo(let path):
-      // Keep the project's spelling of its folder (/tmp and /private/tmp are the same one).
-      let isProject = Git.canonicalPath(project.path) == Git.canonicalPath(path)
-      model.openGitGraph(project, cwd: isProject ? project.path : path)
-    case .removeWorktree(let path):
-      // A chat's own worktree is taken down by the same dialog the sidebar uses.
-      let owner = model.threads.first {
-        $0.isWorktree && Git.canonicalPath($0.effectiveWorktreePath) == Git.canonicalPath(path)
-          && model.worktreeRelease(for: $0) != nil
-      }
-      if let owner {
-        model.worktreeRemovalRequest = owner.id
-      } else {
-        model.reviewGitOperation(.removeWorktree(path: path), project: project.id, cwd: cwd)
-      }
-    }
+    model.performGitGraphAction(action, project: project, cwd: cwd)
   }
 }

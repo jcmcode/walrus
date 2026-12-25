@@ -4,36 +4,27 @@ import SwiftUI
 @preconcurrency import UserNotifications
 import WalrusCore
 
-/// The GUI's own notification state (`NotificationState`: muted threads, usage alerts already
-/// raised), saved beside `state.json`. Observable on its own so the few views that show a
-/// mute read it without observing `AppModel`.
+/// The GUI's own notification state (muted threads, usage alerts already raised), saved beside
+/// `state.json`. Observable on its own so views that show a mute don't observe `AppModel`.
 @MainActor
 @Observable
 final class NotificationPrefs {
-  /// Not observed as a whole: a view asks about one thread (`[muted:]`), so muting a thread
-  /// or saving a usage alert doesn't invalidate every sidebar row's glyph.
+  /// Not observed as a whole: views ask about one thread, so a change leaves other rows alone.
   @ObservationIgnored private(set) var state: NotificationState
   @ObservationIgnored private let store: NotificationStateStore
-  /// Bumped on every local write so an earlier write's or reload's reply never overwrites a
-  /// newer optimistic state.
+  /// Bumped on every local write, so an earlier reply never overwrites newer optimistic state.
   @ObservationIgnored private var generation = 0
-  /// Set once the launch hooks (categories, the visible-thread watcher) are installed.
   @ObservationIgnored fileprivate var hooksStarted = false
-  /// The sessions last handled as visible, so layout changes that leave the same thread in
-  /// front (a split being resized) don't mark it read or ask Notification Center again.
+  /// The sessions last handled as visible, so layout changes don't repeat the work.
   @ObservationIgnored fileprivate var visible: Set<UUID> = []
-  /// Which permission banner may still answer, per session. In memory only: banners from
-  /// an earlier run can open their thread but never answer.
+  /// Memory only: banners from an earlier run can open their thread but never answer.
   @ObservationIgnored fileprivate var tickets = BannerTickets()
-  /// For headless checks, which have no windows: treat the main window, or the subagent
-  /// viewer sheet over it, as holding the keyboard.
+  /// For headless checks, which have no windows: treat the main window or viewer sheet as key.
   @ObservationIgnored var assumesKeyWindow = false
   @ObservationIgnored var assumesViewerSheet = false
-  /// The usage samples last checked against the file (`checkUsageNotifications`), so each
-  /// new sample is checked once against what is on disk, not only against this process's copy.
+  /// So each new sample is compared once with what is on disk, not only this process's copy.
   @ObservationIgnored fileprivate var usageSamplesChecked: [UsageSnapshot] = []
-  /// After a usage write failed (the lock or the file), when to try again: the check runs
-  /// every second and would otherwise retry the failing write each time.
+  /// When to retry after a usage write failed: the check runs every second.
   @ObservationIgnored fileprivate var usageRetryAfter: Date?
 
   init(url: URL) {
@@ -41,13 +32,13 @@ final class NotificationPrefs {
     state = Snapshots.isIsolatedRun ? NotificationState() : store.load()
   }
 
-  /// Whether `id` is muted. Each reader observes only its own thread, like the unread dot.
+  /// Each reader observes only its own thread.
   subscript(muted id: UUID) -> Bool {
     access(keyPath: \Self.[muted: id])
     return state.isMuted(id)
   }
 
-  /// Publish `next`, invalidating only the threads whose mute actually flipped.
+  /// Invalidates only the threads whose mute flipped.
   private func publish(_ next: NotificationState) {
     var flipped = Array(next.muted.symmetricDifference(state.muted))
     func apply() {
@@ -57,9 +48,8 @@ final class NotificationPrefs {
     apply()
   }
 
-  /// Apply `change` optimistically in memory, then run it as a locked read-modify-write
-  /// against the latest file off the main thread so two Walrus processes don't overwrite
-  /// each other. `completion` receives the value computed against the on-disk state.
+  /// Applies `change` in memory, then as a locked read-modify-write of the latest file off the main
+  /// thread, so two Walrus processes don't overwrite each other. `completion` gets the disk result.
   func update<T: Sendable>(
     _ change: @escaping @Sendable (inout NotificationState) -> (changed: Bool, value: T),
     completion: (@MainActor (T) -> Void)? = nil, failed: (@MainActor () -> Void)? = nil
@@ -93,13 +83,13 @@ final class NotificationPrefs {
     update { state in (change(&state), ()) }
   }
 
-  /// Wait for queued writes to finish before termination.
+  /// Waits for queued writes before termination.
   func flush() {
     guard !Snapshots.isIsolatedRun else { return }
     store.flush()
   }
 
-  /// Re-read the file off the main thread to pick up changes another Walrus process saved.
+  /// Re-reads the file off the main thread for changes another Walrus process saved.
   func reload() {
     guard !Snapshots.isIsolatedRun else { return }
     let gen = generation
@@ -112,8 +102,7 @@ final class NotificationPrefs {
   }
 }
 
-/// Whether the main window holds the keyboard, as something views and menus can observe
-/// (AppKit's `isKeyWindow` is not). Kept current by `AppModel.startNotificationHooks`.
+/// Whether the main window holds the keyboard, observable (AppKit's `isKeyWindow` is not).
 @MainActor
 @Observable
 final class MainWindowFocus {
@@ -121,10 +110,8 @@ final class MainWindowFocus {
   fileprivate(set) var isKey = false
 }
 
-/// One system banner, whatever raised it.
 struct Banner {
-  /// A later banner with the same identifier replaces this one instead of stacking. Each
-  /// posting gets its own request id under it (see `BannerCenter`).
+  /// A later banner with the same identifier replaces this one (see `BannerCenter`).
   var identifier: String
   var title: String
   var body: String
@@ -135,24 +122,17 @@ struct Banner {
 }
 
 extension AppModel {
-  static func notificationStateURL(_ store: Store) -> URL {
-    store.stateURL.deletingLastPathComponent().appendingPathComponent("notification-state.json")
-  }
-
   // MARK: - Thread events
 
-  /// A session is blocked on a permission prompt. A subagent's prompt is filed under the
-  /// thread that owns it (the one in the sidebar), so it reaches the user even with the
-  /// island off; the banner's buttons still answer the subagent's own session.
+  /// A subagent's prompt is filed under its owner, so it reaches the user even with the island off;
+  /// the buttons still answer the subagent's own session.
   func notifyNeedsInput(_ info: ThreadInfo) {
     let session = existingSession(info.id)
     let prompt = session?.permission
-    // A banner for an earlier prompt can no longer answer. One for this very prompt (the
-    // notice replayed, or raised again after a stale click) keeps its ticket, so the
-    // banner already on screen still works.
+    // An earlier prompt's banner can no longer answer; this very prompt's keeps its ticket.
     notificationPrefs.tickets.sync(session: info.id, current: prompt)
-    // Hidden helpers (Ramble planner, Status) answer their own prompts; they never notify.
-    guard !info.isHidden, info.isRamblePlanner != true, info.isStatusAgent != true else { return }
+    // Hidden helpers (Ramble planner, Status) answer their own prompts.
+    guard !info.isHidden else { return }
     let target: ThreadInfo
     if info.isSubagent {
       guard let ownerID = IslandActivity.owner(of: info, in: threads), ownerID != info.id,
@@ -166,25 +146,15 @@ extension AppModel {
     let summary = NotificationText.permission(
       agent: agent, permission: prompt, subagent: info.isSubagent, device: deviceLabel(info),
       threadCWD: folder(of: target), sessionCWD: folder(of: info))
-    // Buttons only beside a banner that shows the whole command (see `PermissionSummary`),
-    // and only where an answer is sure to reach the prompt it was shown for.
-    let answerable = summary.complete && session.map(sessionSupportsBannerAnswers) == true ? prompt : nil
+    // Buttons only when the banner shows the whole command (`PermissionSummary`) and the answer is
+    // sure to reach its prompt: an older host can reuse a prompt's id for a different request.
+    let answerable = summary.complete && session?.hasUniquePromptIDs == true ? prompt : nil
     notifyThread(
       target, kind: .needsInput, body: summary.body, session: info.id, prompt: answerable,
       evenIfWatching: info.isSubagent)
   }
 
-  /// Whether Allow Once / Deny may be offered for this session's prompts. A direct session
-  /// answers the exact pending request. A hosted one sends the session host only a prompt
-  /// id. An older host uses the adapter's request id, which a reconnected adapter can reuse
-  /// for a different request, so its banners open the thread instead; a host that lists
-  /// `uniquePromptIDs` mints an id per prompt, which a stale answer can never match.
-  func sessionSupportsBannerAnswers(_ session: ThreadSession) -> Bool {
-    session.hasUniquePromptIDs
-  }
-
-  /// Forget tickets whose prompt was answered some other way or whose session is gone.
-  /// Runs with the activity refresh; nothing to do while no banner with buttons is out.
+  /// Forgets tickets whose prompt was answered some other way or whose session is gone.
   func pruneBannerTickets() {
     guard !notificationPrefs.tickets.isEmpty else { return }
     notificationPrefs.tickets.prune { existingSession($0)?.permission }
@@ -203,17 +173,10 @@ extension AppModel {
       body: NotificationText.error(agent: agentName(info.agent), device: deviceLabel(info), message: message))
   }
 
-  /// The sessions the user is looking at. With the main window holding the keyboard that
-  /// is the active pane (a thread, or a subagent docked as a pane), or the chat the active
-  /// pane belongs to when it is that chat's own terminal or browser beside it
-  /// (`WorkspaceLayout.watchedPane`). Wherever in the window the keyboard is (the sidebar,
-  /// the inspector, the markdown panel), that pane counts while it is in view: not when the
-  /// markdown panel lies over it, nor behind another zoomed pane. With the subagent
-  /// viewer sheet holding the keyboard, the subagent the sheet shows. Nothing while the Session
-  /// Board, GitHub, the branch graph or a Ramble covers the workspace, while the command
-  /// palette is open over it, or while another window (a note, Settings) or another app
-  /// is in front. This one answer decides whether an event is news (`notifyThread`) and
-  /// what `threadBecameVisible` marks read and clears.
+  /// The sessions the user is looking at: the active pane or the chat owning that terminal or
+  /// browser (`WorkspaceLayout.watchedPane`), or the subagent in the viewer sheet. None while a
+  /// board, the palette, or another window or app is in front. Decides whether an event is news
+  /// (`notifyThread`) and what `threadBecameVisible` marks read and clears.
   var watchedSessions: Set<UUID> {
     guard showingWorkspace, !showPalette else { return [] }
     if mainWindowHasKeyboard {
@@ -234,7 +197,6 @@ extension AppModel {
     return window.isKeyWindow && window.isVisible && !window.isMiniaturized
   }
 
-  /// The key window is a sheet on the main window (the subagent viewer is one).
   private var viewerSheetHasKeyboard: Bool {
     if notificationPrefs.assumesViewerSheet { return true }
     guard let key = NSApp.keyWindow, let main = mainWindow else { return false }
@@ -243,15 +205,10 @@ extension AppModel {
 
   private func isWatching(_ session: UUID) -> Bool { watchedSessions.contains(session) }
 
-  /// The one place a session counts as seen: its unread entries are marked read and its
-  /// banners leave Notification Center. Called when the active pane, the view over the
-  /// workspace, the palette or the subagent viewer changes (every route: sidebar, pane
-  /// click, project switch, keyboard), when a window takes or loses the keyboard, and when
-  /// something asks for a thread by name (`select`). `force` handles what is in view again
-  /// even if it already was: news can arrive for it while the window is not key.
+  /// The one place a session counts as seen. `force` repeats that for what was already in view:
+  /// news can arrive while the window is not key.
   func threadBecameVisible(force: Bool = false) {
-    // "Next thread needing attention" only continues its walk while the thread it landed
-    // on stays in front. (Its own terminal or browser taking the focus is not leaving it.)
+    // The walk continues only while its thread stays in front (or its own terminal or browser is).
     if let jump = attentionJump {
       let active = workspace.active
       if jump.thread != active, jump.thread != active.flatMap({ workspace.owner(of: $0) }) { attentionJump = nil }
@@ -271,8 +228,7 @@ extension AppModel {
       clearBanners(thread: id)
       return
     }
-    // A subagent's events are filed under its owner. Seeing the subagent settles its own,
-    // and only its own: the owner's entries and its other subagents' stay.
+    // A subagent's events are filed under its owner. Seeing the subagent settles only its own.
     for n in notifications.items where n.threadID == owner && n.sessionID == id && !n.read {
       markNotificationRead(n.id)
     }
@@ -290,16 +246,15 @@ extension AppModel {
     }
   }
 
-  /// `thread` is where the event is filed (title, feed entry, mute, what a click opens);
-  /// `session` is the session a permission prompt belongs to when that differs.
+  /// `thread` is where the event is filed (title, feed entry, mute, what a click opens); `session`
+  /// is the one a permission prompt belongs to when that differs.
   private func notifyThread(
     _ thread: ThreadInfo, kind: AppNotification.Kind, body: String, session: UUID? = nil,
     prompt: PermissionPrompt? = nil, evenIfWatching: Bool = false
   ) {
     refreshActivity()
     let watching = !evenIfWatching && isWatching(thread.id)
-    // The in-app feed records everything except what you're looking at right now, muted
-    // threads included: a mute silences banners, it doesn't hide what happened.
+    // The feed records everything not being looked at: a mute only silences banners.
     guard !watching else { return }
     postNotification(
       AppNotification(
@@ -318,8 +273,7 @@ extension AppModel {
     let payload = BannerPayload.thread(thread.id, session: session, prompt: prompt, ticket: ticket)
     deliverBanner(
       Banner(
-        // One banner per session: a finished turn replaces its own "needs input", and a
-        // subagent's prompt sits beside its owner's banner in the same group.
+        // One per session: a subagent's prompt sits beside its owner's banner in the group.
         identifier: Self.bannerIdentifier(thread: thread.id, session: source),
         title: thread.title, body: body, group: thread.id.uuidString, userInfo: payload.userInfo,
         category: payload.actionable ? BannerPayload.permissionCategory : nil))
@@ -327,7 +281,7 @@ extension AppModel {
 
   // MARK: - System banners
 
-  /// Post a system banner. Callers decide whether one is wanted; this only knows how.
+  /// Callers decide whether a banner is wanted.
   func deliverBanner(_ banner: Banner) {
     // UNUserNotificationCenter only works inside a .app bundle (not `swift run`).
     guard !Snapshots.isIsolatedRun, Bundle.main.bundleIdentifier != nil else { return }
@@ -345,19 +299,15 @@ extension AppModel {
     session == thread ? "thread.\(thread.uuidString)" : "thread.\(thread.uuidString).\(session.uuidString)"
   }
 
-  /// Take a thread's banners out of Notification Center: it has been opened (or muted), so
-  /// they have nothing left to say. Matches on the group, which also covers its subagents'
-  /// prompts, and stops any banner for it that is still on its way. With `session`, only
-  /// the banner one of its subagents raised (that subagent was seen, the thread was not).
+  /// Matches on the group, which covers subagents' prompts, and stops any banner still on its way.
+  /// With `session`, only the banner that subagent raised.
   func clearBanners(thread: UUID, session: UUID? = nil) {
     guard !Snapshots.isIsolatedRun, Bundle.main.bundleIdentifier != nil else { return }
     BannerCenter.clear(
       group: thread.uuidString, identifier: session.map { Self.bannerIdentifier(thread: thread, session: $0) })
   }
 
-  /// Install the launch-time pieces: watching which thread is in front (in every real
-  /// run, bundled or not: it is what marks threads read), and for a bundle the Allow /
-  /// Deny banner category.
+  /// The watcher runs unbundled too: it marks threads read. The banner category needs a bundle.
   func startNotificationHooks() {
     guard !Snapshots.isIsolatedRun, !notificationPrefs.hooksStarted else { return }
     notificationPrefs.hooksStarted = true
@@ -366,8 +316,7 @@ extension AppModel {
         MainActor.assumeIsolated { self?.mainWindowKeyChanged() }
       }
     }
-    // Another Walrus process sharing this store (e.g. installed + dev build) may have
-    // updated mutes or usage alerts while this window was in the background.
+    // Another Walrus process sharing this store may have changed mutes or usage alerts.
     NotificationCenter.default.addObserver(
       forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
     ) { [weak self] _ in
@@ -391,9 +340,8 @@ extension AppModel {
     ])
   }
 
-  /// Some window took or lost the keyboard. The main window taking it is the user looking
-  /// at its thread again; the subagent viewer's sheet taking it is them looking at that
-  /// subagent. App activation alone is neither: a note or terminal window may be in front.
+  /// The main window taking the keyboard is the user looking at its thread; the viewer's sheet, at
+  /// that subagent. App activation alone is neither: a note or terminal window may be in front.
   private func mainWindowKeyChanged() {
     let key = mainWindowHasKeyboard
     let gained = key && !MainWindowFocus.shared.isKey
@@ -417,8 +365,7 @@ extension AppModel {
     }
   }
 
-  /// A saved notification can outlive its source session. Only show the child
-  /// if it still belongs to the chat this entry was filed under.
+  /// A saved notification can outlive its session: show it only if it still belongs to this chat.
   func openNotification(thread: UUID, session: UUID?) {
     guard isAvailable(thread) else { showMainWindow(); return }
     SubagentNavigator.shared.close()
@@ -430,8 +377,7 @@ extension AppModel {
     }
   }
 
-  /// A click on a banner or one of its buttons. `completion` runs once the click has been
-  /// dealt with: for an answer, when the session has taken it or handed it back.
+  /// `completion` runs once the session has taken the answer or handed it back.
   func handleBanner(action: String?, userInfo: [AnyHashable: Any], completion: @escaping @MainActor () -> Void = {}) {
     switch BannerPayload.response(action: action, userInfo: userInfo) {
     case .open(let id, let session):
@@ -454,11 +400,9 @@ extension AppModel {
     session sessionID: UUID, thread threadID: UUID, ticket: String, optionID: String,
     completion: @escaping @MainActor () -> Void
   ) {
-    // Never for hidden helpers, even if a banner for one somehow existed: their prompts are
-    // answered by the read-only policy, not by the user.
-    guard let info = threadInfo(for: sessionID), !info.isHidden, info.isRamblePlanner != true,
-      info.isStatusAgent != true, let session = existingSession(sessionID),
-      sessionSupportsBannerAnswers(session),
+    // Never for hidden helpers: the read-only policy answers their prompts, not the user.
+    guard let info = threadInfo(for: sessionID), !info.isHidden, let session = existingSession(sessionID),
+      session.hasUniquePromptIDs,
       // The banner must be filed where this session's banners are: under itself or its owner.
       threadID == sessionID || IslandActivity.owner(of: info, in: threads) == threadID
     else { return completion() }
@@ -468,10 +412,8 @@ extension AppModel {
         session: sessionID, ticket: ticket, optionID: optionID, current: current),
       let current
     else {
-      // Not the live banner for the prompt pending now (an earlier prompt's banner, one
-      // from before a reconnect or relaunch). It answers nothing, and it leaves the live
-      // banner alone. Only if nothing out there can answer what is waiting is a banner
-      // raised for it.
+      // Not the live banner for the pending prompt: it answers nothing and leaves the live one
+      // alone. A new banner is raised only if none out there can answer what is waiting.
       if let current, !notificationPrefs.tickets.isLive(session: sessionID, prompt: current) {
         notifyNeedsInput(info)
       }
@@ -487,17 +429,15 @@ extension AppModel {
     settleBannerAnswer(session, prompt: current, thread: threadID, done: done)
   }
 
-  /// Settle the feed's "needs input" entry by what became of the answer, not by its having
-  /// been sent. Taken: the session moved on (to work, or to its next prompt). Handed back:
-  /// the same prompt is pending again, so a banner is raised for it again. A hidden prompt
-  /// on a session still marked as needing input, or in error, is neither yet: that is what
-  /// an answer on its way to the session host looks like, and also one that is failing.
+  /// Settles the feed's "needs input" entry by what became of the answer, not by its having been
+  /// sent. Taken: the session moved on. Handed back: the same prompt is pending, so its banner is
+  /// raised again. A hidden prompt on a session still marked as needing input, or in error, is
+  /// neither yet: the answer may be on its way to the host, or failing.
   private func settleBannerAnswer(
     _ session: ThreadSession, prompt: PermissionPrompt, thread threadID: UUID, done: BannerCompletion
   ) {
     if session.permission == prompt {
-      // The banner is gone (its button was pressed) and its ticket used; the entry was
-      // never marked read.
+      // The banner is gone and its ticket used; the entry was never marked read.
       notifyNeedsInput(session.thread)
     } else if session.permission == nil, session.status == .needsInput || session.status == .error {
       withObservationTracking {
@@ -511,8 +451,7 @@ extension AppModel {
       }
       return
     } else if session.permission == nil {
-      // Each session has its own entry under the thread, so another subagent still
-      // waiting keeps its own unread.
+      // Each session has its own entry, so another waiting subagent keeps its unread.
       markNeedsInputRead(thread: threadID, session: session.thread.id)
     }
     refreshActivity()
@@ -529,18 +468,15 @@ extension AppModel {
 
   // MARK: - Usage and GitHub
 
-  /// Raise an alert when a usage window first crosses 90% (re-arms below 75%, or once the
-  /// window has reset). The state is saved, so a relaunch does not repeat it.
+  /// Fires when a window first crosses 90%; re-arms below 75% or on reset. Saved across launches.
   func checkUsageNotifications() {
     guard config.notifyUsage else { return }
     let snapshots = usageMonitor.snapshots
     guard !snapshots.isEmpty else { return }
     let now = Date()
     if let retry = notificationPrefs.usageRetryAfter, now < retry { return }
-    // Runs on every activity tick: skip disk I/O unless the samples are new or would change
-    // our usage state. A new sample goes to the file even when this process's copy says
-    // nothing changes: another Walrus process may have latched the window since, and the
-    // sample may be what re-arms it there.
+    // Runs on every activity tick: skip disk I/O unless the samples are new or change our state. A
+    // new sample always goes to the file: another Walrus process may have latched the window.
     let fresh = snapshots != notificationPrefs.usageSamplesChecked
     var probe = notificationPrefs.state.usage
     _ = probe.check(snapshots, now: now)
@@ -565,7 +501,7 @@ extension AppModel {
             identifier: "usage.\(alert.agent).\(alert.label)", title: n.title, body: n.body, group: "usage"))
       }
     } failed: { [weak self] in
-      // Try this sample again, but not before a minute is up.
+      // Try this sample again after a minute.
       guard let prefs = self?.notificationPrefs else { return }
       prefs.usageSamplesChecked = []
       prefs.usageRetryAfter = Date().addingTimeInterval(60)
@@ -579,7 +515,7 @@ extension AppModel {
     guard bannersEnabled(for: change.kind) else { return }
     deliverBanner(
       Banner(
-        // One banner per pull request and kind: a CI flip replaces the earlier CI banner.
+        // A CI flip replaces the earlier CI banner.
         identifier: "github.\(change.kind.rawValue).\(change.url)", title: change.title, body: body,
         group: "github", userInfo: BannerPayload.link(change.url)))
   }
@@ -594,23 +530,17 @@ extension AppModel {
   }
 }
 
-/// The UserNotifications calls, one at a time per group (a thread's banners, "usage",
-/// "github"). Posting waits on Notification Center (settings, perhaps the permission
-/// dialog), so without an order a clear could run between a post's last check and its
-/// add and find nothing to remove, or remove a newer banner than the one it was for. Each
-/// group runs its posts and clears strictly in the order they were asked for, a post
-/// finishing its add before the next step starts. Every posting has its own request id,
-/// so removing an older one can never take a newer one with it.
+/// The UserNotifications calls, one at a time per group and in order: a clear could otherwise run
+/// between a post's last check and its add. Every posting has its own request id, so removing an
+/// older one never takes a newer one with it.
 @MainActor
 private enum BannerCenter {
-  /// A post asked for before a clear is not worth showing at all (`BannerGenerations`).
+  /// A post asked for before a clear is not shown (`BannerGenerations`).
   private nonisolated static let generations = BannerGenerations()
   private static var tails: [String: (id: Int, task: Task<Void, Never>)] = [:]
-  /// Request ids posted this run: group → banner identifier → ids. Clearing removes these
-  /// as well as what Notification Center lists, which can lag behind an add.
+  /// group → banner identifier → request ids. Notification Center's own list can lag behind an add.
   private static var posted: [String: [String: Set<String>]] = [:]
-  /// Banner identifiers already posted this run. The first posting of one also removes what
-  /// Notification Center still shows for it from an earlier run, which `posted` doesn't know.
+  /// The first posting also removes what an earlier run left showing, which `posted` doesn't know.
   private static var reconciled: Set<String> = []
   private static var sequence = 0
 
@@ -636,17 +566,15 @@ private enum BannerCenter {
         generations.isCurrent(asked.group, for: group) && generations.isCurrent(asked.banner, for: identifier)
       }
       guard wanted(), await authorized(center), wanted() else { return }
-      // Replace this banner's earlier posting, as one shared request id used to.
       var earlier = posted[group]?[identifier] ?? []
       if reconciled.insert(identifier).inserted {
-        // The first posting this run: one from an earlier run may still be showing.
+        // One from an earlier run may still be showing.
         for delivered in await center.deliveredNotifications()
         where delivered.request.content.threadIdentifier == group
           && BannerRequestID.belongs(delivered.request.identifier, to: identifier) {
           earlier.insert(delivered.request.identifier)
         }
-        // Cleared while Notification Center answered: this post is no longer wanted (the
-        // clear, queued behind it, removes what was delivered).
+        // Cleared while Notification Center answered. The queued clear removes what was delivered.
         guard wanted() else { return }
       }
       remove(earlier, from: center)
@@ -655,7 +583,7 @@ private enum BannerCenter {
     }
   }
 
-  /// Clear a group, or with `identifier` one banner in it.
+  /// Clears a group, or with `identifier` one banner in it.
   static func clear(group: String, identifier: String? = nil) {
     generations.invalidate(identifier ?? group)
     enqueue(group) {
@@ -668,7 +596,7 @@ private enum BannerCenter {
         ids = Set((posted[group] ?? [:]).values.joined())
         posted[group] = nil
       }
-      // Also banners from an earlier run, which only Notification Center knows about.
+      // Banners from an earlier run are known only to Notification Center.
       for delivered in await center.deliveredNotifications()
       where delivered.request.content.threadIdentifier == group {
         let id = delivered.request.identifier
@@ -693,8 +621,7 @@ private enum BannerCenter {
   }
 }
 
-/// A banner response's completion handler, called once: when the answer settles, or after
-/// a few seconds if it has not.
+/// Called once: when the answer settles, or after a few seconds.
 @MainActor
 private final class BannerCompletion {
   private var completion: (@MainActor () -> Void)?
@@ -708,7 +635,6 @@ private final class BannerCompletion {
 
 // MARK: - Views
 
-/// "Mute Notifications" / "Unmute Notifications" for a thread's context menu.
 struct ThreadMuteMenuItem: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
@@ -721,8 +647,7 @@ struct ThreadMuteMenuItem: View {
   }
 }
 
-/// A small bell-slash on a muted thread's sidebar row. Reads only its own thread's mute, so
-/// rows are not tied to anything else in the model, nor to each other's mutes.
+/// Reads only its own thread's mute, so rows aren't tied to each other's.
 struct ThreadMutedGlyph: View {
   @Environment(AppModel.self) private var model
   let thread: UUID
@@ -739,7 +664,6 @@ struct ThreadMutedGlyph: View {
   }
 }
 
-/// The per-event switches under the master notifications toggle in Settings.
 struct NotificationEventToggles: View {
   @Environment(AppModel.self) private var model
 

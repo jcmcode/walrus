@@ -6,9 +6,7 @@ import WalrusCore
 @MainActor
 enum SourceControlSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
-    let tmp = FileManager.default.temporaryDirectory
-      .appendingPathComponent("walrus-scm-\(UUID().uuidString)").resolvingSymlinksInPath()
-    defer { try? FileManager.default.removeItem(at: tmp) }
+    let tmp = Snapshots.tempDirectory("scm")
     let repo = tmp.appendingPathComponent("demo").path
     let plain = tmp.appendingPathComponent("plain").path
     func write(_ name: String, _ text: String) {
@@ -34,12 +32,9 @@ enum SourceControlSnapshots: SnapshotArea {
     func shot(_ name: String, _ cwd: String, width: CGFloat, message: String = "") {
       let changes = model.changes(in: cwd)
       changes.isStaticPreview = true
-      var done = false
-      Task {
-        await changes.refresh(force: true)
-        done = true
+      if Snapshots.result(upTo: 15, step: 0.02, of: { await changes.refresh(force: true) }) == nil {
+        Snapshots.fail("source control: no status")
       }
-      if !Snapshots.wait(upTo: 15, step: 0.02, until: { done }) { Snapshots.fail("source control: no status") }
       changes.commitMessage = message
       let monitor = ChromeGitMonitor()
       monitor.preview(

@@ -1,5 +1,3 @@
-import Foundation
-
 /// Which display hosts the Dynamic Island when more than one screen is attached.
 public enum IslandDisplayMode: String, Codable, Hashable, Sendable, CaseIterable {
   /// Prefer the built-in display's camera notch when present; otherwise use the primary display.

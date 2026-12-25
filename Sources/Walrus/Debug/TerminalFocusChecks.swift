@@ -18,19 +18,16 @@ import WalrusCore
 enum TerminalFocusChecks {
   static func run() {
     setvbuf(stdout, nil, _IOLBF, 0)  // each step shows even if a later one hangs
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-terminal-focus-" + UUID().uuidString)
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let dir = Snapshots.tempDirectory("terminal-focus")
     let model = Snapshots.scratchModel(in: dir)
     let project = Project(name: "Focus check", path: "/tmp")
     let chat = ThreadInfo(projectID: project.id, agent: "codex", title: "Focus check", cwd: "/tmp")
-    model.projects = [project]
-    model.threads = [chat]
+    model.stage([project], [chat])
     _ = model.session(for: chat, cachedItems: Array(DemoData.items.prefix(3)))
-    model.selection = chat.id
 
-    let window = LayoutSoakSnapshots.soakWindow(size: NSSize(width: 1200, height: 800), styleMask: [.titled, .resizable])
-    window.contentView = NSHostingView(rootView: RootView().environment(model))
-    window.orderFrontRegardless()
+    let window = LayoutSoakSnapshots.soak(
+      NSHostingView(rootView: RootView().environment(model)), size: NSSize(width: 1200, height: 800),
+      styleMask: [.titled, .resizable])
     Snapshots.spin(1)
 
     model.openTerminal(beside: chat)  // ⌘T: the chat's own, so the panel stays the chat's in it
@@ -58,7 +55,6 @@ enum TerminalFocusChecks {
         Tmux.kill(name)
       }
       ScratchStore.shared.remove(side)
-      try? FileManager.default.removeItem(at: dir)
     }
     func fail(_ message: String) -> Never {
       cleanUp()
@@ -68,13 +64,8 @@ enum TerminalFocusChecks {
     /// Not `attachedPlatformView`: that weak link can be empty after an earlier area in the
     /// same run mounted terminals of its own, while the view on screen still works.
     func view(_ name: String) -> NSView? {
-      guard let state = cache.states[name], let root = window.contentView else { return nil }
-      func find(_ v: NSView) -> NSView? {
-        if let t = v as? TerminalView, t.delegate as AnyObject? === state { return t }
-        for s in v.subviews { if let f = find(s) { return f } }
-        return nil
-      }
-      return find(root)
+      guard let state = cache.states[name] else { return nil }
+      return window.contentView?.descendants(of: TerminalView.self).first { $0.delegate as AnyObject? === state }
     }
     let ready = Snapshots.wait(upTo: 20, step: 0.05) {
       [sideName, panelName].allSatisfy { view($0)?.window === window && Tmux.hasSession($0) }
@@ -85,14 +76,7 @@ enum TerminalFocusChecks {
     }
     Snapshots.spin(1.5)  // the shells print their prompts
 
-    func composer() -> NSView? {
-      func find(_ v: NSView) -> NSView? {
-        if v is ComposerNSTextView { return v }
-        for s in v.subviews { if let f = find(s) { return f } }
-        return nil
-      }
-      return window.contentView.flatMap(find)
-    }
+    func composer() -> NSView? { window.contentView?.firstDescendant(of: ComposerNSTextView.self) }
     /// The middle of a view, or `dy` points above its top edge (a pane's bar), in the window.
     func point(_ v: NSView?, aboveTop dy: CGFloat? = nil) -> NSPoint {
       guard let v else { fail("terminal focus: view missing") }
@@ -106,6 +90,12 @@ enum TerminalFocusChecks {
           NSApp.sendEvent(e)
         }
       }
+    }
+    /// `pump`s until `done` holds or `timeout` has passed, and returns whether it holds.
+    @discardableResult func pumpUntil(_ timeout: TimeInterval, step: TimeInterval = 0.1, _ done: () -> Bool) -> Bool {
+      let end = Date().addingTimeInterval(timeout)
+      while !done(), Date() < end { pump(step) }
+      return done()
     }
     func click(_ p: NSPoint, drag: Bool = false) {
       var steps: [(NSEvent.EventType, NSPoint)] = [(.leftMouseDown, p)]
@@ -148,15 +138,16 @@ enum TerminalFocusChecks {
     }
 
     var failures = 0
-    func expect(_ ok: Bool, _ label: String, _ detail: @autoclosure () -> String = "") {
+    func line(_ ok: Bool, _ text: String) {
       if !ok { failures += 1 }
-      print("\(ok ? "PASS" : "FAIL") \(label)\(ok ? "" : ": \(detail())")")
+      print("\(ok ? "PASS" : "FAIL") \(text)")
+    }
+    func expect(_ ok: Bool, _ label: String, _ detail: @autoclosure () -> String = "") {
+      line(ok, label + (ok ? "" : ": \(detail())"))
     }
     func check(_ label: String, keyboard: String, active: String) {
       let (k, a) = (holder(), activePane())
-      let ok = k == keyboard && a == active
-      if !ok { failures += 1 }
-      print("\(ok ? "PASS" : "FAIL") \(label): keyboard \(k) (want \(keyboard)), active pane \(a) (want \(active))")
+      line(k == keyboard && a == active, "\(label): keyboard \(k) (want \(keyboard)), active pane \(a) (want \(active))")
     }
     var token = 0
     /// Types a fresh word and checks it reached `name`'s shell and no other.
@@ -166,9 +157,8 @@ enum TerminalFocusChecks {
       type(word)
       let got = Snapshots.wait(upTo: 2, step: 0.05) { screen(name).contains(word) }
       let strays = names.filter { $0 != name && screen($0).contains(word) }
-      let ok = got && strays.isEmpty
-      if !ok { failures += 1 }
-      print("\(ok ? "PASS" : "FAIL") \(label): typing reached \(got ? "its shell" : "nothing")\(strays.isEmpty ? "" : ", and \(strays)")")
+      line(got && strays.isEmpty,
+        "\(label): typing reached \(got ? "its shell" : "nothing")\(strays.isEmpty ? "" : ", and \(strays)")")
     }
 
     /// The panel beyond one chat: ⌘J's three answers, following chats, the editor, running.
@@ -179,8 +169,7 @@ enum TerminalFocusChecks {
       }
       /// Ends when the keyboard is where it should be, so slow machines only take longer.
       func settle(_ label: String, keyboard: String, active: String) {
-        let end = Date().addingTimeInterval(8)
-        while holder() != keyboard, Date() < end { pump(0.05) }
+        pumpUntil(8, step: 0.05) { holder() == keyboard }
         pump(0.3)  // and stays there
         check(label, keyboard: keyboard, active: active)
       }
@@ -259,18 +248,12 @@ enum TerminalFocusChecks {
 
       // Running a command: here when the prompt is free, elsewhere when it isn't.
       func ran(_ word: String, in name: String) -> Bool {
-        let end = Date().addingTimeInterval(15)
-        while Date() < end {
-          // Printed by the command, not just typed: on a line of its own.
-          if screen(name).split(separator: "\n").contains(where: { $0.trimmingCharacters(in: .whitespaces) == word }) { return true }
-          pump(0.1)
-        }
-        return false
+        // Printed by the command, not just typed: on a line of its own.
+        pumpUntil(15) { screen(name).split(separator: "\n").contains { $0.trimmingCharacters(in: .whitespaces) == word } }
       }
       // A new tab gets a unique session even if earlier tabs were closed.
       func added(after count: Int) -> String {
-        let end = Date().addingTimeInterval(10)
-        while store.tabs(for: place).count <= count, Date() < end { pump(0.1) }
+        pumpUntil(10) { store.tabs(for: place).count > count }
         guard store.tabs(for: place).count == count + 1 else { fail("expected a new command tab") }
         return store.tabs(for: place)[count].sessionName
       }
@@ -296,17 +279,14 @@ enum TerminalFocusChecks {
         "\(store.tabs(for: place).map(\.title)): \(screen(second).suffix(300))")
       expect(screen(panelName).contains("half") && !screen(panelName).contains("walrus-run-2"), "which stays")
       // Until the prompt is drawn again it isn't known to be free.
-      let drawn = Date().addingTimeInterval(8)
-      while Tmux.prompt(second, in: "/tmp") != cache.emptyPrompts[second].map(Tmux.Prompt.editing), Date() < drawn { pump(0.1) }
+      pumpUntil(8) { Tmux.prompt(second, in: "/tmp") == cache.emptyPrompts[second].map(Tmux.Prompt.editing) }
       model.runInTerminal("sleep 30")
-      let slept = Date().addingTimeInterval(8)
-      while Tmux.foregroundCommand(second) != "sleep", Date() < slept { pump(0.1) }
+      pumpUntil(8) { Tmux.foregroundCommand(second) == "sleep" }
       expect(Tmux.foregroundCommand(second) == "sleep", "another command reuses the tab in front")
       model.runInTerminal("echo walrus-run-'3'", execute: false)
       let third = added(after: before + 1)
       names.append(third)
-      let typed = Date().addingTimeInterval(15)
-      while !screen(third).contains("walrus-run-'3'"), Date() < typed { pump(0.1) }
+      pumpUntil(15) { screen(third).contains("walrus-run-'3'") }
       pump(0.5)
       expect(screen(third).contains("walrus-run-'3'") && !screen(third).split(separator: "\n").contains("walrus-run-3")
         && !screen(second).contains("walrus-run"  + "-'3'"), "never into a running program, and only typed with ⌥",
@@ -317,8 +297,7 @@ enum TerminalFocusChecks {
       model.chooseCheckout(dir.path)
       let folder = Tmux.folderSessionName(dir.path)
       extra.append(folder)
-      let opened = Date().addingTimeInterval(10)
-      while !Tmux.hasSession(folder), Date() < opened { pump(0.1) }
+      pumpUntil(10) { Tmux.hasSession(folder) }
       expect(Tmux.folderSessions(in: dir.path) == [folder], "a folder's own shell", "\(String(describing: model.terminalPlace))")
       // Two chats in the picked checkout: which was active last changes as they work, and must
       // not swap the terminals under the user.
@@ -359,8 +338,7 @@ enum TerminalFocusChecks {
       model.newTerminalTab()
       let quoted = store.activeTab(for: place).sessionName
       names.append(quoted)
-      let learned = Date().addingTimeInterval(20)
-      while cache.emptyPrompts[quoted] == nil || holder() != quoted, Date() < learned { pump(0.1) }
+      pumpUntil(20) { cache.emptyPrompts[quoted] != nil && holder() == quoted }
       type("echo 'open")
       let count = store.tabs(for: place).count
       model.runInTerminal("echo walrus-run-'5'")
@@ -390,8 +368,7 @@ enum TerminalFocusChecks {
       settle("one chat's panel", keyboard: fresh, active: "chat")
       model.selection = late.id
       model.openTerminalPanel()
-      let started = Date().addingTimeInterval(10)
-      while view(model.terminalSessionName(late)).map({ window.firstResponder !== $0 }) ?? true, Date() < started { pump(0.1) }
+      pumpUntil(10) { view(model.terminalSessionName(late)).map { window.firstResponder === $0 } == true }
       pump(0.3)
       expect(view(model.terminalSessionName(late)).map { window.firstResponder === $0 } == true,
         "a terminal asked for before its shell exists gets the keyboard", holder())
@@ -424,8 +401,7 @@ enum TerminalFocusChecks {
       pump(0.8)
       expect(window.firstResponder is ComposerNSTextView, "a new chat has the keyboard", holder())
       model.toggleTerminalPanel()
-      let taken = Date().addingTimeInterval(8)
-      while !TerminalPanelMarker.hasKeyboard, Date() < taken { pump(0.05) }
+      pumpUntil(8, step: 0.05) { TerminalPanelMarker.hasKeyboard }
       expect(TerminalPanelMarker.hasKeyboard, "⌘J from it")
       model.toggleTerminalPanel()
       pump(0.8)
@@ -479,8 +455,7 @@ enum TerminalFocusChecks {
     let tabReady = Snapshots.wait(upTo: 10, step: 0.05) {
       view(added.sessionName)?.window === window && Tmux.hasSession(added.sessionName) && holder() == added.sessionName
     }
-    if !tabReady { failures += 1 }
-    print("\(tabReady ? "PASS" : "FAIL") new panel tab takes the keyboard: keyboard \(holder())")
+    line(tabReady, "new panel tab takes the keyboard: keyboard \(holder())")
     Snapshots.spin(1)
     typeInto(added.sessionName, "type in new panel tab")
 

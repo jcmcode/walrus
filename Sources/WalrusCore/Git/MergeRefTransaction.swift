@@ -1,8 +1,8 @@
 import Foundation
 
-/// A prepared update-ref transaction keeps Git's own ref locks across the checkout write.
-/// Updating through HEAD locks its symbolic target as well. The caller checks that target
-/// under the lock before allowing either the checkout write or the commit.
+/// A prepared update-ref transaction keeps Git's own ref locks across the checkout write. Updating
+/// through HEAD also locks its symbolic target, which the caller checks under the lock before the
+/// checkout write or the commit.
 final class MergeRefTransaction {
   private let process = Process()
   private let input = Pipe()
@@ -12,7 +12,7 @@ final class MergeRefTransaction {
   private var closed = false
 
   init(repo: String, reason: String, scratch: String) throws {
-    // A reference-transaction hook can write arbitrary stderr without blocking the protocol.
+    // A file, so a reference-transaction hook's stderr can't block the protocol.
     let log = scratch + "/ref-errors"
     let fd = open(log, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
     guard fd >= 0 else { throw GitError("Couldn't open the Git transaction log.") }
@@ -41,7 +41,7 @@ final class MergeRefTransaction {
     try exchange(["commit"], expecting: "commit: ok\n")
   }
 
-  /// EOF after an explicit start aborts an uncommitted transaction and releases its locks.
+  /// EOF aborts an uncommitted transaction and releases its locks.
   func close() {
     guard !closed else { return }
     closed = true

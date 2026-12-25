@@ -4,37 +4,26 @@ import WalrusCore
 /// Compact and expanded usage panel, including stale and empty states.
 @MainActor
 enum UsagePanelSnapshots: SnapshotArea {
-  static func render(_ r: Snapshots.Renderer) {
+  /// One reading per agent: near its limits, stale, and monthly.
+  static func samples() -> [UsageSnapshot] {
     let now = Date()
-    let snaps = [
+    /// Each gauge is its label, percent used and seconds until it resets.
+    func reading(_ agent: String, age: TimeInterval, _ gauges: [(String, Double, TimeInterval)]) -> UsageSnapshot {
       UsageSnapshot(
-        agent: "claude",
-        gauges: [
-          UsageGauge(label: "5h", percent: 42, resetsAt: now.addingTimeInterval(7200)),
-          UsageGauge(label: "7d", percent: 78, resetsAt: now.addingTimeInterval(172_800)),
-          UsageGauge(label: "7d opus", percent: 91, resetsAt: now.addingTimeInterval(172_800)),
-        ],
-        updated: now.addingTimeInterval(-90)),
-      UsageSnapshot(
-        agent: "codex",
-        gauges: [UsageGauge(label: "5h", percent: 18, resetsAt: now.addingTimeInterval(10_800))],
-        updated: now.addingTimeInterval(-240)),
-      UsageSnapshot(
-        agent: "agy",
-        gauges: [
-          UsageGauge(label: "5h gemini", percent: 12, resetsAt: now.addingTimeInterval(9000)),
-          UsageGauge(label: "7d gemini", percent: 64, resetsAt: now.addingTimeInterval(400_000)),
-        ],
-        updated: now.addingTimeInterval(-3 * 3600)),
-      UsageSnapshot(
-        agent: "cursor",
-        gauges: [
-          UsageGauge(label: "month", percent: 23, resetsAt: now.addingTimeInterval(500_000)),
-          UsageGauge(label: "month api", percent: 9, resetsAt: now.addingTimeInterval(500_000)),
-          UsageGauge(label: "month auto", percent: 31, resetsAt: now.addingTimeInterval(500_000)),
-        ],
-        updated: now.addingTimeInterval(-120)),
+        agent: agent,
+        gauges: gauges.map { UsageGauge(label: $0.0, percent: $0.1, resetsAt: now.addingTimeInterval($0.2)) },
+        updated: now.addingTimeInterval(-age))
+    }
+    return [
+      reading("claude", age: 90, [("5h", 42, 7200), ("7d", 78, 172_800), ("7d opus", 91, 172_800)]),
+      reading("codex", age: 240, [("5h", 18, 10_800)]),
+      reading("agy", age: 3 * 3600, [("5h gemini", 12, 9000), ("7d gemini", 64, 400_000)]),
+      reading("cursor", age: 120, [("month", 23, 500_000), ("month api", 9, 500_000), ("month auto", 31, 500_000)]),
     ]
+  }
+
+  static func render(_ r: Snapshots.Renderer) {
+    let snaps = samples()
     func panel(_ view: UsagePanel) -> some View {
       VStack(spacing: 0) { Hairline(); view }.background(Theme.sidebar)
     }

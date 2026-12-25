@@ -2,8 +2,8 @@ import CryptoKit
 import Foundation
 
 extension Git {
-  /// Ignored files aren't saved by recovery commits. Only compare local files during
-  /// removal, never during sidebar scans. Any uncertainty keeps a bulk candidate out.
+  /// Recovery commits don't save ignored files. Only run during removal, never in sidebar scans.
+  /// Any uncertainty keeps a bulk candidate out.
   package static func localFileWarning(_ path: String, main: String? = nil, skills: SkillStore? = nil) -> String? {
     do throws(GitError) {
       let common = try checked(g(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]))
@@ -26,10 +26,10 @@ extension Git {
     guard listing.ok, listing.stderr.isEmpty, !listing.truncated, !listing.stdout.contains("\u{fffd}") else {
       return unknown
     }
-    // Even in a wholly ignored build folder, a key or database may be irreplaceable.
+    // Even in an ignored build folder, a key or database may be irreplaceable.
     let sensitive = inventory.sensitive.filter { file in ignored.contains { file.hasPrefix($0 + "/") } }
-    // Git can still print a nested repository as "Dep/" under an excluded
-    // directory. The physical inventory verifies those repositories separately.
+    // Git can print a nested repository as "Dep/" under an excluded directory; the inventory
+    // verifies those separately.
     let names = sensitive + listing.stdout.split(separator: "\0").map(String.init).filter { name in
       !inventory.exempt.contains(name) && !(name.hasSuffix("/") && ignored.contains { name.hasPrefix($0 + "/") })
     }
@@ -51,8 +51,8 @@ extension Git {
       + local.prefix(12).joined(separator: ", ") + extra
   }
 
-  /// SwiftPM's llbuild database is disposable. A name alone is insufficient
-  /// evidence for deleting another database, even inside an ignored .build.
+  /// SwiftPM's llbuild database is disposable. A name alone isn't enough evidence to delete another
+  /// database, even inside an ignored .build.
   private static func isBuildDatabase(_ file: String) -> Bool {
     let dir = (file as NSString).deletingLastPathComponent
     var info = stat()
@@ -70,8 +70,8 @@ extension Git {
     } catch { return false }
   }
 
-  /// A default venv installs pip's CA bundle. Exempt only the exact bytes
-  /// recorded by its wheel. A locally edited certificate still needs review.
+  /// A default venv installs pip's CA bundle. Exempt only the exact bytes recorded by its wheel: an
+  /// edited certificate still needs review.
   private static func installedCertificate(_ root: String, _ file: String, budget: inout Int) -> Bool {
     let parts = file.split(separator: "/")
     guard let venv = parts.lastIndex(of: ".venv"), let site = parts.lastIndex(of: "site-packages"),
@@ -105,7 +105,7 @@ extension Git {
     } catch { return nil }
   }
 
-  /// Don't follow even an intermediate link, block on a FIFO, or read an unbounded database.
+  /// Never follows even an intermediate link, blocks on a FIFO, or reads an unbounded database.
   private static func sameLocalFile(_ lhs: String, _ rhs: String, budget: inout Int) -> Bool {
     guard let data = readLocalFile(lhs, budget: &budget) else { return false }
     var length = data.count

@@ -1,7 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// Compact open-issue / open-PR counts in a project's sidebar header; click opens the GitHub view.
 struct GitHubSidebarBadge: View {
   @Environment(AppModel.self) private var model
   let project: Project
@@ -46,7 +45,6 @@ struct GitHubSidebarBadge: View {
   }
 }
 
-/// "#12" chip on a thread row that was assigned from an issue/PR.
 struct GitHubRefChip: View {
   let ref: GitHubRef
 

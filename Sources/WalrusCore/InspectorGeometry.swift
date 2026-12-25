@@ -9,8 +9,7 @@ public enum InspectorGeometry {
   /// Room the sessions keep beside it.
   public static let minimumWorkspace: CGFloat = 320
 
-  /// `asked` held between the narrowest inspector and what leaves the sessions their room.
-  /// A window too small for both keeps the inspector at its narrowest.
+  /// Preserve session space when possible but never shrink below the inspector minimum.
   public static func clamp(_ asked: CGFloat, viewport: CGFloat) -> CGFloat {
     max(minimumWidth, min(asked.rounded(), viewport - minimumWorkspace))
   }

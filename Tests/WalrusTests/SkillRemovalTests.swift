@@ -1,8 +1,6 @@
 import Foundation
 import WalrusCore
 
-private func present(_ path: String) -> Bool { access(path, F_OK) == 0 }
-private func text(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
 private extension T {
   func eq<V: Equatable>(_ a: V, _ b: V, _ note: String, line: UInt = #line) { expect(a == b, "\(note): \(a) != \(b)", line: line) }
 }
@@ -40,12 +38,10 @@ private struct Removal {
 }
 
 private func withSkill(_ label: String, before: (SkillFixture) throws -> Void = { _ in }, _ body: (Removal) throws -> Void) throws {
-  try withDirectory(label) { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill(label) { f, _ in
     try before(f)
     Git.configureRemovalRecovery(beside: f.store.directory.appendingPathComponent("state.json"))
-    defer { Git.configureRemovalRecovery(beside: f.fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    defer { forgetRemovalRecovery() }
     let tree = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get().path
     let r = Removal(f: f, tree: tree, thread: ThreadInfo(projectID: f.project.id, agent: "test", cwd: tree, isWorktree: true))
     _ = try r.refresh()
@@ -93,8 +89,8 @@ func skillRemovalPathTests(_ t: T) throws {
         t.eq(issues.count, 1, name)
         guard let issue = issues.first else { return }
         t.eq(issue.edit != nil, edited, name)
-        t.eq(text(issue.path + "/output/result.txt"), "result", name)
-        t.eq(text(issue.path + "/SKILL.md"), edited ? skillMarkdown("demo", "Edited here") : nil, name)
+        t.eq(fileText(issue.path + "/output/result.txt"), "result", name)
+        t.eq(fileText(issue.path + "/SKILL.md"), edited ? skillMarkdown("demo", "Edited here") : nil, name)
       }
     }
   }
@@ -111,7 +107,7 @@ func skillRemovalPathTests(_ t: T) throws {
     _ = Git.cleanUpSubagentBranch(repo: r.f.repo.path, thread: child, landedIn: [], requireNote: false)
     t.expect(!present(made.worktreePath))
     let issue = try r.f.refresh([r.thread]).issues.first(where: \.output)
-    t.eq(issue.flatMap { text($0.path + "/output/child.txt") }, "from the child")
+    t.eq(issue.flatMap { fileText($0.path + "/output/child.txt") }, "from the child")
     t.eq(try r.f.fm.contentsOfDirectory(atPath: r.copies).count, 1)
   }
   // A fresh checkout is only discarded when nothing was added to it.
@@ -138,7 +134,7 @@ func skillRemovalCaseTests(_ t: T) throws {
     t.expect(!present(issue.path + "/__pycache__"))
     try r.recreate()
     t.eq(try r.refresh().issues.count, 0)
-    t.eq(text(r.tree + copy + "/output/result.txt"), "result")
+    t.eq(fileText(r.tree + copy + "/output/result.txt"), "result")
     t.expect(!present(issue.path))
   }
   try withSkill("restore-edit") { r in
@@ -146,11 +142,11 @@ func skillRemovalCaseTests(_ t: T) throws {
     t.expect(r.remove().isOK)
     try r.recreate()
     let row = try r.refresh()
-    t.eq(text(r.tree + copy + "/SKILL.md"), skillMarkdown("demo"))
+    t.eq(fileText(r.tree + copy + "/SKILL.md"), skillMarkdown("demo"))
     guard let issue = row.issues.first(where: \.output) else { return t.fail("not saved") }
     try r.f.store.resolve(issue, row: row, keep: true)
     _ = try r.refresh()
-    t.eq(text(r.tree + copy + "/SKILL.md"), skillMarkdown("demo", "Edited here"))
+    t.eq(fileText(r.tree + copy + "/SKILL.md"), skillMarkdown("demo", "Edited here"))
   }
   // Nothing to save leaves nothing behind.
   try withSkill("pristine") { r in
@@ -187,8 +183,8 @@ func skillRemovalCaseTests(_ t: T) throws {
     t.expect(r.remove().isOK)
     let issues = try r.saved()
     t.eq(issues.count, 2)
-    t.eq(issues.compactMap { text($0.path + "/output/late.txt") }, ["late"])
-    t.eq(issues.compactMap { text($0.path + "/output/first.txt") }, ["first"])
+    t.eq(issues.compactMap { fileText($0.path + "/output/late.txt") }, ["late"])
+    t.eq(issues.compactMap { fileText($0.path + "/output/first.txt") }, ["first"])
   }
   // Walrus's rule hides these paths from Git even without a receipt for them.
   try withSkill("no-receipt") { r in
@@ -198,7 +194,7 @@ func skillRemovalCaseTests(_ t: T) throws {
     state["copies"] = (state["copies"] as! [[String: Any]]).filter { $0["path"] as? String != r.tree }
     try JSONSerialization.data(withJSONObject: state).write(to: file)
     t.expect(r.remove().isOK)
-    t.eq(try r.saved().compactMap { text($0.path + "/SKILL.md") }, [skillMarkdown("demo", "Edited here")])
+    t.eq(try r.saved().compactMap { fileText($0.path + "/SKILL.md") }, [skillMarkdown("demo", "Edited here")])
   }
   try withSkill("personal") { r in
     let other = try Git.addWorktree(from: r.f.repo.path, newBranch: "other", root: "sibling").get().path
@@ -206,7 +202,7 @@ func skillRemovalCaseTests(_ t: T) throws {
     try skillWrite(URL(fileURLWithPath: other + "/.claude/skills/demo/notes.md"), "claude notes")
     t.expect(Git.removeWorktreeKeepingThreads(path: other).isOK)
     let issues = try r.saved()
-    t.eq(Set(issues.compactMap { text($0.path + "/SKILL.md") ?? text($0.path + "/notes.md") }), ["personal", "claude notes"])
+    t.eq(Set(issues.compactMap { fileText($0.path + "/SKILL.md") ?? fileText($0.path + "/notes.md") }), ["personal", "claude notes"])
   }
   // Git keeps the tracked skill. The rule still hides a file added beside it.
   try withSkill("tracked") { r in
@@ -219,7 +215,7 @@ func skillRemovalCaseTests(_ t: T) throws {
     t.expect(Git.removeWorktreeKeepingThreads(path: tree).isOK)
     let row = try r.f.store.refresh(projects: [r.f.project], threads: [r.thread])[r.f.project.id]?.first { $0.source == nil }
     let saved = row?.issues.filter(\.output) ?? []
-    t.eq(saved.compactMap { text($0.path + "/added.md") }, ["added"])
+    t.eq(saved.compactMap { fileText($0.path + "/added.md") }, ["added"])
     t.expect(saved.allSatisfy { !present($0.path + "/SKILL.md") })
   }
 }
@@ -238,8 +234,7 @@ func skillRemovalShownTests(_ t: T) throws {
       _ = try r.refresh()
       let tree = URL(fileURLWithPath: r.tree)
       try skillWrite(tree.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
-      try git(tree, "add", ".gitignore")
-      try git(tree, "commit", "-qm", "show skills")
+      try gitCommit(tree, "show skills", ".gitignore")
       t.expect(rev(r.tree, ["status", "--porcelain", "-uall"]).contains(".agents/skills/demo/SKILL.md"))
       try body(r)
     }
@@ -256,8 +251,7 @@ func skillRemovalShownTests(_ t: T) throws {
   try shown { r in
     let tree = URL(fileURLWithPath: r.tree)
     try skillWrite(tree.appendingPathComponent(".agents/skills/team/SKILL.md"), "team")
-    try git(tree, "add", ".agents/skills/team/SKILL.md")
-    try git(tree, "commit", "-qm", "team skill")
+    try gitCommit(tree, "team skill", ".agents/skills/team/SKILL.md")
     try skillWrite(tree.appendingPathComponent(".agents/skills/team/SKILL.md"), "team edit")
     try skillWrite(tree.appendingPathComponent(".agents/skills/team/more.md"), "more")
     try skillWrite(tree.appendingPathComponent(".agents/skills/mine/SKILL.md"), "mine")
@@ -268,10 +262,10 @@ func skillRemovalShownTests(_ t: T) throws {
     t.eq(files(r, branch), [".agents/skills/team/SKILL.md", ".agents/skills/team/more.md", ".agents/skills/mine/SKILL.md", ".claude/skills/mine"])
     let issues = try r.saved()
     t.eq(issues.count, 1)
-    t.eq(issues.first.flatMap { text($0.path + "/SKILL.md") }, skillMarkdown("demo", "Edited here"))
-    t.eq(issues.first.flatMap { text($0.path + "/output/result.txt") }, "result")
+    t.eq(issues.first.flatMap { fileText($0.path + "/SKILL.md") }, skillMarkdown("demo", "Edited here"))
+    t.eq(issues.first.flatMap { fileText($0.path + "/output/result.txt") }, "result")
     try r.recreate()
-    t.eq(text(r.tree + "/.agents/skills/mine/SKILL.md"), "mine")
+    t.eq(fileText(r.tree + "/.agents/skills/mine/SKILL.md"), "mine")
   }
   // The user's own skill took the copy's place. Git has it, so Skills doesn't need it too.
   try shown { r in
@@ -289,7 +283,7 @@ func skillRemovalShownTests(_ t: T) throws {
     let branch = try Git.removeWorktreeKeepingThreads(path: moved).get()
     t.eq(branch, nil)
     let row = try r.f.store.refresh(projects: [r.f.project], threads: [])[r.f.project.id]?.first { $0.source == nil }
-    t.eq(row?.issues.compactMap { text($0.path + "/output/result.txt") } ?? [], ["result"])
+    t.eq(row?.issues.compactMap { fileText($0.path + "/output/result.txt") } ?? [], ["result"])
   }
   // It can't tell whose this is.
   try shown { r in
@@ -300,7 +294,7 @@ func skillRemovalShownTests(_ t: T) throws {
     try skillWrite(URL(fileURLWithPath: r.tree + "/.agents/skills/mine/SKILL.md"), "mine")
     let outcome = r.remove()
     t.expect(message(outcome).contains(".agents/skills/mine"), message(outcome))
-    t.eq(text(r.tree + "/.agents/skills/mine/SKILL.md"), "mine")
+    t.eq(fileText(r.tree + "/.agents/skills/mine/SKILL.md"), "mine")
   }
 }
 
@@ -330,15 +324,14 @@ func skillRemovalBulkTests(_ t: T) throws {
   for (file, body) in [(".env", "SECRET=1"), (".agents/skills/mine/notes.txt", "mine")] {
     try withSkill("ignored", before: { f in
       try skillWrite(f.repo.appendingPathComponent(".gitignore"), ".env\n.agents/skills/mine\n")
-      try git(f.repo, "add", ".gitignore")
-      try git(f.repo, "commit", "-qm", "ignore")
+      try gitCommit(f.repo, "ignore", ".gitignore")
     }) { r in
       let item = try r.bulk()
       try skillWrite(URL(fileURLWithPath: r.tree + "/" + file), body)
       let reason = check(item) ?? "allowed"
       t.expect(reason.contains(file) && !reason.contains("demo"), reason)
       t.expect(!item.remove().isOK)
-      t.eq(text(r.tree + "/" + file), body)
+      t.eq(fileText(r.tree + "/" + file), body)
     }
   }
   // Remove All Merged never saves. "build" would otherwise pass as disposable output.
@@ -348,7 +341,7 @@ func skillRemovalBulkTests(_ t: T) throws {
       try r.output(file, "changed")
       t.expect(check(item)?.contains("demo/" + file) == true, "\(file): \(check(item) ?? "allowed")")
       t.expect(!item.remove().isOK)
-      t.eq(text(r.tree + copy + "/" + file), "changed")
+      t.eq(fileText(r.tree + copy + "/" + file), "changed")
     }
   }
 }
@@ -407,12 +400,12 @@ func skillRemovalUnsafeTests(_ t: T) throws {
     defer { Git.removalCheckpoint = nil }
     kept(r, "restored")
     Git.removalCheckpoint = nil
-    t.eq(text(r.tree + copy + "/output/late.txt"), "late")
+    t.eq(fileText(r.tree + copy + "/output/late.txt"), "late")
     // The set of files changed, so the first copy isn't a duplicate by content, but both files are live.
     t.eq(try r.saved().count, 0)
     t.eq(try r.f.fm.contentsOfDirectory(atPath: r.copies), [])
     t.expect(r.remove().isOK)
-    t.eq(try r.saved().compactMap { text($0.path + "/output/late.txt") }, ["late"])
+    t.eq(try r.saved().compactMap { fileText($0.path + "/output/late.txt") }, ["late"])
   }
 }
 
@@ -431,17 +424,7 @@ func skillRemovalCrashTests(_ t: T) throws {
       _ = try store.refresh(projects: [project], threads: [thread])
       try skillWrite(URL(fileURLWithPath: tree + copy + "/SKILL.md"), skillMarkdown("demo", "Edited here"))
       try skillWrite(URL(fileURLWithPath: tree + copy + "/output/result.txt"), "result")
-      let nonce = UUID().uuidString
-      write(repo + "/.git", "removal-test", nonce)
-      func run(_ action: String) throws -> Int32 {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-        p.arguments = ["--removal-worker", repo, nonce, action]
-        p.standardOutput = FileHandle.nullDevice
-        try p.run()
-        p.waitUntilExit()
-        return p.terminationStatus
-      }
+      func run(_ action: String) throws -> Int32 { try removalStatus(repo, action) }
       func copies() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: repo + "/.git/skill-copies")) ?? [] }
       let done = [.committed, .deleting].contains(step)
       for round in 0..<(done ? 1 : 3) {
@@ -449,7 +432,7 @@ func skillRemovalCrashTests(_ t: T) throws {
         t.eq(copies().count, 1, "\(step), round \(round)")
         t.eq(try run("recover"), 0)
         t.eq(present(tree + copy + "/output/result.txt"), !done, "\(step)")
-        if !done { t.eq(text(tree + copy + "/SKILL.md"), skillMarkdown("demo", "Edited here")) }
+        if !done { t.eq(fileText(tree + copy + "/SKILL.md"), skillMarkdown("demo", "Edited here")) }
         // Stopped before the record was written, or halfway through the copy.
         if !done, round < 2, let name = copies().first {
           let state = support.appendingPathComponent("project-skills.json")
@@ -465,13 +448,13 @@ func skillRemovalCrashTests(_ t: T) throws {
       }
       if !done { _ = try run("finished") }
       Git.configureRemovalRecovery(beside: support.appendingPathComponent("test-state"))
-      defer { Git.configureRemovalRecovery(beside: FileManager.default.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      defer { forgetRemovalRecovery() }
       _ = Git.recoverWorktreeRemovals()
       t.expect(!present(tree), "\(step)")
       let row = try store.refresh(projects: [project], threads: [thread])[project.id]?.first { $0.source == nil }
       let saved = row?.issues.filter(\.output) ?? []
       t.eq(saved.count, 1, "\(step)")
-      t.eq(saved.first.flatMap { text($0.path + "/output/result.txt") }, "result")
+      t.eq(saved.first.flatMap { fileText($0.path + "/output/result.txt") }, "result")
       t.eq(copies().count, 1, "\(step)")
     }
   }
@@ -505,19 +488,9 @@ private func withInterrupted(below: Bool = false, _ body: (_ repo: String, _ tre
     }
     _ = try refresh()
     guard present(tree + sub + copy + "/SKILL.md") else { throw GitError("The skill wasn't placed.") }
-    let nonce = UUID().uuidString
-    write(repo + "/.git", "removal-test", nonce)
     Git.configureRemovalRecovery(beside: support.appendingPathComponent("test-state"))
-    defer { Git.configureRemovalRecovery(beside: FileManager.default.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
-    try body(repo, tree, tree + sub + copy, { action in
-      let p = Process()
-      p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-      p.arguments = ["--removal-worker", repo, nonce, action]
-      p.standardOutput = FileHandle.nullDevice
-      try p.run()
-      p.waitUntilExit()
-      return p.terminationStatus
-    }, refresh, {
+    defer { forgetRemovalRecovery() }
+    try body(repo, tree, tree + sub + copy, { try removalStatus(repo, $0) }, refresh, {
       try store.beforeLaunch(thread, project: project)
       return store.warning(for: project.id)
     })
@@ -540,7 +513,7 @@ func skillInterruptedCheckoutTests(_ t: T) throws {
       let notices = Git.recoverWorktreeRemovals()
       t.expect(notices.count == 1 && notices[0].contains("are back"), "\(note): \(notices)")
       t.eq(try FileManager.default.contentsOfDirectory(atPath: repo + ".worktrees"), ["topic"], note)
-      t.eq(text(tree + "/readme"), "edited", note)
+      t.eq(fileText(tree + "/readme"), "edited", note)
       t.eq(try refresh()?.issues.map(\.message), [], note)
       t.expect(present(skill + "/SKILL.md"), note + ": the skill didn't come after recovery")
     }
@@ -576,8 +549,7 @@ func skillRemovalRaceTests(_ t: T) throws {
       if round % 2 == 1 {
         let tree = URL(fileURLWithPath: r.tree)
         try skillWrite(tree.appendingPathComponent(".gitignore"), "!.agents/**\n!.claude/**\n")
-        try git(tree, "add", ".gitignore")
-        try git(tree, "commit", "-qm", "show skills")
+        try gitCommit(tree, "show skills", ".gitignore")
       }
       try r.output("output/result.txt", "round \(round)")
       let stop = DispatchSemaphore(value: 0)
@@ -617,8 +589,8 @@ func skillRemovalRaceTests(_ t: T) throws {
       var outcome = r.remove()
       while !outcome.isOK, Date() < deadline {
         // Withdrawn by a refresh, or still where it was. Never neither.
-        let here = text(r.tree + copy + "/output/result.txt") == "round \(round)"
-        t.expect(try here || r.saved().contains { text($0.path + "/output/result.txt") == "round \(round)" }, message(outcome))
+        let here = fileText(r.tree + copy + "/output/result.txt") == "round \(round)"
+        t.expect(try here || r.saved().contains { fileText($0.path + "/output/result.txt") == "round \(round)" }, message(outcome))
         outcome = r.remove()
       }
       stop.signal()
@@ -626,7 +598,7 @@ func skillRemovalRaceTests(_ t: T) throws {
       t.expect(work.finishChanges(within: 30), "a confirmed change never finished")
       t.expect(outcome.isOK, message(outcome))
       t.expect(!present(r.tree))
-      t.expect(try r.saved().contains { text($0.path + "/output/result.txt") == "round \(round)" }, "round \(round)")
+      t.expect(try r.saved().contains { fileText($0.path + "/output/result.txt") == "round \(round)" }, "round \(round)")
     }
   }
 }
@@ -651,7 +623,7 @@ func skillRemovalReturnTests(_ t: T) throws {
       try delete(r)
       var made = try fresh(r)
       for _ in 0..<2 {
-        t.eq(try r.saved().compactMap { text($0.path + "/output/result.txt") }, ["result"])
+        t.eq(try r.saved().compactMap { fileText($0.path + "/output/result.txt") }, ["result"])
         t.expect(!present(r.tree + copy + "/output"))
         let outcome = Git.discardUnusedWorktree(made)
         t.expect(outcome.isOK, message(outcome))
@@ -663,9 +635,9 @@ func skillRemovalReturnTests(_ t: T) throws {
       _ = try r.remove().get()
       try r.recreate()
       _ = try r.refresh()
-      t.eq(text(r.tree + copy + "/output/new.txt"), "new")
+      t.eq(fileText(r.tree + copy + "/output/new.txt"), "new")
       t.expect(!present(r.tree + copy + "/output/result.txt"))
-      t.eq(try r.saved().compactMap { text($0.path + "/output/result.txt") }, ["result"])
+      t.eq(try r.saved().compactMap { fileText($0.path + "/output/result.txt") }, ["result"])
     }
   }
   // Files saved when the skill was turned off belong to that chat too.
@@ -696,7 +668,7 @@ func skillRemovalReturnTests(_ t: T) throws {
     try skillWrite(output, "v1")
     try interruptRemoval(repo, .skills)
     Git.configureRemovalRecovery(beside: support.appendingPathComponent("test-state"))
-    defer { Git.configureRemovalRecovery(beside: FileManager.default.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    defer { forgetRemovalRecovery() }
     _ = Git.recoverWorktreeRemovals()
     t.eq(try issues().count, 0)
     t.eq(try FileManager.default.contentsOfDirectory(atPath: repo + "/.git/skill-copies").filter { $0.hasPrefix("walrus-skill") }, [])
@@ -704,7 +676,7 @@ func skillRemovalReturnTests(_ t: T) throws {
     _ = try Git.removeWorktreeKeepingThreads(path: tree).get()
     _ = try Git.recreateWorktree(repo: repo, path: tree, branch: "topic").get()
     t.eq(try issues().count, 0)
-    t.eq(text(output.path), "v2")
+    t.eq(fileText(output.path), "v2")
   }
 }
 
@@ -728,11 +700,11 @@ func skillRemovalSavedListTests(_ t: T) throws {
       let outcome = r.remove()
       if damage == "entry" {
         t.expect(outcome.isOK, message(outcome))
-        t.eq(Set(try r.saved().flatMap { [text($0.path + "/output/first.txt"), text($0.path + "/output/result.txt")] }.compactMap { $0 }), ["first", "result"])
+        t.eq(Set(try r.saved().flatMap { [fileText($0.path + "/output/first.txt"), fileText($0.path + "/output/result.txt")] }.compactMap { $0 }), ["first", "result"])
         let after = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
         t.expect((after["saved"] as! [[String: Any]]).contains { $0["future"] as? Int == 7 })
       } else {
-        t.expect(!outcome.isOK && text(r.tree + copy + "/output/result.txt") == "result", message(outcome))
+        t.expect(!outcome.isOK && fileText(r.tree + copy + "/output/result.txt") == "result", message(outcome))
         t.expect(!Git.removalPending(r.tree))
       }
     }

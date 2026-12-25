@@ -53,8 +53,7 @@ package struct CodeMapOutline: Sendable {
 
   package init() {}
 
-  /// `text` is asked for the source of each file that needs arranging. Reads files, so call it
-  /// off the main thread.
+  /// Run off the main thread because text reads source files.
   package init(_ map: CodeMap, text: (String) -> String?) {
     for f in map.files.indices where map.boxed(in: f).count > CodeMapScope.mostTogether {
       var builder = Builder(map: map, marks: text(map.files[f].path).map(Self.marks) ?? [])
@@ -77,14 +76,23 @@ package struct CodeMapOutline: Sendable {
     }
   }
 
+  private static let markPrefixes = ["// MARK:", "//MARK:", "// #region", "//#region", "#pragma mark", "#region"]
+  private static let markTrim = CharacterSet(charactersIn: " -\t\r")
+
+  static func uniqueName(_ name: String, in counts: inout [String: Int]) -> String {
+    let n = counts[name, default: 0] + 1
+    counts[name] = n
+    return n == 1 ? name : "\(name) (\(n))"
+  }
+
   static func marks(_ text: String) -> [Mark] {
     var out: [Mark] = []
     for (n, raw) in text.utf8.split(separator: 10, omittingEmptySubsequences: false).enumerated() {
       // Nearly every line stops here, before it is made a string.
       guard let first = raw.first(where: { $0 != 32 && $0 != 9 }), first == 47 || first == 35, raw.count < 200 else { continue }
       var line = String(decoding: raw, as: UTF8.self).trimmingCharacters(in: .whitespaces)
-      guard let start = ["// MARK:", "//MARK:", "// #region", "//#region", "#pragma mark", "#region"].first(where: line.hasPrefix) else { continue }
-      line = line.dropFirst(start.count).trimmingCharacters(in: CharacterSet(charactersIn: " -\t\r"))
+      guard let start = markPrefixes.first(where: line.hasPrefix) else { continue }
+      line = line.dropFirst(start.count).trimmingCharacters(in: markTrim)
       if !line.isEmpty { out.append(Mark(line: n + 1, name: line)) }
     }
     return out
@@ -106,8 +114,7 @@ package struct CodeMapOutline: Sendable {
     return find(whole)
   }
 
-  /// The boxes to show for a part. One that fits on a screen shows its functions, like a small
-  /// file; a bigger one its parts.
+  /// Show symbols when they fit, otherwise show subparts.
   func boxes(in part: Part, of file: Int) -> [Content] {
     if let boxes = crowds[file]?[part.path] { return boxes }
     guard part.symbols.count > CodeMapScope.mostTogether else { return part.symbols.map { .symbol($0) } }
@@ -151,10 +158,7 @@ package struct CodeMapOutline: Sendable {
         }
       }
       var names: [String: Int] = [:]
-      func unique(_ name: String) -> String {
-        names[name, default: 0] += 1
-        return names[name]! == 1 ? name : "\(name) (\(names[name]!))"
-      }
+      func unique(_ name: String) -> String { CodeMapOutline.uniqueName(name, in: &names) }
       func content(_ item: (n: Int, inside: [Int]), _ path: [String], _ unique: (String) -> String) -> Content {
         guard !item.inside.isEmpty else { return .symbol(item.n) }
         let name = title(item.n), here = path + [unique(name)]
@@ -187,10 +191,7 @@ package struct CodeMapOutline: Sendable {
         guard !inside.isEmpty else { continue }
         let name = mark.name, here = path + [unique(name)]
         var inner: [String: Int] = [:]
-        func uniqueInside(_ name: String) -> String {
-          inner[name, default: 0] += 1
-          return inner[name]! == 1 ? name : "\(name) (\(inner[name]!))"
-        }
+        func uniqueInside(_ name: String) -> String { CodeMapOutline.uniqueName(name, in: &inner) }
         let parts = inside.map { content($0, here, uniqueInside) }
         out.append(.part(Part(kind: .section, name: name, path: here, symbols: parts.flatMap(\.symbols), contents: clustered(parts, path: here, uniqueInside))))
       }
@@ -205,8 +206,7 @@ package struct CodeMapOutline: Sendable {
       return adds.isEmpty ? s.name : "\(s.name): \(adds)"
     }
 
-    /// Too many functions with nothing to tell them apart: those that only one here uses go
-    /// in with it, and with them what only they use.
+    /// Group single-caller functions recursively with their caller.
     private func clustered(_ all: [Content], path: [String], _ unique: (String) -> String) -> [Content] {
       guard all.count > CodeMapScope.mostTogether else { return all }
       let alone = all.compactMap { if case .symbol(let n) = $0, map.symbols[n].kind == .function { n } else { nil } }
@@ -247,8 +247,7 @@ package struct CodeMapOutline: Sendable {
 }
 
 extension CodeMap {
-  /// What gets a box in a file. A property is part of its type's; there are too many, and they
-  /// connect to little.
+  /// Keep properties with their type to avoid many sparsely connected boxes.
   func boxed(in file: Int) -> [Int] {
     files[file].symbols.filter { n in
       switch symbols[n].kind {

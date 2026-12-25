@@ -132,13 +132,9 @@ enum CodeMapSnapshots: SnapshotArea {
 
   /// The whole window in a light and a glass theme and at its smallest, with a big file open.
   private static func looks(_ r: Snapshots.Renderer, cwd: String, map: CodeMap, project: Project) {
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-map-looks-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let m = Snapshots.scratchModel(in: tmp)
+    let m = Snapshots.scratchModel("map-looks")
     let chat = ThreadInfo(projectID: project.id, agent: "claude", title: "Tidy the table layout", cwd: cwd, branch: "main")
-    m.projects = [project]
-    m.threads = [chat]
-    m.selection = chat.id
+    m.stage([project], [chat])
     _ = m.session(for: chat, cachedItems: [])
     let before = m.config
     defer { m.config = before }

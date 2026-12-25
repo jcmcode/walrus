@@ -1,8 +1,7 @@
 import AppKit
 import WalrusCore
 
-/// A Git operation waiting for the user's review. One sheet, whoever asked: the branch graph,
-/// the palette or a branch label.
+/// A Git operation waiting for the user's review. One sheet, whoever asked.
 struct GitOperationRequest: Identifiable, Equatable {
   let id = UUID()
   let project: UUID
@@ -11,7 +10,7 @@ struct GitOperationRequest: Identifiable, Equatable {
   let operation: GitOperation
 }
 
-/// What the last operation did, shown over the graph until it is dismissed or replaced.
+/// Shown over the graph until dismissed or replaced.
 struct GitOperationOutcome: Identifiable {
   let id = UUID()
   let project: UUID
@@ -28,8 +27,7 @@ enum GitOperationRunResult {
   case failed(String)
 }
 
-/// Folders resolved through symlinks for the review sheet, which asks on every redraw: that
-/// reads the disk for every chat. Running an operation always resolves afresh.
+/// For the review sheet, which asks on every redraw. Running an operation resolves afresh.
 @MainActor private var resolvedFolders: [String: String] = [:]
 
 @MainActor private func remembered(_ path: String) -> String {
@@ -40,15 +38,13 @@ enum GitOperationRunResult {
 }
 
 extension AppModel {
-  /// Previews and checks share the user's Mac: only `GitOperationsLiveCheck`, in its own
-  /// throwaway repository, may change one.
+  /// An isolated run may only through `GitOperationsLiveCheck`, in its own throwaway repository.
   private var canRunGitOperations: Bool { !Snapshots.isIsolatedRun || GitOperationsLiveCheck.isRunning }
 
-  /// Opens the review sheet. `cwd` is the folder being looked at.
+  /// `cwd` is the folder being looked at.
   func reviewGitOperation(_ operation: GitOperation, project: UUID, cwd: String) {
     resolvedFolders = [:]
-    // A chat's own worktree goes with its agents, terminals and "recreate" promise, which that
-    // confirmation handles.
+    // A chat's own worktree goes with its agents and terminals: that confirmation handles it.
     if case .removeWorktree(let path) = operation {
       let root = Git.checkoutKey(path)
       let owners = threads.filter { $0.isWorktree && Git.checkoutKey($0.effectiveWorktreePath) == root }
@@ -62,7 +58,6 @@ extension AppModel {
 
   // MARK: - What the sheet asks
 
-  /// Chats whose files the plan changes.
   func gitOperationChats(_ plan: GitOperationPlan) -> [ThreadInfo] {
     gitOperationUsers(plan, resolve: remembered).filter { !$0.isHidden && !$0.archived }
   }
@@ -72,7 +67,6 @@ extension AppModel {
     gitOperationBlocker(plan, resolve: remembered)
   }
 
-  /// Unsaved editor files the run will save first.
   func gitOperationUnsaved(_ plan: GitOperationPlan) -> [String] {
     needsCleanFolder(plan) ? [] : unsavedDocuments(plan).map(\.title)
   }
@@ -109,7 +103,7 @@ extension AppModel {
   private func gitOperationUsers(
     _ plan: GitOperationPlan, resolve: (String) -> String = Git.checkoutKey
   ) -> [ThreadInfo] {
-    // A worktree of its own takes nothing from the folders that exist.
+    // A new worktree takes nothing from the folders that exist.
     if case .newWorktree = plan.operation { return [] }
     return checkoutUsers(of: affectedFolder(plan), resolve: resolve)
   }
@@ -120,8 +114,7 @@ extension AppModel {
     return plan.checkout
   }
 
-  /// `checkoutUsers`, without chats whose own worktree merely sits inside this folder: their
-  /// files belong to another checkout.
+  /// `checkoutUsers`, without chats whose own worktree merely sits inside this folder.
   private func checkoutUsers(of checkout: String, resolve: (String) -> String = Git.checkoutKey) -> [ThreadInfo] {
     let root = resolve(checkout)
     return threads.filter { thread in
@@ -152,7 +145,7 @@ extension AppModel {
       if let project = projects.first(where: { Git.path($0.path, isInside: path) }) {
         return "This folder is open as the project “\(project.name)”. Remove the project from Walrus first."
       }
-      // One of them would be left pointing at nothing.
+      // It would be left pointing at nothing.
       if let user = WorktreeRelease.firstUser(of: path, in: threads, resolve: resolve) {
         return "“\(user.title)” works in this folder. Remove its worktree from the chat’s menu, or delete the chat."
       }
@@ -168,16 +161,17 @@ extension AppModel {
   }
 
   private func unsavedDocuments(_ plan: GitOperationPlan) -> [MarkdownDocument] {
-    if case .newWorktree = plan.operation { return [] }
-    if case .removeWorktree = plan.operation { return [] }
-    return checkoutDocuments(affectedFolder(plan)).filter(\.isDirty)
+    switch plan.operation {
+    case .newWorktree, .removeWorktree: []
+    default: checkoutDocuments(affectedFolder(plan)).filter(\.isDirty)
+    }
   }
 
   // MARK: - Running
 
   func runGitOperation(_ plan: GitOperationPlan, request: GitOperationRequest) async -> GitOperationRunResult {
     guard canRunGitOperations else { return .failed("Git operations don’t run in a preview.") }
-    guard let project = projects.first(where: { $0.id == request.project }) else {
+    guard let project = project(request.project) else {
       return .failed("The project was removed from Walrus.")
     }
     let operation = plan.operation, cwd = request.cwd
@@ -210,8 +204,8 @@ extension AppModel {
 
     if case .removeWorktree(let path) = operation {
       languageServers.stop(in: path)
-      // Its own terminals, opened while no chat worked there, would keep it from going. Only
-      // those at a prompt: something running in one refuses the removal below, by name.
+      // Its own terminals, opened while no chat worked there, would block it. Only those at a
+      // prompt: something running in one refuses the removal below, by name.
       await Task.detached {
         for name in Tmux.folderSessions(in: path) where Tmux.foregroundCommand(name).map(Tmux.isShell) == true {
           Tmux.kill(name)
@@ -259,7 +253,7 @@ extension AppModel {
       default: break
       }
       gitOperationOutcome = GitOperationOutcome(project: project.id, plan: plan, result: done, reviewStarts: starts)
-      // The graph shows this over the commits, with Undo. Asked for from elsewhere, say it there.
+      // The graph shows this over the commits, with Undo. From elsewhere, say it there.
       if gitGraphProject != project.id {
         ChromeGitMonitor.shown?.show(
           done.warning ?? done.message + (done.undo == nil ? "" : " Undo is in the branch graph (⇧⌘Y)."),
@@ -270,7 +264,7 @@ extension AppModel {
     }
   }
 
-  /// Undo what `gitOperationOutcome` did. Returns why not, or nil when it worked.
+  /// Undoes what `gitOperationOutcome` did. Returns why not, or nil.
   func undoGitOperation() async -> String? {
     guard canRunGitOperations else { return "Git operations don’t run in a preview." }
     guard let outcome = gitOperationOutcome, let undo = outcome.result.undo else { return "There is nothing to undo." }
@@ -350,8 +344,7 @@ extension AppModel {
     }
   }
 
-  /// The idle chat that owns a new worktree, as `requestWorktree` makes it. Returns a warning
-  /// when the folder was made but couldn't be set up.
+  /// As `requestWorktree` makes it. Returns a warning when the folder couldn't be set up.
   private func adoptWorktree(
     _ made: (path: String, start: String?, token: FreshWorktrees.Token?), branch: String,
     request: GitOperationRequest, project: Project, agent: String, withheld: Bool
@@ -376,18 +369,13 @@ extension AppModel {
   private func folderRemoved(_ path: String) {
     projectSkills.refresh()  // shows skill files the removal saved
     TerminalTabStore.shared.forgetFolders(in: path)
-    for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: path) }) == true {
-      dock.checkout = nil
-    }
-    if let cwd = gitGraphCWD, Git.path(cwd, isInside: path) {
-      gitGraphCWD = projects.first { $0.id == gitGraphProject }?.path
-    }
+    unpinCheckouts(in: path)
+    if let cwd = gitGraphCWD, Git.path(cwd, isInside: path) { gitGraphCWD = project(gitGraphProject)?.path }
     forgetCheckouts(removed: path)
   }
 
   // MARK: - Terminal
 
-  /// Opens a new terminal in `cwd` with `command` typed and not run.
   func openTerminal(in cwd: String, typing command: String) {
     guard FileManager.default.fileExists(atPath: cwd) else {
       ChromeGitMonitor.shown?.show("That folder isn’t there anymore", isError: true)
@@ -420,7 +408,7 @@ extension AppModel {
       .sorted { $0.updated > $1.updated }
   }
 
-  /// Puts a request to resolve the plan's conflicts in the chat's composer. Never sends it.
+  /// Puts a request to resolve the conflicts in the chat's composer. Never sends it.
   func askAgentToResolve(_ plan: GitOperationPlan, thread: UUID) {
     guard let request = ConflictRequest(plan), let chat = threadInfo(for: thread) else { return }
     Task {
@@ -436,7 +424,7 @@ extension AppModel {
 
   // MARK: - Entry points
 
-  /// Sidebar › "Merge Branch into Base…". The branch and its base are read off the main thread.
+  /// The branch and its base are read off the main thread.
   func reviewMerge(of thread: ThreadInfo) {
     guard canMergeBranch(thread) else { return }
     reviewMerge(at: thread.effectiveWorktreePath, project: thread.projectID)
@@ -460,8 +448,7 @@ extension AppModel {
     }
   }
 
-  /// Palette › "New Branch…" and "New Worktree…", from the commit being worked on. The review
-  /// sheet asks for the name.
+  /// From the commit being worked on. The review sheet asks for the name.
   func reviewNewBranch(worktree: Bool) {
     guard let project = newThreadTarget, let cwd = workPlace?.cwd else { return }
     Task {
@@ -478,9 +465,6 @@ extension AppModel {
 
   private func gitNotice(_ title: String, _ detail: String) {
     guard !Snapshots.isIsolatedRun else { return }
-    let alert = NSAlert()
-    alert.messageText = title
-    alert.informativeText = detail
-    alert.run(on: mainWindow) { _ in }
+    NSAlert(title, detail).run(on: mainWindow)
   }
 }

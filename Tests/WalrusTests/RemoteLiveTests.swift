@@ -39,8 +39,7 @@ func withLocalSSHServer(_ t: T, _ body: (RemoteDevice, URL) async throws -> Void
     IdentityAgent none
     """.write(to: dir.appendingPathComponent("ssh_config"), atomically: true, encoding: .utf8)
   let ssh = dir.appendingPathComponent("ssh")
-  try "#!/bin/sh\nexec /usr/bin/ssh -F \(dir.path)/ssh_config \"$@\"\n".write(to: ssh, atomically: true, encoding: .utf8)
-  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: ssh.path)
+  try writeScript(ssh.path, "#!/bin/sh\nexec /usr/bin/ssh -F \(dir.path)/ssh_config \"$@\"\n")
 
   let server = Process()
   server.executableURL = URL(fileURLWithPath: "/usr/sbin/sshd")
@@ -88,8 +87,7 @@ func remoteGitLiveTests(_ t: T) throws {
       try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
       try git(repo, "init", "-q", "-b", "main")
       try "one\n".write(to: repo.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
-      try git(repo, "add", "a.txt")
-      try git(repo, "commit", "-q", "-m", "one")
+      try gitCommit(repo, "one", "a.txt")
       // An empty server folder becomes a copy, a task gets its own worktree there, and its
       // commit comes back.
       let copy = try RemoteGit.createCopy(of: repo.path, on: device, folder: "~/work/it's a copy").get()

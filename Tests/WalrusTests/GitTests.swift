@@ -47,6 +47,36 @@ func write(_ dir: String, _ name: String, _ text: String) {
   try? text.write(toFile: dir + "/" + name, atomically: true, encoding: .utf8)
 }
 
+/// Stages `paths`, or everything, and commits.
+func gitCommit(_ dir: String, _ message: String, _ paths: String...) throws {
+  try git(dir, ["add"] + (paths.isEmpty ? ["-A"] : ["--"] + paths))
+  try git(dir, ["commit", "-qm", message])
+}
+
+/// `gitCommit` for a suite that uses the fixed identity of `git(_:_:)`.
+func gitCommit(_ dir: URL, _ message: String, _ paths: String...) throws {
+  try git(dir, ["add"] + (paths.isEmpty ? ["-A"] : ["--"] + paths))
+  try git(dir, "commit", "-qm", message)
+}
+
+/// Writes `path` under `repo`, making its folders, and commits just that file.
+func commitFile(_ repo: String, _ path: String, _ contents: String, _ message: String) throws {
+  let folder = ((repo + "/" + path) as NSString).deletingLastPathComponent
+  try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+  write(repo, path, contents)
+  try gitCommit(repo, message, path)
+}
+
+/// Installs `.git/hooks/<name>` in `repo` as a `/bin/sh` script; nil takes it out.
+func gitHook(_ repo: String, _ name: String, _ body: String?) throws {
+  let path = repo + "/.git/hooks/" + name
+  guard let body else {
+    try? FileManager.default.removeItem(atPath: path)
+    return
+  }
+  try shellScript(path, body)
+}
+
 func gitParserTests(_ t: T) throws {
   let raw = [
     "# branch.oid abcdef1234567890", "# branch.head feat/x", "# branch.upstream origin/feat/x",
@@ -164,8 +194,7 @@ func gitRepoTests(_ t: T) throws {
   write(dir, "old.txt", "rename me\nline\nline2\nline3\n")
   write(dir, "report[1].txt", "original\n")
   write(dir, "report1.txt", "original\n")
-  sh(dir, ["add", "."])
-  sh(dir, ["commit", "-q", "-m", "init"])
+  try gitCommit(dir, "init")
   t.eq(Git.currentBranch(dir), "main")
   t.eq(Git.changedFiles(dir).count, 0)
 
@@ -422,8 +451,7 @@ private func ephemeralHiddenChangesTests(_ t: T) throws {
   let root = repo + "-wts"
   defer { for path in [repo, root] { try? FileManager.default.removeItem(atPath: path) } }
   write(repo, "tracked", "original\n")
-  try git(repo, ["add", "tracked"])
-  try git(repo, ["commit", "-qm", "base"])
+  try gitCommit(repo, "base", "tracked")
   try git(repo, ["config", "status.showUntrackedFiles", "no"])
   let head = try git(repo, ["rev-parse", "HEAD"])
 
@@ -460,8 +488,7 @@ private func nestedRepositoryRemovalTests(_ t: T) throws {
   write(repo, nested + "/readme", "outer file\n")
   write(repo, ".gitignore", "cache/\n")
   try fm.createSymbolicLink(atPath: repo + "/outside", withDestinationPath: outside)
-  try git(repo, ["add", "."])
-  try git(repo, ["commit", "-qm", "track a file inside the future nested repository"])
+  try gitCommit(repo, "track a file inside the future nested repository")
   try git(outside, ["commit", "--allow-empty", "-qm", "external repository"])
 
   let cleanups: [(String, (Git.NewWorktree) -> Result<Void, GitError>)] = [
@@ -552,8 +579,7 @@ private func newWorktreeTests(_ t: T) throws {
   let dir = makeRepo()
   defer { for p in [dir, dir + ".worktrees"] { try? FileManager.default.removeItem(atPath: p) } }
   write(dir, "tracked", "original\n")
-  try git(dir, ["add", "tracked"])
-  try git(dir, ["commit", "-qm", "main"])
+  try gitCommit(dir, "main", "tracked")
   let caller = try Git.addWorktree(repo: dir, branch: "caller", root: "sibling").get()
   try git(caller, ["switch", "--detach"])
   try git(caller, ["commit", "--allow-empty", "-qm", "detached caller commit"])
@@ -774,8 +800,7 @@ func subagentWorktreeGitTests(_ t: T) throws {
   write(mainDir, "root.txt", "main-v1\n")
   try fm.createDirectory(atPath: mainDir + "/packages/app", withIntermediateDirectories: true)
   write(mainDir, "packages/app/app.txt", "app-v1\n")
-  sh(mainDir, ["add", "."])
-  sh(mainDir, ["commit", "-q", "-m", "initial commit"])
+  try gitCommit(mainDir, "initial commit")
   let mainHead1 = Git.resolveCommit(mainDir, ref: "HEAD")!
 
   // Create a linked parent worktree on a divergent branch with its own commit and new subdir.
@@ -786,15 +811,13 @@ func subagentWorktreeGitTests(_ t: T) throws {
   write(parentWT, "parent-only.txt", "from parent commit\n")
   try fm.createDirectory(atPath: parentWT + "/packages/newsub", withIntermediateDirectories: true)
   write(parentWT, "packages/newsub/file.txt", "nested\n")
-  sh(parentWT, ["add", "."])
-  sh(parentWT, ["commit", "-q", "-m", "parent divergent commit"])
+  try gitCommit(parentWT, "parent divergent commit")
   let parentHead = Git.resolveCommit(parentWT, ref: "HEAD")!
   t.expect(parentHead != mainHead1)
 
   // Advance main so main HEAD != parent HEAD.
   write(mainDir, "main-only.txt", "only on main\n")
-  sh(mainDir, ["add", "."])
-  sh(mainDir, ["commit", "-q", "-m", "main divergent commit"])
+  try gitCommit(mainDir, "main divergent commit")
 
   // 2a. Nested spawn from linked worktree subdir gets parent's commit (not main's!) and matching subdir cwd.
   let nestedSubdir = parentWT + "/packages/newsub"
@@ -922,8 +945,7 @@ func subagentWorktreeGitTests(_ t: T) throws {
 
   // Child makes its own commit + an uncommitted edit; inspect shows ONLY child's contribution.
   write(childAll.worktreePath, "child-work.txt", "child committed\n")
-  sh(childAll.worktreePath, ["add", "child-work.txt"])
-  sh(childAll.worktreePath, ["commit", "-q", "-m", "child feature"])
+  try gitCommit(childAll.worktreePath, "child feature", "child-work.txt")
   write(childAll.worktreePath, "wip-note.txt", "uncommitted\n")
 
   guard
@@ -961,13 +983,10 @@ func subagentWorktreeGitTests(_ t: T) throws {
   let dirtyChildMerge = Git.mergeWorktreeBranch(
     intoParentCWD: parentWT, branch: childA.branch,
     childWorktreePath: childA.worktreePath, subagentID: "sub-123")
-  if case .failure(let e) = dirtyChildMerge {
+  t.failure(dirtyChildMerge, "expected dirty child refusal") { e in
     t.expect(e.message.contains("send_to_agent"), e.message)
-  } else {
-    t.fail("expected dirty child refusal")
   }
-  sh(childA.worktreePath, ["add", "child-a.txt"])
-  sh(childA.worktreePath, ["commit", "-q", "-m", "add child-a"])
+  try gitCommit(childA.worktreePath, "add child-a", "child-a.txt")
 
   // Dirty parent refuses merge.
   write(parentWT, "parent-dirty.txt", "wip\n")
@@ -1008,11 +1027,9 @@ func subagentWorktreeGitTests(_ t: T) throws {
 
   // Conflict: edit same line in parentWT and childCleanAll -> reports conflict & aborts cleanly.
   write(parentWT, "root.txt", "parent-conflict-edit\n")
-  sh(parentWT, ["add", "root.txt"])
-  sh(parentWT, ["commit", "-q", "-m", "parent edit root"])
+  try gitCommit(parentWT, "parent edit root", "root.txt")
   write(childCleanAll.worktreePath, "root.txt", "child-conflict-edit\n")
-  sh(childCleanAll.worktreePath, ["add", "root.txt"])
-  sh(childCleanAll.worktreePath, ["commit", "-q", "-m", "child edit root"])
+  try gitCommit(childCleanAll.worktreePath, "child edit root", "root.txt")
 
   if case .success(.conflict(_, _, _, let conflictedFiles, _, let aborted)) =
     Git.mergeWorktreeBranch(
@@ -1093,8 +1110,7 @@ func gitCheckoutTests(_ t: T) throws {
   let repo = makeRepo()
   defer { removeCheckout(repo) }
   write(repo, "keep me", "one")
-  try git(repo, ["add", "."])
-  try git(repo, ["commit", "-qm", "one"])
+  try gitCommit(repo, "one")
   try git(repo, ["branch", "topic"])
   try git(repo, ["remote", "add", "origin", repo])
   for name in ["topic", "other/feature", "-f"] {
@@ -1171,8 +1187,7 @@ func gitCheckoutTests(_ t: T) throws {
   let project = repo + "/project [a]"
   try FileManager.default.createDirectory(atPath: project, withIntermediateDirectories: true)
   write(project, "test", "content")
-  try git(repo, ["add", "--", "project [a]/test"])
-  try git(repo, ["commit", "-qm", "add subfolder"])
+  try gitCommit(repo, "add subfolder", "project [a]/test")
   try git(repo, ["branch", "also-here"])
   try git(repo, ["branch", "missing", "HEAD~"])
   let sub = try Git.checkouts(project)

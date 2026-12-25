@@ -2,16 +2,13 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// The app icon as the user has it set (Settings › App icon: glyph, palette,
-/// colors, glow, or the theme accent), drawn like the Dock icon. The unified chat's identity:
-/// one chat can run on any agent, so it shows Walrus where agent-specific chats show their
-/// agent's logo, and changes with the icon setting.
+/// The app icon as set in Settings › App icon, drawn like the Dock icon. It is the unified chat's
+/// identity: one chat can run on any agent, so no agent's logo fits.
 struct AppIconMark: View {
   @Environment(AppModel.self) private var model
   var size: CGFloat = 40
 
-  /// Rendered icons by settings and size. Cleared whenever the setting changes, so it holds
-  /// only the current icon at the few sizes on screen.
+  /// By size. Cleared whenever the setting changes, so it holds only the current icon.
   @MainActor private static var cache: [CGFloat: NSImage] = [:]
   @MainActor private static var cachedLook: ChatIconLook?
 
@@ -35,8 +32,7 @@ struct AppIconMark: View {
   }
 }
 
-/// The app icon setting as a unified chat draws it: the accent counts only for the palette
-/// that follows it, so changing the accent redraws nothing else.
+/// The accent counts only for the palette that follows it, so changing it redraws nothing else.
 struct ChatIconLook: Equatable {
   let settings: AppIconSettings
   let accent: String
@@ -47,9 +43,7 @@ struct ChatIconLook: Equatable {
   }
 }
 
-/// A chat's logo where the chat itself is named (sidebar row, session rail, pane header):
-/// the app icon in the unified chat, where a chat can change agents mid-conversation, and the
-/// agent's logo otherwise. Subagents and helper sessions are agent-specific either way.
+/// The app icon for a unified chat, else the agent's logo (always for subagents and helpers).
 struct ChatLogo: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
@@ -57,8 +51,7 @@ struct ChatLogo: View {
 
   var body: some View {
     if model.isUnified(thread) {
-      // The icon's rounded square sits inside 896/1024 of its canvas; scale it up a touch so
-      // it reads as large as the agent marks beside it.
+      // The icon fills only 896/1024 of its canvas: scale it up to match the agent marks.
       AppIconMark(size: size * 1.15).frame(width: size, height: size)
     } else {
       AgentLogo(agent: thread.agent, size: size)
@@ -66,24 +59,20 @@ struct ChatLogo: View {
   }
 }
 
-/// One menu for the harness and the model together. Each agent is a section, so every model
-/// reads with the agent that runs it; the label shows both, agent logo first.
+/// One menu for the agent and the model together, a section per agent; the label shows both.
 struct UnifiedModelPicker: View {
   let groups: [UnifiedModelCatalog.Group]
   let agent: String
   let agentName: String
   let model: String?
-  /// In a running thread, picking another agent's model continues this chat on that agent.
-  /// Non-nil while that can't happen right now: those models are disabled and this says why.
+  /// Non-nil disables other agents' models in a running thread, and says why.
   var otherAgentsBlocked: String? = nil
-  /// Narrow rows keep the logo and the model; the agent's name is in the help and the menu.
+  /// Narrow rows leave the agent's name to the help and the menu.
   var showsAgentName = true
-  /// Before a thread starts, offer a "Default model" (nil) item so the user can return to
-  /// the agent default after picking a model. Ignored for an agent that already advertises
-  /// a model whose id is "default" (or has no models).
+  /// Before a thread starts, offer a "Default model" (nil) item to return to after picking a model.
+  /// Ignored for an agent that advertises a model whose id is "default" (or has no models).
   var showsDefaultChoice = false
-  /// The model "Default model" stands for, when known: effort and settings shown beside the
-  /// menu are that model's.
+  /// The model "Default model" stands for, when known: effort and settings shown are that model's.
   var defaultModel: String? = nil
   /// Room for it in the label; otherwise it is only in the help.
   var showsDefaultModel = false
@@ -107,12 +96,9 @@ struct UnifiedModelPicker: View {
           ForEach(Array(group.entries.enumerated()), id: \.element.id) { idx, entry in
             Button { onPick(entry) } label: {
               // An advertised "default" model serves as the default choice too.
-              if UnifiedModelCatalog.isSelected(entry, agent: agent, model: model) {
-                Label { Text(entry.name); Text(entry.agentName) } icon: { Image(systemName: "checkmark") }
-              } else {
-                Text(entry.name)
-                Text(entry.agentName)
-              }
+              CheckMenuLabel(
+                entry.name, checked: UnifiedModelCatalog.isSelected(entry, agent: agent, model: model),
+                detail: entry.agentName)
             }
             .disabled(other && otherAgentsBlocked != nil)
             if showsDefaultChoice && idx == 0 && entry.model == nil && group.entries.count > 1 {
@@ -211,7 +197,6 @@ struct UnifiedQuietMenu<Content: View>: View {
   }
 }
 
-/// The round "+" that adds files and images to a unified composer.
 struct UnifiedAttachButton: View {
   let onAttach: ([Attachment]) -> Void
   @Environment(\.isEnabled) private var isEnabled
@@ -232,7 +217,7 @@ struct UnifiedAttachButton: View {
           await MainActor.run { onAttach(made) }
         }
       }
-      // Present non-modally so the main thread stays responsive (e.g. animations and background updates).
+      // Non-modal, so the main thread stays responsive.
       if let window = NSApp.keyWindow {
         panel.beginSheetModal(for: window, completionHandler: finish)
       } else {
@@ -254,7 +239,6 @@ struct UnifiedAttachButton: View {
   }
 }
 
-/// The round send button of a unified composer.
 struct UnifiedSendButton: View {
   let enabled: Bool
   let working: Bool
@@ -280,15 +264,13 @@ struct UnifiedSendButton: View {
   }
 }
 
-/// The unified chat's new chat: a centered composer under the Walrus mark, with the agent and
-/// model picked in the chat itself and the project and checkout underneath. No thread exists
-/// until the first message is sent (`AppModel.startNewChat`).
+/// No thread exists until the first message is sent (`AppModel.startNewChat`).
 struct NewChatView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.workspaceCovered) private var covered
   @Environment(\.openSettings) private var openSettings
   let project: Project
-  /// Snapshots pass offers and a starting draft directly.
+  /// For snapshots.
   var previewOffers: [AgentOffer]?
   var previewText: String?
   var previewAgent: String?
@@ -300,41 +282,41 @@ struct NewChatView: View {
   @State private var editorHeight: CGFloat = 18
   @State private var dropTargeted = false
   @State private var selectedAgent: String?
-  /// Picks are kept per agent, so trying another agent doesn't lose this one's choices.
+  /// Kept per agent, so trying another agent doesn't lose this one's choices.
   @State private var launches: [String: ThreadLaunchOptions] = [:]
-  /// The checkout picked in this chat; nil follows Settings (`unifiedWorktreeByDefault`).
+  /// Nil follows Settings (`unifiedWorktreeByDefault`).
   @State private var newWorktree: Bool?
-  /// Whether the project is a git repository (nil until checked). A worktree needs one.
+  /// Nil until checked. A worktree needs a git repository.
   @State private var isRepository: Bool?
-  /// Snapshots say whether the project is a repository instead of asking git.
+  /// For snapshots, instead of asking git.
   var previewIsRepository: Bool?
   /// Never for a project on a device: its Git is there.
   private var wantsWorktree: Bool { !project.isRemote && target == nil && (newWorktree ?? model.config.unifiedWorktreeByDefault) }
   /// The copy this chat will run on, when it isn't on this Mac.
   @State private var copyID: UUID?
-  private var target: DeviceCopy? { model.copies(of: project).first { $0.id == copyID } }
+  private var target: DeviceCopy? {
+    guard let copyID else { return nil }
+    return model.copies(of: project).first { $0.id == copyID }
+  }
   /// This checkout has work a device chat wouldn't see, and whether to send it along.
   @State private var hasEdits = false
   @State private var includesEdits = false
-  /// Folders just dropped here that a device chat can't take, until a send or another drop.
+  /// Folders just dropped that a device chat can't take, until a send or another drop.
   @State private var refusedFolders: [String] = []
-  /// Snapshots start on a copy.
+  /// For snapshots.
   var previewCopy: UUID?
-  /// The checkout this chat will start in.
   private var inWorktree: Bool {
     wantsWorktree && (previewIsRepository ?? isRepository) != false
   }
   /// This view's own send, until the model has recorded it as in flight.
   @State private var sending = false
-  /// A send for this project is in flight. The model's set survives this view being
-  /// remounted (the user looked elsewhere and came back), so the controls stay disabled.
+  /// The model's set survives this view being remounted, so the controls stay disabled.
   private var working: Bool { sending || model.newChatStarting.contains(project.id) }
-  /// The last failed send's message, kept on the model so a new chat that was remounted
-  /// while the send ran (the user looked elsewhere and came back) still shows it.
+  /// Kept on the model, so a new chat remounted while the send ran still shows it.
   private var error: String? { model.newChatErrors[project.id] }
 
-  /// It will run on a device, whose agents have models and settings of their own. Until it has
-  /// started nothing is known about them, so nothing of this Mac's is offered or sent.
+  /// It will run on a device, whose agents have their own models and settings. Nothing is known of
+  /// them until it has started, so nothing of this Mac's is offered or sent.
   private var elsewhere: Bool { project.isRemote || target != nil }
   private var offers: [AgentOffer] { elsewhere ? [] : previewOffers ?? model.cachedAgentOffers }
   private var agents: [AgentSpec] {
@@ -351,15 +333,20 @@ struct NewChatView: View {
     return model.preferredAgent(for: project, on: target?.device)
   }
   private var noAgentAvailable: Bool { agents.isEmpty || agent.isEmpty }
-  private var agentName: String { agents.first { $0.id == agent }?.name ?? model.agentName(agent) }
-  private var offer: AgentOffer? { offers.first { $0.id == agent } }
+  private var agentName: String {
+    let id = agent
+    return agents.first { $0.id == id }?.name ?? model.agentName(id)
+  }
+  private var offer: AgentOffer? {
+    let id = agent
+    return offers.first { $0.id == id }
+  }
   private var launch: ThreadLaunchOptions {
     if elsewhere { return .init() }
     return (launches[agent] ?? model.rememberedLaunch(agent: agent, in: project.id) ?? .init()).normalized(for: offer)
   }
   private var hasText: Bool { !text.unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains) }
-  /// A worktree is wanted but whether the project is a git repository isn't known yet; Send
-  /// waits (briefly) rather than try a worktree in a folder that can't have one.
+  /// Not yet known to be a git repository: Send waits rather than try a worktree that can't be.
   private var awaitingRepositoryCheck: Bool {
     wantsWorktree && (previewIsRepository ?? isRepository) == nil
   }
@@ -434,16 +421,7 @@ struct NewChatView: View {
             Text(project.isRemote || target != nil ? model.noAgentMessage(in: project, on: target?.device) : "No agent is enabled or installed.")
               .font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted)
               .fixedSize(horizontal: false, vertical: true)
-            if elsewhere {
-              DevicesSettingsButton()
-            } else {
-              SettingsLink {
-                Text("Settings…")
-                  .font(Theme.ui(11.5, .medium))
-                  .foregroundStyle(Theme.accent)
-              }
-              .buttonStyle(.plain)
-            }
+            AgentSettingsButton(devices: elsewhere)
             Spacer(minLength: 0)
           }
           .padding(.horizontal, 10)
@@ -469,7 +447,7 @@ struct NewChatView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .themedSurface(.content)
-    // The whole page, like a chat: a drop needn't land on the text box.
+    // The whole page: a drop needn't land on the text box.
     .attachmentDropZone(enabled: !working, composerTargeted: dropTargeted) { drop($0) }
     .task(id: project.path) {
       guard previewIsRepository == nil, !project.isRemote else { return }
@@ -485,7 +463,7 @@ struct NewChatView: View {
       if let previewCopy { (copyID, hasEdits) = (previewCopy, true) }
       text = previewText ?? model.newChatDrafts[project.id] ?? ""
       attachments = model.newChatAttachments[project.id] ?? []
-      // Beside the code, not when a file was just asked for: ⌘N lets go of the editor first.
+      // Not when a file was just asked for beside it: ⌘N lets go of the editor first.
       focused = !covered && !model.markdownPanelFocused
       if previewOffers == nil { model.refreshStatusOffers() }
     }
@@ -496,14 +474,14 @@ struct NewChatView: View {
     .onChange(of: model.agentOffersRevision) {
       if previewOffers == nil, !elsewhere { model.lookUpAgentOptions(agent) }
     }
-    // ⌘N or the sidebar's + while this new chat is already up asks for its editor.
+    // ⌘N or the sidebar's + while this new chat is already up.
     .onChange(of: model.composerFocus) { _, request in
       if request?.thread == project.id, !covered { focused = true }
     }
-    // Set again only when asked: coming back into view is not a reason to take the keyboard.
+    // Set again only when asked: coming back into view is no reason to take the keyboard.
     .onChange(of: covered) { _, covered in if covered { focused = false } }
-    // A send that failed while this view was remounted put its text and attachments back
-    // in the model; show them rather than let the next keystroke overwrite them.
+    // A send that failed while this view was remounted put its text and attachments back in the
+    // model; show them rather than let the next keystroke overwrite them.
     .onChange(of: model.newChatStarting.contains(project.id)) { _, inFlight in
       guard !inFlight, !sending, text.isEmpty, attachments.isEmpty else { return }
       text = model.newChatDrafts[project.id] ?? ""
@@ -515,8 +493,7 @@ struct NewChatView: View {
 
   private var composer: some View {
     let currentGroups = groups
-    // What the chosen agent offers besides model, mode and effort (Claude's fast mode and
-    // ultracode, …), with this chat's picks. Applied before the first message is sent.
+    // Settings besides model, mode and effort, applied before the first message is sent.
     let settings = offer?.settings(for: launch) ?? []
     return VStack(alignment: .leading, spacing: 10) {
       if !attachments.isEmpty {
@@ -570,11 +547,11 @@ struct NewChatView: View {
         overflowMenu(settings, settingsOnly: false)
           .disabled(working)
       } else {
-        modeMenu
+        modeMenu(offer?.modes ?? [], inOverflow: false)
           .disabled(working)
         let inline = density == .overflow ? [] : density == .toggles ? settings.filter(\.isToggle) : settings
         let collapsed = density == .overflow ? settings : density == .toggles ? settings.filter { !$0.isToggle } : []
-        ForEach(inline) { s in settingControl(s) }
+        ForEach(inline) { options.control($0) }
           .disabled(working)
         if !collapsed.isEmpty { overflowMenu(collapsed, settingsOnly: true).disabled(working) }
       }
@@ -594,14 +571,14 @@ struct NewChatView: View {
         groups: groups, agent: agent, agentName: agentName, model: launch.model,
         showsAgentName: density == .full,
         showsDefaultChoice: true,
-        // An advertised "default" already has a name of its own to show.
+        // An advertised "default" already has a name to show.
         defaultModel: offer?.startModel.flatMap { id in
           id == "default" ? nil : offer?.models.first { $0.id == id }?.name
         },
         showsDefaultModel: density == .full || density == .compact,
         device: target?.device.displayName ?? (project.isRemote ? model.deviceName(project) : nil)
       ) { entry in
-        // Start from the target agent's own picks rather than carrying over the previous agent's mode/effort.
+        // The target agent's own picks, not the previous agent's mode/effort.
         let base = launches[entry.agent] ?? model.rememberedLaunch(agent: entry.agent, in: project.id) ?? .init()
         let next = UnifiedModelCatalog.launch(
           choosing: entry, from: base, fromAgent: entry.agent, offer: offers.first { $0.id == entry.agent })
@@ -617,33 +594,9 @@ struct NewChatView: View {
     }
   }
 
-  private func pick(_ s: SessionSetting, _ value: String) {
-    updateLaunch { $0.setSetting(s.id, value) }
-  }
-
-  private func toggle(_ s: SessionSetting) {
-    if let c = s.isOn ? s.offChoice : s.onChoice { pick(s, c.id) }
-  }
-
-  @ViewBuilder private func settingChoices(_ s: SessionSetting) -> some View {
-    ForEach(s.choices) { c in
-      Button { pick(s, c.id) } label: {
-        if c.id == s.current { Label(c.name, systemImage: "checkmark") } else { Text(c.name) }
-      }
-    }
-  }
-
-  private func settingTitle(_ s: SessionSetting) -> String {
-    "\(s.name): \(s.choices.first { $0.id == s.current }?.name ?? "Default")"
-  }
-
-  @ViewBuilder private func settingControl(_ s: SessionSetting) -> some View {
-    if s.isToggle {
-      SettingToggleChip(setting: s) { toggle(s) }
-    } else {
-      UnifiedQuietMenu(symbol: ComposerView.categoryIcon(s), title: settingTitle(s), help: s.detail ?? s.name) {
-        settingChoices(s)
-      }
+  private var options: ComposerOptions {
+    ComposerOptions(style: .draft) { id, value in
+      updateLaunch { $0.setSetting(id, value) }
     }
   }
 
@@ -653,17 +606,8 @@ struct NewChatView: View {
     if !modes.isEmpty || !efforts.isEmpty || !settings.isEmpty {
       let help = settingsOnly ? "More settings" : "Mode, effort and settings"
       let anyOn = settings.contains(where: \.isOn)
-      let auto = ThreadSession.preferredAutoModeID(in: modes)
-      let currentMode = launch.mode ?? auto
-      let modeName = modes.first { $0.id == currentMode }?.name ?? "Default mode"
       Menu {
-        if !modes.isEmpty {
-          Menu {
-            modeChoices(modes, auto: auto, current: currentMode)
-          } label: {
-            Label("Mode: \(modeName)", systemImage: ComposerView.modeIcon(currentMode ?? ""))
-          }
-        }
+        modeMenu(modes, inOverflow: true)
         if !efforts.isEmpty {
           Menu {
             effortChoices(efforts)
@@ -671,17 +615,7 @@ struct NewChatView: View {
             Label("Effort: \(launch.effort?.capitalized ?? "Default")", systemImage: "brain")
           }
         }
-        ForEach(settings) { s in
-          if s.isToggle {
-            Button { toggle(s) } label: {
-              Label(s.name, systemImage: s.isOn ? "checkmark.circle.fill" : "circle")
-            }
-          } else {
-            Menu { settingChoices(s) } label: {
-              Label(settingTitle(s), systemImage: ComposerView.categoryIcon(s))
-            }
-          }
-        }
+        options.overflow(settings)
       } label: {
         Image(systemName: "ellipsis")
           .font(.system(size: 11, weight: .semibold))
@@ -701,23 +635,19 @@ struct NewChatView: View {
     }
   }
 
-  @ViewBuilder private var modeMenu: some View {
-    if let offer, !offer.modes.isEmpty {
-      let auto = ThreadSession.preferredAutoModeID(in: offer.modes)
+  @ViewBuilder private func modeMenu(_ modes: [SessionChoice], inOverflow: Bool) -> some View {
+    if !modes.isEmpty {
+      let auto = ThreadSession.preferredAutoModeID(in: modes)
       let current = launch.mode ?? auto
-      let name = offer.modes.first { $0.id == current }?.name ?? "Default mode"
-      UnifiedQuietMenu(symbol: ComposerView.modeIcon(current ?? ""), title: name, help: "Permission mode") {
-        modeChoices(offer.modes, auto: auto, current: current)
+      let name = modes.first { $0.id == current }?.name ?? "Default mode"
+      let icon = ComposerView.modeIcon(current ?? "")
+      let choices = options.choices(modes, current) { id in
+        updateLaunch { $0.mode = id == auto ? nil : id }
       }
-    }
-  }
-
-  @ViewBuilder private func modeChoices(_ modes: [SessionChoice], auto: String?, current: String?) -> some View {
-    ForEach(modes) { mode in
-      Button {
-        updateLaunch { $0.mode = mode.id == auto ? nil : mode.id }
-      } label: {
-        if mode.id == current { Label(mode.name, systemImage: "checkmark") } else { Text(mode.name) }
+      if inOverflow {
+        Menu { choices } label: { Label("Mode: \(name)", systemImage: icon) }
+      } else {
+        UnifiedQuietMenu(symbol: icon, title: name, help: "Permission mode") { choices }
       }
     }
   }
@@ -733,12 +663,12 @@ struct NewChatView: View {
 
   @ViewBuilder private func effortChoices(_ efforts: [String]) -> some View {
     Button { updateLaunch { $0.effort = nil } } label: {
-      if launch.effort == nil { Label("Default", systemImage: "checkmark") } else { Text("Default") }
+      CheckMenuLabel("Default", checked: launch.effort == nil)
     }
     Divider()
     ForEach(efforts, id: \.self) { e in
       Button { updateLaunch { $0.effort = e } } label: {
-        if launch.effort == e { Label(e.capitalized, systemImage: "checkmark") } else { Text(e.capitalized) }
+        CheckMenuLabel(e.capitalized, checked: launch.effort == e)
       }
     }
   }
@@ -748,8 +678,7 @@ struct NewChatView: View {
       ForEach(model.projects) { p in
         Button {
           guard p.id != project.id else { return }
-          // Move only what was entered here; merge into any draft waiting in the target project
-          // instead of silently overwriting it.
+          // Merge into any draft waiting in the target project instead of overwriting it.
           if !text.isEmpty {
             let existing = model.newChatDrafts[p.id] ?? ""
             model.newChatDrafts[p.id] = existing.isEmpty ? text : existing + "\n\n" + text
@@ -762,7 +691,7 @@ struct NewChatView: View {
           }
           model.openNewChat(in: p)
         } label: {
-          if p.id == project.id { Label(model.menuName(p), systemImage: "checkmark") } else { Text(model.menuName(p)) }
+          CheckMenuLabel(model.menuName(p), checked: p.id == project.id)
         }
         // Its first message is still starting; a failure there restores that draft.
         .disabled(p.id != project.id && model.newChatStarting.contains(p.id))
@@ -778,7 +707,6 @@ struct NewChatView: View {
 
   @ViewBuilder private var checkoutMenu: some View {
     if project.isRemote {
-      // One place, so no menu.
       HStack(spacing: 5) {
         Image(systemName: DeviceBadge.symbol).font(.system(size: 11))
         Text(model.deviceName(project)).font(Theme.ui(11.5)).lineLimit(1)
@@ -803,11 +731,11 @@ struct NewChatView: View {
         ?? (inWorktree ? "Work in a new git worktree" : "Work in \(model.displayPlace(project))")
     ) {
       Button { (newWorktree, copyID) = (false, nil) } label: {
-        if !inWorktree, target == nil { Label(here, systemImage: "checkmark") } else { Text(here) }
+        CheckMenuLabel(here, checked: !inWorktree && target == nil)
         Text("Work in the project's checkout")
       }
       Button { (newWorktree, copyID) = (true, nil) } label: {
-        if inWorktree { Label("New worktree", systemImage: "checkmark") } else { Text("New worktree") }
+        CheckMenuLabel("New worktree", checked: inWorktree)
         Text(repository ? "Isolate on a new branch named from your message" : "Not a git repository")
       }
       .disabled(!repository)
@@ -815,7 +743,7 @@ struct NewChatView: View {
         Divider()
         ForEach(copies) { c in
           Button { copyID = c.id } label: {
-            if c.id == target?.id { Label(c.device.displayName, systemImage: "checkmark") } else { Text(c.device.displayName) }
+            CheckMenuLabel(c.device.displayName, checked: c.id == target?.id)
             Text("New branch and worktree in \(c.copy.location.path)")
           }
         }
@@ -832,7 +760,7 @@ struct NewChatView: View {
     .disabled(working)
   }
 
-  /// The next thing that is missing: a device, else this project's copy on one.
+  /// The next thing missing: a device, else this project's copy on one.
   private func setUpDevice() {
     if model.config.devices.isEmpty {
       UserDefaults.standard.set(SettingsTab.devices.rawValue, forKey: SettingsTab.selectionKey)
@@ -842,8 +770,7 @@ struct NewChatView: View {
     }
   }
 
-  /// The other kind of session, one click away: the New Thread sheet, where the agent is
-  /// picked first and a branch name of your own or Terminal UI can be chosen.
+  /// The New Thread sheet, where a branch name of your own or Terminal UI can be chosen.
   private var agentSessionLink: some View {
     Button {
       model.openNewThreadSheet(project)
@@ -859,9 +786,8 @@ struct NewChatView: View {
     .disabled(working)
   }
 
-  /// Commands are session-specific. Only borrow a list already advertised by
-  /// this agent in the same project folder, without connecting a session. A chat here says
-  /// nothing about a device: its commands can be skills only this Mac has.
+  /// Commands are session-specific. Only borrow a list this agent already advertised in the same
+  /// project folder, without connecting. A device's can differ: some are skills only this Mac has.
   private var knownCommands: [SessionChoice] {
     guard target == nil, text.hasPrefix("/") else { return [] }
     for thread in model.threads(in: project) where thread.agent == agent && thread.cwd == project.path {
@@ -905,8 +831,7 @@ struct NewChatView: View {
     launches[agent] = next.normalized(for: offer)
   }
 
-  /// A paste or drop: files to the tray, folders to the text as paths, or refused for a device
-  /// (see `AppModel.attach`).
+  /// Folders go to the text as paths, or are refused for a device (see `AppModel.attach`).
   private func drop(_ dropped: DroppedContent) {
     guard !dropped.isEmpty else {
       if !Snapshots.isIsolatedRun { NSSound.beep() }
@@ -926,8 +851,7 @@ struct NewChatView: View {
 
   private func add(_ new: [Attachment]) {
     guard !new.isEmpty else { return }
-    // A paste or pick that finished staging after Send was pressed isn't in that send, and
-    // the tray it would join was already handed over: discard its staged copies.
+    // Staged after Send, so not in it, and the tray was already handed over: discard the copies.
     guard !working else {
       Task.detached(priority: .utility) { for a in new { AttachmentStaging.discard(a) } }
       return
@@ -964,7 +888,7 @@ struct NewChatView: View {
   }
 }
 
-/// Under a new device chat: what is uncommitted here stays here unless the user sends it along.
+/// What is uncommitted here stays here unless the user sends it along.
 struct DeviceEditsToggle: View {
   let device: String
   @Binding var includes: Bool

@@ -1,9 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-/// Write a new issue, or edit one: title, description, labels and assignees. Names the
-/// repository it writes to, and nothing is sent until Create or Save. Text is kept as a draft
-/// while it is typed, so closing the sheet loses nothing. Sibling of AssignGitHubItemSheet.
+/// Create/edit sheet for a GitHub issue. Unsent edits are kept as a draft while typing, so closing
+/// loses nothing.
 struct GitHubIssueSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -15,7 +14,6 @@ struct GitHubIssueSheet: View {
   @State private var error: String?
   /// The issue as GitHub last returned it.
   @State private var theirs: GitHubIssueDraft?
-  /// The text is an unsent draft from earlier.
   @State private var restored = false
   @State private var started = false
   @FocusState private var titleFocused: Bool
@@ -30,8 +28,7 @@ struct GitHubIssueSheet: View {
     return merged.absorb(theirs)
   }
 
-  /// What a save sends. Labels and people picked when this account could set them stay in the
-  /// draft but aren't sent: GitHub would drop them without a word.
+  /// Strips label/assignee edits when `!canTriage` (kept in draft, but GitHub silently drops them).
   private var outgoing: GitHubIssueEdit {
     var out = edit
     if form?.canTriage == false {
@@ -46,9 +43,9 @@ struct GitHubIssueSheet: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
+    SheetForm(width: 560, working: working) {
       header
-      Hairline()
+    } content: {
       VStack(alignment: .leading, spacing: 16) {
         VStack(alignment: .leading, spacing: 6) {
           SectionLabel("Title")
@@ -62,26 +59,14 @@ struct GitHubIssueSheet: View {
         }
         VStack(alignment: .leading, spacing: 6) {
           SectionLabel("Description (Markdown)")
-          TextEditor(text: $edit.draft.body)
-            .font(Theme.ui(13))
-            .foregroundStyle(Theme.text)
-            .scrollContentBackground(.hidden)
-            .padding(.horizontal, 5).padding(.vertical, 8)
-            .frame(minHeight: 180, maxHeight: 300)
-            .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
-            .accessibilityLabel("Description")
+          TextEditor(text: $edit.draft.body).githubEditor(height: 180...300, label: "Description")
         }
         if let form, form.canTriage { choices(form) }
         notices
       }
-      .padding(18)
-      Hairline()
+    } footer: {
       footer
     }
-    .background(Theme.bg)
-    .frame(width: 560)
-    .disabled(working)
-    .interactiveDismissDisabled(working)
     .onAppear(perform: start)
     .onChange(of: edit) { _, now in
       if started { model.githubIssueDrafts.set(now, project.id, issue: item?.number) }
@@ -104,16 +89,13 @@ struct GitHubIssueSheet: View {
       Spacer(minLength: 0)
       if loading { ProgressView().controlSize(.small).accessibilityLabel("Loading from GitHub") }
     }
-    .padding(.horizontal, 18).padding(.vertical, 13)
-    .background(Theme.sidebar)
   }
 
   private func choices(_ form: GitHubIssueForm) -> some View {
     let colors = Dictionary(
       form.labels.compactMap { l in l.color.map { (l.name, $0) } }, uniquingKeysWith: { a, _ in a }
     ).merging(form.latest?.labelColors ?? [:]) { a, _ in a }
-    // What is on the issue or picked is always offered, even if the lists didn't load. Each
-    // name once: the pages of a list can overlap.
+    // Always include current/selected values even if fetch failed; deduplicate overlapping pages.
     func offered(_ listed: [String], _ current: [String]) -> [String] {
       var seen: Set<String> = []
       return (listed + current).filter { seen.insert($0).inserted }
@@ -167,11 +149,9 @@ struct GitHubIssueSheet: View {
   ) -> some View {
     HStack(spacing: 8) {
       Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(color)
-      InlineCodeText(
-        text, baseFont: Theme.ui(12), monoFont: Theme.mono(11.5), baseColor: Theme.textDim, codeColor: Theme.text
-      )
-      .textSelection(.enabled)
-      .fixedSize(horizontal: false, vertical: true)
+      InlineCodeText(raw: text, baseColor: Theme.textDim, codeColor: Theme.text)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
       action()
     }
@@ -192,8 +172,6 @@ struct GitHubIssueSheet: View {
         .keyboardShortcut(.return, modifiers: .command)
         .disabled(!canSend)
     }
-    .padding(.horizontal, 18).padding(.vertical, 12)
-    .background(Theme.sidebar)
   }
 
   // MARK: Loading and sending
@@ -209,8 +187,7 @@ struct GitHubIssueSheet: View {
     load()
   }
 
-  /// The list can be minutes old, so an issue is read again before it is edited. Typing
-  /// doesn't wait for that; sending does.
+  /// Re-fetches the issue so stale feed data isn't overwritten; typing is non-blocking, saving waits.
   private func load() {
     if let preview = request.preview { return show(preview) }
     guard !Snapshots.isIsolatedRun, !loading else { return }
@@ -263,7 +240,7 @@ struct GitHubIssueSheet: View {
         m.issueSaved(item, in: p, isNew: number == nil)
         dismiss()
       case .conflict(_, let latest):
-        // Nothing was written. Saving again, now that the sheet says so, replaces GitHub's text.
+        // Nothing was written; saving again after the warning overwrites GitHub's version.
         compare(with: latest)
       case .failed(let e): error = e.message
       }
@@ -271,7 +248,6 @@ struct GitHubIssueSheet: View {
   }
 }
 
-/// "Labels  ● bug  ● ui  [Edit]", with the choices in a popover.
 private struct GitHubChoiceRow<Chip: View>: View {
   let title: String
   let noun: String
@@ -298,7 +274,7 @@ private struct GitHubChoiceRow<Chip: View>: View {
   }
 }
 
-/// Filter and tick names. Rows have one height, so the list can be lazy.
+/// Fixed-height rows so `LazyVStack` is safe.
 struct GitHubChoiceList: View {
   let noun: String
   let choices: [(name: String, color: String?)]
@@ -310,7 +286,6 @@ struct GitHubChoiceList: View {
     let shown = q.isEmpty ? choices : choices.filter { $0.name.localizedCaseInsensitiveContains(q) }
     VStack(spacing: 0) {
       GitFilterField(placeholder: "Filter \(noun)", text: $query, onMove: { _ in }) {
-        // Return ticks the only match.
         if shown.count == 1 { toggle(shown[0].name) }
       }
       .padding(8)
@@ -354,5 +329,17 @@ struct GitHubChoiceList: View {
 
   private func toggle(_ name: String) {
     if let i = selection.firstIndex(of: name) { selection.remove(at: i) } else { selection.append(name) }
+  }
+}
+
+extension TextEditor {
+  @MainActor func githubEditor(height: ClosedRange<CGFloat>, label: String) -> some View {
+    font(Theme.ui(13))
+      .foregroundStyle(Theme.text)
+      .scrollContentBackground(.hidden)
+      .padding(.horizontal, 5).padding(.vertical, 8)
+      .frame(minHeight: height.lowerBound, maxHeight: height.upperBound)
+      .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
+      .accessibilityLabel(label)
   }
 }

@@ -1,12 +1,8 @@
 import Foundation
 
-/// Finds the last complete fenced code block in an agent reply. Shared by the Ramble planner
-/// (`walrus-plan`) and Status (`walrus-status`): both ask the agent to end its reply with a
-/// fenced JSON block, which works with any agent and needs no tool plumbing.
+/// Ramble and Status use fenced JSON at the end of replies across agents without custom tools.
 package enum FencedBlock {
-  /// The last complete block opened with one of `tags`, tried in order (the first tag wins
-  /// over later ones). `accept` can reject a block, e.g. a generic ```json one without the
-  /// expected keys. Nil while the block is still streaming in.
+  /// Prefer earlier tags, then the last complete accepted block. Ignore incomplete streaming blocks.
   package static func last(
     in reply: String, tags: [String], accept: (_ tag: String, _ body: String) -> Bool = { _, _ in true }
   ) -> (range: Range<String.Index>, body: String)? {

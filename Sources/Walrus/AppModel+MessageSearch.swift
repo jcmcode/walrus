@@ -6,12 +6,11 @@ extension AppModel {
   /// For a check with its own throwaway store.
   static var indexesIsolatedRun = false
 
-  /// Every minute and when the palette opens. That is often enough because open chats are
-  /// searched as they are.
+  /// Every minute and when the palette opens; open chats are searched live.
   func refreshMessageIndex() {
     guard !Snapshots.isIsolatedRun || Self.indexesIsolatedRun, !DemoData.isEnabled else { return }
     let chats = MessageSearch.chats(in: threads, project: nil).map(\.id)
-    // A running chat is saved over and over. It is read once, when it is done.
+    // A running chat is saved over and over; it is read once, when done.
     messageSearch.refresh(
       store.threadsDir, chats: Set(chats), skipping: Set(chats.filter { existingSession($0)?.isBusy == true }))
   }
@@ -20,22 +19,17 @@ extension AppModel {
     let chats = MessageSearch.chats(in: threads, project: activeProjectID)
     var live: [UUID: [ChatItem]] = [:]
     for chat in chats {
-      guard let session = existingSession(chat.id) else { continue }
-      // Follow-ups still waiting are in the composer, not in the transcript.
-      let waiting = session.hiddenQueuedIDs
-      live[chat.id] = waiting.isEmpty ? session.items : session.items.filter { !waiting.contains($0.id) }
+      if let session = existingSession(chat.id) { live[chat.id] = session.deliveredItems }
     }
     return await messageSearch.search(query, chats: chats, live: live)
   }
 
-  /// Show a found message in its chat, with the find bar open on the query and holding the
-  /// keyboard, so Return there steps through matches and can't send a draft. A subagent's
-  /// opens over the chat it works for, as from its notification.
+  /// The find bar opens on the query and holds the keyboard, so Return steps through matches and
+  /// can't send a draft. A subagent's opens over the chat it works for.
   func openMessage(_ hit: MessageSearch.Hit, query: String) {
     guard let root = threadInfo(for: hit.chat.root), let thread = threadInfo(for: hit.chat.id) else { return }
     if thread.terminalHandoff == true || root.terminalHandoff == true {
-      // Selecting the thread would mount a terminal instead of a transcript.
-      // Leave the workspace, tmux session and archive state alone.
+      // Selecting the thread would mount a terminal, not a transcript, and change the workspace.
       TranscriptCommands.shared.show(hit.item, query: query, in: thread.id, over: selection ?? root.id, mounted: false)
       savedTranscript = thread
       return
@@ -57,8 +51,15 @@ extension AppModel {
   }
 }
 
-/// Use the normal transcript and find bar, without a composer, host connection
-/// or persistence callbacks. The agent may still be writing to its own history.
+private extension ThreadSession {
+  /// Without waiting follow-ups, which are in the composer, not the transcript.
+  var deliveredItems: [ChatItem] {
+    let waiting = hiddenQueuedIDs
+    return waiting.isEmpty ? items : items.filter { !waiting.contains($0.id) }
+  }
+}
+
+/// No composer, host connection or persistence: the agent may still be writing its own history.
 struct SavedTranscriptView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -86,8 +87,7 @@ struct SavedTranscriptView: View {
     .task(id: thread.id) {
       let items: [ChatItem]
       if let live = model.existingSession(thread.id) {
-        let waiting = live.hiddenQueuedIDs
-        items = live.items.filter { !waiting.contains($0.id) }
+        items = live.deliveredItems
       } else {
         items = await Task.detached(priority: .userInitiated) { [store = model.store, id = thread.id] in
           store.loadTranscript(id)

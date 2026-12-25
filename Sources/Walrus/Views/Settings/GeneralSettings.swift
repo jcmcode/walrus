@@ -2,7 +2,6 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// What a new session is, where its worktree goes, the editor and updates.
 struct GeneralSettings: View {
   @Environment(AppModel.self) private var model
 
@@ -85,11 +84,9 @@ struct GeneralSettings: View {
   }
 }
 
-/// The editor "Open in Editor" and ⌘-clicked file links use, with what the text means now.
 struct EditorSetting: View {
   @Environment(AppModel.self) private var model
-  /// Kept in state: working it out stats app folders and every PATH entry, which `body` (re-run
-  /// on each keystroke and redraw) must not do.
+  /// Cached in state because computing it stats app folders and PATH (too slow for `body`).
   @State private var summary: ExternalEditorTarget.Summary?
 
   var body: some View {
@@ -100,10 +97,9 @@ struct EditorSetting: View {
       Text(summary?.text ?? " ").settingsNote(summary?.isInvalid == true ? Theme.red : Theme.textMuted)
     }
     .setting(.editor)
-    // Once when the row appears, so it never shows blank (and offscreen snapshots have it).
+    // Populate synchronously on appear so snapshots and first frame aren't blank.
     .onAppear { if summary == nil { summary = ExternalEditorTarget.summary(setting) } }
     .task(id: setting) {
-      // While typing: after a pause, and off the main thread.
       do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
       let fresh = await Task.detached(priority: .userInitiated) { ExternalEditorTarget.summary(setting) }.value
       if !Task.isCancelled { summary = fresh }
@@ -111,7 +107,6 @@ struct EditorSetting: View {
   }
 }
 
-/// The installed version and how updates arrive.
 private struct UpdateSettings: View {
   @State private var updater = AppUpdater.shared
 

@@ -12,10 +12,8 @@ public enum BrowserClock {
   public static func time(_ date: Date) -> String { formatter.string(from: date) }
 }
 
-/// One finished `fetch` or `XMLHttpRequest`, as the page's hook reported it. It holds what
-/// explains a failure and nothing that could carry a secret: no bodies, headers or query strings.
-///
-/// The page can post to the hook's handler itself, so everything is checked and cut again here.
+/// Revalidate and truncate even hooked fetch and XHR reports because the page can post directly.
+/// Never retain bodies, headers or query strings.
 public struct BrowserRequestRecord: Identifiable, Equatable, Sendable {
   public enum Outcome: Equatable, Sendable {
     case status(Int)
@@ -71,8 +69,7 @@ public struct BrowserRequestRecord: Identifiable, Equatable, Sendable {
       outcome: outcome, milliseconds: ms.isFinite ? Int(min(max(ms, 0), 86_400_000)) : 0)
   }
 
-  /// The part of a URL that is safe to show. A `data:` or `blob:` URL holds content rather than
-  /// an address, so only its scheme is kept.
+  /// Keep only the scheme for data: and blob: URLs since they can contain content.
   static func shown(_ raw: String) -> String? {
     guard raw.count <= 100_000, var parts = URLComponents(string: raw), let scheme = parts.scheme?.lowercased() else {
       return nil
@@ -95,7 +92,6 @@ public struct BrowserRequestRecord: Identifiable, Equatable, Sendable {
     }
   }
 
-  /// `POST http://localhost:3000/api/cart → 500 (34 ms)`
   public var line: String {
     let result: String
     switch outcome {

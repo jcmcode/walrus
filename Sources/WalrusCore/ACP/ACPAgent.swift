@@ -1,18 +1,17 @@
 import Foundation
 
-/// What `session/new` / `session/load` hand back: the advertised modes, models
-/// and config options. Shapes differ per agent, so keep them as JSON.
+/// What `session/new` / `session/load` hand back. Shapes differ per agent, so kept as JSON.
 public struct ACPSessionSetup: Sendable {
   public var sessionID: String
   public var modes: JSON?
   public var models: JSON?
   public var configOptions: JSON?
-  /// The agent, on a device, was found in the middle of a turn started by an earlier Walrus.
-  /// Its output so far follows as ordinary updates (`RemoteRelay`).
+  /// A turn started by an earlier Walrus was found running on a device. Its output so far follows
+  /// as ordinary updates (`RemoteRelay`).
   public struct RunningTurn: Sendable {
     /// The prompt's `ChatItem.id`.
     public var item: String?
-    /// Those of messages steered into it since.
+    /// The `ChatItem.id`s of messages steered into it since.
     public var steers: [String]
     public var started: Date?
   }
@@ -24,19 +23,19 @@ public struct ACPSessionSetup: Sendable {
     models = result["models"]
     configOptions = result["configOptions"]
     runningTurn = result["_meta"]?["walrus"]?["turn"].map {
-      RunningTurn(item: $0["item"]?.string, steers: $0["steers"]?.array?.compactMap(\.string) ?? [], started: $0["started"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) })
+      RunningTurn(item: $0["item"]?.string, steers: $0["steers"]?.array?.compactMap(\.string) ?? [],
+        started: $0["started"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) })
     }
   }
 }
 
 /// The reply to `_session/steering`.
 public enum SteerOutcome: Sendable, Equatable {
-  /// It joined the running turn, whose `session/prompt` reply now also covers it.
+  /// Joined the running turn, whose `session/prompt` reply now also covers it.
   case injected
-  /// No turn was running: the prompt is still the client's to send as a `session/prompt`.
+  /// No turn was running: the client still has to send it as a `session/prompt`.
   case promptRequired
-  /// Anything else (`failed`, or an agent that started a detached turn): not known to be
-  /// in the running turn.
+  /// `failed`, or an agent that started a detached turn: not known to be in the running turn.
   case other(String)
 
   init(_ result: JSON) {
@@ -50,16 +49,11 @@ public enum SteerOutcome: Sendable, Equatable {
 
 public struct ACPPromptResult: Sendable {
   public var stopReason: String
-  public var usage: JSON?
 
-  public init(_ result: JSON) {
-    stopReason = result["stopReason"]?.string ?? "end_turn"
-    usage = result["usage"]
-  }
+  public init(_ result: JSON) { stopReason = result["stopReason"]?.string ?? "end_turn" }
 }
 
-/// An ACP client talking to one agent process. Lives on the main actor (it is
-/// driven by UI state); the process I/O itself runs on background queues.
+/// An ACP client talking to one agent process. Process I/O runs on background queues.
 @MainActor
 public final class ACPAgent {
   public let spec: AgentSpec
@@ -69,21 +63,21 @@ public final class ACPAgent {
   var slot = UUID().uuidString
   /// The connection to the device dropped (true) or is back (false). The agent runs on.
   var onOffline: ((Bool) -> Void)?
-  /// A turn found running at connect (`ACPSessionSetup.runningTurn`) ended.
   /// The device has the prompt or steer whose bubble this is.
   var onReceived: ((String) -> Void)?
   /// A prompt asked back with `withdraw` never left this Mac.
   var onWithdrawn: ((String) -> Void)?
+  /// A turn found running at connect (`ACPSessionSetup.runningTurn`) ended.
   var onAdoptedTurnEnd: ((Result<ACPPromptResult, Error>) -> Void)?
-  /// The device is installing the agent's adapter (true), or is done and answered (false).
+  /// The device is installing the agent's adapter (true), or is done (false).
   var onInstalling: ((Bool) -> Void)?
-  /// `initialize` is unanswered. stderr can lag behind the answer, so a mark after it is old.
+  /// `initialize` is unanswered. stderr can lag behind the answer, so an install mark after it is
+  /// old.
   private var launching = false
   public private(set) var agentInfo: JSON?
   public private(set) var capabilities: JSON?
-  /// The agent takes `_session/steering`: a follow-up injected into the running turn
-  /// instead of waiting for it to end. Claude's and Codex's ACP adapters advertise it in
-  /// `initialize`'s top-level `_meta.steering.supported`.
+  /// The agent takes `_session/steering`: a follow-up injected into the running turn. Claude's and
+  /// Codex's adapters advertise it in `initialize`'s `_meta.steering.supported`.
   public private(set) var supportsSteering = false
 
   /// `session/update` notifications: (sessionId, update).
@@ -96,7 +90,6 @@ public final class ACPAgent {
   public var onTrace: ((Bool, String) -> Void)? {
     didSet { connection?.onTrace = onTrace }
   }
-  /// MCP servers forwarded to the agent in `session/new` and `session/load`.
   public var mcpServers: [JSON] = []
 
   private var connection: RPCConnection?
@@ -121,7 +114,6 @@ public final class ACPAgent {
     if case .remote(let device, _) = route { return device }
     return nil
   }
-  /// The session's folder as the agent knows it.
   private var sessionCwd: String {
     if case .remote(_, let path) = route { return path }
     return cwd
@@ -131,7 +123,6 @@ public final class ACPAgent {
     capabilities?["loadSession"]?.bool == true || capabilities?["load_session"]?.bool == true
   }
 
-  /// Whether the agent can copy a session, history included, into a new one.
   public var supportsFork: Bool {
     guard let fork = capabilities?["sessionCapabilities"]?["fork"] else { return false }
     return !fork.isNull && fork.bool != false
@@ -159,20 +150,17 @@ public final class ACPAgent {
     return (exe, spec.command.dropFirst().map { Paths.expand($0) })
   }
 
-  /// The managed adapters otherwise use their npm-bundled CLI, whose catalog lags behind the
-  /// installed CLI: it omits models (Claude's picker missed Opus 5.6 and Sonnet 5.6 with
-  /// claude-agent-acp 0.113's bundled Claude Code 2.1.331) or their reasoning efforts. Each
-  /// adapter reads its CLI from an env var; a value the user set in the spec or environment
-  /// wins (an empty `CLAUDE_CODE_EXECUTABLE` keeps Claude's bundled CLI).
+  /// The adapters' npm-bundled CLIs lag behind the installed CLI's models and efforts. Each adapter
+  /// reads its CLI from an env var; a value the user set wins (an empty `CLAUDE_CODE_EXECUTABLE`
+  /// keeps Claude's bundled CLI).
   nonisolated static let installedCLIOverrides: [(agent: String, variable: String, cli: String)] = [
     ("codex", "CODEX_PATH", "codex"),
     ("claude", "CLAUDE_CODE_EXECUTABLE", "claude"),
   ]
 
-  /// The adapter's environment, and whether Walrus pointed Claude's adapter at the installed
-  /// CLI, whose sessions then ask for `claudeStdinDelivery`. The CLI is looked up on the
-  /// spec's PATH, then the base PATH, as `AgentSpec.isInstalled` does, and must pass
-  /// `accepts` (`InstalledCLI.accepts`: no Claude CLI older than the bundled one).
+  /// The adapter's environment, and whether Claude's adapter was pointed at the installed CLI,
+  /// whose sessions then ask for `claudeStdinDelivery`. The CLI is looked up on the spec's PATH,
+  /// then the base PATH, as `AgentSpec.isInstalled` does, and must pass `InstalledCLI.accepts`.
   nonisolated package static func launchSetup(
     for spec: AgentSpec, executable: String, base: [String: String] = Shell.environment,
     accepts: (_ agent: String, _ cli: String, _ adapter: String, _ path: String?) -> Bool = InstalledCLI.accepts
@@ -191,18 +179,15 @@ public final class ACPAgent {
     return (env, installedClaude)
   }
 
-  /// With `CLAUDE_CODE_EXECUTABLE` set, claude-agent-acp can't know the CLI's version and
-  /// passes MCP servers and settings in `--mcp-config` / `--settings`, putting the walrus
-  /// MCP's bridge token (`WALRUS_BRIDGE_TOKEN`) on the CLI's command line, where any process
-  /// can list it. Walrus only picks a CLI at least as new as the bundled one, which reads
-  /// them over stdin, so it asks for that; a client's options override the adapter's choice.
+  /// With `CLAUDE_CODE_EXECUTABLE` set, claude-agent-acp can't know the CLI's version and puts MCP
+  /// servers and settings, bridge token included, on its command line, where any process can list
+  /// them. Walrus only picks a CLI that reads them over stdin, so it asks for that.
   nonisolated static let claudeStdinDelivery: JSON = [
     "claudeCode": ["options": ["mcpServersDelivery": "initialize", "settingsDelivery": "initialize"]]
   ]
 
-  /// What Walrus says it can do. Cursor folds a model's settings into its id
-  /// (`grok-4.7[effort=high,fast=true]`) unless the client asks for them apart; asked, it
-  /// advertises Fast, Context, Thinking and effort like any other agent's settings.
+  /// Cursor folds a model's settings into its id (`grok-4.7[effort=high,fast=true]`) unless the
+  /// client asks for them apart; then it advertises them like any other agent's settings.
   nonisolated package static func clientCapabilities(for spec: AgentSpec, allowWrites: Bool, servesFiles: Bool = true) -> JSON {
     var caps: [String: JSON] = [
       "fs": ["readTextFile": .bool(servesFiles), "writeTextFile": .bool(servesFiles && allowWrites)],
@@ -218,23 +203,22 @@ public final class ACPAgent {
     spec.command.contains { ($0 as NSString).lastPathComponent == "cursor-agent" }
   }
 
-  /// Cursor refuses `session/new` in a folder it doesn't trust ("Workspace Trust Required"),
-  /// and every new worktree is such a folder. Its own prompt can't be answered over ACP, so
-  /// starting Cursor somewhere counts as trusting it. Cursor remembers the folder for good.
-  /// `arguments` are the spec's, without the executable. Only for a real launch in the
-  /// thread's folder: `resolve` also serves checks that run elsewhere.
+  /// Cursor refuses `session/new` in an untrusted folder ("Workspace Trust Required"), which every
+  /// new worktree is, and its prompt can't be answered over ACP. So starting Cursor somewhere
+  /// counts as trusting it, which Cursor remembers for good. Only for a real launch in the thread's
+  /// folder: `resolve` also serves checks that run elsewhere.
   nonisolated package static func trustingWorkspace(_ spec: AgentSpec, arguments: [String]) -> [String] {
     guard let cli = spec.command.firstIndex(where: { ($0 as NSString).lastPathComponent == "cursor-agent" }),
       cli <= arguments.count, !trustsWorkspace(arguments[cli...])
     else { return arguments }
     var out = arguments
-    // `arguments` starts one past the executable, so this is right after `cursor-agent`,
-    // also when it runs through a wrapper such as `env`.
+    // `arguments` omits the executable, so this is right after `cursor-agent`, even behind a
+    // wrapper such as `env`.
     out.insert("--trust", at: cli)
     return out
   }
 
-  /// The same for Terminal UI's command line, whose executable is its first word.
+  /// For Terminal UI's command line, whose executable is its first word.
   nonisolated package static func trustingWorkspace(tuiCommand: String) -> String {
     let words = CommandLine.split(tuiCommand)
     guard let exe = words.first, (exe as NSString).lastPathComponent == "cursor-agent",
@@ -244,14 +228,14 @@ public final class ACPAgent {
     return tuiCommand[..<end] + " --trust" + tuiCommand[end...]
   }
 
-  /// Whether Cursor's own arguments already make it trust the folder. Words after `--` are
-  /// the prompt, and a wrapper's options come before `cursor-agent`, so neither counts.
+  /// Words after `--` are the prompt, and a wrapper's options come before `cursor-agent`, so
+  /// neither counts.
   private nonisolated static func trustsWorkspace(_ arguments: ArraySlice<String>) -> Bool {
     arguments.prefix { $0 != "--" }.contains { ["--trust", "--yolo", "--force", "-f"].contains($0) }
   }
 
-  /// What each of Cursor's models has, by model id, without selecting any (Cursor saves a
-  /// selected model as the user's default). Its own extension: nil when it isn't there.
+  /// What each Cursor model has, without selecting any (Cursor saves a selected model as the user's
+  /// default). Cursor's own extension: nil when it isn't there.
   func cursorModelSettings() async -> [String: [SessionSetting]]? {
     guard Self.isCursor(spec), let r = try? await call("cursor/list_available_models", [:]),
       let models = r["models"]?.array
@@ -264,7 +248,6 @@ public final class ACPAgent {
     return out
   }
 
-  /// Spawn the process and run `initialize`.
   public func start() async throws {
     stopped = false
     let (c, installed) = try await Task.detached(priority: .userInitiated) { [spec, cwd, route, slot, link = device == nil ? nil : RemoteLink.helper()] in
@@ -286,7 +269,7 @@ public final class ACPAgent {
       guard let first = spec.command.first else { throw LaunchError.noCommand }
       guard let (exe, args) = Self.resolve(spec) else { throw LaunchError.notFound(Paths.expand(first)) }
       var (env, installedClaude) = Self.launchSetup(for: spec, executable: exe)
-      // Whatever the agent `open`s from its commands stays in the background.
+      // Whatever the agent `open`s stays in the background.
       AgentShims.apply(to: &env)
       let arguments = Self.trustingWorkspace(spec, arguments: args)
       return (RPCConnection(executable: exe, arguments: arguments, environment: env, cwd: cwd), installedClaude)
@@ -325,7 +308,7 @@ public final class ACPAgent {
       launchQueue.async { result.resume(with: Result { try c.start() }) }
     }
     guard !stopped, !Task.isCancelled else { throw CancellationError() }
-    // A device's agent uses its own files: offering this Mac's would let it read and write here.
+    // Offering this Mac's files would let a device's agent read and write here.
     let servesFiles = device == nil
     let result: JSON
     defer {
@@ -341,7 +324,7 @@ public final class ACPAgent {
       ]) } catch RPCConnection.Failure.exited(let status, let stderr) where device != nil {
       throw RemoteError.explain(status: status, stderr: stderr, device: device!)
     } catch RPCConnection.Failure.notRunning where device != nil && !stopped {
-      // Its input closed a moment before it was seen to exit.
+      // Its input closed just before it was seen to exit.
       throw RemoteError.explain(status: 255, stderr: c.stderrTail, device: device!)
     }
     agentInfo = result["agentInfo"]
@@ -349,32 +332,29 @@ public final class ACPAgent {
     supportsSteering = result["_meta"]?["steering"]?["supported"]?.bool == true
   }
 
-  /// An agent on a device outlives its connection, so stopping it has to be said. Without
-  /// this, ending the process only disconnects, which is what quitting Walrus means to do.
+  /// An agent on a device outlives its connection, so stopping it has to be said. Just ending the
+  /// process only disconnects, which is what quitting Walrus means to do.
   private func lastWord(deferred: Bool = true) -> String? {
     device == nil ? nil : deferred ? RemoteLink.end : RemoteLink.endOrLeave
   }
 
-  /// Stop the process without blocking (SIGTERM, SIGKILL after a grace period).
-  /// `deferred`: an agent on a device that can't be reached now is ended when it can be.
+  /// Non-blocking: SIGTERM, SIGKILL after a grace period. `deferred`: an agent on an unreachable
+  /// device is ended once it can be reached.
   public func stop(deferred: Bool = true) {
     stopped = true
     let last = lastWord(deferred: deferred)
     if let c = connection { launchQueue.async { c.terminate(saying: last) } }
   }
 
-  /// Stop the process synchronously: SIGTERM, wait up to `grace`, SIGKILL.
-  /// For app termination, where nothing async will run afterwards. An agent on a device keeps
-  /// working.
+  /// SIGTERM, wait up to `grace`, SIGKILL. For app termination, where nothing async runs
+  /// afterwards. An agent on a device keeps working.
   public func terminateNow(grace: TimeInterval = 1.5) {
     stopped = true
     if let c = connection { launchQueue.sync { c.terminateNow(grace: grace) } }
   }
 
-  /// The same, awaited instead of blocking: returns once the process has exited (or was
-  /// killed after `grace`).
-  ///
-  /// False when an agent on a device may still be running: nothing there confirmed its end.
+  /// The same, awaited instead of blocking. False when an agent on a device may still be running:
+  /// nothing there confirmed its end.
   @discardableResult
   public func terminate(grace: TimeInterval = 1.5) async -> Bool {
     stopped = true
@@ -393,57 +373,51 @@ public final class ACPAgent {
   // MARK: Session methods
 
   public func newSession() async throws -> ACPSessionSetup {
-    let r = try await call("session/new", sessionParams(["cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]))
+    let r = try await call("session/new", sessionParams())
     guard r["sessionId"]?.string != nil else {
-      throw RPCError(code: RPCError.internalError, message: "session/new returned no sessionId")
+      throw RPCError.failed("session/new returned no sessionId")
     }
     return ACPSessionSetup(sessionID: "", result: r)
   }
 
   public func loadSession(_ id: String) async throws -> ACPSessionSetup {
-    let r = try await call(
-      "session/load",
-      sessionParams(["sessionId": .string(id), "cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]))
-    return ACPSessionSetup(sessionID: id, result: r)
+    ACPSessionSetup(sessionID: id, result: try await call("session/load", sessionParams(id)))
   }
 
-  /// Copy a session into a new one with the same history. It only reads the original, so it
-  /// works while another client has that open.
+  /// Only reads the original, so it works while another client has that open.
   public func forkSession(_ id: String) async throws -> ACPSessionSetup {
-    let r = try await call(
-      "session/fork",
-      sessionParams(["sessionId": .string(id), "cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]))
+    let r = try await call("session/fork", sessionParams(id))
     guard let copy = r["sessionId"]?.string, copy != id else {
-      throw RPCError(code: RPCError.internalError, message: "session/fork returned no new sessionId")
+      throw RPCError.failed("session/fork returned no new sessionId")
     }
     return ACPSessionSetup(sessionID: copy, result: r)
   }
 
-  /// Codex lets one process at a time write to a session. The refusal means the session is
-  /// intact but open somewhere else, unlike one that is gone.
+  /// Codex lets one process at a time write to a session: this refusal means it is intact but open
+  /// somewhere else.
   nonisolated static func isSessionInUse(_ error: Error) -> Bool {
     guard let e = error as? RPCError else { return false }
     return e.data?["reason"]?.string == "thread_active_writer"
       || e.description.contains("already has an active writer")
   }
 
-  private func sessionParams(_ params: [String: JSON]) -> JSON {
-    var params = params
-    if let sessionMeta { params["_meta"] = sessionMeta }
+  private func sessionParams(_ id: String? = nil) -> JSON {
+    var params: [String: JSON] = ["cwd": .string(sessionCwd), "mcpServers": .array(mcpServers)]
+    params["sessionId"] = id.map(JSON.string)
+    params["_meta"] = sessionMeta
     return .object(params)
   }
 
-  /// Asks the device for the running turn's output so far, and everything after it.
-  /// Takes a prompt back from a link that has no connection to send it on. Answered with
-  /// `onWithdrawn` if it could be; the device may have it otherwise.
+  /// Takes a prompt back from a link with no connection. `onWithdrawn` follows if it could;
+  /// otherwise the device may have it.
   func withdraw(_ item: String) {
     connection?.sendControl(#"{"walrus":"withdraw","item":"# + JSON.string(item).compact + "}")
   }
 
+  /// Asks the device for the running turn's output so far, and everything after it.
   func resumeRunningTurn() { connection?.notify("_walrus/ready", [:]) }
 
-  /// Encodes `session/prompt` requests off the main thread for `send(_:)`. Nil when no
-  /// agent process is connected.
+  /// Encodes prompts off the main thread for `send(_:)`. Nil when no agent is connected.
   public var promptEncoder: PromptEncoder? {
     connection.map { PromptEncoder(connection: $0, namesItems: device != nil) }
   }
@@ -451,17 +425,16 @@ public final class ACPAgent {
   public struct PromptEncoder: Sendable {
     fileprivate let connection: RPCConnection
     fileprivate let namesItems: Bool
-    /// `item` is the prompt's bubble. A device's relay keeps it for whoever finds the turn
-    /// running, and doesn't pass it on; agents here never see it.
+    /// `item` is the prompt's bubble. A device's relay keeps it for whoever finds the turn running,
+    /// without passing it on; local agents never see it.
     public func encode(_ sessionID: String, blocks: [JSON], item: String? = nil) -> RPCConnection.PreparedRequest {
       var params: [String: JSON] = ["sessionId": .string(sessionID), "prompt": .array(blocks)]
       if namesItems, let item { params["_meta"] = ["walrus": ["item": .string(item)]] }
       return connection.prepare("session/prompt", .object(params))
     }
 
-    /// `_session/steering` for the turn in flight. `promptRequired` makes an agent with no
-    /// running turn hand the prompt back (`SteerOutcome.promptRequired`) instead of
-    /// starting a turn of its own that no `session/prompt` reply would ever end.
+    /// `promptRequired` makes an agent with no running turn hand the prompt back instead of
+    /// starting a turn that no `session/prompt` reply would ever end.
     public func encodeSteer(_ sessionID: String, blocks: [JSON], item: String? = nil) -> RPCConnection.PreparedRequest {
       var meta: [String: JSON] = ["steering": ["idleBehavior": "promptRequired"]]
       if namesItems, let item { meta["walrus"] = ["item": .string(item)] }
@@ -471,56 +444,29 @@ public final class ACPAgent {
     }
   }
 
-  /// Write a prompt encoded by `promptEncoder`. Its place on the wire is taken before this
-  /// returns, so a `cancel` issued after it always follows the prompt; `reply` waits for
-  /// the turn's end.
+  /// The prompt's place on the wire is taken before this returns, so a later `cancel` always
+  /// follows it; `reply` waits for the turn's end.
   public func send(_ prompt: RPCConnection.PreparedRequest) -> SentPrompt {
     let sent = SentPrompt()
     if let c = connection {
-      sent.accepted = c.send(prompt) { sent.resolve($0) }
+      sent.accepted = c.send(prompt) { sent.answer.resolve($0) }
     } else {
-      sent.resolve(.failure(RPCConnection.Failure.notRunning))
+      sent.answer.resolve(.failure(RPCConnection.Failure.notRunning))
     }
     return sent
   }
 
-  /// A prompt on its way: `reply()` waits for the agent's answer.
   public final class SentPrompt: @unchecked Sendable {
-    /// Whether the prompt is on the writer. False: it was refused before anything was
-    /// written (the connection had closed), and `reply()` fails with the reason.
+    /// The prompt is on the writer. False: refused before anything was written, and `reply()` fails
+    /// with the reason.
     public fileprivate(set) var accepted = false
-    private let lock = NSLock()
-    private var result: Result<JSON, Error>?
-    private var waiter: CheckedContinuation<JSON, Error>?
+    fileprivate let answer = OneShot<Result<JSON, Error>>()
 
-    fileprivate func resolve(_ r: Result<JSON, Error>) {
-      let w: CheckedContinuation<JSON, Error>? = lock.withLock {
-        guard result == nil else { return nil }
-        result = r
-        defer { waiter = nil }
-        return waiter
-      }
-      w?.resume(with: r)
-    }
+    public func reply() async throws -> ACPPromptResult { ACPPromptResult(try await answer.value.get()) }
 
-    public func reply() async throws -> ACPPromptResult { ACPPromptResult(try await result()) }
-
-    /// What a steer's reply says happened to it.
-    public func steerOutcome() async throws -> SteerOutcome { SteerOutcome(try await result()) }
-
-    private func result() async throws -> JSON {
-      try await withCheckedThrowingContinuation { (c: CheckedContinuation<JSON, Error>) in
-        let ready: Result<JSON, Error>? = lock.withLock {
-          if let result { return result }
-          waiter = c
-          return nil
-        }
-        if let ready { c.resume(with: ready) }
-      }
-    }
+    public func steerOutcome() async throws -> SteerOutcome { SteerOutcome(try await answer.value.get()) }
   }
 
-  /// What content types the agent accepts in prompts.
   public var promptCapabilities: PromptCapabilities { PromptCapabilities(agentCapabilities: capabilities) }
 
   public func cancel(_ sessionID: String) {
@@ -537,7 +483,7 @@ public final class ACPAgent {
     try await call("session/set_model", ["sessionId": .string(sessionID), "modelId": .string(modelID)])
   }
 
-  /// Returns the result, which carries the full `configOptions` list.
+  /// The result carries the full `configOptions` list.
   @discardableResult
   public func setConfigOption(_ sessionID: String, _ configID: String, _ value: String) async throws -> JSON {
     try await call(
@@ -639,10 +585,9 @@ public enum ClientFS {
     }
   }
 
-  /// Resolve `path` to (real parent dir, final component), verifying the parent
-  /// (symlinks resolved) lies inside `root`. With `create`, missing parent dirs
-  /// inside the root are created first. Callers must open the final component
-  /// with O_NOFOLLOW so a symlink swapped in can't redirect the access.
+  /// Resolve `path` to (real parent dir, final component), verifying the parent (symlinks resolved)
+  /// lies inside `root`; `create` makes missing parents. Callers must open the final component with
+  /// O_NOFOLLOW so a symlink swapped in can't redirect the access.
   public static func resolveParent(_ path: String, root: String, create: Bool = false) throws
     -> (dir: String, name: String)
   {
@@ -659,9 +604,7 @@ public enum ClientFS {
         try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
       } catch { throw FSError.io("cannot create \(parent): \(error.localizedDescription)") }
     }
-    guard let r = realpath(parent, nil) else { throw FSError.io("no such directory: \(parent)") }
-    let real = String(cString: r)
-    free(r)
+    guard let real = Git.existingRealPath(parent) else { throw FSError.io("no such directory: \(parent)") }
     guard isInside(real, rootReal) else { throw FSError.outsideRoot(path) }
     return (real, name)
   }
@@ -676,8 +619,8 @@ public enum ClientFS {
     p == root || p.hasPrefix(root.hasSuffix("/") ? root : root + "/")
   }
 
-  /// realpath(3) of the deepest existing ancestor, plus the remaining components
-  /// (the target may not exist yet). `..` is normalized first.
+  /// realpath(3) of the deepest existing ancestor plus the rest, since the target may not exist
+  /// yet. `..` is normalized first.
   static func canonical(_ path: String) -> String {
     var probe = (path as NSString).standardizingPath
     var suffix: [String] = []
@@ -685,17 +628,11 @@ public enum ClientFS {
       suffix.insert((probe as NSString).lastPathComponent, at: 0)
       probe = (probe as NSString).deletingLastPathComponent
     }
-    var base = probe
-    if let r = realpath(probe, nil) {
-      base = String(cString: r)
-      free(r)
-    }
-    return suffix.reduce(base) { ($0 as NSString).appendingPathComponent($1) }
+    return suffix.reduce(Git.realPath(probe)) { ($0 as NSString).appendingPathComponent($1) }
   }
 
-  /// Opens `path` for reading and returns it only if it is a regular file. O_NONBLOCK so a
-  /// FIFO can't park the thread in open(2) until a writer shows up; the check on the opened
-  /// descriptor then refuses a FIFO or device before anything reads it.
+  /// Only a regular file. O_NONBLOCK so a FIFO can't park the thread in open(2); the check on the
+  /// opened descriptor then refuses a FIFO or device before anything reads it.
   package static func openRegularFile(_ path: String, followLinks: Bool) throws -> FileHandle {
     let fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | (followLinks ? 0 : O_NOFOLLOW))
     guard fd >= 0 else { throw FSError.io("cannot read \(path): \(String(cString: strerror(errno)))") }
@@ -730,9 +667,8 @@ public enum ClientFS {
     return start..<(start + length)
   }
 
-  /// Writes via a temp file created (O_EXCL|O_NOFOLLOW) in the verified parent
-  /// dir, then rename(2): an existing symlink at the target is replaced, never
-  /// followed.
+  /// Temp file (O_EXCL|O_NOFOLLOW) in the verified parent, then rename(2): an existing symlink at
+  /// the target is replaced, never followed.
   public static func write(_ params: JSON, root: String) throws {
     guard let path = params["path"]?.string, let content = params["content"]?.string else {
       throw FSError.badParams
@@ -761,7 +697,7 @@ public enum ClientFS {
   }
 
   static func rpcError(_ e: Error) -> RPCError {
-    if case FSError.badParams = e { return RPCError(code: RPCError.invalidParams, message: "\(e)") }
-    return RPCError(code: RPCError.internalError, message: "\(e)")
+    if case FSError.badParams = e { return RPCError.invalid("\(e)") }
+    return RPCError.failed("\(e)")
   }
 }

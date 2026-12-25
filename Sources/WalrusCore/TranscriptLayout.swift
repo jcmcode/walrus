@@ -1,8 +1,7 @@
 import Foundation
 
-/// Fixed groups keep a message in the same container as output arrives or the pane
-/// resizes. The transcript mounts nearby groups and retains each offscreen group's
-/// height, so measuring a tall reply cannot change the estimate for every other group.
+/// Fixed groups keep messages mounted through streaming and resizing. Cache individual offscreen
+/// heights so tall replies don't skew other estimates.
 package enum TranscriptLayout {
   package static let pageSize = 16
 
@@ -15,15 +14,8 @@ package enum TranscriptLayout {
   }
 }
 
-/// Spots the transcript's stick-to-bottom scrolling feeding a layout loop.
-///
-/// The transcript scrolls to the bottom whenever its content height changes while the user
-/// is there. Growing output keeps reaching new heights and a resize is the pane changing,
-/// so neither counts. An oscillation keeps coming back to the same few heights (a shrink
-/// usually lands at the bottom on its own, so the follow scrolls it causes are all on the
-/// way back up), and scrolling again is what keeps it going. So once `limit` follow scrolls
-/// within `window` seconds have gone to a height already seen in that window, the
-/// transcript stops following until the user asks for the latest output again.
+/// Break layout loops after `limit` returns to known heights in `window` seconds. Ignore growth
+/// and resizing. Resume only when the user requests the latest output.
 package struct FollowLoopDetector {
   package var window: TimeInterval = 1
   package var limit = 20
@@ -53,13 +45,8 @@ package struct FollowLoopDetector {
   }
 }
 
-/// Decides when the main thread has been pinned long enough to step in (`MainThreadWatchdog`).
-///
-/// Fed the main thread's CPU share once per sample. A streak of `needed` busy samples in a
-/// row is a hang rather than work: streaming, a big diff or a thread switch costs seconds,
-/// not half a minute of solid CPU. Each recovery that doesn't end the streak doubles the
-/// wait (up to `maxNeeded`) so a loop the recovery can't fix isn't poked forever; a quiet
-/// sample starts over.
+/// Require consecutive busy CPU samples to distinguish hangs from bursts. Double the recovery
+/// interval up to maxNeeded while still busy and reset on a quiet sample.
 package struct BusyStreak {
   package var threshold = 0.85
   package var needed = 6
@@ -72,7 +59,6 @@ package struct BusyStreak {
     current = needed
   }
 
-  /// Returns true when it's time to recover.
   package mutating func record(share: Double) -> Bool {
     guard share >= threshold else {
       run = 0

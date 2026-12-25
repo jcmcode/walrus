@@ -1,8 +1,7 @@
 import Foundation
 
-/// On-disk copy of each project's last successful GitHub poll, so the feed isn't empty after
-/// relaunch. One file per project: `<dir>/<projectUUID>.json` with items + fetchedAt.
-/// Error state is never persisted.
+/// Each project's last successful poll, so the feed isn't empty after relaunch:
+/// `<dir>/<projectUUID>.json` with items + fetchedAt. Errors are never persisted.
 public final class GitHubFeedCache: @unchecked Sendable {
   public let dir: URL
   private let queue = DispatchQueue(label: "walrus.github-cache")
@@ -16,7 +15,7 @@ public final class GitHubFeedCache: @unchecked Sendable {
     var items: [GitHubItem]
   }
 
-  /// Cached feed for a project, or nil when missing/unreadable. Blocking (small file read).
+  /// Nil when missing/unreadable. Blocking (small file read).
   public func load(_ project: UUID) -> GitHubFeed? {
     guard let data = try? Data(contentsOf: url(project)),
       let e = try? Self.decoder.decode(Entry.self, from: data)
@@ -24,14 +23,14 @@ public final class GitHubFeedCache: @unchecked Sendable {
     return GitHubFeed(items: e.items, fetchedAt: e.fetchedAt)
   }
 
-  /// Cached feeds for these projects (missing ones omitted).
+  /// Missing ones are omitted.
   public func loadAll(_ projects: [UUID]) -> [UUID: GitHubFeed] {
     var out: [UUID: GitHubFeed] = [:]
     for id in projects { if let f = load(id) { out[id] = f } }
     return out
   }
 
-  /// Persist a successful fetch. Asynchronous, atomic write; feeds without `fetchedAt` are skipped.
+  /// Asynchronous, atomic write; feeds without `fetchedAt` are skipped.
   public func save(_ project: UUID, _ feed: GitHubFeed) {
     guard let fetchedAt = feed.fetchedAt else { return }
     let entry = Entry(fetchedAt: fetchedAt, items: feed.items)
@@ -48,13 +47,12 @@ public final class GitHubFeedCache: @unchecked Sendable {
     queue.async { try? FileManager.default.removeItem(at: url) }
   }
 
-  /// Block until pending writes finish.
   public func flush() { queue.sync {} }
 
   private func url(_ id: UUID) -> URL { dir.appendingPathComponent("\(id.uuidString).json") }
 
-  // ISO 8601 with fractional seconds, so cached items compare equal to freshly parsed ones
-  // (gh sometimes emits fractions). Decoding accepts either form.
+  // With fractional seconds, so cached items equal freshly parsed ones (gh sometimes emits
+  // fractions). Decoding accepts either form.
   static let encoder: JSONEncoder = {
     let e = JSONEncoder()
     e.dateEncodingStrategy = .custom { date, enc in

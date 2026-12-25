@@ -1,10 +1,8 @@
 import Foundation
 import WalrusCore
 
-/// Project prompts are presented once in `RootView`: the context menu that raises them is
-/// shared by the switcher, its popover rows and the sidebar's project headers.
+/// Presented once in `RootView`: several places share the context menu that raises them.
 struct ProjectPrompts {
-  /// Asks the user to confirm before `removeProject` forgets the project's threads.
   var removal: Project?
   var removalError: String?
   var rename: Project?
@@ -28,7 +26,7 @@ extension AppModel {
     projectPrompts.rename = project
   }
 
-  /// The name is only a label: paths, sessions and worktrees are keyed by the project's ID and path.
+  /// Only a label: paths, sessions and worktrees are keyed by the project's ID and path.
   func renameProject(_ project: Project, to name: String) {
     guard let name = Project.cleanName(name) else { return }
     editSidebar(in: project.id) { $0.name = name }
@@ -55,8 +53,7 @@ extension AppModel {
     return project(projectID)?.lastLaunch?[agent]
   }
 
-  /// Called by the New Thread sheet only. Rambles, handoffs and GitHub assignments choose
-  /// their own options and must not replace what the user last picked by hand.
+  /// New Thread sheet only: other launches must not replace what the user picked by hand.
   func rememberLaunch(_ launch: ThreadLaunchOptions, agent: String, in projectID: UUID) {
     guard config.rememberLastAgent else { return }
     editSidebar(in: projectID) { $0.rememberLaunch(launch, for: agent) }
@@ -68,12 +65,12 @@ extension AppModel {
   private static let inspectorTabKey = "inspectorTab"
   private static let inspectorWideKey = "inspectorWide"
 
-  /// View state, kept in UserDefaults like the collapsed projects. Isolated runs start closed.
+  /// Kept in UserDefaults like the collapsed projects. Isolated runs start closed.
   func restoreInspectorState() {
     guard let defaults = Self.viewDefaults else { return }
     inspectorWide = defaults.bool(forKey: Self.inspectorWideKey)
     showDiff = defaults.bool(forKey: Self.inspectorOpenKey)
-    // Files used to be a tab of this panel as well. Left open there, it isn't the changes.
+    // Older builds saved Files as a tab of this panel; that isn't the changes.
     if defaults.string(forKey: Self.inspectorTabKey) == "files" {
       showDiff = false
       defaults.set(false, forKey: Self.inspectorOpenKey)

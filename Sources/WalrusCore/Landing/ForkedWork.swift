@@ -1,16 +1,15 @@
 import Foundation
 
 extension Git {
-  /// Whether `commit` has work from `branch` that the main branch doesn't. A worktree can be
-  /// started from any commit in the graph, so the folder and branch name alone don't say that it
-  /// holds a contributor's code, which gets no local files and no setup command. When Git can't
-  /// say, the answer is yes.
+  /// Whether `commit` has work from `branch` that main doesn't: a worktree can start from any
+  /// commit, so its folder and branch name don't say it holds a contributor's code, which gets no
+  /// local files and no setup command. When Git can't say, the answer is yes.
   package static func sharesUnlandedWork(_ cwd: String, commit: String, with branch: String) -> Bool {
     func git(_ args: [String]) -> Shell.Result {
       Shell.runBytes(["git", "-C", cwd] + args, env: Shell.gitEnvironment()).result
     }
     let ref = "refs/heads/" + branch
-    // The contributor's branch is gone, and with it what could be compared.
+    // The contributor's branch is gone, so there is nothing to compare.
     guard git(["rev-parse", "--verify", "--quiet", ref + "^{commit}"]).ok else { return false }
     let shared = git(["merge-base", commit, ref])
     if shared.status == 1 { return false }  // unrelated histories

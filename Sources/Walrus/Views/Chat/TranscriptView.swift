@@ -14,9 +14,8 @@ struct TranscriptView: View {
   @State private var demoPermission: PermissionPrompt? =
     DemoData.isEnabled ? DemoData.permission : nil
 
-  /// The rows on screen. Follow-ups waiting behind the running turn are left out (they show
-  /// in the composer's queued bar until sent), so paging, the live row, the activity
-  /// indicator, find and prompt jumps all see only what is drawn.
+  /// Without follow-ups waiting behind the running turn (they show in the composer's queued bar),
+  /// so paging, find and prompt jumps see only what is drawn.
   private var rows: [TranscriptRow] {
     if let overrideItems { return TranscriptRow.rows(for: overrideItems) }
     if DemoData.isEnabled { return demoRows }
@@ -81,8 +80,8 @@ struct TranscriptView: View {
     .modifier(BottomInitialAnchor())
     .modifier(TranscriptTools(thread: threadID, scrolling: scrolling, rows: rows))
     .overlay {
-      // Laid out against the visible height (not inside the scroll content) so it
-      // can shrink to fit a short split pane instead of running under the composer.
+      // Laid out against the visible height, not inside the scroll content, so it can shrink to fit
+      // a short split pane instead of running under the composer.
       if rows.isEmpty && permission == nil && !working && !Self.showsError(session) {
         EmptyTranscript(
           agentID: session.spec.id,
@@ -126,13 +125,13 @@ struct TranscriptView: View {
       .padding(.top, 16)
     }
     if working { TranscriptActivity(last: rows.last, agentID: session.spec.id, started: session.turnStarted) }
-    // Only under the error that is still the last row, never on one further up the history.
+    // Only under the error that is still the last row.
     if !DemoData.isEnabled, let id = session.retryItemID, rows.last?.id == id,
       !session.modeRestoreFailed, !session.handedOff, !session.thread.archived,
       // As the composer: not while its agent is switched off or missing.
       model.unavailableAgentMessage(for: session.thread) == nil
     {
-      // The row this bar was drawn under, not whichever error is current when it is clicked.
+      // The row this bar was drawn under, not whichever error is current when clicked.
       RetryPromptBar { session.retry(errorID: id) }.padding(.top, 8)
     }
     if let err = session.lastError, session.status == .error,
@@ -147,8 +146,7 @@ struct TranscriptView: View {
     session.status == .error && session.lastError != nil
   }
 
-  /// The thread has nothing to show yet, so the transcript renders `EmptyTranscript` and
-  /// the thread view centers the composer under it (see `EmptyComposerFooter`).
+  /// The transcript renders `EmptyTranscript`, with the composer centered under it.
   static func showsEmptyState(_ session: ThreadSession) -> Bool {
     !DemoData.isEnabled && session.rows.isEmpty && session.permission == nil
       && session.status != .working && !showsError(session)
@@ -175,8 +173,8 @@ final class RowDisclosure {
   var fullOutputs: Set<Int?> = []
 }
 
-/// Reserve each offscreen group's own height. A LazyVStack extrapolates from the rows
-/// it just measured, which can shrink the entire document in the middle of a wheel step.
+/// Reserves each offscreen group's own height. A LazyVStack extrapolates from the rows it just
+/// measured, which can shrink the entire document in the middle of a wheel step.
 private struct TranscriptPage<Content: View>: View {
   let rowCount: Int
   let isLast: Bool
@@ -203,8 +201,8 @@ private struct TranscriptPage<Content: View>: View {
   }
 }
 
-/// Start at the latest page before mounting older rows. On macOS 14 the default
-/// anchor also handles size changes, so TranscriptScrolling places the viewport there.
+/// Starts at the latest page before mounting older rows. On macOS 14 the default anchor also
+/// handles size changes, so TranscriptScrolling places the viewport there.
 private struct BottomInitialAnchor: ViewModifier {
   func body(content: Content) -> some View {
     if #available(macOS 15, *) {
@@ -215,16 +213,13 @@ private struct BottomInitialAnchor: ViewModifier {
   }
 }
 
-/// One transcript row. Equatable so a transcript pass (a new row, the busy flag, a scroll)
-/// skips the body of every row that didn't change. It used to take an `onOpenFile`
-/// closure, which never compares equal, so every eager row re-ran its body on every
-/// pass; the action now comes from the model with the thread id.
+/// One transcript row. Equatable so a transcript pass skips every unchanged row. No closures, which
+/// never compare equal: actions come from the model with the thread id.
 private struct TranscriptMessageRow: View, Equatable {
   @Environment(AppModel.self) private var model
   @Environment(\.transcriptFind) private var find
   let row: TranscriptRow
-  /// `row` is a reference whose item is updated in place, so the item is copied here to
-  /// tell an edited row from an unchanged one.
+  /// A copy: `row` is a reference updated in place, so an edit wouldn't show in a comparison.
   let item: ChatItem
   let cwd: String
   let live: Bool
@@ -246,8 +241,7 @@ private struct TranscriptMessageRow: View, Equatable {
   }
 
   var body: some View {
-    // Built here from the model and the thread id, as for `openFile`: a stored closure
-    // would make every row compare unequal.
+    // Built here: a stored closure would make every row compare unequal.
     ChatItemView(item: item, cwd: cwd, live: live, disclosures: disclosures,
       onReuse: { [model, threadID] in model.insertIntoComposer($0, thread: threadID) }
     ) { [model, threadID] path in
@@ -306,9 +300,8 @@ struct EmptyTranscript: View {
     ("hammer", "Run tests", "Run the test suite and summarize any failures."),
   ]
 
-  /// Sits above a vertically centered composer: the badge and title float in the middle
-  /// of the space, the suggestion chips sit right on top of the composer. Progressively
-  /// drops to a compact header, then loses the chips, so it always fits a short pane.
+  /// The badge and title float in the middle of the space, the suggestion chips right on top of the
+  /// composer. Drops to a compact header, then loses the chips, to fit a short pane.
   var body: some View {
     ViewThatFits(in: .vertical) {
       regular
@@ -425,9 +418,8 @@ struct EmptyTranscript: View {
   }
 }
 
-/// Goes under the composer while a thread is empty. It takes as much height as the
-/// transcript above, so the composer sits in the middle of the pane; once the first
-/// prompt lands it collapses and the composer settles at the bottom.
+/// Goes under the composer while a thread is empty, as tall as the transcript above, so the
+/// composer sits in the middle of the pane; once the first prompt lands it collapses.
 struct EmptyComposerFooter: View {
   let empty: Bool
   /// The agent is on another device: its files can't be mentioned, and ⌘T isn't its shell.
@@ -467,7 +459,7 @@ struct EmptyComposerFooter: View {
 
 struct WorkingIndicator: View {
   let agentColor: Color
-  /// When the turn started. Nil (no elapsed time) from a session host that doesn't report it.
+  /// Nil (no elapsed time) from a session host that doesn't report it.
   var started: Date? = nil
   var body: some View {
     HStack(spacing: 8) {
@@ -480,14 +472,13 @@ struct WorkingIndicator: View {
   }
 }
 
-/// Text with a subtle pulsing opacity ("shimmer"), shown for as long as a turn runs.
+/// Text with a subtle pulsing opacity, shown for as long as a turn runs.
 ///
-/// The pulse is a Core Animation on a text layer, so it runs in the render server and the
-/// main thread does nothing between frames. It used to be a SwiftUI `repeatForever`
-/// animation, which re-evaluates the hosting view on every display frame: 12 to 19% of
-/// the main thread for the whole of every turn, more with history mounted above it, even
-/// with the indicator scrolled out of sight (`WALRUS_SOAK_WORKING=1` in the layout soak).
-/// The size is fixed by the string, so the pulse can't move anything either.
+/// The pulse is a Core Animation on a text layer, so it runs in the render server and the main
+/// thread does nothing between frames. A SwiftUI `repeatForever` re-evaluates the hosting view on
+/// every display frame: 12 to 19% of the main thread for the whole turn, even scrolled out of sight
+/// (`WALRUS_SOAK_WORKING=1` in the layout soak). The size is fixed by the string, so the pulse
+/// can't move anything.
 struct Shimmer: View {
   let text: String
   /// Both callers sit in a `Theme.ui(12)` row.
@@ -615,8 +606,8 @@ struct ChatItemView: View {
         .font(Theme.mono(10.5))
         .foregroundStyle(Theme.textMuted)
         .multilineTextAlignment(.center)
-        // Notices can quote an agent's error of any length. They must wrap: text at its ideal
-        // width would widen the whole transcript and push every message out of view.
+        // Notices can quote an agent's error of any length. They must wrap: text at its ideal width
+        // would widen the whole transcript and push every message out of view.
         .fixedSize(horizontal: false, vertical: true)
         .layoutPriority(1)
       Hairline()
@@ -625,8 +616,7 @@ struct ChatItemView: View {
   }
 }
 
-/// Where the thread changed agents. The history above stays as it was; this says what the
-/// new agent was handed (or will be, with the next message) and what it wasn't.
+/// What the new agent was handed (or will be, with the next message) and what it wasn't.
 private struct AgentSwitchRow: View {
   let note: AgentSwitchNote
 
@@ -660,9 +650,7 @@ private struct AgentSwitchRow: View {
 }
 
 enum MessageActions {
-  /// A message's Copy row stays faintly visible (and clickable) when the pointer is
-  /// elsewhere. At zero opacity SwiftUI also stops hit-testing it, so it could vanish
-  /// right as the pointer reached it.
+  /// Not zero: SwiftUI would stop hit-testing the Copy row just as the pointer reached it.
   static let restingOpacity = 0.6
 }
 
@@ -697,16 +685,9 @@ private struct UserBubble: View {
             .font(Theme.mono(9.5))
             .foregroundStyle(Theme.textFaint)
           if !text.isEmpty {
-            Button {
-              NSPasteboard.copyText(text)
-              copied = true
-              DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
-            } label: {
-              Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 9.5))
-                .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+            CopyTextButton(text: text, copied: $copied, duration: 1.2) { icon in
+              icon.font(.system(size: 9.5))
             }
-            .buttonStyle(.plain)
             .help("Copy prompt")
             if let onReuse {
               Button { onReuse(text) } label: {
@@ -723,8 +704,7 @@ private struct UserBubble: View {
         .padding(.trailing, 4)
       }
     }
-    // The whole row, gaps included, counts as hovering; otherwise moving from the text
-    // down to the Copy button crossed empty space, the row hid, and the button with it.
+    // Gaps included; otherwise the Copy button hides as the pointer crosses to it.
     .contentShape(Rectangle())
     .onHover { hover = $0 }
   }
@@ -736,18 +716,12 @@ struct MessageCopyButton: View {
   @Binding var copied: Bool
 
   var body: some View {
-    Button {
-      NSPasteboard.copyText(text)
-      copied = true
-      DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-    } label: {
+    CopyTextButton(text: text, copied: $copied) { icon in
       HStack(spacing: 4) {
-        Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: iconSize))
+        icon.font(.system(size: iconSize))
         Text(copied ? "Copied" : "Copy").font(Theme.ui(iconSize + 1))
       }
-      .foregroundStyle(copied ? Theme.green : Theme.textMuted)
     }
-    .buttonStyle(.plain)
   }
 }
 

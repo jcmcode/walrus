@@ -1,11 +1,6 @@
-import Foundation
-
-/// Fewer boxes for a screen that still has too many after a file's own sections: its constants
-/// go in one box, and then functions that stand together in the file. Authors keep what
-/// belongs together next to one another, so their order is kept and only cut where the least is
-/// torn.
+/// Group constants first, then cut adjacent functions at their weakest links to preserve source
+/// order.
 struct CodeMapCrowd {
-  /// Few enough to take in at once.
   static let wanted = 24
   /// More than this in one box is a file again.
   static let mostInGroup = 12
@@ -34,12 +29,11 @@ struct CodeMapCrowd {
   func boxes(_ path: [String]) -> [CodeMapOutline.Content] {
     var names: [String: Int] = [:]
     func part(_ kind: CodeMapOutline.Part.Kind, _ name: String, _ inside: [CodeMapOutline.Content]) -> CodeMapOutline.Content {
-      names[name, default: 0] += 1
       let symbols = inside.flatMap(\.symbols).sorted()
       // The empty name keeps it apart from a section or type of the same name.
       return .part(
         .init(
-          kind: kind, name: name, path: path + ["", names[name]! == 1 ? name : "\(name) (\(names[name]!))"], symbols: symbols,
+          kind: kind, name: name, path: path + ["", CodeMapOutline.uniqueName(name, in: &names)], symbols: symbols,
           contents: symbols.map { .symbol($0) }))
     }
 
@@ -77,8 +71,7 @@ struct CodeMapCrowd {
 
   // MARK: Neighbors
 
-  /// The functions in their order, cut into runs. How much two must have in common to stay
-  /// together is lowered only until there are few enough boxes, so a small edit moves little.
+  /// Lower the grouping threshold only enough to fit so small edits move few boxes.
   private func runs(besides left: Int) -> [[Int]] {
     let some = all.indices.filter { Self.lead(all[$0], map) != nil }
     var runs: [[Int]] = []
@@ -99,7 +92,7 @@ struct CodeMapCrowd {
         symbols += all[some[s]].symbols.count
         // What is in it has to fit on one screen.
         if symbols > CodeMapScope.mostTogether { break }
-        for other in s + 1..<max(s + 1, end) { worth += common(some[s], some[other]) - least }
+        for other in (s + 1)..<end { worth += common(some[s], some[other]) - least }
         // One on its own takes a whole box, so it joins a neighbor unless that tears more apart.
         let total = best[s] + worth - (end - s == 1 ? 0.4 : 0)
         if total > top + 1e-9 { (top, start) = (total, s) }
@@ -116,8 +109,7 @@ struct CodeMapCrowd {
     return out.reversed()
   }
 
-  /// How much two functions have to do with each other: one uses the other, or their names
-  /// share a word. What everything here uses, or is called, says little.
+  /// Discount ubiquitous calls and name fragments when scoring related functions.
   private func common(_ a: Int, _ b: Int) -> Double {
     var out = 0.0
     if users[b].contains(a) { out += 1 / Double(users[b].count).squareRoot() }
@@ -127,14 +119,13 @@ struct CodeMapCrowd {
     return out
   }
 
-  /// `removeQueuedRows`: remove, queued, row.
   static func words(_ name: String) -> Set<String> {
     var out: Set<String> = []
     var word = ""
     func end() {
       if word.count > 3, word.hasSuffix("ies") {
         word = word.dropLast(3) + "y"
-      } else if word.count > 3, word.hasSuffix("s"), !["ss", "us", "is"].contains(where: word.hasSuffix) {
+      } else if word.count > 3, word.hasSuffix("s"), !word.hasSuffix("ss"), !word.hasSuffix("us"), !word.hasSuffix("is") {
         word.removeLast()
       }
       if word.count > 1, !small.contains(word) { out.insert(word) }

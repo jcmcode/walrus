@@ -15,10 +15,8 @@ func formatEnv(_ env: [String: String]) -> String {
   env.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
 }
 
-/// Every agent in one list: its switch, whether it is installed, and its commands when opened.
 struct AgentsSettings: View {
   @Environment(AppModel.self) private var model
-  /// The agent whose commands are showing.
   @State var expanded: String?
   @State private var confirmReset = false
 
@@ -60,8 +58,7 @@ struct AgentsSettings: View {
     }
   }
 
-  /// Found by id on every use: a field that still holds the keyboard may write once more after
-  /// its agent is removed, when an index would name another agent or none.
+  /// Look up by id so a focused field writing after removal can't hit another agent.
   private func binding(_ agent: AgentSpec) -> Binding<AgentSpec> {
     Binding(
       get: { model.config.agents.first { $0.id == agent.id } ?? agent },
@@ -103,22 +100,14 @@ private struct AgentRow: View {
   var body: some View {
     let ready = spec.enabled && installed != false
     HStack(spacing: 10) {
-      Button(action: toggle) {
-        HStack(spacing: 10) {
-          Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-            .rotationEffect(.degrees(expanded ? 90 : 0))
-          AgentLogo(agent: spec.id, size: 16).frame(width: 18).opacity(ready ? 1 : 0.5)
-          Text(spec.name).foregroundStyle(ready ? Theme.text : Theme.textMuted)
-          Spacer(minLength: 8)
-          Text(!spec.enabled ? "Off" : installed == false ? "Not installed" : "")
-            .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
-        }
-        .contentShape(Rectangle())
+      settingDisclosure(expanded: expanded, toggle: toggle) {
+        AgentLogo(agent: spec.id, size: 16).frame(width: 18).opacity(ready ? 1 : 0.5)
+        Text(spec.name).foregroundStyle(ready ? Theme.text : Theme.textMuted)
+        Spacer(minLength: 8)
+        Text(!spec.enabled ? "Off" : installed == false ? "Not installed" : "")
+          .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
       }
-      .buttonStyle(.plain)
       .help(expanded ? "Hide \(spec.name)'s commands" : "Show \(spec.name)'s commands")
-      .accessibilityValue(expanded ? "Expanded" : "Collapsed")
       Toggle(spec.name, isOn: $spec.enabled)
         .labelsHidden().toggleStyle(.switch).controlSize(.mini)
         .help(spec.enabled ? "Turn \(spec.name) off" : "Turn \(spec.name) on")
@@ -139,24 +128,27 @@ private struct AgentEditor: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 9) {
       Text(statusText).settingsNote()
-      field("Name") { TextField("Name", text: $spec.name) }
-      field("Chat command", help: "Starts the agent's Agent Client Protocol (ACP) server") {
-        TextField("Chat command", text: commandBinding, prompt: Text("agent acp")).font(Theme.mono(12))
+      editorField("Name", width: Self.labelWidth) {
+        TextField("Name", text: $spec.name).settingsField()
       }
-      field("Terminal UI command", help: "Starts the agent's own terminal interface") {
-        TextField("Terminal UI command", text: opt($spec.tuiCommand), prompt: Text("agent")).font(Theme.mono(12))
+      editorField("Chat command", width: Self.labelWidth, help: "Starts the agent's Agent Client Protocol (ACP) server") {
+        TextField("Chat command", text: commandBinding, prompt: Text("agent acp")).font(Theme.mono(12)).settingsField()
       }
-      field("Resume command", help: "Continues a chat in the agent's terminal interface; {id} is the session") {
+      editorField("Terminal UI command", width: Self.labelWidth, help: "Starts the agent's own terminal interface") {
+        TextField("Terminal UI command", text: opt($spec.tuiCommand), prompt: Text("agent")).font(Theme.mono(12)).settingsField()
+      }
+      editorField("Resume command", width: Self.labelWidth, help: "Continues a chat in the agent's terminal interface; {id} is the session") {
         TextField("Resume command", text: opt($spec.resumeCommand), prompt: Text("agent --resume {id}"))
-          .font(Theme.mono(12))
+          .font(Theme.mono(12)).settingsField()
       }
-      field("Environment", help: "One NAME=value per line", alignment: .top) {
+      editorField("Environment", width: Self.labelWidth, help: "One NAME=value per line", alignment: .top) {
         TextEditor(text: envBinding)
           .font(Theme.mono(12))
           .scrollContentBackground(.hidden)
           .padding(.vertical, 4).padding(.horizontal, -5)
           .frame(height: 50)
           .accessibilityLabel("Environment")
+          .settingsField()
       }
       HStack(spacing: 8) {
         Button(testing ? "Testing…" : "Test") { runTest() }
@@ -181,9 +173,8 @@ private struct AgentEditor: View {
       command = CommandLine.join(spec.command)
       env = formatEnv(spec.env)
     }
-    // Reset keeps the same agent open, so this editor (keyed by id) stays mounted while
-    // its spec is replaced. Show the new values, or the next keystroke would write the old
-    // text back over the reset. A user's own edit already matches and is left as typed.
+    // Reset replaces the spec while this id-keyed editor stays mounted; sync so the next
+    // keystroke doesn't overwrite the reset, leaving matching user edits untouched.
     .onChange(of: spec.command) { _, new in
       if CommandLine.split(command) != new { command = CommandLine.join(new) }
     }
@@ -194,21 +185,7 @@ private struct AgentEditor: View {
 
   private static let labelWidth: CGFloat = 130
 
-  private func field<Control: View>(
-    _ title: String, help: String = "", alignment: VerticalAlignment = .firstTextBaseline,
-    @ViewBuilder control: () -> Control
-  ) -> some View {
-    HStack(alignment: alignment, spacing: 10) {
-      Text(title).font(Theme.ui(12)).foregroundStyle(Theme.textDim)
-        .frame(width: Self.labelWidth, alignment: .leading)
-        .accessibilityHidden(true)
-      control().labelsHidden().settingsField()
-    }
-    .help(help)
-  }
-
-  /// Built-ins are on by default but only offered where installed, so a fresh setup
-  /// lists exactly the agents the user has.
+  /// Built-ins default on but stay hidden until installed, so fresh setups list only what's present.
   private var statusText: String {
     let exe = CommandLine.split(spec.tuiCommand ?? "").first ?? spec.command.first ?? spec.id
     switch (spec.enabled, installed) {
@@ -249,7 +226,6 @@ private struct AgentEditor: View {
       set: { b.wrappedValue = $0.isEmpty ? nil : $0 })
   }
 
-  /// Spawn the command, give it 2s, then kill it. Still running = OK.
   private func runTest() {
     testing = true
     result = nil
@@ -278,8 +254,7 @@ private struct AgentEditor: View {
     p.standardError = err
     p.standardOutput = FileHandle.nullDevice
     p.standardInput = Pipe()  // open but silent: agents wait for input
-    // Drained while the agent runs: a chatty one would otherwise fill the pipe and block
-    // before it exits, which read as a healthy "stayed up".
+    // Drain while running so chatty stderr doesn't fill the pipe and block, faking a healthy stay-up.
     let captured = StderrCapture()
     err.fileHandleForReading.readabilityHandler = { handle in captured.append(handle.availableData) }
     do { try p.run() } catch {

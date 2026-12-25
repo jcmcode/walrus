@@ -2,8 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// The code editor's text view: code keys (`CodeEditing`), the current line, and the
-/// "Ask" button beside a selection.
+/// Adds code keys (`CodeEditing`), the current line, and the "Ask" button beside a selection.
 final class CodeTextView: ScratchTextView {
   weak var host: CodeEditorHost?
   /// A text view made on its own container doesn't keep the storage alive.
@@ -158,8 +157,7 @@ final class CodeTextView: ScratchTextView {
     host?.hover.moved(to: hovered(by: event))
   }
 
-  /// The character under the pointer when this view is what is under it: the completion list
-  /// and the Ask button lie over the text.
+  /// Nil under the completion list or the Ask button, which lie over the text.
   func hovered(by event: NSEvent) -> Int? {
     guard let content = window?.contentView else { return nil }
     // A hit test takes a point in the superview's coordinates.
@@ -172,7 +170,7 @@ final class CodeTextView: ScratchTextView {
     host?.hover.moved(to: nil)
   }
 
-  /// The character under the pointer, or nil past the end of a line or the text.
+  /// Nil past the end of a line or the text.
   private func character(at event: NSEvent) -> Int? {
     guard let layoutManager, let textContainer, !string.isEmpty else { return nil }
     let point = convert(event.locationInWindow, from: nil)
@@ -230,7 +228,7 @@ final class CodeTextView: ScratchTextView {
 
   // MARK: Drawing
 
-  /// The lines' rectangle, in this view's coordinates, wrapped rows included.
+  /// In this view's coordinates, wrapped rows included.
   func lineFragments(_ range: NSRange, index: LineIndex) -> NSRect? {
     guard let layoutManager, index.length == textStorage?.length else { return nil }
     let origin = textContainerOrigin
@@ -258,7 +256,6 @@ final class CodeTextView: ScratchTextView {
     band.fill()
   }
 
-  /// Just under the selection, after whatever code is on that line.
   func placeAskButton() {
     let range = selectedRange()
     guard let host, host.doc?.readOnly != true, range.length > 0, host.isSettled, !host.ask.isOpen,
@@ -276,12 +273,12 @@ final class CodeTextView: ScratchTextView {
       y = max(shown.minY, line.minY - size.height - 3)
       end = textEnd(ofLine: max(1, last - 1), lastRow: true)
     }
-    // Near the code, where the pointer is, and not at the far side of a wide window.
+    // Near the code, where the pointer is, not at the far side of a wide window.
     let x = min(end + 18, shown.maxX - size.width - 14)
     askButton.frame = NSRect(x: max(shown.minX, x), y: y, width: size.width, height: size.height)
   }
 
-  /// Where the text of 1-based `line` stops, on its first or last row when it is wrapped.
+  /// Where the text of 1-based `line` stops, on its first or last row when wrapped.
   private func textEnd(ofLine line: Int, lastRow: Bool) -> CGFloat {
     guard let host, let layoutManager, line <= host.index.count,
       case let range = host.index.range(ofLines: line...line), range.location < host.index.length
@@ -316,8 +313,7 @@ private final class AskButton: NSButton {
   override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
 }
 
-/// Line numbers and change marks. Clicking a number selects its line; clicking a mark shows
-/// what the line was.
+/// Clicking a number selects its line; clicking a mark shows what the line was.
 final class CodeRuler: NSRulerView {
   weak var host: CodeEditorHost?
   var font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
@@ -325,7 +321,6 @@ final class CodeRuler: NSRulerView {
   var showsNumbers = true
   /// The editor's, so a number sits level with its line's text.
   var lineHeight: CGFloat = 1.2
-  /// The code's own font.
   var textFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
   private static let markWidth: CGFloat = 3
   private var anchor: Int?

@@ -29,7 +29,6 @@ struct ShowBrowserButton: View {
   }
 }
 
-/// The button's globe, which pulses while an agent works in the page.
 struct BrowserGlobe: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let busy: Bool

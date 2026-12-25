@@ -13,9 +13,8 @@ package struct CodeEdit: Equatable {
   }
 }
 
-/// Where each line of a text starts, so the gutter, the caret readout and an agent
-/// reference can turn an offset into a line number without walking the text again.
-/// Lines end where `NSString` says they do (`\n`, `\r`, `\r\n`).
+/// Share line offsets across gutter, caret and references using NSString's LF, CR and CRLF
+/// boundaries.
 package struct LineIndex: Equatable, Sendable {
   /// UTF-16 offset of every line's first character. Never empty.
   package private(set) var starts: [Int] = [0]
@@ -64,8 +63,7 @@ package struct LineIndex: Equatable, Sendable {
     return lo + 1
   }
 
-  /// 1-based lines `range` touches. A selection ending at the start of a line doesn't
-  /// include that line: dragging over three whole lines selects three, not four.
+  /// Lines are 1-based. Exclude a line when the selection ends at its start.
   package func lines(in range: NSRange) -> ClosedRange<Int> {
     let first = line(at: range.location)
     guard range.length > 0 else { return first...first }
@@ -80,11 +78,9 @@ package struct LineIndex: Equatable, Sendable {
   }
 }
 
-/// What the editor's keys do to the text. Pure, so the tests cover it: the text view only
-/// applies the returned edit (which keeps undo in AppKit's hands).
+/// Return one edit so AppKit owns undo.
 package enum CodeEditing {
-  /// The indent one Tab adds, read from the file itself so an edit matches what is there.
-  /// A file that says nothing gets the language's usual width.
+  /// Prefer the file's indentation over language defaults.
   package static func indentUnit(of text: String, language: Language) -> String {
     var tabs = 0
     var widths: [Int: Int] = [:]
@@ -96,8 +92,7 @@ package enum CodeEditing {
       if line.hasPrefix("\t") { tabs += 1; return }
       let spaces = line.prefix { $0 == " " }.count
       guard spaces < line.count else { return }  // blank
-      // A step in from the line above is one level. Continuation lines and comment stars
-      // step by odd amounts, but the real width wins by count.
+      // Count positive indent steps so odd continuations and comment stars lose to the common width.
       if spaces > previous, [2, 3, 4, 8].contains(spaces - previous) { widths[spaces - previous, default: 0] += 1 }
       previous = spaces
     }
@@ -117,8 +112,7 @@ package enum CodeEditing {
     return ns.character(at: first.location - 1) == 0x0D ? "\r\n" : "\n"
   }
 
-  /// Return: keep the line's indentation, go one level deeper after an opening bracket (or
-  /// Python's `:`), and open a block when the caret sits between a pair of brackets.
+  /// Indent after opening brackets or Python colons. Expand paired brackets into a block.
   package static func newline(
     in text: NSString, selection: NSRange, unit: String, ending: String = "\n", language: Language
   ) -> CodeEdit {
@@ -142,8 +136,7 @@ package enum CodeEditing {
 
   private static let pairs: [Character: Character] = ["{": "}", "(": ")", "[": "]"]
 
-  /// A closing bracket typed on a line holding only indentation steps back one level.
-  /// Nil when the character should just be typed.
+  /// Outdent closing brackets on otherwise blank lines. Nil allows normal typing.
   package static func closingBracket(_ typed: String, in text: NSString, selection: NSRange, unit: String) -> CodeEdit? {
     guard selection.length == 0, ["}", ")", "]"].contains(typed) else { return nil }
     let line = text.lineRange(for: NSRange(location: selection.location, length: 0))
@@ -158,8 +151,7 @@ package enum CodeEditing {
     mapLines(in: text, selection: selection) { $0.isEmpty ? $0 : unit + $0 }
   }
 
-  /// ⇧Tab: every touched line moves out one level, or by what little indentation it has. A line
-  /// of spaces in a file of tabs loses as many as a tab is wide.
+  /// In tab-indented files remove up to a tab width of spaces.
   package static func outdent(in text: NSString, selection: NSRange, unit: String, tabWidth: Int = 4) -> CodeEdit? {
     mapLines(in: text, selection: selection) { line in
       if line.hasPrefix(unit) { return String(line.dropFirst(unit.count)) }
@@ -169,8 +161,7 @@ package enum CodeEditing {
     }
   }
 
-  /// ⌘/: comment the touched lines, or uncomment them when all of them already are.
-  /// Nil for a language without comments (JSON, plain text).
+  /// Uncomment only if all touched lines are commented. Unsupported languages return nil.
   package static func toggleComment(in text: NSString, selection: NSRange, language: Language) -> CodeEdit? {
     guard let marks = language.commentMarks else { return nil }
     func body(_ line: String) -> (indent: String, rest: String) {
@@ -227,11 +218,9 @@ package enum CodeEditing {
       selection: NSRange(location: min(start, total), length: min(selection.length, max(0, total - start))))
   }
 
-  /// `second` then `first`. The file's last line may have no line ending: it takes the
-  /// other's, so the two don't run together and the file still ends the way it did.
+  /// Swap line endings as needed to preserve a missing final newline without merging lines.
   private static func swapped(_ first: String, _ second: String) -> (String, String) {
-    let tail = String(second.reversed().prefix { $0.isNewline }.reversed())
-    guard tail.isEmpty else { return (second, first) }
+    guard second.last?.isNewline != true else { return (second, first) }
     // Only the last one: a blank line above ends in two, and one of them is the blank line.
     let ending = first.last.map { $0.isNewline ? String($0) : "" } ?? ""
     return (second + ending, String(first.dropLast(ending.count)))
@@ -271,8 +260,7 @@ package enum CodeEditing {
     return out
   }
 
-  /// Rewrites the touched lines and keeps the selection on the same text. Nil when nothing
-  /// changes, so a no-op key leaves no undo step.
+  /// Preserve selection and return nil for no change to avoid empty undo steps.
   private static func mapLines(in text: NSString, selection: NSRange, _ change: (String) -> String) -> CodeEdit? {
     let touched = lines(in: text, selection: selection)
     guard let first = touched.first, let last = touched.last else { return nil }

@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// The sidebar and its picker miniature share the same print. Drawing in sidebar-width
-/// units keeps the composition anchored to the bottom as the user resizes the window.
+/// Shared by the sidebar and theme picker; scaled by width to stay bottom-anchored on resize.
 struct SidebarArtwork: View {
   enum Motif: Sendable {
     case bubbles, mirrorBall, citrus, koi, checks, sunset

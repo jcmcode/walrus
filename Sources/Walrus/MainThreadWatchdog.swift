@@ -4,15 +4,11 @@ import WalrusCore
 
 /// Notices the main thread pinned at 100% and tries to unstick it.
 ///
-/// The recurring cause is a SwiftUI lazy stack that never settles (see `TranscriptLayout`).
-/// Each one found so far has been fixed at its source, but the failure is inside SwiftUI and
-/// silent: nothing crashes, the app just burns a core for hours, even with its window on
-/// another Space. So a background timer samples the main thread's CPU time, and after a
-/// long solid streak (`BusyStreak`) it logs and calls `recover` on the main thread, which
-/// rebuilds the transcripts' lazy history and discards the stuck layout state.
-///
-/// The main thread still turns its run loop while it spins (each pass is one layout
-/// transaction), so the recovery block gets to run.
+/// The recurring cause is a SwiftUI lazy stack that never settles (see `TranscriptLayout`): nothing
+/// crashes, the app just burns a core for hours. A background timer samples the main thread's CPU
+/// time, and after a long solid streak (`BusyStreak`) calls `recover`, which rebuilds the
+/// transcripts' lazy history. The spinning main thread still turns its run loop, so that block gets
+/// to run.
 final class MainThreadWatchdog: @unchecked Sendable {
   static let interval: TimeInterval = 5
 

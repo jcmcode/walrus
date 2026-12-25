@@ -1,21 +1,19 @@
 import Foundation
 
-/// Why `Git.mergeIntoBase` didn't merge, and what it left behind.
 public struct MergeFailure: Error, Sendable {
   public var message: String
-  /// True when the main checkout was checked afterwards and is exactly as it was.
+  /// Checked afterwards: the main checkout is exactly as it was.
   public var nothingChanged: Bool
   /// The branch no longer points at the commit the user confirmed.
   public var sourceMoved = false
   /// The main checkout is no longer on the base branch at the commit the user confirmed.
   public var baseMoved = false
-  /// The merge commit is on the base branch even so: what failed came after it was
-  /// published (bringing the checkout's files along).
+  /// The merge commit is on the base branch even so: what failed came after publishing it (bringing
+  /// the checkout's files along).
   public var landed = false
 }
 
-/// Git write actions used by the diff panel: commit, push, merge, worktree cleanup, PRs.
-/// Synchronous: call off the main thread.
+/// Git write actions. Synchronous: call off the main thread.
 extension Git {
   static func g(_ cwd: String, _ args: [String], timeout: TimeInterval = 30) -> Shell.Result {
     Shell.run(["git", "-c", "core.quotepath=off", "-C", cwd] + args, timeout: timeout)
@@ -27,27 +25,26 @@ extension Git {
     return GitError(e.isEmpty ? (o.isEmpty ? "git failed (exit \(r.status))" : o) : e)
   }
 
-  /// What a successful command printed, without the whitespace around it. Nil when it
-  /// failed or printed nothing.
+  /// Trimmed stdout. Nil when the command failed or printed nothing.
   static func output(_ r: Shell.Result) -> String? {
     let s = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     return r.ok && !s.isEmpty ? s : nil
   }
 
-  /// "a, b, c and 2 more": the first three of `paths`, for a message.
+  /// "a, b, c and 2 more".
   static func firstFew(_ paths: [String]) -> String {
     paths.prefix(3).joined(separator: ", ") + (paths.count > 3 ? " and \(paths.count - 3) more" : "")
   }
 
-  /// `origin/feat` style upstream of the current branch, nil when none.
+  /// `origin/feat` style; nil when none.
   public static func currentUpstream(_ cwd: String) -> String? {
     output(g(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]))
   }
 
-  /// Push the current branch; sets upstream on `origin` (or the only remote) when none exists.
+  /// Sets upstream on `origin` (or the only remote) when none exists.
   public static func push(_ cwd: String) -> Result<String, GitError> {
     guard let branch = currentBranch(cwd) else { return .failure(GitError("detached HEAD: nothing to push")) }
-    // Never prompts, like the rail's pull and fetch (`GitSync.swift`).
+    // Never prompts.
     if currentUpstream(cwd) != nil {
       let r = Git.remote(cwd, ["push"], timeout: 120)
       return r.ok ? .success(summary(r)) : .failure(fail(r))
@@ -60,15 +57,14 @@ extension Git {
     return r.ok ? .success(summary(r)) : .failure(fail(r))
   }
 
-  /// The push behind Create Pull Request: one commit to one branch of one named remote,
-  /// whatever `push.default`, `remote.pushDefault` or `push.followTags` say. A bare
-  /// `git push` can publish other branches (`push.default=matching`) or go somewhere the
-  /// user wasn't shown, and `push.recurseSubmodules` (or `submodule.recurse`) would push
-  /// every submodule's commits to their own remotes as well. It goes to `url`, the push
-  /// address that was shown and checked, not to `remote` by name, whose `pushurl` could
-  /// have been changed since. `remote` only names the remote-tracking ref and the upstream,
-  /// which are set the way a push by name would set them (the upstream only when the branch
+  /// The push behind Create Pull Request: one commit to one branch of one remote, whatever the
+  /// config says. A bare `git push` can publish other branches (`push.default=matching`), go
+  /// somewhere the user wasn't shown, or push submodules (`push.recurseSubmodules`). It goes to
+  /// `url`, the address that was shown and checked: the remote's `pushurl` could have changed
+  /// since. `remote` only names the remote-tracking ref and the upstream (set only when the branch
   /// has none).
+  /// Tag and submodule pushes are switched off: `push.followTags` can publish tags, and
+  /// `submodule.recurse` can push submodule commits to their own remotes.
   public static func pushForPullRequest(_ cwd: String, branch: String, tip: String, remote: String, url: String)
     -> Result<String, GitError>
   {
@@ -77,8 +73,8 @@ extension Git {
       cwd, ["push", "--no-follow-tags", "--recurse-submodules=no", "--", url, "\(tip):refs/heads/\(branch)"],
       timeout: 120)
     guard r.ok else { return .failure(fail(r)) }
-    // A push by address updates no remote-tracking ref. Record the one the push made, as
-    // a push by name would have, when the remote fetches branches to the usual place.
+    // A push by address updates no remote-tracking ref: record it, as a push by name would, when
+    // the remote fetches branches to the usual place.
     let tracking = "refs/remotes/\(remote)/\(branch)"
     let fetch = g(cwd, ["config", "--get-all", "remote.\(remote).fetch"]).stdout
     if fetch.split(whereSeparator: \.isNewline).contains(where: { $0.trimmingCharacters(in: .whitespaces) == "+refs/heads/*:refs/remotes/\(remote)/*" }) {
@@ -86,7 +82,7 @@ extension Git {
     }
     let upstream = g(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "\(branch)@{upstream}"])
     if !upstream.ok {
-      // Best effort: the push already made the remote-tracking ref `gh` looks for.
+      // Best effort: `gh` looks for the remote-tracking ref, which is already there.
       _ = g(cwd, ["branch", "--set-upstream-to=\(remote)/\(branch)", branch])
     }
     return .success(summary(r))
@@ -96,7 +92,7 @@ extension Git {
     (r.stderr + r.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  /// Base branch for merges/PRs: origin/HEAD target, else main, else master (local).
+  /// origin/HEAD's target, else main, else master (local).
   public static func baseBranch(_ cwd: String) -> String? {
     if let s = output(g(cwd, ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])),
       s.hasPrefix("origin/"), s.count > 7
@@ -109,40 +105,36 @@ extension Git {
     return nil
   }
 
-  /// Path of the main checkout (first entry of `git worktree list`).
+  /// The first entry of `git worktree list`.
   public static func mainWorktreePath(_ cwd: String) -> String? {
     worktrees(cwd).first?.path
   }
 
-  /// True when the work tree has uncommitted changes to tracked files or untracked files.
-  /// `--no-optional-locks`: an agent may be running Git in this worktree, and a status
-  /// that writes its stat refresh back takes `index.lock`, failing the agent's command.
+  /// Changes to tracked files, or untracked files. `--no-optional-locks`: a status that writes its
+  /// stat refresh back takes `index.lock`, failing a command an agent may be running here.
   public static func isDirty(_ cwd: String) -> Bool {
     let r = g(cwd, ["--no-optional-locks", "status", "--porcelain"])
     return !r.ok || !r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
-  /// Merge `branch` into `base` inside the MAIN checkout, without ever switching its branch:
-  /// only runs when the main checkout is already on `base`, clean, and not in the middle of
-  /// another Git operation. `tip` and `baseTip` are the two commits the user confirmed: `tip`
-  /// is what gets merged and `baseTip` is what it is merged onto. A branch or a base that
-  /// has moved since is refused (`sourceMoved`, `baseMoved`) so the caller asks again.
-  /// Merges into one main checkout run one at a time, across processes.
+  /// Merge `branch` into `base` inside the MAIN checkout without switching its branch: only when it
+  /// is already on `base`, clean, and not mid-operation. `tip` and `baseTip` are the commits the
+  /// user confirmed; if either has moved the merge is refused (`sourceMoved`, `baseMoved`) so the
+  /// caller asks again. One at a time per main checkout, across processes.
   ///
-  /// The merge commit is built outside the checkout and published by moving `base` from
-  /// the confirmed commit only (`git update-ref` with the old value), so a switch or a commit
-  /// that slips in after the last check can't make it land anywhere else. The checkout's
-  /// index and files are brought along first, refusing rather than overwriting, and undone
-  /// file by file if that fails partway; `base` moves last.
-  /// `stage` is called at each step after the merge commit exists.
+  /// The merge commit is built outside the checkout and published by moving `base` from the
+  /// confirmed commit only (`git update-ref` with the old value), so a late switch or commit can't
+  /// make it land elsewhere. The index and files are brought along first, refusing rather than
+  /// overwriting, and undone file by file if that fails partway; `base` moves last. `stage` is
+  /// called at each step after the merge commit exists.
   package static func mergeIntoBase(
     mainRepo: String, branch: String, base: String, tip confirmed: String? = nil, baseTip confirmedBase: String? = nil,
     linkFile: (String, String) -> Bool = { linkat(AT_FDCWD, $0, AT_FDCWD, $1, 0) == 0 },
     stage: (MergeStage) -> Void = { _ in }
   ) -> Result<String, MergeFailure> {
     guard let gitDir = absoluteGitDir(mainRepo) else { return refuse("The main checkout isn't a Git repository.") }
-    // Without the lock two merges could interleave their checks and their cleanup, so a
-    // lock that can't be taken refuses the merge.
+    // Without the lock two merges could interleave their checks and cleanup, so failing to take it
+    // refuses the merge.
     let lock: Int32
     do throws(GitError) { lock = try lockCheckout(gitDir) } catch { return refuse(error.message) }
     defer { close(lock) }
@@ -151,10 +143,9 @@ extension Git {
       confirmedBase: confirmedBase, linkFile: linkFile, stage: stage)
   }
 
-  /// Takes the lock that keeps Walrus's own operations in one checkout apart, across
-  /// processes. Closing the returned descriptor releases it. It belongs to the descriptor, not
-  /// the process: taking it twice in one operation would wait forever. Without `wait` a lock
-  /// someone else holds is a refusal.
+  /// Keeps Walrus's own operations in one checkout apart, across processes. Closing the descriptor
+  /// releases the lock. It belongs to the descriptor, not the process: taking it twice in one
+  /// operation would wait forever. Without `wait` a held lock is a refusal.
   static func lockCheckout(_ gitDir: String, wait: Bool = true) throws(GitError) -> Int32 {
     let lock = open(gitDir + "/walrus-merge.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
     guard lock >= 0 else {
@@ -174,8 +165,8 @@ extension Git {
     return lock
   }
 
-  /// The checked-out branch, nil when detached. `currentBranch` asks Git for a short name,
-  /// which is `heads/main` when a tag is also called `main`.
+  /// Nil when detached. `currentBranch` asks Git for a short name, which is `heads/main` when a tag
+  /// is also called `main`.
   static func checkedOutBranch(_ cwd: String) -> String? {
     output(g(cwd, ["symbolic-ref", "--quiet", "HEAD"]))
       .flatMap { $0.hasPrefix("refs/heads/") ? String($0.dropFirst("refs/heads/".count)) : nil }
@@ -188,14 +179,13 @@ extension Git {
     .failure(MergeFailure(message: message, nothingChanged: true))
   }
 
-  /// The refusal for files Git doesn't track sitting where the merge would write.
   private static func refuseToOverwrite(_ blocked: [String], in folder: String) -> Result<String, MergeFailure> {
     refuse(
       "The merge would overwrite files in \(folder) that Git doesn't track (\(firstFew(blocked))). Move them out of the way first.")
   }
 
-  /// `mergeIntoBase` for a caller that already holds `lockCheckout`. `source` may be a remote
-  /// branch, and `mainRepo` any checkout that has `base` checked out.
+  /// For a caller that already holds `lockCheckout`. `source` may be a remote branch, and
+  /// `mainRepo` any checkout that has `base` checked out.
   static func mergeIntoBaseLocked(
     mainRepo: String, gitDir: String, source: GitBranchName, base: String, confirmed: String?, confirmedBase: String?,
     linkFile: (String, String) -> Bool = { linkat(AT_FDCWD, $0, AT_FDCWD, $1, 0) == 0 },
@@ -236,10 +226,10 @@ extension Git {
     }
     guard let before = commitID(mainRepo, "HEAD") else { return refuse("\(folderStart) has no commits yet.") }
     if let confirmedBase, confirmedBase != before { return baseMoved() }
-    // Nothing to merge: like `git merge`, say so and change nothing.
+    // Like `git merge`, say so and change nothing.
     if g(mainRepo, ["merge-base", "--is-ancestor", tip, before]).ok { return .success("Already up to date.") }
 
-    // What the merge would write, worked out without touching the checkout.
+    // Worked out without touching the checkout.
     let result: ProspectiveMerge
     switch prospectiveMerge(mainRepo, onto: before, incoming: tip) {
     case .failure(let e): return refuse(e.message)
@@ -259,27 +249,24 @@ extension Git {
     case .success: break
     }
 
-    // Hooks a merge would run before committing it. Running it can take long and run anything,
-    // so the checks after it are the ones that count.
+    // A hook can take long and run anything, so the checks after it are the ones that count.
     if let refusal = runPreMergeCommitHook(mainRepo, gitDir: gitDir, tree: result.tree) { return refuse(refusal) }
 
-    // The checks above took time. Look once more that this is still the confirmed branch at
-    // the confirmed commit; from here on nothing depends on it staying so, because the
-    // merge is published by moving `base` only if it is still at `before`.
+    // Still the confirmed branch at the confirmed commit? From here on nothing depends on it
+    // staying so: the merge is published by moving `base` only if it is still at `before`.
     guard checkedOutBranch(mainRepo) == base, commitID(mainRepo, "HEAD") == before, mergeHead() == nil else {
       return baseMoved()
     }
-    // The checkout was clean before the hook. Found only after its files were updated, an edit
-    // would leave the merge staged and unpublished.
+    // An edit found only after the files were updated would leave the merge staged and unpublished.
     let edited: [String]
     do throws(GitError) { edited = try hiddenEdits(mainRepo) } catch { return refuse(error.message) }
     if hasTrackedChanges(mainRepo) || !edited.isEmpty {
       return refuse("Tracked files in \(folder) changed while the pre-merge-commit hook ran, so nothing was merged. Commit or discard them first.")
     }
 
-    // The merge commit is built outside the checkout from the tree checked above, with the two
-    // confirmed commits as its parents. Merging the commit loses the branch name Git would put
-    // in the message, so say it. Signed when the user signs commits, as `git merge` would.
+    // Built from the tree checked above, with the two confirmed commits as parents. Merging a
+    // commit loses the branch name Git would put in the message, so say it. Signed when the user
+    // signs commits.
     let into = ["main", "master"].contains(base) ? "" : " into \(base)"
     let kind = source.remote ? "remote-tracking branch" : "branch"
     let sign = g(mainRepo, ["config", "--type=bool", "--get", "commit.gpgsign"]).stdout
@@ -301,9 +288,8 @@ extension Git {
     }
     stage(.publishing)
 
-    // `read-tree` refuses to overwrite untracked files but, like `git merge`, replaces
-    // ignored ones (a local `.env`), so they are looked for again: one may have appeared
-    // since the first scan, during the hook.
+    // `read-tree` refuses to overwrite untracked files but replaces ignored ones (a local `.env`).
+    // Look again: one may have appeared during the hook.
     switch untrackedPathsInTheWay(mainRepo, head: before, result: result.tree) {
     case .failure(let e):
       return refuse("Couldn't check for untracked files in the way, so nothing was merged. \(e.message)")
@@ -311,8 +297,7 @@ extension Git {
     case .success: break
     }
     stage(.updatingCheckout)
-    // What each path the merge touches is now, so a failed update can be undone without
-    // touching anything that wasn't this attempt's doing.
+    // So a failed update can be undone without touching anything this attempt didn't do.
     let snapshot: CheckoutSnapshot
     switch CheckoutSnapshot.take(mainRepo, gitDir: gitDir, from: before, to: merge, linkFile: linkFile, stage: stage) {
     case .failure(let e):
@@ -321,12 +306,12 @@ extension Git {
     }
     var retainOriginals = false
     defer { if !retainOriginals { snapshot.discard() } }
-    // Something appeared where the merge adds a file since the scan (a build wrote an ignored
-    // `.env`): `read-tree` would replace it, so nothing is written.
+    // A file appeared where the merge adds one (a build wrote an ignored `.env`): `read-tree` would
+    // replace it.
     if !snapshot.inTheWay.isEmpty { return refuseToOverwrite(snapshot.inTheWay, in: folder) }
-    // Git locks HEAD and its resolved branch when preparing an update through HEAD.
-    // If we observed another checkout, lock HEAD for verification as well as the named
-    // base. A switch between the observation and prepare is checked under those locks.
+    // Git locks HEAD and its resolved branch when preparing an update through HEAD. If we observed
+    // another checkout, lock HEAD for verification as well as the named base, so a switch in
+    // between is caught under those locks.
     _ = g(mainRepo, ["update-index", "-q", "--refresh"])
     let observed = headRef()
     stage(.observedHead)
@@ -374,15 +359,15 @@ extension Git {
           nothingChanged: false, landed: true))
     }
     stage(.checkoutLocked)
-    // A real switch can install its checkout before it discovers our HEAD lock. Its
-    // staged files can be outside every path in the snapshot.
+    // A real switch can install its checkout before it finds our HEAD lock, with staged files
+    // outside every path in the snapshot.
     guard stagedTree(mainRepo) == snapshot.baseTree else {
       return .failure(MergeFailure(
         message: "Couldn't verify the staged tree against the confirmed base. The merge stopped before updating the checkout. Inspect the staged changes with `git status`.",
         nothingChanged: false))
     }
-    // Refusal in the unpack-trees preflight owns no files. In particular, an editor
-    // may have already saved the incoming bytes before we recorded that path's inode.
+    // A refusal in the unpack-trees preflight owns no files: an editor may have saved the incoming
+    // bytes before we recorded that path's inode.
     let preview = g(mainRepo, ["read-tree", "-n", "-m", "-u", before, merge], timeout: 120)
     guard preview.ok else {
       return refuse("\(folderStart) couldn't be updated. Its files were left as found. \(fail(preview).message)")
@@ -456,8 +441,8 @@ extension Git {
     return .success("Merge made by the 'ort' strategy.")
   }
 
-  /// write-tree takes Git's index lock. A switch still writing its checkout may have the
-  /// old tree on disk, so an unlocked comparison can miss a competing checkout.
+  /// write-tree takes Git's index lock. A switch still writing may have the old tree on disk, so an
+  /// unlocked comparison can miss it.
   static func stagedTree(_ repo: String, indexFile: String? = nil) -> String? {
     var environment = Shell.repositoryNeutral()
     if let indexFile { environment["GIT_INDEX_FILE"] = indexFile }
@@ -465,9 +450,9 @@ extension Git {
     return index.ok ? index.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : nil
   }
 
-  /// read-tree has released the index by now. Take Git's lock before reading it again
-  /// and keep it through recovery or ref publication. A switch that won the lock
-  /// first may already have installed a different tree.
+  /// read-tree has released the index. Take Git's lock before reading it again, and keep it through
+  /// recovery or ref publication: a switch that won the lock first may have installed a different
+  /// tree.
   private static func withVerifiedIndex<T>(
     _ repo: String, tree: String, scratch: String, checkingFiles: Bool = false, perform: () throws -> T
   ) throws -> T {
@@ -487,8 +472,8 @@ extension Git {
       }
       close(fd)
     }
-    // write-tree needs its own lock, so run it against a private copy of the locked
-    // index. A diff can hide a missing empty blob behind an intent-to-add entry.
+    // write-tree needs its own lock, so run it on a private copy of the locked index. A diff can
+    // hide a missing empty blob behind an intent-to-add entry.
     let copy = scratch + "/verified-index"
     defer { unlink(copy) }
     guard copyfile(index, copy, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_CLONE | COPYFILE_EXCL)) == 0,
@@ -499,10 +484,9 @@ extension Git {
       throw GitError("The staged tree (\(actual.prefix(12))) differs from the expected tree (\(tree.prefix(12))).")
     }
     if checkingFiles {
-      // A failed sibling switch can replace files without writing the index. Check
-      // even assume-unchanged entries. Git's sparse mode checks a skip-worktree
-      // entry when it is present and lets a genuinely absent sparse file stay out.
-      // Work only on the copy so the user's flags and filesystem-monitor state survive.
+      // A failed sibling switch can replace files without writing the index, so check even
+      // assume-unchanged entries. Git's sparse mode checks a present skip-worktree entry and lets
+      // an absent one stay out. The copy keeps the user's flags and filesystem-monitor state.
       var environment = Shell.repositoryNeutral()
       environment["GIT_INDEX_FILE"] = copy
       let git = ["git", "-C", repo, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
@@ -522,11 +506,10 @@ extension Git {
     return try perform()
   }
 
-  /// Fast-forwards `worktree`'s branch to `commit` (a pull request's head, possibly a fork's)
-  /// without running anything from it or losing a local file: Git replaces ignored files on
-  /// a fast-forward even with `--no-overwrite-ignore` in some cases, so files in the way
-  /// (untracked or ignored) are looked for first and refused; hooks are off
-  /// (`core.hooksPath=/dev/null`), since a tracked hooks folder would be the incoming code's.
+  /// Fast-forwards to `commit` (a pull request's head, possibly a fork's) without running its code
+  /// or losing a local file. Git can replace ignored files even with `--no-overwrite-ignore`, so
+  /// files in the way are refused first; hooks are off, since a tracked hooks folder would be the
+  /// incoming code's.
   package static func fastForwardWithoutHooks(_ worktree: String, to commit: String) -> Result<Void, GitError> {
     guard let head = commitID(worktree, "HEAD"), let target = commitID(worktree, commit) else {
       return .failure(GitError("Couldn't read the worktree's commit or the one to update it to."))
@@ -549,14 +532,13 @@ extension Git {
     return r.ok ? .success(()) : .failure(fail(r))
   }
 
-  /// The state, just before `read-tree -m -u <from> <to>`, of every path that update
-  /// touches, so that one failing partway can be undone. Git checks everything before
-  /// writing, but then deletes and writes files one at a time, and a smudge filter or a full
-  /// disk can stop it in the middle, leaving the index at `from` and some files changed.
+  /// Every path `read-tree -m -u <from> <to>` touches, as it was just before. Git checks everything
+  /// first, but then writes files one at a time, and a smudge filter or a full disk can stop it
+  /// midway, leaving the index at `from` and some files changed.
   ///
-  /// Each clean file is kept in its working-tree form, including smudged bytes and link
-  /// targets. When hard linking is unavailable a separate copy must exist before Git
-  /// gets to remove anything. A change during the snapshot invalidates the checkout.
+  /// Each clean file is kept in its working-tree form, smudged bytes and link targets included.
+  /// Without hard links a separate copy must exist before Git removes anything. A change during the
+  /// snapshot invalidates the checkout.
   struct CheckoutSnapshot {
     struct Stamp: Equatable {
       let device: dev_t
@@ -605,18 +587,18 @@ extension Git {
       var mode: mode_t { (stamp?.mode ?? 0) & 0o7777 }
       var kept: String?
       var copied = false
-      /// The added half of a rename that only changes case, on a disk that ignores case: the
-      /// file here is the removed half's, whose entry takes care of both.
+      /// The added half of a case-only rename on a disk that ignores case: the removed half's entry
+      /// takes care of both.
       var alias = false
     }
     let top: String
     let baseTree: String
-    /// This attempt's own folder under `walrus-merge-undo`: another attempt's, kept after a
-    /// failed undo or a crash, is never touched.
+    /// This attempt's own folder under `walrus-merge-undo`: another attempt's, kept after a failed
+    /// undo or a crash, is never touched.
     let keep: String
     var entries: [Entry]
-    /// Something is at a path the merge adds (appeared since the obstacle scan): the update
-    /// must not run, or `read-tree` would replace it.
+    /// Paths the merge adds where something has appeared: `read-tree` would replace it, so the
+    /// update must not run.
     var inTheWay: [String] = []
 
     static func take(
@@ -649,7 +631,7 @@ extension Git {
           oldBlob: String(header[2]), newBlob: String(header[3])))
         i += 2
       }
-      // Tracked paths whose file differs from the index (stat-refreshed just before).
+      // Files that differ from the index (stat-refreshed just before).
       var dirty: Set<String> = []
       var rest = entries.filter { !$0.added }.map(\.path)[...]
       while !rest.isEmpty {
@@ -676,8 +658,8 @@ extension Git {
         let kind = (entries[k].stamp?.mode ?? 0) & S_IFMT
         if entries[k].added {
           entries[k].old = !exists
-          // A folder of tracked files the merge removes (a folder becoming a file) is Git's to
-          // replace; anything else there is someone's.
+          // A folder of tracked files that becomes a file is Git's to replace; anything else there
+          // is someone's.
           if exists, !entries[k].alias {
             let others = kind == S_IFDIR
               ? g(top, ["--literal-pathspecs", "ls-files", "--others", "-z", "--", entries[k].path]) : nil
@@ -707,17 +689,17 @@ extension Git {
         && copy.st_uid == original.st_uid && copy.st_gid == original.st_gid && copy.st_size == original.st_size
     }
 
-    /// An atomic save can have exactly the incoming bytes. Its new inode still invalidates
-    /// the snapshot, including a save after this path was recorded but before later paths.
+    /// An atomic save can have exactly the incoming bytes. Its new inode still invalidates the
+    /// snapshot.
     func changedPath() -> String? {
       entries.first { entry in
         do { return try Stamp.read(top + "/" + entry.path) != entry.stamp } catch { return true }
       }?.path
     }
 
-    /// The real read-tree repeats its preflight. If it refuses there, even a brand-new
-    /// inode with the incoming bytes belongs to someone else. Git starts its verbose
-    /// "Updating files" progress region inside check_updates, just before the first unlink.
+    /// The real read-tree repeats its preflight; if it refuses there, even a new inode with the
+    /// incoming bytes belongs to someone else. Git starts its verbose "Updating files" progress
+    /// region inside check_updates, just before the first unlink.
     func update(from: String, to: String) -> (Shell.Result, enteredFileUpdates: Bool) {
       let trace = keep + "/checkout-trace"
       defer { unlink(trace) }
@@ -732,8 +714,8 @@ extension Git {
       return (result, !result.ok && Self.enteredFileUpdates(trace))
     }
 
-    /// Filters can run Git before the parent has accepted the checkout. Only the
-    /// parent read-tree's own event permits undo. Missing evidence keeps the backups.
+    /// Filters can run Git before the parent has accepted the checkout: only the parent read-tree's
+    /// own event permits undo. Missing evidence keeps the backups.
     private static func enteredFileUpdates(_ trace: String) -> Bool {
       struct Event: Decodable {
         let event, sid: String
@@ -760,9 +742,9 @@ extension Git {
       return false
     }
 
-    /// Stage a copy on the checkout's volume before installing it. The saved copy survives
-    /// a failed write. Check the destination again after the copy and never replace a file
-    /// that appeared where Git had left a hole.
+    /// Stages a copy on the checkout's volume first, so the saved copy survives a failed write.
+    /// Checks the destination again afterwards and never replaces a file that appeared where Git
+    /// had left a hole.
     private func restore(_ e: Entry, replacing observed: Stamp?) -> Bool {
       guard let kept = e.kept, !passesThroughLink(e.path) else { return false }
       let full = top + "/" + e.path
@@ -784,11 +766,10 @@ extension Git {
       return renameatx_np(AT_FDCWD, source, AT_FDCWD, full, observed == nil ? UInt32(RENAME_EXCL) : 0) == 0
     }
 
-    /// Removes this attempt's folder only.
     func discard() { try? FileManager.default.removeItem(atPath: keep) }
 
-    /// True when a folder on the way to `path` (below the checkout's top) is now a link: a
-    /// file put back through it could land outside the checkout.
+    /// A folder on the way to `path` is now a link: a file put back through it could land outside
+    /// the checkout.
     private func passesThroughLink(_ path: String) -> Bool {
       var prefix = top
       for part in path.split(separator: "/").dropLast() {
@@ -799,8 +780,8 @@ extension Git {
       return false
     }
 
-    /// Git's id for what is at `full` now (a file through the path's filters, or a link's
-    /// target), nil for anything else.
+    /// Git's id for what is at `full` now (a file through its filters, or a link's target), else
+    /// nil.
     private func objectHere(_ path: String) -> String? {
       let full = top + "/" + path
       var st = stat()
@@ -819,9 +800,9 @@ extension Git {
       }
     }
 
-    /// Puts back what this attempt changed. The paths that were already someone's own
-    /// changes, left alone, come back by name; a path of ours that can't be put back is a
-    /// failure, and then the kept copies stay in the git dir.
+    /// Puts back what this attempt changed. Returns the paths left alone because they were
+    /// someone's own changes; a path of ours that can't be put back is a failure, and the kept
+    /// copies then stay in the git dir.
     func undo(checkoutStart: timespec) throws -> [String] {
       var leftAsFound: [String] = []
       var stuck: [String] = []
@@ -840,8 +821,8 @@ extension Git {
         do { observed = try Stamp.read(full) } catch { stuck.append(e.path); continue }
         if observed == e.stamp, !e.copied || objectHere(e.path) == e.oldBlob { continue }
         if let current = observed {
-          // A copied backup doesn't pin the inode. Even reuse of its number says nothing
-          // about who wrote the current bytes. Require the incoming type and blob as well.
+          // A copied backup doesn't pin the inode, and even a reused number says nothing about who
+          // wrote the bytes: require the incoming type and blob as well.
           let regular = current.mode & S_IFMT == S_IFREG
           guard current.mode & S_IFMT == e.newMode & S_IFMT,
             !regular || current.mode & 0o100 == e.newMode & 0o100,
@@ -849,16 +830,16 @@ extension Git {
           else { stuck.append(e.path); continue }
           if let original = e.stamp, current.device == original.device, current.inode == original.inode,
             current.birthSeconds == original.birthSeconds, current.birthNanoseconds == original.birthNanoseconds {
-            // Git can flip the executable bit in place. Change only that original, through
-            // its hard link when available. A copied original is installed with a fresh check.
+            // Git can flip the executable bit in place. Change only that original, through its hard
+            // link when available; a copied one is installed with a fresh check.
             guard regular, e.oldBlob == e.newBlob, e.oldMode != e.newMode, let kept = e.kept,
               e.copied ? restore(e, replacing: current) : chmod(kept, e.mode) == 0
             else { stuck.append(e.path); continue }
             continue
           }
-          // The last identity check and Git's own preflight span many paths. An editor
-          // can still rename its save into place during that gap. Git did not create
-          // a replacement inode that already existed before the command started.
+          // The identity check and Git's preflight span many paths, so an editor can still rename a
+          // save into place in between. Git didn't create an inode that existed before the command
+          // started.
           guard (current.birthSeconds, current.birthNanoseconds) > (checkoutStart.tv_sec, checkoutStart.tv_nsec)
           else { stuck.append(e.path); continue }
         }
@@ -877,7 +858,7 @@ extension Git {
           stuck.append(e.path)
         }
       }
-      // Verified, not assumed: each of ours is `from`'s version again.
+      // Verified, not assumed.
       for e in entries where e.old && !e.alias && !stuck.contains(e.path) {
         let restored: Stamp?
         do { restored = try Stamp.read(top + "/" + e.path) } catch { stuck.append(e.path); continue }
@@ -893,16 +874,14 @@ extension Git {
     }
   }
 
-  /// Where `mergeIntoBase` is between building the merge commit and finishing, for tests
-  /// that put another process's change into exactly that gap.
+  /// Lets tests put another process's change into exactly these gaps.
   package enum MergeStage: Equatable, Sendable {
     case publishing, updatingCheckout, recordedPath(String), observedHead, checkoutLocked, startingCheckout, recoveringCheckout, checkoutUpdated
   }
 
-  /// The `pre-merge-commit` hook, run the way `git merge` runs it but with the merge result
-  /// in a temporary index instead of the checkout's: the checkout isn't touched until the
-  /// merge is published. Nil when there is no hook or it agrees; otherwise why the merge
-  /// was refused. `commit-msg` and `prepare-commit-msg` don't run: the message is fixed.
+  /// Runs `pre-merge-commit` as `git merge` does, but with the result in a temporary index: the
+  /// checkout isn't touched until the merge is published. Nil when it agrees or there is none.
+  /// `commit-msg` and `prepare-commit-msg` don't run: the message is fixed.
   private static func runPreMergeCommitHook(_ cwd: String, gitDir: String, tree: String) -> String? {
     let index = gitDir + "/walrus-merge-index"
     try? FileManager.default.removeItem(atPath: index)
@@ -919,23 +898,20 @@ extension Git {
     return "The pre-merge-commit hook refused the merge, so nothing was merged." + (r.status == 124 ? " It timed out." : " \(detail)")
   }
 
-  /// `post-merge`, as `git merge` runs it after a merge that wasn't squashed. What it says or
-  /// how it exits doesn't change the merge, which has already landed.
+  /// As `git merge` runs it. Its output and exit don't change the merge, which has already landed.
   private static func runPostMergeHook(_ cwd: String) {
     _ = g(cwd, ["hook", "run", "--ignore-missing", "post-merge", "--", "0"], timeout: 600)
   }
 
-  /// The tree a merge of `incoming` onto `onto` would produce, and the paths it can't
-  /// resolve, from `git merge-tree`: the same merge machinery and the same `merge.*`
-  /// settings as `git merge`, with nothing written to the checkout or the index.
+  /// The tree a merge would produce and the paths it can't resolve, from `git merge-tree`: the same
+  /// machinery and `merge.*` settings as `git merge`, writing nothing to the checkout or index.
   package struct ProspectiveMerge {
     package var tree: String
     package var conflicts: [String]
   }
 
-  /// What merging `incoming` onto `onto` would give, changing nothing. `mergeBase` replaces the
-  /// common ancestor: with a commit's parent it is what a rebase does to copy that commit.
-  /// `onto` and `mergeBase` may then be trees (Git 2.45 or newer).
+  /// `mergeBase` replaces the common ancestor: with a commit's parent it is what a rebase does to
+  /// copy that commit. `onto` and `mergeBase` may then be trees (Git 2.45 or newer).
   package static func prospectiveMerge(
     _ cwd: String, onto: String, incoming: String, mergeBase: String? = nil
   ) -> Result<ProspectiveMerge, GitError> {
@@ -943,7 +919,7 @@ extension Git {
       cwd,
       ["--no-optional-locks", "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z"] + (mergeBase.map { ["--merge-base=" + $0] } ?? [])
         + [onto, incoming], timeout: 120)
-    // 0 is a clean merge and 1 a conflicted one; both print the tree first.
+    // 0 is a clean merge, 1 a conflicted one; both print the tree first.
     let fields = r.stdout.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)
     guard r.status == 0 || r.status == 1, let tree = fields.first, tree.count >= 40, tree.allSatisfy(\.isHexDigit)
     else {
@@ -963,13 +939,11 @@ extension Git {
     return .success(ProspectiveMerge(tree: tree, conflicts: r.status == 1 ? conflicts : []))
   }
 
-  /// Untracked files in the checkout that sit where the merge result `result` (a tree) has a
-  /// path `head` doesn't. Git refuses to overwrite untracked files but silently replaces
-  /// ignored ones (a local `.env`), and `--no-overwrite-ignore` only protects fast-forwards,
-  /// so this is checked here. The result tree is compared, not the incoming branch: with
-  /// `merge.directoryRenames` a file the branch adds under a folder the base renamed lands
-  /// under the new name. Assumes the index matches `head`, which the caller has verified.
-  /// A scan that can't be completed is a failure, never "nothing in the way".
+  /// Untracked files where the result tree has a path `head` doesn't. Git silently replaces ignored
+  /// ones (a local `.env`), and `--no-overwrite-ignore` only protects fast-forwards. Compares the
+  /// result tree, not the branch: with `merge.directoryRenames` a file can land under a folder's
+  /// new name. Assumes the index matches `head`, which the caller has verified. A scan that can't
+  /// be completed is a failure, never "nothing in the way".
   package static func untrackedPathsInTheWay(_ cwd: String, head: String, result: String) -> Result<[String], GitError> {
     let r = g(cwd, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", head, result])
     guard r.ok else { return .failure(fail(r)) }
@@ -978,8 +952,7 @@ extension Git {
       var st = stat()
       return lstat(path, &st) == 0 ? st.st_mode & S_IFMT : nil
     }
-    // What is on disk at each added path, or at the first parent that isn't a folder (a
-    // file where the merge needs a folder is in the way too).
+    // At each added path, or at the first parent that isn't a folder.
     var obstacles: [String] = []
     var seen: Set<String> = []
     for path in r.stdout.split(separator: "\0") {
@@ -994,10 +967,9 @@ extension Git {
         }
       }
     }
-    // Git decides which of those are untracked, so a file tracked under another spelling
-    // on a case-insensitive disk (a rename that only changes case) doesn't block the merge,
-    // and an untracked one does. Git ignores case for ASCII letters only: anything on disk it
-    // can't account for either way is in the way too.
+    // Git decides which are untracked, so a case-only rename on a case-insensitive disk doesn't
+    // block the merge. Git ignores case for ASCII letters only: anything on disk it can't account
+    // for is in the way too.
     var blocked: [String] = []
     var rest = obstacles[...]
     while !rest.isEmpty {
@@ -1043,9 +1015,9 @@ extension Git {
     return false
   }
 
-  /// Files whose edits Git was told not to look for (`assume-unchanged`, `skip-worktree`) and
-  /// that have some. `git status` calls them clean, and `git rebase --abort` overwrites them.
-  /// A skipped file that isn't on disk, as in a sparse checkout, is fine.
+  /// Edits to files Git was told not to look at (`assume-unchanged`, `skip-worktree`). `git status`
+  /// calls them clean, and `git rebase --abort` overwrites them. A skipped file that isn't on disk,
+  /// as in a sparse checkout, is fine.
   static func hiddenEdits(_ cwd: String) throws(GitError) -> [String] {
     guard let top = topLevel(cwd) else { throw GitError("Couldn't find the checkout's top folder.") }
     let marked = try checked(g(top, ["ls-files", "-v", "-z"], timeout: 60)).split(separator: "\0")
@@ -1053,7 +1025,7 @@ extension Git {
       .filter { entryExists(top + "/" + $0) }
     if marked.isEmpty { return [] }
     let index = try checked(g(top, ["rev-parse", "--path-format=absolute", "--git-path", "index"]))
-    // Ask again with the marks taken off, in a copy. Its times decide which files Git reads.
+    // Take the marks off in a copy. Its times decide which files Git reads.
     let copy = NSTemporaryDirectory() + "walrus-index-" + UUID().uuidString
     defer { unlink(copy) }
     guard copyfile(index, copy, nil, copyfile_flags_t(COPYFILE_ALL)) == 0 else {
@@ -1073,32 +1045,32 @@ extension Git {
     "Git was told to ignore changes to \(firstFew(paths)), and there are some. Take the mark off with `git update-index --no-assume-unchanged` or `--no-skip-worktree`, then commit or discard them."
   }
 
-  /// Keep the original branch. A recovery branch anchors detached HEAD and saves the working
-  /// tree, with a separate parent for the staged tree when both versions are needed.
+  /// Keeps the original branch. A recovery branch anchors detached HEAD and saves the working tree,
+  /// with a separate parent for the staged tree when both are needed.
   public static func removeWorktreeKeepingBranch(path: String) -> Result<String?, GitError> {
-    // Nobody will recreate this one, so name earlier work now if there is nothing newer.
+    // Nobody will recreate this one, so name earlier work if there is nothing newer.
     removeWorktreeSaving(path: path).map { $0.recoveryBranch ?? $0.earlierBranches.last }
   }
 
   /// What `removeWorktreeSaving` kept of a checkout it removed.
   struct WorktreeSave: Equatable, Sendable {
-    /// The repository's main checkout.
+    /// The main checkout.
     var main: String
-    /// The commit the checkout was on.
+    /// The checkout's HEAD.
     var head: String
     /// The `walrus-wt-delete-<n>` branch made for it: uncommitted work, or a detached HEAD.
     var recoveryBranch: String?
     /// The commit holding the files as they were on disk, when anything was uncommitted.
     var workingCommit: String?
     var extras: String?
-    /// The index's tree, whenever `workingCommit` is set (it equals HEAD's when nothing was staged).
+    /// Set whenever `workingCommit` is (equals HEAD's tree when nothing was staged).
     var indexTree: String?
     /// Work saved at this path before and never put back, on branches of its own.
     var earlierBranches = [String]()
   }
 
-  /// `removeWorktreeKeepingBranch`, saying exactly what was saved, so a caller that brings
-  /// the checkout back doesn't have to infer it from the shape of the recovery commits.
+  /// `removeWorktreeKeepingBranch`, saying exactly what was saved, so a caller that brings the
+  /// checkout back needn't infer it.
   static func removeWorktreeSaving(
     path: String, listed: ListedWorktreeRemoval? = nil, cleanCheckout: GitWorktree? = nil,
     requireNoIgnored: Bool = false, keepNotes: Bool = false, checkoutLocked: Bool = false, skills: SkillStore? = nil,
@@ -1108,7 +1080,7 @@ extension Git {
       let lock = try removalLock(path)
       defer { close(lock) }
       if case .cleared(let kept, let main) = try finishRecreate(path) {
-        // Cut off while it was coming back: it is gone again, with its saved work still noted.
+        // A recreate was cut off: it is gone again, with its saved work still noted.
         guard kept.isEmpty, listed == nil, cleanCheckout == nil, keepNotes,
           case let notes = try RemovalNotes(path, main: main), let head = notes.head else {
           throw GitError("The worktree was still being recreated, so it was cleared away. "
@@ -1132,8 +1104,8 @@ extension Git {
       let operation = checkoutLocked ? nil : try lockCheckout(job.admin, wait: false)
       defer { if let operation { close(operation) } }
       let bulk = listed?.managedRoot != nil
-      // Git can't see skill copies. Held until the folder is gone, so what is saved below is
-      // what the fingerprints then prove unchanged.
+      // Git can't see skill copies. Held until the folder is gone, so the fingerprints prove what
+      // is saved below unchanged.
       let held = try holdSkills(wt.path, common: job.common, skills)
       defer { held?.release() }
       let savesNothing = bulk || requireNoIgnored
@@ -1146,7 +1118,7 @@ extension Git {
       let before = try WorktreeContents(wt.path, main: main.path, head: head, cleanOnly: cleanOnly,
                                         bulk: bulk, inventory: inventory)
       if requireNoIgnored {
-        // Skill files Walrus placed and nobody changed can be placed again. Anything beside them counts.
+        // Unchanged skill files Walrus placed can be placed again. Anything beside them counts.
         let ignored = try checked(g(wt.path, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]))
         guard ignored.split(separator: "\0").allSatisfy({ inventory.exempt.contains(String($0)) }) else { throw GitError("Unexpected ignored files in the new checkout.") }
       }
@@ -1232,12 +1204,12 @@ extension Git {
           $0.path == wt.path && $0.branch == wt.branch && $0.head == head && $0.isLocked
         }) else { throw GitError("Git registration or HEAD changed during removal.") }
         try verifyRemovalNotes(save, base: bases[0])
-        // Git has no atomic compare-and-remove. The old name cannot target these
-        // files after rename. Open descriptors and external ref writers can still race.
+        // Git has no atomic compare-and-remove. The old name cannot target these files after the
+        // rename; open descriptors and external ref writers can still race.
         try job.unregister()
         removalCheckpoint?(.unregistered)
-        // Both renames are still reversible. Catch changes from writers already
-        // inside either directory during the slower Git checks.
+        // Both renames are still reversible: catch writers that were already inside either
+        // directory during the slower Git checks.
         var final = RemovalInventory(), admin = RemovalInventory()
         try final.walk(job.parked, expected: job.rootID)
         try admin.walk(job.registration, administrative: true, expected: job.adminID)
@@ -1265,30 +1237,30 @@ extension Git {
 
   static let deleteBranchPrefix = "walrus-wt-delete-"
 
-  /// Git-dir markers of an unfinished merge, rebase, cherry-pick, revert or bisect.
+  /// Of an unfinished merge, rebase, cherry-pick, revert or bisect.
   static let inProgressOperations = [
     "MERGE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START",
   ]
 
   static func checked(_ r: Shell.Result) throws(GitError) -> String {
     guard r.ok else { throw fail(r) }
-    // Paths may end in CR or LF. Drop only Git's terminating LF, even after a CR.
+    // Paths may end in CR or LF: drop only Git's terminating LF.
     let bytes = r.stdout.utf8
     return bytes.last == 10 ? String(decoding: bytes.dropLast(), as: UTF8.self) : r.stdout
   }
 
-  /// Settings that would let an index other than the live one hide edits or start helpers:
-  /// hooks, a split index (whose shared part git looks for beside the live index), a file
-  /// system monitor's cached answers, and `core.ignoreStat`.
+  /// Settings that would let another index hide edits or start helpers: hooks, a split index (whose
+  /// shared part git looks for beside the live one), a file system monitor's cached answers, and
+  /// `core.ignoreStat`.
   static let throwawayIndexConfig = [
     "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false", "-c", "core.fsmonitor=false",
     "-c", "core.ignoreStat=false", "-c", "core.fileMode=true",
   ]
 
-  /// Git reading and writing `index` instead of the checkout's own index. It runs in
-  /// `gitEnvironment`, not through `/usr/bin/env`: an inherited `GIT_CONFIG_COUNT`,
-  /// `GIT_CONFIG_PARAMETERS` or `GIT_CONFIG_KEY_*` would otherwise add settings after the
-  /// `-c` overrides were read, and `GIT_DIR` or `GIT_WORK_TREE` would point it elsewhere.
+  /// Git on `index` instead of the checkout's own. Runs in `gitEnvironment`, not through
+  /// `/usr/bin/env`: an inherited `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS` or `GIT_CONFIG_KEY_*`
+  /// would add settings after the `-c` overrides, and `GIT_DIR` or `GIT_WORK_TREE` would point
+  /// elsewhere.
   static func gitWithIndex(_ index: String, _ args: [String], input: String? = nil, timeout: TimeInterval = 60)
     -> Shell.Result
   {
@@ -1298,8 +1270,8 @@ extension Git {
     return Shell.capture(git, args, env: env, cwd: nil, timeout: timeout, input: input)
   }
 
-  /// A fresh index hashes files tracked by either HEAD or the live index, plus nonignored
-  /// untracked files. Neither cached stat information nor status settings can hide edits.
+  /// A fresh index hashes files tracked by HEAD or the live index, plus nonignored untracked ones,
+  /// so neither cached stat information nor status settings can hide edits.
   static func workingTreeForRemoval(_ path: String, headTree: String) throws(GitError) -> String {
     let inventory = try inspectRemoval(path)
     var extra = WorktreeExtras()
@@ -1316,7 +1288,7 @@ extension Git {
     guard !inProgressOperations.contains(where: { FileManager.default.fileExists(atPath: gitDir + "/" + $0) }) else {
       throw GitError("Finish or abort the Git operation in this worktree before retrying removal.")
     }
-    // Deinitialized submodules can still have local-only commits in this worktree's git dir.
+    // Deinitialized submodules can still have local-only commits in this git dir.
     guard !FileManager.default.fileExists(atPath: gitDir + "/modules") else {
       throw GitError("Back up the worktree's local submodule repositories and remove the worktree manually.")
     }
@@ -1329,13 +1301,13 @@ extension Git {
     }
     _ = try gi(["read-tree", headTree])
     // Overlay live entries, including intent-to-add. A staged deletion leaves its HEAD path
-    // tracked here so even a newly ignored working copy is saved. Git C-quotes raw path bytes
-    // for the line-oriented --index-info format.
+    // tracked, so even a newly ignored working copy is saved. Git C-quotes raw path bytes for the
+    // line-oriented --index-info format.
     let stagedEntries = g(path, ["-c", "core.quotePath=true", "ls-files", "--stage"])
     guard stagedEntries.ok else { throw fail(stagedEntries) }
     _ = try gi(["update-index", "--index-info"], input: stagedEntries.stdout)
-    /// Where case doesn't count, a file whose rename was staged is here under both names. Keep
-    /// the one it has now. Returns what is left, by its form without case.
+    /// Where case doesn't count, a staged rename is here under both names: keep the one it has now.
+    /// Returns what is left, by its caseless form.
     func oneSpelling(_ spellings: [String: String]) throws(GitError) -> [String: [String]] {
       let names = try gi(["ls-files", "-z"]).split(separator: "\0").map(String.init)
       var same = Dictionary(grouping: names) { checkoutKey($0, ignoringCase: true) }
@@ -1343,7 +1315,7 @@ extension Git {
       let old = Set(try gi(["ls-tree", "-r", "-z", "--name-only", headTree]).split(separator: "\0").map(String.init))
       var stale = [String]()
       for (key, both) in same where both.count > 1 {
-        // A commit can have both names, on a disk that can't. That is how it was.
+        // A commit can have both names, on a disk that can't.
         if both.allSatisfy(old.contains) { continue }
         guard let kept = both.first(where: { $0 == spellings[key] }) ?? both.first(where: { !old.contains($0) }) else { continue }
         stale += both.filter { $0 != kept }
@@ -1365,8 +1337,8 @@ extension Git {
         extra.spellings?[names[0]] = disk
       }
     }
-    // A gitlink records only a commit ID. Removing a populated submodule or embedded repo
-    // could discard its files, index and even its object database.
+    // A gitlink records only a commit ID: removing a populated submodule or embedded repo could
+    // discard its files, index and even object database.
     let entries = try gi(["ls-files", "--stage", "-z"])
     for entry in entries.split(separator: "\0") where entry.hasPrefix("160000 ") {
       guard let tab = entry.firstIndex(of: "\t") else { throw GitError("Couldn't identify a submodule.") }
@@ -1376,8 +1348,8 @@ extension Git {
         throw GitError("Back up the submodule or embedded repository at '\(child)' and remove it manually.")
       }
     }
-    // git add runs clean filters, including EOL conversion. Hash the actual regular
-    // files in one batch. Feed C-quoted paths back to Git to preserve tabs and newlines.
+    // git add runs clean filters, including EOL conversion, so hash the actual files, in one batch.
+    // Feed C-quoted paths back to preserve tabs and newlines.
     let regular = entries.split(separator: "\0").filter { $0.hasPrefix("100") }
     let quoted = try gi(["-c", "core.quotePath=true", "ls-files", "--stage"])
       .split(separator: "\n").filter { $0.hasPrefix("100") }
@@ -1404,14 +1376,14 @@ extension Git {
     return try gi(["write-tree"])
   }
 
-  /// Undo a checkout acquired for an abandoned spawn. Even a checkout hook can leave
-  /// local work, so only discard a pristine checkout and compare-and-delete its original ref.
+  /// Undoes a checkout acquired for an abandoned spawn. A checkout hook can leave local work, so
+  /// only a pristine checkout is discarded and its original ref compare-and-deleted.
   package static func discardUnusedWorktree(_ wt: NewWorktree) -> Result<Void, GitError> {
     discardUnusedWorktree(wt, skills: nil)
   }
 
   package static func discardUnusedWorktree(_ wt: NewWorktree, skills: SkillStore?) -> Result<Void, GitError> {
-    // Whatever happens next, no thread will start in this checkout as a new one.
+    // No thread will start in this checkout as a new one.
     FreshWorktrees.forget(wt.path, token: wt.freshToken)
     let target = realPath(wt.path)
     let trees = worktrees(wt.repo)
@@ -1436,8 +1408,8 @@ extension Git {
   }
 
   private static func createDeleteBranch(_ path: String, commit: String, job: inout RemovalJournal) throws(GitError) -> String {
-    // A number can be blocked by a lock Git left behind, so each attempt takes another.
-    // An empty expected old value ensures a concurrent cleanup cannot overwrite a branch.
+    // A number can be blocked by a lock Git left behind, so each attempt takes another. The empty
+    // expected old value keeps a concurrent cleanup from overwriting a branch.
     for attempt in 0..<5 {
       let name = deleteBranchPrefix + String(try nextDeleteBranchNumber(path) + attempt)
       job.branch = name
@@ -1448,7 +1420,7 @@ extension Git {
     throw GitError("Couldn't create a \(deleteBranchPrefix)<n> branch. Check the repository's refs before retrying.")
   }
 
-  /// One past the highest existing `walrus-wt-delete-<n>`, so numbers are never reused.
+  /// Numbers are never reused.
   private static func nextDeleteBranchNumber(_ path: String) throws(GitError) -> Int {
     let refs = try checked(g(path, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/\(deleteBranchPrefix)*"]))
     let last = refs.split(separator: "\n").reduce(0) { highest, name in
@@ -1458,7 +1430,7 @@ extension Git {
     return last + 1
   }
 
-  /// Symlink-free path: git reports realpaths (/private/var/... for /var/...).
+  /// Git reports realpaths (/private/var/... for /var/...).
   static func realPath(_ path: String) -> String { existingRealPath(path) ?? path }
 
   /// realpath(3), nil when `path` doesn't exist.
@@ -1504,36 +1476,33 @@ extension Git {
     return .success(())
   }
 
-  /// Commits on `branch` not on `base`.
   public static func commitsAhead(_ cwd: String, base: String, branch: String) -> Int {
     Int(g(cwd, ["rev-list", "--count", "\(base)..\(branch)"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
   }
 
-  /// Diff text to describe a commit: staged changes, or all changes (tracked + untracked) when
-  /// nothing is staged. Capped at `maxBytes`.
+  /// Staged changes, or all changes (untracked included) when nothing is staged. Capped at
+  /// `maxBytes`.
   public static func diffForCommitMessage(_ cwd: String, maxBytes: Int = 60_000) -> String {
     guard maxBytes > 0, let root = topLevel(cwd) else { return "" }
     let files = changedFiles(root)
     let hasStaged = files.contains { $0.area == .staged }
     var text: String
     var cut = false
-    /// Only the first `maxBytes` of a tracked diff are ever used, so git is stopped there
-    /// instead of holding a monorepo-sized diff in memory first.
+    /// Stops git at `maxBytes` instead of holding a monorepo-sized diff in memory.
     func bounded(_ args: [String]) -> String {
       let r = Shell.runBounded(
         ["git", "-c", "core.quotepath=off", "-C", root] + args, timeout: 30, maxStdoutBytes: maxBytes)
       cut = r.truncated
       return r.stdout
     }
-    // `--no-ext-diff`: a `diff.external` tool would print its own format (or open a window).
+    // A `diff.external` tool would print its own format (or open a window).
     if hasStaged {
       text = bounded(["diff", "--cached", "--no-color", "--no-ext-diff", "-M"])
     } else {
       let hasHead = g(root, ["rev-parse", "--verify", "--quiet", "HEAD"]).ok
       text = hasHead ? bounded(["diff", "HEAD", "--no-color", "--no-ext-diff", "-M"]) : ""
       for f in files where f.area == .untracked && text.utf8.count < maxBytes {
-        // Only the first `maxBytes` are kept, so a large new file (a log, a build output)
-        // isn't read whole into memory just to be cut.
+        // A large new file isn't read whole just to be cut.
         let size = (try? FileManager.default.attributesOfItem(atPath: root + "/" + f.path))?[.size] as? Int ?? 0
         text += size > maxBytes ? "New file \(f.path) (\(size) bytes, not shown)\n" : untrackedDiff(root, path: f.path)
       }
@@ -1551,33 +1520,40 @@ public enum CommitMessageAI {
   public static let prompt =
     "Write a concise conventional commit message (subject ≤ 72 chars, optional body) for this diff. Output only the message."
 
-  /// Stands in for "instruction + diff" in an argv, for CLIs that take the whole prompt from
-  /// their `-p` argument and ignore stdin (Grok).
+  /// Stands in for "instruction + diff" in an argv, for CLIs that ignore stdin (Grok).
   public static let combinedPromptArg = "{prompt+diff}"
-  /// Argv has to fit macOS's ~1 MB ARG_MAX (bytes, shared with the environment), so a diff
-  /// passed inline is capped in UTF-8 bytes with plenty of headroom.
+  /// Argv has to fit macOS's ~1 MB ARG_MAX (shared with the environment), so an inline diff is
+  /// capped in UTF-8 bytes with headroom.
   static let inlineDiffLimit = 200_000
-  /// CLIs that run from Walrus's scratch folder rather than the repo: they get everything on
-  /// stdin, and Cursor's `--trust` would otherwise mark the user's repo trusted for good.
+  /// CLIs run from Walrus's scratch folder with everything on stdin: Cursor's `--trust` would
+  /// otherwise mark the user's repo trusted for good.
   static let scratchDirCommands: Set<String> = ["cursor-agent"]
   static var scratchDir: URL { Paths.supportDir.appendingPathComponent("commit-message") }
 
-  /// One-shot print-mode command lines to try in order, per agent id. Commands that carry
-  /// `prompt` get the diff on stdin; commands without it get instruction and diff together on
-  /// stdin (Cursor reads stdin only when there is no positional prompt).
+  /// Cursor only reads stdin without a positional prompt. Its read-only ask mode uses --trust in
+  /// the scratch directory to avoid a workspace prompt.
+  private static let commandsByAgent = [
+    "claude": [["claude", "-p", "--model", "haiku", prompt], ["claude", "-p", prompt]],
+    "codex": [["codex", "exec", prompt]],
+    "agy": [["agy", "-p", prompt]],
+    "grok": [["grok", "-p", combinedPromptArg]],
+    "cursor": [["cursor-agent", "-p", "--mode", "ask", "--trust"]],
+  ]
+
   public static func commands(agent: String) -> [[String]] {
-    switch agent {
-    case "claude": [["claude", "-p", "--model", "haiku", prompt], ["claude", "-p", prompt]]
-    case "codex": [["codex", "exec", prompt]]
-    case "agy": [["agy", "-p", prompt]]
-    case "grok": [["grok", "-p", combinedPromptArg]]
-    // Read-only ask mode; --trust skips the workspace-trust prompt that blocks print mode.
-    case "cursor": [["cursor-agent", "-p", "--mode", "ask", "--trust"]]
-    default: [["claude", "-p", prompt]]
-    }
+    commandsByAgent[agent] ?? [["claude", "-p", prompt]]
   }
 
-  /// Strip code fences / surrounding quotes the model may add.
+  /// Excludes the fallback, so a custom agent never sends the diff to another provider.
+  package static let supportedAgents = Set(commandsByAgent.keys)
+
+  /// The agent whose CLI may write a commit message for a thread running `agent`; nil when the
+  /// button must not be offered. `available`: on and installed.
+  package static func generator(for agent: String, available: [AgentSpec]) -> AgentSpec? {
+    supportedAgents.contains(agent) ? available.first { $0.id == agent } : nil
+  }
+
+  /// Models may add code fences or quotes.
   public static func clean(_ raw: String) -> String {
     var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if s.hasPrefix("```") {
@@ -1589,16 +1565,16 @@ public enum CommitMessageAI {
     return s
   }
 
-  /// The longest prefix of whole characters that fits in `bytes` of UTF-8.
+  /// Whole characters only.
   package static func utf8Prefix(_ s: String, bytes: Int) -> String {
     guard s.utf8.count > bytes else { return s }
     var end = s.utf8.index(s.utf8.startIndex, offsetBy: bytes)
-    // Step back to a character boundary (String.Index(_:within:) is nil inside one).
+    // String.Index(_:within:) is nil inside a character.
     while String.Index(end, within: s) == nil { end = s.utf8.index(before: end) }
     return String(s[..<end])
   }
 
-  /// Arguments (after the executable) and stdin for one command line; see `commands`.
+  /// For one command line; see `commands`.
   package static func invocation(_ cmd: [String], diff: String) -> (args: [String], input: String) {
     let args = Array(cmd.dropFirst())
     if let i = args.firstIndex(of: combinedPromptArg) {
@@ -1610,9 +1586,7 @@ public enum CommitMessageAI {
     return (args, prompt + "\n\n" + diff)
   }
 
-  public static func generate(agent: String, cwd: String, diff: String, timeout: TimeInterval = 60)
-    -> Result<String, GitError>
-  {
+  public static func generate(agent: String, cwd: String, diff: String) -> Result<String, GitError> {
     guard !diff.isEmpty else { return .failure(GitError("No changes to describe.")) }
     var lastErr = "agent CLI not found"
     for cmd in commands(agent: agent) {
@@ -1623,7 +1597,7 @@ public enum CommitMessageAI {
         try? FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
         dir = scratchDir.path
       }
-      let r = Shell.runWithInput(exe, args, input: input, cwd: dir, timeout: timeout)
+      let r = Shell.runWithInput(exe, args, input: input, cwd: dir, timeout: 60)
       let out = clean(r.stdout)
       if r.ok, !out.isEmpty { return .success(out) }
       lastErr = r.status == 124 ? "timed out" : (r.stderr.trimmingCharacters(in: .whitespacesAndNewlines))

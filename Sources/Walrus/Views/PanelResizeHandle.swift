@@ -1,20 +1,17 @@
 import AppKit
 import SwiftUI
 
-/// The leading edge of a side panel, or the top edge of one along the bottom: a hairline in a grab strip of its own, dragged by an
-/// AppKit view. A SwiftUI gesture overlaid on the panel lost its hits and cursor to the text
-/// views and terminals beside it, which left about a point of edge that could be caught.
+/// AppKit-backed resize handle. A SwiftUI gesture overlay loses hits and cursor updates to adjacent
+/// text views and terminals.
 struct PanelResizeHandle: View {
   /// The strip takes layout space, so no neighbor ever lies under it.
   static let width: CGFloat = 9
 
   let label: String
-  /// The panel's width (its height, along the bottom) now; a drag measures from the value it
-  /// started on.
+  /// Current panel size along the drag axis; drags measure relative to drag start.
   let panelWidth: CGFloat
-  /// The direction it is dragged in.
   var axis: Axis = .horizontal
-  /// The width the pointer asks for while dragging, before any clamping.
+  /// Requested unclamped size while dragging.
   let drag: (CGFloat) -> Void
   let end: () -> Void
   let reset: () -> Void
@@ -47,7 +44,7 @@ struct PanelResizeHandle: View {
   }
 }
 
-/// Drags an edge between two areas. `panelWidth` is the size of the one after it.
+/// AppKit drag view; `panelWidth` is the trailing/bottom panel's size.
 struct PanelDragArea: NSViewRepresentable {
   let panelWidth: CGFloat
   let axis: Axis
@@ -119,7 +116,7 @@ struct PanelDragArea: NSViewRepresentable {
       if !inside { light(false) }
     }
 
-    /// Falls as the panel grows: leftward, or up (where the screen's own numbers rise).
+    /// Screen coordinate decreasing as the panel grows (leftward, or upward where screen Y rises).
     private func position(_ event: NSEvent) -> CGFloat {
       let point = window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
       return area?.axis == .vertical ? -point.y : point.x

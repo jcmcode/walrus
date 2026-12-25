@@ -1,6 +1,6 @@
 import Foundation
 
-/// Display geometry snapshot used to pick a host screen and anchor the island deterministically.
+/// A value snapshot, so picking a screen and anchoring the island are deterministic.
 package struct IslandScreen: Equatable, Sendable {
   package let id: UInt32
   package let frame: CGRect
@@ -39,8 +39,7 @@ package struct IslandScreen: Equatable, Sendable {
   }
 }
 
-/// Pure transition decision for `IslandPanel.present(...)` so ordinary resizes/hides
-/// are never confused with external WindowServer frame drift.
+/// Keeps ordinary resizes/hides from being confused with external WindowServer frame drift.
 package enum IslandPanelAction: Equatable {
   case noop
   case snapDrift
@@ -84,8 +83,8 @@ package enum IslandPanelAction: Equatable {
   }
 }
 
-/// Every size shares a top-center anchor, so a transition can move both wings and the
-/// lower edge while keeping the display's camera housing clear.
+/// Every size shares a top-center anchor, so a transition moves both wings and the lower edge while
+/// keeping the camera housing clear.
 package struct IslandLayout: Equatable {
   package var frame = CGRect.zero
   package var cutout: CGFloat = 0
@@ -93,9 +92,8 @@ package struct IslandLayout: Equatable {
   /// Content keeps its natural width while the shell grows or retracts around it.
   package var expandedWidth: CGFloat = 0
   package var peekWidth: CGFloat = 0
-  /// Viewport height allocated to the session list after reserving header and footer.
+  /// After reserving header and footer.
   package var bodyRowsHeight: CGFloat = 0
-  /// True whenever the full session list exceeds `bodyRowsHeight`, including on short displays.
   package var rowsScrollable = false
   package static let bodyTopPadding: CGFloat = 6
   package static let peekHeight: CGFloat = 38
@@ -109,7 +107,6 @@ package struct IslandLayout: Equatable {
 
   package init() {}
 
-  /// Choose which display hosts the island according to the user's display preference.
   package static func pickScreen(
     from screens: [IslandScreen],
     mode: IslandDisplayMode,
@@ -133,23 +130,21 @@ package struct IslandLayout: Equatable {
     }
   }
 
-  /// Height for an individual row in the expanded session list.
   package static func height(for row: IslandActivity.Row) -> CGFloat {
     row.phase == .needsInput ? permissionRowHeight : rowHeight
   }
 
-  /// Total height of all rows in the session list.
   package static func totalRowsHeight(for rows: [IslandActivity.Row]) -> CGFloat {
     guard !rows.isEmpty else { return rowHeight }
     return rows.reduce(0) { $0 + height(for: $1) }
   }
 
-  /// Preferred viewport height of the scrollable rows area (capped at 4 visible rows).
+  /// Capped at 4 visible rows.
   package static func rowsAreaHeight(for rows: [IslandActivity.Row]) -> CGFloat {
     totalRowsHeight(for: Array(rows.prefix(4)))
   }
 
-  /// The menu-bar areas beside the camera housing, when they describe a usable notch.
+  /// Nil unless they describe a usable notch.
   fileprivate static func notch(screenFrame: CGRect, safeTop: CGFloat, left: CGRect?, right: CGRect?)
     -> (left: CGRect, right: CGRect)?
   {
@@ -159,7 +154,7 @@ package struct IslandLayout: Equatable {
     return (left, right)
   }
 
-  /// The header uses the current spring width to keep both wings outside the camera.
+  /// Uses the current spring width to keep both wings outside the camera.
   package func notchWingWidth(at width: CGFloat) -> CGFloat {
     cutout > 0 ? max(0, (width - cutout) / 2) : 0
   }
@@ -188,17 +183,17 @@ package struct IslandLayout: Equatable {
       headerHeight = safeTop
     } else {
       center = visible.midX
-      // Keep a consistent cushion below the menu bar (or top edge in full-screen spaces).
+      // A cushion below the menu bar (or the top edge in full-screen spaces).
       top = max(visible.minY, visible.maxY - 6)
       horizontalBounds = visible
       headerHeight = 32
     }
 
-    // An off-center cutout can run out of room on one side first. Preserve the
-    // camera alignment even when the full requested width won't fit.
+    // An off-center cutout can run out of room on one side first. Keep the camera alignment even
+    // when the full width won't fit.
     let available = 2 * min(center - horizontalBounds.minX, horizontalBounds.maxX - center)
-    // Notched shells flare inward at the top bezel by ~13pt per side; reserve that extra width
-    // so inner cards and rows keep the same generous horizontal margin as the floating pill.
+    // Notched shells flare inward at the top bezel by ~13pt per side; reserve it so inner cards
+    // keep the floating pill's margin.
     let notchEarReserve: CGFloat = cutout > 0 ? 26 : 0
     expandedWidth = min(available, max(424 + notchEarReserve, cutout + 240 + notchEarReserve))
     let activePeek = activity.activePeek
@@ -212,8 +207,7 @@ package struct IslandLayout: Equatable {
     let hover = hovered && !expanded && activePeek == nil
     if hover { headerHeight += 3 }
 
-    // Budget the rows viewport from the display's actual vertical room after reserving
-    // the header and footer, so short screens keep controls reachable and scroll cleanly.
+    // Reserve the header and footer first, so short screens keep controls reachable and scroll.
     let maxHeight = max(0, top - visible.minY)
     let preferredRows = Self.rowsAreaHeight(for: activity.rows)
     let totalRows = Self.totalRowsHeight(for: activity.rows)

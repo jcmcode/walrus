@@ -29,10 +29,8 @@ public indirect enum WorkspaceNode: Equatable, Codable, Sendable {
     }
   }
 
-  /// Whether pane `id` runs the whole length of the tree's `edge` side (a full-height column at
-  /// the leading or trailing side, a full-width row at the top or bottom): every split above it
-  /// divides along `edge`'s axis with it on `edge`'s side. Such a pane is the only one on that
-  /// side, so docking it there (`WorkspaceLayout.placeAtEdge`) would only resize it.
+  /// A pane spanning the entire edge would only resize on redocking. Every ancestor split must share
+  /// the edge axis and place it on that side.
   public func spans(_ id: UUID, along edge: PaneEdge) -> Bool {
     switch self {
     case .pane(let pane): return pane == id
@@ -64,8 +62,7 @@ public indirect enum WorkspaceNode: Equatable, Codable, Sendable {
     }
   }
 
-  /// The tree with one split's fraction changed (clamped like `WorkspaceLayout.resize`), for
-  /// showing a divider drag live before it is committed to the layout.
+  /// Clamp drag previews like committed divider changes.
   public func resizing(_ divider: UUID, fraction: Double) -> WorkspaceNode {
     guard fraction.isFinite else { return self }
     return resized(divider, to: min(1, max(0, fraction)))
@@ -80,8 +77,7 @@ public indirect enum WorkspaceNode: Equatable, Codable, Sendable {
                   first: first.resized(divider, to: value), second: second.resized(divider, to: value))
   }
 
-  /// The pane that takes over visually when `id` closes: the nearest leaf of its
-  /// sibling subtree (the side of the sibling that touched the closed pane).
+  /// Focus the adjacent leaf in the sibling subtree after close.
   func neighbor(of id: UUID) -> UUID? {
     guard case .split(_, _, _, let first, let second) = self else { return nil }
     if first == .pane(id) { return second.threadIDs.first }
@@ -90,19 +86,9 @@ public indirect enum WorkspaceNode: Equatable, Codable, Sendable {
   }
 }
 
-/// Each visible thread has one pane. Navigation opens a thread in the active pane,
-/// or focuses its existing pane when the thread is already visible.
-///
-/// Companion panes: a terminal, note or browser can belong to an *owner* thread (`owners`).
-/// The owner and its visible companions form a group that comes and goes together: when the
-/// owner leaves the screen (something else opens in its place, or its pane closes) the group's
-/// arrangement is saved in `stash` under the owner, and opening the owner again puts it back.
-/// Invariants (re-established by `restore`): an owner is never itself a companion, a `stash`
-/// entry always contains the owner's leaf plus at least one companion, and each stashed pane
-/// appears once and is not visible. A stash entry normally exists only while its owner is off
-/// screen; one for a visible owner holds companions added in the background (`stashCompanion`)
-/// that join the group the next time it leaves and comes back, so a repair never splits the
-/// screen behind the user's back.
+/// Show each thread once. Owners never nest. Stash each departing group for restoration with its
+/// owner and at least one companion. Stashed companions are unique and hidden. A visible owner's
+/// stash queues background additions until reopening so repairs can't disturb the current split.
 public struct WorkspaceLayout: Equatable, Codable, Sendable {
   public private(set) var root: WorkspaceNode?
   public private(set) var active: UUID?
@@ -110,14 +96,12 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
   public private(set) var zoomed: UUID?
   /// Companion pane → the thread it belongs to.
   public private(set) var owners: [UUID: UUID] = [:]
-  /// Off-screen owner → the subtree of it and its companions as last shown. It is the visible
-  /// tree restricted to the group, so axes, order and the fractions of the splits between
-  /// group members survive even when other panes sat between them.
+  /// Restrict the tree to group members to preserve axes, order and divider fractions across
+  /// intervening panes.
   public private(set) var stash: [UUID: WorkspaceNode] = [:]
   /// Visible panes only; stashed companions are in `stashedIDs`.
   public var threadIDs: [UUID] { root?.threadIDs ?? [] }
-  /// Companions waiting off screen for their owner (owners themselves excluded), including
-  /// ones queued for a visible owner's next showing.
+  /// Include companions queued for visible owners but exclude owners themselves.
   public var stashedIDs: [UUID] {
     stash.sorted { $0.key.uuidString < $1.key.uuidString }
       .flatMap { owner, tree in tree.threadIDs.filter { $0 != owner } }
@@ -133,23 +117,16 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     root = try c.decodeIfPresent(WorkspaceNode.self, forKey: .root)
     active = try c.decodeIfPresent(UUID.self, forKey: .active)
-    // String keys: a `[UUID: _]` dictionary would encode as a flat array, not a JSON object.
-    // Decoded leniently, key by key and entry by entry: a malformed value only loses that
-    // companion arrangement (`restore` repairs the rest), never the whole state file.
-    let owners = (try? c.decodeIfPresent([String: Lenient<UUID>].self, forKey: .owners)) ?? [:]
+    // String keys encode as JSON objects instead of flat UUID arrays. Decode entries independently
+    // so restore can repair malformed arrangements without losing state.
+    let owners = (try? c.decodeIfPresent([String: LenientValue<UUID>].self, forKey: .owners)) ?? [:]
     for (key, owner) in owners {
       if let id = UUID(uuidString: key), let owner = owner.value { self.owners[id] = owner }
     }
-    let stash = (try? c.decodeIfPresent([String: Lenient<WorkspaceNode>].self, forKey: .stash)) ?? [:]
+    let stash = (try? c.decodeIfPresent([String: LenientValue<WorkspaceNode>].self, forKey: .stash)) ?? [:]
     for (key, tree) in stash {
       if let id = UUID(uuidString: key), let tree = tree.value { self.stash[id] = tree }
     }
-  }
-
-  /// A dictionary value that decodes to nil instead of failing its whole container.
-  private struct Lenient<Value: Decodable>: Decodable {
-    let value: Value?
-    init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -180,11 +157,9 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     threadIDs.filter { owners[$0] == owner }
   }
 
-  /// Make `pane` a companion of `owner` (or of `owner`'s owner, so groups never nest). A visible
-  /// owner gets it docked beside: at `edge` of the owner when it has no visible companion yet,
-  /// else stacked under/after its last one so terminals pile up instead of squeezing the chat.
-  /// A hidden owner just gets it added to its stash. `focus` activates the new pane when shown.
-  /// Refused (false) when `pane` owns companions itself.
+  /// Flatten ownership and reject panes with companions. Stash with hidden owners. Otherwise dock
+  /// the first companion at edge and stack later ones to avoid squeezing the chat. Focus only when
+  /// shown and requested.
   @discardableResult
   public mutating func attach(_ pane: UUID, to owner: UUID, edge: PaneEdge = .trailing, focus: Bool = true) -> Bool {
     guard canOwn(pane, by: owner) else { return false }
@@ -208,11 +183,8 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return true
   }
 
-  /// Make an off-screen `pane` a companion of `owner` without showing it, even when the owner is
-  /// on screen: it joins the owner's saved arrangement and appears with the owner the next time
-  /// the owner is opened. For background repairs (a terminal the layout lost track of), which
-  /// must never rearrange the visible split. Refused (false) for a visible pane, an owner, or
-  /// `owner` itself.
+  /// Queue background repairs until the owner reopens to preserve visible splits. Reject visible
+  /// panes, owners and self-ownership.
   @discardableResult
   public mutating func stashCompanion(_ pane: UUID, for owner: UUID) -> Bool {
     guard canOwn(pane, by: owner), !threadIDs.contains(pane) else { return false }
@@ -222,14 +194,12 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return true
   }
 
-  /// `pane` may become a companion of `owner` (resolved to its own owner): groups never nest,
-  /// so neither an owner nor the owner itself qualifies.
+  /// Reject self-ownership and nested groups.
   private func canOwn(_ pane: UUID, by owner: UUID) -> Bool {
     pane != (owners[owner] ?? owner) && stash[pane] == nil && !owners.values.contains(pane)
   }
 
-  /// Add an off-screen `pane` to hidden `owner`'s saved arrangement and record the ownership.
-  /// One already waiting there keeps its place (re-adding would duplicate it).
+  /// Preserve a queued pane's position to prevent duplicates.
   private mutating func queue(_ pane: UUID, with owner: UUID, edge: PaneEdge) {
     if stash[owner]?.contains(pane) != true {
       stash[owner] = adding(pane, to: stash[owner] ?? .pane(owner), owner: owner, edge: edge)
@@ -245,14 +215,8 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return true
   }
 
-  /// The pane the user counts as looking at while the active pane holds the focus: the active
-  /// pane itself, or the chat it belongs to when it is that chat's terminal or browser shown
-  /// beside it (working in a chat's own terminal, its replies are in plain view). Nil when that
-  /// pane isn't actually in view: hidden behind another zoomed pane, or in `covered` (panes
-  /// under something laid over the workspace, the markdown panel). A companion on screen
-  /// without its owner stands for itself. Notifications ask this to decide what is news.
-  /// With `ignoringZoom`, Code view's: it shows the active pane beside the editor whatever is
-  /// zoomed in the split behind it.
+  /// Notifications count a visible companion's visible owner as watched, otherwise the companion
+  /// itself. Exclude covered or zoom-hidden panes. Code view ignores the underlying zoom.
   public func watchedPane(covered: Set<UUID> = [], ignoringZoom: Bool = false) -> UUID? {
     let ids = threadIDs
     guard let active, ids.contains(active) else { return nil }
@@ -261,16 +225,13 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return covered.contains(pane) ? nil : pane
   }
 
-  /// The visible panes that leave together with `pane` when something opens in its place:
-  /// `anchor` is the owner (or `pane` itself) and `members` lists the group in screen order.
+  /// Anchor replacement at the owner and list visible members in screen order.
   public func group(containing pane: UUID) -> (anchor: UUID, members: [UUID]) {
     let (anchor, members) = groupMembers(of: pane)
     return (anchor, threadIDs.filter(members.contains))
   }
 
-  /// Closing `id` (with `remove`) leaves at least one pane on screen. False for the last pane,
-  /// and for an owner whose visible companions are all that's left: closing its group would
-  /// blank the workspace, so the chat gets no close button there, like a lone pane.
+  /// Hide close when removing the whole owner group would empty the workspace.
   public func canClose(_ id: UUID) -> Bool {
     let ids = threadIDs
     guard ids.contains(id), ids.count > 1 else { return false }
@@ -278,10 +239,8 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return ids.contains { $0 != id && owners[$0] != id }
   }
 
-  /// Drop `pane` from the tree, ownership and every stash. When it was an owner, its companions
-  /// become plain panes: visible ones stay on screen, and the stashed ones, now unreachable, are
-  /// returned so the app can discard them (close the owner's pane with `remove` first to have its
-  /// visible companions included).
+  /// Detach visible companions and return unreachable stashed ones for disposal. Remove the owner
+  /// first to include its visible companions too.
   @discardableResult
   public mutating func forget(_ pane: UUID) -> [UUID] {
     var orphaned: [UUID] = []
@@ -293,8 +252,7 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return orphaned
   }
 
-  /// The leaf where `owner`'s group lives, and the group's members. A companion whose owner is
-  /// visible belongs to the owner's group; a companion shown without its owner stands alone.
+  /// Companions stand alone when their owner is hidden.
   private func groupMembers(of pane: UUID) -> (anchor: UUID, members: Set<UUID>) {
     let ids = threadIDs
     if let owner = owners[pane] {
@@ -336,8 +294,7 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     }
   }
 
-  /// `tree` with `pane` docked for `owner`: at `edge` of the owner when the tree has no other
-  /// companion of it, else beside the last one on the perpendicular edge so they stack.
+  /// Stack subsequent companions perpendicular to the original split.
   private func adding(_ pane: UUID, to tree: WorkspaceNode, owner: UUID, edge: PaneEdge) -> WorkspaceNode {
     if let last = tree.threadIDs.last(where: { owners[$0] == owner }) {
       return tree.splitting(last, with: .pane(pane), at: edge.axis == .horizontal ? .bottom : .trailing)
@@ -356,14 +313,11 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
 
   // MARK: Navigation
 
-  /// Opening a hidden thread replaces the active pane's group (the active pane, or the owner
-  /// and companions of the active companion), stashing it, and brings back the thread's own
-  /// stashed companions. A visible thread is just focused.
+  /// Focus visible threads. Otherwise stash the active group and restore the incoming thread's
+  /// companions.
   public mutating func open(_ id: UUID) { open(id, replacing: active) }
 
-  /// `open`, choosing which visible pane's group makes way: `target` when it's on screen (the app
-  /// passes the last chat the user was in when the active pane is a standalone terminal, so
-  /// opening a chat doesn't replace the project terminal beside it), else the first pane.
+  /// Target the last chat to preserve a standalone project terminal. Fall back to the first pane.
   public mutating func open(_ id: UUID, replacing target: UUID?) {
     let ids = threadIDs
     if !ids.contains(id) {
@@ -392,14 +346,9 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     active = id
   }
 
-  /// An edge inserts a split. A center drop exchanges visible panes, or opens the incoming
-  /// thread in the target's place if it was dragged from the sidebar (stashing the target's
-  /// group like `open`). A thread brought in from the sidebar comes with its stashed companions.
-  /// A companion moved to an edge of its own group keeps its owner; moved beside any other pane
-  /// it becomes standalone there (the user put it with something else), so it no longer leaves
-  /// with its owner. `ownerRelated(target, owner)` names other panes that count as the owner's
-  /// own: the layout doesn't know thread lineage, and a chat's browser or terminal dragged beside
-  /// one of that chat's subagents is still the chat's.
+  /// Edges split and centers swap visible panes or replace sidebar targets as groups. Restore
+  /// incoming stashes. Keep ownership only within the group, including subagents identified by
+  /// ownerRelated.
   @discardableResult
   public mutating func place(
     _ id: UUID, beside target: UUID, edge: PaneEdge?,
@@ -424,13 +373,8 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return true
   }
 
-  /// Put `id` along a whole side of the workspace: a full-height column at the leading or
-  /// trailing side, a full-width row above or below, as wide or tall as one of the segments
-  /// already along that axis (`outerShare`). A pane already shown moves there; a hidden thread
-  /// brings its stashed companions, like a drop beside a pane. A companion stays its owner's
-  /// only when everything left on screen is its own group.
-  /// `ownerRelated` is `place`'s: a pane the app knows belongs to the owner's lineage (a subagent
-  /// beside its chat's browser) counts as the owner's own.
+  /// Dock across a whole side using outerShare. Hidden threads bring stashed companions. Keep
+  /// ownership only if all remaining panes belong to the group, including ownerRelated subagents.
   @discardableResult
   public mutating func placeAtEdge(
     _ id: UUID, edge: PaneEdge, ownerRelated: (_ pane: UUID, _ owner: UUID) -> Bool = { _, _ in false }
@@ -454,21 +398,15 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return true
   }
 
-  /// Whether `placeAtEdge(id, edge:)` would rearrange the workspace rather than just resize a
-  /// pane already there: false when `id` already runs the whole length of that side (the lone
-  /// pane included), so a drag of a pane onto its own outer strip is offered only when the drop
-  /// moves it. A pane that touches the side without spanning it shares the side with another
-  /// pane, whose strip gives the same result; its own strip is where the pointer is, though.
+  /// Suppress resize-only drops on fully spanned edges. A shared edge remains a valid target even on
+  /// the dragged pane itself.
   public func edgeDockMoves(_ id: UUID, edge: PaneEdge) -> Bool {
     guard let root else { return false }
     return !root.spans(id, along: edge)
   }
 
-  /// The share of the workspace a pane docked along `edge` takes: one more segment along that
-  /// axis (a third beside two columns), never less than a quarter, so it doesn't arrive as a
-  /// sliver; half beside a single pane or a split the other way.
-  /// `moving` is a pane of `tree` being dragged there, which leaves its place first (so the
-  /// preview shows the size the drop gives).
+  /// Size as one additional segment on that axis, at least a quarter to avoid slivers. Remove the
+  /// moving pane first so preview and drop agree.
   public static func outerShare(_ edge: PaneEdge, beside tree: WorkspaceNode, moving: UUID? = nil) -> Double {
     if let moving, let rest = tree.mapPanes({ $0 == moving ? nil : .pane($0) }), rest != tree {
       return outerShare(edge, beside: rest)
@@ -480,24 +418,16 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return max(0.25, 1 / Double(segments(tree) + 1))
   }
 
-  /// Split `target` (else the active pane) to show `id` beside it, without moving focus: a
-  /// pane the app opens on its own, like an agent's browser, mustn't take the keyboard from
-  /// whatever the user is typing in. An empty layout just shows it. No-op if already shown.
-  /// With an `owner`, `id` becomes its companion: docked beside `target`, else the owner, when
-  /// the owner is visible, and stashed with the owner when it isn't. `target` may be another pane
-  /// than the owner (a subagent's pane, for its top-level chat's browser): when that pane is on
-  /// screen but the owner isn't, `id` shows beside it anyway, still the owner's, like a
-  /// companion left on screen without its owner (it rejoins the owner's arrangement when it
-  /// leaves the screen). Without an owner, a pane waiting in some owner's stash is taken out of
-  /// it and stands alone, so it is never in two places.
+  /// Never steal focus for automatic panes. Prefer a visible target, even a subagent whose owner is
+  /// hidden, then the owner or active pane. Stash when neither owner nor target is visible. Remove
+  /// standalone panes from any stash to prevent duplicates.
   public mutating func dock(_ id: UUID, beside target: UUID?, edge: PaneEdge, owner: UUID? = nil) {
     let ids = threadIDs
     var target = target
     if let requested = owner, canOwn(id, by: requested) {
       let owner = owners[requested] ?? requested
       let anchored = target.map(ids.contains) ?? false
-      // A hidden owner with nothing of its own on screen queues it; one already on screen is
-      // just owned where it is.
+      // Keep visible panes in place. Queue hidden ones when the whole group is offscreen.
       guard ids.contains(owner) || anchored, !ids.contains(id) else {
         attach(id, to: owner, edge: edge, focus: false)
         return
@@ -519,8 +449,7 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     // A zoomed pane stays zoomed: the user chose to focus on it.
   }
 
-  /// Close a pane. Closing an owner stashes its visible companions with it, so reopening the
-  /// thread brings them back. Closing a companion forgets its ownership (the app discards it).
+  /// Closing an owner stashes its group. Closing a companion ends ownership.
   public mutating func remove(_ id: UUID) {
     guard threadIDs.contains(id) else { return }
     if owners[id] != nil {
@@ -532,8 +461,7 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     removeLeaves(members, anchor: id)
   }
 
-  /// Remove `members`; if the active pane was among them, focus moves to the pane that takes
-  /// over visually from `anchor` once the group is gone.
+  /// Transfer removed focus to the visual successor of anchor.
   private mutating func removeLeaves(_ members: Set<UUID>, anchor: UUID) {
     let collapsed = root?.mapPanes { members.contains($0) && $0 != anchor ? nil : .pane($0) }
     let index = collapsed?.threadIDs.firstIndex(of: anchor) ?? 0
@@ -558,8 +486,7 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
 
   // MARK: Repair
 
-  /// A copy keeping only the panes `keep` accepts, visible or stashed. Splits around removed
-  /// panes collapse and the surviving dividers keep their fractions; zoom is dropped.
+  /// Collapse removed splits while preserving surviving divider fractions. Drop zoom.
   public func filtered(_ keep: (UUID) -> Bool) -> WorkspaceLayout {
     var copy = self
     copy.root = root?.mapPanes { keep($0) ? .pane($0) : nil }
@@ -569,8 +496,8 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     return copy
   }
 
-  /// Repair stale or duplicate leaves before opening any agent on restore. Stashed panes and
-  /// ownership count as kept only for `available` ids.
+  /// Repair duplicates and stale leaves before starting agents. Retain ownership and stashes only
+  /// for available IDs.
   public mutating func restore(available: Set<UUID>, fallback: UUID?) {
     var seen = Set<UUID>()
     root = root?.mapPanes { available.contains($0) && seen.insert($0).inserted ? .pane($0) : nil }
@@ -581,16 +508,14 @@ public struct WorkspaceLayout: Equatable, Codable, Sendable {
     if root == nil, let fallback, available.contains(fallback) { open(fallback) }
   }
 
-  /// Drop ownership and stashed panes `keep` rejects, then re-establish the invariants in the
-  /// type comment (saved state may be stale, hand-edited or from a newer build).
+  /// Restore group invariants even for hand-edited or newer state.
   private mutating func prune(_ keep: (UUID) -> Bool) {
     let visible = Set(threadIDs)
     let raw = owners.filter { keep($0.key) && keep($0.value) && $0.key != $0.value }
     owners = raw.filter { raw[$0.value] == nil }  // no chains
     var placed = visible
     var kept: [UUID: WorkspaceNode] = [:]
-    // An owner that is visible may keep a queued stash (see the type comment); an owner is
-    // never a companion, so it can't already be placed inside another entry.
+    // Visible owners can queue companions but can't appear inside another owner's stash.
     for (owner, tree) in stash.sorted(by: { $0.key.uuidString < $1.key.uuidString })
     where keep(owner) && owners[owner] == nil {
       let t = tree.mapPanes {

@@ -1,10 +1,8 @@
 import Foundation
 import Observation
 
-/// Merges background `/usage` probes of the claude/agy/cursor CLIs (UsageProbe), file readers
-/// (codex rollouts) and the on-disk cache — the newest complete snapshot wins — then
-/// overlays newer live gauges from running agents (UsageHub). Refreshes on an interval
-/// (all IO off the main thread) and whenever the hub changes.
+/// Choose the newest complete probe, file or cache snapshot before overlaying newer live gauges.
+/// Refresh periodically and on hub changes with all I/O off-main.
 @MainActor
 @Observable
 public final class UsageMonitor {
@@ -18,14 +16,13 @@ public final class UsageMonitor {
   @ObservationIgnored private var probeSnaps: [String: UsageSnapshot] = [:]
   @ObservationIgnored private var probing: Set<String> = []
   @ObservationIgnored private var lastProbe: [String: Date] = [:]
-  /// Agents whose CLI `/usage` screen we probe. Empty disables probing. Snapshot runs
-  /// never probe: they `exit` mid-render, which would orphan a probe's tmux session.
+  /// Empty disables probes. Snapshots must never probe because mid-render exit orphans tmux
+  /// sessions.
   @ObservationIgnored public var probeAgents: [String] = {
     let env = ProcessInfo.processInfo.environment
     return env["WALRUS_NO_USAGE_PROBE"] == nil && env["WALRUS_SNAPSHOT"] == nil ? UsageProbe.agents : []
   }()
-  /// Agents to probe and show (the app's enabled, installed agents); nil = all. Data
-  /// for others is still cached so turning an agent back on shows it right away.
+  /// Nil includes all agents. Cache disabled agents for immediate display on reactivation.
   @ObservationIgnored public var shownAgents: Set<String>? = nil {
     didSet {
       guard shownAgents != oldValue else { return }
@@ -33,9 +30,8 @@ public final class UsageMonitor {
       if loop != nil { maybeProbe() }
     }
   }
-  /// Set while the app is in the background: each probe runs a CLI in hidden tmux and
-  /// polls its screen for up to 25s, which nobody sees until the app is back. Scheduled
-  /// probes wait and run on return if one came due; `refreshNow` still probes.
+  /// Hidden tmux probes poll for up to 25 s. Defer scheduled probes until foreground, including
+  /// missed runs. refreshNow still probes.
   @ObservationIgnored public var probesPaused = false {
     didSet {
       guard probesPaused != oldValue, !probesPaused, loop != nil else { return }
@@ -97,8 +93,8 @@ public final class UsageMonitor {
     loop = Task { [weak self] in
       while !Task.isCancelled {
         guard let self else { return }
-        // Local limits can trigger an alert even with no visible window. A short
-        // foreground refresh setting mustn't scan rollout tails every few seconds.
+        // Limit background rollout reads independently of fast foreground refreshes while retaining
+        // alerts.
         if !self.probesPaused || .now >= self.nextBackgroundRead {
           await self.readFiles()
         }
@@ -137,15 +133,13 @@ public final class UsageMonitor {
     lastProbe: Date?, cachedUpdated: Date?, inFlight: Bool, interval: TimeInterval, now: Date
   ) -> Bool {
     if inFlight { return false }
-    // Live events don't defer a probe: each carries one window (often without a
-    // percentage), so only the probe sees every window the plan has.
-    // The cache counts as a probe so relaunching the app doesn't re-probe immediately.
+    // Single-window events may omit percentages, so they can't defer a full probe. Cached probes
+    // count across relaunches.
     guard let last = [lastProbe, cachedUpdated].compactMap({ $0 }).max() else { return true }
     return now.timeIntervalSince(last) >= interval
   }
 
-  /// Start background `/usage` probes for agents that are due. Never runs two probes
-  /// for the same agent at once; a failed probe also waits a full interval.
+  /// Serialize probes per agent and wait a full interval even after failure.
   private func maybeProbe(force: Bool = false) {
     guard force || (cacheLoaded && !probesPaused) else { return }
     let now = Date()

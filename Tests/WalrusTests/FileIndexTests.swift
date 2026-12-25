@@ -83,8 +83,7 @@ func gitLiteralPathsTests(_ t: T) throws {
     let destination = ":(glob)*.txt"
     try write(original, "rename me\n")
     try write("other.txt", "other\n")
-    try git(dir, "add", "-A")
-    try git(dir, "commit", "-qm", "baseline")
+    try gitCommit(dir, "baseline")
     try write("other.txt", "sibling edit\n")
     try write("-", "dash file\n")
     try write("sub/file", "nested\n")

@@ -3,8 +3,7 @@ import WalrusCore
 
 @MainActor enum MCPSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-mcp-snapshot-\(UUID())")
-    defer { try? FileManager.default.removeItem(at: dir) }
+    let dir = Snapshots.tempDirectory("mcp-snapshot")
     let model = Snapshots.scratchModel(in: dir)
     model.config.agents = AgentSpec.defaults
     model.showsThreadList = false
@@ -16,21 +15,23 @@ import WalrusCore
     model.threads = [thread, archived]
     model.selection = thread.id
     let shots = Snapshots.Renderer(dir: r.dir, model: model)
-    shots.shot("mcp-row", CGSize(width: Theme.sidebarDefaultWidth, height: 380)) {
-      SidebarView(allProjectsOverride: false)
+    func sidebar(_ name: String, height: CGFloat, width: CGFloat = Theme.sidebarDefaultWidth) {
+      shots.shot(name, CGSize(width: width, height: height)) { SidebarView(allProjectsOverride: false) }
     }
+    func sheet(_ name: String, height: CGFloat, _ server: SharedMCPServer, editing: Bool = false, error: String? = nil) {
+      shots.shot(name, CGSize(width: 464, height: height)) {
+        MCPServerSheet(project: project, server: server, editing: editing, error: error).fixedSize()
+      }
+    }
+    sidebar("mcp-row", height: 380)
     model.sharedMCP.previewOpen = true
-    shots.shot("mcp-empty", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 402)) {
-      SidebarView(allProjectsOverride: false)
-    }
+    sidebar("mcp-empty", height: 402, width: Theme.sidebarWidthRange.lowerBound)
     var local = SharedMCPServer(project: project.id)
     do {
       _ = try SharedMCPServer.imported("invalid", project: project.id)
       Snapshots.record("FAIL MCP malformed import")
     } catch {
-      shots.shot("mcp-json-error", CGSize(width: 464, height: 428)) {
-        MCPServerSheet(project: project, server: local, editing: false, error: error.localizedDescription).fixedSize()
-      }
+      sheet("mcp-json-error", height: 428, local, error: error.localizedDescription)
     }
     local.name = "library"
     local.command = "npx"
@@ -44,15 +45,9 @@ import WalrusCore
     docs.agents = ["claude", "codex"]
     docs.disabled.insert(project.id)
     model.sharedMCP.servers = [local, docs]
-    shots.shot("mcp-list", CGSize(width: Theme.sidebarDefaultWidth, height: 480)) {
-      SidebarView(allProjectsOverride: false)
-    }
-    shots.shot("mcp-command", CGSize(width: 464, height: 442)) {
-      MCPServerSheet(project: project, server: local, editing: false).fixedSize()
-    }
-    shots.shot("mcp-url", CGSize(width: 464, height: 508)) {
-      MCPServerSheet(project: project, server: docs, editing: true).fixedSize()
-    }
+    sidebar("mcp-list", height: 480)
+    sheet("mcp-command", height: 442, local)
+    sheet("mcp-url", height: 508, docs, editing: true)
     do {
       let testDirectory = dir.appendingPathComponent("isolated-mcp")
       let store = SharedMCPStore(directory: testDirectory)
@@ -65,9 +60,7 @@ import WalrusCore
       }
       model.sharedMCP.servers = settings.servers
       model.sharedMCP.loadError = settings.loadError
-      shots.shot("mcp-reload", CGSize(width: Theme.sidebarDefaultWidth, height: 480)) {
-        SidebarView(allProjectsOverride: false)
-      }
+      sidebar("mcp-reload", height: 480)
       model.removeProject(project)
       guard model.projects.first?.id == project.id, model.threads.count == 2,
         model.projectPrompts.removalError?.contains("broken") == true,
@@ -87,9 +80,7 @@ import WalrusCore
       var disconnected = local
       disconnected.project = UUID()
       model.sharedMCP.servers = [disconnected, docs]
-      shots.shot("mcp-disconnected", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 480)) {
-        SidebarView(allProjectsOverride: false)
-      }
+      sidebar("mcp-disconnected", height: 480, width: Theme.sidebarWidthRange.lowerBound)
       print("PASS MCP partial load and repair")
     } catch { Snapshots.record("FAIL MCP partial load and repair") }
     local.name = "walrus"
@@ -97,13 +88,10 @@ import WalrusCore
       try local.validate()
       Snapshots.record("FAIL MCP reserved name")
     } catch {
-      shots.shot("mcp-error", CGSize(width: 464, height: 468)) {
-        MCPServerSheet(project: project, server: local, editing: false, error: error.localizedDescription).fixedSize()
-      }
+      sheet("mcp-error", height: 468, local, error: error.localizedDescription)
     }
-    if model.sharedMCP.store == nil && model.subagentCoordinator.sharedMCP == nil {
-      print("PASS MCP snapshot isolation")
-    } else { Snapshots.record("FAIL MCP accessed a user server store") }
+    Snapshots.pass(model.sharedMCP.store == nil && model.subagentCoordinator.sharedMCP == nil, "MCP snapshot isolation",
+      else: "MCP accessed a user server store")
     model.store.flush()
   }
 }

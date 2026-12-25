@@ -11,8 +11,8 @@ extension Git {
     }
   }
 
-  /// The checkout and refs shown to the user. Re-read both after confirmation, including
-  /// the checkout's path (a missing linked worktree can leave a parent repo in its place).
+  /// What the user is shown, read again after confirmation, including the checkout's path (a
+  /// missing linked worktree can leave a parent repo in its place).
   package struct Checkouts: Sendable {
     package let current: GitWorktree
     package let trees: [GitWorktree]
@@ -26,8 +26,8 @@ extension Git {
        "-c", "core.quotePath=false"] + args, timeout: timeout, env: Shell.gitEnvironment()).result
   }
 
-  /// Large checkouts and LFS can take minutes. Killing Git can leave files written
-  /// before the index or HEAD was updated, even if Git printed no diagnostics.
+  /// Large checkouts and LFS can take minutes. Killing Git can leave files written before the index
+  /// or HEAD was updated, even without diagnostics.
   package static func checkCheckoutWrite(_ result: Shell.Result, at path: String) throws(GitError) {
     if result.interrupted || result.status == 124 {
       let reason = result.status == 124 ? "timed out" : "was interrupted"
@@ -36,8 +36,8 @@ extension Git {
     _ = try checked(result)
   }
 
-  /// A nested worktree or submodule owns its own files. This also works for a file
-  /// just removed by a switch, without spawning Git on the window's main actor.
+  /// A nested worktree or submodule owns its files. Works for a file just removed by a switch,
+  /// without spawning Git on the main actor.
   package static func checkoutRoot(containing path: String) -> String? {
     var folder = canonicalPath(path)
     while !folder.isEmpty {
@@ -94,7 +94,7 @@ extension Git {
     return result.ok ? !result.stdout.isEmpty : nil
   }
 
-  /// `--branch` expands @{-1}. Only a literal name can be confirmed.
+  /// `--branch` expands @{-1}; only a literal name can be confirmed.
   private static func validate(_ name: String, in cwd: String) throws(GitError) {
     guard !name.isEmpty, !name.hasPrefix("-"), !name.utf8.contains(0), !name.contains("@{"),
       checkoutGit(cwd, ["check-ref-format", "--branch", name]).ok
@@ -134,8 +134,8 @@ extension Git {
     try switchTo(cwd, args)
   }
 
-  /// Git may happily remove the working directory of a project opened below the root.
-  /// A file or symlink at the same name won't keep that project usable either.
+  /// Git may remove the working directory of a project opened below the root. A file or symlink of
+  /// that name won't keep the project usable either.
   package static func requireProjectFolder(_ path: String, root: String, on branch: Branch) throws(GitError) {
     try requireProjectFolder(path, root: root, at: branch.tip, named: branch.name)
   }
@@ -151,7 +151,7 @@ extension Git {
     else { throw GitError("“\(name)” doesn't contain the project folder \(folder). Open it in a new worktree instead.") }
   }
 
-  /// `start` is a full commit ID, never a name; without one the branch starts at HEAD.
+  /// `start` is a full commit ID, never a name; nil starts at HEAD.
   package static func createBranch(
     _ cwd: String, named name: String, start: String? = nil, reviewed: Checkouts
   ) throws(GitError) {
@@ -159,22 +159,22 @@ extension Git {
     try switchTo(cwd, ["--create", name] + (start.map { [$0] } ?? []))
   }
 
-  /// Checks out `commit`, a full commit ID, without a branch.
+  /// `commit` is a full commit ID.
   package static func checkoutDetached(_ cwd: String, at commit: String, reviewed: Checkouts) throws(GitError) {
     try recheck(cwd, reviewed, branch: nil, name: nil)
     try switchTo(cwd, ["--detach", commit])
   }
 
   private static func switchTo(_ cwd: String, _ args: [String]) throws(GitError) {
-    // Git normally overwrites ignored files. Keep those too, and preserve Git's list of
-    // obstructing paths and instructions for resolving a refusal.
+    // Git normally overwrites ignored files: keep those too, and preserve Git's list of obstructing
+    // paths and instructions.
     let command = ["switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules"] + args
     try checkCheckoutWrite(checkoutGit(cwd, command, timeout: 600), at: cwd)
   }
 
-  /// Same destination and setup receipt as New Thread. An existing branch and a new
-  /// branch are distinct requests here, so never fall back from one to the other. A new
-  /// branch starts at `start` (a full commit ID), or at this checkout's HEAD.
+  /// Same destination and setup receipt as New Thread. An existing and a new branch are distinct
+  /// requests: never fall back from one to the other. A new branch starts at `start` (a full commit
+  /// ID), or at this checkout's HEAD.
   package static func newWorktree(
     _ cwd: String, repo: String, root: String, name: String, existing: Branch?, start: String? = nil, reviewed: Checkouts
   ) throws(GitError) -> (path: String, start: String?, token: FreshWorktrees.Token?) {
@@ -188,8 +188,8 @@ extension Git {
       throw GitError("The worktree destination already exists at \(path).")
     }
     let first = start ?? head
-    // Made on its own, so that a checkout that fails (a filter) leaves no branch behind, and a
-    // name someone else took meanwhile is never deleted for it.
+    // Made on its own, so a failed checkout (a filter) leaves no branch behind, and a name someone
+    // else took meanwhile is never deleted.
     let added = try freshCheckout(cwd, path: path) { () throws(GitError) in
       if existing == nil { _ = try checked(checkoutGit(cwd, ["branch", "--no-track", "--", name, first])) }
       return checkoutGit(cwd, ["worktree", "add", "--", path, name], timeout: 600)

@@ -2,29 +2,14 @@ import Darwin
 import Foundation
 import WalrusCore
 
-// Stdio MCP server injected into every Walrus ACP and Terminal UI session.
-// Forwards tool calls over a local Unix socket to Walrus's SubagentCoordinator:
-// the cross-agent subagent tools and the built-in browser's `browser_*` tools.
+// Stdio MCP server injected into every Walrus ACP and Terminal UI session. Forwards tool calls over
+// a local Unix socket to Walrus's SubagentCoordinator.
 
 private let stdoutLock = NSLock()
 
 private func writeMessage(_ msg: RPCMessage) {
-  let data = msg.line
-  stdoutLock.lock()
-  defer { stdoutLock.unlock() }
-  data.withUnsafeBytes { raw in
-    guard let base = raw.baseAddress else { return }
-    var offset = 0
-    while offset < raw.count {
-      let n = Darwin.write(STDOUT_FILENO, base.advanced(by: offset), raw.count - offset)
-      if n < 0 {
-        if errno == EINTR { continue }
-        return
-      }
-      if n == 0 { return }
-      offset += n
-    }
-  }
+  let data = msg.line  // encoded before locking, so a large reply doesn't hold up the others
+  stdoutLock.withLock { try? FileHandle.standardOutput.write(contentsOf: data) }
 }
 
 private func writeLog(_ s: String) {
@@ -33,7 +18,7 @@ private func writeLog(_ s: String) {
 }
 
 private func formatAgentSummary(_ meta: JSON?) -> String {
-  // No metadata at all (an older app) → name the built-ins; an empty list is authoritative.
+  // No metadata (an older app): name the built-ins. An empty list is authoritative.
   guard let agents = meta?["enabledAgents"]?.array else { return "claude, codex, agy, grok, cursor" }
   let parts: [String] = agents.compactMap { a in
     guard let id = a["id"]?.string else { return nil }
@@ -54,7 +39,7 @@ private func formatAgentSummary(_ meta: JSON?) -> String {
 
 private func spawnModeDescription(_ meta: JSON?) -> String {
   let description = "Optional permission mode, one of two: 'auto' (default; the agent's own auto mode, e.g. Claude/agy auto, Codex Approve for me) or 'full-access' (no permission prompts at all, e.g. Claude bypassPermissions, Codex Full access; not every agent has one). There is no read-only mode: for a review, say \"don't edit files\" in the prompt."
-  // bridgeMeta lists each agent's subagent modes: its auto mode (the default) and full access.
+  // Each agent's subagent modes: its auto mode (the default) and full access.
   let agents = (meta?["enabledAgents"]?.array ?? []).compactMap { agent -> String? in
     guard let id = agent["id"]?.string else { return nil }
     let modes = agent["modes"]?.array?.compactMap(\.string) ?? []
@@ -67,7 +52,6 @@ private func spawnModeDescription(_ meta: JSON?) -> String {
   return agents.isEmpty ? description : description + " Known: " + agents.joined(separator: "; ") + "."
 }
 
-/// A schema property. Almost every tool argument is a described string, so the type defaults to that.
 private func prop(_ description: String, type: JSON = "string", oneOf values: [JSON]? = nil) -> JSON {
   var p: [String: JSON] = ["type": type, "description": .string(description)]
   if let values { p["enum"] = .array(values) }
@@ -103,7 +87,7 @@ private func buildTools(_ meta: JSON?) -> [JSON] {
     tool(
       "spawn_agent",
       "Spawn a full interactive subagent session on any enabled Walrus agent (\(agents)). "
-        // Here too: some agents show the model tools but not the server's instructions.
+        // Some agents show the model tools but not the server's instructions.
         + SubagentSkill.nestingSummary(meta) + " "
         + "Set wait=false to launch in the background and run multiple agents (including alongside your own native subagents) in parallel, then collect results with wait_agents." + deviceHelp,
       required: ["agent", "prompt"],
@@ -202,8 +186,8 @@ do {
   if args.first == "--shared-mcp" {
     let directory: URL
     if args.count == 2 {
-      // A helper inherits the agent's environment. Never let a redirected
-      // HOME or CFFIXED_USER_HOME select a different set of commands.
+      // A helper inherits the agent's environment: a redirected HOME or CFFIXED_USER_HOME must not
+      // select a different set of commands.
       guard let home = getpwuid(getuid())?.pointee.pw_dir else { exit(1) }
       directory = Paths.supportDir
       let trusted = URL(fileURLWithPath: String(cString: home)).appendingPathComponent("Library/Application Support/walrus")
@@ -269,14 +253,14 @@ else {
 }
 
 let client = SubagentBridgeClient(socketPath: sockPath, token: token)
-// Connect eagerly if available; requestSync also reconnects lazily if Walrus restarts.
+// requestSync also reconnects lazily if Walrus restarts.
 try? client.connect()
 
 let inFlight = DispatchGroup()
 let workQueue = DispatchQueue(label: "walrus.mcp.work", attributes: .concurrent)
 
-/// Bounded so a stuck host can't block the MCP stdin loop; nil falls back to the most restrictive
-/// listing (`BridgeFeatures.grants`), and the next `tools/list` asks again.
+/// Bounded so a stuck host can't block the MCP stdin loop. Nil gives the most restrictive listing
+/// (`BridgeFeatures.grants`), and the next `tools/list` asks again.
 func fetchMeta(timeout: TimeInterval = BridgeFeatures.metaTimeout, quiet: Bool = false) -> JSON? {
   do {
     return try client.requestSync("bridge/meta", retryOnDrop: true, timeout: timeout)
@@ -286,8 +270,8 @@ func fetchMeta(timeout: TimeInterval = BridgeFeatures.metaTimeout, quiet: Bool =
   }
 }
 
-/// Agents list tools once at startup, so a listing served without meta (empty, for safety) must be
-/// corrected by notification when the host answers. Guarded by `recoveryLock`.
+/// Agents list tools once at startup, so a listing served without meta must be corrected by
+/// notification once the host answers. Guarded by `recoveryLock`.
 private let recoveryLock = NSLock()
 private var servedEmptyListing = false
 private var recoveryRunning = false
@@ -374,7 +358,7 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
     inFlight.enter()
     workQueue.async {
       defer { inFlight.leave() }
-      // Only calls that depend on a newer host feature pay for the extra meta round trip.
+      // Only calls that depend on a newer host feature pay for the extra round trip.
       if name == "finish_agent_worktree" || name == "spawn_agent" || BrowserTools.isBrowserTool(name) {
         let meta = fetchMeta()
         if meta != nil || (name == "spawn_agent" && arguments["device"] != nil && arguments["device"] != .null),
@@ -387,7 +371,6 @@ func handleRequest(id: RPCID, method: String, params: JSON) {
         let res = try client.requestSync(
           "bridge/call", params: ["tool": .string(name), "arguments": arguments],
           retryOnDrop: retry)
-        // Screenshots come back as an extra image block.
         reply(["content": .array(BrowserReply.mcpContent(from: res)), "isError": .bool(res["isError"]?.bool ?? false)])
       } catch {
         toolError("Bridge error: \(errorText(error))")
@@ -403,32 +386,24 @@ var lineBuf = LineBuffer()
 var chunk = [UInt8](repeating: 0, count: 16384)
 while true {
   let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
-  if n < 0 {
-    if errno == EINTR { continue }
-    break
-  }
-  if n == 0 { break }
+  if n < 0 && errno == EINTR { continue }
+  guard n > 0 else { break }
   for lineData in lineBuf.feed(Data(chunk[0..<n])) {
     guard let msg = RPCMessage.parse(lineData) else { continue }
-    switch msg {
-    case .request(let id, let method, let params):
-      handleRequest(id: id, method: method, params: params)
-    case .notification, .response:
-      break
-    }
+    if case .request(let id, let method, let params) = msg { handleRequest(id: id, method: method, params: params) }
   }
 }
 
 _ = inFlight.wait(timeout: .now() + 2)
 client.close()
 
-/// Keep private headers inside this process even for adapters that put their
-/// entire MCP configuration in argv. EOF from the agent ends outstanding calls.
+/// Keeps private headers inside this process even for adapters that put their whole MCP
+/// configuration in argv. EOF from the agent ends outstanding calls.
 private func runHTTPServer(_ server: SharedMCPServer) -> Never {
   let http = MCPHTTP(server)
   DispatchQueue.global().async {
-    // Allow pipelined stdin without letting later requests overtake either
-    // handshake step. Afterwards a cancellation must be able to pass a slow call.
+    // Later requests must not overtake either handshake step. Afterwards a cancellation must be
+    // able to pass a slow call.
     var ready: Task<Void, Never>?
     let active = DispatchGroup()
     while let line = readLine() {
@@ -450,8 +425,8 @@ private func runHTTPServer(_ server: SharedMCPServer) -> Never {
       }
       if message["method"] == "initialize" || message["method"] == "notifications/initialized" { ready = work }
     }
-    // Drain replies already on the wire and best-effort DELETE the session.
-    // A server that never finishes a tool call cannot keep the helper alive.
+    // Drain replies on the wire and best-effort DELETE the session. A server that never finishes a
+    // tool call can't keep the helper alive.
     _ = active.wait(timeout: .now() + 2)
     let ended = DispatchSemaphore(value: 0)
     Task { await http.endSession(); ended.signal() }

@@ -1,22 +1,22 @@
 import Foundation
 
 extension Git {
-  /// One physical walk, including ignored directories. Use directory descriptors for
-  /// both inspection and disposal so a late symlink or mount can't redirect the walk.
+  /// One physical walk, ignored directories included. Inspection and disposal use directory
+  /// descriptors, so a late symlink or mount can't redirect the walk.
   struct RemovalInventory {
     private var digest = Hasher()
     var fingerprint: Int { digest.finalize() }
     var privateFiles = Set<String>()
-    /// Each name as the disk has it, by its form without case. Nil where case counts.
+    /// The disk's spelling of each name, by its caseless form. Nil where case counts.
     var spellings: [String: String]?
     var outputs = [String]()
     var sensitive = [String]()
     var repositories = [String]()
     var tooManyCandidates = false
-    /// Skill files Walrus can place again, or saves before removing. The walk still covers
-    /// them. They only stay out of the search for the user's own ignored files.
+    /// Skill files Walrus can place again or saves first. Still walked, but left out of the search
+    /// for the user's own ignored files.
     var exempt = Set<String>()
-    /// Walrus's skill folders and links that Git would otherwise add to the recovery branch.
+    /// Walrus's skill folders and links, which Git would otherwise add to the recovery branch.
     var copies = [String]()
 
     private static let outputNames: Set<String> = [
@@ -78,8 +78,8 @@ extension Git {
           digest.combine(st.st_ino)
           digest.combine(st.st_mode)
           digest.combine(st.st_size)
-          // Local mirrors can share immutable loose objects with the main repo.
-          // Writing a tree refreshes those inodes' timestamps even without edits.
+          // Local mirrors can share immutable loose objects with the main repo, and writing a tree
+          // refreshes those inodes' timestamps.
           if !(st.st_nlink > 1 && type == S_IFREG && path.contains("/objects/") && name.allSatisfy(\.isHexDigit)) {
             digest.combine(st.st_mtimespec.tv_sec)
             digest.combine(st.st_mtimespec.tv_nsec)
@@ -93,8 +93,8 @@ extension Git {
             if name == "HEAD", !folder { bare |= 1 }
             if name == "objects", folder { bare |= 2 }
             if name == "refs", folder { bare |= 4 }
-            // Hundreds of dependencies can each ship dist or build. Only an
-            // ignored enclosing folder can exclude the whole installation.
+            // Hundreds of dependencies can each ship dist or build. Only an ignored enclosing
+            // folder can exclude the whole installation.
             if folder && Self.outputNames.contains(name)
               && !prefix.split(separator: "/").contains(where: { $0 == "node_modules" || $0 == ".venv" }) {
               if outputs.count < 512 { outputs.append(path) } else { tooManyCandidates = true }
@@ -142,8 +142,8 @@ extension Git {
     return inventory
   }
 
-  /// --directory alone may collapse a directory whose *children* are ignored.
-  /// Ask about the directory itself, without a trailing slash, before excluding it.
+  /// --directory may collapse a directory whose *children* are ignored. Ask about the directory
+  /// itself, without a trailing slash.
   static func ignoredOutputs(_ path: String, _ inventory: RemovalInventory) throws(GitError) -> Set<String> {
     guard !inventory.outputs.isEmpty else { return [] }
     guard let git = Shell.which("git"), !inventory.tooManyCandidates else { throw GitError("Too many build folders to inspect.") }
@@ -155,8 +155,8 @@ extension Git {
     return Set(r.stdout.split(separator: "\0").map(String.init))
   }
 
-  /// Verify the actual repository before excluding tracked fixtures (e.g.
-  /// Sparkle's public test keys) from the outer checkout's ignored-file check.
+  /// Verify the actual repository before excluding tracked fixtures (e.g. Sparkle's public test
+  /// keys) from the ignored-file check.
   private static func checkPackages(_ path: String, _ inventory: RemovalInventory, movedFrom: String?)
     throws(GitError) -> Set<String>
   {
@@ -215,9 +215,9 @@ extension Git {
       !entryExists(admin + "/worktrees"), !entryExists(admin + "/modules"),
       !entryExists(admin + "/index.lock"), !inProgressOperations.contains(where: { entryExists(admin + "/" + $0) })
     else { return "Nested checkout, submodule, or Git operation in progress." }
-    // SwiftPM uses --shared. Its absolute info/alternates points at the old
-    // path after rename. Verify against the moved mirror without editing either
-    // clone or accepting arbitrary Git diagnostics.
+    // SwiftPM uses --shared: its absolute info/alternates points at the old path after the rename.
+    // Verify against the moved mirror without editing either clone or accepting arbitrary Git
+    // diagnostics.
     guard let git = Shell.which("git") else { return "Cannot find Git." }
     var env = Shell.gitEnvironment()
     env["LC_ALL"] = "C"
@@ -248,9 +248,8 @@ extension Git {
     let names = refs.split(separator: "\n")
     guard !names.contains("refs/stash") else { return "Package has a stash." }
     if !working && entryExists(admin + "/index") { return "Bare package contains an index." }
-    // SwiftPM mirror fetches put remote heads and PR refs directly in refs/*.
-    // Only this exact mapping vouches for them. HEAD alone (e.g. detached)
-    // and historical reflog entries are not evidence of remote coverage.
+    // SwiftPM mirror fetches put remote heads and PR refs directly in refs/*. Only this exact
+    // mapping vouches for them: HEAD alone and old reflog entries don't prove remote coverage.
     func mirrorConfig(_ options: [String]) -> Bool {
       let args = ["config"] + options + ["-z", "--get-regexp", #"^remote\..*\.(mirror|fetch)$"#]
       return read(args)?.split(separator: "\0").sorted()
@@ -272,8 +271,8 @@ extension Git {
       guard entries.allSatisfy({ $0.hasPrefix("H 100") || $0.hasPrefix("H 120000 ") || $0.hasPrefix("H 160000 ") }) else {
         return "Package has hidden index entries."
       }
-      // A gitlink alone has no local content. An initialized submodule or
-      // files placed under an uninitialized one must still block removal.
+      // A gitlink alone has no local content. An initialized submodule, or files under an
+      // uninitialized one, must block removal.
       if entries.contains(where: { $0.hasPrefix("H 160000 ") }) {
         guard let listing = read(["ls-files", "--stage", "-z"]) else { return "Cannot verify package submodules." }
         for entry in listing.split(separator: "\0") where entry.hasPrefix("160000 ") {
@@ -285,7 +284,7 @@ extension Git {
           }
         }
       }
-      // As in the outer checkout, clean filters can hide real local changes.
+      // Clean filters can hide real local changes.
       let regular = entries.filter { $0.hasPrefix("H 100") }
       if !regular.isEmpty {
         let paths = regular.map { String($0.drop(while: { $0 != "\t" }).dropFirst()) + "\n" }.joined()

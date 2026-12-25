@@ -1,9 +1,7 @@
 import Foundation
 
 // GitHub issues + pull requests for a project, fetched with the `gh` CLI.
-// Contract shared by the core (fetch/parse/assign) and the UI (feed view, assign sheet).
 
-/// One open issue or pull request.
 public struct GitHubItem: Codable, Identifiable, Hashable, Sendable {
   public enum Kind: String, Codable, Sendable { case issue, pullRequest }
 
@@ -17,25 +15,24 @@ public struct GitHubItem: Codable, Identifiable, Hashable, Sendable {
   public var state: String  // OPEN | CLOSED | MERGED
   public var author: String  // login
   public var labels: [String]
-  /// Label name → color as gh reports it: 6 hex digits, no '#' (e.g. "d73a4a").
-  /// Labels without a known color are absent. Optional in persisted JSON.
+  /// Label name → 6 hex digits, no '#' (e.g. "d73a4a"). Labels without a known color are absent.
+  /// Optional in persisted JSON.
   public var labelColors: [String: String]
   public var assignees: [String]  // logins
   public var commentCount: Int
   public var createdAt: Date
   public var updatedAt: Date
-  // Pull requests only (nil/false for issues).
+  // Pull requests only.
   public var isDraft: Bool
   public var headBranch: String?
   public var baseBranch: String?
   public var ci: PullRequest.CI?
   public var reviewDecision: String?  // APPROVED | CHANGES_REQUESTED | REVIEW_REQUIRED
-  /// PR from a fork: its head branch name belongs to another repo, so it's never used as a
-  /// local branch name. Optional in persisted JSON (false).
+  /// From a fork: its head branch name belongs to another repo, so it's never used as a local
+  /// branch name. Optional in persisted JSON.
   public var isCrossRepository: Bool
-  /// False for an item cached by a build that didn't record `isCrossRepository` yet: its
-  /// `false` there means "not known", and a pull request is then treated as a fork's until
-  /// the next fetch says otherwise.
+  /// False for an item cached before `isCrossRepository` was recorded: a pull request is then
+  /// treated as a fork's until the next fetch.
   public var crossRepositoryKnown = true
 
   public init(
@@ -67,19 +64,12 @@ public struct GitHubItem: Codable, Identifiable, Hashable, Sendable {
     self.isCrossRepository = isCrossRepository
   }
 
-  /// A pull request whose code may be a contributor's: from a fork, or of unknown origin.
+  /// From a fork, or of unknown origin.
   public var mayBeFromFork: Bool { kind == .pullRequest && (isCrossRepository || !crossRepositoryKnown) }
 
   public var ref: GitHubRef { GitHubRef(kind: kind, number: number, title: title, url: url) }
 
-  private enum CodingKeys: String, CodingKey {
-    case kind, number, title, body, url, state, author, labels, labelColors, assignees
-    case commentCount, createdAt, updatedAt, isDraft, headBranch, baseBranch, ci, reviewDecision
-    case isCrossRepository, crossRepositoryKnown
-  }
-
-  // Custom decode so fields added later (labelColors, isCrossRepository) don't invalidate older persisted JSON.
-  // Encoding stays synthesized.
+  /// Older cached items may lack label colors and fork information.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     kind = try c.decode(Kind.self, forKey: .kind)
@@ -100,13 +90,13 @@ public struct GitHubItem: Codable, Identifiable, Hashable, Sendable {
     baseBranch = try c.decodeIfPresent(String.self, forKey: .baseBranch)
     ci = try? c.decodeIfPresent(PullRequest.CI.self, forKey: .ci)
     reviewDecision = try c.decodeIfPresent(String.self, forKey: .reviewDecision)
-    let cross = (try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)) ?? nil
+    let cross = try? c.decodeIfPresent(Bool.self, forKey: .isCrossRepository)
     isCrossRepository = cross ?? false
-    crossRepositoryKnown = ((try? c.decodeIfPresent(Bool.self, forKey: .crossRepositoryKnown)) ?? nil) ?? (cross != nil)
+    crossRepositoryKnown = (try? c.decodeIfPresent(Bool.self, forKey: .crossRepositoryKnown)) ?? (cross != nil)
   }
 }
 
-/// GitHub-style label chip colors. Pure math so it's testable; the UI turns the RGB into Colors.
+/// GitHub-style label chip colors, as pure math.
 public enum GitHubLabelColor {
   public struct RGB: Equatable, Sendable {
     public var r, g, b: Double  // 0...1
@@ -117,7 +107,7 @@ public enum GitHubLabelColor {
     }
   }
 
-  /// "d73a4a" / "#D73A4A" → RGB; nil for anything that isn't 6 hex digits.
+  /// nil for anything that isn't 6 hex digits ("#" allowed).
   public static func parse(_ hex: String) -> RGB? {
     var s = hex.trimmingCharacters(in: .whitespaces)
     if s.hasPrefix("#") { s.removeFirst() }
@@ -126,30 +116,24 @@ public enum GitHubLabelColor {
       r: Double((v >> 16) & 0xff) / 255, g: Double((v >> 8) & 0xff) / 255, b: Double(v & 0xff) / 255)
   }
 
-  /// Perceived lightness (0...1), Rec. 709 luma — same weights GitHub's label CSS uses.
+  /// 0...1, Rec. 709 luma, with the weights of GitHub's label CSS.
   public static func perceivedLightness(_ c: RGB) -> Double {
     c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722
   }
 
-  /// Foreground (text/border) color for a label on a dark background. Mirrors GitHub's dark
-  /// theme: colors perceived darker than 0.6 get their HSL lightness raised by the shortfall,
-  /// so near-black labels read as light grey and bright ones stay as they are.
-  public static func darkForeground(_ c: RGB) -> RGB {
-    let threshold = 0.6
-    let p = perceivedLightness(c)
-    guard p < threshold else { return c }
-    let (h, s, l) = hsl(c)
-    return rgb(h: h, s: s, l: min(1, l + (threshold - p)))
-  }
+  /// Text/border color on a dark background. Like GitHub's dark theme, colors perceived darker than
+  /// 0.6 get their HSL lightness raised by the shortfall.
+  public static func darkForeground(_ c: RGB) -> RGB { adjustLightness(c, threshold: 0.6, lighten: true) }
 
-  /// Foreground for a light background: colors perceived lighter than 0.45 are darkened by
-  /// the excess so pale labels (e.g. "ededed", "fef2c0") stay legible on white.
-  public static func lightForeground(_ c: RGB) -> RGB {
-    let threshold = 0.45
+  /// On a light background, colors perceived lighter than 0.45 are darkened by the excess, so pale
+  /// labels ("ededed", "fef2c0") stay legible.
+  public static func lightForeground(_ c: RGB) -> RGB { adjustLightness(c, threshold: 0.45, lighten: false) }
+
+  private static func adjustLightness(_ c: RGB, threshold: Double, lighten: Bool) -> RGB {
     let p = perceivedLightness(c)
-    guard p > threshold else { return c }
+    guard lighten ? p < threshold : p > threshold else { return c }
     let (h, s, l) = hsl(c)
-    return rgb(h: h, s: s, l: max(0, l - (p - threshold)))
+    return rgb(h: h, s: s, l: lighten ? min(1, l + (threshold - p)) : max(0, l - (p - threshold)))
   }
 
   package static func hsl(_ c: RGB) -> (h: Double, s: Double, l: Double) {
@@ -188,7 +172,7 @@ public enum GitHubLabelColor {
   }
 }
 
-/// Lightweight pointer from a thread to the issue/PR it was assigned from (persisted).
+/// The issue/PR a thread was assigned from (persisted).
 public struct GitHubRef: Codable, Hashable, Sendable {
   public var kind: GitHubItem.Kind
   public var number: Int
@@ -205,14 +189,11 @@ public struct GitHubRef: Codable, Hashable, Sendable {
   public var itemID: String { "\(kind.rawValue)#\(number)" }
 }
 
-/// Latest poll result for one project.
 public struct GitHubFeed: Equatable, Sendable {
   public var items: [GitHubItem]  // issues and PRs, most recently updated first
   public var fetchedAt: Date?
-  /// Human-readable reason the last poll failed (gh missing, not authed, not a GitHub repo, offline).
-  /// Previous `items` are kept when a poll fails.
+  /// Why the last poll failed, for the user. The previous `items` are kept.
   public var error: String?
-  /// Cause of `error`, when set.
   public var errorKind: GitHubError.Kind?
 
   public init(
@@ -230,7 +211,7 @@ public struct GitHubFeed: Equatable, Sendable {
 }
 
 public struct GitHubError: Error, Equatable, Sendable {
-  /// Machine-readable cause, so the UI can react (quiet empty state, `gh auth login` hint).
+  /// Lets the UI react (quiet empty state, `gh auth login` hint).
   public enum Kind: String, Sendable { case ghMissing, notAuthed, notGitHubRepo, offline, timedOut, other }
   public var message: String
   public var kind: Kind

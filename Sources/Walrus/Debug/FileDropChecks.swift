@@ -11,11 +11,9 @@ import WalrusCore
 @MainActor
 enum FileDropChecks {
   static func run(_ r: Snapshots.Renderer) {
-    var failures: [String] = []
-    func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
+    let failures = CheckFailures(), expect = failures.expect
 
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-drop-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
+    let tmp = Snapshots.tempDirectory("drop")
     let checkout = tmp.appendingPathComponent("checkout")
     let folder = checkout.appendingPathComponent("Sources")
     // Only text files: a dropped image would be copied into the user's attachments folder.
@@ -26,8 +24,7 @@ enum FileDropChecks {
     let m = Snapshots.scratchModel(in: tmp)
     let project = Project(name: "Sample", path: checkout.path)
     let thread = ThreadInfo(projectID: project.id, agent: "claude", title: "Chat", cwd: checkout.path, branch: "main")
-    m.projects = [project]
-    m.threads = [thread]
+    m.stage([project], [thread], select: false)
     let session = m.session(for: thread)
 
     let size = CGSize(width: 800, height: 600)
@@ -40,33 +37,18 @@ enum FileDropChecks {
       pasteboard.writeObjects(urls.map { $0 as NSURL })
       let point = NSPoint(x: size.width / 2, y: size.height - y)
       guard let target = PaneDragChecks.destination(at: point, in: window, types: pasteboard.types ?? []) else {
-        failures.append("\(what): nothing under the pointer takes files")
-        return
+        return expect(false, "\(what): nothing under the pointer takes files")
       }
       let info = PaneDragChecks.FakeDrag(window: window, location: point, pasteboard: pasteboard, source: nil)
-      _ = target.draggingEntered(info)
-      let operation = target.draggingUpdated(info)
+      let operation = info.offer(to: target)
       guard operation == .copy else {
-        target.draggingExited(info)
-        failures.append("\(what): \(type(of: target)) offered \(operation.rawValue), not a copy")
-        return
+        if !operation.isEmpty { target.draggingExited(info) }
+        return expect(false, "\(what): \(type(of: target)) offered \(operation.rawValue), not a copy")
       }
-      expect(target.prepareForDragOperation(info) && target.performDragOperation(info), "\(what): drop not taken")
-      target.concludeDragOperation(info)
-      target.draggingEnded(info)
+      expect(info.drop(on: target), "\(what): drop not taken")
     }
     func mounted(_ content: some View, _ body: (NSWindow) -> Void) {
-      let window = Snapshots.hiddenWindow(
-        NSHostingView(rootView: content.environment(m).frame(width: size.width, height: size.height)), size: size)
-      Snapshots.spin(0.4)
-      body(window)
-      window.contentView = nil
-      window.close()
-    }
-    func editor(in view: NSView?) -> ComposerNSTextView? {
-      guard let view else { return nil }
-      if let found = view as? ComposerNSTextView { return found }
-      return view.subviews.lazy.compactMap { editor(in: $0) }.first
+      Snapshots.mounted(content.frame(width: size.width, height: size.height), m, size: size, settle: 0.4, body)
     }
 
     mounted(ThreadView(session: session)) { window in
@@ -80,14 +62,14 @@ enum FileDropChecks {
       m.drafts[thread.id] = nil
       m.draftRestores[thread.id, default: 0] += 1
       Snapshots.spin(0.4)
-      if let tv = editor(in: window.contentView) {
+      if let tv = window.contentView?.firstDescendant(of: ComposerNSTextView.self) {
         let y = size.height - tv.convert(NSPoint(x: tv.bounds.midX, y: tv.bounds.midY), to: nil).y
         drop([files[0], folder], at: y, in: window, "a file and a folder onto the text box")
         _ = Snapshots.wait(upTo: 3, step: 0.05) { tray().count == 1 && m.drafts[thread.id] != nil }
         expect(tray() == ["a.txt"], "the text box drop attached \(tray())")
         expect(m.drafts[thread.id] == "@Sources/ ", "the text box drop wrote \(m.drafts[thread.id] ?? "nothing")")
       } else {
-        failures.append("no text box in the chat")
+        expect(false, "no text box in the chat")
       }
     }
 
@@ -128,21 +110,14 @@ enum FileDropChecks {
         expect(m.newChatAttachments[project.id]?.map(\.name) == ["a.txt"], "a new device chat didn't attach the file")
         expect(m.newChatDrafts[project.id] == "Look at ", "a folder changed a new device chat's draft: \(m.newChatDrafts[project.id] ?? "nothing")")
         // The refusal is the view's own, so it is checked by eye.
-        if let view = window.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
-          view.cacheDisplay(in: view.bounds, to: rep)
-          try? rep.representation(using: .png, properties: [:])?.write(to: r.dir.appendingPathComponent("device-folder-refused-new-chat.png"))
-        }
+        _ = try? window.contentView?.writePNG(to: r.dir.appendingPathComponent("device-folder-refused-new-chat.png"))
       }
       let shots = Snapshots.Renderer(dir: r.dir, model: m)
       shots.shot("device-folder-refused", CGSize(width: 700, height: 200)) { ComposerView(session: session) }
     } else {
-      failures.append("no copy on a device")
+      expect(false, "no copy on a device")
     }
 
-    if failures.isEmpty { print("file drop: ok") }
-    for f in failures {
-      print("FAIL file drop: \(f)")
-      Snapshots.record("file drop: \(f)")
-    }
+    failures.report("file drop")
   }
 }

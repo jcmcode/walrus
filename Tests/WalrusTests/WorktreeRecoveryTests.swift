@@ -4,11 +4,7 @@ import WalrusCore
 
 /// The subprocess refuses anything except the caller's nonce-bearing temporary repository.
 func interruptRemoval(_ repo: String, _ step: Git.RemovalStep) throws {
-  let nonce = UUID().uuidString
-  write(repo + "/.git", "removal-test", nonce)
-  let process = Process()
-  process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-  process.arguments = ["--removal-worker", repo, nonce, step.rawValue]
+  let process = removalProcess(repo, step.rawValue)
   try process.run()
   process.waitUntilExit()
   guard process.terminationStatus == SIGKILL else { throw GitError("Did not reach \(step) (exit \(process.terminationStatus))") }
@@ -22,8 +18,8 @@ private func interrupted(_ step: Git.RemovalStep, _ check: (String, String, Stri
     write(path, ".env", "local")
     try interruptRemoval(repo, step)
     let fm = FileManager.default
-    Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
-    defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    useRemovalRecovery(in: repo)
+    defer { forgetRemovalRecovery() }
     let folder = repo + "/.git/worktree-removals"
     let record = try fm.contentsOfDirectory(atPath: folder).first { $0.hasSuffix(".json") }!
     let parked = try fm.contentsOfDirectory(atPath: repo + ".worktrees").first { $0.hasPrefix(".walrus-removing-") }
@@ -200,7 +196,7 @@ func interruptedRemovalTests(_ t: T) throws {
   }
   try withRemoval { _, path, _ in
     Git.configureRemovalRecovery(beside: URL(fileURLWithPath: path + "/state"))
-    defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    defer { forgetRemovalRecovery() }
     t.expect(!Git.removeWorktreeKeepingThreads(path: path).isOK)
     t.expect(!fm.fileExists(atPath: path + "/worktree-removals"))
   }
@@ -234,7 +230,6 @@ func interruptedRemovalTests(_ t: T) throws {
 /// What the user or Git can change between an interrupted removal and its recovery.
 func rollbackConflictTests(_ t: T) throws {
   let fm = FileManager.default
-  func read(_ path: String) -> String? { try? String(contentsOfFile: path, encoding: .utf8) }
   func recover(_ repo: String) -> [Git.RemovalNotice] { Git.recoverWorktreeRemovals(projects: [repo]) }
   func holders(_ repo: String) -> Int { Git.worktrees(repo).filter { $0.branch == "topic" }.count }
 
@@ -248,13 +243,13 @@ func rollbackConflictTests(_ t: T) throws {
         let notices = recover(repo)
         t.expect(notices.contains { $0.reveal == parked && $0.message.contains("checked out at") && !$0.canDismiss }, "\(notices)")
         t.eq(holders(repo), 1)
-        t.eq(read(parked + "/.env"), "local")
+        t.eq(fileText(parked + "/.env"), "local")
       }
       // It comes back by itself once the branch is free.
       if main { try git(repo, ["switch", "-q", "main"]) } else { try git(repo, ["worktree", "remove", repo + ".elsewhere"]) }
       _ = recover(repo)
       t.eq(holders(repo), 1)
-      t.eq(read(path + "/.env"), "local")
+      t.eq(fileText(path + "/.env"), "local")
       t.eq(rev(path, ["show", ":readme"]), "staged")
     }
   }
@@ -264,17 +259,16 @@ func rollbackConflictTests(_ t: T) throws {
     defer { try? fm.removeItem(atPath: other) }
     try git(repo, ["worktree", "add", "-q", other, "topic"])
     write(other, "new.txt", "new")
-    try git(other, ["add", "new.txt"])
-    try git(other, ["commit", "-qm", "new"])
+    try gitCommit(other, "new", "new.txt")
     try git(repo, ["worktree", "remove", other])
     for _ in 0..<2 {
       t.expect(recover(repo).contains { $0.reveal == parked && $0.message.contains("has changed") })
-      t.expect(!fm.fileExists(atPath: path) && read(parked + "/readme") == "edited")
+      t.expect(!fm.fileExists(atPath: path) && fileText(parked + "/readme") == "edited")
     }
     // The chat isn't stuck: the branch comes back as it is now, with the old work on its own branch.
     let result = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
     t.eq(result.recoveryBranch, "walrus-wt-delete-1")
-    t.eq(read(path + "/new.txt"), "new")
+    t.eq(fileText(path + "/new.txt"), "new")
     t.eq(rev(path, ["status", "--porcelain"]), "")
   }
   // The path was used and removed again. Its notes belong to the newer checkout.
@@ -286,8 +280,8 @@ func rollbackConflictTests(_ t: T) throws {
     t.expect(recover(repo).contains { $0.reveal == parked })
     t.expect(!fm.fileExists(atPath: path))
     t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges)
-    t.eq(read(path + "/readme"), "newer")
-    t.eq(read(parked + "/readme"), "edited")
+    t.eq(fileText(path + "/readme"), "newer")
+    t.eq(fileText(parked + "/readme"), "edited")
   }
 }
 
@@ -418,14 +412,13 @@ func rollbackMissingFolderTests(_ t: T) throws {
 /// Rollback drops the notes that say a subagent's checkout was removed. The one the user
 /// put in its place must not pass for the subagent's afterwards.
 func rollbackReplacementTests(_ t: T) throws {
-  let fm = FileManager.default
   for step in [Git.RemovalStep.notes, .unregistered] {
     try withRemoval { repo, path, _ in
       try git(path, ["switch", "-qc", "subagent/x"])
       write(path, "readme", "from the subagent")
       try interruptRemoval(repo, step)
-      Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
-      defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      useRemovalRecovery(in: repo)
+      defer { forgetRemovalRecovery() }
       var thread = ThreadInfo(projectID: UUID(), agent: "test", cwd: path, branch: "subagent/x", isWorktree: true,
         parentThreadID: UUID(), subagentDepth: 1)
       thread.worktreePath = path

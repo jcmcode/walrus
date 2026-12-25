@@ -1,12 +1,8 @@
 import AppKit
 import Observation
 
-/// Whether Walrus is in front of the user: at least one of its regular windows is at
-/// least partly on screen. Not whether the app is active: people often keep Walrus
-/// visible beside their editor and still expect its git badges to follow their edits.
-/// Background pollers (git status, usage probes, GitHub) gate on this so an app left
-/// buried or hidden for hours spawns no subprocesses, and catch up the moment it shows. Views may read
-/// `isForeground` to hold animations still; it changes only on those transitions.
+/// Whether a regular Walrus window is partly on screen, not whether the app is active: people keep
+/// it beside their editor and expect its git badges to follow. Background pollers gate on this.
 @MainActor
 @Observable
 final class AppActivity {
@@ -17,12 +13,8 @@ final class AppActivity {
   @ObservationIgnored private var waiters: [UUID: Waiter] = [:]
 
   private struct Waiter {
-    var continuation: CheckedContinuation<Void, Never>
-    var timer: Task<Void, Never>?
-    /// Wake as soon as the app returns to the foreground, even before the interval is up.
-    var wakeOnForeground: Bool
-    /// The interval ran out while in the background; resume on the next return.
-    var due = false
+    let continuation: CheckedContinuation<Void, Never>
+    let timer: Task<Void, Never>
   }
 
   private init() {
@@ -40,8 +32,7 @@ final class AppActivity {
     }
   }
 
-  /// Panels (the island, popovers) stay on screen while the main windows are buried,
-  /// so only regular windows count as "visible".
+  /// Panels (island, popovers) stay on screen while the main windows are buried: don't count them.
   private static func measure() -> Bool {
     let app = NSApplication.shared
     guard !app.isHidden else { return false }
@@ -61,27 +52,24 @@ final class AppActivity {
     guard now != isForeground else { return }
     isForeground = now
     if now {
-      for (id, w) in waiters where w.wakeOnForeground || w.due { resume(id) }
+      for id in waiters.keys { resume(id) }
     }
     for handler in handlers { handler(now) }
   }
 
-  /// Called with the new state on every foreground/background transition.
   func onChange(_ handler: @escaping (Bool) -> Void) { handlers.append(handler) }
 
-  /// Waits `interval` of foreground time between polls. In the background it waits until
-  /// the app comes back; with `wakeOnForeground` it then returns at once (a refresh on
-  /// return), otherwise only if the interval also ran out. Returns early on cancellation.
-  func pause(_ interval: Duration, wakeOnForeground: Bool = true) async {
+  /// Waits `interval` between polls; in the background, until the app comes back or is cancelled.
+  func pause(_ interval: Duration) async {
     let id = UUID()
     await withTaskCancellationHandler {
       await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
         let timer = Task { [weak self] in
           try? await Task.sleep(for: interval)
-          guard !Task.isCancelled, let self else { return }
-          if self.isForeground { self.resume(id) } else { self.waiters[id]?.due = true }
+          guard !Task.isCancelled, let self, self.isForeground else { return }
+          self.resume(id)
         }
-        waiters[id] = Waiter(continuation: c, timer: timer, wakeOnForeground: wakeOnForeground)
+        waiters[id] = Waiter(continuation: c, timer: timer)
       }
     } onCancel: {
       Task { @MainActor in AppActivity.shared.resume(id) }
@@ -90,7 +78,7 @@ final class AppActivity {
 
   private func resume(_ id: UUID) {
     guard let w = waiters.removeValue(forKey: id) else { return }
-    w.timer?.cancel()
+    w.timer.cancel()
     w.continuation.resume()
   }
 }

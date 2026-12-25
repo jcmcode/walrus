@@ -1,17 +1,14 @@
 import SwiftUI
 import WalrusCore
 
-/// Plan usage at the bottom of the sidebar. Always shows one chip per agent — its logo
-/// and the % of its most-constrained window — and expands to every window with bars,
-/// reset times and freshness.
 struct UsagePanel: View {
   @Environment(AppModel.self) private var model
   @AppStorage("usagePanelExpanded") private var expanded = false
-  /// The agent whose detail area is open (one at a time keeps the panel short).
+  /// One expanded agent at a time to keep the panel short.
   @State private var selectedAgent: String?
-  /// Fixed data for design snapshots; nil reads the live monitor.
+  /// Snapshot override; nil reads the live monitor.
   var overrideSnapshots: [UsageSnapshot]? = nil
-  /// Snapshot-only: render expanded, with this agent's detail open.
+  /// Snapshot-only override for `expanded`.
   var previewExpanded: Bool? = nil
 
   init(overrideSnapshots: [UsageSnapshot]? = nil, previewExpanded: Bool? = nil, previewSelected: String? = nil) {
@@ -48,8 +45,7 @@ struct UsagePanel: View {
     .padding(.horizontal, 12)
     .padding(.vertical, 9)
     .background(Theme.sidebar)
-    // A disabled agent's snapshot disappears; drop the stale selection so the next tap
-    // selects normally instead of first toggling a phantom id.
+    // Drop stale selection when an agent disappears so the next tap selects immediately.
     .onChange(of: snapshots.map(\.agent)) { _, agents in
       if let id = selectedAgent, !agents.contains(id) { selectedAgent = nil }
     }
@@ -67,7 +63,6 @@ struct UsagePanel: View {
     model.config.agent(id)?.name ?? id.capitalized
   }
 
-  /// The always-visible row: logo + headline % per agent, and the expand chevron.
   private func summary(now: Date) -> some View {
     HStack(spacing: 8) {
       summaryToggle(now: now)
@@ -112,7 +107,6 @@ struct UsagePanel: View {
   }
 }
 
-/// Snapshots older than this are probably out of date.
 private func isStale(_ s: UsageSnapshot, now: Date) -> Bool {
   guard let u = s.updated else { return true }
   return now.timeIntervalSince(u) > 30 * 60
@@ -169,8 +163,6 @@ private struct UsageChip: View {
   }
 }
 
-/// One agent in the expanded panel: a header row (tap to select) over its windows. The
-/// selected agent opens a detail area with exact reset times and its banked resets.
 private struct UsageAgentDetail: View {
   let snapshot: UsageSnapshot
   let name: String
@@ -244,7 +236,6 @@ private struct UsageBar: View {
   let gauge: UsageGauge
   let now: Date
   var dim = false
-  /// Also spell out the absolute reset time.
   var showExact = false
 
   var body: some View {

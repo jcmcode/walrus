@@ -20,8 +20,7 @@ struct WorkspaceView: View {
   @Environment(\.workspaceCovered) private var covered
   let root: WorkspaceNode
   @State private var drop = DragPreview<PaneDropZone>()
-  /// A divider drag in progress. It stays local until the drag ends: writing the model on
-  /// every frame re-rendered RootView and everything else that reads the workspace.
+  /// Kept local during divider drag to avoid re-rendering `RootView` on every frame.
   @State private var liveResize: LiveResize?
 
   struct LiveResize: Equatable {
@@ -102,9 +101,8 @@ struct WorkspaceView: View {
     .onDisappear { drop.clear() }
   }
 
-  /// The chat header's ✕ tooltip, or nil for no ✕: closing must leave something on screen, so a
-  /// chat whose group (it and its terminals or browser) fills the workspace has none, like a
-  /// lone pane. Worded like `PaneDropZone.replaceTitle`, since the group can hold a browser.
+  /// Header ✕ tooltip, or nil to hide it when closing the chat's group would leave nothing on screen.
+  /// Worded like `PaneDropZone.replaceTitle` since the group can hold a browser.
   static func closeHelp(_ id: UUID, in layout: WorkspaceLayout) -> String? {
     guard layout.canClose(id) else { return nil }
     let group = layout.group(containing: id)
@@ -117,8 +115,6 @@ struct WorkspaceView: View {
     return "Close pane and \(what), keeping the thread"
   }
 
-  /// Esc restores a zoomed pane unless something in it wants the key (a draft or
-  /// popup in the composer, a permission prompt, a terminal, the palette).
   private func unzoomOnEscape() -> Bool {
     guard let zoomed = model.workspace.zoomed, !model.showPalette, model.newThreadProject == nil,
       !model.markdownPanelFocused,  // Esc there is the panel's (its find bar, say)
@@ -134,7 +130,7 @@ struct WorkspaceView: View {
     if let responder, String(describing: type(of: responder)).localizedCaseInsensitiveContains("terminal") {
       return false
     }
-    // A web page may use Escape itself (closing its own dialog) when a browser pane has focus.
+    // Let focused web pages handle Escape themselves.
     if let responder, String(describing: type(of: responder)).hasPrefix("WK") { return false }
     model.toggleZoom(zoomed)
     return true
@@ -151,24 +147,19 @@ private struct SessionPane: View {
   /// every pane re-render on each selection change.
   let anyZoomed: Bool
   let paneIDs: Set<UUID>
-  /// The panes that leave with this one when something opens in its place (it, or its chat and
-  /// the chat's visible terminals): a sidebar drop onto any of them highlights them all.
+  /// Panes replaced together on a center drop; dropping onto any of them highlights all.
   let group: (anchor: UUID, members: [UUID])
-  /// The header ✕'s tooltip; nil hides it (see `WorkspaceView.closeHelp`).
   let closeHelp: String?
   let drop: DragPreview<PaneDropZone>
-  /// Where the pane sits in the workspace, the workspace's size and how many panes it shows,
-  /// for drops along a whole side of the workspace (`PaneDropZone.outer`).
+  /// Pane frame and workspace dimensions for outer-edge drops (`PaneDropZone.outer`).
   let frame: CGRect
   let workspace: CGSize
   let panes: Int
-  /// Kept for the pane's life so the environment value handed to drop targets inside it (the
-  /// chat's attachment zone) stays the same object and invalidates nothing.
+  /// Stable instance so `.environment(\.paneDropTarget, ...)` never invalidates child views.
   @State private var dropTarget = PaneDropTarget()
 
   private var showsHeader: Bool { multiple || zoomed }
 
-  /// `dropTarget` with this render's size, header and model hooks.
   private var configuredDropTarget: PaneDropTarget {
     let model = model, id = id, size = size, header = headerHeight
     let frame = frame, workspace = workspace, panes = panes
@@ -190,16 +181,13 @@ private struct SessionPane: View {
     return dropTarget
   }
 
-  /// Height of the title strip a drop treats as "open here" rather than "split above":
-  /// thread panes show one only in a split, terminal/note/browser bars always do.
+  /// Title strip height treated as "open here" instead of "split above".
   private var headerHeight: CGFloat {
     if model.existingSession(id) != nil { return showsHeader ? PaneHeader.height : 0 }
     if ScratchStore.shared.entry(id) != nil || model.browsers.page(pane: id) != nil { return PaneHeader.height }
     return 0
   }
 
-  /// "Replace ‘Chat’ and its terminal" for a drop onto a chat's group; nil (plain "Open Here")
-  /// when the group is a standalone terminal, note or browser.
   private var replaceTitle: String? {
     guard let chat = model.threadInfo(for: group.anchor) else { return nil }
     let companions = group.members.filter { $0 != group.anchor }
@@ -218,10 +206,8 @@ private struct SessionPane: View {
       } else if model.threadInfo(for: id) != nil {
         ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
       } else if ScratchStore.shared.entry(id) != nil {
-        // A terminal or note tab: it draws its own header (title, pop out, close).
         ScratchPaneView(id: id, context: .pane(active: model[selected: id], multiple: multiple, zoomed: zoomed))
       } else if let page = model.browsers.page(pane: id) {
-        // An agent's browser: its own header (title, owner, zoom, close) and toolbar.
         BrowserPaneView(page: page, context: .pane(active: model[selected: id], multiple: multiple, zoomed: zoomed))
       } else {
         MissingPane(id: id, multiple: multiple)
@@ -230,13 +216,11 @@ private struct SessionPane: View {
     .themedSurface(.content)
     .clipped()
     .background {
-      // Only a visible split needs clicks to activate a different pane.
       if multiple && !anyZoomed {
         PaneMouseFocus {
           if !model.showPalette, model.newThreadProject == nil { model.activatePane(id) }
         } focusElsewhere: {
-          // A click on the pane's bar left the keyboard outside this pane: hand it to the
-          // pane's content so typing goes where the highlight is.
+          // Move keyboard focus into this pane when a header click left it elsewhere.
           if !model.showPalette, model.newThreadProject == nil, model.workspace.active == id {
             model.focusPaneContent(id)
           }
@@ -269,8 +253,7 @@ private struct SessionPane: View {
   }
 }
 
-/// The preview of a drop along a whole side of the workspace (`PaneDropZone.outer`), drawn over
-/// every pane. Its own view so only it re-renders as the drag moves.
+/// Separate view for workspace-edge drop previews so only it re-renders as the drag moves.
 private struct OuterDropPreview: View {
   let drop: DragPreview<PaneDropZone>
   let size: CGSize
@@ -290,8 +273,6 @@ private struct OuterDropPreview: View {
   }
 }
 
-/// Compact pane chrome: drag handle, agent mark, status, title, zoom and close.
-/// The active pane gets an accent rule along its top edge.
 private struct PaneHeader: View {
   static let height: CGFloat = 29
   @Environment(AppModel.self) private var model
@@ -403,9 +384,8 @@ private struct MissingPane: View {
   }
 }
 
-/// An invisible view behind a pane's bar (title, drag area and buttons), so a click there can
-/// move the keyboard into the pane (`PaneMouseFocus`) while clicks in its content don't. Like
-/// `TerminalPanelMarker`, it is found by frame: SwiftUI doesn't nest the pane under it.
+/// Invisible frame marker behind a pane bar so `PaneMouseFocus` can distinguish bar clicks
+/// from content clicks (SwiftUI doesn't nest the pane under it).
 struct PaneBarMarker: NSViewRepresentable {
   final class MarkerView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -421,7 +401,6 @@ struct PaneBarMarker: NSViewRepresentable {
 
   func updateNSView(_ view: MarkerView, context: Context) {}
 
-  /// `event` landed on a pane bar inside `pane` (a view spanning the whole pane).
   @MainActor static func contains(_ event: NSEvent, within pane: NSView) -> Bool {
     guard let window = pane.window, event.window === window else { return false }
     let point = event.locationInWindow
@@ -433,11 +412,8 @@ struct PaneBarMarker: NSViewRepresentable {
   }
 }
 
-/// Where a window's keyboard focus is, for checks by frame (SwiftUI hosts AppKit views in
-/// sibling layers, so "is the focus inside this pane" can't be asked of the view tree).
+/// Frame-based focus checks (SwiftUI hosts AppKit views in sibling layers, breaking tree checks).
 enum FocusedRect {
-  /// The first responder's visible rect in window coordinates. A text field's shared field
-  /// editor stands in for its field. Nil when no view has focus.
   @MainActor static func of(_ window: NSWindow) -> CGRect? {
     guard var responder = window.firstResponder as? NSView, responder !== window.contentView else { return nil }
     if let editor = responder as? NSTextView, editor.isFieldEditor, let field = editor.delegate as? NSView {
@@ -447,54 +423,38 @@ enum FocusedRect {
     return focused.isEmpty ? nil : focused
   }
 
-  /// `focused` lies within `view`'s frame (a point of slack for rounding).
+  /// Checks containment with 1pt slack for rounding.
   @MainActor static func contains(_ view: NSView, _ focused: CGRect) -> Bool {
     view.convert(view.bounds, to: nil).insetBy(dx: -1, dy: -1).contains(focused)
   }
 }
 
-/// Where a session dragged over a pane lands, and the placing once it's dropped. Shared by the
-/// pane's own drop destination and by destinations inside the pane (the chat's attachment
-/// zone, `AttachmentDropZone`): AppKit hands a drag only to the frontmost destination under
-/// the pointer, and SwiftUI doesn't pass one it refuses on to the pane's behind it, so a
-/// destination inside a pane forwards session drags here (in pane coordinates, the
-/// `space` coordinate space). Without that a pane could only be split from its title bar.
+/// Shared by a pane's drop destination and inner destinations (e.g. `AttachmentDropZone`):
+/// AppKit routes drags only to the frontmost destination and SwiftUI won't pass refused drags
+/// through, so inner destinations forward session drags here in `space` coordinates.
 @MainActor final class PaneDropTarget {
-  /// Names the pane's coordinate space, so an inner destination can turn its drop location
-  /// into the pane's.
   static let space = "walrus.pane-drop"
 
   var pane = UUID()
   var preview: DragPreview<PaneDropZone>?
   /// Threads of another project (or archived ones) can't join this project's workspace.
   var accepts: (UUID) -> Bool = { _ in false }
-  /// The zone under a point in the pane (see `PaneDropZone`); nil only for a pane with no area.
   var zone: (CGPoint) -> PaneDropZone? = { _ in nil }
   var place: (UUID, PaneDropZone) -> Bool = { _, _ in false }
-  /// Whether this pane, dragged to its own outer strip on `edge`, would move
-  /// (`WorkspaceLayout.edgeDockMoves`).
   var docksSelf: (PaneEdge) -> Bool = { _ in false }
 
-  /// The two drop destinations that drive one pane's preview. They are separate AppKit
-  /// destinations, so moving between them (the chat body up onto the header) is an exit from
-  /// one and an entry into the other; each exits only what it showed, so the preview survives
-  /// whichever of the two calls comes first.
+  /// Separate AppKit destinations that drive one pane's preview; each only clears what it
+  /// showed so moving between header and content preserves the preview regardless of call order.
   enum Destination: Hashable {
-    /// The pane's own `.onDrop` (its header, and anywhere no inner destination covers).
     case pane
-    /// A destination inside the pane that forwards session drags (`AttachmentDropZone`).
     case content
   }
 
   /// The target a drag last went through, so `PaneDragChecks` can read the preview it drives.
   static weak var lastUsed: PaneDropTarget?
 
-  /// The zone a drop at `point` would take. Threads from another project are refused, and so is
-  /// a pane dropped onto itself (no highlight, not-allowed cursor): opening or splitting a pane
-  /// beside itself does nothing. The one exception is its own outer strip when that docks it
-  /// along a side it shares with other panes, like pushing a window to the screen's edge; a pane
-  /// that already runs the length of that side stays refused, so the preview never promises a
-  /// change the drop won't make.
+  /// Refuses other-project threads and self-drops, except a pane's own outer edge when
+  /// `docksSelf` would actually move it (so the preview never promises a no-op).
   func target(at point: CGPoint) -> PaneDropZone? {
     guard let dragging = SessionDrag.source else { return zone(point) }
     guard accepts(dragging) else { return nil }
@@ -503,7 +463,6 @@ enum FocusedRect {
     return zone
   }
 
-  /// Shows the preview for a drag at `point` and returns the operation to advertise.
   func update(at point: CGPoint, from source: Destination) -> DropOperation {
     Self.lastUsed = self
     let zone = target(at: point)
@@ -516,7 +475,6 @@ enum FocusedRect {
     preview?.exit(pane, by: source)
   }
 
-  /// Places the dragged thread where `point` is, the same rule as the preview.
   func perform(at point: CGPoint, providers: [NSItemProvider]) -> Bool {
     let zone = target(at: point)
     preview?.clear()
@@ -535,9 +493,8 @@ private struct PaneDropTargetKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-  /// The enclosing workspace pane's drop target; nil outside the workspace. A sheet over a pane
-  /// (the subagent drawer) inherits it but not the pane's coordinate space, so a drag source
-  /// added inside such a sheet would need its own conversion.
+  /// Enclosing pane's drop target (nil outside the workspace). Sheets inherit this without
+  /// the pane's coordinate space, so drags inside a sheet need their own conversion.
   var paneDropTarget: PaneDropTarget? {
     get { self[PaneDropTargetKey.self] }
     set { self[PaneDropTargetKey.self] = newValue }
@@ -628,13 +585,9 @@ private struct WorkspaceDivider: View {
   private var currentFraction: Double { divider.fraction(after: .zero) }
 }
 
-/// Observe the click before AppKit consumes it. This includes clicks inside a
-/// Ghostty surface or text editor, and leaves their first responder intact.
-/// After a left click on the pane's bar (`PaneBarMarker`) has been handled, `focusElsewhere`
-/// runs if the keyboard focus isn't inside this pane, so typing doesn't keep going to the pane
-/// the user just left. Clicks in the pane's content never move focus: a drag-select in
-/// selectable text (code blocks, tool output, diffs) mustn't be cut short by the composer
-/// taking the keyboard, and a click that lands on nothing focusable is the user's business.
+/// Observes clicks before AppKit consumes them (including in Ghostty/editors) without disturbing
+/// first responder. Only bar clicks (`PaneBarMarker`) trigger `focusElsewhere`; content clicks
+/// must not steal focus or interrupt text drag-selection.
 private struct PaneMouseFocus: NSViewRepresentable {
   var action: () -> Void
   var focusElsewhere: () -> Void
@@ -664,8 +617,7 @@ private struct PaneMouseFocus: NSViewRepresentable {
 
     private func checkFocus() {
       guard let window, window.isKeyWindow, !isHiddenOrHasHiddenAncestor else { return }
-      // A bar menu is open or the title is being dragged (main-queue work runs during event
-      // tracking too): leave the keyboard alone rather than move it under the menu or drag.
+      // Don't move focus during event tracking (open bar menu or title drag).
       guard RunLoop.current.currentMode != .eventTracking else { return }
       if let focused = FocusedRect.of(window), FocusedRect.contains(self, focused) { return }
       focusElsewhere?()
@@ -673,8 +625,7 @@ private struct PaneMouseFocus: NSViewRepresentable {
   }
 }
 
-/// Esc handler for a zoomed pane. A local monitor sees the key before the focused
-/// view; `handle` decides whether to consume it.
+/// Local key monitor so Esc reaches a zoomed pane before the focused view.
 private struct ZoomEscape: NSViewRepresentable {
   let handle: () -> Bool
   func makeNSView(context: Context) -> KeyView { KeyView() }

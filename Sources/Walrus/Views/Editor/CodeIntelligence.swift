@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-// Autocomplete, hover, definitions and formatting for `CodeEditorHost`. Every answer is
-// checked against the text it was asked about and dropped if that has changed.
+// Autocomplete, hover, definitions and formatting for `CodeEditorHost`. Every answer is checked
+// against the text it was asked about and dropped if that has changed.
 
 extension CodeEditorHost {
   private var place: (server: LanguageServerClient, url: URL)? {
@@ -15,7 +15,7 @@ extension CodeEditorHost {
     guard let (server, url) = place else { return NSSound.beep() }
     let at = index.position(at: text.selectedRange().location)
     let revision = doc?.textRevision, caret = text.selectedRange()
-    // The last place asked about is the one that is wanted.
+    // Only the last place asked about is wanted.
     definitionTask?.cancel()
     definitionTask = Task { [weak self] in
       let found = await server.definition(url, at: at)
@@ -61,7 +61,7 @@ extension CodeEditorHost {
     text.performTextFinderAction(item)
   }
 
-  /// The error after the caret, then the warnings once there are no errors; wraps around.
+  /// The error after the caret, then the warnings once there are no errors; wraps.
   func nextProblem() {
     guard let doc else { return }
     let errors = doc.problems.filter { $0.severity == .error }
@@ -87,7 +87,7 @@ extension CodeEditorHost {
     doc?.editorActions?.ask(EditorHandoff.explain(problem: problem.message, isError: problem.severity == .error), self)
   }
 
-  /// Hand a problem to an agent: its lines selected, the question filled in, not sent.
+  /// Hands a problem to an agent: its lines selected, the question filled in, not sent.
   func fixWithAgent(_ problem: EditorProblem) {
     guard let doc else { return }
     select(problem)
@@ -163,7 +163,7 @@ final class CompletionController {
   /// Undo, paste and the like change the word without typing it.
   func textChanged() { if shown { narrow() } }
 
-  /// The list belongs to one word. With the caret anywhere else, Return and Tab are the editor's.
+  /// The list belongs to one word. With the caret elsewhere, Return and Tab are the editor's.
   func caretMoved() {
     guard shown, let host else { return }
     let selection = host.text.selectedRange()
@@ -189,7 +189,7 @@ final class CompletionController {
       guard let self, !Task.isCancelled, let host = self.host, doc.textRevision >= revision,
         host.text.window?.firstResponder === host.text
       else { return }
-      // Typed on meanwhile: still the same word, so the answer still applies.
+      // Typed on meanwhile, but still the same word, so the answer applies.
       let now = self.word(in: host)
       let text = host.text.string as NSString
       guard now.location == word.location, NSMaxRange(now) >= caret, host.text.selectedRange().length == 0,
@@ -239,7 +239,7 @@ final class CompletionController {
     _ = accept()
   }
 
-  /// Insert the picked item. False when there is no list, and the key does its usual thing.
+  /// False when there is no list, and the key does its usual thing.
   func accept() -> Bool {
     guard shown, let host, items.indices.contains(picked) else { return false }
     let item = items[picked], word = word(in: host)
@@ -248,8 +248,8 @@ final class CompletionController {
       return false
     }
     var range = word
-    // The server's own range can start before the word (a leading "."), and was given for the
-    // caret as it was then: what was typed since is replaced too.
+    // The server's own range can start before the word (a leading "."), and was given for the caret
+    // as it was then: what was typed since is replaced too.
     if let own = item.range, own.start.line == host.index.line(at: word.location) - 1 {
       let from = host.index.offset(of: own.start)
       if from <= word.location { range = NSRange(location: from, length: NSMaxRange(word) - from) }
@@ -275,8 +275,7 @@ final class CompletionController {
 
   // MARK: Popup
 
-  /// A view over the editor, not a window: nothing here can take the keyboard or bring
-  /// Walrus forward.
+  /// A view over the editor, not a window: it can't take the keyboard or bring Walrus forward.
   private func show() {
     guard let host, let container = host.scroll.superview else { return }
     if popup == nil {
@@ -296,7 +295,7 @@ final class CompletionController {
     let left = start < host.index.length
       ? layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: text).minX + host.text.textContainerOrigin.x
       : line.minX
-    // In the container's own coordinates, whichever way up it is.
+    // In the container's own coordinates, flipped or not.
     let spot = container.convert(NSRect(x: left, y: line.minY, width: 1, height: line.height), from: host.text)
     let size = NSSize(
       width: min(420, max(200, container.bounds.width - 16)),
@@ -309,8 +308,7 @@ final class CompletionController {
   }
 }
 
-/// Clicks in it work at once and leave the keyboard in the editor, whose losing it would
-/// close the list before the click arrived.
+/// Clicks leave the keyboard in the editor, whose losing it would close the list first.
 private final class PopupView: NSHostingView<CompletionList> {
   override var acceptsFirstResponder: Bool { false }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -355,7 +353,7 @@ private struct CompletionList: View {
     .contentShape(Rectangle())
   }
 
-  /// The protocol's item kinds.
+  /// The LSP's item kinds.
   private static func symbol(_ kind: Int?) -> String {
     switch kind {
     case 2, 3, 4: "function"
@@ -371,8 +369,7 @@ private struct CompletionList: View {
 
 // MARK: - Hover
 
-/// What is under the pointer after it rests there: problems first, then what the server
-/// knows about the name.
+/// After the pointer rests: problems first, then what the server knows about the name.
 @MainActor
 final class HoverController {
   private weak var host: CodeEditorHost?

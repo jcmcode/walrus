@@ -8,16 +8,14 @@ import WalrusCore
 @MainActor
 enum CodeChatSnapshots: SnapshotArea {
   static func render(_ r: Snapshots.Renderer) {
-    Snapshots.withDirectory("code-chat") { tmp in
-      do {
-        try run(r, tmp: tmp)
-        print("code chat: ok")
-      } catch { Snapshots.fail("code chat: \(error)") }
-    }
+    do {
+      try run(r, tmp: Snapshots.tempDirectory("code-chat"))
+      print("code chat: ok")
+    } catch { Snapshots.fail("code chat: \(error)") }
   }
 
   private static func run(_ r: Snapshots.Renderer, tmp: URL) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: what) } }
+    let expect = Snapshots.requirement()
     let checkout = tmp.appendingPathComponent("app"), tree = tmp.appendingPathComponent("app-tree")
     func git(_ args: [String]) throws { try Snapshots.git(checkout.path, args) }
     let source = checkout.appendingPathComponent("Sources/Measure.swift")
@@ -46,12 +44,11 @@ enum CodeChatSnapshots: SnapshotArea {
     m.config.worktreeRoot = tmp.appendingPathComponent("worktrees").path
     m.config.browserEnabled = false
     m.config.subagentsEnabled = false
-    m.projects = [project, bare]
-    m.threads = [front, second, away]
+    m.stage([project, bare], [front, second, away], select: false)
     for chat in m.threads { _ = m.session(for: chat, cachedItems: Array(DemoData.items.prefix(4))) }
     m.selection = front.id
     m.openInCode("Sources/Measure.swift", in: front.id)
-    guard let dock = m.markdownDock, let doc = dock.selected else { throw MarkdownSnapshots.Failure(description: "no file") }
+    guard let dock = m.markdownDock, let doc = dock.selected else { throw Snapshots.Failure(description: "no file") }
     m.sidebarVisible = true
 
     let monitor = ChromeGitMonitor()
@@ -73,20 +70,12 @@ enum CodeChatSnapshots: SnapshotArea {
 
     // Mounted from here on, for what the keyboard does.
     let size = CGSize(width: 1300, height: 800)
-    let host = NSHostingView(rootView: RootView(git: monitor).environment(m).frame(width: size.width, height: size.height))
-    let window = Snapshots.hiddenWindow(host, size: size)
+    let (window, host) = Snapshots.mount(RootView(git: monitor), m, size: size)
     defer {
-      window.contentView = nil
-      window.close()
+      window.discard()
       for dock in m.markdownDocks.values { for doc in dock.docs { doc.close() } }
     }
-    func settles(_ done: () -> Bool) -> Bool {
-      Snapshots.wait(upTo: 5, step: 0.03) {
-        host.needsLayout = true
-        host.layoutSubtreeIfNeeded()
-        return done()
-      }
-    }
+    func settles(_ done: () -> Bool) -> Bool { host.settles(upTo: 5, done) }
     let text = doc.editor.text
     var chatHasKeyboard: Bool { window.firstResponder is ComposerNSTextView }
 
@@ -187,7 +176,7 @@ enum CodeChatSnapshots: SnapshotArea {
     window.makeFirstResponder(text)
     m.toggleMaximizedEditor()
     let event = Snapshots.mouse(.rightMouseDown, at: text.convert(NSPoint(x: 60, y: 30), to: nil), in: window)!
-    guard let menu = text.menu(for: event) else { throw MarkdownSnapshots.Failure(description: "no menu") }
+    guard let menu = text.menu(for: event) else { throw Snapshots.Failure(description: "no menu") }
     try expect(Array(menu.items.map(\.title).prefix(6))
       == ["Ask Agent About Selection…", "Explain", "Review", "Fix", "Write Tests", "Hand Off as New Task…"], "menu: \(menu.items.map(\.title))")
     menu.performActionForItem(at: 1)
@@ -258,7 +247,7 @@ enum CodeChatSnapshots: SnapshotArea {
       let before = Set(m.threads.map(\.id))
       m.launchHandoff(draft!)
       try expect(settles { m.handoffDraft == nil }, "started: \(draft?.error ?? "")")
-      guard let new = m.threads.first(where: { !before.contains($0.id) }) else { throw MarkdownSnapshots.Failure(description: "no task") }
+      guard let new = m.threads.first(where: { !before.contains($0.id) }) else { throw Snapshots.Failure(description: "no task") }
       let file = URL(fileURLWithPath: new.cwd).appendingPathComponent("Sources/Measure.swift")
       try expect(new.agent == "codex" && new.title == "Start at one" && new.isWorktree == worktree
         && (new.cwd == checkout.path) != worktree && m.workspace.active == new.id && !m.codeHidesPanes, "task: \(new)")
@@ -280,7 +269,7 @@ enum CodeChatSnapshots: SnapshotArea {
     var outcome: AppModel.EditorAskOutcome?
     m.askAgent(doc, instruction: "To nobody else", target: .chat(second.id), send: true) { outcome = $0 }
     try expect(settles { outcome != nil }, "answered")
-    if case .failed = outcome {} else { throw MarkdownSnapshots.Failure(description: "sent to an archived chat: \(outcome!)") }
+    if case .failed = outcome {} else { throw Snapshots.Failure(description: "sent to an archived chat: \(outcome!)") }
     doc.askTarget = .newChat(agent: "gone")
     try expect(m.askTarget(doc) == nil, "nor is an agent that was turned off")
     doc.asking = false
@@ -291,13 +280,11 @@ enum CodeChatSnapshots: SnapshotArea {
     try git(["worktree", "add", "-q", "-b", "lone", lone.path])
     let only = lone.appendingPathComponent("Only.swift")
     try "let only = 1\n".write(to: only, atomically: true, encoding: .utf8)
-    for args in [["add", "."], ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false", "commit", "-qm", "two"]] {
-      try expect(Shell.run(["git", "-C", lone.path] + args).ok, "commit in the worktree")
-    }
+    for args in [["add", "."], ["commit", "-qm", "two"]] { try Snapshots.git(lone.path, args) }
     let loneHead = Git.resolveCommit(lone.path)
     m.chooseCheckout(lone.path)
     m.openInCode("Only.swift", in: lone.path)
-    guard let stray = dock.selected, stray.title == "Only.swift", stray.loaded else { throw MarkdownSnapshots.Failure(description: "not open") }
+    guard let stray = dock.selected, stray.title == "Only.swift", stray.loaded else { throw Snapshots.Failure(description: "not open") }
     try expect(m.editorTargets(stray).isEmpty, "no chat works there: \(m.editorTargets(stray).map(\.title))")
     // The composer's line about the open file follows the same rule, and so does the code map.
     m.sendsEditorContext = true
@@ -321,7 +308,7 @@ enum CodeChatSnapshots: SnapshotArea {
     // A CSV's questions, also after it was opened from a chat somewhere else.
     try "Part,Count\nPin,4\n".write(to: lone.appendingPathComponent("parts.csv"), atomically: true, encoding: .utf8)
     m.openInCode("parts.csv", in: lone.path)
-    guard let parts = dock.selected, parts.isCSV else { throw MarkdownSnapshots.Failure(description: "no csv") }
+    guard let parts = dock.selected, parts.isCSV else { throw Snapshots.Failure(description: "no csv") }
     parts.discussionThread = front.id
     try expect(m.discussionTarget(parts, in: project)?.id == there.id, "a CSV asks in its own checkout")
     let home = dock.docs.first { $0.title == "Measure.swift" }!
@@ -344,7 +331,7 @@ enum CodeChatSnapshots: SnapshotArea {
     try "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\">\n<g/></svg>\n".write(
       to: lone.appendingPathComponent("logo.svg"), atomically: true, encoding: .utf8)
     m.openInCode("logo.svg", in: lone.path)
-    guard let logo = dock.selected, logo.isSVG else { throw MarkdownSnapshots.Failure(description: "no svg") }
+    guard let logo = dock.selected, logo.isSVG else { throw Snapshots.Failure(description: "no svg") }
     func offered() -> String? { m.editorPaletteItems().first { $0.id == "ask-explain" }?.title }
     logo.mode = .edit
     try expect(settles { logo.editor.text.window === window }, "its code")
@@ -377,7 +364,7 @@ enum CodeChatSnapshots: SnapshotArea {
     for (name, ignored) in [("Fresh.swift", false), ("Secret.swift", true)] {
       try "let a = 1\n".write(to: lone.appendingPathComponent(name), atomically: true, encoding: .utf8)
       m.openInCode(name, in: lone.path)
-      guard let new = dock.selected, new.title == name else { throw MarkdownSnapshots.Failure(description: "not open: \(name)") }
+      guard let new = dock.selected, new.title == name else { throw Snapshots.Failure(description: "not open: \(name)") }
       m.openEditorTask(new, instruction: "Finish it")
       try expect(settles { m.handoffDraft?.canCreateWorktree == true }, "\(name) read")
       let draft = m.handoffDraft!

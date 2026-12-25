@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import WalrusCore
 
@@ -90,6 +91,10 @@ func hostControlChannelTests(_ t: T) throws {
     let mirror = TranscriptFingerprint(items)
     t.expect(mirror.matches(items))
     t.expect(mirror.matches(TranscriptFingerprint(items.map { $0 })), "an identical transcript skips")
+    // The other side can be another build: the digest stays the SHA-256 of the whole array.
+    let sorted = JSONEncoder()
+    sorted.outputFormatting = [.sortedKeys]
+    t.eq(mirror.digest, (try? sorted.encode(items)).map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() })
     t.expect(!mirror.matches(Array(items.prefix(1))), "a row count difference resends everything")
     var edited = items
     edited[1].text = "hello there"

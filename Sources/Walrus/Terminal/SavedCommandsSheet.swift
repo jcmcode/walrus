@@ -8,7 +8,6 @@ struct SavedCommandsRequest: Identifiable {
   let adding: Bool
 }
 
-/// The user's own commands for a project's terminal: add, change, delete.
 struct SavedCommandsSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss

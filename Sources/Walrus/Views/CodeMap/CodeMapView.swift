@@ -1,8 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// How a project's code connects, from folders down to single functions and types. Every level
-/// reads the same way: what uses it on the left, what it uses on the right.
 struct CodeMapView: View {
   @Environment(AppModel.self) private var appModel
   let project: Project
@@ -11,7 +9,7 @@ struct CodeMapView: View {
   @State private var takingKeys: Task<Void, Never>?
   @State private var width: CGFloat = 0
 
-  /// Below this the details go: the map needs the room.
+  /// Minimum width to show the details sidebar.
   private static let detailsFrom: CGFloat = 820
 
   var body: some View {
@@ -25,13 +23,11 @@ struct CodeMapView: View {
     .onAppear(perform: takeKeys)
     .onDisappear { takingKeys?.cancel() }
     .onChange(of: model.moves) { takeKeys() }
-    // The search field comes with the first map. A later one must not take the keys from it.
+    // Claim focus once the first map loads; subsequent refreshes shouldn't steal it from search.
     .onChange(of: model.map == nil) { if model.map != nil { takeKeys() } }
-    // The map has the keys, so the search is over.
     .onChange(of: mapFocused) { if mapFocused { model.query = "" } }
     .onKeyPress(.escape) { escape() }
-    // Out here with Esc, not on the map: they work whichever part of the screen has the keys.
-    // While something is typed in the search they are its own.
+    // Handled at screen level so arrow keys work regardless of subview focus, except while searching.
     .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { press in
       guard model.query.isEmpty, model.shown.focus == nil, model.map != nil, press.modifiers.isDisjoint(with: [.command, .option, .control, .shift]) else { return .ignored }
       model.move(press.key == .leftArrow ? .left : press.key == .rightArrow ? .right : press.key == .upArrow ? .up : .down)
@@ -44,9 +40,8 @@ struct CodeMapView: View {
     }
   }
 
-  /// Gives the map the keyboard. Asked again for a moment, because the chat, palette or level
-  /// that had it is still on its way out: SwiftUI drops the request then without a word, and the
-  /// window hands the keys to the first field it finds, the search.
+  /// Reclaims focus, retrying briefly because SwiftUI drops focus requests while the previous view is dismissing
+  /// (otherwise focus falls through to the search field).
   private func takeKeys() {
     mapFocused = true
     takingKeys?.cancel()
@@ -55,13 +50,12 @@ struct CodeMapView: View {
       for _ in 0..<12 where held < 2 {
         try? await Task.sleep(nanoseconds: 30_000_000)
         guard !Task.isCancelled, model.query.isEmpty else { return }
-        // Kept for two looks in a row, it is the map's, and a click on the search is the user's.
+        // Stop once focus holds for two ticks so a subsequent click in search isn't overridden.
         if mapFocused { held += 1 } else { (held, mapFocused) = (0, true) }
       }
     }
   }
 
-  /// Esc undoes the last narrowing: the search, the selection, the level, then the screen.
   private func escape() -> KeyPress.Result {
     if !model.query.isEmpty {
       model.query = ""
@@ -110,7 +104,6 @@ struct CodeMapView: View {
     .frame(height: 42)
   }
 
-  /// A chat's worktree, whose code can differ from the project's.
   private var checkout: some View {
     let name = (model.cwd as NSString).lastPathComponent
     return HStack(spacing: 4) {
@@ -124,8 +117,7 @@ struct CodeMapView: View {
     .accessibilityLabel("Worktree \(name)")
   }
 
-  /// Every level when there is room. If not, the ones in the middle become one "…", because names
-  /// cut down to a letter or two say nothing.
+  /// Collapses middle breadcrumbs into "…" before truncating individual names.
   private var trail: some View {
     let all = model.trail
     return ViewThatFits(in: .horizontal) {
@@ -136,7 +128,7 @@ struct CodeMapView: View {
     }
   }
 
-  /// `hidden` is the last of the levels left out before the one after it.
+  /// `hidden` is the deepest omitted ancestor, linked from "…".
   private func crumbs(_ places: [CodeMapPlace], hidden: CodeMapPlace?) -> some View {
     HStack(spacing: 4) {
       ForEach(Array(places.enumerated()), id: \.element) { n, place in
@@ -172,8 +164,7 @@ struct CodeMapView: View {
 
   // MARK: Content
 
-  /// Keeps the keyboard at every level and while there is nothing to show yet: a view that has
-  /// it and goes away takes it along.
+  /// Holds focus above `level` so switching levels doesn't drop focus when a subview unmounts.
   private var content: some View {
     level
       .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -243,8 +234,7 @@ struct CodeMapView: View {
   private func open(_ path: String, _ line: Int) { appModel.openFile(path, in: model.cwd, line: line) }
 }
 
-/// What the colors mean while a box is lit. A view of its own, because it follows the pointer:
-/// read in the screen's body, that drew the whole screen again for every box passed over.
+/// Isolated view so hover changes don't re-render the entire screen.
 private struct CodeMapKey: View {
   let model: CodeMapModel
 
@@ -268,8 +258,7 @@ private struct CodeMapKey: View {
   }
 }
 
-/// Down here and not over the map, where it hid whichever box was in the corner. A view of its
-/// own, so that resizing the window doesn't draw the whole screen again for the percentage.
+/// Isolated view so window resizes updating `fit` don't re-render the entire screen.
 private struct CodeMapZoom: View {
   let model: CodeMapModel
 
@@ -291,7 +280,6 @@ private struct CodeMapZoom: View {
   }
 }
 
-/// What the search field finds, under it.
 private struct CodeMapMatches: View {
   let model: CodeMapModel
 

@@ -56,15 +56,11 @@ enum TerminalModeSnapshots: SnapshotArea {
   }
 
   private static func checkPanel(_ r: Snapshots.Renderer, thread: ThreadInfo) {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-tabs-" + UUID().uuidString)
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
+    let dir = Snapshots.tempDirectory("tabs")
     let model = Snapshots.scratchModel(in: dir)
     var project = Project(name: "Example", path: dir.path)
     project.id = thread.projectID
-    model.projects = [project]
-    model.threads = [thread]
-    model.selection = thread.id
+    model.stage([project], [thread])
     let shots = Snapshots.Renderer(dir: r.dir, model: model)
     let place = TerminalPlace(thread), store = TerminalTabStore.shared
     model.terminalOpen = true
@@ -112,21 +108,17 @@ enum TerminalModeSnapshots: SnapshotArea {
   /// Fresh stores, a throwaway directory and real surviving sessions. No base
   /// session: mounting it before the lookup completes would reopen a closed tab.
   private static func checkRelaunch() {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-relaunch-" + UUID().uuidString)
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let dir = Snapshots.tempDirectory("relaunch")
     let model = Snapshots.scratchModel(in: dir)
     let project = Project(name: "Relaunch", path: dir.path)
     let chat = ThreadInfo(projectID: project.id, agent: "codex", title: "Test", cwd: dir.path)
-    model.projects = [project]
-    model.threads = [chat]
-    model.selection = chat.id
+    model.stage([project], [chat])
     model.terminalOpen = true
     let place = TerminalPlace(chat), owner = place.owner
     let file = dir.appendingPathComponent(owner.fileName)
     let names = [owner.sessionName + "-3", owner.sessionName + "-" + UUID().uuidString.lowercased()]
     func clean() {
       for name in names { Tmux.kill(name) }
-      try? FileManager.default.removeItem(at: dir)
     }
     func fail(_ message: String) -> Never {
       clean()
@@ -181,10 +173,10 @@ enum TerminalModeSnapshots: SnapshotArea {
     model.selection = chat.id
 
     let name = ScratchWindows.sessionName(terminal)
-    let window = LayoutSoakSnapshots.soakWindow(size: NSSize(width: 640, height: 360), styleMask: [.borderless])
-    window.contentView = NSHostingView(rootView: TerminalPane(
-      sessionName: name, cwd: "/tmp", makeCommand: { TerminalLaunch(label: "Input check", command: "/bin/cat") }))
-    window.orderFrontRegardless()
+    let window = LayoutSoakSnapshots.soak(
+      NSHostingView(rootView: TerminalPane(
+        sessionName: name, cwd: "/tmp", makeCommand: { TerminalLaunch(label: "Input check", command: "/bin/cat") })),
+      size: NSSize(width: 640, height: 360))
     let cache = TerminalCache.shared
     let ready = Snapshots.wait(upTo: 5, step: 0.05) {
       cache.states[name]?.attachedPlatformView != nil && Tmux.hasSession(name)

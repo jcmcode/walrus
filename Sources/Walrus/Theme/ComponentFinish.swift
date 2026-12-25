@@ -6,8 +6,7 @@ enum ComponentFinish: String, CaseIterable, Sendable {
   var agentTile: Bool { self == .racing || self == .enamel || self == .inlay }
 }
 
-/// Paint within the bounds supplied by the control so a finish cannot feed size
-/// changes back into the transcript or sidebar. The picker draws the same paths at scale.
+/// Draws strictly within supplied bounds so finishes never affect layout sizing.
 struct FinishedSurface: View {
   enum Role { case row, message, composer }
   let finish: ComponentFinish
@@ -69,8 +68,7 @@ struct FinishedSurface: View {
                    with: .color(palette.border), lineWidth: 1)
       case .classic: break
       }
-      // A quiet edge, not a frame: a selected row already has its fill and marker, and the
-      // composer only has to show that it holds the keyboard. (Clipped, so half is visible.)
+      // Subtle focus/selection edge; clipped to shape so half the 2pt stroke shows.
       if emphasized { ctx.stroke(shape, with: .color(accent.opacity(role == .row ? 0.28 : 0.7)), lineWidth: 2) }
     }
     .allowsHitTesting(false)
@@ -79,8 +77,7 @@ struct FinishedSurface: View {
 }
 
 extension View {
-  /// `shadow` falls from the surface alone. On the whole view it would be rendered from
-  /// every glyph and the text view's layer, offscreen, on each keystroke.
+  /// Applies `shadow` to the surface only; shadowing the whole view forces offscreen text rendering on every keystroke.
   func finishedSurface<Classic: View>(_ role: FinishedSurface.Role, emphasized: Bool = false,
                                       shadow: (color: Color, radius: CGFloat, y: CGFloat)? = nil,
                                       @ViewBuilder classic: () -> Classic) -> some View {

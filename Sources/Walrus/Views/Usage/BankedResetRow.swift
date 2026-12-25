@@ -6,17 +6,13 @@ private struct BankedResetStoreKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-  /// Overrides the app's `BankedResetStore` (design snapshots seed their own).
+  /// Snapshot override for `AppModel.bankedResets`.
   var bankedResetStore: BankedResetStore? {
     get { self[BankedResetStoreKey.self] }
     set { self[BankedResetStoreKey.self] = newValue }
   }
 }
 
-/// One agent's banked usage resets inside the expanded usage panel: how many it holds and
-/// when the next expires, with Apply → an inline confirmation that says exactly what gets
-/// spent. Agents whose resets Walrus can't read show one faint line whose tooltip says why.
-/// Self-contained so the usage panel only needs one line to host it.
 struct BankedResetRow: View {
   @Environment(AppModel.self) private var model
   @Environment(\.bankedResetStore) private var override

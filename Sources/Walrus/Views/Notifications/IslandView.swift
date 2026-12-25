@@ -2,8 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Pure hardware-black palette so the Dynamic Island fuses seamlessly into the physical
-/// MacBook notch bezel and stays legible regardless of whether Walrus uses a light or dark theme.
+/// Fixed black palette so the island blends with the MacBook notch regardless of app theme.
 private enum IslandPalette {
   static let background = Color(red: 0, green: 0, blue: 0)
   static let ink = Color.white.opacity(0.95)
@@ -185,7 +184,6 @@ struct IslandView: View {
     return Button { island.toggle() } label: {
       HStack(spacing: 0) {
         if notch > 0 {
-          // Left wing (outside the camera cutout, inset cleanly from the concave ear).
           IslandWingLayout(edgeAlignment: .leading, fraction: detail) {
             HStack(spacing: 6 * detail) {
               signalIcon
@@ -199,7 +197,6 @@ struct IslandView: View {
 
           Color.clear.frame(width: notch)
 
-          // Right wing (outside the camera cutout, inset cleanly from the concave ear).
           ZStack {
             if compactVisible {
               IslandWingLayout(edgeAlignment: .trailing, fraction: detail) {
@@ -276,7 +273,6 @@ struct IslandView: View {
     .help(island.expanded ? "Collapse" : "Show agent sessions")
   }
 
-  /// "Walrus" with the waiting (or else running) count, in the expanded header.
   private var walrusTitle: some View {
     HStack(spacing: 6) {
       Text("Walrus").font(Theme.ui(12, .semibold)).foregroundStyle(IslandPalette.ink)
@@ -307,6 +303,26 @@ struct IslandView: View {
       .font(.system(size: 8, weight: .bold)).foregroundStyle(IslandPalette.inkSecondary)
       .rotationEffect(.degrees(island.expanded ? 180 : 0))
       .animation(chevronAnimation, value: island.expanded)
+  }
+
+  private func dismissButton(size: CGFloat, iconSize: CGFloat, label: String, help: String) -> some View {
+    Button { island.dismissPeek() } label: {
+      Image(systemName: "xmark")
+        .font(.system(size: iconSize, weight: .bold))
+        .foregroundStyle(IslandPalette.inkMuted)
+        .frame(width: size, height: size)
+        .contentShape(Circle())
+    }
+    .accessibilityLabel(label)
+    .help(help)
+  }
+
+  private func peekPill(_ title: String, fg: Color, bg: Color, weight: Font.Weight = .semibold, pad: CGFloat = 10) -> some View {
+    Text(title)
+      .font(Theme.ui(11, weight))
+      .foregroundStyle(fg)
+      .padding(.horizontal, pad).frame(height: 24)
+      .background(bg, in: Capsule())
   }
 
   // MARK: - Compact Peek Banners
@@ -345,43 +361,23 @@ struct IslandView: View {
 
       if let prompt, let allow = actions?.allow {
         Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: allow.id) } label: {
-          Text("Allow")
-            .font(Theme.ui(11, .semibold))
-            .foregroundStyle(IslandPalette.background)
-            .padding(.horizontal, 10).frame(height: 24)
-            .background(IslandPalette.amber, in: Capsule())
+          peekPill("Allow", fg: IslandPalette.background, bg: IslandPalette.amber)
         }
         .help(allow.name)
       }
       if let prompt, let deny = actions?.deny {
         Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: deny.id) } label: {
-          Text("Deny")
-            .font(Theme.ui(11, .medium))
-            .foregroundStyle(IslandPalette.ink)
-            .padding(.horizontal, 9).frame(height: 24)
-            .background(IslandPalette.tileHover, in: Capsule())
+          peekPill("Deny", fg: IslandPalette.ink, bg: IslandPalette.tileHover, weight: .medium, pad: 9)
         }
         .help(deny.name)
       }
       if actions?.allow == nil && actions?.deny == nil {
         Button { island.expand() } label: {
-          Text("Review")
-            .font(Theme.ui(11, .semibold))
-            .foregroundStyle(IslandPalette.background)
-            .padding(.horizontal, 10).frame(height: 24)
-            .background(IslandPalette.amber, in: Capsule())
+          peekPill("Review", fg: IslandPalette.background, bg: IslandPalette.amber)
         }
         .help("Inspect all permission options")
       }
-      Button { island.dismissPeek() } label: {
-        Image(systemName: "xmark")
-          .font(.system(size: 9, weight: .bold))
-          .foregroundStyle(IslandPalette.inkMuted)
-          .frame(width: 20, height: 20)
-          .contentShape(Circle())
-      }
-      .accessibilityLabel("Dismiss banner")
-      .help("Hide banner")
+      dismissButton(size: 20, iconSize: 9, label: "Dismiss banner", help: "Hide banner")
     }
     .buttonStyle(IslandPressStyle())
     .padding(.horizontal, 14)
@@ -410,15 +406,7 @@ struct IslandView: View {
       .accessibilityLabel("Open finished session, \(row.thread.title)")
       .help("Open \(row.thread.title)")
 
-      Button { island.dismissPeek() } label: {
-        Image(systemName: "xmark")
-          .font(.system(size: 8.5, weight: .bold))
-          .foregroundStyle(IslandPalette.inkMuted)
-          .frame(width: 18, height: 18)
-          .contentShape(Circle())
-      }
-      .accessibilityLabel("Dismiss completion notice")
-      .help("Dismiss")
+      dismissButton(size: 18, iconSize: 8.5, label: "Dismiss completion notice", help: "Dismiss")
     }
     .buttonStyle(IslandPressStyle())
     .padding(.horizontal, 14)
@@ -710,8 +698,7 @@ private struct IslandStandardRowView: View {
 
   var body: some View {
     let session = island.model.existingSession(row.id)
-    // The session's summary changes only when this line would; `items` changes on every
-    // streaming flush.
+    // Read `summary` (not `items`) to avoid re-evaluating on every streaming flush.
     let detail = (session?.summary ?? TranscriptSummary()).islandDetail(phase: row.phase)
     let queuedCount = session?.queued.count ?? 0
     let isWorking = row.phase == .working
@@ -792,7 +779,6 @@ private struct IslandStandardRowView: View {
 
 // MARK: - Supporting Views & Shapes
 
-/// A session row's title with its project after it, and its machine when that isn't this Mac.
 @MainActor
 private func islandRowTitle(_ thread: ThreadInfo, project: Project?, device: String?, size: CGFloat) -> some View {
   HStack(spacing: 5) {
@@ -823,13 +809,8 @@ private struct IslandAgentLogo: View {
   }
 }
 
-/// Compact 3-bar equalizer indicating live background agent work without distracting motion.
-///
-/// The bars are Core Animation layers, so the render server runs them and the main thread
-/// does nothing between frames. A `TimelineView` redrew and re-laid out the island 24 times a
-/// second, and the SwiftUI `repeatForever` that replaced it still re-evaluated the island's
-/// hosting view on every display frame (see `Shimmer`), for as long as one session was
-/// running, with Walrus in the background too, since the island stays on screen.
+/// 3-bar equalizer backed by CALayers so the render server animates off the main thread
+/// (SwiftUI `repeatForever` / `TimelineView` pin the main thread while the island is on screen).
 private struct IslandEqualizer: NSViewRepresentable {
   let tint: Color
   let animate: Bool
@@ -849,7 +830,6 @@ private struct IslandEqualizer: NSViewRepresentable {
     private static let barWidth: CGFloat = 2.2
     private static let barHeight: CGFloat = 12
     private static let spacing: CGFloat = 2
-    /// Still heights, and each bar's swing duration and start delay while animating.
     private static let rest: [CGFloat] = [0.45, 0.92, 0.62]
     private static let durations: [Double] = [0.62, 0.5, 0.71]
     private static let delays: [Double] = [0, 0.17, 0.34]
@@ -909,7 +889,7 @@ private struct IslandEqualizer: NSViewRepresentable {
       }
     }
 
-    /// Bar height as a share of the 12pt capsule, matching the old 4.5–12pt range.
+    /// Maps [0, 1] wave height to a 4.5–12pt fraction of the 12pt capsule.
     private static func scale(_ wave: CGFloat) -> CGFloat { (4.5 + wave * 7.5) / 12 }
   }
 }
@@ -919,8 +899,7 @@ private func islandSmoothstep(_ t: CGFloat) -> CGFloat {
   return x * x * (3 - 2 * x)
 }
 
-/// Shoulder size and bottom corner radius of the notched outline, both of which relax as
-/// the island opens. Shared by the fill and its rim so they stay in register.
+/// Shared by the notched fill and rim so both stay in register as the island opens.
 private func islandNotchCorners(_ rect: CGRect, headerHeight: CGFloat) -> (shoulder: CGFloat, radius: CGFloat) {
   let progress = islandSmoothstep((rect.height - headerHeight) / 36)
   let s = min(8 + 5 * progress, rect.height / 2, rect.width / 4)
@@ -929,8 +908,6 @@ private func islandNotchCorners(_ rect: CGRect, headerHeight: CGFloat) -> (shoul
 }
 
 extension Path {
-  /// The notched outline from under its right shoulder, down round both bottom corners and up
-  /// to under the left shoulder. The fill and its rim trace the same sides.
   fileprivate mutating func addNotchSides(
     x0: CGFloat, x1: CGFloat, y0: CGFloat, y1: CGFloat, shoulder s: CGFloat, radius r: CGFloat
   ) {
@@ -950,8 +927,7 @@ extension Path {
   }
 }
 
-/// Smoothly glides wing content between centered (compact) and edge-aligned (expanded)
-/// without an abrupt alignment snap mid-transition.
+/// Interpolates wing content between centered (compact) and edge-aligned (expanded).
 private struct IslandWingLayout: Layout {
   let edgeAlignment: HorizontalAlignment
   let fraction: CGFloat
@@ -974,8 +950,7 @@ private struct IslandWingLayout: Layout {
   }
 }
 
-/// Reserve a fraction of the label's intrinsic width as the wings open. Theme fonts and
-/// multi-digit session counts can both exceed the width of the default SF label.
+/// Scales intrinsic width during wing reveal so wide fonts or multi-digit counts don't clip.
 private struct IslandLabelReveal: Layout {
   let fraction: CGFloat
   let anchor: UnitPoint
@@ -991,8 +966,6 @@ private struct IslandLabelReveal: Layout {
   }
 }
 
-/// Hardware-matched notch silhouette: smooth cubic concave top shoulders flow seamlessly
-/// out of the display bezel, while the bottom corners relax as the island expands.
 private struct IslandOutline: Shape {
   var notched: Bool
   var headerHeight: CGFloat
@@ -1026,8 +999,7 @@ private struct IslandOutline: Shape {
   }
 }
 
-/// Open bottom-and-sides specular rim for expanded notched mode, leaving the top bezel
-/// junction 100% seamless pure black with no horizontal border line.
+/// Open bottom-and-sides rim so the top bezel junction stays seamless black.
 private struct IslandNotchRim: Shape {
   var headerHeight: CGFloat
 

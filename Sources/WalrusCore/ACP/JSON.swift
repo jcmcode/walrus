@@ -1,8 +1,7 @@
 import Foundation
 
-/// A flexible JSON value. ACP payloads vary between agents (extra fields,
-/// `_meta` blobs, string-or-object `rawOutput`…), so we parse loosely and
-/// pick fields out by key instead of decoding into rigid structs.
+/// ACP payloads vary between agents (extra fields, `_meta` blobs, string-or-object `rawOutput`…),
+/// so fields are picked out by key instead of decoding into rigid structs.
 public enum JSON: Codable, Hashable, Sendable {
   case null
   case bool(Bool)
@@ -14,20 +13,21 @@ public enum JSON: Codable, Hashable, Sendable {
 
   public init(from decoder: Decoder) throws {
     let c = try decoder.singleValueContainer()
+    // Commonest first: each failed attempt throws, which costs more than the decode.
     if c.decodeNil() {
       self = .null
+    } else if let s = try? c.decode(String.self) {
+      self = .string(s)
+    } else if let o = try? c.decode([String: JSON].self) {
+      self = .object(o)
+    } else if let a = try? c.decode([JSON].self) {
+      self = .array(a)
     } else if let b = try? c.decode(Bool.self) {
       self = .bool(b)
     } else if let i = try? c.decode(Int.self) {
       self = .int(i)
     } else if let d = try? c.decode(Double.self) {
       self = .double(d)
-    } else if let s = try? c.decode(String.self) {
-      self = .string(s)
-    } else if let a = try? c.decode([JSON].self) {
-      self = .array(a)
-    } else if let o = try? c.decode([String: JSON].self) {
-      self = .object(o)
     } else {
       throw DecodingError.dataCorruptedError(in: c, debugDescription: "not JSON")
     }
@@ -108,7 +108,7 @@ public enum JSON: Codable, Hashable, Sendable {
     return (try? enc.encode(self)) ?? Data("null".utf8)
   }
 
-  /// Compact single-line JSON (no newlines: safe for ndjson framing).
+  /// No newlines: safe for ndjson framing.
   public var compact: String { String(decoding: data(), as: UTF8.self) }
   public var pretty: String { String(decoding: data(pretty: true), as: UTF8.self) }
 }

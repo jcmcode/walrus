@@ -18,8 +18,7 @@ package enum TerminalOwner: Hashable, Sendable {
   }
 }
 
-/// Only the private tmux server can say which shells survived. Keep the saved
-/// drawer format so older chat titles and selection still load in the panel.
+/// Preserve legacy drawer titles and selection but verify live shells with private tmux.
 package struct TerminalDrawer: Codable, Sendable {
   package struct Tab: Identifiable, Codable, Equatable, Sendable {
     package let id: UUID
@@ -36,8 +35,7 @@ package struct TerminalDrawer: Codable, Sendable {
     }
   }
 
-  /// Every opening owns its lookup. A late result can't write through a close,
-  /// worktree removal or a second opening, even when the thread ID hasn't changed.
+  /// Scope lookups to one opening so close, removal or reopening invalidates late results.
   package struct Restores {
     package struct Request: Equatable, Sendable {
       fileprivate let id = UUID()
@@ -83,14 +81,9 @@ package struct TerminalDrawer: Codable, Sendable {
   package var tabs: [Tab]
   package var active: UUID
 
-  private struct Entry: Decodable {
-    let tab: Tab?
-    init(from decoder: Decoder) throws { tab = try? Tab(from: decoder) }
-  }
-
   package init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
-    tabs = ((try? c.decode([Entry].self, forKey: .tabs)) ?? []).compactMap(\.tab)
+    tabs = ((try? c.decode([LenientValue<Tab>].self, forKey: .tabs)) ?? []).compactMap(\.value)
     active = (try? c.decode(UUID.self, forKey: .active)) ?? tabs.first?.id ?? UUID()
   }
 
@@ -115,8 +108,7 @@ package struct TerminalDrawer: Codable, Sendable {
   package static func restore(owner: TerminalOwner, data: Data?, sessions: [String]) -> Self {
     let base = owner.sessionName
     let prefix = base + "-"
-    // Never trust a saved target for attach or kill. Reconstruct it from the
-    // thread and accept only this drawer's exact naming formats.
+    // Rebuild exact drawer names from the thread. Never attach or kill using saved targets.
     var result = Self(owner: owner)
     var live: [String: UUID] = [:]
     for name in sessions {

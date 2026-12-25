@@ -1,10 +1,7 @@
-import Foundation
 import WalrusCore
 
-/// JavaScript the browser injects. The helper library runs in an isolated content world: the
-/// page can't see or tamper with it or its refs, page CSP doesn't apply to it, and setting an
-/// input's `value` there reaches the native setter even when a framework (React) has wrapped
-/// it in the page world. The DOM and its events are shared, so the page sees our clicks.
+/// Isolation protects helpers and refs from page scripts and CSP and reaches native setters even
+/// under React. The shared DOM still delivers clicks.
 enum BrowserScripts {
   /// Prefix for every helper call: defines `window.__walrus` in the isolated world once per document.
   static let library = #"""
@@ -1063,17 +1060,17 @@ enum BrowserScripts {
       };
       const proceed = el.dispatchEvent(make('keydown'));
       const plain = !init.ctrlKey && !init.metaKey && !init.altKey;
-      const inputType = el.tagName === 'INPUT' ? (el.type || 'text').toLowerCase() : '';
+      const type = inputType(el);
       // A button-like input takes no text: Space and Enter press it, as they do a <button>,
       // and Enter on a submit button submits with it as the submitter.
-      const pressable = ['button', 'submit', 'reset', 'image'].includes(inputType);
+      const pressable = labelled(el);
       const editable = el.isContentEditable || el.tagName === 'TEXTAREA'
-        || (el.tagName === 'INPUT' && !pressable && inputType !== 'checkbox' && inputType !== 'radio');
+        || (el.tagName === 'INPUT' && !pressable && type !== 'checkbox' && type !== 'radio');
       if (proceed && plain) {
         if (key.length === 1) {
           el.dispatchEvent(make('keypress'));
           if (editable) document.execCommand('insertText', false, key);
-          else if (key === ' ' && (el.tagName === 'BUTTON' || pressable || inputType === 'checkbox' || inputType === 'radio' || el.getAttribute('role') === 'button')) el.click();
+          else if (key === ' ' && (el.tagName === 'BUTTON' || pressable || type === 'checkbox' || type === 'radio' || el.getAttribute('role') === 'button')) el.click();
           else if (key === ' ') scrollBy(0, innerHeight * 0.8);
         } else if (key === 'Enter') {
           el.dispatchEvent(make('keypress'));
@@ -1123,18 +1120,13 @@ enum BrowserScripts {
     }
     """#
 
-  /// Installed in the page world at document start of every main-frame document: forwards
-  /// console output, uncaught errors and failed resource loads to the `walrusConsole` handler.
-  ///
-  /// `key` is a secret of this page's hooks: the page can reach the message handler too, and
-  /// without it could write whatever it liked into Walrus's own records. What it logs through
-  /// `console` is still its own word.
+  /// At main-frame document start, forward console output, uncaught errors and failed loads from the
+  /// page world. The private hook key prevents direct handler posts from forging records. Console
+  /// text remains untrusted.
   static func consoleHook(key: String) -> String { "(() => {\n'use strict';\nconst key = \"\(key)\";\n" + limiter + consoleBody }
 
-  /// `allow(kind)` is false once more than `perSecond[kind]` were let through in the current
-  /// second, and reports the first one it turns away. Counted in the page, so a loop that logs
-  /// a hundred thousand lines doesn't send each one to the app's main thread. Errors have an
-  /// allowance of their own, so noise can't use it up, and so do the ones nobody caught.
+  /// Rate-limit in-page per kind and report the first drop each second to protect the main thread.
+  /// Reserve separate quotas for errors and uncaught errors.
   private static let limiter = #"""
       const clock = performance.now.bind(performance);
       const limiter = (perSecond, excess) => {
@@ -1200,9 +1192,8 @@ enum BrowserScripts {
     })();
     """#
 
-  /// Installed at document start: remembers which elements were given a closed shadow root, whose
-  /// contents nothing outside can read, so the element picker can cover them. It answers one
-  /// event, whose name the page doesn't know, and changes nothing else about `attachShadow`.
+  /// Track unreadable closed roots from document start so the picker can mask them. Preserve
+  /// attachShadow behavior and answer only the private event.
   static func closedHook(query: String) -> String {
     #"""
       (() => {
@@ -1228,17 +1219,11 @@ enum BrowserScripts {
       """#
   }
 
-  /// Installed beside `consoleHook`: reports each finished `fetch` and `XMLHttpRequest` (method,
-  /// origin and path, outcome, duration) to the `walrusNetwork` handler. Workers and frames
-  /// aren't covered.
-  ///
-  /// The page must not be able to tell. Each function is replaced by a `Proxy` with only an
-  /// `apply` trap, so its name, length, properties, receiver checks and `[native code]` text
-  /// are the original's. Arguments go through untouched, and are only looked at without running
-  /// page code (no getters, no `toString`). `fetch` returns a promise derived from the native
-  /// one with the same response or error, rather than a side branch: a branch would mark a
-  /// rejection as handled and hide it from `unhandledrejection`. The response is never read or
-  /// cloned, so it still streams.
+  /// Report completed main-frame fetch and XHR metadata (method, origin, path, outcome, duration),
+  /// excluding frames and workers. Apply-only proxies preserve name, length, properties, receiver
+  /// checks and native text. Pass arguments unchanged without invoking getters or toString. Return a
+  /// derived fetch promise with the same response or error. A side branch would suppress
+  /// unhandledrejection. Never read or clone the streaming response.
   static func networkHook(key: String) -> String { "(() => {\n'use strict';\nconst key = \"\(key)\";\n" + limiter + networkBody }
 
   private static let networkBody = #"""
@@ -1251,8 +1236,7 @@ enum BrowserScripts {
       const getter = (proto, name) => getOwnPropertyDescriptor(proto, name).get;
       const requestURL = getter(Request.prototype, 'url'), requestMethod = getter(Request.prototype, 'method');
       const requestSignal = getter(Request.prototype, 'signal'), aborted = getter(AbortSignal.prototype, 'aborted');
-      const status = getter(Response.prototype, 'status'), type = getter(Response.prototype, 'type');
-      const responseURL = getter(Response.prototype, 'url');
+      const status = getter(Response.prototype, 'status'), responseURL = getter(Response.prototype, 'url');
       const report = (seen, outcome, code, finalURL) => {
         try {
           // An address we could only learn by running the page's own `toString` is left unknown.
@@ -1362,11 +1346,9 @@ enum BrowserScripts {
     })();
     """#
 
-  /// `browser_evaluate`'s function body, run with `callAsyncJavaScript` in the page world. The
-  /// agent's script is part of the body rather than passed to eval or `new Function`, which a
-  /// page's CSP can forbid. As an expression it may `await` and may be a function (called); as
-  /// statements it must `return` its result. Runtime errors are returned as `__walrusError` so
-  /// that only a parse failure (nothing ran) makes the caller retry the other form.
+  /// Embed the body directly in page-world callAsyncJavaScript to respect CSP restrictions on eval
+  /// and new Function. Expressions may await or yield a callable. Statements must return. Encode
+  /// runtime failures as __walrusError so only parse failures allow retry.
   static func evaluate(_ script: String, asStatements: Bool) -> String {
     let run = asStatements
       ? "__walrusValue = await (async () => {\n" + script + "\n})();"

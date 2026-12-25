@@ -1,15 +1,11 @@
 import Foundation
 
-/// Which commands, files, notes and GitHub items a query really names. The palette's fuzzy
-/// score takes any text with the query's letters somewhere in order, which past two letters is
-/// mostly chance, and hundreds of those would stand between the user and the messages found.
+/// Beyond two letters, incidental fuzzy matches can bury message results.
 package enum PaletteFilter {
   /// Shorter queries are abbreviations ("nt"), and match as loosely as they always have.
   package static let minimum = 3
 
-  /// Each word of the query is in `title` or `details`, or the query is spelled by the title's
-  /// words, in order, each giving its start or a short form: "newch" for "New chat in walrus",
-  /// "wrk" for "Remove Worktree", "cmdpal" for "CommandPalette.swift".
+  /// Match each word in title or details, or combine ordered title prefixes and abbreviations.
   package static func names(_ query: String, title: String, details: String = "") -> Bool {
     guard query.count >= minimum else { return true }
     let text = MessageSearch.fold(title + " " + details)
@@ -18,7 +14,6 @@ package enum PaletteFilter {
     return spells(Array(words.joined()), with: starts(of: title))
   }
 
-  /// "CommandPalette.swift" has three words.
   private static func starts(of title: String) -> [[Character]] {
     var words: [[Character]] = []
     var previous: Character = " "
@@ -32,9 +27,8 @@ package enum PaletteFilter {
     return words
   }
 
-  /// People shorten a word by dropping vowels and whatever else they like from inside it: trm,
-  /// msg, cfg, idx. Three letters or more with no vowel after the first are read that way.
-  /// "log" and "set" aren't, so they don't find every "longer" and "secret".
+  /// Allow skipped letters only in abbreviations of three or more letters with no vowel after the
+  /// first.
   private static func shortForms(of word: [Character], in query: [Character], from start: Int) -> [Int] {
     guard let first = word.first, start < query.count, query[start] == first else { return [] }
     var ends: [Int] = []
@@ -46,16 +40,13 @@ package enum PaletteFilter {
     return ends
   }
 
-  /// The best files for a query typed among everything else. Looks well past `limit`, because
-  /// files that merely have the letters can score higher than the ones named.
+  /// Search past the limit because fuzzy matches can outrank exact names.
   package static func files(in paths: [String], query: String, limit: Int) -> [FileIndex.Match] {
     Array(FileIndex.matches(paths, query: query, limit: 400).filter { names(query, title: $0.path) }.prefix(limit))
   }
 
   private static func spells(_ query: [Character], with words: [[Character]]) -> Bool {
-    // How far into the query the words so far can have got, and where one of them was given in
-    // full or as a short form. Only there can a short form start: after a mere piece of a word
-    // ("re" of "Restart", then "try" from "tray") it is chance again.
+    // Allow abbreviations only after complete words or abbreviations to avoid accidental matches.
     var reached: Set<Int> = [0]
     var whole: Set<Int> = [0]
     for word in words {

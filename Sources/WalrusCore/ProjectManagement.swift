@@ -1,20 +1,16 @@
 import Foundation
 
-/// What removing a project takes with it, for the confirmation. Removal forgets every record
-/// of the project (`ThreadDeletion(removingProject:)`) but never touches a checkout, so the
-/// message has to say both.
+/// Confirmation must distinguish deleting all project records from retaining every checkout.
 public struct ProjectRemovalSummary: Equatable, Sendable {
   /// Threads the user can see in the sidebar, archived ones included.
   public var threads = 0
   public var archived = 0
   public var subagents = 0
-  /// Agents with a turn in flight or waiting on the user. Idle sessions are stopped too,
-  /// but only these lose work in progress.
+  /// Idle sessions also stop but only active or waiting agents lose work.
   public var running = 0
   /// Distinct worktree checkouts the project's threads were using.
   public var worktrees = 0
   public var rambles = 0
-  /// The project itself is on a device.
   public var isRemote = false
   /// Threads working on a device, whose worktrees there stay too.
   public var onDevices = 0
@@ -98,10 +94,8 @@ extension Project {
 
 /// A branch for a new worktree when the user left the name empty.
 public enum NewThreadBranch {
-  /// Slug of the first message's first line, made distinct from `existing` branches: Git
-  /// would otherwise check out a same-named branch that belongs to other work.
-  /// A message with nothing a branch name can use (CJK, emoji) takes `thread-<fallbackID>`,
-  /// so the sheet can still create the worktree. An empty message has no branch.
+  /// Uniquify the first-line slug so Git can't reuse an unrelated branch. Fall back to
+  /// thread-<fallbackID> for unusable text. Empty messages have no branch.
   public static func derived(from message: String, existing: [String], fallbackID: String = "") -> String? {
     let line = message.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
     var base = GitHubAssign.slug(line)
@@ -117,8 +111,7 @@ public enum NewThreadBranch {
 }
 
 public enum ArchivedThreads {
-  /// Which of the threads a Delete All Archived confirmation listed may still go. The dialog
-  /// can stay open while a thread is restored, so the answer comes from the current index.
+  /// Recheck confirmed IDs against the current index to spare threads restored during confirmation.
   public static func stillDeletable(_ ids: [UUID], in threads: [ThreadInfo]) -> [ThreadInfo] {
     let listed = Set(ids)
     return threads.filter { listed.contains($0.id) && $0.archived && !$0.isHidden }
@@ -137,10 +130,8 @@ extension ThreadDeletion {
   /// For chats whose subagents' worktrees went earlier: their branches are all that is left.
   public static let subagentBranchNote = "Subagent branches are deleted too, unless they have unmerged work."
 
-  /// One confirmation for many threads, with the same promises about worktrees as a single delete.
-  /// `missingWorktrees` are threads whose checkout is already gone (`AppModel.missingWorktrees`,
-  /// read from disk off the main thread): there is no folder left to remove, so they aren't
-  /// counted. `worktrees()` still lists them, so deleting drops their recreate notes.
+  /// Exclude missing checkouts from removal counts after off-main disk checks. Keep them in
+  /// worktrees() to clear recreation notes.
   public func bulkMessage(count: Int, missingWorktrees: Set<UUID> = []) -> String {
     let noun = count == 1 ? "1 archived thread" : "\(count) archived threads"
     let all = worktrees()

@@ -174,8 +174,7 @@ func editorGitBaseTests(_ t: T) throws {
     try git(dir, "init", "-q")
     t.eq(GitFileBase.read(file), .new)  // no commit yet
     try ".hidden\n".write(to: dir.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
-    try git(dir, "add", ".")
-    try git(dir, "commit", "-qm", "one")
+    try gitCommit(dir, "one")
     try "two\n".write(to: file, atomically: true, encoding: .utf8)
     guard case .text(let text, let blob)? = GitFileBase.read(file) else { return t.fail("no committed text") }
     t.eq(text, "one\n")
@@ -184,8 +183,7 @@ func editorGitBaseTests(_ t: T) throws {
     t.expect(GitFileBase.read(file, known: blob) != nil, "a commit changes the base")
     let link = dir.appendingPathComponent("link.txt")
     try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: file.lastPathComponent)
-    try git(dir, "add", ".")
-    try git(dir, "commit", "-qm", "link")
+    try gitCommit(dir, "link")
     if case .text(let through, _)? = GitFileBase.read(link) { t.eq(through, "two\n") } else { t.fail("base through a link") }
     let ignored = dir.appendingPathComponent(".hidden")
     try "x".write(to: ignored, atomically: true, encoding: .utf8)
@@ -322,8 +320,7 @@ func editorCheckoutFileTests(_ t: T) throws {
 
     // Saving a script from the editor keeps it runnable.
     let script = dir.appendingPathComponent("run.sh")
-    try "#!/bin/sh\n".write(to: script, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+    try writeScript(script.path, "#!/bin/sh\n")
     try ScratchFile.write("#!/bin/sh\necho hi\n", to: script)
     let mode = try FileManager.default.attributesOfItem(atPath: script.path)[.posixPermissions] as? Int
     t.eq(mode, 0o755)

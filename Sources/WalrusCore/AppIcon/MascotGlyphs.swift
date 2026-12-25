@@ -9,9 +9,7 @@ public struct MascotElement: Equatable, Sendable {
     case rect(x: Double, y: Double, width: Double, height: Double, radius: Double)
   }
 
-  /// `ink` is the glyph color. `cutout` is the sheets' tile color (`#141416`): drawn as a hole,
-  /// so whatever background the icon has (or the menu bar) shows through, exactly as the tile
-  /// color did in the source sheet.
+  /// Ink uses the glyph color. Cut out the sheets' #141416 tile color to reveal the background.
   public enum Paint: Equatable, Sendable { case none, ink, cutout }
 
   public var shape: Shape
@@ -28,16 +26,13 @@ public struct MascotGlyph: Identifiable, Equatable, Sendable {
   public let elements: [MascotElement]
 }
 
-/// A titled run of glyphs in the icon picker.
 public struct MascotGroup: Identifiable, Sendable {
   public let id: String
   public let name: String
   public let glyphs: [MascotGlyph]
 }
 
-/// The mascot icon designs. Each sheet keeps its own `<style>` block (the stroke widths differ
-/// between sheets) and one `<glyph>` per design whose children are the original SVG elements in
-/// a 100-unit space, painted in order.
+/// Preserve each sheet's stroke widths and SVG paint order in 100-unit glyph coordinates.
 public enum MascotGlyphs {
   /// In picker order. The first group is the one the classic walrus joins.
   public static let groups: [MascotGroup] = [
@@ -60,8 +55,7 @@ public enum MascotGlyphs {
 
   public static func glyph(_ id: String) -> MascotGlyph? { all.first { $0.id == id } }
 
-  /// Parse one sheet. Unknown classes and elements are skipped rather than guessed at, so the
-  /// tests (which check every element resolves) catch a typo in the data.
+  /// Skip unknown elements and classes so resolution tests catch typos.
   package static func parse(_ sheet: String) -> [MascotGlyph] {
     var styles: [String: (fill: MascotElement.Paint, stroke: MascotElement.Paint, width: Double)] = [:]
     for rule in matches(Pattern.rule, in: sheet) {
@@ -106,8 +100,8 @@ public enum MascotGlyphs {
 
   /// Number of element tags in a sheet's glyphs, for the tests to compare against what parsed.
   package static func elementTagCount(_ sheet: String) -> Int {
-    matches(Pattern.glyphBody, in: sheet).reduce(0) {
-      $0 + matches(Pattern.elementStart, in: $1[1]).count
+    matches(Pattern.glyphTag, in: sheet).reduce(0) {
+      $0 + matches(Pattern.elementStart, in: $1[2]).count
     }
   }
 
@@ -130,7 +124,6 @@ public enum MascotGlyphs {
     static let rule = compile(#"\.([\w-]+)\s*\{([^}]*)\}"#)
     static let glyphTag = compile(#"<glyph\s+([^>]*)>(.*?)</glyph>"#)
     static let element = compile(#"<(path|circle|ellipse|rect)\s+([^>]*?)/>"#)
-    static let glyphBody = compile(#"<glyph\s+[^>]*>(.*?)</glyph>"#)
     static let elementStart = compile(#"<(path|circle|ellipse|rect)\s"#)
     static let attribute = compile(#"([\w-]+)="([^"]*)""#)
 
@@ -155,8 +148,7 @@ public enum MascotGlyphs {
     minimalSheet, pixelSheet,
   ]
 
-  /// The style block shared by the `MascotSheet*.swift` sheets. `d-fill-w-*` shapes hide what is
-  /// painted before them, so a hat or a muzzle can overlap the head without lines crossing.
+  /// d-fill-w-* masks earlier strokes where shapes overlap.
   static let lineStyles = #"""
     <style>
       .w-stroke { fill: none; stroke: #ffffff; stroke-width: 4; }

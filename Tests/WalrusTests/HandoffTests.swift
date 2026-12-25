@@ -83,25 +83,25 @@ private func handoffShapeTests(_ t: T) throws {
 
   t.expect(prompt.contains("user: USER-SAID ship 👋 the login"))
   t.expect(!prompt.contains("THOUGHT-SAID"), "private thoughts are not handed off")
-  t.expect(prompt.contains("assistant: ASSISTANT-SAID edited Auth.swift"))
-  t.expect(prompt.contains("error: ERROR-SAID tests failed"))
-  t.expect(prompt.contains("info: INFO-SAID resumed"))
-  t.expect(prompt.contains("attached: Notes.md"))
-  t.expect(prompt.contains("\n- Notes.md"))
+  for part in [
+    "assistant: ASSISTANT-SAID edited Auth.swift", "error: ERROR-SAID tests failed",
+    "info: INFO-SAID resumed", "attached: Notes.md", "\n- Notes.md"
+  ] {
+    t.expect(prompt.contains(part), part)
+  }
   t.expect(!prompt.contains("/tmp/demo/Notes.md"))
   t.expect(!prompt.contains("omitted"))
 
   t.expect(prompt.contains("Thread: Fix login ⏎ Agent: injected"))
   t.eq(prompt.components(separatedBy: "\nAgent:").count - 1, 1)
-  t.expect(prompt.contains("\nAgent: claude"))
-  t.expect(prompt.contains("Directory: /tmp/demo"))
-  t.expect(prompt.contains("Branch: feature/handoff"))
-  t.expect(prompt.contains("Role: Code review"))
-  t.expect(prompt.contains("in Markdown"))
-  t.expect(prompt.contains("When a later user message corrects an earlier one, follow the later message."))
-  t.expect(prompt.contains("A gap marker means rows are missing there."))
-  t.expect(prompt.contains("A tool status of failed means that call failed."))
-  t.expect(prompt.contains("A pending or failed edit needs verification."))
+  for part in [
+    "\nAgent: claude", "Directory: /tmp/demo", "Branch: feature/handoff", "Role: Code review", "in Markdown",
+    "When a later user message corrects an earlier one, follow the later message.",
+    "A gap marker means rows are missing there.", "A tool status of failed means that call failed.",
+    "A pending or failed edit needs verification."
+  ] {
+    t.expect(prompt.contains(part), part)
+  }
   t.expect(!prompt.contains("walrus-handoff"))
   t.expect(!prompt.contains("\"evidence\""))
   t.eq(prompt.components(separatedBy: "</transcript>").count - 1, 1)
@@ -196,18 +196,20 @@ private func handoffEvidenceTests(_ t: T) throws {
   t.expect(prompt.contains("file contents"))
   t.expect(prompt.contains("HEAD-FILE") && prompt.contains("TAIL-FILE"))
   t.expect(!prompt.contains(String(repeating: "d", count: 4_000)))
-  t.expect(prompt.contains("RAW-BODY"))
-  t.expect(prompt.contains("tool (edit, completed): Update parser — Sources/Parser.swift"))
-  t.expect(prompt.contains("terminal pane-7"))
-  t.expect(prompt.contains("set -C\nprintf '%s\\n' MARKER > NOTES.md"))
+  for part in [
+    "RAW-BODY", "tool (edit, completed): Update parser — Sources/Parser.swift", "terminal pane-7",
+    "set -C\nprintf '%s\\n' MARKER > NOTES.md"
+  ] {
+    t.expect(prompt.contains(part), part)
+  }
   t.expect(!prompt.contains("set -C ⏎"))
-  t.expect(prompt.contains("swift test --filter HandoffTests"))
-  t.expect(prompt.contains("FAIL-TOKEN OptionsTests"))
-  t.expect(prompt.contains("tool (execute, failed): swift test"))
-  t.expect(prompt.contains("SECOND-LINE kept"))
-  t.expect(prompt.contains("The parser splits on newlines"))
-  t.expect(prompt.contains("+ CHILD-EDIT"))
-  t.expect(prompt.contains("pending high: PLAN-TOKEN re-run the tests"))
+  for part in [
+    "swift test --filter HandoffTests", "FAIL-TOKEN OptionsTests", "tool (execute, failed): swift test",
+    "SECOND-LINE kept", "The parser splits on newlines", "+ CHILD-EDIT",
+    "pending high: PLAN-TOKEN re-run the tests"
+  ] {
+    t.expect(prompt.contains(part), part)
+  }
   t.expect(!prompt.contains("/tmp/demo/Sources/Parser.swift"))
   t.expect(prompt.contains("Sources/Parser.swift:40"))
   t.expect(!prompt.contains("\n- Sources/Parser.swift:40"))
@@ -215,10 +217,12 @@ private func handoffEvidenceTests(_ t: T) throws {
   t.expect(prompt.contains("\n- Sources/Child.swift (edit)"))
   t.expect(!prompt.contains("+ WOULD-APPLY"))
   t.expect(!prompt.contains("+ FAILED-APPLY"))
-  t.expect(prompt.contains("unconfirmed edit (pending)"))
-  t.expect(prompt.contains("unconfirmed edit (failed)"))
-  t.expect(prompt.contains("\n- Sources/Pending.swift (edit pending)"))
-  t.expect(prompt.contains("\n- Sources/Failed.swift (edit failed)"))
+  for part in [
+    "unconfirmed edit (pending)", "unconfirmed edit (failed)", "\n- Sources/Pending.swift (edit pending)",
+    "\n- Sources/Failed.swift (edit failed)"
+  ] {
+    t.expect(prompt.contains(part), part)
+  }
   t.expect(!prompt.contains("\n- Sources/Pending.swift (edit)\n"))
   t.expect(!prompt.contains("\n- Sources/Failed.swift (edit)\n"))
   t.eq(prompt.components(separatedBy: "\n- Sources/Parser.swift").count - 1, 1)
@@ -232,10 +236,9 @@ private func handoffBudgetTests(_ t: T) throws {
     ChatItem(kind: .user, text: user),
     ChatItem(kind: .assistant, text: assistant),
   ])
-  t.expect(clipped.contains("ASK-START"))
-  t.expect(clipped.contains("ASK-TAIL"))
-  t.expect(clipped.contains("HEAD-TOKEN"))
-  t.expect(clipped.contains("END-TOKEN"))
+  for part in ["ASK-START", "ASK-TAIL", "HEAD-TOKEN", "END-TOKEN"] {
+    t.expect(clipped.contains(part), part)
+  }
   t.expect(!clipped.contains("LOST-MIDDLE"))
   t.expect(!clipped.contains("omitted"), "two clipped rows still fit in the budget")
 
@@ -249,10 +252,9 @@ private func handoffBudgetTests(_ t: T) throws {
       text: "HEAD-TOKEN " + String(repeating: "z", count: 20_000) + "END-TOKEN",
       attachments: [Attachment(kind: .image, path: "/tmp/demo/shot.png", name: "shot.png")]),
   ])
-  t.expect(withFile.contains("ASK-START"))
-  t.expect(withFile.contains("  attached: Notes.md"))
-  t.expect(withFile.contains("END-TOKEN"))
-  t.expect(withFile.contains("  attached image: shot.png"))
+  for part in ["ASK-START", "  attached: Notes.md", "END-TOKEN", "  attached image: shot.png"] {
+    t.expect(withFile.contains(part), part)
+  }
   t.expect(!withFile.contains("/tmp/demo/shot.png"))
 
   let busy = (0..<50).map { i in ChatItem(kind: .user, text: "Request \(i) " + String(repeating: "a", count: 4000)) }
@@ -277,10 +279,9 @@ private func handoffBudgetTests(_ t: T) throws {
   }
   items.append(ChatItem(kind: .assistant, text: "KEEP-TOKEN " + String(repeating: "q", count: 20_000)))
   let prompt = requireBrief(t, items)
-  t.expect(prompt.contains("GOAL-TOKEN"))
-  t.expect(prompt.contains("CORRECTION-TOKEN"))
-  t.expect(prompt.contains("THANKS-TOKEN"))
-  t.expect(prompt.contains("KEEP-TOKEN"))
+  for part in ["GOAL-TOKEN", "CORRECTION-TOKEN", "THANKS-TOKEN", "KEEP-TOKEN"] {
+    t.expect(prompt.contains(part), part)
+  }
   t.expect(!prompt.contains("DROP-TOKEN"))
   t.expect(!prompt.contains("FILE-EVIDENCE"), "the early tool row is outside the newest tail")
   t.expect(prompt.contains("\n- Sources/Early.swift (edit)"))

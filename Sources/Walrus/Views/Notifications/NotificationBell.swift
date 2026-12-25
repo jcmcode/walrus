@@ -1,8 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// Bell button with an unread badge; click opens the notifications popover.
-/// Self-contained: drop into any toolbar as `NotificationBell()`.
 struct NotificationBell: View {
   @Environment(AppModel.self) private var model
   @State private var open = false
@@ -48,11 +46,9 @@ struct NotificationBadge: View {
   }
 }
 
-/// Popover content: grouped feed with mark-all-read and clear.
 struct NotificationList: View {
   @Environment(AppModel.self) private var model
   var onOpen: () -> Void = {}
-  /// Cap the number of rows (menu bar panel shows a few).
   var limit: Int? = nil
   var showHeader = true
   var width: CGFloat = 340
@@ -96,7 +92,7 @@ struct NotificationList: View {
     }
     .buttonStyle(NotificationLinkStyle())
     .padding(.horizontal, 12).padding(.vertical, 9)
-    .overlay(alignment: .bottom) { Rectangle().fill(Theme.border).frame(height: 1) }
+    .overlay(alignment: .bottom) { Hairline() }
   }
 
   @ViewBuilder

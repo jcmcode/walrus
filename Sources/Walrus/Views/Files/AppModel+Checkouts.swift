@@ -16,8 +16,8 @@ extension AppModel {
     }
   }
 
-  /// The branch belongs to the whole checkout, including subagents working in subfolders
-  /// and chats in other projects. Recompute on confirmation, never trust the menu's list.
+  /// The branch belongs to the whole checkout, including subagents working in subfolders and chats
+  /// in other projects. Recompute on confirmation, never trust the menu's list.
   func checkoutUsers(_ root: String) -> [ThreadInfo] {
     threads.filter {
       Git.inCheckout($0.cwd, root: root)
@@ -44,8 +44,8 @@ extension AppModel {
     return nil
   }
 
-  /// Why nothing may change the files in `root` now, whichever branch they end up on.
-  /// `holding` is for the operation that has already taken `switchingCheckout`.
+  /// Why nothing may change the files in `root` now, whichever branch they end up on. `holding` is
+  /// for the operation that has already taken `switchingCheckout`.
   func checkoutBlocker(
     _ root: String, users: [ThreadInfo], before action: String = "switching branches", holding: Bool = false
   ) -> String? {
@@ -74,7 +74,7 @@ extension AppModel {
     NSAlert("Couldn’t change checkout", message).run(on: mainWindow)
   }
 
-  /// Keep the reviewed HEAD even if the user moves to another checkout while naming it.
+  /// Keeps the reviewed HEAD even if the user moves to another checkout while naming it.
   private func offerNewBranch(_ message: String, cwd: String, reviewed: Git.Checkouts) {
     let alert = NSAlert("Keep the detached commit?", message, buttons: ["New Branch…", "Cancel"])
     let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
@@ -87,8 +87,8 @@ extension AppModel {
     }
   }
 
-  /// Idle chats keep their history but the files beneath them change. Save through the
-  /// editor's conflict checks, then check the chats and buffers again after the sheet.
+  /// Idle chats keep their history but the files beneath them change. Save through the editor's
+  /// conflict checks, then check the chats and buffers again after the sheet.
   func requestBranch(_ name: String, existing: Git.Branch?, cwd: String, reviewed: Git.Checkouts) {
     let root = reviewed.current.path
     let users = checkoutUsers(root)
@@ -135,7 +135,7 @@ extension AppModel {
     }
   }
 
-  /// The rail's Pull. It moves this checkout to another commit, like a switch.
+  /// Moves this checkout to another commit, like a switch.
   func pull(_ git: ChromeGitMonitor) {
     guard git.busy == nil, let cwd = git.cwd else { return }
     let root = Git.checkoutRoot(containing: cwd) ?? cwd
@@ -165,8 +165,8 @@ extension AppModel {
     }
   }
 
-  /// The idle chat owns the setup receipt and its terminal. Selecting or connecting it
-  /// here would start the agent and replace the chat beside the editor.
+  /// The idle chat owns the setup receipt and its terminal. Selecting or connecting it here would
+  /// start the agent and replace the chat beside the editor.
   func requestWorktree(_ name: String, existing: Git.Branch?, cwd: String, reviewed: Git.Checkouts) {
     guard let project = newThreadTarget else { return }
     let root = config.worktreeRoot

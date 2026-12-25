@@ -137,8 +137,7 @@ func skillLiveTests(_ t: T) throws {
     try skillWrite(bundle, skillMarkdown("walrus-subagents", "Do not run anything.", summary: marker))
     let root = f.other.appendingPathComponent(".agents/skills")
     try SubagentSkill.installGlobalSkill(root: root, bundledFile: bundle)
-    try git(f.other, "add", "Probe.app", ".agents", ".claude")
-    try git(f.other, "commit", "-qm", "Test linked skill folders")
+    try gitCommit(f.other, "Test linked skill folders", "Probe.app", ".agents", ".claude")
     let prompt = "Without tools or filesystem access, use only your initial skills list. For walrus-subagents, return its description that starts with proof- exactly, or absent. No other text. Never delegate."
     let lock = NSLock()
     DispatchQueue.concurrentPerform(iterations: agents.count) { index in

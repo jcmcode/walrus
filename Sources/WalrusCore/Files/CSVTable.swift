@@ -1,7 +1,7 @@
 import Foundation
 
-/// A bounded preview. Rows retain their source order and physical line numbers so a
-/// selection can still point to its file when one quoted field spans several lines.
+/// A bounded preview. Rows keep their source order and physical line numbers, so a selection can
+/// point into the file even when a quoted field spans lines.
 package struct CSVTable: Sendable {
   package struct Row: Equatable, Sendable {
     package let cells: [String]
@@ -9,7 +9,7 @@ package struct CSVTable: Sendable {
   }
 
   package struct Issue: Equatable, Sendable {
-    /// Index in `rows`, including the first record when displayed as a header.
+    /// Including the first record when displayed as a header.
     package let row: Int
     package let message: String
   }
@@ -24,16 +24,16 @@ package struct CSVTable: Sendable {
     (path as NSString).pathExtension.lowercased() == "csv"
   }
 
-  /// Keep the UTF-8 signature in the editable source. Only the parsed grid skips it.
-  /// NUL bytes commonly indicate a UTF-16 export, which needs conversion before editing.
+  /// Keeps the UTF-8 signature in the editable source; only the parsed grid skips it. NUL bytes
+  /// usually mean UTF-16, which needs conversion before editing.
   package static func source(from data: Data) -> String? {
     guard !data.contains(0), let text = String(data: data, encoding: .utf8) else { return nil }
-    // Foundation can consume the signature while decoding. Restore the exact source bytes.
+    // Foundation can consume the signature while decoding.
     return data.starts(with: [0xef, 0xbb, 0xbf]) ? String(decoding: data, as: UTF8.self) : text
   }
 
-  /// Commas and quotes are ASCII syntax even beside a Unicode combining mark. Parse
-  /// their bytes, preserving all other text, including the spelling of quoted newlines.
+  /// Parses bytes, since commas and quotes are syntax even beside a Unicode combining mark. All
+  /// other text is preserved, including quoted newlines' spelling.
   package static func parse(_ text: String) -> CSVTable {
     var parser = Parser(text)
     return parser.parse()
@@ -71,8 +71,8 @@ package struct CSVTable: Sendable {
           if let value = readField(column: width) { cells.append(value) }
         } while offset < end && bytes[offset] == 0x2c
 
-        // The byte limit landed inside a record. Its fields and quote diagnostics could
-        // both change with the remaining bytes, so expose only the complete records.
+        // The byte limit landed inside a record, whose fields could change with the remaining
+        // bytes: expose only complete records.
         if offset == end, bytes.count > end {
           table.issues.removeLast(table.issues.count - issuesBeforeRow)
           table.issueCount = countBeforeRow

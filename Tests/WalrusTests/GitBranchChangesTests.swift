@@ -10,8 +10,7 @@ func gitBranchChangesTests(_ t: T) throws {
   defer { try? FileManager.default.removeItem(atPath: dir) }
   write(dir, "a.txt", "one\ntwo\nthree\n")
   write(dir, "b.txt", "rename me\nline\nline2\nline3\n")
-  try git(dir, ["add", "."])
-  try git(dir, ["commit", "-q", "-m", "init"])
+  try gitCommit(dir, "init")
   let main = try sha(dir, "HEAD")
 
   t.eq(Git.branchBase(dir), nil)  // on the base branch there is nothing to review

@@ -15,10 +15,8 @@ private struct SessionHandoff: Codable {
   let sequence: Int
 }
 
-/// What a host is configured with: a change to anything else in a project isn't sent.
+/// What a host is configured with: other project changes aren't sent.
 private struct HostSettings: Equatable {
-  /// What the host needs a project for: its folder, the device that is on, and the worktree
-  /// setup it runs for subagent worktrees.
   struct Place: Equatable {
     let path: String
     let remote: RemoteLocation?
@@ -36,9 +34,8 @@ private struct HostSettings: Equatable {
   }
 }
 
-/// The foreground app is the only consumer. Controls and delivery acknowledgements go out
-/// one at a time, in the order the main actor issued them, through `HostControlChannel`;
-/// neither they nor the idle wait hold the UI thread while the host is busy.
+/// The foreground app is the only consumer. Everything goes through `HostControlChannel` in the
+/// order issued, without holding the UI thread while the host is busy.
 @MainActor
 public final class SessionHostClient {
   private let endpoint: SessionHostEndpoint
@@ -47,18 +44,17 @@ public final class SessionHostClient {
   private let manifest: URL
   private let guiBuild: String?
   private var startingProcess: Process?
-  /// The newest delivery applied on the main actor.
   private var sequence: Int
   private var listening: Task<Void, Never>?
   private var browsing: Task<Void, Never>?
   public private(set) var closed = false
-  /// The host was reported disconnected; `onFailure` is called only once.
+  /// `onFailure` is called only once.
   private var reportedFailure = false
   private var lastSettings: HostSettings?
   public private(set) var bridgePath = ""
   package private(set) var hostBuild: String?
-  /// What the attached host listed. Empty for a host from before the list, which also
-  /// can't decode the actions these gate.
+  /// What the attached host listed. Empty for one from before the list, which can't decode the
+  /// actions these gate.
   package private(set) var hostFeatures: Set<String> = []
   package func supports(_ feature: SessionHostFeature) -> Bool { hostFeatures.contains(feature.rawValue) }
   /// What this window tells the host it reads.
@@ -74,28 +70,25 @@ public final class SessionHostClient {
   public var onWorktreeRemovedNotice: ((WorktreeRemovedNotice) -> Void)?
   public var onInstallRequested: (() -> Void)?
   public var onFailure: ((String) -> Void)?
-  /// Hosts the browser pages. The host forwards each `browser_*` call it has authenticated.
+  /// Hosts the browser pages; the host forwards each authenticated `browser_*` call.
   public var browser: (any BrowserDriver)?
   /// How long busy agents keep running after the window quits or dies.
   public static var agentGrace: TimeInterval { SessionHost.defaultGrace }
   /// The process the host watches as its window.
   private let ownerPID: pid_t
 
-  /// A busy host answers controls late, not never: queued controls don't hold the UI, so
-  /// they can wait this long before the host counts as wedged and the connection is dropped.
+  /// A busy host answers late, not never, and queued controls don't hold the UI: wait this long
+  /// before the host counts as wedged.
   static let controlTimeout: TimeInterval = 30
-  /// Calls the main actor waits on. Launch and shutdown get long bounds, since a host that
-  /// is packing many reattached transcripts or stopping agents is slow but healthy.
+  /// Calls the main actor waits on. Long, since a host packing many transcripts or stopping agents
+  /// is slow but healthy.
   static let launchTimeout: TimeInterval = 20
   static let shutdownTimeout: TimeInterval = 30
-  /// How long the periodic idle check waits for queued controls before it gives up for now.
+  /// How long the periodic idle check waits for queued controls.
   static let idleSettleTimeout: TimeInterval = 1
 
-  /// Only tests pass `grace` (how long a host keeps busy agents running with no window,
-  /// `SessionHost.defaultGrace` otherwise) and `owner` (a stand-in process to kill, playing
-  /// a crashed window, instead of this one).
-  /// `hostFeatures` and `windowFeatures` are also tests only: what a host this starts
-  /// advertises, and what this window lists on attach, so either can play an older build.
+  /// `grace`, `owner` (a stand-in window process to kill), `hostFeatures` and `windowFeatures` are
+  /// for tests; the lists let either side play an older build.
   public init(helper: URL, store: Store, handoffs: URL, bridgePath: String? = nil,
     guiBuild: String? = nil, recoverHandoff: Bool = true, grace: TimeInterval? = nil,
     owner: pid_t? = nil, hostFeatures: [String]? = nil, windowFeatures: [String]? = nil) throws {
@@ -104,7 +97,7 @@ public final class SessionHostClient {
     ownerPID = owner ?? getpid()
     try FileManager.default.createDirectory(at: handoffs, withIntermediateDirectories: true,
       attributes: [.posixPermissions: 0o700])
-    // Different installed copies and development builds can legitimately be running together.
+    // Different installed copies and development builds can run together.
     let key = SHA256.hash(data: Data(helper.standardizedFileURL.path.utf8)).prefix(12)
       .map { String(format: "%02x", $0) }.joined()
     manifest = handoffs.appendingPathComponent(key + ".json")
@@ -114,21 +107,20 @@ public final class SessionHostClient {
       let probe = Self.connection(saved.endpoint)
       do {
         try probe.connect()
-        // A host that just stopped (its grace period ran out) still accepts connections
-        // for a moment but refuses every request. Bounded, so a wedged host can't hold up
-        // launch for more than a few seconds.
+        // A host that just stopped still accepts connections for a moment but refuses every
+        // request. Bounded, so a wedged host can't hold up launch.
         DispatchQueue.global().asyncAfter(deadline: .now() + 3) { [weak probe] in probe?.close() }
         do {
           _ = try probe.requestSync("host/offers", timeout: 3)
         } catch let error as RPCError where error.code != RPCError.methodNotFound {
           throw error  // answered, and refused: it has stopped
         } catch {
-          // Unknown method (a host from before host/offers can still be mid-update) or no
-          // answer in time (alive but busy): it's running. Don't start a second host beside it.
+          // Unknown method (a host from before host/offers) or no answer in time (busy): it's
+          // running. Don't start a second host beside it.
         }
         recovered = saved
       } catch {
-        // A reboot or a host exit removes the live endpoint. Use cached transcripts on launch.
+        // A reboot or a host exit removed the live endpoint.
         try FileManager.default.removeItem(at: manifest)
       }
       probe.close()
@@ -140,11 +132,10 @@ public final class SessionHostClient {
     channel = HostControlChannel(sequence: sequence) { method, params, timeout in
       try rpc.requestSync(method, params: params, timeout: timeout)
     }
-    // A host that stops answering would otherwise leave every later control queued behind
-    // it. Dropping the connection fails the delivery loop's wait, which reports it.
+    // Otherwise every later control stays queued behind a host that stopped answering. The delivery
+    // loop's wait then fails and reports it.
     channel.onStall = { [weak rpc] in rpc?.dropCurrentConnection() }
-    // Every later control fails from here on (see `HostControlChannel`), so say so at once,
-    // the same way a failed delivery poll does, rather than as each one fails.
+    // Every later control fails from here on, so report it once.
     channel.onConnectionLost = { [weak self] error in
       let message = error.localizedDescription
       DispatchQueue.main.async { MainActor.assumeIsolated { self?.connectionLost(message) } }
@@ -176,10 +167,9 @@ public final class SessionHostClient {
     SubagentBridgeClient(socketPath: endpoint.socket, token: endpoint.server().token(for: endpoint.id))
   }
 
-  /// Launch waits for this: the first frame needs to know whether the host is ours. The
-  /// reattach snapshot is decoded on the control queue and only applied here.
+  /// Launch waits: the first frame needs to know whether the host is ours. The snapshot, which can
+  /// be large, is decoded on the control queue and only applied here.
   private func attachAndClaim() throws {
-    // An older host ignores `features`; a newer one learns what this window reads.
     let batch = try channel.call("host/attach", params: ["version": 1, "pid": .int(Int(ownerPID)),
       "features": .array(listedFeatures.map { .string($0) })],
       acknowledge: true, timeout: Self.launchTimeout) { try $0.unpack(SessionDelivery.self) }
@@ -193,11 +183,9 @@ public final class SessionHostClient {
     do {
       try attachAndClaim()
       startingProcess = nil
-      // Kept on disk while this window owns the host, not just during an update: if the
-      // window crashes or is force quit, the host keeps busy agents running for a while
-      // and the next launch reattaches through this record. It holds the control socket's
-      // key, in a 0700 directory, and goes away on an explicit stop or a retired host.
-      // Its sequence goes stale, which only means a reattach repeats the last notices.
+      // Kept on disk while this window owns the host: after a crash or force quit the next launch
+      // reattaches through it. It holds the control socket's key, in a 0700 directory, and goes
+      // away on an explicit stop or a retired host. A stale sequence only repeats the last notices.
       do { try writeHandoff() } catch {
         NSLog("Walrus could not save the session recovery record: %@", error.localizedDescription)
       }
@@ -237,17 +225,24 @@ public final class SessionHostClient {
     }
   }
 
-  /// The link to the host is gone, with controls lost on it. Report it once and stop the
-  /// polling loops; only a new client (relaunch, update, host restart) reattaches.
+  /// Report it once and stop the polling loops; only a new client reattaches.
   private func connectionLost(_ message: String) {
     guard !closed, !reportedFailure else { return }
     reportedFailure = true
     channel.connectionLost(SubagentBridgeServer.BridgeError.connectFailed(message))
+    stopPolling()
+    onFailure?(message)
+  }
+
+  private func stopPolling() {
     listening?.cancel()
     listening = nil
+    stopBrowsing()
+  }
+
+  private func stopBrowsing() {
     browsing?.cancel()
     browsing = nil
-    onFailure?(message)
   }
 
   private func drain() async throws {
@@ -256,18 +251,18 @@ public final class SessionHostClient {
     }
   }
 
-  /// Ask for the next delivery, behind every control issued so far.
-  package func startDrain(_ completion: ((Result<Void, Error>) -> Void)? = nil) {
+  /// Queued behind every control issued so far. `resync` asks for every row of those threads.
+  package func startDrain(resync: [UUID] = [], _ completion: ((Result<Void, Error>) -> Void)? = nil) {
     guard !closed else { completion?(.success(())); return }
-    channel.submitDelivery("host/drain", timeout: Self.controlTimeout) { [weak self] result in
+    let params = resync.isEmpty ? [:] : (try? ["resync": JSON.packet(resync)]) ?? [:]
+    channel.submitDelivery("host/drain", params: params, timeout: Self.controlTimeout) { [weak self] result in
       if case .success(let batch) = result { self?.apply(batch) }
       completion?(result.map { _ in () })
     }
   }
 
-  /// Long-poll the host for browser calls and answer each one from `browser`. Calls run
-  /// concurrently (a slow `browser_wait_for` doesn't hold up another thread's click); each page
-  /// serializes its own. A host from before the browser rejects the poll, which ends the loop.
+  /// Long-poll the host for browser calls and answer from `browser`. Calls run concurrently; each
+  /// page serializes its own. A host from before the browser rejects the poll, which ends the loop.
   private func startBrowsing() {
     guard browser != nil else { return }
     browsing = Task { [weak self, rpc] in
@@ -276,13 +271,13 @@ public final class SessionHostClient {
         do {
           packet = try await rpc.request("host/browserNext", params: ["wait": 25])
         } catch {
-          // A dropped connection is reported by the delivery loop; just stop.
+          // The delivery loop reports a dropped connection.
           return
         }
         let envelope = packet.isNull ? nil : try? packet.unpack(BrowserEnvelope.self)
         guard let self, !self.closed, !Task.isCancelled else {
-          // The host handed this call over just as polling stopped for an update: answer it, or
-          // the agent waits out the whole timeout for a reply nobody will send.
+          // Handed over just as polling stopped for an update: answer it, or the agent waits out
+          // the whole timeout.
           if let envelope, let params = try? Self.browserReplyParams(envelope.id, Self.restartingReply) {
             _ = try? await rpc.request("host/browserReply", params: params)
           }
@@ -301,11 +296,10 @@ public final class SessionHostClient {
     }
   }
 
-  /// The same words the host uses when it detaches the relay for an update.
   static let restartingReply = BrowserReply.error("Walrus is restarting. Try again in a moment.")
 
-  /// The answer to a request this build can't decode (a command from a newer host): dropping it
-  /// would leave the agent waiting for the timeout. Nil for a poll that simply ended.
+  /// The answer to a request this build can't decode; dropped, the agent would wait for the
+  /// timeout. Nil for a poll that simply ended.
   package nonisolated static func unreadableReply(to packet: JSON) -> [String: JSON]? {
     struct Header: Decodable { let id: UUID }
     guard !packet.isNull, let header = try? packet.unpack(Header.self) else { return nil }
@@ -325,25 +319,29 @@ public final class SessionHostClient {
     _ = try client.requestSync("installer/update", params: ["pid": .int(Int(pid))])
   }
 
-  /// Launch needs the bridge path before it continues, so this one waits (bounded).
+  private static func configParams(_ config: WalrusConfig, _ projects: [Project]) throws -> [String: JSON] {
+    ["config": try .packet(config), "projects": try .packet(projects)]
+  }
+
+  /// Launch needs the bridge path, so this one waits (bounded).
   public func configure(_ config: WalrusConfig, projects: [Project]) throws {
     let settings = HostSettings(config, projects)
     guard lastSettings != settings else { return }
-    bridgePath = try channel.call("host/config", params: ["config": try .packet(config),
-      "projects": try .packet(projects)], timeout: Self.launchTimeout).string ?? ""
+    bridgePath = try channel.call("host/config", params: Self.configParams(config, projects),
+      timeout: Self.launchTimeout).string ?? ""
     lastSettings = settings
   }
 
-  /// Settings changes don't wait for the host. `completion` runs on the main actor once the
-  /// host has applied the change (at once, with no error, when nothing changed).
+  /// `completion` runs on the main actor once the host applied the change (at once when nothing
+  /// changed).
   public func configureAsync(_ config: WalrusConfig, projects: [Project],
     completion: @escaping @MainActor (Error?) -> Void) {
     let settings = HostSettings(config, projects)
     guard lastSettings != settings else { return completion(nil) }
     let params: [String: JSON]
-    do { params = ["config": try .packet(config), "projects": try .packet(projects)] }
+    do { params = try Self.configParams(config, projects) }
     catch { return completion(error) }
-    // Assume it lands so an identical change isn't queued twice; a failure sends it again next time.
+    // Assume it lands so an identical change isn't queued twice; a failure sends it again.
     lastSettings = settings
     channel.submit("host/config", params: params, timeout: Self.controlTimeout, decode: { $0 }) { [weak self] result in
       switch result {
@@ -357,8 +355,7 @@ public final class SessionHostClient {
     }
   }
 
-  /// Fire-and-forget, but queued behind earlier controls, so it still reaches the host after
-  /// them. `answered` runs once the host replied, or can't.
+  /// Fire-and-forget, behind earlier controls. `answered` runs once the host replied, or can't.
   private func send(_ method: String, _ params: () throws -> [String: JSON],
     answered: @escaping @MainActor () -> Void = {}) {
     guard !closed else { return answered() }
@@ -384,10 +381,9 @@ public final class SessionHostClient {
     send("host/cancelSpawns") { ["id": try .packet(id)] }
   }
 
-  /// Queued like any control, so the main actor never waits. The host replies once the agent
-  /// has exited (hosts from before that reply once it is told to stop), and the returned task
-  /// finishes with that reply, failed or not: worktree cleanup awaits it, so Git never races
-  /// an agent still writing to the checkout.
+  /// The task finishes with the host's reply, failed or not, once the agent has exited (older
+  /// hosts: once told to stop). Worktree cleanup awaits it, so Git never races an agent still
+  /// writing.
   @discardableResult
   public func forget(_ id: UUID) -> Task<Void, Never> {
     let (stopped, finish) = AsyncStream<Void>.makeStream()
@@ -395,13 +391,10 @@ public final class SessionHostClient {
     return Task { for await _ in stopped {} }
   }
 
-  /// Before the window removes a checkout whose threads stay: the host stops `ids`' agents
-  /// (and waits for them to exit), their worktree setups and any `finish_agent_worktree
-  /// remove` of theirs still under way. With `requireIdle`, a thread mid-turn is named
-  /// instead and nothing is stopped. Queued like a control, so it follows earlier ones.
-  /// `.unsupported` from a host without `worktreeControl` (never sent: it can't decode
-  /// it), or one that couldn't be asked; the caller then stops the agents its own way and
-  /// still waits for `CheckoutProcesses` before removing anything.
+  /// Before the window removes a checkout whose threads stay: the host stops `ids`' agents (waiting
+  /// for exit), their worktree setups and any running `finish_agent_worktree remove`. With
+  /// `requireIdle`, a thread mid-turn is named instead and nothing is stopped. On `.unsupported`
+  /// the caller stops the agents itself and must still wait for `CheckoutProcesses`.
   public func prepareWorktreeRemoval(ids: Set<UUID>, requireIdle: Bool) async -> WorktreeRemovalPrep {
     guard !closed, supports(.worktreeControl) else { return .unsupported }
     guard !ids.isEmpty else { return .ready }
@@ -424,7 +417,7 @@ public final class SessionHostClient {
     }
   }
 
-  /// Queued like a control, so it sees the index and deletions issued before it.
+  /// Queued, so it sees the index and deletions issued before it.
   public func tui(_ command: String, thread: ThreadInfo, report: (MCPLaunch) -> Void = { _ in }) async throws -> String {
     let params: [String: JSON] = ["command": .string(command), "thread": try .packet(thread),
       "requireExisting": true, "reportMCP": true]
@@ -437,7 +430,7 @@ public final class SessionHostClient {
     return reply["command"]?.string ?? reply.string ?? command
   }
 
-  /// Give the sheet a bounded wait on its own connection so timing out can't interrupt session controls.
+  /// On its own connection, so timing out can't interrupt session controls.
   public func fetchOffers() async throws -> [AgentOffer] {
     let client = Self.connection(endpoint)
     defer { client.close() }
@@ -445,9 +438,8 @@ public final class SessionHostClient {
     return try await client.request("host/offers").unpack([AgentOffer].self)
   }
 
-  /// Have the host learn what `agent` offers if it doesn't know yet (`lookUpOptions`), then
-  /// every agent's offers. On its own connection: starting an agent takes seconds. Nil when
-  /// the host is from before this.
+  /// Have the host learn what `agent` offers if unknown, then return every agent's offers. On its
+  /// own connection: starting an agent takes seconds. Nil from an older host.
   public func lookUpOptions(agent: String) async throws -> [AgentOffer]? {
     guard supports(.optionsLookup) else { return nil }
     let client = Self.connection(endpoint)
@@ -466,13 +458,10 @@ public final class SessionHostClient {
     for case let mirror as HostedThreadSession in mirrors { mirror.reconnect(to: self) }
   }
 
-  /// Queue an action behind every earlier control. `prepare` runs on the main actor just
-  /// before the reply's delivery is applied (or `failed` is called), so a mirror can settle
-  /// its optimistic state first. `shown` is the transcript the mirror already shows: its
-  /// fingerprint, computed on the control queue, lets the host skip resending identical rows.
-  /// Hosts that predate it ignore the field and send every row.
-  /// `params` go beside the action (a host that predates one ignores it); `applied` runs
-  /// after a successful reply's delivery is applied.
+  /// `prepare` runs on the main actor just before the reply's delivery is applied (or `failed` is
+  /// called), so a mirror can settle optimistic state; `applied` runs after. The fingerprint of
+  /// `shown`, computed on the control queue, lets the host skip identical rows. `params` go beside
+  /// the action. Older hosts ignore both.
   func perform(_ action: SessionAction, thread: ThreadInfo, shown: [ChatItem]? = nil,
     params extra: [String: JSON] = [:], prepare: @escaping @MainActor () -> Void = {},
     applied: @escaping @MainActor (SessionDelivery) -> Void = { _ in },
@@ -513,26 +502,29 @@ public final class SessionHostClient {
     }
   }
 
-  /// Wait (bounded) for every queued control to reach the host and its reply to be applied.
   package func settle() { channel.settle(timeout: Self.controlTimeout) }
 
-  /// Deliveries reach the main actor in sequence (see `HostControlChannel`), so one that isn't
-  /// newer than the last applied repeats it. Only a reattach snapshot resets the count.
+  /// A delivery not newer than the last applied is a repeat. Only a reattach snapshot resets the
+  /// count.
   private func apply(_ batch: SessionDelivery, restoring: Bool = false) {
     guard restoring || batch.sequence > sequence else { return }
     sequence = batch.sequence
-    // After a crash the next launch reattaches with the recorded sequence, and the host
-    // repeats the last batch's notices if that is behind. Keep it current when there are
-    // notices to repeat (rare: turn ends, permissions, errors) rather than on every token.
+    // After a crash the host repeats the last batch's notices if the recorded sequence is behind.
+    // Update it only when there are notices to repeat, not on every token.
     if (!batch.notices.isEmpty || !(batch.setupNotices ?? []).isEmpty
       || !(batch.worktreeRemovedNotices ?? []).isEmpty), !closed,
       FileManager.default.fileExists(atPath: manifest.path)
     {
       try? writeHandoff()
     }
+    var incomplete: [UUID] = []
     for change in batch.changes {
-      (sessionForDelivery?(change.state.thread) as? HostedThreadSession)?.apply(change)
+      guard let mirror = sessionForDelivery?(change.state.thread) as? HostedThreadSession else { continue }
+      patchedRows += change.patches?.count ?? 0
+      if !mirror.apply(change, sequence: batch.sequence) { incomplete.append(change.state.thread.id) }
     }
+    // An older host doesn't know `resync`.
+    if !incomplete.isEmpty, supports(.subagentPatches) { startDrain(resync: incomplete) }
     defer { if batch.installRequested == true { onInstallRequested?() } }
     takeBack(batch.returned ?? [])
     for event in batch.notices {
@@ -546,19 +538,16 @@ public final class SessionHostClient {
     for notice in batch.worktreeRemovedNotices ?? [] { onWorktreeRemovedNotice?(notice) }
   }
 
-  /// Hand returned prompts to their threads. Nothing is acknowledged here: whatever takes
-  /// them answers through `ThreadSession.returnsSaved` with the ids it has on disk, and
-  /// only those. A thread with nothing to take its prompts, or a save that failed, sends
-  /// no receipt, and the host keeps the text and offers it again.
+  /// Nothing is acknowledged here: `ThreadSession.returnsSaved` answers with the ids on disk. Until
+  /// then the host keeps the text and offers it again.
   private func takeBack(_ returned: [PromptReturn]) {
     for back in returned {
       sessionForDelivery?(back.thread)?.onPromptsReturned?(back.thread, back.prompts)
     }
   }
 
-  /// Tell the host these returned prompts are saved in a draft; it then drops its copy.
-  /// `confirmed` runs once the host has answered, never if it didn't (or is gone, as
-  /// after Quit: the next host still has them on file and asks again).
+  /// Tell the host these are saved in a draft, so it drops its copy. `confirmed` never runs if the
+  /// host didn't answer: the next host still has them on file and asks again.
   func acknowledgeReturns(_ ids: [String], confirmed: @escaping @MainActor () -> Void) {
     guard !closed, !ids.isEmpty, supports(.returnReceipts) else { return }
     channel.submit("host/returned", params: ["ids": .array(ids.map { .string($0) })],
@@ -567,12 +556,11 @@ public final class SessionHostClient {
     }
   }
 
-  /// A legacy handoff releases ownership even when it refuses to exit. Publish the
-  /// recovery record for that gap and reclaim the same host before resuming GUI controls.
+  /// A legacy handoff releases ownership even when it refuses to exit. Publish the recovery record
+  /// for that gap and reclaim the same host before resuming controls.
   public func retireIfIdle(mirrorsIdle: @autoclosure () -> Bool) throws -> Bool {
-    // A control still on its way could start work the host can't see yet. This runs on a
-    // timer while an update waits, so it gives queued controls only a moment and tries
-    // again later rather than holding the main thread behind a busy host.
+    // A control on its way could start work the host can't see yet. This runs on a timer while an
+    // update waits, so give up quickly rather than hold the main thread.
     channel.settle(timeout: Self.idleSettleTimeout)
     guard !channel.hasOutstanding else { return false }
     if hostBuild == nil {
@@ -581,14 +569,13 @@ public final class SessionHostClient {
       let preserved = try channel.call("host/handoff", acknowledge: true, timeout: Self.shutdownTimeout)
       if preserved.bool != false {
         try attachAndClaim()
-        return false  // still owned: keep the recovery record written above
+        return false  // still owned: keep the recovery record
       }
-      try? FileManager.default.removeItem(at: manifest)
     } else {
       guard try channel.call("host/retireIfIdle", acknowledge: true, timeout: Self.shutdownTimeout).bool == true
       else { return false }
-      try? FileManager.default.removeItem(at: manifest)
     }
+    try? FileManager.default.removeItem(at: manifest)
     disconnect()
     return true
   }
@@ -598,26 +585,22 @@ public final class SessionHostClient {
     try JSONEncoder().encode(record).write(to: manifest, options: .atomic)
   }
 
-  /// Let this window exit while busy agents keep running: for an update relaunch, and for a
-  /// plain Quit. The host stops at once if nothing would be lost, otherwise it waits up to its
-  /// grace period for the next window. Write the capability before allowing the old GUI to
-  /// exit. Failure leaves its connection usable so AppKit can cancel the termination and the
-  /// turn continues.
+  /// Let this window exit while busy agents keep running (update relaunch or Quit). The host stops
+  /// at once if nothing would be lost, otherwise after its grace period. The capability is written
+  /// first; on failure the connection stays usable, so AppKit can cancel the termination.
   public func handOff() throws {
-    // Controls already issued (a last send, a rename) reach the host before it is released.
+    // Controls already issued reach the host before it is released.
     channel.settle(timeout: Self.shutdownTimeout)
     try writeHandoff()
-    // Stop polling for browser calls first: this window is about to exit, and a poll sent
-    // after the host detached it would claim calls meant for the relaunched window.
-    browsing?.cancel()
-    browsing = nil
+    // First: a poll sent after the host detached would claim calls meant for the relaunched window.
+    stopBrowsing()
     do {
       let preserved = try channel.call("host/handoff", acknowledge: true, timeout: Self.shutdownTimeout)
       if preserved.bool == false { try? FileManager.default.removeItem(at: manifest) }
     } catch {
       // Still this window's host: keep a current record in case it crashes later.
       try? writeHandoff()
-      startBrowsing()  // the update was called off; keep serving the pages
+      startBrowsing()  // the update was called off
       throw error
     }
     disconnect()
@@ -626,16 +609,16 @@ public final class SessionHostClient {
   private func disconnect() {
     closed = true
     try? FileManager.default.removeItem(at: InstallerEndpoint.file(for: getpid()))
-    listening?.cancel()
-    listening = nil
-    browsing?.cancel()
-    browsing = nil
+    stopPolling()
     rpc.close()
   }
 
-  /// The host's control socket. A host killed outright never unlinks it, so a test that does
-  /// that removes this exact path itself; a sweep by name would hit a running Walrus's host.
+  /// A host killed outright never unlinks it, so such a test removes this exact path; a sweep by
+  /// name would hit a running Walrus's host.
   package var hostSocketPath: String { endpoint.socket }
+
+  /// Subagent rows that arrived as patches. Tests only.
+  package private(set) var patchedRows = 0
 
   /// Drop the connection without telling the host, as a crash does. Tests only.
   package func abandon() { disconnect() }
@@ -643,35 +626,33 @@ public final class SessionHostClient {
   /// Treat the link as lost, as a failed delivery poll does. Tests only.
   package func simulateLostConnection() { connectionLost("Simulated disconnect") }
 
-  /// Stop every agent now (Quit's "Stop Agents" choice, or retiring a host).
   public func quit() throws {
     guard !closed else { return }
-    // Only a host that lists it reads `returns` and answers in the wider shape.
+    // Only a host that lists it reads `returns`.
     let returns = supports(.returnReceipts)
     let reply = try channel.call("host/quit", params: returns ? ["returns": true] : [:],
       timeout: Self.shutdownTimeout) {
-      // The bare list is also what a host sends a window it doesn't return prompts to.
+      // The bare list is also what a window without returns gets.
       if returns, let wide = try? $0.unpack(SessionQuitReply.self) { return wide }
       return SessionQuitReply(threads: try $0.unpack([ThreadInfo].self), returned: nil)
     }
     disconnect()
-    // The queues this stopped go back to their composers. The host is gone and can take
-    // no receipt; it left them on file, and the next host settles that.
+    // The stopped queues go back to their composers. The host can take no receipt; the next one
+    // settles its file.
     takeBack(reply.returned ?? [])
-    let threads = reply.threads
-    for info in threads {
+    for info in reply.threads {
       if let s = sessionForDelivery?(info), s.thread != info {
         s.thread = info
         s.onThreadChange?(info)
       }
     }
-    // The host has stopped: failing here would report a quit that happened as failed. A
-    // record left behind is dropped by the next launch, whose probe finds no host.
+    // Failing here would report a quit that happened as failed. The next launch drops a leftover
+    // record.
     try? FileManager.default.removeItem(at: manifest)
   }
 
-  /// Entry point of the bundled helper. Its standard input is used only at bootstrap,
-  /// so the GUI disappearing cannot close an agent's ACP transport.
+  /// Entry point of the bundled helper. Standard input is used only at bootstrap, so the GUI
+  /// disappearing can't close an agent's ACP transport.
   public static func runHelper() throws {
     let parent = getppid()
     guard parent > 1 else { return }
@@ -681,7 +662,7 @@ public final class SessionHostClient {
     while !host.finished {
       _ = RunLoop.main.run(mode: .default, before: .distantFuture)
     }
-    // Let the bridge writer finish the explicit quit acknowledgement before socket teardown.
+    // Let the bridge writer finish the quit acknowledgement before socket teardown.
     RunLoop.main.run(until: Date().addingTimeInterval(0.1))
     host.control.stop()
   }

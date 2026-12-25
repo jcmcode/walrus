@@ -1,31 +1,30 @@
 import Foundation
 
-/// The commits around two lines of history, cropped for the review sheet's pictures.
-/// Newest first, children before parents, in the order the pictures use: anything on top,
-/// the source's own commits, the target's own commits, then where they part.
+/// The commits around two lines of history, cropped for the review sheet. Newest first, children
+/// before parents, in drawing order: anything on top, the source's own commits, the target's, then
+/// where they part.
 package struct GitPreviewHistory {
-  /// Commits only the source has, newest first. Up to `loaded` of them; the pictures show
-  /// the first `sourceShown`.
+  /// Commits only the source has. Up to `loaded`; the pictures show the first `sourceShown`.
   var source: [GitGraphCommit] = []
-  /// Commits only the target has, newest first, already cropped.
+  /// Commits only the target has, already cropped.
   var target: [GitGraphCommit] = []
   /// Where the lines part, a little context below it, and `main` when it is further back.
   var tail: [GitGraphCommit] = []
-  /// The main branch's newest commit, when it belongs to neither line nor their past.
+  /// Main's newest commit, when it is on neither line nor in their past.
   var top: [GitGraphCommit] = []
   var sourceShown = 0
   var sourceCount = 0
   var targetCount = 0
   /// Nil when the lines share no history.
   var fork: String?
-  /// Commits left out of either line.
+  /// From either line.
   var hidden = 0
   /// `top` doesn't come from the fork either.
   var topIsUnrelated = false
 
   var before: [GitGraphCommit] { top + source.prefix(sourceShown) + target + tail }
 
-  /// `rows` is a target, not a promise: the tips are always kept, whatever they cost.
+  /// `rows` is a target, not a promise: the tips are always kept.
   static func load(_ cwd: String, source: String, target: String, main: String?, rows: Int, loaded: Int = 0)
     -> GitPreviewHistory
   {
@@ -48,8 +47,8 @@ package struct GitPreviewHistory {
     if targetShown > 0 { h.target = commits(cwd, ["-n", "\(targetShown)", "\(source)..\(target)"]) }
     h.hidden = h.sourceCount - h.sourceShown + h.targetCount - targetShown
 
-    // Main's own commit, when neither line shows it. It can be a commit cropped out of one
-    // of them, older than their fork, or a line of its own.
+    // Main's own commit, when neither line shows it: cropped out of one, older than their fork, or
+    // on a line of its own.
     var mainBelow: String?, mainBeforeFork: String?
     let shown = Set(h.before.map(\.hash) + [h.fork].compactMap { $0 })
     if let main, !shown.contains(main) {
@@ -73,18 +72,19 @@ package struct GitPreviewHistory {
     return h
   }
 
-  /// Commits without refs: the pictures put their own few labels on.
+  /// Without refs: the pictures put their own few labels on.
   package static func commits(_ cwd: String, _ args: [String]) -> [GitGraphCommit] {
-    let r = Git.g(cwd, ["log", "-z", "--no-show-signature", "--topo-order", "--format=\(GitGraph.logFormat)"] + args + ["--"])
-    return r.ok ? GitGraph.parseLog(r.stdout, refsByHash: [:]).map { var c = $0; c.isHead = false; c.refs = []; return c } : []
+    let format = GitGraph.logFormat(decorations: false)
+    let r = Git.g(cwd, ["log", "-z", "--no-show-signature", "--topo-order", "--format=\(format)"] + args + ["--"])
+    return r.ok ? GitGraph.parseLog(r.stdout) : []
   }
 }
 
-/// Where the few labels in a picture point. `after` is `before` with some of them moved.
+/// `after` is `before` with some labels moved.
 struct GitPreviewLabels {
   var local: [String: String] = [:]
   var remote: [String: String] = [:]
-  /// The checked-out branch and commit of the folder the picture is about.
+  /// The checked-out branch and commit.
   var current: String?
   var head: String?
 
@@ -101,8 +101,8 @@ struct GitPreviewLabels {
     for (name, commit) in remote.sorted(by: { $0.key < $1.key }) {
       refs[commit, default: []].append(GitRef(kind: .remote, name: name))
     }
-    // A line cut short is laid out as if it reached the fork, which keeps its lane free of
-    // the other line. Its edge is then turned back into the stub of a commit left out.
+    // A line cut short is laid out as if it reached the fork, which keeps its lane free. Its edge
+    // is then turned back into the stub of a commit left out.
     let forkRow = rows.firstIndex { $0.hash == history.fork }
     let ids = Set(rows.map(\.hash))
     var cut: [Int: [String]] = [:]
@@ -135,11 +135,11 @@ struct GitPreviewLabels {
 
 /// A rebase tried out in the object database. No checkout, index or ref is touched.
 package struct GitRebasePrediction {
-  /// The commits that get a copy, oldest first.
+  /// Oldest first.
   var copied: [String] = []
-  /// The tree after every copy, nil when a conflict or an old Git stops the prediction.
+  /// After every copy; nil when a conflict or an old Git stops the prediction.
   package var tree: String?
-  /// The tree of each copy, for finding files that are in the way at any step.
+  /// Each copy's tree, for finding files in the way at any step.
   var steps: [String] = []
   var conflicts: GitOperationPlan.Conflicts?
   var failed = false
@@ -147,9 +147,8 @@ package struct GitRebasePrediction {
   /// `range` is `onto..tip`, newest first, with no merges in it.
   package static func predict(_ cwd: String, onto: String, tip: String, range: [GitGraphCommit]) -> GitRebasePrediction {
     var p = GitRebasePrediction()
-    // The same choice `git rebase` makes: commits whose change is already in the target
-    // are left out before anything is replayed. Not the ones that were empty to begin with:
-    // those all look alike to Git, which copies them anyway.
+    // Like `git rebase`, leave out commits whose change the target already has, but not those empty
+    // to begin with: they all look alike to Git, which copies them anyway.
     let picks = Git.g(
       cwd,
       ["rev-list", "--reverse", "--topo-order", "--no-merges", "--cherry-mark", "--right-only", "\(onto)...\(tip)", "--"],
@@ -159,7 +158,7 @@ package struct GitRebasePrediction {
       p.failed = true
       return p
     }
-    // Each commit's own tree and its parent's, to know which were empty to begin with.
+    // With its parent's, tells which commits were empty to begin with.
     var treeOf: [String: String] = [:]
     let listed = Git.g(cwd, ["log", "--no-show-signature", "--boundary", "--format=%H %T", "\(onto)..\(tip)", "--"])
     for line in listed.stdout.split(separator: "\n") {
@@ -171,7 +170,7 @@ package struct GitRebasePrediction {
       guard let own = treeOf[id], let parent = commit[id]?.parents.first else { return false }
       return own == treeOf[parent]
     }
-    // Each ID follows its mark, `=` for a change the target has.
+    // `=` marks a change the target has.
     let order = picks.stdout.split(separator: "\n").filter { $0.first != "=" || isEmpty(String($0.dropFirst())) }
       .map { String($0.drop { !$0.isHexDigit }) }
     var tree = ontoTree
@@ -187,8 +186,8 @@ package struct GitRebasePrediction {
       }
       if !step.conflicts.isEmpty {
         p.conflicts = .init(paths: step.conflicts.sorted(), commit: c.subject)
-        // Draw what the rebase would give once resolved: nobody knows yet whether a later
-        // commit would turn out empty.
+        // Draw the result once resolved: nobody knows yet whether a later commit would turn out
+        // empty.
         p.copied += order[i...]
         return p
       }

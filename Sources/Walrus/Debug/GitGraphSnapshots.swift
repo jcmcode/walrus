@@ -17,44 +17,30 @@ enum GitGraphSnapshots: SnapshotArea {
         initialSelection: selection, query: query, tab: tab)
     }
 
-    // 1. Main view: checked-out branch's tip selected (HEAD -> feat/oauth-pkce)
-    r.shot("git-graph-offshoot", CGSize(width: 1180, height: 740), settle: 0.2) {
-      graphView(graph, details, selecting: authTip)
+    func shot(_ name: String, _ width: CGFloat, _ height: CGFloat, _ view: GitGraphView) {
+      r.shot("git-graph-\(name)", CGSize(width: width, height: height), settle: 0.2) { view }
     }
 
+    // 1. Main view: checked-out branch's tip selected (HEAD -> feat/oauth-pkce)
+    shot("offshoot", 1180, 740, graphView(graph, details, selecting: authTip))
+
     // 2. Merge commit on main selected
-    r.shot("git-graph-merge", CGSize(width: 1180, height: 740), settle: 0.2) {
-      graphView(graph, details, selecting: "8e7d6c5000000000000000000000000000000003")
-    }
+    shot("merge", 1180, 740, graphView(graph, details, selecting: "8e7d6c5000000000000000000000000000000003"))
 
     // 3. Detached HEAD state
     let detached = detachedFixture()
-    r.shot("git-graph-detached", CGSize(width: 1080, height: 640), settle: 0.2) {
-      graphView(detached.graph, detached.details, selecting: detached.graph.headHash)
-    }
+    shot("detached", 1080, 640, graphView(detached.graph, detached.details, selecting: detached.graph.headHash))
 
     // 4. Empty repository state
     let emptyGraph = GitGraphData(state: .emptyRepo, repoRoot: project.path, mainBranch: "main", currentBranch: "main")
-    r.shot("git-graph-empty", CGSize(width: 980, height: 540), settle: 0.2) {
-      graphView(emptyGraph)
-    }
+    shot("empty", 980, 540, graphView(emptyGraph))
 
-    r.shot("git-graph-commands", CGSize(width: 1180, height: 740), settle: 0.2) {
-      graphView(graph, details, selecting: authTip, tab: .commands)
-    }
-    r.shot("git-graph-filter", CGSize(width: 900, height: 420), settle: 0.2) {
-      graphView(graph, details, selecting: "8e7d6c5000000000000000000000000000000003", query: "theme")
-    }
-    r.shot("git-graph-no-match", CGSize(width: 900, height: 420), settle: 0.2) {
-      graphView(graph, details, selecting: authTip, query: "websocket")
-    }
-    r.shot("git-graph-not-a-repo", CGSize(width: 900, height: 480), settle: 0.2) {
-      graphView(GitGraphData(state: .notARepo))
-    }
-    r.shot("git-graph-error", CGSize(width: 900, height: 360), settle: 0.2) {
-      graphView(GitGraphData(state: .error("fatal: bad object HEAD")))
-    }
-    r.shot("git-graph-loading", CGSize(width: 900, height: 360), settle: 0.2) { graphView(nil) }
+    shot("commands", 1180, 740, graphView(graph, details, selecting: authTip, tab: .commands))
+    shot("filter", 900, 420, graphView(graph, details, selecting: "8e7d6c5000000000000000000000000000000003", query: "theme"))
+    shot("no-match", 900, 420, graphView(graph, details, selecting: authTip, query: "websocket"))
+    shot("not-a-repo", 900, 480, graphView(GitGraphData(state: .notARepo)))
+    shot("error", 900, 360, graphView(GitGraphData(state: .error("fatal: bad object HEAD"))))
+    shot("loading", 900, 360, graphView(nil))
     r.shot("git-graph-key", CGSize(width: 330, height: 350)) { GitGraphKey(graph: graph) }
 
     // The pointer on the purple line, two rows below its last commit.
@@ -106,13 +92,8 @@ enum GitGraphSnapshots: SnapshotArea {
       projectID: project.id, agent: "claude",
       title: "Add OAuth PKCE flow", cwd: project.path, branch: "feat/oauth-pkce"
     )
-    let tmp = FileManager.default.temporaryDirectory
-      .appendingPathComponent("walrus-gitgraph-snap-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let railModel = Snapshots.scratchModel(in: tmp)
-    railModel.projects = [project]
-    railModel.threads = [thread]
-    railModel.selection = thread.id
+    let railModel = Snapshots.scratchModel("gitgraph-snap")
+    railModel.stage([project], [thread])
     railModel.gitGraphProject = project.id
     railModel.gitGraphCWD = project.path
 

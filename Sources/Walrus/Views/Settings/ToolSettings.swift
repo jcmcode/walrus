@@ -2,7 +2,6 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// What raises a macOS notification.
 struct NotificationSettings: View {
   @Environment(AppModel.self) private var model
 
@@ -23,8 +22,6 @@ struct NotificationSettings: View {
   }
 }
 
-/// What the agents have used, then how often their plan limits are read and which one the
-/// compact view shows.
 struct UsageSettings: View {
   @Environment(AppModel.self) private var model
 
@@ -98,7 +95,6 @@ struct GitHubSettings: View {
   }
 }
 
-/// The embedded terminals' look, and the Ghostty file behind it.
 struct TerminalSettings: View {
   @Environment(AppModel.self) private var model
 

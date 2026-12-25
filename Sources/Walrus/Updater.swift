@@ -2,11 +2,9 @@ import Observation
 import Sparkle
 import SwiftUI
 
-/// Sparkle auto-updates from GitHub Releases. The appcast lives at the latest release's
-/// `appcast.xml` (SUFeedURL in Info.plist, written by scripts/bundle.sh) and every update
-/// zip is EdDSA-signed by scripts/release.sh.
-///
-/// Inactive when running unbundled (`swift run`): there is no Info.plist feed to read.
+/// Sparkle auto-updates from GitHub Releases. The appcast is the latest release's `appcast.xml`
+/// (SUFeedURL in Info.plist, written by scripts/bundle.sh) and every update zip is EdDSA-signed by
+/// scripts/release.sh. Inactive when unbundled (`swift run`): there is no Info.plist feed.
 @MainActor
 @Observable
 final class AppUpdater {
@@ -40,8 +38,7 @@ final class AppUpdater {
 
   private init() {
     let info = Bundle.main.infoDictionary ?? [:]
-    // Isolated runs (snapshots, Status E2E) never start Sparkle, even from a bundled binary:
-    // the menu's Check for Updates button creates this object on first render.
+    // The menu's update button creates this even in an isolated run: never start Sparkle there.
     isAvailable = !Snapshots.isIsolatedRun && info["SUFeedURL"] != nil && info["SUPublicEDKey"] != nil
     guard isAvailable else {
       controller = nil
@@ -95,8 +92,7 @@ final class AppUpdater {
   }
 }
 
-/// Sparkle sends this just before its installer requests termination. Merely
-/// downloading an update must leave a subsequent user-initiated Quit alone.
+/// Sent just before the installer requests termination; a mere download must not affect Quit.
 @MainActor
 private final class UpdateDelegate: NSObject, SPUUpdaterDelegate {
   var relaunchRequest: AppUpdater.RelaunchRequest?
@@ -113,7 +109,6 @@ private final class UpdateDelegate: NSObject, SPUUpdaterDelegate {
   }
 }
 
-/// App menu › Check for Updates…
 struct CheckForUpdatesButton: View {
   @State private var updater = AppUpdater.shared
   var body: some View {

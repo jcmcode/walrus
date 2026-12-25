@@ -13,7 +13,7 @@ enum MDBlock: Hashable {
   case table(headers: [AttributedString], rows: [[AttributedString]])
   case rule
 
-  /// A heading's point size for body text of `base`, shared by both renderers.
+  /// For body text of `base`, shared by both renderers.
   static func headingSize(_ level: Int, base: CGFloat) -> CGFloat {
     switch level {
     case 1: (base * 1.38).rounded()
@@ -55,34 +55,30 @@ enum MarkdownParser {
     return c
   }()
 
-  /// Parsed blocks carry theme colors (inline code, links, highlighted code), so each theme
-  /// gets its own cache entries and a theme switch re-renders instead of showing stale colors.
+  /// Parsed blocks carry theme colors, so each theme gets its own cache entries.
   private static var themeKey: String { Theme.palette.colorCacheKey }
 
-  /// Drops every parsed document, as memory pressure does. Used by the layout soak.
+  /// As memory pressure does. Used by the layout soak.
   static func purgeCache() { cache.removeAllObjects() }
 
-  /// A remounted lazy row can lay out its finished message immediately.
+  /// Lets a remounted lazy row lay out its finished message immediately.
   static func cachedBlocks(_ text: String, messageID: String?) -> [MDBlock]? {
     guard let messageID, let document = cache.object(forKey: "\(themeKey)/message/\(messageID)" as NSString),
       document.text == text else { return nil }
     return document.blocks
   }
 
-  /// Pre-parse the assistant messages among the newest `tail` items off the main thread so
-  /// switching to a thread renders cached markdown synchronously on the first frame. The
-  /// default covers the last page and two nearby pages that can mount in the viewport.
+  /// Off the main thread, so switching to a thread renders cached markdown on the first frame. The
+  /// default `tail` covers the last page and two nearby ones that can mount in the viewport.
   static func prewarm(_ items: [ChatItem], tail: Int = 3 * TranscriptLayout.pageSize) {
     for item in items.suffix(tail).reversed() where item.kind == .assistant && !item.text.isEmpty {
       if Task.isCancelled { return }
-      if cachedBlocks(item.text, messageID: item.id) == nil {
-        _ = blocks(item.text, messageID: item.id)
-      }
+      _ = blocks(item.text, messageID: item.id)
     }
   }
 
-  /// One version per message, including the highlighted code. On append, restart
-  /// after the last completed blank line or closing fence outside a code block.
+  /// One version per message, including the highlighted code. On append, restarts after the last
+  /// completed blank line or closing fence outside a code block.
   static func blocks(_ text: String, messageID: String?) -> [MDBlock] {
     let key = "\(themeKey)/\(messageID.map { "message/\($0)" } ?? "text/\(text.hashValue)")" as NSString
     let previous = cache.object(forKey: key)
@@ -148,7 +144,7 @@ enum MarkdownParser {
       flushPara()
       flushList()
     }
-    /// A later append can resume parsing from line `i` without re-reading what came before.
+    /// A later append can resume parsing from line `i`.
     func markCheckpoint() {
       if i < raw.count {
         checkpoint = Checkpoint(bytes: text.utf8.distance(from: text.startIndex, to: raw[i].startIndex), blocks: out.count)
@@ -186,7 +182,7 @@ enum MarkdownParser {
         markCheckpoint()
         continue
       }
-      // GFM table: header row with '|' followed by separator row like | --- | --- |
+      // GFM table: a header row followed by a separator row like | --- | --- |
       if i + 1 < lines.count, trimmed.contains("|"), isTableSeparator(lines[i + 1]) {
         flush()
         let headers = splitTableRow(trimmed).map(inline)
@@ -194,7 +190,7 @@ enum MarkdownParser {
         var rows: [[AttributedString]] = []
         while i < lines.count {
           let rt = lines[i].trimmingCharacters(in: .whitespaces)
-          guard !rt.isEmpty, rt.contains("|") else { break }
+          guard rt.contains("|") else { break }
           var cells = splitTableRow(rt).prefix(headers.count).map(inline)
           while cells.count < headers.count { cells.append(AttributedString("")) }
           rows.append(cells)
@@ -230,21 +226,21 @@ enum MarkdownParser {
         }
         var nested = Checkpoint()
         let contents = q.joined(separator: "\n")
-        // A line of thousands of ">" characters otherwise recurses through the parser
-        // and SwiftUI layout once per character. Preserve the remaining text literally.
+        // A line of thousands of ">" characters would recurse through the parser and SwiftUI layout
+        // once per character. The remaining text is kept literally.
         let inner: [MDBlock] = quoteDepth < 24
           ? parse(contents, checkpoint: &nested, quoteDepth: quoteDepth + 1)
           : [.paragraph(AttributedString(contents))]
         out.append(.quote(inner))
         continue
       }
-      if let item = listItem(line) {
+      if let item = listItem(line, trimmed: trimmed) {
         flushPara()
         list.append(item)
         i += 1
         continue
       }
-      // continuation of a list item (indented text right after an item)
+      // Continuation of a list item: indented text right after it.
       if !list.isEmpty, line.hasPrefix(" ") || line.hasPrefix("\t") {
         var last = list.removeLast()
         last.text = last.text + AttributedString("\n") + inline(trimmed)
@@ -283,12 +279,11 @@ enum MarkdownParser {
     return (n, String(t.dropFirst(n + 1)).trimmingCharacters(in: .whitespaces))
   }
 
-  private static func listItem(_ line: String) -> MDListItem? {
+  private static func listItem(_ line: String, trimmed t: String) -> MDListItem? {
     var spaces = 0
     for c in line {
       if c == " " { spaces += 1 } else if c == "\t" { spaces += 4 } else { break }
     }
-    let t = line.trimmingCharacters(in: .whitespaces)
     for b in ["- ", "* ", "+ "] where t.hasPrefix(b) {
       var body = String(t.dropFirst(2))
       var marker = "•"
@@ -318,22 +313,18 @@ enum MarkdownParser {
 struct MarkdownView: View, Equatable {
   let text: String
   var messageID: String?
-  /// Render runs of prose in one selectable text view (`SelectableProse`) so a drag can
-  /// select across paragraphs, headings and lists. Callers opt in where text is meant to
-  /// be selected; everything else keeps plain SwiftUI `Text`.
+  /// One selectable view per run of prose, so a drag can select across blocks.
   var selectableProse = false
   @State private var rendered: Rendered?
   @State private var requests: AsyncStream<String>.Continuation?
 
-  /// Re-parse when the theme changes: blocks bake in theme colors.
+  /// Blocks bake in theme colors: re-parse when the theme changes.
   private struct RenderKey: Equatable {
     let messageID: String?
     let theme: String
   }
 
-  /// Blocks with the text and theme they were parsed from. `MDBlock` isn't Equatable, so
-  /// every assignment invalidates the view; knowing what is already shown lets the
-  /// parse task skip assigning the same blocks again.
+  /// The source and theme let the parse task skip a redundant view update.
   private struct Rendered {
     let text: String
     let theme: String
@@ -344,8 +335,7 @@ struct MarkdownView: View, Equatable {
     self.text = text
     self.messageID = messageID
     self.selectableProse = selectableProse
-    // Seeded from the cache so a mounted message lays out once at its final height,
-    // instead of laying out, then again when the parse task hands back the same blocks.
+    // Seeded from the cache so a mounted message lays out once, at its final height.
     _rendered = State(initialValue: MarkdownParser.cachedBlocks(text, messageID: messageID).map {
       Rendered(text: text, theme: Theme.palette.colorCacheKey, blocks: $0)
     })
@@ -357,10 +347,9 @@ struct MarkdownView: View, Equatable {
 
   @Environment(\.isLazyTranscriptHistory) private var synchronous
 
-  /// Rows the parse can't wait for. Off the main thread a message appears a pass later and
-  /// its row grows from nothing; inside a lazy stack that jump at the viewport edge is what
-  /// keeps the stack re-laying itself out (see TranscriptLayout), so there a cache miss
-  /// (memory pressure evicts parsed messages) parses right away unless the text is huge.
+  /// Rows the parse can't wait for. In a lazy stack a row that grows from nothing a pass later
+  /// keeps the stack re-laying itself out (see TranscriptLayout), so there a cache miss (memory
+  /// pressure evicts parsed messages) parses right away unless the text is huge.
   private static let synchronousLimit = 24_000
 
   var body: some View {
@@ -373,7 +362,7 @@ struct MarkdownView: View, Equatable {
         ForEach(segments.indices, id: \.self) { i in
           switch segments[i] {
           case .prose(let run):
-            SelectableProse(blocks: run, contentKey: run.hashValue, messageText: messageID == nil ? nil : text)
+            SelectableProse(blocks: run, messageText: messageID == nil ? nil : text)
               .padding(.top, ProseSegment.leadingPadding(run))
           case .block(let block): MDBlockView(block: block)
           }
@@ -411,7 +400,7 @@ struct MarkdownView: View, Equatable {
   }
 }
 
-/// Base body size for the transcript (Settings → Chat font size).
+/// Settings › Chat font size.
 private struct ChatFontSizeKey: EnvironmentKey {
   static let defaultValue: CGFloat = 13
 }
@@ -452,7 +441,8 @@ private struct MDBlockView: View {
       CodeBlockView(lang: lang, code: code, highlighted: highlighted)
     case .list(let items):
       VStack(alignment: .leading, spacing: 5) {
-        ForEach(Array(items.enumerated()), id: \.offset) { _, it in
+        ForEach(items.indices, id: \.self) { index in
+          let it = items[index]
           HStack(alignment: .firstTextBaseline, spacing: 7) {
             Text(it.marker)
               .foregroundStyle(it.marker == "☑" ? Theme.green : Theme.textMuted)
@@ -466,7 +456,7 @@ private struct MDBlockView: View {
       HStack(spacing: 10) {
         RoundedRectangle(cornerRadius: Theme.corner(1.5)).fill(Theme.borderStrong).frame(width: 3)
         VStack(alignment: .leading, spacing: 8) {
-          ForEach(Array(inner.enumerated()), id: \.offset) { _, b in MDBlockView(block: b) }
+          ForEach(inner.indices, id: \.self) { i in MDBlockView(block: inner[i]) }
         }
         .foregroundStyle(Theme.textDim)
       }
@@ -490,8 +480,8 @@ private struct MDTableView: View {
     ScrollView(.horizontal, showsIndicators: false) {
       Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
         GridRow {
-          ForEach(Array(headers.enumerated()), id: \.offset) { _, h in
-            Text(h)
+          ForEach(headers.indices, id: \.self) { i in
+            Text(headers[i])
               .font(.system(size: base * 0.92, weight: .semibold))
               .foregroundStyle(Theme.text)
               .padding(.horizontal, 10).padding(.vertical, 7)
@@ -500,12 +490,13 @@ private struct MDTableView: View {
         }
         .background(Theme.panel)
 
-        ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+        ForEach(rows.indices, id: \.self) { rIdx in
+          let row = rows[rIdx]
           Hairline()
             .gridCellUnsizedAxes(.horizontal)
           GridRow {
-            ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
-              Text(FileLinkRewriter.apply(cell, map: fileMap))
+            ForEach(row.indices, id: \.self) { i in
+              Text(FileLinkRewriter.apply(row[i], map: fileMap))
                 .font(.system(size: base * 0.92))
                 .foregroundStyle(Theme.textDim)
                 .padding(.horizontal, 10).padding(.vertical, 6)

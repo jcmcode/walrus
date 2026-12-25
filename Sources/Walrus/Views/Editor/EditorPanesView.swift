@@ -3,20 +3,18 @@ import SwiftUI
 import WalrusCore
 
 /// The editor's panes side by side and stacked, with edges to drag between them. Laid out as
-/// siblings by id, like the workspace's, so a pane keeps its views when the others move. With no
-/// room for all of them it shows the pane in use, whose bar leads to the rest: nothing is cut off.
+/// siblings by id, so a pane keeps its views when the others move. Without room for all of them it
+/// shows the pane in use, whose bar leads to the rest.
 struct EditorPanesView: View {
   @Environment(AppModel.self) private var model
   let dock: MarkdownDock
-  /// The width of the chat's edge beside it, which counts as part of the panel for clicks: one
-  /// there moves the keyboard neither way.
+  /// The width of the chat's edge, part of the panel: a click there moves the keyboard neither way.
   let handle: CGFloat
   /// An edge being dragged, committed when it is let go.
   @State private var live: (divider: UUID, fraction: Double)?
   /// Kept for the editor's life: the text views in it hold on to it.
   @State private var drop = EditorDropTarget()
 
-  /// `drop` for this render.
   private func dropTarget(_ size: CGSize) -> EditorDropTarget {
     drop.model = model
     drop.dock = dock
@@ -83,7 +81,6 @@ struct EditorPanesView: View {
   }
 }
 
-/// One pane: its tabs, and the file or the checkout's changes.
 private struct EditorPaneView: View {
   @Environment(AppModel.self) private var model
   let dock: MarkdownDock
@@ -110,7 +107,7 @@ private struct EditorPaneView: View {
   }
 }
 
-/// The edge between two panes, dragged by an AppKit view like the chat's (`PanelResizeHandle`).
+/// Dragged by an AppKit view, like the chat's edge (`PanelResizeHandle`).
 private struct EditorPaneDivider: View {
   let divider: WorkspaceGeometry.Divider
   let drag: (Double) -> Void
@@ -145,8 +142,7 @@ private struct EditorPaneDivider: View {
   }
 }
 
-/// Where there is room for one pane: a number for each, so the others are in sight and a click
-/// away.
+/// Where there is room for one pane: a number for each, so the others are a click away.
 struct EditorPaneNumbers: View {
   let dock: MarkdownDock
 
@@ -178,7 +174,6 @@ struct EditorPaneNumbers: View {
   }
 }
 
-/// Splitting and closing, in a pane's own menu.
 struct EditorPaneCommands: View {
   let dock: MarkdownDock
   let pane: UUID
@@ -194,7 +189,7 @@ struct EditorPaneCommands: View {
   }
 }
 
-/// The part of a tab's menu about panes. Splitting shows the file twice; moving takes the tab.
+/// Splitting shows the file twice; moving takes the tab.
 struct EditorTabPaneMenu: View {
   let dock: MarkdownDock
   let tab: UUID

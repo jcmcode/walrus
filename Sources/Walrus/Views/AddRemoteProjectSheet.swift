@@ -1,10 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-/// Sheet for adding a project located on a remote SSH device: pick or add a device, browse
-/// its folders over SSH, then resolve and add the chosen folder.
 struct AddRemoteProjectSheet: View {
-  /// Pre-populated state for offscreen snapshots; prevents any live SSH connection.
+  /// Pre-populated state for snapshots; suppresses live SSH.
   struct PreviewState {
     var deviceID: UUID?
     var path: String = "~"
@@ -35,7 +33,7 @@ struct AddRemoteProjectSheet: View {
   @State private var lastRequestedPath: String?
   @State private var loading = false
   @State private var adding = false
-  /// Bumped on every navigation, device change or dismissal so stale SSH replies are dropped.
+  /// Bumped on navigation, device change, or dismissal to drop stale SSH replies.
   @State private var browseGeneration = 0
   @State private var browseTask: Task<Void, Never>?
 
@@ -77,7 +75,6 @@ struct AddRemoteProjectSheet: View {
     return parent.isEmpty ? "/" : parent
   }
 
-  /// Matching project already in Walrus for the currently targeted device and path.
   private var existingProject: Project? {
     guard let device = selectedDevice, !trimmedPath.isEmpty else { return nil }
     let place = RemoteLocation(deviceID: device.id, path: trimmedPath)
@@ -120,14 +117,14 @@ struct AddRemoteProjectSheet: View {
         return
       }
       if old?.id != device.id {
-        // The previously selected device was removed in Settings; switch cleanly to the new one.
+        // Selected device was removed in Settings.
         selectedDeviceID = device.id
         pathInput = "~"
         currentFolder = nil
         lastRequestedPath = nil
         if !addingDevice { loadFolder("~", on: device) }
       } else if !addingDevice {
-        // The same device's address/port/key was edited in Settings; reload on the updated target.
+        // Same device was edited in Settings; reload.
         currentFolder = nil
         loadFolder(trimmedPath.isEmpty ? "~" : trimmedPath, on: device)
       }
@@ -155,9 +152,7 @@ struct AddRemoteProjectSheet: View {
       .help("Close")
       .accessibilityLabel("Close")
     }
-    .padding(.horizontal, 18)
-    .padding(.vertical, 13)
-    .background(Theme.sidebar)
+    .sheetBar(vertical: 13)
   }
 
   private var inlineDeviceEditor: some View {
@@ -209,7 +204,6 @@ struct AddRemoteProjectSheet: View {
 
   private var folderBrowser: some View {
     VStack(alignment: .leading, spacing: 14) {
-      // Device picker + inline "Add Device…" trigger.
       VStack(alignment: .leading, spacing: 6) {
         SectionLabel("Device")
         HStack(spacing: 8) {
@@ -231,7 +225,6 @@ struct AddRemoteProjectSheet: View {
         }
       }
 
-      // Folder path input, parent navigation and subfolder list.
       VStack(alignment: .leading, spacing: 6) {
         HStack(spacing: 8) {
           SectionLabel("Folder")
@@ -274,15 +267,7 @@ struct AddRemoteProjectSheet: View {
           TextField("Folder path", text: $pathInput, prompt: Text(verbatim: ""))
             .font(Theme.mono(12))
             .foregroundStyle(Theme.text)
-            .overlay(alignment: .leading) {
-              if pathInput.isEmpty {
-                Text("~")
-                  .font(Theme.mono(12))
-                  .foregroundStyle(Theme.textMuted)
-                  .allowsHitTesting(false)
-                  .accessibilityHidden(true)
-              }
-            }
+            .placeholderOverlay("~", shown: pathInput.isEmpty, font: Theme.mono(12))
             .labelsHidden()
             .settingsField()
             .autocorrectionDisabled()
@@ -294,7 +279,10 @@ struct AddRemoteProjectSheet: View {
             .fixedSize()
         }
 
-        if let key = unknownHostKey, let device = selectedDevice, currentFolder == nil {
+        if unknownHostKey == nil || currentFolder != nil {
+          folderListBox
+        }
+        if let key = unknownHostKey, let device = selectedDevice {
           HostKeyConfirmationCard(
             destination: device.destination,
             key: key,
@@ -305,21 +293,6 @@ struct AddRemoteProjectSheet: View {
               pendingHostAction = nil
             }
           )
-        } else {
-          folderListBox
-
-          if let key = unknownHostKey, let device = selectedDevice {
-            HostKeyConfirmationCard(
-              destination: device.destination,
-              key: key,
-              trusting: trustingHostKey,
-              onTrust: { trustHostKey(key, on: device) },
-              onDismiss: {
-                unknownHostKey = nil
-                pendingHostAction = nil
-              }
-            )
-          }
         }
 
         if let error {
@@ -341,8 +314,7 @@ struct AddRemoteProjectSheet: View {
             }
           }
           .padding(9)
-          .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-          .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.red.opacity(0.35), lineWidth: 1))
+          .outlined(Theme.raised, stroke: Theme.red.opacity(0.35), radius: Theme.radius)
         }
       }
     }
@@ -396,8 +368,7 @@ struct AddRemoteProjectSheet: View {
       }
     }
     .frame(height: 210)
-    .background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+    .outlined(Theme.panel, radius: Theme.radius)
   }
 
   private var footer: some View {
@@ -430,13 +401,7 @@ struct AddRemoteProjectSheet: View {
         cancelBrowse()
         dismiss()
       }
-      .buttonStyle(.plain)
-      .font(Theme.ui(12, .medium))
-      .foregroundStyle(Theme.textDim)
-      .padding(.horizontal, 12)
-      .padding(.vertical, 6)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
+      .sheetSecondary()
       .keyboardShortcut(.cancelAction)
 
       Button {
@@ -453,21 +418,12 @@ struct AddRemoteProjectSheet: View {
           .foregroundStyle(canSubmit ? Theme.onAccent : Theme.textDim)
           .padding(.horizontal, 14)
           .padding(.vertical, 6)
-          .background(
-            canSubmit ? Theme.accent : Theme.raised,
-            in: RoundedRectangle(cornerRadius: Theme.radius)
-          )
-          .overlay(
-            RoundedRectangle(cornerRadius: Theme.radius)
-              .stroke(canSubmit ? Color.clear : Theme.border, lineWidth: 1)
-          )
+          .outlined(canSubmit ? Theme.accent : Theme.raised, stroke: canSubmit ? .clear : Theme.border, radius: Theme.radius)
       }
       .buttonStyle(.plain)
       .disabled(!canSubmit)
     }
-    .padding(.horizontal, 18)
-    .padding(.vertical, 12)
-    .background(Theme.sidebar)
+    .sheetBar(vertical: 12)
   }
 
   private var deviceSelectionBinding: Binding<UUID?> {
@@ -514,15 +470,19 @@ struct AddRemoteProjectSheet: View {
     trustingHostKey = false
   }
 
-  private func loadFolder(_ path: String, on device: RemoteDevice) {
-    guard preview == nil, !Snapshots.isIsolatedRun else { return }
+  private func beginRequest(_ path: String) -> Int {
     cancelBrowse()
-    let gen = browseGeneration
-    loading = true
     error = nil
     unknownHostKey = nil
     pendingHostAction = nil
     lastRequestedPath = path
+    return browseGeneration
+  }
+
+  private func loadFolder(_ path: String, on device: RemoteDevice) {
+    guard preview == nil, !Snapshots.isIsolatedRun else { return }
+    let gen = beginRequest(path)
+    loading = true
     let shown = pathInput
     browseTask = Task {
       let result = await Task.detached(priority: .userInitiated) {
@@ -544,18 +504,12 @@ struct AddRemoteProjectSheet: View {
     }
   }
 
-  /// Resolves the typed folder again on the device before adding, so symlinks, `~`, and any
-  /// unsubmitted edits always become a verified absolute path.
+  /// Re-resolves on the device so symlinks, `~`, and unsubmitted edits become a verified absolute path.
   private func addProject() {
     guard preview == nil, !Snapshots.isIsolatedRun, let device = selectedDevice else { return }
     let target = trimmedPath.isEmpty ? "~" : trimmedPath
-    cancelBrowse()
-    let gen = browseGeneration
+    let gen = beginRequest(target)
     adding = true
-    error = nil
-    unknownHostKey = nil
-    pendingHostAction = nil
-    lastRequestedPath = target
     browseTask = Task {
       let result = await Task.detached(priority: .userInitiated) {
         RemoteConnection.folder(target, on: device)

@@ -1,8 +1,8 @@
 import Foundation
 import zlib
 
-/// Decode only regular, unencrypted, single-disk stored/deflated entries. Nothing
-/// in the archive (including extra fields) gets to choose a filesystem operation.
+/// Decodes only regular, unencrypted, single-disk stored/deflated entries. Nothing in the archive
+/// (including extra fields) gets to choose a filesystem operation.
 struct SkillZIP {
   let bytes: Data
   private var invalid: SkillProblem { SkillProblem("Invalid or unsupported ZIP file.") }

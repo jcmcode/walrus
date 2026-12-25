@@ -23,15 +23,12 @@ enum CodeMapWindowChecks {
       let height = other?.contentView?.bounds.height ?? size.height
       for n in 1...times {
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-          guard let e = NSEvent.mouseEvent(
-            with: type, location: CGPoint(x: p.x, y: height - p.y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: n, pressure: 1)
+          guard let e = Snapshots.mouse(type, at: CGPoint(x: p.x, y: height - p.y), in: window, clickCount: n, pressure: 1)
           else { continue }
           // A text view tracks the mouse in a loop of its own until the button is up.
-          if type == .leftMouseDown, let up = NSEvent.mouseEvent(
-            with: .leftMouseUp, location: e.locationInWindow, modifierFlags: [], timestamp: e.timestamp + 0.02,
-            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: n, pressure: 0)
-          { NSApp.postEvent(up, atStart: false) }
+          if type == .leftMouseDown, let up = Snapshots.mouse(.leftMouseUp, at: e.locationInWindow, in: window, clickCount: n) {
+            NSApp.postEvent(up, atStart: false)
+          }
           window.sendEvent(e)
           Snapshots.spin(0.03)
         }
@@ -41,8 +38,7 @@ enum CodeMapWindowChecks {
     }
 
     func press(_ characters: String, _ code: UInt16) {
-      guard let e = Snapshots.keyDown(characters, code: code, [], in: window) else { return }
-      window.sendEvent(e)
+      window.press(characters, code: code)
       Snapshots.spin(0.1)
     }
     func enter() { press("\r", 36) }
@@ -77,13 +73,11 @@ enum CodeMapWindowChecks {
   }
 
   static func run(_ r: Snapshots.Renderer) {
-    var failures: [String] = []
-    func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
+    let failures = CheckFailures(), expect = failures.expect
     func wait(_ what: String, _ done: () -> Bool) { expect(Snapshots.wait(upTo: 8, step: 0.02, until: done), what) }
 
-    let tmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("walrus-map-\(UUID().uuidString)")
+    let tmp = Snapshots.tempDirectory("map")
     let shop = tmp.appendingPathComponent("shop"), notes = tmp.appendingPathComponent("notes"), bare = tmp.appendingPathComponent("empty")
-    defer { try? FileManager.default.removeItem(at: tmp) }
     func write(_ text: String, _ path: String, in folder: URL) {
       let url = folder.appendingPathComponent(path)
       try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -93,10 +87,9 @@ enum CodeMapWindowChecks {
     // Not a repository, and one with nothing in it.
     write("export const note = () => title()\nconst title = () => \"a\"\n", "src/note.ts", in: notes)
     try? FileManager.default.createDirectory(at: bare, withIntermediateDirectories: true)
-    let git = ["git", "-C", shop.path, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgSign=false"]
     let tree = tmp.appendingPathComponent("shop.worktrees/pay").path
     for args in [["init", "-q", "-b", "main"], ["add", "."], ["commit", "-qm", "one"], ["worktree", "add", "-q", "-b", "pay", tree]] {
-      guard Shell.run(git + args).ok else { return Snapshots.record("code map window: git \(args)") }
+      guard (try? Snapshots.git(shop.path, args)) != nil else { return Snapshots.record("code map window: git \(args)") }
     }
     write("struct Refund { func pay() { Till().open() } }\n", "Sources/Shop/Refund.swift", in: URL(fileURLWithPath: tree))
 
@@ -106,8 +99,7 @@ enum CodeMapWindowChecks {
     let work = ThreadInfo(projectID: project.id, agent: "codex", title: "Refunds", cwd: tree, branch: "pay", isWorktree: true)
     let elsewhere = ThreadInfo(projectID: other.id, agent: "claude", title: "Notes", cwd: notes.path)
     let m = Snapshots.scratchModel(in: tmp)
-    m.projects = [project, other, empty]
-    m.threads = [chat, work, elsewhere]
+    m.stage([project, other, empty], [chat, work, elsewhere], select: false)
     for thread in m.threads {
       m.session(for: thread, cachedItems: Array(DemoData.items.prefix(4))).updateSpec(AgentSpec(id: "claude", name: "Claude", command: ["/usr/bin/false"]))
     }
@@ -118,10 +110,7 @@ enum CodeMapWindowChecks {
     let host = NSHostingView(rootView: RootView(git: monitor).environment(m).environment(\.surfacePreview, .bitmap)
       .environment(\.colorScheme, Theme.isLight ? .light : .dark).frame(width: size.width, height: size.height))
     let window = Snapshots.hiddenWindow(host, size: size)
-    defer {
-      window.contentView = nil
-      window.close()
-    }
+    defer { window.discard() }
     let hand = Hand(window, size: size)
     // SwiftUI only says what is on screen once something asks as VoiceOver does. Only for this
     // check: keeping that up to date costs time, which the soak after it measures.
@@ -132,11 +121,9 @@ enum CodeMapWindowChecks {
     func ready() -> Bool { m.codeMapShown && m.codeMap?.map != nil && m.codeMap?.loading == false }
     func shot(_ name: String) {
       host.layoutSubtreeIfNeeded()
-      guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
-      host.cacheDisplay(in: host.bounds, to: rep)
       let url = r.dir.appendingPathComponent("code-map-window-\(name).png")
-      try? rep.representation(using: .png, properties: [:])?.write(to: url)
-      print("snapshot \(url.path)")
+      if (try? host.writePNG(to: url)) == true { print("snapshot \(url.path)") }
+
     }
     /// The widest scroll view that holds the map or the code.
     func canvas() -> NSScrollView? {
@@ -355,11 +342,8 @@ enum CodeMapWindowChecks {
     hand.escape()
     expect(!m.codeMapShown, "Esc didn't close an empty map")
 
-    print("code map window: \(failures.isEmpty ? "ok" : "\(failures.count) problems")")
-    for f in failures {
-      print("FAIL code map window: \(f)")
-      Snapshots.record("code map window: \(f)")
-    }
+    if !failures.all.isEmpty { print("code map window: \(failures.all.count) problems") }
+    failures.report("code map window")
   }
 
   private static func field(in view: NSView, _ placeholder: String) -> NSTextField? {

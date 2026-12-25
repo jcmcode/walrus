@@ -83,8 +83,7 @@ extension Project {
     return true
   }
 
-  /// A drop on a group's bubble. A pinned thread shows in the block whatever its group, so
-  /// it also leaves the block: otherwise the drop would change nothing the user can see.
+  /// Unpin on group drops so the move is visible.
   @discardableResult
   public mutating func dropThread(_ thread: ThreadInfo, onGroup id: UUID) -> Bool {
     guard isSidebarThread(thread), threadGroups?.contains(where: { $0.id == id }) == true else { return false }
@@ -94,8 +93,7 @@ extension Project {
     return true
   }
 
-  /// Whether dropping a thread on the middle of this loose row can start a group. A pinned
-  /// member is a loose row that already has a group, so the drop is a plain move instead.
+  /// A pinned group member looks loose but can't start another group.
   public func canStartGroup(onto target: UUID) -> Bool { group(containing: target) == nil }
 
   /// Merge the picker selection with current membership because threads can change while the sheet is open.
@@ -126,9 +124,8 @@ extension Project {
     return [source, target]
   }
 
-  /// Partition the existing sidebar order. A group-name match reveals every member.
-  /// Pinned threads come first as loose rows, lifted out of their groups: a collapsed
-  /// group must not hide a thread the user pinned to keep in view.
+  /// Preserve sidebar order and reveal whole groups by name. Lift pins above groups so collapse
+  /// can't hide them.
   public func sidebarSections(ordered threads: [ThreadInfo], matching filter: String) -> [SidebarThreadSection] {
     let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
     let groups = threadGroups ?? []

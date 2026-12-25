@@ -2,16 +2,17 @@ import Foundation
 
 /// Every project's open threads as one list: the sidebar's Threads tab.
 public enum ThreadList {
-  /// Open threads, the most recently active first whichever project they are in. Archived,
-  /// hidden (planner, Status) and subagent threads are left out, as in a project's own list.
+  /// Across projects use most recent activity first and exclude archived, helper and subagent
+  /// threads.
   public static func recent(
     _ threads: [ThreadInfo], projects: [Project], matching filter: String = ""
   ) -> [ThreadInfo] {
+    let words = filter.split(whereSeparator: \.isWhitespace)
     let byID = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     return threads
       .filter { thread in
         guard isOpen(thread), let project = byID[thread.projectID] else { return false }
-        return matches(thread, project: project, filter: filter)
+        return matches(thread, project: project, words: words)
       }
       // The id breaks ties, so threads touched in the same moment don't trade places.
       .sorted { $0.updated != $1.updated ? $0.updated > $1.updated : $0.id.uuidString < $1.id.uuidString }
@@ -31,8 +32,13 @@ public enum ThreadList {
 
   /// Every word has to appear somewhere in the title, branch, agent or project name.
   public static func matches(_ thread: ThreadInfo, project: Project, filter: String) -> Bool {
+    matches(thread, project: project, words: filter.split(whereSeparator: \.isWhitespace))
+  }
+
+  private static func matches(_ thread: ThreadInfo, project: Project, words: [Substring]) -> Bool {
+    guard !words.isEmpty else { return true }
     let text = [thread.title, thread.branch ?? "", thread.agent, project.name].joined(separator: "\n")
-    return filter.split(whereSeparator: \.isWhitespace).allSatisfy { text.localizedCaseInsensitiveContains($0) }
+    return words.allSatisfy { text.localizedCaseInsensitiveContains($0) }
   }
 
   private static func isOpen(_ thread: ThreadInfo) -> Bool {

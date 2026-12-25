@@ -350,9 +350,7 @@ private func carryBelowSourceWithCheckoutHook(_ t: T) throws {
   let source = thread(Project(name: "Demo", path: repo), cwd: repo, branch: "main")
   let hook = repo + "/.git/hooks/post-checkout"
   try git(repo, ["config", "core.hooksPath", repo + "/.git/hooks"])
-  try "#!/bin/sh\ncat model.txt > observed.txt\nprintf 'hook edit\\n' >> model.txt\n"
-    .write(toFile: hook, atomically: true, encoding: .utf8)
-  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook)
+  try writeScript(hook, "#!/bin/sh\ncat model.txt > observed.txt\nprintf 'hook edit\\n' >> model.txt\n")
 
   for change in ["first", "second"] {
     try (change + "\n").write(toFile: repo + "/model.txt", atomically: true, encoding: .utf8)
@@ -485,15 +483,6 @@ private func thread(
   ThreadInfo(
     projectID: project.id, agent: "claude", title: "Source", cwd: cwd, branch: branch,
     isWorktree: worktree, worktreePath: worktreePath)
-}
-
-private func commitFile(_ repo: String, _ path: String, _ contents: String, _ message: String) throws {
-  let file = repo + "/" + path
-  try FileManager.default.createDirectory(
-    atPath: (file as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
-  write((file as NSString).deletingLastPathComponent, (file as NSString).lastPathComponent, contents)
-  try git(repo, ["add", "--", path])
-  try git(repo, ["commit", "-q", "-m", message])
 }
 
 private func text(_ path: String) throws -> String {

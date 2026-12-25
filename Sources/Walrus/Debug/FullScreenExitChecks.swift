@@ -12,7 +12,7 @@ enum FullScreenExitChecks {
       print("skipped full-screen exit: no screen")
       return
     }
-    var failures: [String] = []
+    let failures = CheckFailures(), expect = failures.expect
     /// Borderless like every debug window: AppKit moves a titled one onto a screen.
     func window(size: CGSize, id: String? = nil) -> NSWindow {
       let w = NSWindow(
@@ -68,7 +68,7 @@ enum FullScreenExitChecks {
       }
       if announceEnd { post(NSWindow.didExitFullScreenNotification, main) }
       wait(0.7)
-      if !clickable() { failures.append("\(stuck ? "stuck" : "healthy") exit, end \(announceEnd ? "" : "never ")announced: the app takes no clicks") }
+      expect(clickable(), "\(stuck ? "stuck" : "healthy") exit, end \(announceEnd ? "" : "never ")announced: the app takes no clicks")
       withExtendedLifetime(guardian) {}
       return (main, picture, [old, small, ours, floating])
     }
@@ -79,15 +79,13 @@ enum FullScreenExitChecks {
     for announceEnd in [false, true] {
       let label = announceEnd ? "end announced" : "end never announced"
       let stuck = exit(stuck: true, announceEnd: announceEnd)
-      if stuck.picture?.isVisible != false { failures.append("stuck exit (\(label)): the picture stayed") }
-      if !stuck.main.isVisible { failures.append("stuck exit (\(label)): the window stayed hidden") }
-      if stuck.others.contains(where: { !$0.isVisible }) { failures.append("stuck exit (\(label)): another window was removed") }
+      expect(stuck.picture?.isVisible == false, "stuck exit (\(label)): the picture stayed")
+      expect(stuck.main.isVisible, "stuck exit (\(label)): the window stayed hidden")
+      expect(stuck.others.allSatisfy(\.isVisible), "stuck exit (\(label)): another window was removed")
       close(stuck)
 
       let healthy = exit(stuck: false, announceEnd: announceEnd)
-      if !healthy.main.isVisible || healthy.others.contains(where: { !$0.isVisible }) {
-        failures.append("healthy exit (\(label)): a window was touched")
-      }
+      expect(healthy.main.isVisible && healthy.others.allSatisfy(\.isVisible), "healthy exit (\(label)): a window was touched")
       close(healthy)
     }
 
@@ -105,10 +103,8 @@ enum FullScreenExitChecks {
         if announceEnd { post(NSWindow.didExitFullScreenNotification, main) }
         wait(0.7)
         withExtendedLifetime(guardian) {}
-        if !clickable() { failures.append("closed \(closeFirst ? "before" : "during") the exit: the app takes no clicks") }
-        if main.isVisible {
-          failures.append("closed \(closeFirst ? "before" : "during") the exit: the window came back")
-        }
+        expect(clickable(), "closed \(closeFirst ? "before" : "during") the exit: the app takes no clicks")
+        expect(!main.isVisible, "closed \(closeFirst ? "before" : "during") the exit: the window came back")
       }
     }
 
@@ -122,15 +118,11 @@ enum FullScreenExitChecks {
     wait(0.35)
     post(NSWindow.didExitFullScreenNotification, slow)
     wait(0.3)
-    if !live.isVisible { failures.append("slow exit: the live transition window was removed") }
+    expect(live.isVisible, "slow exit: the live transition window was removed")
     withExtendedLifetime(slowGuard) {}
     slow.close()
     live.close()
 
-    failures.forEach {
-      print("FAIL full-screen exit: \($0)")
-      Snapshots.record("full-screen exit: \($0)")
-    }
-    if failures.isEmpty { print("ok full-screen exit") }
+    failures.report("full-screen exit", passed: "ok full-screen exit")
   }
 }

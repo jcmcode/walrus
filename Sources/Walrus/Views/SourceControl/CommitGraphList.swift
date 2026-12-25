@@ -1,9 +1,7 @@
-import AppKit
 import SwiftUI
 import WalrusCore
 
-/// The commit rows with their lanes drawn over them. Every row is the same height, so the
-/// stack can be lazy and the drawing lines up without measuring anything.
+/// Fixed-height commit rows overlaid with lane edges (safe for `LazyVStack` and needs no row measurement).
 struct CommitGraphList: View {
   let snapshot: CommitGraphSnapshot
   let open: () -> Void
@@ -12,7 +10,7 @@ struct CommitGraphList: View {
   static let rowHeight: CGFloat = 24
   private static let leftPadding: CGFloat = 11
   private static let rightPadding: CGFloat = 10
-  /// Many lanes are squeezed together, so the subjects keep most of a narrow side bar.
+  /// Caps total lane spread so commit subjects stay readable in a narrow sidebar.
   private static let widestSpread: CGFloat = 60
 
   var body: some View {
@@ -72,7 +70,8 @@ private struct CommitGraphRow: View {
         .lineLimit(1).truncationMode(.tail)
         .frame(maxWidth: .infinity, alignment: .leading)
       if let first = labels.first {
-        CommitGraphPill(label: first, color: GitGraphStyle.laneColor(node.colorIndex))
+        GitRefLabelView(label: first, laneColor: GitGraphStyle.laneColor(node.colorIndex), compact: true)
+          .fixedSize()
           .contextMenu {
             GitRefMenu(
               ref: first.ref, commit: c, graph: snapshot.graph, worktrees: snapshot.worktrees, showRemotes: true,
@@ -106,35 +105,5 @@ private struct CommitGraphRow: View {
     let c = node.commit
     let who = [c.shortHash, c.author, c.date.formatted(date: .abbreviated, time: .shortened)]
     return c.subject + "\n" + who.filter { !$0.isEmpty }.joined(separator: " · ")
-  }
-}
-
-/// A branch or tag name. The checked-out one is filled in.
-private struct CommitGraphPill: View {
-  let label: GitRefLabel
-  let color: Color
-
-  var body: some View {
-    let ref = label.ref
-    let here = ref.isCurrent || ref.kind == .head
-    let tint = ref.kind == .head ? Theme.amber : ref.kind == .tag ? Theme.textMuted : color
-    HStack(spacing: 3) {
-      if here { icon("checkmark").fontWeight(.bold) }
-      if ref.kind == .remote { icon("cloud") }
-      if ref.kind == .tag { icon("tag") }
-      Text(ref.name.middleTruncated(to: 14)).font(Theme.mono(10, here ? .semibold : .medium))
-      if !label.remotes.isEmpty { icon("cloud").opacity(0.75) }
-    }
-    .foregroundStyle(here ? tint.contrastingInk : tint)
-    .lineLimit(1).fixedSize()
-    .padding(.horizontal, 5).frame(height: 15)
-    .background(here ? tint : tint.opacity(0.14), in: RoundedRectangle(cornerRadius: Theme.corner(4)))
-    .help(label.help)
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(label.help)
-  }
-
-  private func icon(_ name: String) -> some View {
-    Image(systemName: name).font(.system(size: 8))
   }
 }

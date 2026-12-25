@@ -2,21 +2,19 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-// The chat's subagents, drawn as a tree that branches off the chat: Walrus agents (full
-// sessions on any agent) and the agent's own subagents. `SubagentSidePanel` sits beside the
-// conversation; panes too narrow for it show the same tree in a popover from `SubagentButton`.
+// The chat's subagents as a tree: Walrus agents (full sessions on any agent) and the agent's own.
+// Panes too narrow for `SubagentSidePanel` show it in a popover from `SubagentButton`.
 
 // MARK: - State
 
-/// Whether a chat's subagent panel is open. A reference the chat's column never reads, so
-/// opening the panel or a subagent starting doesn't re-evaluate the transcript. Kept per chat
-/// for the life of the app (`of(_:)`): a pane's view is destroyed when its chat leaves the
-/// screen, and closing the panel has to outlast that.
+/// Whether a chat's subagent panel is open. A reference the chat's column never reads, so changes
+/// don't re-evaluate the transcript. Kept per chat for the life of the app (`of(_:)`): a pane's
+/// view is destroyed when its chat leaves the screen, and closing the panel has to outlast that.
 @MainActor
 @Observable
 final class SubagentPanelState {
   nonisolated static let panelWidth: CGFloat = 288
-  /// The panel opens beside the chat only while the conversation keeps a readable width.
+  /// The panel opens only while the conversation keeps a readable width.
   nonisolated static let minimumPaneWidth: CGFloat = 460 + panelWidth
 
   private static var states: [UUID: SubagentPanelState] = [:]
@@ -28,18 +26,16 @@ final class SubagentPanelState {
     return state
   }
 
-  /// The user's own choice for this chat; nil follows `activated`.
+  /// Nil follows `activated`.
   var choice: Bool?
-  /// A subagent has run while this chat was open. It stays set when they finish, so results
-  /// don't slide away as they land; a chat whose subagents all finished long ago opens closed.
+  /// A subagent has run while this chat was open. Stays set when they finish, so results don't
+  /// slide away as they land; a chat whose subagents finished long ago opens closed.
   var activated = false
 
-  /// `active` (a subagent is running now) counts at once, before `activated` is recorded, so a
-  /// chat that opens with one running is laid out once, with the panel.
+  /// `active` counts at once, so a chat that opens with a subagent running is laid out only once.
   func isOpen(wide: Bool, active: Bool) -> Bool { wide && (choice ?? (activated || active)) }
 }
 
-/// One subagent's state, the same for both kinds.
 enum SubagentPhase: Int {
   case waiting, running, failed, stopped, done
 
@@ -95,7 +91,6 @@ enum SubagentPhase: Int {
   }
 }
 
-/// Both kinds of subagent of one chat, with their states.
 @MainActor
 struct SubagentRoster {
   let walrus: [ThreadInfo]
@@ -128,15 +123,14 @@ struct SubagentRoster {
 
 // MARK: - Button (header) and detail sheet
 
-/// The chat header's subagent control: how many there are and how many are running. It opens
-/// the side panel, or a popover with the same tree where the panel doesn't fit. It also
-/// presents the detail sheet for whatever the chat's cards and tree open, so it stays mounted
-/// (drawing nothing) while there are no subagents.
+/// The chat header's subagent control. It opens the side panel, or a popover where the panel
+/// doesn't fit. It also presents the detail sheet for whatever the chat's cards and tree open, so
+/// it stays mounted (drawing nothing) while there are no subagents.
 struct SubagentButton: View {
   let session: ThreadSession
   /// False inside the detail sheet itself, where a pick pushes onto the open stack.
   var presentsSheet = true
-  /// This chat's side panel; nil where there is none.
+  /// Nil where there is no side panel.
   var panel: SubagentPanelState?
   /// The pane has room for `panel`.
   var wide = false
@@ -158,8 +152,7 @@ struct SubagentButton: View {
     .onChange(of: roster.isEmpty) { _, empty in if empty { listShown = false } }
     // The panel took over (the pane got wider): don't leave the same tree open twice.
     .onChange(of: panelOpen(roster)) { _, open in if open { listShown = false } }
-    // A row in the popover opened a subagent: close the popover first, then open the sheet
-    // on the next run loop tick so AppKit never presents a sheet over an open popover.
+    // Close the popover first: AppKit must never present a sheet over an open one.
     .onChange(of: nav.path) { _, path in
       guard !path.isEmpty, listShown else { return }
       deferringSheet = true
@@ -257,9 +250,8 @@ struct SubagentButton: View {
 
 // MARK: - Side panel
 
-/// A chat and the panel at its trailing edge. Not an `HStack`: to divide its width a stack
-/// measures each child at several widths, which lays out the whole transcript every time (it
-/// made switching chats about 15% slower). The panel knows its width, so the chat is asked once.
+/// A chat and the panel at its trailing edge. Not an `HStack`, which measures each child at several
+/// widths, laying out the whole transcript each time (about 15% slower chat switches).
 struct ChatBesidePanel: Layout {
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
     proposal.replacingUnspecifiedDimensions(by: CGSize(width: 600, height: 400))
@@ -274,8 +266,7 @@ struct ChatBesidePanel: Layout {
       proposal: ProposedViewSize(width: panel, height: bounds.height))
   }
 
-  // No guides of its own. The default asks every child for theirs, which lays the whole
-  // transcript out again whenever a container around the chat aligns it.
+  // The default asks every child for its guides, which lays the whole transcript out again.
   func explicitAlignment(
     of guide: HorizontalAlignment, in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
   ) -> CGFloat? { nil }
@@ -284,8 +275,7 @@ struct ChatBesidePanel: Layout {
   ) -> CGFloat? { nil }
 }
 
-/// The trailing edge of a chat: nothing, or the open panel. Its own view so subagents coming,
-/// working and going only re-evaluate this, never the transcript beside it.
+/// Its own view so subagent changes never re-evaluate the transcript beside it.
 struct SubagentSidePanel: View {
   let session: ThreadSession
   let panel: SubagentPanelState
@@ -296,8 +286,7 @@ struct SubagentSidePanel: View {
   var body: some View {
     let roster = SubagentRoster(session, model: model)
     let open = panel.isOpen(wide: wide, active: roster.active) && !roster.isEmpty
-    // The width changes at once and only the panel's contents slide: animating the width would
-    // lay out the whole transcript again on every frame.
+    // Only the contents slide: animating the width would lay out the transcript on every frame.
     HStack(spacing: 0) {
       Color.clear.frame(width: 0)
       if open {
@@ -319,7 +308,7 @@ struct SubagentSidePanel: View {
 
 // MARK: - Tree
 
-/// The heading, progress and tree, shared by the side panel and the popover.
+/// Shared by the side panel and the popover.
 struct SubagentTree: View {
   let session: ThreadSession
   var inSheet = false
@@ -388,7 +377,6 @@ struct SubagentTree: View {
     reduceMotion ? .opacity : .offset(y: -10).combined(with: .opacity)
   }
 
-  /// The chat itself: what every branch grows from.
   private var root: some View {
     HStack(spacing: 8) {
       SubagentTile(agent: session.thread.agent, phase: nil)
@@ -401,12 +389,12 @@ struct SubagentTree: View {
   }
 }
 
-/// One segment per subagent, colored by state: the whole group at a glance.
+/// One segment per subagent, colored by state.
 private struct SubagentProgress: View {
   let phases: [SubagentPhase]
 
   var body: some View {
-    // Finished first, so the bar fills from the left as subagents report back.
+    // Finished first, so the bar fills from the left.
     let sorted = phases.sorted { $0.rawValue > $1.rawValue }
     // The gaps alone would outgrow the panel with very many.
     HStack(spacing: sorted.count > 24 ? 0 : 3) {
@@ -454,10 +442,8 @@ private struct SubagentNode<Trailing: View, Accessory: View, RowMenu: View, Nest
   let help: String
   let open: () -> Void
   @ViewBuilder let trailing: () -> Trailing
-  /// Beside the row's button, for a control of its own.
   @ViewBuilder let accessory: () -> Accessory
-  /// For this row only: a menu on the whole node would also answer for the nested rows, and
-  /// offer to delete the parent from its child.
+  /// For this row only: on the whole node, a nested row's menu would offer to delete the parent.
   @ViewBuilder let menu: () -> RowMenu
   @ViewBuilder let nested: () -> Nested
   @State private var hover = false
@@ -528,7 +514,7 @@ private struct SubagentNode<Trailing: View, Accessory: View, RowMenu: View, Nest
   }
 }
 
-/// A Walrus agent: a session of its own, which can have both kinds of subagent under it.
+/// A session of its own, which can have both kinds of subagent under it.
 private struct WalrusSubagentNode: View {
   let thread: ThreadInfo
   /// The chat whose sheet opens the picked subagent.
@@ -588,7 +574,7 @@ private struct WalrusSubagentNode: View {
     Divider()
     Button("Delete Subagent", role: .destructive) {
       Task {
-        // No question asked, unless there is something to lose track of.
+        // Ask only when there is something to lose track of.
         guard await model.unmergedSubagentWork(deleting: [thread.id])?.isEmpty == true else {
           model.threadDeleteRequest = thread.id
           return
@@ -679,8 +665,7 @@ private struct SubagentTile: View {
 
 // MARK: - Core Animation pieces
 
-/// The arc around a running subagent's tile. Like `StatusHalo`, the loop is a layer animation
-/// that the render server runs, so a subagent working for an hour costs the main thread nothing.
+/// Like `StatusHalo`, a layer animation in the render server: no main-thread cost.
 private struct OrbitArc: NSViewRepresentable {
   let color: Color
   let animate: Bool
@@ -740,9 +725,8 @@ private struct OrbitArc: NSViewRepresentable {
   }
 }
 
-/// One row's part of the tree's lines: the trunk, and a curved branch to the row's tile. The
-/// branch draws itself in when the row arrives, and a pulse travels along it while the
-/// subagent works. Both run as layer animations (see `OrbitArc`).
+/// The trunk, and a curved branch to the row's tile. It draws itself in when the row arrives, and a
+/// pulse travels along it while the subagent works (layer animations, see `OrbitArc`).
 struct TreeBranch: NSViewRepresentable {
   /// The row hangs a tile off the trunk (a group heading doesn't).
   let turns: Bool
@@ -750,8 +734,7 @@ struct TreeBranch: NSViewRepresentable {
   let continues: Bool
   /// The pulse's color while the subagent is active.
   let flow: Color?
-  /// Passed in, like the pulse's state, rather than read in `updateNSView`: a theme switch or
-  /// the app leaving the foreground then always reaches the layers (see `StatusHalo`).
+  /// Passed in, so a theme switch or leaving the foreground reaches the layers (see `StatusHalo`).
   let line: Color
   let animate: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion

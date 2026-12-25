@@ -1,23 +1,10 @@
 import Foundation
 
-// The Walrus browser: one WebKit page per agent thread. Agents drive it through the
-// `walrus` MCP server's `browser_*` tools, and the user watches it in a workspace pane.
-//
-// Why a native WKWebView instead of Playwright (its MCP server or CLI):
-// - Setup. Playwright needs Node plus a browser download of roughly 150 MB, and its window lives
-//   outside Walrus. WebKit ships with macOS, and its view can be docked as a pane next to the
-//   agent that drives it, where the user can watch and take over.
-// - Reach. Every Walrus session already gets the `walrus` MCP server (Claude, Codex, agy, any
-//   ACP agent, Chat or Terminal UI). The browser tools ride the same per-thread HMAC-authenticated
-//   bridge as the subagent tools, so there is no second server to inject and no change to the
-//   user's global agent configs.
-// - Isolation. Each page uses a non-persistent website data store: no cookies, storage or
-//   profile from the user's real browsers, and nothing is written to disk.
-// The trade-off is engine coverage (WebKit only) and a smaller automation surface than
-// Playwright. The goal is checking that a feature works, not cross-browser test suites.
-//
-// This file is the UI-free half: tool schemas, argument parsing, the navigation policy and
-// the reply format. The engine lives in the `WalrusBrowser` target.
+// Each thread gets a dockable WKWebView the user can take over. Playwright needs Node, a roughly 150
+// MB download and a separate window. Native WebKit trades cross-engine coverage and some automation
+// for zero setup. Each page uses nonpersistent storage isolated from user profiles. All ACP agents
+// in Chat and Terminal UI share the existing per-thread HMAC-authenticated MCP bridge without global
+// configuration changes. The engine lives in WalrusBrowser.
 
 /// Something the agent can point at: a `ref` from the last `browser_snapshot`, or a CSS selector.
 public struct BrowserTarget: Codable, Equatable, Sendable {
@@ -32,7 +19,6 @@ public struct BrowserTarget: Codable, Equatable, Sendable {
     self.element = element
   }
 
-  /// What the pane says the agent is acting on.
   public var label: String { element ?? ref ?? selector ?? "element" }
 }
 
@@ -41,7 +27,6 @@ public struct BrowserWait: Codable, Equatable, Sendable {
   public var text: String?
   public var textGone: String?
   public var selector: String?
-  /// A plain pause.
   public var seconds: Double?
   public var timeout: Double
 
@@ -60,8 +45,7 @@ public enum BrowserHistory: String, Codable, Sendable, CaseIterable {
   case back, forward, reload
 }
 
-/// The size a page is laid out at. A pane shows it scaled down to fit; `fit` follows the pane.
-/// Only the size changes: the user agent, pointer and pixel ratio stay a desktop browser's.
+/// Scale to fit unless following pane size. User agent, pointer and pixel ratio stay desktop.
 public enum BrowserPageSize: Codable, Equatable, Hashable, Sendable {
   case fit, phone, tablet, desktop
   case custom(width: Int, height: Int)
@@ -121,18 +105,15 @@ public enum BrowserLimits {
   public static let navigationTimeout: Double = 30
   /// Text replies are capped so one tool result can't flood the agent's context.
   public static let maxReplyChars = 40_000
-  /// A `browser_evaluate` result is cut to this in the page, before it crosses to the app (and,
-  /// in bundled builds, through the session host), leaving the reply room for console errors.
+  /// Cap evaluate results before crossing to the app or host to leave room for console errors.
   public static let maxEvaluateChars = maxReplyChars - 2_000
   public static let maxScriptChars = 100_000
 }
 
-/// One browser tool call, validated.
 public enum BrowserCommand: Codable, Equatable, Sendable {
   case navigate(url: String)
   case history(BrowserHistory)
-  /// `target` scopes the outline to one element's subtree, so an agent can read one part of a
-  /// big page (a site's `main`, a form) without paying for every nav link and footer.
+  /// Scope large outlines to a subtree to save tokens.
   case snapshot(target: BrowserTarget?)
   case screenshot(target: BrowserTarget?)
   case click(target: BrowserTarget, double: Bool)
@@ -150,8 +131,7 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
   case resize(BrowserPageSize)
   case requests(failedOnly: Bool)
 
-  /// Commands added after the first browser release. A window from before them can't even
-  /// decode the request, so the session host must not send it one (`BrowserRelay`).
+  /// BrowserRelay must withhold these commands from older windows that can't decode them.
   public var isPageTool: Bool {
     switch self {
     case .scroll, .resize, .requests: return true
@@ -159,9 +139,8 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
     }
   }
 
-  /// Calls that only look at the page. They keep working while the user has taken over.
-  /// Clearing the console changes what the user sees, and an element screenshot scrolls the
-  /// element into view, so those don't count.
+  /// Only reads work during takeover. Console clearing changes visible history and element capture
+  /// scrolls.
   public var isObserving: Bool {
     switch self {
     case .snapshot, .waitFor, .requests: return true
@@ -181,7 +160,6 @@ public enum BrowserCommand: Codable, Equatable, Sendable {
     }
   }
 
-  /// A short description for the pane's activity line.
   public var activity: String {
     switch self {
     case .navigate(let url): return "Opening \(url)"
@@ -350,13 +328,9 @@ public enum BrowserRefs {
   }
 }
 
-/// Where the Walrus browser may go. Agents get local addresses (a dev server on localhost)
-/// unless the user allows other sites in Settings. The policy is applied to every navigation
-/// the page makes, in the main frame and in frames (links, redirects, scripts, new windows),
-/// not only to the URLs agents pass. It is a navigation policy: a local app's own
-/// subresource and fetch requests aren't restricted, because blocking them would break
-/// apps that use a CDN or a hosted API. The agent can reach the network from its shell anyway; what the policy
-/// prevents is the browser itself showing or driving other sites.
+/// Default to local addresses for every navigation, including frames, redirects, scripts and popups.
+/// Leave fetch and subresources unrestricted for CDNs and hosted APIs. This limits browser
+/// navigation only. Agents still have shell network access.
 public enum BrowserURLPolicy {
   public static var blockedHint: String {
     "The Walrus browser only opens local addresses (\(localNames)). The user can allow other sites in Walrus Settings › Browser."
@@ -367,8 +341,7 @@ public enum BrowserURLPolicy {
     localhostSubdomainsAreLoopback ? "localhost, 127.0.0.1, [::1], *.localhost" : "localhost, 127.0.0.1, [::1]"
   }
 
-  /// macOS 26 resolves every `*.localhost` name to loopback. Earlier releases may ask DNS, which
-  /// could answer with any address, so there only `localhost` itself counts.
+  /// Only macOS 26+ guarantees loopback for *.localhost. Earlier systems may consult DNS.
   public static let localhostSubdomainsAreLoopback =
     ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0))
 
@@ -380,8 +353,7 @@ public enum BrowserURLPolicy {
     var text = trimmed
     let typedScheme = hasScheme(text)
     if !typedScheme { text = "http://" + text }
-    // Spaces mean a search, not an address; newer Foundation would percent-encode them into
-    // a host that then fails as a connection error, which explains nothing.
+    // Reject spaces before Foundation encodes them into an unreachable host.
     if !typedScheme, trimmed.contains(where: \.isWhitespace) {
       throw BrowserArgumentError("'\(trimmed)' isn't an address. The Walrus browser doesn't search the web; type a URL such as localhost:3000.")
     }
@@ -402,12 +374,8 @@ public enum BrowserURLPolicy {
     return url
   }
 
-  /// A dotless name with no port, typed without a scheme (`youtube`), is almost always a site
-  /// name or a search, not a host: opening `http://youtube/` only ends in "could not connect".
-  /// We refuse it with a hint rather than guess a TLD (surprising) or send it to a search engine
-  /// (it would leak what the user or agent typed). Dotless intranet hosts still open when given
-  /// a scheme (`http://wiki`) or a port (`wiki:8080`), and loopback names never reach this.
-  /// Only reachable with other sites allowed: in local-only mode the local check refuses first.
+  /// For external sites, require a scheme or port on dotless intranet hosts. Never guess a TLD or
+  /// leak ambiguous input to a search engine. Loopback is handled earlier.
   static func isBareWord(host raw: String, port: Int?) -> Bool {
     guard port == nil else { return false }
     let host = raw.hasSuffix(".") ? String(raw.dropLast()) : raw
@@ -435,8 +403,7 @@ public enum BrowserURLPolicy {
     }
   }
 
-  /// Loopback names and addresses only. Numeric shorthands like `2130706433` are refused
-  /// rather than decoded: a false refusal is safe, a false allowance is not.
+  /// Refuse ambiguous numeric loopback shorthands such as 2130706433.
   public static func isLocal(host raw: String, subdomains: Bool = localhostSubdomainsAreLoopback) -> Bool {
     var host = raw.lowercased()
     if host.hasPrefix("["), host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) }
@@ -483,8 +450,7 @@ public struct BrowserReply: Codable, Equatable, Sendable {
     BrowserReply(text: "Error: \(message)", isError: true)
   }
 
-  /// The `bridge/call` result. `text` and `isError` are what every walrus tool returns;
-  /// `content` holds MCP content blocks when there is more than text (an image).
+  /// content carries non-text MCP blocks alongside the standard bridge result.
   public var bridgeResult: JSON {
     let text = Self.capped(text)
     var out: [String: JSON] = ["text": .string(text), "isError": .bool(isError)]
@@ -503,8 +469,7 @@ public struct BrowserReply: Codable, Equatable, Sendable {
     return [["type": "text", "text": .string(result["text"]?.string ?? result.pretty)]]
   }
 
-  /// Appended by the page when a snapshot outline hits its size cap. It points at scoping
-  /// because that is the cheap way forward: re-reading the whole page would hit the same cap.
+  /// Suggest a subtree since repeating the full outline hits the same cap.
   public static func snapshotTruncated(lines: Int, scoped: Bool) -> String {
     let hint = scoped
       ? "Pass a narrower 'selector' or 'ref' to browser_snapshot to outline a smaller part"
@@ -512,18 +477,14 @@ public struct BrowserReply: Codable, Equatable, Sendable {
     return "… (snapshot truncated: \(lines) more lines. \(hint), or use browser_evaluate to look further.)"
   }
 
-  /// A server's error page renders like any other ("Error response"), so without the status
-  /// an agent can't tell a 404 from a page that merely says so. Success codes stay quiet.
+  /// Show failure statuses to distinguish HTTP errors from similar page text.
   public static func httpStatusNote(_ status: Int?) -> String? {
     guard let status, status >= 400 else { return nil }
     return "HTTP \(status) (\(HTTPURLResponse.localizedString(forStatusCode: status)))"
   }
 
-  /// `browser_console`'s reply for `lines` (oldest first, already formatted). The newest
-  /// lines are what the agent is usually after, so they are kept and older ones left out when
-  /// all of them don't fit; the plain reply cap would cut the end instead. `shown` is how many
-  /// of the newest lines the reply holds: clearing removes only those, so nothing is deleted
-  /// unseen.
+  /// Keep the newest lines from oldest-first input. Clear only the shown suffix so unseen lines
+  /// survive.
   public static func console(_ lines: [(text: String, isError: Bool)], clearing: Bool, incomplete: Bool = false,
     budget: Int = BrowserLimits.maxReplyChars - 500) -> (reply: BrowserReply, shown: Int)
   {
@@ -572,8 +533,7 @@ public struct BrowserReply: Codable, Equatable, Sendable {
       + (omitted > 0 ? ["(\(omitted) older not shown)"] : []) + lines.reversed()).joined(separator: "\n"))
   }
 
-  /// `browser_scroll`'s first line for a scroll by an amount: how far it went and where it is
-  /// now, so an agent can tell the end of the page from a scroll that did nothing.
+  /// Include displacement and position to distinguish a no-op from reaching the end.
   public static func scrolled(_ what: String, moved: CGPoint, at: CGPoint, end: CGPoint) -> String {
     func axis(_ moved: CGFloat, _ at: CGFloat, _ end: CGFloat, _ forward: String, _ back: String) -> String? {
       guard abs(moved) >= 1 else { return nil }
@@ -601,11 +561,9 @@ public struct BrowserRequest: Codable, Equatable, Sendable {
   public var thread: ThreadInfo
   public var command: BrowserCommand
   public var allowExternal: Bool
-  /// After this the agent has been told the call timed out, so a page that only reaches it
-  /// now (queued behind a long wait) must drop it rather than click or type unasked.
+  /// Drop expired queued actions so they can't click or type after timeout.
   public var deadline: Date?
-  /// How dialogs raised during this call are answered; nil is the default (dismiss). Kept out
-  /// of `command` so hosts and GUIs of different versions still decode each other's requests.
+  /// Keep dialog policy outside command for mixed host and GUI versions. Nil dismisses.
   public var dialog: BrowserDialogPolicy?
 
   public init(
@@ -620,8 +578,7 @@ public struct BrowserRequest: Codable, Equatable, Sendable {
   }
 }
 
-/// Whether the app lets a call open or use a page. An enum rather than an optional message,
-/// so "no objection" can't be confused with "no answer".
+/// Distinguish approval from no answer.
 public enum BrowserAdmission: Equatable, Sendable {
   case allow
   case refuse(String)
@@ -635,9 +592,8 @@ public enum BrowserAdmission: Equatable, Sendable {
     case unknown
   }
 
-  /// Walk `thread`'s ancestry in the app's records (`known`), refusing archived or retired
-  /// links. A thread the app doesn't have yet is `.unknown`, so the caller waits rather than
-  /// opening a pane that a concurrent archive of its parent would miss.
+  /// Refuse archived or retired ancestors. Wait for unknown threads so concurrent parent archival
+  /// can't miss a new pane.
   public static func lineage(
     of thread: ThreadInfo, known: (UUID) -> ThreadInfo?, isRetired: (UUID) -> Bool
   ) -> Lineage {
@@ -657,8 +613,7 @@ public enum BrowserAdmission: Equatable, Sendable {
 @MainActor
 public protocol BrowserDriver: AnyObject {
   func perform(_ request: BrowserRequest) async -> BrowserReply
-  /// Whether it runs the commands of `BrowserCommand.isPageTool`; the session host's relay
-  /// may be in front of an older window that doesn't.
+  /// The host may relay to an older window without page tools.
   var supportsPageTools: Bool { get }
 }
 
@@ -669,15 +624,13 @@ extension BrowserDriver {
 /// One browser tool: what the agent is told, and what the user is told it can do.
 public struct BrowserTool: Identifiable, Sendable {
   public let name: String
-  /// A few plain words for Settings. It isn't sent to agents, whose clients may show a tool's
-  /// title in place of the name Walrus recognizes its own tools by.
+  /// Settings only. Agent clients may substitute titles for the names Walrus recognizes.
   public let summary: String
   public let definition: JSON
 
   public var id: String { name }
 }
 
-/// Tool names and the MCP schemas `walrus-mcp` lists.
 public enum BrowserTools {
   public static let navigate = "browser_navigate"
   public static let snapshot = "browser_snapshot"
@@ -695,21 +648,18 @@ public enum BrowserTools {
   public static let resize = "browser_resize"
   public static let network = "browser_network"
 
-  public static let names = [
-    navigate, snapshot, screenshot, click, hover, type, pressKey, scroll, waitFor, resize, evaluate, console, network, close,
-  ]
+  public static let names = all.map(\.name)
 
   /// The tools behind `BrowserCommand.isPageTool`, which an older host or window doesn't have.
   public static let pageTools: Set<String> = [scroll, resize, network]
 
   public static func isBrowserTool(_ name: String) -> Bool { names.contains(name) }
 
-  /// Whether `walrus-mcp` may resend a call after a dropped connection: read-only calls only.
-  /// Reading the console with `clear` is not read-only, and an element screenshot scrolls.
+  /// Retry only reads after disconnect. Clearing logs and scrolling for element captures change
+  /// state.
   public static func isRetrySafe(_ name: String, arguments: JSON) -> Bool {
     switch name {
-    // A ref names an element of the snapshot it came from, and the first attempt may already
-    // have replaced the refs, so only a ref-free snapshot can safely be sent twice.
+    // A retry can safely snapshot only without refs since the first attempt may have replaced them.
     case snapshot: return arguments["ref"] == nil || arguments["ref"] == .null
     case screenshot:
       return [arguments["ref"], arguments["selector"]].allSatisfy { $0 == nil || $0 == .null }
@@ -734,8 +684,7 @@ public enum BrowserTools {
     ],
   ]
 
-  /// Dialogs are answered at once (nobody can click them), so the agent chooses up front.
-  /// See `BrowserDialogPolicy` for why dismissing is the default.
+  /// Choose up front because dialogs require immediate answers.
   private static let dialogProperties: [String: JSON] = [
     "dialog": [
       "type": "string", "enum": ["accept", "dismiss"],
@@ -762,7 +711,6 @@ public enum BrowserTools {
       definition: ["name": .string(name), "description": .string(description), "inputSchema": .object(schema)])
   }
 
-  /// Every tool as `walrus-mcp` lists it.
   public static var definitions: [JSON] { all.map(\.definition) }
 
   public static var all: [BrowserTool] {

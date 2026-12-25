@@ -11,8 +11,8 @@ extension SkillFiles.Entry {
 extension SkillFiles {
   var manifest: [String: String] { entries.mapValues(\.digest) }
 
-  /// Only read files we placed. A script can create arbitrary amounts of output
-  /// beside them, so neither a review limit nor its output should freeze a copy.
+  /// Only read files we placed: a script can create arbitrary output beside them, which must not
+  /// freeze a copy.
   static func placed(in folder: SkillFolder, stamp: SkillStamp) throws -> Self {
     guard let manifest = stamp.files else { return try scan(folder) }
     var files = Self()
@@ -34,8 +34,8 @@ extension SkillFiles {
     return files
   }
 
-  /// Hard links on the same disk let a running script finish writing to an
-  /// already-open output file. Never follow a link or overwrite new skill files.
+  /// Hard links on the same disk let a running script finish writing to an open output file. Never
+  /// follow a link or overwrite new skill files.
   static func carry(from source: SkillFolder, to target: SkillFolder, placed: [String: String],
     prefix: String = "") throws
   {
@@ -45,7 +45,7 @@ extension SkillFiles {
       if info.st_mode & S_IFMT == S_IFDIR {
         if let existing = try target.info(name), existing.st_mode & S_IFMT != S_IFDIR { continue }
         if placed[path] != nil, try target.info(name) == nil {
-          // Skip an obsolete directory if it has no generated content.
+          // An obsolete directory without generated content.
           let child = try SkillFolder(name, in: source.fd)
           if try !hasExtras(child, placed: placed, prefix: path + "/") { continue }
         }
@@ -53,8 +53,8 @@ extension SkillFiles {
         try carry(from: SkillFolder(name, in: source.fd), to: destination, placed: placed, prefix: path + "/")
       } else if placed[path] == nil {
         guard linkat(source.fd, name, target.fd, name, 0) == 0 else {
-          // A new library file wins at this path. Its predecessor remains
-          // available in the retired copy, outside agent discovery.
+          // A new library file wins. Its predecessor stays in the retired copy, outside agent
+          // discovery.
           if errno == EEXIST { continue }
           // Saved files can be on another disk than the checkout they return to.
           if errno == EXDEV { try source.copy(name, to: target); continue }
@@ -79,14 +79,14 @@ struct RetiredSkill: Codable, Equatable {
   var id: UUID
   var stamp: SkillStamp
   var date: Date? = Date()
-  /// Bytes on disk that no newer copy shares. Measured once, when it was replaced.
+  /// Bytes on disk that no newer copy shares, measured once.
   var size: Int?
   var name: String { "walrus-skill-" + id.uuidString }
   var path: String { parent + "/" + name }
 
-  /// How many of the newest copies to leave for scripts that still run in them. Quick saves
-  /// replace a copy every few seconds, so two weren't enough. The limits are what two of the
-  /// largest skills take, for the disk as well as for the manifests in the settings file.
+  /// How many of the newest copies to leave for scripts still running in them. Quick saves replace
+  /// a copy every few seconds, so two aren't enough. The limits are what two of the largest skills
+  /// take, on disk and in the settings file's manifests.
   static func keeping(_ retired: inout [RetiredSkill]) -> Int {
     var count = 0, bytes = 0, files = 0
     for i in retired.indices.reversed() {
@@ -112,8 +112,8 @@ struct RetiredSkill: Codable, Equatable {
     return (try? walk(SkillFolder(path), 0)) ?? SkillFiles.maxSize
   }
 
-  /// A second pass after interruption sees just a subset. Only unlink a
-  /// matching placed file or a redundant hard link to a carried output.
+  /// After an interruption a second pass sees just a subset. Only unlink a matching placed file or
+  /// a redundant hard link to a carried output.
   func clean(live: SkillFolder?) throws -> Bool {
     if access(parent, F_OK) != 0 && errno == ENOENT { return true }
     let base = try SkillFolder(parent)
@@ -169,8 +169,8 @@ struct SavedSkill: Codable, Equatable {
   let location: String
   let edited: Bool
   var stamp: SkillStamp
-  /// Set while the worktree it came from is removed. Only recreating that one clears it, so
-  /// another chat at the same path never gets these files.
+  /// Set while its worktree is removed. Only recreating that one clears it, so another chat at the
+  /// same path never gets these files.
   var removal: UUID?
   /// The worktree isn't coming back. The files stay in the Skills row.
   var left: Bool?
@@ -182,8 +182,8 @@ struct SavedSkill: Codable, Equatable {
     return folder
   }
 
-  /// What the Skills row says about it. Nil only when the files are gone: a folder that can't be
-  /// confirmed isn't returned to a copy, so it must not drop out of sight either.
+  /// For the Skills row. Nil only when the files are gone: an unconfirmed folder isn't returned to
+  /// a copy, so it must stay in sight.
   func status() -> (message: String, folder: SkillFolder?)? {
     if let folder = try? folder() { return (edited ? "Saved edited copy" : "Saved files from this skill", folder) }
     if access(location, F_OK) == 0 {
@@ -196,8 +196,8 @@ struct SavedSkill: Codable, Equatable {
     return nil
   }
 
-  /// A carried file now has the very same inode in the live copy.
-  /// Remove only those duplicate links. Collisions stay in Saved Files.
+  /// A carried file has the same inode in the live copy. Remove only those duplicate links;
+  /// collisions stay in Saved Files.
   func restored(to live: SkillFolder?) throws -> Bool {
     let id = String((location as NSString).lastPathComponent.dropFirst("walrus-skill-".count))
     guard !edited, let uuid = UUID(uuidString: id) else { return false }
@@ -207,8 +207,8 @@ struct SavedSkill: Codable, Equatable {
 }
 
 extension SkillFiles {
-  /// Keep additions such as references and helper scripts, but don't turn
-  /// generated output into instructions for every selected project.
+  /// Keeps additions such as references and helper scripts, but generated output must not become
+  /// instructions for every selected project.
   static func edited(_ folder: SkillFolder, placed: [String: String]?) throws -> Self {
     try scan(folder, importing: true, excluding: { path in
       placed?[path] == nil && ["__pycache__", "output", ".DS_Store"].contains((path as NSString).lastPathComponent)

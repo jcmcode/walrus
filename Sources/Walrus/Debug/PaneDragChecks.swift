@@ -42,6 +42,23 @@ enum PaneDragChecks {
     ) {}
     var springLoadingHighlight: NSSpringLoadingHighlight { .none }
     func resetSpringLoading() {}
+
+    /// Moves the drag onto `view` and returns what it offers to do, leaving again if nothing.
+    @MainActor func offer(to view: NSView) -> NSDragOperation {
+      _ = view.draggingEntered(self)
+      Snapshots.spin(0.05)
+      let operation = view.draggingUpdated(self)
+      if operation.isEmpty { view.draggingExited(self) }
+      return operation
+    }
+
+    /// The drop `view` offered to take, through to the drag's end; false if it didn't take it.
+    @MainActor func drop(on view: NSView) -> Bool {
+      let done = view.prepareForDragOperation(self) && view.performDragOperation(self)
+      view.concludeDragOperation(self)
+      view.draggingEnded(self)
+      return done
+    }
   }
 
   /// The view AppKit sends a drag over `point` (window coordinates) to: the frontmost view
@@ -67,8 +84,7 @@ enum PaneDragChecks {
   }
 
   static func run(_ r: Snapshots.Renderer) {
-    var failures: [String] = []
-    func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
+    let failures = CheckFailures(), expect = failures.expect
 
     // What a real drag carries: only the session type. Anything text- or file-like would be
     // taken by the composer or a terminal (AppKit views registered for those) before the pane.
@@ -86,12 +102,8 @@ enum PaneDragChecks {
       t.updated = Date().addingTimeInterval(TimeInterval(-60 * i))
       return t
     }
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-drag-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let m = Snapshots.scratchModel(in: tmp)
-    m.projects = [project]
-    m.threads = threads
-    m.selection = threads[0].id
+    let m = Snapshots.scratchModel("drag")
+    m.stage([project], threads)
     for t in threads { _ = m.session(for: t) }
     let a = threads[0].id, b = threads[1].id, c = threads[2].id, d = threads[3].id, e = threads[4].id
     let f = threads[5].id
@@ -112,8 +124,7 @@ enum PaneDragChecks {
     let scratch = ScratchStore.shared
     let scratchBefore = Set(scratch.entries.map(\.id))
     defer {
-      window.contentView = nil
-      window.close()
+      window.discard()
       for entry in scratch.entries where !scratchBefore.contains(entry.id) { scratch.remove(entry.id) }
     }
     Snapshots.spin(0.4)
@@ -125,6 +136,14 @@ enum PaneDragChecks {
     let pasteboard = NSPasteboard(name: .init("walrus-drag-check-\(UUID().uuidString)"))
     defer { pasteboard.releaseGlobally() }
     let types = [NSPasteboard.PasteboardType(UTType.walrusSession.identifier)]
+
+    /// Puts a drag of chat `id` on the pasteboard, as its source does when it starts.
+    func carry(_ id: UUID) {
+      pasteboard.clearContents()
+      pasteboard.declareTypes(types, owner: nil)
+      pasteboard.setData(try! JSONEncoder().encode(SessionDrag(id: id)), forType: types[0])
+      SessionDrag.source = id
+    }
 
     /// Where pane `id` is in the workspace, as `WorkspaceView` lays it out.
     func frame(of id: UUID) -> CGRect {
@@ -139,33 +158,23 @@ enum PaneDragChecks {
     func drop(_ id: UUID, over pane: UUID, at point: CGPoint, _ what: String, refused: Bool = false) -> Bool {
       let paneFrame = frame(of: pane)
       let inRoot = CGPoint(x: sidebarWidth + paneFrame.minX + point.x, y: paneFrame.minY + point.y)
-      pasteboard.clearContents()
-      pasteboard.declareTypes(types, owner: nil)
-      pasteboard.setData(try! JSONEncoder().encode(SessionDrag(id: id)), forType: types[0])
-      SessionDrag.source = id
+      carry(id)
       defer { SessionDrag.source = nil }
       let inWindow = NSPoint(x: inRoot.x, y: size.height - inRoot.y)
       guard let target = destination(at: inWindow, in: window, types: types) else {
-        failures.append("\(what): nothing under the pointer takes a session drag")
+        expect(false, "\(what): nothing under the pointer takes a session drag")
         return false
       }
       let info = FakeDrag(window: window, location: inWindow, pasteboard: pasteboard, source: host)
-      _ = target.draggingEntered(info)
-      Snapshots.spin(0.05)
-      let operation = target.draggingUpdated(info)
-      Snapshots.spin(0.05)
-      guard !operation.isEmpty else {
-        target.draggingExited(info)
-        if !refused { failures.append("\(what): \(type(of: target)) refused the drag") }
+      guard !info.offer(to: target).isEmpty else {
+        expect(refused, "\(what): \(type(of: target)) refused the drag")
         return false
       }
-      if refused { failures.append("\(what): offered as a drop target") }
-      let performed = target.prepareForDragOperation(info) && target.performDragOperation(info)
-      target.concludeDragOperation(info)
-      target.draggingEnded(info)
+      expect(!refused, "\(what): offered as a drop target")
+      let performed = info.drop(on: target)
       Snapshots.spin(0.3)
       host.layoutSubtreeIfNeeded()
-      if !performed { failures.append("\(what): \(type(of: target)) did not take the drop") }
+      expect(performed, "\(what): \(type(of: target)) did not take the drop")
       return performed
     }
     func panes() -> [UUID] { m.workspace.threadIDs }
@@ -181,10 +190,7 @@ enum PaneDragChecks {
         NSPoint(x: sidebarWidth + pane.minX + x, y: size.height - (pane.minY + y))
       }
       let body = point(pane.width * 0.15, 300), header = point(pane.width / 2, 12)  // inside the 29 pt header
-      pasteboard.clearContents()
-      pasteboard.declareTypes(types, owner: nil)
-      pasteboard.setData(try! JSONEncoder().encode(SessionDrag(id: c)), forType: types[0])
-      SessionDrag.source = c
+      carry(c)
       if let inner = destination(at: body, in: window, types: types),
          let outer = destination(at: header, in: window, types: types), inner !== outer {
         let inBody = FakeDrag(window: window, location: body, pasteboard: pasteboard, source: host)
@@ -210,7 +216,7 @@ enum PaneDragChecks {
         outer.draggingExited(onHeader)
         expect(shown() == nil, "leaving the header kept \(String(describing: shown()))")
       } else {
-        failures.append("the chat body and the pane header aren't separate drop destinations")
+        expect(false, "the chat body and the pane header aren't separate drop destinations")
       }
       PaneDropTarget.lastUsed?.preview?.clear()
       SessionDrag.source = nil
@@ -232,7 +238,7 @@ enum PaneDragChecks {
     if case .split(_, .vertical, _, let top, .pane(d)) = m.workspace.root {
       expect(top.threadIDs == [a, c, b], "the row below left \(top.threadIDs.map(name)) above it")
     } else {
-      failures.append("dropping on the bottom strip gave \(describe(m.workspace.root)), not a full-width row")
+      expect(false, "dropping on the bottom strip gave \(describe(m.workspace.root)), not a full-width row")
     }
 
     // 4. A shown pane dragged to the far right becomes a full-height column there.
@@ -241,7 +247,7 @@ enum PaneDragChecks {
     if case .split(_, .horizontal, _, let rest, .pane(a)) = m.workspace.root {
       expect(Set(rest.threadIDs) == [b, c, d], "the column right left \(rest.threadIDs.map(name)) beside it")
     } else {
-      failures.append("dropping on the right strip gave \(describe(m.workspace.root)), not a full-height column")
+      expect(false, "dropping on the right strip gave \(describe(m.workspace.root)), not a full-height column")
     }
 
     // 4b. A pane's own outer strip: refused where it already runs that whole side (the drop
@@ -255,7 +261,7 @@ enum PaneDragChecks {
     if case .split(_, .vertical, _, let rest, .pane(d)) = m.workspace.root {
       expect(Set(rest.threadIDs) == [a, b, c], "the row below left \(rest.threadIDs.map(name)) above it")
     } else {
-      failures.append("a pane dropped on its own bottom strip gave \(describe(m.workspace.root)), not a full-width row")
+      expect(false, "a pane dropped on its own bottom strip gave \(describe(m.workspace.root)), not a full-width row")
     }
 
     // 5. Over a terminal beside a chat a session splits the terminal's pane. Snapshot runs
@@ -270,7 +276,7 @@ enum PaneDragChecks {
       drop(e, over: terminal, at: CGPoint(x: t.width / 2, y: t.height * 0.75), "sidebar thread onto a terminal's lower half")
       expect(panes().contains(e), "a drop on a terminal's lower half didn't split it")
     } else {
-      failures.append("no terminal pane opened beside the chat")
+      expect(false, "no terminal pane opened beside the chat")
     }
 
     // 6. Over a browser page a session splits the browser's pane, both inside the page and on
@@ -295,7 +301,7 @@ enum PaneDragChecks {
       if let i = order.firstIndex(of: page.id), i > 0 {
         expect(order[i - 1] == f, "a split left of the browser gave \(order.map(name))")
       } else {
-        failures.append("a drop on a browser page's left side gave \(order.map(name))")
+        expect(false, "a drop on a browser page's left side gave \(order.map(name))")
       }
       // The browser docks in the bottom row (beside the fourth chat), so its bottom side is the workspace's.
       let q = frame(of: page.id)
@@ -304,13 +310,13 @@ enum PaneDragChecks {
         if case .split(_, .vertical, _, let top, .pane(a)) = m.workspace.root {
           expect(top.threadIDs.contains(page.id), "the row below left the browser out of the workspace")
         } else {
-          failures.append("dropping on a browser's bottom strip gave \(describe(m.workspace.root)), not a full-width row")
+          expect(false, "dropping on a browser's bottom strip gave \(describe(m.workspace.root)), not a full-width row")
         }
       } else {
-        failures.append("the browser pane isn't on the workspace's bottom side (\(q))")
+        expect(false, "the browser pane isn't on the workspace's bottom side (\(q))")
       }
     } else {
-      failures.append("no browser pane docked beside the fourth chat")
+      expect(false, "no browser pane docked beside the fourth chat")
     }
 
     func name(_ id: UUID) -> String { threads.first { $0.id == id }?.title ?? "pane" }
@@ -323,11 +329,7 @@ enum PaneDragChecks {
       }
     }
 
-    if failures.isEmpty {
-      print("pane drag: ok")
-    } else {
-      for f in failures { print("FAIL pane drag: \(f)") }
-    }
+    failures.report("pane drag", records: false)
   }
 
   /// The workspace as `RootView` mounts it: its root read from the model so drops re-render it.

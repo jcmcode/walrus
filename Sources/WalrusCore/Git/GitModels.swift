@@ -5,7 +5,7 @@ import Foundation
 public struct GitFileChange: Equatable, Hashable, Sendable, Identifiable {
   public enum Area: String, Sendable { case staged, unstaged, untracked }
   public var path: String
-  /// Original path for renames/copies.
+  /// For renames/copies.
   public var origPath: String?
   /// A rename acts on both paths. A copy leaves its independently editable source alone.
   public var renamedFrom: String? { status == "R" ? origPath : nil }
@@ -30,7 +30,7 @@ public struct GitStatus: Equatable, Sendable {
   public var ahead = 0
   public var behind = 0
   public var files: [GitFileChange] = []
-  /// Number of distinct dirty paths.
+  /// Distinct paths.
   public var dirtyCount: Int { Set(files.lazy.map(\.path)).count }
   public init() {}
   public var displayBranch: String { branch ?? (head.map { "(\($0))" } ?? "HEAD") }
@@ -43,8 +43,8 @@ public struct GitWorktree: Equatable, Sendable {
   public var isBare = false
   public var isDetached = false
   public var isLocked = false
-  /// A lost journal must never turn Walrus's own lock into an invitation
-  /// to unlock and prune. The reason is a warning only, never proof of identity.
+  /// A lost journal must never turn Walrus's own lock into an invitation to unlock and prune. The
+  /// reason is a warning only, never proof of identity.
   var removalID: UUID?
   package var removalInProgress: Bool { removalID != nil || Git.removalPending(path) }
   public var isPrunable = false
@@ -76,7 +76,7 @@ public struct ParsedDiff: Equatable, Sendable {
   public var isBinary = false
   public var added = 0
   public var removed = 0
-  /// Flat rows for rendering (hunk headers included).
+  /// Hunk headers included.
   public var rows: [DiffLine] {
     hunks.flatMap { [DiffLine(kind: .hunk, text: $0.header)] + $0.lines }
   }
@@ -86,12 +86,12 @@ public struct ParsedDiff: Equatable, Sendable {
 // MARK: - Parsers (pure)
 
 extension Git {
-  /// Parse `git status --porcelain=v2 --branch -z` output.
+  /// Of `git status --porcelain=v2 --branch -z`.
   public static func parseStatus(_ out: String) -> GitStatus {
     var st = GitStatus()
     var records = out.split(separator: "\0").makeIterator()
     while let e = records.next() {
-      // Git's ASCII field separator can share a Swift Character with a leading combining mark.
+      // Git's ASCII separator can share a Swift Character with a leading combining mark.
       let fields = e.unicodeScalars
       if e.hasPrefix("# branch.head ") {
         let b = String(e.dropFirst("# branch.head ".count))
@@ -137,7 +137,7 @@ extension Git {
     }
   }
 
-  /// Parse a unified diff (hunks of multiple files are concatenated).
+  /// Hunks of multiple files are concatenated.
   public static func parseDiff(_ text: String) -> ParsedDiff {
     var d = ParsedDiff()
     var lines = text.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }
@@ -148,7 +148,7 @@ extension Git {
       if l.hasPrefix("@@") {
         if let c = cur { d.hunks.append(c) }
         (o, n) = hunkStart(l)
-        // Use the same fallback as an unreadable start, keeping the hunk index intact.
+        // The fallback for an unreadable start keeps the hunk index intact.
         if o > Int.max - lines.count { o = 1 }
         if n > Int.max - lines.count { n = 1 }
         cur = DiffHunk(header: String(l), lines: [])
@@ -188,7 +188,7 @@ extension Git {
     return (o, n)
   }
 
-  /// Accept the NUL-delimited listing as well as older callers' line-delimited output.
+  /// NUL-delimited or line-delimited.
   public static func parseWorktrees(_ out: String) -> [GitWorktree] {
     var res: [GitWorktree] = []
     var cur: GitWorktree?
@@ -221,13 +221,13 @@ extension Git {
     return res
   }
 
-  /// Parse `git diff --numstat -z` into path -> (added, removed). Binary files give (0, 0).
+  /// `git diff --numstat -z` as path -> [added, removed]. Binary files give [0, 0].
   public static func parseNumstat(_ out: String) -> [String: [Int]] {
     parseRawNumstatZ(out, includesRaw: false).stats
   }
 
-  /// A rename has an empty third field followed by two NUL-separated paths. The graph
-  /// distinguishes a binary file from zero changes, so leave the counts as text here.
+  /// A rename has an empty third field followed by two NUL-separated paths. Counts stay text: the
+  /// graph distinguishes a binary file from zero changes.
   static func numstatRow(_ token: Substring, rest: inout ArraySlice<Substring>)
     -> (path: String, added: Substring, removed: Substring)?
   {
@@ -245,36 +245,36 @@ extension Git {
 // MARK: - Commands
 
 extension Git {
-  /// Paths here come from Git's own output, so pass them literally. A file named
-  /// `*.txt` or `:(top)` must not be read as a pathspec pattern.
+  /// Paths come from Git's own output, so pass them literally: a file named `*.txt` or `:(top)`
+  /// must not be read as a pattern.
   static func git(_ cwd: String, _ args: [String], timeout: TimeInterval = 30) -> Shell.Result {
     Shell.run(["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", cwd] + args, timeout: timeout)
   }
 
-  private static func result(_ r: Shell.Result) -> Result<Void, GitError> {
+  static func result(_ r: Shell.Result) -> Result<Void, GitError> {
     r.ok ? .success(()) : .failure(GitError(r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)))
   }
 
-  /// Repo top-level directory, or nil when `cwd` isn't in a git work tree.
+  /// Nil when `cwd` isn't in a git work tree.
   public static func topLevel(_ cwd: String) -> String? {
     // An inherited GIT_DIR or GIT_WORK_TREE would name another repository's top.
     let r = Shell.runBytes(
       ["git", "--literal-pathspecs", "-c", "core.quotepath=off", "-C", cwd, "rev-parse", "--show-toplevel"],
       env: Shell.gitEnvironment()
     ).result
-    // rev-parse appends one LF, even when the directory name itself ends in whitespace.
+    // rev-parse appends one LF, even when the directory name ends in whitespace.
     guard r.ok, r.stdout.utf8.last == 10 else { return nil }
     return String(decoding: r.stdout.utf8.dropLast(), as: UTF8.self)
   }
 
   public static func isRepo(_ cwd: String) -> Bool { topLevel(cwd) != nil }
 
-  /// Short branch name, or nil when detached / not a repo.
+  /// Nil when detached / not a repo.
   public static func currentBranch(_ cwd: String) -> String? {
     output(git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]))
   }
 
-  /// Summary polling can use Git's directory rollups. Per-file actions need individual paths.
+  /// Polling can use Git's directory rollups; per-file actions need individual paths.
   public static func statusRaw(_ cwd: String, expandUntracked: Bool = false) -> String? {
     let flags = ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z"]
     let r = git(cwd, flags + (expandUntracked ? ["--untracked-files=all"] : []))
@@ -285,10 +285,9 @@ extension Git {
     statusRaw(cwd, expandUntracked: true).map(parseStatus)
   }
 
-  /// Staged, unstaged and untracked changes.
   public static func changedFiles(_ cwd: String) -> [GitFileChange] { status(cwd)?.files ?? [] }
 
-  /// +/- counts for tracked changes in one area, path -> [added, removed].
+  /// Tracked changes in one area, path -> [added, removed].
   public static func numstat(_ cwd: String, staged: Bool) -> [String: [Int]] {
     guard let root = topLevel(cwd) else { return [:] }
     return numstat(atRoot: root, staged: staged)
@@ -299,26 +298,23 @@ extension Git {
     return r.ok ? parseNumstat(r.stdout) : [:]
   }
 
-  /// The same patch text whatever the user's config says: `diff.noprefix`, mnemonic prefixes
-  /// and external diff drivers would otherwise change what the parser and the hunk buttons see.
-  /// The context is pinned too. With `diff.context=0` a hunk has no lines around it, and
-  /// `git apply` reads a hunk with no trailing context as anchored to the end of the file:
-  /// an insertion in the middle would be staged at the end, and a discard could remove the
-  /// last matching line instead of the one on show. `diff.interHunkContext` merges hunks
-  /// the user sees as one.
+  /// Pins the patch text whatever the user's config says: `diff.noprefix`, mnemonic prefixes and
+  /// external drivers would change what the parser and hunk buttons see. With `diff.context=0`,
+  /// `git apply` anchors a hunk without trailing context to the end of the file: an insertion would
+  /// be staged there, and a discard could remove the wrong matching line. `diff.interHunkContext`
+  /// merges hunks the user sees as one.
   package static let patchShapeFlags = [
     "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3", "--inter-hunk-context=0",
   ]
 
-  /// Unified diff text for a change. Untracked files are shown as all-added.
+  /// Untracked files are shown as all-added.
   public static func fileDiff(_ cwd: String, change: GitFileChange) -> String {
     fileDiffChecked(cwd, change: change).text
   }
 
-  /// `fileDiff`, plus whether the text holds exactly the bytes Git printed. It doesn't for a
-  /// file that isn't UTF-8: the text then has U+FFFD where the file has other bytes, and a
-  /// patch cut from it would write those into the file. The bytes decide, not the presence
-  /// of U+FFFD, which a valid file (a Unicode test fixture) can contain.
+  /// `exact`: the text holds exactly the bytes Git printed. Otherwise it has U+FFFD where the file
+  /// has other bytes, and a patch cut from it would write those into the file. The bytes decide,
+  /// not the presence of U+FFFD, which a valid file can contain.
   package static func fileDiffChecked(_ cwd: String, change: GitFileChange) -> (text: String, exact: Bool) {
     guard let root = topLevel(cwd) else { return ("", true) }
     if change.area == .untracked {
@@ -328,7 +324,8 @@ extension Git {
       ["-c", "diff.suppressBlankEmpty=false", "diff"] + patchShapeFlags + (change.area == .staged ? ["--cached"] : [])
     let paths: [String]
     if change.status == "C", let source = change.origPath {
-      // Git needs the source to recognize a copy, but its own staged edit belongs to a separate row.
+      // Git needs the source to recognize a copy, but its own staged edit belongs to a separate
+      // row.
       paths = ["-C", "--diff-filter=C", "--", source, change.path]
     } else {
       paths = ["-M", "--"] + changePaths(change.path, renamedFrom: change.renamedFrom)
@@ -338,14 +335,14 @@ extension Git {
     return (r.result.stdout, Git.exactText(r.stdout) != nil)
   }
 
-  /// `bytes` as text when they are valid UTF-8 and the text encodes back to the same bytes.
+  /// Only when the text encodes back to the same bytes.
   static func exactText(_ bytes: Data) -> String? {
     guard let text = String(data: bytes, encoding: .utf8), Data(text.utf8) == bytes else { return nil }
     return text
   }
 
-  /// In a no-index diff a lone "-" means stdin, even after the option terminator.
-  /// `--no-ext-diff`: a `diff.external` tool (some open a window) would print its own format.
+  /// In a no-index diff a lone "-" means stdin, even after `--`. `--no-ext-diff`: a `diff.external`
+  /// tool would print its own format or open a window.
   static func untrackedDiff(_ root: String, path: String) -> String {
     git(root, ["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", path == "-" ? "./-" : path]).stdout
   }
@@ -364,10 +361,9 @@ extension Git {
     return result(git(root, ["add", "-A", "--"] + changePaths(path, renamedFrom: renamedFrom)))
   }
 
-  /// Everything except the skill copies Walrus placed. A branch switched to elsewhere can show
-  /// those to Git before a refresh takes them back. The result names what was left out without
-  /// being sure, or although someone's work can be in it, and what was included but may be a copy
-  /// Walrus lost track of. Nil when there is nothing to say.
+  /// Everything except the skill copies Walrus placed, which can show up after a branch switched
+  /// elsewhere. The result names what was left out uncertainly or may hold someone's work, and what
+  /// was included but may be a lost Walrus copy. Nil when there is nothing to say.
   public static func stageAll(_ cwd: String) -> Result<String?, GitError> {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
     let found: SkillStore.Claims, changed: [String]
@@ -378,16 +374,17 @@ extension Git {
     let left = found.ours + found.leftovers + found.unclear
     let added = g(root, ["add", "-A", "--", "."] + left.map { ":(top,exclude,literal)" + $0 })
     guard added.ok else { return result(added).map { nil } }
-    /// Every skill by name. A link to one is said with it.
+    /// A link to a skill is listed with it.
     func list(_ paths: [String]) -> String {
       func link(_ path: String) -> Bool { (try? FileManager.default.destinationOfSymbolicLink(atPath: root + "/" + path)) != nil }
       func partner(_ path: String, _ from: String, _ to: String) -> String? {
         path.contains(from) ? path.replacingOccurrences(of: from, with: to) : nil
       }
       let agents = ".agents/skills/", claude = ".claude/skills/"
+      let included = Set(paths)
       return paths.compactMap { path in
-        if link(path), let skill = partner(path, claude, agents), paths.contains(skill) { return nil }
-        guard let other = partner(path, agents, claude), paths.contains(other), link(other) else { return path }
+        if link(path), let skill = partner(path, claude, agents), included.contains(skill) { return nil }
+        guard let other = partner(path, agents, claude), included.contains(other), link(other) else { return path }
         return path + " and its .claude/skills link"
       }.joined(separator: ", ")
     }
@@ -399,17 +396,13 @@ extension Git {
     return .success(notes.isEmpty ? nil : notes.joined(separator: "\n\n"))
   }
 
-  /// Whose the skill folders and links are that `git add -A` would take in, relative to `root`.
+  /// Of the skill folders and links `git add -A` would take in, relative to `root`.
   private static func skillClaims(_ root: String) throws -> SkillStore.Claims {
     guard let skills = removalSkills else { return SkillStore.Claims() }
-    let listing = g(root, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard",
-      "--", ":(top,icase,glob)**/.agents/**", ":(top,icase,glob)**/.claude/skills/**"])
+    let listing = g(root, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard"] + SkillGit.pathspecs)
     guard listing.ok else { throw fail(listing) }
-    var tracked = [String](), added = [String]()
-    for entry in listing.stdout.split(separator: "\0") {
-      if entry.hasPrefix("? ") { added.append(String(entry.dropFirst(2))) } else { tracked.append(String(entry.dropFirst(2))) }
-    }
-    return try skills.claims(added, tracked: tracked, in: root)
+    let files = SkillGit.listing(listing.stdout)
+    return try skills.claims(files.visible, tracked: files.tracked, in: root)
   }
 
   public static func unstage(_ cwd: String, path: String, origPath: String? = nil)
@@ -434,8 +427,8 @@ extension Git {
     let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return .failure(GitError("commit message is empty")) }
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
-    // Commit hooks (linters, tests) often take longer than `Shell.run`'s 30 seconds; the
-    // default would end the commit midway with only "exit 124" to show for it.
+    // Commit hooks (linters, tests) often outlast `Shell.run`'s 30 seconds, which would end the
+    // commit midway with only "exit 124".
     let r = git(root, ["commit", "-m", trimmed], timeout: 600)
     if r.ok { return .success(r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) }
     if r.status == 124 { return .failure(GitError("git commit timed out (a commit hook may still be running)")) }
@@ -446,9 +439,9 @@ extension Git {
   }
 
   /// Commit what the user was looking at (`reviewed`), staging everything first when nothing was
-  /// staged and they were told so. Agents write while a list is on screen, so it is read again
-  /// here and a checkout that no longer matches is refused: staging all would otherwise take in
-  /// files nobody has seen. The result says what staging everything left out (`stageAll`).
+  /// staged and they were told so. Agents write while a list is on screen, so it is read again and
+  /// a mismatch refused: staging all would take in files nobody has seen. The result says what
+  /// staging left out (`stageAll`).
   public static func commit(
     _ cwd: String, message: String, reviewed: GitStatus, stageAllIfNone: Bool
   ) -> Result<String?, GitError> {
@@ -458,7 +451,7 @@ extension Git {
     }
     let staged = reviewed.files.contains { $0.area == .staged }
     let stagesAll = stageAllIfNone && !staged
-    // Staged files are all a plain commit takes; the rest may change as it likes.
+    // A plain commit takes only staged files; the rest may change.
     guard now.branch == reviewed.branch, files(now, stagedOnly: true) == files(reviewed, stagedOnly: true),
       !stagesAll || files(now, stagedOnly: false) == files(reviewed, stagedOnly: false)
     else {
@@ -489,21 +482,21 @@ extension Git {
     return r.stdout.split(separator: "\n").map(String.init)
   }
 
-  /// Restore tracked paths from the index or ask Git to clean a single untracked path.
-  /// Destructive: callers must have confirmed with the user.
+  /// Restores tracked paths from the index, or cleans a single untracked path. Destructive: callers
+  /// must have confirmed with the user.
   public static func discard(_ cwd: String, path: String, untracked: Bool, renamedFrom: String? = nil)
     -> Result<Void, GitError>
   {
     guard let root = topLevel(cwd) else { return .failure(GitError("not a git repository")) }
     if untracked {
-      // Status paths are relative to the root. A pathspec naming the root would clean the whole tree.
+      // Status paths are root-relative. A pathspec naming the root would clean the whole tree.
       let components = FileTree.components(path)
       guard path.unicodeScalars.first != "/", !path.utf8.contains(0), !components.contains(".."),
         components.contains(where: { $0 != "." })
       else {
         return .failure(GitError("expected a path inside the repository"))
       }
-      // One -f preserves nested checkouts. Git consults the current index and ignore rules.
+      // One -f preserves nested checkouts.
       return result(git(root, ["clean", "-fd", "--", path]))
     }
     return result(git(root, ["restore", "--worktree", "--"] + changePaths(path, renamedFrom: renamedFrom)))
@@ -514,9 +507,9 @@ extension Git {
     return r.ok ? placingMainFolder(parseWorktrees(r.stdout), seenFrom: cwd) : []
   }
 
-  /// Git lists the main checkout by its git dir's place. That is another folder for a
-  /// submodule, or a repository made with `--separate-git-dir`, and only the checkout itself
-  /// knows where it is: seen from a linked worktree the entry stays as Git gave it.
+  /// Git lists the main checkout by its git dir's place, which is another folder for a submodule or
+  /// a `--separate-git-dir` repository. Only the checkout itself knows where it is: seen from a
+  /// linked worktree the entry stays as Git gave it.
   static func placingMainFolder(_ trees: [GitWorktree], seenFrom cwd: String) -> [GitWorktree] {
     guard let main = trees.first, !main.isBare, !FileManager.default.fileExists(atPath: main.path + "/.git") else { return trees }
     let dirs = git(cwd, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]).stdout.split(separator: "\n")
@@ -557,7 +550,7 @@ public struct PullRequest: Equatable, Sendable {
 }
 
 public enum GitHub {
-  /// PR for `branch` via `gh`. Fails soft (nil) when gh is missing, unauthed or offline.
+  /// Fails soft (nil) when gh is missing, unauthed or offline.
   public static func prForBranch(repo: String, branch: String) -> PullRequest? {
     guard Shell.which("gh") != nil else { return nil }
     let r = Shell.run(
@@ -567,7 +560,7 @@ public enum GitHub {
     return parsePRs(r.stdout)
   }
 
-  /// Pick the best PR (open first) from `gh pr list --json` output.
+  /// Open ones first, from `gh pr list --json`.
   public static func parsePRs(_ json: String) -> PullRequest? {
     guard let arr = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [[String: Any]]
     else { return nil }
@@ -595,20 +588,5 @@ public enum GitHub {
       }
     }
     return pending ? .pending : .passing
-  }
-}
-
-// MARK: - Who writes a commit message
-
-extension CommitMessageAI {
-  /// The agents `commands(agent:)` has a command line of their own for. Any other id gets
-  /// its fallback, which runs Claude: for a custom agent that would send the diff to a
-  /// provider the user did not pick, so callers must not ask for one.
-  package static let supportedAgents: Set<String> = ["claude", "codex", "agy", "grok", "cursor"]
-
-  /// The agent whose CLI may write a commit message for a thread running `agent`, or nil when
-  /// the button must not be offered. `available` is the agents that are on and installed.
-  package static func generator(for agent: String, available: [AgentSpec]) -> AgentSpec? {
-    supportedAgents.contains(agent) ? available.first { $0.id == agent } : nil
   }
 }

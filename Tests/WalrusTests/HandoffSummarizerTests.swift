@@ -2,9 +2,7 @@ import Foundation
 import WalrusCore
 
 func handoffSummarizerTests(_ t: T) throws {
-  MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  withFakeAgent(t) { rig in
     @MainActor func run(
       _ prompt: String, flags: [String] = ["--plan"], timeout: Duration = .seconds(10),
       cancel: Bool = false, modeUpdate: JSON? = nil, reply: String? = nil, failure: String? = nil

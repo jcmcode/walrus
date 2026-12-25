@@ -14,9 +14,7 @@ import WalrusCore
     }
 
     // One issue and one pull request already have a chat.
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-github-snap-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let staffed = Snapshots.scratchModel(in: tmp)
+    let staffed = Snapshots.scratchModel("github-snap")
     staffed.projects = [project]
     staffed.threads = [(items[1], "codex"), (items[4], "claude")].map { item, agent in
       var t = ThreadInfo(projectID: project.id, agent: agent, title: item.title, cwd: project.path)

@@ -2,10 +2,8 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// A pull request's CI checks, listed when the user clicks a CI badge. The list is fetched
-/// when this appears (never by the PR poll, which keeps only the roll-up). "Send Failures
-/// to Agent" reads the failed runs' logs and puts a prompt in the thread's composer for the
-/// user to review and send.
+/// A pull request's CI checks, fetched when this appears (the PR poll keeps only the roll-up).
+/// "Send Failures to Agent" puts the failed logs in the thread's composer for the user to send.
 struct PRChecksPopover: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -13,7 +11,7 @@ struct PRChecksPopover: View {
   let repo: String
   let number: Int
   let title: String
-  /// Thread whose composer receives the failures, nil when no thread works on this PR.
+  /// Whose composer receives the failures; nil when no thread works on this PR.
   let thread: UUID?
   /// Sample rows for design snapshots, which must not run `gh`.
   var preview: [PRCheck]?
@@ -60,7 +58,7 @@ struct PRChecksPopover: View {
           .font(Theme.ui(12)).foregroundStyle(Theme.textDim)
           .padding(12).frame(maxWidth: .infinity, alignment: .leading)
       } else {
-        // Fixed-height rows, and a PR rarely has more than a few dozen: an eager stack.
+        // Fixed-height rows, rarely more than a few dozen: an eager stack.
         ScrollView {
           VStack(spacing: 0) {
             ForEach(checks) { row($0) }
@@ -152,8 +150,8 @@ struct PRChecksPopover: View {
     }
   }
 
-  /// One `gh run view --log-failed` per failed run, capped by `CIFailures.maxRuns`. Only
-  /// the end of each log is ever held, and the prompt keeps a byte budget of that.
+  /// One `gh run view --log-failed` per failed run, capped by `CIFailures.maxRuns`. Only the end of
+  /// each log is ever held, and the prompt keeps a byte budget of that.
   private func send() {
     guard let thread, let checks, !failed.isEmpty, !sending, preview == nil else { return }
     let repo = repo

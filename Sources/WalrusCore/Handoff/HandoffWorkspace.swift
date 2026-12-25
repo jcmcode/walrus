@@ -2,29 +2,26 @@ import Foundation
 
 /// Where a handed-off thread starts working.
 ///
-/// Sharing keeps the source folder, dirty files included. A new worktree is a
-/// checkout of that folder's HEAD on a fresh `handoff-` branch. `includeChanges`
-/// also copies tracked and untracked files into that checkout (ignored files stay
-/// behind) without touching the source index. `worktreePath` is only the linked
-/// checkout that contains `cwd`. `rollback` discards a checkout this call created
-/// and leaves an inherited folder alone.
+/// Sharing keeps the source folder, dirty files included. A new worktree checks out that folder's
+/// HEAD on a fresh `handoff-` branch; `includeChanges` also copies its tracked and untracked (not
+/// ignored) files without touching the source index.
 public struct HandoffWorkspace: Sendable {
   public var cwd: String
   public var branch: String?
   public var isWorktree: Bool
-  /// Linked checkout root when `cwd` lives in one, including when `cwd` is a
-  /// subdirectory. Nil for the main checkout or a folder this handoff does not own.
+  /// Linked checkout root containing `cwd`. Nil for the main checkout or a folder this handoff does
+  /// not own.
   public var worktreePath: String?
 
   /// Set only for a worktree this prepare created.
   private var created: Git.NewWorktree?
-  /// Receipt for claiming worktree setup; nil when sharing an existing checkout.
+  /// For claiming worktree setup; nil when sharing an existing checkout.
   package var freshWorktree: FreshWorktrees.Token? { created?.freshToken }
-  /// The source HEAD a new worktree was cut from, for `ThreadInfo.worktreeBaseSHA`.
+  /// The source HEAD, for `ThreadInfo.worktreeBaseSHA`.
   public var worktreeBaseSHA: String? = nil
 
-  /// `file` is what the new thread is about. A new worktree without it is no place to start: it
-  /// may be ignored by Git, or new and left behind. Then nothing is kept and this throws.
+  /// `file` is what the new thread is about. If a new worktree lacks it (ignored by Git, or new and
+  /// left behind), nothing is kept and this throws.
   package static func prepare(
     source: ThreadInfo, newWorktree: Bool, root: String,
     includeChanges: Bool = false, managedCheckouts: [String] = [], file: String? = nil, skills: SkillStore? = nil
@@ -58,14 +55,13 @@ public struct HandoffWorkspace: Sendable {
     }
   }
 
-  /// Drop a worktree this prepare created, using git's pristine-checkout check.
-  /// An inherited folder has nothing to undo.
+  /// Drops a worktree this prepare created, using git's pristine-checkout check. An inherited
+  /// folder has nothing to undo.
   package func rollback(skills: SkillStore? = nil) throws {
     guard let created else { return }
     if case .failure(let error) = Git.discardUnusedWorktree(created, skills: skills) { throw error }
   }
 
-  /// The files already on disk. The branch is the one checked out there.
   private static func share(_ source: ThreadInfo, managedCheckouts: [String]) -> HandoffWorkspace {
     let root = ownedCheckout(source, managedCheckouts: managedCheckouts)
     return HandoffWorkspace(
@@ -73,16 +69,16 @@ public struct HandoffWorkspace: Sendable {
       isWorktree: root != nil, worktreePath: root, created: nil)
   }
 
-  /// Linked root that contains this folder. A recorded path that does not contain
-  /// `cwd`, the main checkout, and a bare subdirectory are not removable owners.
+  /// A recorded path that does not contain `cwd`, the main checkout and a bare subdirectory are not
+  /// removable owners.
   private static func ownedCheckout(_ source: ThreadInfo, managedCheckouts: [String]) -> String? {
     guard source.isWorktree || !managedCheckouts.isEmpty, let root = linkedRoot(source.cwd) else { return nil }
     let canonical = Git.canonicalPath(root)
     if source.isWorktree, let recorded = source.worktreePath {
       return !recorded.isEmpty && Git.canonicalPath(recorded) == canonical ? root : nil
     }
-    // An inherited session can sit in a checkout that another thread owns. Its handoff
-    // becomes a co-owner only if this exact linked root is already Walrus-managed.
+    // An inherited session can sit in another thread's checkout. Its handoff becomes a co-owner
+    // only if this exact linked root is already Walrus-managed.
     return source.isWorktree || managedCheckouts.contains { Git.canonicalPath($0) == canonical } ? root : nil
   }
 
@@ -100,7 +96,7 @@ public struct HandoffWorkspace: Sendable {
     }
   }
 
-  /// Unique ref so a handoff never reuses or replaces an existing branch.
+  /// Unique, so a handoff never reuses or replaces an existing branch.
   private static func handoffBranch() -> String {
     let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
     return "handoff-" + String(id.prefix(12)).lowercased()

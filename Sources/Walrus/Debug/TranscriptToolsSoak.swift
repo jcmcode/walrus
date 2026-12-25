@@ -14,10 +14,7 @@ enum TranscriptToolsSoak {
   static func check(
     scroll: NSScrollView, session: ThreadSession, idleBudget: Double, cpu: (TimeInterval) -> Double
   ) {
-    func fail(_ message: String) -> Never {
-      print("layout-soak: \(message)")
-      exit(1)
-    }
+    func fail(_ message: String) -> Never { Snapshots.die("layout-soak: \(message)") }
     func spin(_ seconds: TimeInterval) { Snapshots.spin(seconds) }
     guard let controller = TranscriptCommands.shared.controller(for: session.thread.id) else {
       fail("the transcript never registered for commands")

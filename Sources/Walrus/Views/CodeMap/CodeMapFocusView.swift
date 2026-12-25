@@ -1,9 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// One function or type: its code in the middle, where it is used from on the left, what it
-/// rests on to the right. Every name leads to the same screen for that one, in the code too, so
-/// a call can be followed as far as it goes.
+/// Symbol detail view: callers on the left, linked source in the middle, callees on the right.
 struct CodeMapFocusView: View {
   let model: CodeMapModel
   let map: CodeMap
@@ -11,7 +9,7 @@ struct CodeMapFocusView: View {
   let focus: CodeMapFocus
   let open: (String, Int) -> Void
 
-  /// The code with its links, worked out once: finding them is too much for every layout.
+  /// Cached highlighted source with symbol links so layout doesn't recompute regexes.
   @State private var linked = AttributedString()
 
   private static let scheme = "walrus-map"
@@ -124,7 +122,6 @@ struct CodeMapFocusView: View {
     }
   }
 
-  /// Underlines every name the map can place and has it lead there.
   private func link() {
     let source = model.shown.source
     let text = source.joined(separator: "\n")
@@ -135,7 +132,7 @@ struct CodeMapFocusView: View {
     for line in source { starts.append(starts.last! + line.utf16.count + 1) }
     let ns = text as NSString
     let quiet = Syntax.tokenize(text, language: Language.detect(path: path)).filter { $0.kind == .comment || $0.kind == .string }
-    /// A name in a comment or string isn't a use of it, unless the string has code in it.
+    /// Skip comments and plain strings, but allow interpolated strings.
     func isQuiet(_ hit: NSRange) -> Bool {
       quiet.contains { token in
         guard NSIntersectionRange(token.range, hit).length > 0 else { return false }
@@ -158,7 +155,7 @@ struct CodeMapFocusView: View {
         for line in link.lines where line >= it.line && line - it.line < source.count {
           let start = starts[line - it.line], end = starts[line - it.line + 1] - 1
           for hit in patterns[name]?.matches(in: text, range: NSRange(location: start, length: end - start)) ?? [] {
-            // `let branch = Git.branch(…)` names a new thing first, and `open(path: x)` a label.
+            // Skip declaration names (`let foo`) and argument labels (`foo:`).
             let before = ns.substring(with: NSRange(location: start, length: hit.range.location - start))
             if let word = before.split(separator: " ").last, before.hasSuffix(" "), naming.contains(String(word)) { continue }
             let next = NSMaxRange(hit.range)
@@ -176,12 +173,11 @@ struct CodeMapFocusView: View {
   }
 }
 
-/// One reason things are connected ("Calls"), and what by.
 private struct CodeMapGroup: View {
   let model: CodeMapModel
   let map: CodeMap
   let group: CodeMapFocus.Group
-  /// The file in focus: names from elsewhere say where they are.
+  /// Focused symbol's file index, used to label external callers/callees.
   let home: Int
   @State private var all = false
 

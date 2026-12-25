@@ -11,7 +11,6 @@ public final class TokenUsageStore {
   }
 
   public private(set) var rows: [TokenUsageRow] = []
-  /// Set during a long import.
   public private(set) var progress: Progress?
   public private(set) var isLoading = false
   /// Whether the logs have been read at all, so an empty page can say why it is empty.
@@ -30,8 +29,8 @@ public final class TokenUsageStore {
 
   public static var defaultURL: URL { Paths.supportDir.appendingPathComponent("token-usage.sqlite") }
 
-  /// Collect in the background, so usage survives the agents deleting their old logs. Starts
-  /// only once the user has opened the page: nobody else pays for the first import.
+  /// Start background imports after first use to preserve expiring logs without taxing unused
+  /// installs.
   public func startUpkeep(after delay: Duration = .seconds(60), every interval: Duration = .seconds(6 * 3600)) {
     guard let url, upkeep == nil else { return }
     upkeep = Task { [weak self] in
@@ -84,7 +83,6 @@ public final class TokenUsageStore {
     }
   }
 
-  /// Fixed contents for snapshots.
   package func seed(_ rows: [TokenUsageRow], progress: Progress? = nil, needZstd: Int = 0, loaded: Bool = true) {
     self.rows = rows
     self.progress = progress

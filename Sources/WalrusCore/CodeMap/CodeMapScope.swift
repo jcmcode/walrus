@@ -15,8 +15,7 @@ package enum CodeMapPlace: Hashable, Sendable {
   package static let root = CodeMapPlace.area("", loose: false)
 }
 
-/// What one screen of the map shows: what is inside a place, how that is connected, and what
-/// outside it uses it (before) or is used by it (after).
+/// before and after are external callers and dependencies respectively.
 package struct CodeMapScope: Sendable {
   package enum Side: Sendable { case inside, before, after }
 
@@ -37,7 +36,6 @@ package struct CodeMapScope: Sendable {
     package var to: Int
     /// The links it stands for. Empty for a type and a member nothing else in the file uses.
     package var links: [Int]
-    /// How many places in the code.
     package var weight: Int
     /// Among the strongest of either end: enough of them to see the shape without the rest.
     package var isMain = false
@@ -120,8 +118,7 @@ extension CodeMap {
     }
   }
 
-  /// Whether to show tests at a place. Somewhere with nothing else, leaving them out would leave
-  /// a blank screen.
+  /// Include tests when hiding them would leave the screen blank.
   func showsTests(_ place: CodeMapPlace, _ asked: Bool) -> Bool {
     asked || files(at: place, tests: true).allSatisfy { files[$0].isTest }
   }
@@ -159,8 +156,7 @@ extension CodeMap {
     }
   }
 
-  /// The parts of the code worth a box each. The top folders alone say little ("Sources",
-  /// "Tests"), so the biggest are opened until there are enough boxes to show a shape.
+  /// Expand the largest folders until the project structure is visible.
   func areas(tests: Bool) -> [Area] { tests ? testAreas : plainAreas }
 
   func findAreas(tests: Bool, enough: Int = 12, most: Int = 20) -> [Area] {
@@ -277,7 +273,6 @@ extension CodeMap {
   /// The functions and types in part of a file, in its order.
   package func symbols(at place: CodeMapPlace, _ outline: CodeMapOutline) -> [Int] { part(at: place, outline)?.symbols ?? [] }
 
-  /// The boxes of a file or a part of one.
   func boxes(in place: CodeMapPlace, _ outline: CodeMapOutline) -> [CodeMapOutline.Content] {
     if let part = part(at: place, outline), let file = files(at: place, tests: true).first { return outline.boxes(in: part, of: file) }
     guard case .file(let path) = place, let file = file(at: path) else { return [] }
@@ -374,8 +369,7 @@ extension CodeMap {
     var pairs: [Pair: (links: [Int], weight: Int)] = [:]
     for (n, link) in links.enumerated() {
       guard let a = itemOf(link.from), let b = itemOf(link.to), a != b, a < inside || b < inside else { continue }
-      // Among a file's own functions the calls are the story. Which of its types each one names
-      // or reads would bury them, and is on that function's own screen.
+      // Reserve type references for function detail so they don't obscure calls.
       if let ownFile, symbols[link.from].file == ownFile, symbols[link.to].file == ownFile, link.role != .calls, link.role != .makes, link.role != .inherits,
         symbols[link.to].kind != .function, items[b].kind != .value
       { continue }
@@ -425,8 +419,8 @@ extension CodeMap {
       guard let from, let to else { continue }
       scope.edges.append(.init(from: from, to: to, links: value.links, weight: value.weight))
     }
-    // Enough lines to see the shape: the strongest each way of every box inside. A file shows
-    // all of its own calls, unless there are too many to follow, and leaves what is outside for when a box is chosen.
+    // Show the strongest links each way. Prefer all internal calls where legible and defer external
+    // links until selection.
     var out: [Int: [Int]] = [:], back: [Int: [Int]] = [:]
     for (n, edge) in scope.edges.enumerated() {
       if ownFile != nil, scope.nodes[edge.from].side != .inside || scope.nodes[edge.to].side != .inside { continue }

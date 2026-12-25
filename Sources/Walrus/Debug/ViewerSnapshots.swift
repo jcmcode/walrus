@@ -52,10 +52,9 @@ enum ViewerSnapshots: SnapshotArea {
     """
 
   static func render(_ r: Snapshots.Renderer) {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-viewer-\(UUID().uuidString)")
+    let dir = Snapshots.tempDirectory("viewer")
     try? FileManager.default.createDirectory(
       at: dir.appendingPathComponent("docs"), withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
     for f in ["beach.html", "docs/plan.md", "docs/style.md"] {
       try? "x".write(to: dir.appendingPathComponent(f), atomically: true, encoding: .utf8)
     }

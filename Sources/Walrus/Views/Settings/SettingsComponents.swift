@@ -1,14 +1,12 @@
 import SwiftUI
 import WalrusCore
 
-/// Where a search result points: the page scrolls to the row and marks it for a moment.
 @MainActor
 @Observable
 final class SettingsNavigator {
-  /// The row to scroll to, cleared by the page once it has.
   var target: SettingID?
   var highlighted: SettingID?
-  /// The docs entry a search result opened. It stays marked until another is opened.
+  /// Stays highlighted until another doc entry is opened.
   var doc: DocEntry?
   @ObservationIgnored private var fade: Task<Void, Never>?
 
@@ -24,8 +22,7 @@ final class SettingsNavigator {
   }
 }
 
-/// A Settings page: a native grouped form in the app's own colors and type. Native, so every
-/// control keeps its keyboard and VoiceOver behavior; themed, so the window belongs to the app.
+/// Native grouped form (for keyboard and VoiceOver behavior) styled in app colors.
 struct SettingsPage<Content: View>: View {
   @Environment(SettingsNavigator.self) private var navigator: SettingsNavigator?
   @ViewBuilder let content: Content
@@ -46,7 +43,6 @@ struct SettingsPage<Content: View>: View {
   }
 }
 
-/// A titled group of rows, with an optional line of explanation under it.
 struct SettingsSection<Content: View>: View {
   let title: String?
   var note: String?
@@ -79,18 +75,26 @@ extension View {
       .tint(Theme.accent)
   }
 
-  /// Marks a row as `id`: search scrolls here and tints it.
   func setting(_ id: SettingID) -> some View { modifier(SettingAnchor(id: id)) }
 
-  /// A text field in the theme's colors, for places where the form's own borderless one would
-  /// not read as editable.
+  /// Outlined text field for rows where the form's borderless field wouldn't read as editable.
   func settingsField() -> some View {
     textFieldStyle(.plain).padding(.horizontal, 7).frame(minHeight: 24).outlined(Theme.raised)
   }
 
-  /// Small explanatory text under a group or beside a control.
   func settingsNote(_ color: Color = Theme.textMuted) -> some View {
     font(Theme.ui(11)).foregroundStyle(color).fixedSize(horizontal: false, vertical: true)
+  }
+
+  /// Explicit placeholder drawn over a `TextField` whose native prompt color is ignored by
+  /// `settingsForm()`. Pass `prompt: Text(verbatim: "")` to the field.
+  func placeholderOverlay(_ text: String, shown: Bool, font: Font) -> some View {
+    overlay(alignment: .leading) {
+      if shown {
+        Text(text).font(font).foregroundStyle(Theme.textMuted)
+          .lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
+      }
+    }
   }
 }
 
@@ -111,7 +115,37 @@ private struct SettingAnchor: ViewModifier {
   }
 }
 
-/// A row's title from the catalog, with an optional line saying what it does.
+@MainActor
+func settingDisclosure(
+  expanded: Bool, toggle: @escaping () -> Void, @ViewBuilder label: () -> some View
+) -> some View {
+  Button(action: toggle) {
+    HStack(spacing: 10) {
+      Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(Theme.textMuted)
+        .rotationEffect(.degrees(expanded ? 90 : 0))
+      label()
+    }
+    .contentShape(Rectangle())
+  }
+  .buttonStyle(.plain)
+  .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+}
+
+@MainActor
+func editorField(
+  _ title: String, width: CGFloat, help: String = "", alignment: VerticalAlignment = .firstTextBaseline,
+  @ViewBuilder control: () -> some View
+) -> some View {
+  HStack(alignment: alignment, spacing: 10) {
+    Text(title).font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+      .frame(width: width, alignment: .leading)
+      .accessibilityHidden(true)
+    control().labelsHidden()
+  }
+  .help(help)
+}
+
 struct SettingLabel: View {
   let title: String
   var detail: String?
@@ -150,7 +184,6 @@ struct SettingToggle: View {
   }
 }
 
-/// A picker labeled from the catalog and marked for search.
 struct SettingPicker<Value: Hashable, Content: View>: View {
   let id: SettingID
   var detail: String?
@@ -169,7 +202,6 @@ struct SettingPicker<Value: Hashable, Content: View>: View {
   }
 }
 
-/// A text setting whose value is code: only the value is monospaced, not its label.
 struct SettingCodeField: View {
   let title: String
   @Binding var text: String
@@ -188,7 +220,6 @@ struct SettingCodeField: View {
   }
 }
 
-/// A point-size slider with its value beside it.
 struct SettingSizeSlider: View {
   let id: SettingID
   @Binding var value: Double

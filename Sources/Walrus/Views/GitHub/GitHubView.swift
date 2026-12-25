@@ -2,8 +2,6 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// A project's open issues and pull requests (from the poller), with an item detail pane and
-/// "Assign to Agent…". Shown in the detail area while `model.githubProject` is set.
 struct GitHubView: View {
   @Environment(AppModel.self) private var model
   let project: Project
@@ -78,8 +76,8 @@ struct GitHubView: View {
     }
   }
 
-  /// ⌘↩ for the detail's Assign button. It can't sit on that button: the detail is rebuilt for
-  /// each item, and SwiftUI kept firing the first one's shortcut, assigning the wrong item.
+  /// ⌘↩ for Assign. Placed here because rebuilding the detail per item causes SwiftUI to fire
+  /// the first item's stale shortcut instead.
   private var assignShortcut: some View {
     Button("") { if let item = selectedItem { model.assign(item, in: project) } }
       .keyboardShortcut(.return, modifiers: .command)
@@ -95,7 +93,6 @@ struct GitHubView: View {
   /// `content` shows the list, not a message in its place (which can still hold old items).
   private var showsList: Bool { hasLoaded && feed?.hasNoGitHubRemote != true }
 
-  /// Select the item the model asked to focus (switching tab, clearing the filter), then clear it.
   private func consumeFocusItem() {
     guard feedOverride == nil, model.githubProject == project.id,
       let id = model.githubFocusItem
@@ -222,22 +219,14 @@ struct GitHubView: View {
     }
   }
 
-  /// The first load failed: say what is wrong and give the command that fixes it.
   private func failure(_ error: String, kind: GitHubError.Kind?) -> some View {
-    let title =
-      switch kind {
-      case .notAuthed: "Sign in to GitHub"
-      case .ghMissing: "GitHub CLI isn't installed"
-      case .offline: "Can't reach GitHub"
-      case .timedOut: "GitHub took too long to answer"
-      default: "Couldn't load from GitHub"
-      }
-    let command: String? =
-      switch kind {
-      case .notAuthed: "gh auth login"
-      case .ghMissing: "brew install gh"
-      default: nil
-      }
+    let (title, command): (String, String?) = switch kind {
+    case .notAuthed: ("Sign in to GitHub", "gh auth login")
+    case .ghMissing: ("GitHub CLI isn't installed", "brew install gh")
+    case .offline: ("Can't reach GitHub", nil)
+    case .timedOut: ("GitHub took too long to answer", nil)
+    default: ("Couldn't load from GitHub", nil)
+    }
     return GitScreenMessage(symbol: "exclamationmark.triangle", title: title, message: error) {
       HStack(spacing: 8) {
         GitScreenButton(title: "Try Again", symbol: "arrow.clockwise") { model.refreshGitHub(project) }
@@ -254,8 +243,7 @@ struct GitHubView: View {
     let sel = selectedItem?.id
     return ScrollViewReader { proxy in
       ScrollView {
-        // Eager: rows vary in height (one- or two-line titles, labels), the shape that keeps a
-        // lazy stack re-laying out at the viewport edge, and a feed holds at most 100 per kind.
+        // Eager: variable-height rows pin LazyVStack at the viewport edge (feed is capped at 100/kind).
         VStack(spacing: 2) {
           ForEach(items) { item in
             GitHubItemRow(
@@ -274,17 +262,11 @@ struct GitHubView: View {
         }
         .padding(8)
         if items.isEmpty {
-          VStack(spacing: 12) {
-            Text("Nothing matches “\(query)”")
-              .font(Theme.ui(13, .medium)).foregroundStyle(Theme.textDim)
-              .multilineTextAlignment(.center)
-            GitScreenButton(title: "Clear Filter") {
-              query = ""
-              listFocused = true
-            }
+          noFilterMatches("Nothing matches “\(query)”") {
+            query = ""
+            listFocused = true
           }
-          .frame(maxWidth: .infinity)
-          .padding(.horizontal, 20).padding(.top, 56)
+          .padding(.top, 56)
         }
       }
       .focusable()
@@ -301,12 +283,10 @@ struct GitHubView: View {
     }
   }
 
-  /// The list scrolls to the new selection by itself (`onChange` of `selectedID`).
   @discardableResult
   private func move(_ d: Int, _ items: [GitHubItem]) -> Bool {
-    guard !items.isEmpty else { return false }
-    let cur = items.firstIndex { $0.id == selectedItem?.id } ?? 0
-    selectedID = items[min(max(cur + d, 0), items.count - 1)].id
+    guard let id = items.steppedID(from: selectedItem?.id, by: d) else { return false }
+    selectedID = id
     return true
   }
 
@@ -408,7 +388,6 @@ struct GitHubItemRow: View {
   }
 }
 
-/// Checks and review in words: two bare glyphs side by side needed a key to read.
 struct GitHubPRStatus: View {
   let item: GitHubItem
 
@@ -491,7 +470,6 @@ struct GitHubItemDetailContent: View {
 
   // MARK: Actions
 
-  /// Putting an agent on it is what the screen is for. Once one is, its chat comes first.
   private func actions(linked: ThreadInfo?) -> some View {
     ChipFlowLayout(spacing: 8, lineSpacing: 8) {
       if let t = linked {
@@ -506,7 +484,7 @@ struct GitHubItemDetailContent: View {
           .help("Edit the title, description, labels and assignees")
       }
       GitScreenButton(title: "Open on GitHub") { GitHubLinks.open(item.url) }
-        .disabled(URL(string: item.url) == nil || item.url.isEmpty)
+        .disabled(URL(string: item.url) == nil)
     }
   }
 
@@ -641,7 +619,7 @@ extension GitHubFeed {
 
 enum GitHubLinks {
   @MainActor static func open(_ url: String) {
-    if let u = URL(string: url), !url.isEmpty { NSWorkspace.shared.open(u) }
+    if let u = URL(string: url) { NSWorkspace.shared.open(u) }
   }
 }
 
@@ -669,7 +647,6 @@ struct GitHubKindIcon: View {
   }
 }
 
-/// "Open issue #42" over a detail title.
 struct GitHubStateLine: View {
   let item: GitHubItem
 
@@ -689,8 +666,7 @@ struct GitHubStateLine: View {
   }
 }
 
-/// A repo label: its color as a dot beside its name. The dot uses the legibility-adjusted
-/// color, so a black label still shows on a dark theme. Grey when the color is unknown.
+/// Repo label with legibility-adjusted dot color so dark labels stay visible on dark themes.
 struct GitHubLabelChip: View {
   let name: String
   let hex: String?
@@ -785,7 +761,6 @@ struct GitHubReviewGlyph: View {
   }
 }
 
-/// "Updated 2m ago" (ticks every 30s). A fetch in flight shows on the refresh button.
 struct UpdatedLabel: View {
   let date: Date?
 
@@ -809,7 +784,6 @@ struct UpdatedLabel: View {
   }
 }
 
-/// Over a list that is still showing what loaded before.
 struct GitHubErrorBanner: View {
   let message: String
   var retry: () -> Void
@@ -817,11 +791,9 @@ struct GitHubErrorBanner: View {
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 8) {
       Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Theme.amber)
-      InlineCodeText(
-        message, baseFont: Theme.ui(12), monoFont: Theme.mono(11.5), baseColor: Theme.textDim, codeColor: Theme.text
-      )
-      .textSelection(.enabled)
-      .fixedSize(horizontal: false, vertical: true)
+      InlineCodeText(raw: message, baseColor: Theme.textDim, codeColor: Theme.text)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 8)
       Button("Try Again", action: retry)
         .buttonStyle(.plain)

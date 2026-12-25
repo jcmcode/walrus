@@ -1,13 +1,12 @@
 import CryptoKit
 import Foundation
 
-// Runs what `GitOperationPlan` described, and takes it back. The plan was confirmed a while
-// ago and agents work in the same repository, so nothing here trusts it: the plan is made again
-// under the checkout's lock, and everything that would lose work is then checked once more.
+// Runs what `GitOperationPlan` described, and takes it back. Agents work in the same repository, so
+// nothing trusts the confirmed plan: it is made again under the checkout's lock, and everything
+// that would lose work is checked once more.
 extension Git {
-  /// `repo` and `root` place a new worktree like New Thread does (the project's folder and
-  /// `config.worktreeRoot`).
-  /// `projects` are the folders open in Walrus: none of them may lose its folder to a checkout.
+  /// `repo` and `root` place a new worktree like New Thread does. `projects` are the folders open
+  /// in Walrus: none may lose its folder to a checkout.
   package static func runOperation(_ plan: GitOperationPlan, repo: String, root: String, projects: [String] = [])
     -> Result<GitOperationResult, GitOperationFailure>
   {
@@ -16,13 +15,12 @@ extension Git {
     })
   }
 
-  /// `runOperation`, planning again through `replan`.
   package static func runOperation(
     _ plan: GitOperationPlan, repo: String, root: String, projects: [String] = [], replan: (GitOperationPlan) -> GitOperationPlan
   ) -> Result<GitOperationResult, GitOperationFailure> {
     do {
-      // The folder whose files change. A removal is about the folder it removes, not the one
-      // it was asked from, and never waits: whatever is running there still needs the folder.
+      // The folder whose files change. A removal locks the folder it removes and never waits:
+      // whatever is running there still needs it.
       var folder = plan.checkout, removing = false
       if case .removeWorktree(let path) = plan.operation { (folder, removing) = (path, true) }
       guard let gitDir = absoluteGitDir(folder) else { throw GitOperationFailure.changed }
@@ -40,14 +38,13 @@ extension Git {
     }
   }
 
-  /// The repository just before running, proven to be the one the plan describes.
+  /// Proven, just before running, to be what the plan describes.
   private struct OperationState {
     let plan: GitOperationPlan
     let shown: Checkouts
     let gitDir: String
-    /// The top of the plan's checkout.
     var top: String { shown.current.path }
-    /// The commit checked out in it, nil before the first commit.
+    /// Nil before the first commit.
     let head: String?
 
     init(_ plan: GitOperationPlan, gitDir: String) throws {
@@ -61,8 +58,8 @@ extension Git {
       head = commitID(plan.checkout, "HEAD")
     }
 
-    /// The commit the plan showed for `ref`. Everything runs from these: a name could move, or
-    /// mean a tag.
+    /// The commit the plan showed for `ref`. Everything runs from these: a name could move, or mean
+    /// a tag.
     func tip(_ ref: String) throws -> String {
       guard let tip = plan.tips[ref] else { throw GitError("Couldn't verify which commit \(ref) was reviewed at.") }
       return tip
@@ -106,7 +103,7 @@ extension Git {
 
   // MARK: Checking out
 
-  /// Runs `perform`, which points this checkout's HEAD at `commit` on `branch` (nil: detached).
+  /// `perform` points this checkout's HEAD at `commit` on `branch` (nil: detached).
   private static func moveHead(
     _ state: OperationState, to commit: String, branch: String?, keeping folders: [String], message: String,
     perform: () throws -> Void
@@ -132,7 +129,7 @@ extension Git {
     return GitOperationResult(message: message, commit: commit, undo: undo)
   }
 
-  /// True when no branch or tag has `commit`, so leaving it would leave it to be deleted.
+  /// No branch or tag has `commit`, so leaving it would let it be deleted.
   private static func onlyHere(_ cwd: String, _ commit: String) -> Bool {
     let refs = g(cwd, ["for-each-ref", "--count=1", "--contains", commit, "refs/heads", "refs/remotes", "refs/tags"], timeout: 120)
     return !refs.ok || refs.stdout.isEmpty
@@ -142,8 +139,8 @@ extension Git {
     "The commits here (\(commit.prefix(7))) belong to no branch and would be lost. Create a branch first to keep them."
   }
 
-  /// `id` as a commit, only when it is a complete ID: a shorter one, a name or the placeholder
-  /// of a commit that doesn't exist yet is refused.
+  /// Only a complete ID: a shorter one, a name or the placeholder of a commit that doesn't exist
+  /// yet is refused.
   private static func fullCommit(_ cwd: String, _ id: String) throws(GitError) -> String {
     guard id.count == 40 || id.count == 64, id.allSatisfy(\.isHexDigit), commitID(cwd, id) == id else {
       throw GitError("Couldn't find the commit \(id.prefix(12)).")
@@ -176,7 +173,7 @@ extension Git {
 
   private static func removeFolder(_ state: OperationState, path: String) throws -> GitOperationResult {
     let target = realPath(path)
-    // `Checkouts` leaves out a bare main repository, so ask for the whole list.
+    // `Checkouts` leaves out a bare main repository.
     let trees = worktrees(state.top)
     guard trees.first.map({ realPath($0.path) }) != target else {
       throw GitError("This is the repository's main folder. It can't be removed.")
@@ -209,7 +206,7 @@ extension Git {
     "This would overwrite files Git doesn't track (\(firstFew(paths))). Move them out of the way first."
   }
 
-  /// What must hold in the folder before its branch is moved. Returns the branch's commit.
+  /// Returns the branch's commit.
   private static func readyToMove(_ state: OperationState, branch: String) throws -> String {
     let old = try state.tip("HEAD")
     guard state.shown.current.branch == branch, state.head == old, commitID(state.top, "refs/heads/" + branch) == old else {
@@ -234,13 +231,13 @@ extension Git {
     }
   }
 
-  /// True while `branch` is checked out at `commit`, nothing is unfinished and no tracked file differs.
+  /// `branch` is checked out at `commit`, nothing is unfinished and no tracked file differs.
   private static func isSettled(_ cwd: String, branch: String, at commit: String) -> Bool {
     checkedOutBranch(cwd) == branch && commitID(cwd, "HEAD") == commit && !operationInProgress(cwd)
       && !hasTrackedChanges(cwd, submodules: false)
   }
 
-  /// `branch` went from `old` to `new`. The undo is left out when it would be refused from the start.
+  /// The undo is left out when it would be refused from the start.
   private static func moved(
     _ state: OperationState, branch: String, old: String, new: String, message: String, undoTitle: String, warning: String?
   ) -> GitOperationResult {
@@ -269,9 +266,9 @@ extension Git {
       }
       try refuseObstacles(state.top, head: old, trees: [incoming + "^{tree}"])
       let note = try UndoNote(state.top, keeping: old)
-      // `branch.<name>.mergeOptions` can hold a strategy or `--squash`, which would make this
-      // something other than a fast-forward. Set in the environment, where a branch name
-      // containing `=` is no problem.
+      // `branch.<name>.mergeOptions` can hold a strategy or `--squash`, which wouldn't be a
+      // fast-forward. Overridden in the environment, where a branch name containing `=` is no
+      // problem.
       let r = operate(
         state.top,
         ["merge", "--ff-only", "--commit", "--no-squash", "--no-autostash", "--no-overwrite-ignore", "--quiet", incoming],
@@ -312,13 +309,13 @@ extension Git {
     guard let new = commitID(state.top, "refs/heads/" + target), commitID(state.top, new + "^1") == old,
       commitID(state.top, new + "^2") == incoming
     else {
-      // It landed, and then something moved the branch on. There is no single step to undo.
+      // It landed, then something moved the branch on: there is no single step to undo.
       return movedOn(target, message: message, warning: warning)
     }
     return done(new, warning: warning)
   }
 
-  /// A merge that landed, after which a hook or an agent committed on top.
+  /// After the merge landed, a hook or an agent committed on top.
   private static func movedOn(_ branch: String, message: String, warning: String? = nil) -> GitOperationResult {
     var result = GitOperationResult(message: message)
     result.warning = warning ?? "\(branch) moved again right after the merge, so there is no undo. Check its history."
@@ -334,8 +331,7 @@ extension Git {
     let merges = try checked(g(state.top, ["rev-list", "--count", "--merges", "\(base)..\(old)"], timeout: 120))
     guard merges == "0" else { throw GitError("\(branch) contains merge commits, which a rebase would flatten.") }
     let trees = try rebasedTrees(state.top, onto: base, tip: old)
-    // Git replaces ignored files without asking, also with one that only some step in
-    // the middle has.
+    // Git replaces ignored files without asking, also with one that only a middle step has.
     try refuseObstacles(state.top, head: old, trees: trees)
 
     let note = try UndoNote(state.top, keeping: old)
@@ -345,13 +341,13 @@ extension Git {
         "--no-update-refs", "--no-fork-point", base],
       env: ["GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true"])
 
-    // Not the exit status: a timeout can hit after the branch moved, during the last hook.
+    // Not the exit status: a timeout can hit during the last hook, after the branch moved.
     if checkedOutBranch(state.top) == branch, !operationInProgress(state.top), let new = commitID(state.top, "HEAD"),
       new != old, contains(state.top, new, ancestor: base)
     {
       let message = "Rebased \(branch) onto \(onto.name). Not pushed."
-      // A commit made between the last check and Git's start was rebased too, and going back
-      // to `old` would drop it.
+      // A commit made just before Git started was rebased too, and going back to `old` would drop
+      // it.
       if let from = commitID(state.top, "refs/heads/\(branch)@{1}"), from != old {
         var result = GitOperationResult(message: message, commit: new)
         result.warning = "\(branch) got a new commit just before the rebase. It was rebased too, so there is no undo."
@@ -364,7 +360,7 @@ extension Git {
       return moved(
         state, branch: branch, old: old, new: new, message: message, undoTitle: "Undo Rebase", warning: warning)
     }
-    // Only this rebase is aborted, never one an agent started a moment before it.
+    // Never one an agent started a moment before.
     if startedRebase(state.gitDir, branch: branch, old: old, onto: base) {
       if let edits = editsSinceStop(state.top, old: old, trees: trees) {
         throw GitError(
@@ -379,8 +375,8 @@ extension Git {
     throw GitError(leftMessage(state.top, branch: branch, old: old, "The rebase stopped", r))
   }
 
-  /// What `git rebase --abort`, which resets every file, would destroy in the stopped rebase:
-  /// "a.txt was edited". Files with conflict markers are the rebase's own.
+  /// What `git rebase --abort`, which resets every file, would destroy: "a.txt was edited". Files
+  /// with conflict markers are the rebase's own.
   private static func editsSinceStop(_ cwd: String, old: String, trees: [String]) -> String? {
     let names = ["diff", "--name-only", "--no-relative", "--no-ext-diff", "--ignore-submodules=all", "-z"]
     let all = g(cwd, names), unmerged = g(cwd, names + ["--diff-filter=U"])
@@ -395,8 +391,8 @@ extension Git {
       guard let staged = stagedTree(cwd) else { return "its files couldn't be checked for edits made" }
       if !trees.contains(staged) { return "something was staged" }
     } else {
-      // Stopped on a conflict, the index holds what merging that one commit gives. Any other
-      // file in it that differs from that was staged by someone else.
+      // On a conflict the index holds what merging that one commit gives; any other difference was
+      // staged by someone else.
       guard let head = commitID(cwd, "HEAD"), let pick = commitID(cwd, "REBASE_HEAD"),
         let parent = commitID(cwd, "REBASE_HEAD^1"),
         case .success(let step) = prospectiveMerge(cwd, onto: head, incoming: pick, mergeBase: parent)
@@ -409,7 +405,7 @@ extension Git {
     return nil
   }
 
-  /// The files after each step of the rebase, starting with `base`'s own. Refuses a conflict.
+  /// After each step, starting with `base`'s own. Refuses a conflict.
   private static func rebasedTrees(_ cwd: String, onto base: String, tip: String) throws -> [String] {
     guard var tree = treeID(cwd, base) else { throw GitError("Couldn't read the commit to rebase onto.") }
     var trees = [tree]
@@ -432,7 +428,7 @@ extension Git {
     output(g(cwd, ["rev-parse", "--verify", "--quiet", commit + "^{tree}"]))
   }
 
-  /// True when the unfinished rebase in `gitDir` is the one of `branch` from `old` onto `onto`.
+  /// The unfinished rebase in `gitDir` is this one.
   private static func startedRebase(_ gitDir: String, branch: String, old: String, onto: String) -> Bool {
     func note(_ name: String) -> String? {
       (try? String(contentsOfFile: gitDir + "/rebase-merge/" + name, encoding: .utf8))?
@@ -441,8 +437,8 @@ extension Git {
     return note("head-name") == "refs/heads/" + branch && note("orig-head") == old && note("onto") == onto
   }
 
-  /// Git with the user's hooks and settings, for a command that changes the checkout. It gets
-  /// longer than `g` allows: a hook can run a whole test suite.
+  /// Runs with the user's hooks and settings, for a command that changes the checkout. Longer than
+  /// `g` allows: a hook can run a whole test suite.
   private static func operate(_ cwd: String, _ args: [String], env extra: [String: String] = [:]) -> Shell.Result {
     Shell.runBytes(
       ["git", "-C", cwd, "-c", "core.quotePath=false"] + args, timeout: 600,
@@ -450,8 +446,7 @@ extension Git {
     ).result
   }
 
-  /// What Git (or a hook) said, without the progress and the advice to run commands that no
-  /// longer apply.
+  /// What Git or a hook said, without the progress and the advice that no longer applies.
   private static func reason(_ r: Shell.Result) -> String {
     if r.status == 124 { return "It took too long." }
     let lines = (r.stderr + "\n" + r.stdout).split(whereSeparator: \.isNewline)
@@ -460,7 +455,7 @@ extension Git {
     return lines.prefix(4).joined(separator: "\n")
   }
 
-  /// For a failure that couldn't be cleaned up: where things are, and where the old commits are.
+  /// For a failure that couldn't be cleaned up: where things and the old commits are.
   private static func leftMessage(_ cwd: String, branch: String, old: String, _ what: String, _ r: Shell.Result) -> String {
     let at = commitID(cwd, "refs/heads/" + branch).map { String($0.prefix(7)) } ?? "an unknown commit"
     return "\(what), and \(shownPath(cwd)) couldn't be put back as it was. \(branch) is at \(at); before this it was at \(old.prefix(7)), which is kept. Run `git status` there. \(reason(r))"
@@ -468,8 +463,8 @@ extension Git {
 
   // MARK: Undo
 
-  /// Keeps the commit an operation leaves behind from being garbage collected while it can
-  /// still be undone. One per checkout, like the undo.
+  /// Keeps the commit an operation leaves behind from being garbage collected while it can be
+  /// undone. One per checkout, like the undo.
   private struct UndoNote {
     let cwd: String
     let ref: String
@@ -482,19 +477,19 @@ extension Git {
       _ = try checked(g(cwd, ["update-ref", ref, commit]))
     }
 
-    /// The operation changed nothing, so the one before it can still be undone.
+    /// The operation changed nothing, so the previous one can still be undone.
     func restore() {
       _ = g(cwd, ["update-ref"] + (previous.map { [ref, $0] } ?? ["-d", ref]))
     }
   }
 
-  /// Named for the folder: worktrees share their refs.
+  /// Per folder: worktrees share their refs.
   package static func undoRef(_ checkout: String) -> String {
     let digest = SHA256.hash(data: Data(checkoutKey(checkout).utf8))
     return "refs/walrus/undo/" + digest.prefix(10).map { String(format: "%02x", $0) }.joined()
   }
 
-  /// Why `undoOperation` would refuse now, or nil. Reads only.
+  /// Why `undoOperation` would refuse now. Reads only.
   package static func undoBlocker(_ undo: GitUndo) -> String? {
     let cwd = undo.checkout
     guard let shown = try? checkouts(cwd), shown.current.path == realPath(cwd) else {
@@ -535,16 +530,16 @@ extension Git {
     }
   }
 
-  /// True for a submodule checked out at the commit one of `commits` has for it. Moving the
-  /// branch doesn't touch its files, so it only looks edited.
+  /// A submodule at the commit one of `commits` has for it only looks edited: moving the branch
+  /// doesn't touch its files.
   static func submoduleIsAt(_ top: String, _ path: String, oneOf commits: [String]) -> Bool {
     let folder = top + "/" + path
     guard topLevel(folder).map(realPath) == realPath(folder), let head = commitID(folder, "HEAD") else { return false }
     return commits.contains { g(top, ["--literal-pathspecs", "ls-tree", $0, "--", path]).stdout.hasPrefix("160000 commit \(head)\t") }
   }
 
-  /// Why going from one commit to the other would lose something in the folder: an edit to a
-  /// file that differs between them, or an untracked or ignored file where one would be written.
+  /// What going from one commit to the other would lose: an edit to a file that differs, or an
+  /// untracked or ignored file where one would be written.
   private static func overwritten(_ cwd: String, from: String, to: String, staged: Bool) -> String? {
     let names = ["diff", "--name-only", "--no-relative", "--no-renames", "--no-ext-diff", "-z"]
     var edited: Set<Substring> = []
@@ -574,8 +569,8 @@ extension Git {
       switch undo.kind {
       case .moveBranch(let branch, let old, let new):
         kept = old
-        // `--keep` refuses to touch a file with edits. It moves whatever is checked out,
-        // so what it moved is looked at afterwards.
+        // `--keep` refuses to touch a file with edits. It moves whatever is checked out, so what it
+        // moved is checked afterwards.
         let r = operate(cwd, ["reset", "--keep", "--no-recurse-submodules", "--quiet", old])
         guard r.ok, checkedOutBranch(cwd) == branch, commitID(cwd, "HEAD") == old else {
           let same = checkedOutBranch(cwd) == branch && commitID(cwd, "HEAD") == new

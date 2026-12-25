@@ -1,9 +1,6 @@
-import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Settings › Subagents: which agents can start each other and how those subagents run, the
-/// bridge's live health, applying changes to open sessions, and the setup flow again.
 struct SubagentsSettings: View {
   @Environment(AppModel.self) private var model
   @State private var readiness: [String: SubagentCoordinator.AgentReadiness] = [:]
@@ -16,6 +13,7 @@ struct SubagentsSettings: View {
     let helperFound = model.subagentCoordinator.resolvedHelperPath != nil
 
     let on = model.config.subagentsEnabled
+    let status = bridgeStatus(helperFound: helperFound)
     SettingsPage {
       SettingsSection {
         SettingToggle(
@@ -24,11 +22,11 @@ struct SubagentsSettings: View {
         VStack(alignment: .leading, spacing: 8) {
           HStack(spacing: 8) {
             Circle()
-              .fill(statusColor(helperFound: helperFound))
+              .fill(status.color)
               .frame(width: 8, height: 8)
             VStack(alignment: .leading, spacing: 2) {
-              Text(statusHeadline(helperFound: helperFound))
-              Text(statusSubtitle(helperFound: helperFound))
+              Text(status.title)
+              Text(status.detail)
                 .font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
                 .lineLimit(1).truncationMode(.middle)
             }
@@ -131,23 +129,16 @@ struct SubagentsSettings: View {
     Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch).controlSize(.mini)
   }
 
-  private func statusColor(helperFound: Bool) -> Color {
-    if !model.config.subagentsEnabled { return Theme.textFaint }
-    if !helperFound || !model.subagentBridgeRunning { return Theme.amber }
-    return Theme.green
-  }
-
-  private func statusHeadline(helperFound: Bool) -> String {
-    if !model.config.subagentsEnabled { return "Subagents are off" }
-    if !helperFound { return "The walrus-mcp helper is missing" }
-    if !model.subagentBridgeRunning { return "The bridge isn't running" }
-    return "Ready in Chat, and in Claude, Codex and Antigravity Terminal UI"
-  }
-
-  private func statusSubtitle(helperFound: Bool) -> String {
-    if !model.config.subagentsEnabled { return "Turn on to let agents spawn and message each other" }
-    if !helperFound { return "Rebuild with scripts/bundle.sh --install or swift build" }
-    return model.sessionHost?.bridgePath ?? model.subagentCoordinator.bridge.socketPath
+  private func bridgeStatus(helperFound: Bool) -> (color: Color, title: String, detail: String) {
+    guard model.config.subagentsEnabled else {
+      return (Theme.textFaint, "Subagents are off", "Turn on to let agents spawn and message each other")
+    }
+    guard helperFound else {
+      return (Theme.amber, "The walrus-mcp helper is missing", "Rebuild with scripts/bundle.sh --install or swift build")
+    }
+    let path = model.sessionHost?.bridgePath ?? model.subagentCoordinator.bridge.socketPath
+    guard model.subagentBridgeRunning else { return (Theme.amber, "The bridge isn't running", path) }
+    return (Theme.green, "Ready in Chat, and in Claude, Codex and Antigravity Terminal UI", path)
   }
 
   private func applyNow() {
@@ -176,17 +167,13 @@ struct SubagentsSettings: View {
 
 // MARK: - Guided Setup Flow (First-Run + Re-runnable Anytime)
 
-/// Guided setup sheet for configuring and applying Cross-Agent Subagents to all
-/// Walrus-managed agents. Shown once on initial setup and re-openable anytime from
-/// Settings → Subagents, the Welcome screen, or ⌘K Command Palette.
 struct SubagentSetupSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   var isFirstRun: Bool = true
 
   @State private var draftAgents: [AgentSpec] = []
-  /// What the sheet opened with: only a field changed from this is written back, so a toggle
-  /// flipped in the Settings window meanwhile isn't rolled back by an untouched control.
+  /// Baseline at open; only changed fields are written back so concurrent Settings edits aren't clobbered.
   @State private var loaded = SubagentSheetSnapshot()
   @State private var enabled = true
   @State private var autoApprove = true
@@ -199,35 +186,10 @@ struct SubagentSetupSheet: View {
     let helperReady = model.subagentCoordinator.resolvedHelperPath != nil
 
     VStack(spacing: 0) {
-      // Header
-      HStack(alignment: .top, spacing: 12) {
-        ZStack {
-          RoundedRectangle(cornerRadius: 9)
-            .fill(Theme.purple.opacity(0.14))
-            .frame(width: 38, height: 38)
-            .overlay(
-              RoundedRectangle(cornerRadius: 9).stroke(Theme.purple.opacity(0.35), lineWidth: 1))
-          Image(systemName: "point.3.connected.trianglepath.dotted")
-            .font(.system(size: 16, weight: .medium))
-            .foregroundStyle(Theme.purple)
-        }
-        VStack(alignment: .leading, spacing: 3) {
-          Text("Set Up Cross-Agent Subagents")
-            .font(Theme.ui(15, .semibold))
-            .foregroundStyle(Theme.text)
-          Text(
-            "Let any agent in Walrus launch and message other agents (Claude, Codex, Antigravity, Grok, Cursor, or custom) as full interactive subagents — automatically in Chat, and in Terminal UI for Claude, Codex and Antigravity."
-          )
-          .font(Theme.ui(12))
-          .foregroundStyle(Theme.textMuted)
-          .fixedSize(horizontal: false, vertical: true)
-        }
-        Spacer(minLength: 4)
-      }
-      .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 14)
-      .background(Theme.sidebar)
-
-      Hairline()
+      SetupHeader(
+        title: "Set Up Cross-Agent Subagents",
+        subtitle: "Let any agent in Walrus launch and message other agents (Claude, Codex, Antigravity, Grok, Cursor, or custom) as full interactive subagents — automatically in Chat, and in Terminal UI for Claude, Codex and Antigravity.",
+        symbol: "point.3.connected.trianglepath.dotted", tint: Theme.purple)
 
       ScrollView {
         VStack(alignment: .leading, spacing: 16) {
@@ -244,7 +206,6 @@ struct SubagentSetupSheet: View {
             .outlined(Theme.amber.opacity(0.1), stroke: Theme.amber.opacity(0.35), radius: Theme.radiusLarge)
           }
 
-          // Master toggle card
           HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
               Text("Enable Cross-Agent Subagents")
@@ -262,7 +223,6 @@ struct SubagentSetupSheet: View {
           .padding(12)
           .setupCard()
 
-          // Agents matrix
           VStack(alignment: .leading, spacing: 8) {
             HStack {
               SectionLabel("Agents to configure")
@@ -306,7 +266,6 @@ struct SubagentSetupSheet: View {
           }
           .opacity(enabled ? 1 : 0.5)
 
-          // Execution defaults
           VStack(alignment: .leading, spacing: 8) {
             SectionLabel("Defaults")
               .padding(.horizontal, 4)
@@ -352,7 +311,6 @@ struct SubagentSetupSheet: View {
 
       Hairline()
 
-      // Footer
       HStack(spacing: 10) {
         Text("You can change this anytime in Settings → Subagents.")
           .font(Theme.ui(11))
@@ -365,30 +323,13 @@ struct SubagentSetupSheet: View {
           }
           dismiss()
         }
-        .buttonStyle(.plain)
-        .font(Theme.ui(12, .medium))
-        .foregroundStyle(Theme.textDim)
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .outlined(Theme.raised, radius: Theme.radius)
+        .sheetSecondary()
 
-        Button {
-          applyAndClose()
-        } label: {
-          HStack(spacing: 5) {
-            Image(systemName: "checkmark")
-              .font(.system(size: 10.5, weight: .bold))
-            Text(enabled ? "Apply to Agents" : "Save")
-              .font(Theme.ui(12, .semibold))
-          }
-          .foregroundStyle(Theme.onAccent)
-          .padding(.horizontal, 14).padding(.vertical, 6)
-          .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radius))
-        }
-        .buttonStyle(.plain)
-        .keyboardShortcut(.defaultAction)
+        SetupAction(
+          title: enabled ? "Apply to Agents" : "Save", symbol: "checkmark",
+          icon: .system(size: 10.5, weight: .bold), action: applyAndClose)
       }
-      .padding(.horizontal, 20).padding(.vertical, 12)
-      .background(Theme.sidebar)
+      .sheetBar(vertical: 12, horizontal: 20)
     }
     .frame(width: 560, height: 540)
     .background(Theme.bg)
@@ -461,7 +402,6 @@ struct SubagentSetupSheet: View {
       errorMessage = "Could not update global skill: \(error.localizedDescription)"
       return
     }
-    // Only fields the user changed here, onto the config as it is now.
     for draft in draftAgents {
       guard let i = model.config.agents.firstIndex(where: { $0.id == draft.id }),
         let before = loaded.agents.first(where: { $0.id == draft.id })
@@ -482,7 +422,6 @@ struct SubagentSetupSheet: View {
   }
 }
 
-/// The values the setup sheet loaded, to tell what the user changed.
 private struct SubagentSheetSnapshot {
   var agents: [AgentSpec] = []
   var enabled = true
@@ -490,7 +429,7 @@ private struct SubagentSheetSnapshot {
   var maxDepth = 3
 }
 
-/// Probes every agent off the main thread; nil when the calling task was cancelled meanwhile.
+/// Returns nil if the calling task was cancelled.
 @MainActor
 private func probeReadiness(_ agents: [AgentSpec]) async -> [String: SubagentCoordinator.AgentReadiness]? {
   let probed = await Task.detached(priority: .utility) {
@@ -501,10 +440,8 @@ private func probeReadiness(_ agents: [AgentSpec]) async -> [String: SubagentCoo
 }
 
 extension View {
-  /// Panel fill and hairline border of the setup sheet's cards.
   fileprivate func setupCard() -> some View {
-    background(Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radiusLarge).stroke(Theme.border, lineWidth: 1))
+    outlined(Theme.panel, radius: Theme.radiusLarge)
   }
 }
 

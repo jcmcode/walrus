@@ -1,10 +1,7 @@
 import Foundation
 
-/// A thread as a Markdown document, for the clipboard or a file.
-///
-/// Written for a reader who wants the conversation: prompts and replies in full, each
-/// tool call as one line, thoughts left out. It takes plain items so it works the same
-/// for a live session and for a transcript read back from `threads/<id>.json`.
+/// Live and saved exports keep full conversation text, summarize tools in one line and omit
+/// thoughts.
 package enum TranscriptMarkdown {
   package static func render(
     items: [ChatItem], title: String, agent: String, date: Date, timeZone: TimeZone = .current

@@ -7,15 +7,8 @@ enum DiffSnapshots: SnapshotArea {
   /// against a throwaway repo, because the model's refresh, branch review and per-hunk paths
   /// are app-side and the test executable can't reach them. Prints `ok diff live` or fails.
   static func checkLive() {
-    let dir = FileManager.default.temporaryDirectory
-      .appendingPathComponent("walrus-diff-live-\(UUID().uuidString)").resolvingSymlinksInPath().path
-    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(atPath: dir) }
-    func fail(_ what: String) -> Never {
-      print("FAIL diff live: \(what)")
-      try? FileManager.default.removeItem(atPath: dir)
-      exit(EXIT_FAILURE)
-    }
+    let dir = Snapshots.tempDirectory("diff-live").path
+    func fail(_ what: String) -> Never { Snapshots.fail("diff live: \(what)") }
     func git(_ args: [String]) {
       do { try Snapshots.git(dir, args) } catch { fail("\(error)") }
     }
@@ -41,12 +34,7 @@ enum DiffSnapshots: SnapshotArea {
 
     let m = DiffModel(cwd: dir)
     func refresh() {
-      var done = false
-      Task {
-        await m.refresh(force: true)
-        done = true
-      }
-      wait("refresh") { done }
+      if Snapshots.result(upTo: 15, step: 0.02, of: { await m.refresh(force: true) }) == nil { fail("refresh") }
     }
     func hunkRows() -> [Int] { (m.diff?.rows ?? []).indices.filter { m.diff?.rows[$0].kind == .hunk } }
     func settle() { wait("git action") { !m.refreshing } }

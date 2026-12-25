@@ -12,8 +12,7 @@ enum MessageSearchSnapshots: SnapshotArea {
   }
 
   static func render(_ r: Snapshots.Renderer) {
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-messages-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
+    let tmp = Snapshots.tempDirectory("messages")
     var here = Project(name: "walrus", path: tmp.appendingPathComponent("walrus").path)
     var there = Project(name: "agent-sdk", path: tmp.appendingPathComponent("agent-sdk").path)
     func thread(_ project: Project, _ agent: String, _ title: String, days: Double, parent: UUID? = nil) -> ThreadInfo {
@@ -74,10 +73,7 @@ enum MessageSearchSnapshots: SnapshotArea {
     check("transcripts indexed", Snapshots.wait(upTo: 10, step: 0.02) { model.messageSearch.revision == 1 })
 
     func hits(_ query: String) -> [MessageSearch.Hit] {
-      var found: [MessageSearch.Hit]?
-      Task { found = await model.searchMessages(query) }
-      Snapshots.wait(upTo: 5, step: 0.01) { found != nil }
-      return found ?? []
+      Snapshots.result(upTo: 5) { await model.searchMessages(query) } ?? []
     }
     let backoff = hits("exponential backoff")
     check("this project first, then the latest", backoff.map(\.chat.id).last == other.id && backoff.count == 4,
@@ -147,9 +143,8 @@ enum MessageSearchSnapshots: SnapshotArea {
       return arrived(hit, query)
     }
 
-    let window = LayoutSoakSnapshots.soakWindow(size: NSSize(width: 1100, height: 700), styleMask: [.titled])
-    window.contentView = NSHostingView(rootView: RootView().environment(model))
-    window.orderFrontRegardless()
+    let window = LayoutSoakSnapshots.soak(
+      NSHostingView(rootView: RootView().environment(model)), size: NSSize(width: 1100, height: 700), styleMask: .titled)
     Snapshots.spin(0.6)
     let query = "exponential backoff"
     model.openMessage(inLong, query: query)
@@ -180,29 +175,24 @@ enum MessageSearchSnapshots: SnapshotArea {
     model.openMessage(inArchived, query: query)
     check("restores an archived chat", model.threadInfo(for: archived.id)?.archived == false && model.selection == archived.id)
     check("opens the archived chat at the message", lands(inArchived, query), state(archived))
-    window.contentView = nil
-    window.close()
+    window.discard()
 
     // A sheet would show over the user's apps, so its content is mounted by itself.
     model.openMessage(inChild, query: query)
     check("a subagent opens over its chat",
       model.selection == long.id && SubagentNavigator.shared.ownerThreadID == long.id
         && SubagentNavigator.shared.path == [.session(threadID: child.id)])
-    let sheet = LayoutSoakSnapshots.soakWindow(size: NSSize(width: 760, height: 640), styleMask: [.borderless])
     let owner = model.session(for: long)
-    sheet.contentView = NSHostingView(rootView: SubagentDetailView(session: owner).environment(model))
-    sheet.orderFrontRegardless()
+    let sheet = LayoutSoakSnapshots.soak(
+      NSHostingView(rootView: SubagentDetailView(session: owner).environment(model)), size: NSSize(width: 760, height: 640))
     check("opens the subagent at the message", lands(inChild, query), state(child))
     SubagentNavigator.shared.close()
-    sheet.contentView = nil
-    sheet.close()
+    sheet.discard()
 
     // What an open chat says is found before it is saved.
     let session = model.session(for: long)
     session.items.append(ChatItem(id: "fresh", kind: .assistant, text: "Unsaved marmalade."))
-    var found: [MessageSearch.Hit]?
-    Task { found = await model.searchMessages("marmalade") }
-    Snapshots.wait(upTo: 5, step: 0.01) { found != nil }
+    let found = Snapshots.result(upTo: 5) { await model.searchMessages("marmalade") }
     check("an unsaved message is found", found?.map(\.item) == ["fresh"])
   }
 }

@@ -31,30 +31,32 @@ enum EditorSnapshots: SnapshotArea {
     """
 
   static func render(_ r: Snapshots.Renderer) {
-    Snapshots.withDirectory("editor") { tmp in
-      let checkout = tmp.appendingPathComponent("app")
-      let source = checkout.appendingPathComponent("Sources/Measure.swift")
-      do {
-        try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try committed.write(to: source, atomically: true, encoding: .utf8)
-        try "{\n  \"name\": \"app\"\n}\n".write(
-          to: checkout.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
-        for args in [["init", "-q"], ["add", "."], ["commit", "-qm", "one"]] {
-          try Snapshots.git(checkout.path, args)
-        }
-        try committed.replacingOccurrences(of: "    var best = 0\n", with: "    var best = 0  // columns\n    var seen = 0\n")
-          .replacingOccurrences(of: "// One per window.\n", with: "")
-          .write(to: source, atomically: true, encoding: .utf8)
-        try run(r, tmp: tmp, checkout: checkout, source: source)
-        print("editor: ok")
-      } catch { Snapshots.fail("editor: \(error)") }
-    }
+    let tmp = Snapshots.tempDirectory("editor")
+    let checkout = tmp.appendingPathComponent("app")
+    let source = checkout.appendingPathComponent("Sources/Measure.swift")
+    do {
+      try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try committed.write(to: source, atomically: true, encoding: .utf8)
+      try "{\n  \"name\": \"app\"\n}\n".write(
+        to: checkout.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+      for args in [["init", "-q"], ["add", "."], ["commit", "-qm", "one"]] {
+        try Snapshots.git(checkout.path, args)
+      }
+      try committed.replacingOccurrences(of: "    var best = 0\n", with: "    var best = 0  // columns\n    var seen = 0\n")
+        .replacingOccurrences(of: "// One per window.\n", with: "")
+        .write(to: source, atomically: true, encoding: .utf8)
+      try run(r, tmp: tmp, checkout: checkout, source: source)
+      print("editor: ok")
+    } catch { Snapshots.fail("editor: \(error)") }
+  }
+
+  /// The workspace with the editor beside it, as the window docks them.
+  private static func dockedWorkspace(_ m: AppModel) -> some View {
+    MarkdownDockHost(root: m.workspace.root) { WorkspaceView(root: m.workspace.root!) }
   }
 
   private static func run(_ r: Snapshots.Renderer, tmp: URL, checkout: URL, source: URL) throws {
-    func expect(_ ok: Bool, _ what: String) throws {
-      if !ok { throw MarkdownSnapshots.Failure(description: what) }
-    }
+    let expect = Snapshots.requirement()
     func wait(_ what: String, _ done: () -> Bool) throws {
       try expect(Snapshots.wait(upTo: 6, step: 0.03, until: done), what)
     }
@@ -64,9 +66,7 @@ enum EditorSnapshots: SnapshotArea {
     let elsewhere = ThreadInfo(
       projectID: project.id, agent: "codex", title: "Another worktree", cwd: tmp.appendingPathComponent("other").path)
     let m = Snapshots.scratchModel(in: tmp)
-    m.projects = [project]
-    m.threads = [chat, elsewhere]
-    m.selection = chat.id
+    m.stage([project], [chat, elsewhere])
     // Isolated runs must not start an agent: this one exits at once.
     let session = m.session(for: chat, cachedItems: [])
     session.updateSpec(AgentSpec(id: "claude", name: "Claude", command: ["/usr/bin/false"]))
@@ -77,18 +77,14 @@ enum EditorSnapshots: SnapshotArea {
 
     // A link in chat opens the file beside it, at its line.
     m.openInCode("Sources/Measure.swift:8", in: chat.id)
-    guard let dock = m.markdownDock, let doc = dock.selected else { throw MarkdownSnapshots.Failure(description: "no editor") }
+    guard let dock = m.markdownDock, let doc = dock.selected else { throw Snapshots.Failure(description: "no editor") }
     try expect(doc.isCode && doc.mode == .edit && dock.isShown && doc.lineJump?.line == 8, "code opens in the editor at the line")
     let editor = doc.editor, tv = editor.text
 
     let size = CGSize(width: 1280, height: 760)
-    let host = NSHostingView(rootView: MarkdownDockHost(root: m.workspace.root) { WorkspaceView(root: m.workspace.root!) }
-      .environment(m).environment(\.colorScheme, Theme.isLight ? .light : .dark).frame(width: size.width, height: size.height))
-    let window = Snapshots.hiddenWindow(host, size: size)
-    defer {
-      window.contentView = nil
-      window.close()
-    }
+    let (window, host) = Snapshots.mount(
+      dockedWorkspace(m).environment(\.colorScheme, Theme.isLight ? .light : .dark), m, size: size)
+    defer { window.discard() }
     try wait("the editor is mounted with the text") { tv.window === window && tv.string == doc.text && !doc.text.isEmpty }
     try wait("the caret is on the linked line") { doc.caret.lines == 8...8 && tv.highlightedLine == 8 }
     try wait("marks against HEAD") { doc.changes.map(\.kind) == [.modified, .deleted] }
@@ -97,18 +93,11 @@ enum EditorSnapshots: SnapshotArea {
     let color = tv.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: whole.location, effectiveRange: nil)
     try expect(color != nil, "keywords are colored")
 
-    /// AppKit makes one undo group per event. No event loop runs here, so the check brackets
-    /// each simulated event itself.
     let undo = editor.undoManager(for: tv)!
     undo.groupsByEvent = false
-    func event(_ body: () -> Void) {
-      undo.beginUndoGrouping()
-      body()
-      undo.endUndoGrouping()
-    }
     func press(_ chars: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags = []) {
       guard let e = Snapshots.keyDown(chars, code: code, flags, in: window) else { return }
-      event { if flags.contains(.command) { _ = tv.performKeyEquivalent(with: e) } else { tv.keyDown(with: e) } }
+      undo.grouped { if flags.contains(.command) { _ = tv.performKeyEquivalent(with: e) } else { tv.keyDown(with: e) } }
     }
     func caret(after needle: String) {
       let at = (tv.string as NSString).range(of: needle)
@@ -120,7 +109,7 @@ enum EditorSnapshots: SnapshotArea {
     caret(after: "for row in rows {")
     press("\r", 36)
     try expect(tv.string.contains("for row in rows {\n      \n"), "Return indents one level, in the file's own width")
-    event { tv.insertText("seen += 1", replacementRange: tv.selectedRange()) }
+    undo.grouped { tv.insertText("seen += 1", replacementRange: tv.selectedRange()) }
     try expect(doc.text == tv.string && doc.isDirty, "typing reaches the document")
     press("/", 44, .command)
     try expect(tv.string.contains("      // seen += 1\n"), "⌘/ comments the line")
@@ -160,7 +149,7 @@ enum EditorSnapshots: SnapshotArea {
 
     // Revert puts one change back, undoably, without writing.
     try wait("marks follow") { doc.changes.first?.kind == .added && doc.changes.first?.new == 0..<1 }
-    event { editor.revert(doc.changes[0]) }
+    undo.grouped { editor.revert(doc.changes[0]) }
     try expect(tv.string == settled && doc.isDirty, "revert removes the added line")
     tv.undoManager?.undo()
     try expect(tv.string == "// Copyright\n" + settled, "and ⌘Z brings it back")
@@ -180,7 +169,7 @@ enum EditorSnapshots: SnapshotArea {
     doc.askRequests += 1
     let shots = Snapshots.Renderer(dir: r.dir, model: m)
     func shot(_ name: String, _ size: CGSize = CGSize(width: 1280, height: 760)) {
-      shots.shot(name, size, settle: 0.8) { MarkdownDockHost(root: m.workspace.root) { WorkspaceView(root: m.workspace.root!) } }
+      shots.shot(name, size, settle: 0.8) { dockedWorkspace(m) }
     }
     shot("editor-beside-chat")
     shots.shot("editor-ask", CGSize(width: 620, height: 170), settle: 0.4) { EditorAskCard(doc: doc, host: doc.editor) {} }
@@ -240,7 +229,7 @@ enum EditorSnapshots: SnapshotArea {
       && FileManager.default.fileExists(atPath: outside.appendingPathComponent("x.swift").path), "Trash stays in the checkout")
 
     // Typing while Reload reads the file wins over the reload.
-    guard let live = dock.selected else { throw MarkdownSnapshots.Failure(description: "no document") }
+    guard let live = dock.selected else { throw Snapshots.Failure(description: "no document") }
     live.reloadFromDisk()
     live.text = "typed meanwhile\n"
     try wait("reload settles") { live.changedOnDisk }
@@ -266,7 +255,7 @@ enum EditorSnapshots: SnapshotArea {
     let long = checkout.appendingPathComponent("Long.swift")
     try (0..<20_000).map { "  let value\($0) = \($0)  // row" }.joined(separator: "\n").write(to: long, atomically: true, encoding: .utf8)
     m.openInCode("Long.swift:15000", in: chat.id)
-    guard let big = dock.selected else { throw MarkdownSnapshots.Failure(description: "long file") }
+    guard let big = dock.selected else { throw Snapshots.Failure(description: "long file") }
     try wait("the long file is at its line") { big.editor.text.window === window && big.caret.lines == 15_000...15_000 }
     Snapshots.spin(0.5)
     window.makeFirstResponder(big.editor.text)
@@ -297,6 +286,38 @@ enum EditorSnapshots: SnapshotArea {
     for open in dock.docs { open.close() }
   }
 
+  /// A model on a store of its own with the checkout as its project and a chat for each of
+  /// `agents`, named after it, with a session unless `sessions` is false.
+  private static func model(
+    _ tmp: URL, _ checkout: URL, _ name: String, agents: [String] = ["claude"], suffix: String = "",
+    sessions: Bool = true
+  ) -> (m: AppModel, project: Project, chats: [ThreadInfo]) {
+    let project = Project(name: "app", path: checkout.path)
+    let chats = agents.map { ThreadInfo(projectID: project.id, agent: $0, title: $0 + suffix, cwd: checkout.path) }
+    let m = Snapshots.scratchModel(in: tmp, prefix: name + "-")
+    m.stage([project], chats)
+    if sessions { for chat in chats { _ = m.session(for: chat, cachedItems: []) } }
+    return (m, project, chats)
+  }
+
+  /// `view` mounted at `size`; `close` takes it down with the files opened in it.
+  private static func editorWindow(
+    _ view: some View, _ m: AppModel, _ size: CGSize
+  ) -> (window: NSWindow, host: NSView, close: () -> Void) {
+    let (window, host) = Snapshots.mount(view, m, size: size)
+    return (window, host, {
+      window.discard()
+      for doc in m.markdownDocks.values.flatMap(\.docs) { doc.close() }
+    })
+  }
+
+  /// The editor's panel on its own, `width` wide in a window of `viewport`.
+  private static func panel(
+    _ dock: MarkdownDock, _ mode: MarkdownDockGeometry.Mode, _ width: CGFloat, viewport: CGFloat = 1280
+  ) -> MarkdownPanel {
+    MarkdownPanel(dock: dock, mode: mode, width: width, viewport: viewport, liveFraction: .constant(nil))
+  }
+
   /// The workspace as the window shows it: chats made or picked later are mounted too.
   private struct LiveWorkspace: View {
     @Environment(AppModel.self) private var model
@@ -308,20 +329,15 @@ enum EditorSnapshots: SnapshotArea {
   /// The "Ask Agent" card, with real keys: it opens at the selection with the keyboard, says
   /// where the question goes, sends it there and gets out of the way.
   private static func checkAsk(tmp: URL, checkout: URL, shots r: Snapshots.Renderer) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "ask: " + what) } }
+    let expect = Snapshots.requirement("ask: ")
     func settles(_ done: () -> Bool) -> Bool { Snapshots.wait(upTo: 5, step: 0.03, until: done) }
-    let project = Project(name: "app", path: checkout.path)
-    let chats = ["claude", "codex"].map { ThreadInfo(projectID: project.id, agent: $0, title: "\($0) chat", cwd: checkout.path) }
-    let m = Snapshots.scratchModel(in: tmp, prefix: "ask-")
+    let (m, project, chats) = model(tmp, checkout, "ask", agents: ["claude", "codex"], suffix: " chat", sessions: false)
     // Isolated runs must not start an agent: these exit at once.
     m.config.agents = m.config.agents.map { agent in
       var agent = agent
       agent.command = ["/usr/bin/false"]
       return agent
     }
-    m.projects = [project]
-    m.threads = chats
-    m.selection = chats[0].id
     for chat in chats { _ = m.session(for: chat, cachedItems: []) }
     /// Bubbles only: one that waits for the agent is in `queued` as well.
     func asked(_ id: UUID) -> [String] {
@@ -330,16 +346,11 @@ enum EditorSnapshots: SnapshotArea {
     try (0..<120).map { "let value\($0) = other\($0)" }.joined(separator: "\n")
       .write(to: checkout.appendingPathComponent("Ask.swift"), atomically: true, encoding: .utf8)
     m.openInCode("Ask.swift:10", in: chats[0].id)
-    guard let dock = m.markdownDock, let doc = dock.selected else { throw MarkdownSnapshots.Failure(description: "ask: no editor") }
+    guard let dock = m.markdownDock, let doc = dock.selected else { throw Snapshots.Failure(description: "ask: no editor") }
     let size = CGSize(width: 1280, height: 760)
-    let host = NSHostingView(rootView: LiveWorkspace()
-      .environment(m).environment(\.colorScheme, Theme.isLight ? .light : .dark).frame(width: size.width, height: size.height))
-    let window = Snapshots.hiddenWindow(host, size: size)
-    defer {
-      window.contentView = nil
-      window.close()
-      for doc in dock.docs { doc.close() }
-    }
+    let (window, host, close) = editorWindow(
+      LiveWorkspace().environment(\.colorScheme, Theme.isLight ? .light : .dark), m, size)
+    defer { close() }
     let tv = doc.editor.text
     try expect(settles { tv.window === window && doc.caret.lines == 10...10 }, "the file is shown")
     func key(_ chars: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags = []) {
@@ -366,7 +377,7 @@ enum EditorSnapshots: SnapshotArea {
     // At the selection, over neither it nor the edge, and there after a scroll.
     try open("other9")
     guard let first = card, let selected = tv.lineFragments(tv.selectedRange(), index: doc.editor.index) else {
-      throw MarkdownSnapshots.Failure(description: "ask: no card")
+      throw Snapshots.Failure(description: "ask: no card")
     }
     let holder = first.superview!
     func gap() -> CGFloat { holder.convert(selected, from: tv).minY - first.frame.maxY }
@@ -424,7 +435,7 @@ enum EditorSnapshots: SnapshotArea {
     outcome = nil
     m.askAgent(doc, instruction: "Lost?", target: .chat(chats[0].id), send: true) { outcome = $0 }
     try expect(settles { outcome != nil }, "answered")
-    if case .failed? = outcome {} else { throw MarkdownSnapshots.Failure(description: "ask: not refused: \(String(describing: outcome))") }
+    if case .failed? = outcome {} else { throw Snapshots.Failure(description: "ask: not refused: \(String(describing: outcome))") }
     try expect((m.drafts[chats[0].id] ?? "").isEmpty, "nor left in a box nobody sees")
     m.threads[away].terminalHandoff = nil
 
@@ -510,17 +521,15 @@ enum EditorSnapshots: SnapshotArea {
     // Pictures: the button by a selection, and the card in a narrow editor low in the file.
     tv.setSelectedRange((tv.string as NSString).range(of: "value8 = other8"))
     let shots = Snapshots.Renderer(dir: r.dir, model: m)
-    func panel(_ name: String, _ width: CGFloat) {
-      shots.shot(name, CGSize(width: width, height: 420), settle: 0.8) {
-        MarkdownPanel(dock: dock, mode: .push, width: width, viewport: 1280, liveFraction: .constant(nil))
-      }
+    func picture(_ name: String, _ width: CGFloat) {
+      shots.shot(name, CGSize(width: width, height: 420), settle: 0.8) { panel(dock, .push, width) }
     }
-    panel("editor-ask-button", 760)
+    picture("editor-ask-button", 760)
     tv.setSelectedRange((tv.string as NSString).range(of: "other11"))
     m.drafts[new.id] = "Also,"
     doc.askText = "Is this still used anywhere? If nothing reads it, remove it and whatever only it needed."
     doc.asking = true
-    panel("editor-ask-narrow", 340)
+    picture("editor-ask-narrow", 340)
     doc.asking = false
 
     // A worktree inside the project's folder is not the project's own chats' to work on.
@@ -541,14 +550,8 @@ enum EditorSnapshots: SnapshotArea {
   private static func checkAskPanes(
     _ m: AppModel, _ dock: MarkdownDock, _ doc: MarkdownDocument, host: NSView, window: NSWindow, shots r: Snapshots.Renderer
   ) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "ask panes: " + what) } }
-    func settles(_ done: () -> Bool) -> Bool {
-      Snapshots.wait(upTo: 8, step: 0.03) {
-        host.needsLayout = true
-        host.layoutSubtreeIfNeeded()
-        return done()
-      }
-    }
+    let expect = Snapshots.requirement("ask panes: ")
+    func settles(_ done: () -> Bool) -> Bool { host.settles(upTo: 8, done) }
     func inside(_ view: NSView) -> Bool { (window.firstResponder as? NSView)?.isDescendant(of: view) == true }
     if !m.codeHidesPanes { m.toggleChatBesideEditor() }  // room for two
     let left = dock.panes.focused
@@ -588,7 +591,7 @@ enum EditorSnapshots: SnapshotArea {
     _ = settles { !b.ask.isOpen }
     b.explainWithAgent(problem)
     let id = m.askTarget(doc)
-    guard case .chat(let asked)? = id else { throw MarkdownSnapshots.Failure(description: "ask panes: nobody to ask") }
+    guard case .chat(let asked)? = id else { throw Snapshots.Failure(description: "ask panes: nobody to ask") }
     func said() -> String { m.existingSession(asked).map { $0.items.filter { $0.kind == .user }.map(\.text) + $0.queued }?.joined() ?? "" }
     try expect(settles { said().contains("Ask.swift:31\n") && said().contains("odd") } && dock.panes.focused == left, "explained: \(said().suffix(200))")
     try expect(settles { !doc.askWorking }, "delivered")  // and only then is its chat shown
@@ -638,9 +641,7 @@ enum EditorSnapshots: SnapshotArea {
     for (name, width, height) in [
       ("editor-ask-panes", 1100.0, 420.0), ("editor-ask-panes-narrow", 520, 420), ("editor-ask-panes-short", 520, 190),
     ] {
-      shots.shot(name, CGSize(width: width, height: height), settle: 0.8) {
-        MarkdownPanel(dock: dock, mode: .cover, width: width, viewport: width, liveFraction: .constant(nil))
-      }
+      shots.shot(name, CGSize(width: width, height: height), settle: 0.8) { panel(dock, .cover, width, viewport: width) }
     }
     doc.asking = false
     dock.dissolvePane(second)
@@ -656,25 +657,17 @@ enum EditorSnapshots: SnapshotArea {
   /// Agents and Code are two views of one workspace: the split survives the trip, one chat is
   /// beside the code and it can be changed, and the others count as out of sight.
   private static func checkViews(tmp: URL, checkout: URL) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "views: " + what) } }
-    let project = Project(name: "app", path: checkout.path)
-    let chats = ["claude", "codex", "agy"].map { ThreadInfo(projectID: project.id, agent: $0, title: $0, cwd: checkout.path) }
-    let m = Snapshots.scratchModel(in: tmp, prefix: "views-")
-    m.projects = [project]
-    m.threads = chats
-    m.selection = chats[0].id
-    for chat in chats { _ = m.session(for: chat, cachedItems: []) }
+    let expect = Snapshots.requirement("views: ")
+    let (m, _, chats) = model(tmp, checkout, "views", agents: ["claude", "codex", "agy"])
     m.placeThread(chats[1].id, beside: chats[0].id, edge: .trailing)
     m.placeThread(chats[2].id, beside: chats[1].id, edge: .bottom)
     m.activatePane(chats[0].id)
     let split = m.workspace.root
     let size = CGSize(width: 1100, height: 700)
-    let host = NSHostingView(rootView: MarkdownDockHost(root: m.workspace.root) { WorkspaceView(root: m.workspace.root!) }
-      .environment(m).frame(width: size.width, height: size.height))
+    let host = NSHostingView(rootView: dockedWorkspace(m).environment(m).frame(width: size.width, height: size.height))
     let window = Snapshots.hiddenWindow(host, size: size)
     defer {
-      window.contentView = nil
-      window.close()
+      window.discard()
       for doc in m.markdownDock?.docs ?? [] { doc.close() }
     }
     /// The width each chat's composer is laid out at, as mounted.
@@ -703,7 +696,7 @@ enum EditorSnapshots: SnapshotArea {
 
     // Asking for a pane shows it; hiding the chats takes the keyboard from them.
     m.focusPane(chats[0].id)
-    guard let dock = m.markdownDock else { throw MarkdownSnapshots.Failure(description: "no dock") }
+    guard let dock = m.markdownDock else { throw Snapshots.Failure(description: "no dock") }
     try expect(Snapshots.wait(upTo: 3, step: 0.03) { window.firstResponder is ComposerNSTextView }, "the chat has the keyboard")
     let field = NSTextField(frame: NSRect(x: 600, y: 300, width: 100, height: 20))
     host.addSubview(field)
@@ -761,11 +754,10 @@ enum EditorSnapshots: SnapshotArea {
     try expect(!m.showingCode, "asking for a split shows it")
     m.showCode()
     let rearranged = m.workspace.root
-    host.rootView = MarkdownDockHost(root: m.workspace.root) { WorkspaceView(root: m.workspace.root!) }
-      .environment(m).frame(width: size.width, height: size.height)
+    host.rootView = dockedWorkspace(m).environment(m).frame(width: size.width, height: size.height)
 
     // Squeezing the editor, or showing it again, never slides the code under the line numbers.
-    guard let doc = m.markdownDock?.selected else { throw MarkdownSnapshots.Failure(description: "no file") }
+    guard let doc = m.markdownDock?.selected else { throw Snapshots.Failure(description: "no file") }
     let scroll = doc.editor.scroll
     try expect(Snapshots.wait(upTo: 3, step: 0.03) { scroll.window === window }, "mounted")
     for fraction in [0.3, 0.7, 0.5] {
@@ -788,35 +780,17 @@ enum EditorSnapshots: SnapshotArea {
   /// "next chat that needs you" do in each: nothing acts on what can't be seen, nothing is
   /// remounted, and leaving finds the layout as it was.
   private static func checkMaximized(tmp: URL, checkout: URL, shots: Snapshots.Renderer) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "maximized: " + what) } }
-    let project = Project(name: "app", path: checkout.path)
-    let chats = ["claude", "codex"].map { ThreadInfo(projectID: project.id, agent: $0, title: $0, cwd: checkout.path) }
+    let expect = Snapshots.requirement("maximized: ")
+    let (m, project, chats) = model(tmp, checkout, "maximized", agents: ["claude", "codex"])
     let away = ThreadInfo(
       projectID: project.id, agent: "agy", title: "away", cwd: checkout.path + "-tree", branch: "fix/away", isWorktree: true)
-    let m = Snapshots.scratchModel(in: tmp, prefix: "maximized-")
-    m.projects = [project]
-    m.threads = chats + [away]
-    m.selection = chats[0].id
-    for chat in chats { _ = m.session(for: chat, cachedItems: []) }
+    m.threads.append(away)
     m.placeThread(chats[1].id, beside: chats[0].id, edge: .trailing)
     m.activatePane(chats[0].id)
     let size = CGSize(width: 1100, height: 700)
-    let host = NSHostingView(rootView: MarkdownDockHost(root: m.workspace.root) { WorkspaceView(root: m.workspace.root!) }
-      .environment(m).frame(width: size.width, height: size.height))
-    let window = Snapshots.hiddenWindow(host, size: size)
-    defer {
-      window.contentView = nil
-      window.close()
-      for doc in m.markdownDock?.docs ?? [] { doc.close() }
-    }
-    func settles(_ done: () -> Bool) -> Bool {
-      // Off screen, nothing reliably drives an animated update: ask for each layout pass.
-      Snapshots.wait(upTo: 4, step: 0.03) {
-        host.needsLayout = true
-        host.layoutSubtreeIfNeeded()
-        return done()
-      }
-    }
+    let (window, host, close) = editorWindow(dockedWorkspace(m), m, size)
+    defer { close() }
+    func settles(_ done: () -> Bool) -> Bool { host.settles(upTo: 4, done) }
     func composers() -> [ComposerNSTextView] { host.descendants(of: ComposerNSTextView.self) }
     func rect(_ view: NSView) -> CGRect { view.convert(view.bounds, to: nil) }
     var chatHasKeyboard: Bool { window.firstResponder is ComposerNSTextView }
@@ -826,7 +800,7 @@ enum EditorSnapshots: SnapshotArea {
 
     m.openInCode("package.json", in: chats[0].id)
     m.openInCode("Sources/Measure.swift", in: chats[0].id)
-    guard let dock = m.markdownDock, let doc = dock.selected else { throw MarkdownSnapshots.Failure(description: "no dock") }
+    guard let dock = m.markdownDock, let doc = dock.selected else { throw Snapshots.Failure(description: "no dock") }
     let code = doc.editor.text
     // Code, then its chat; each where a click finds it.
     let editorWidth = size.width - MarkdownDockGeometry.chatWidth
@@ -942,7 +916,7 @@ enum EditorSnapshots: SnapshotArea {
     m.openInCode("package.json", in: chats[0].id)
     m.selection = away.id
     Snapshots.Renderer(dir: shots.dir, model: m).shot("editor-other-checkout", CGSize(width: 620, height: 200), settle: 0.6) {
-      MarkdownPanel(dock: dock, mode: .push, width: 620, viewport: 1280, liveFraction: .constant(nil))
+      panel(dock, .push, 620)
     }
     print("editor maximized: ok")
   }
@@ -950,34 +924,16 @@ enum EditorSnapshots: SnapshotArea {
   /// Split panes: one file in two of them, moving and closing tabs, where the keyboard goes, a
   /// drag to an edge, too little room, and coming back after a launch.
   private static func checkPanes(tmp: URL, checkout: URL, shots: Snapshots.Renderer) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "panes: " + what) } }
+    let expect = Snapshots.requirement("panes: ")
     let file = checkout.appendingPathComponent("Panes.swift")
     let text = (1...200).map { "let row\($0) = \($0)  // number" }.joined(separator: "\n") + "\n"
     try text.write(to: file, atomically: true, encoding: .utf8)
     defer { try? FileManager.default.removeItem(at: file) }
-    let project = Project(name: "app", path: checkout.path)
-    let chat = ThreadInfo(projectID: project.id, agent: "claude", title: "claude", cwd: checkout.path)
-    let m = Snapshots.scratchModel(in: tmp, prefix: "panes-")
-    m.projects = [project]
-    m.threads = [chat]
-    m.selection = chat.id
-    _ = m.session(for: chat, cachedItems: [])
+    let (m, project, chats) = model(tmp, checkout, "panes"), chat = chats[0]
     let size = CGSize(width: 1300, height: 700)
-    let host = NSHostingView(rootView: MarkdownDockHost(root: m.workspace.root) { WorkspaceView(root: m.workspace.root!) }
-      .environment(m).frame(width: size.width, height: size.height))
-    let window = Snapshots.hiddenWindow(host, size: size)
-    defer {
-      window.contentView = nil
-      window.close()
-      for doc in m.markdownDock?.docs ?? [] { doc.close() }
-    }
-    func settles(_ done: () -> Bool) -> Bool {
-      Snapshots.wait(upTo: 4, step: 0.03) {
-        host.needsLayout = true
-        host.layoutSubtreeIfNeeded()
-        return done()
-      }
-    }
+    let (window, host, close) = editorWindow(dockedWorkspace(m), m, size)
+    defer { close() }
+    func settles(_ done: () -> Bool) -> Bool { host.settles(upTo: 4, done) }
     func rect(_ view: NSView) -> CGRect { view.convert(view.bounds, to: nil) }
     func mouse(_ type: NSEvent.EventType, _ at: CGPoint, clicks: Int = 1) {
       guard let event = Snapshots.mouse(type, at: at, in: window, clickCount: clicks, pressure: 1) else { return }
@@ -990,7 +946,7 @@ enum EditorSnapshots: SnapshotArea {
     }
 
     m.openInCode("Panes.swift:120", in: chat.id)
-    guard let dock = m.markdownDock, let doc = dock.selected else { throw MarkdownSnapshots.Failure(description: "no dock") }
+    guard let dock = m.markdownDock, let doc = dock.selected else { throw Snapshots.Failure(description: "no dock") }
     let one = doc.editor
     try expect(settles { one.text.window === window && doc.caret.lines == 120...120 && one.scroll.contentView.bounds.minY > 500 }, "at its line")
     let left = dock.panes.focused
@@ -1010,9 +966,7 @@ enum EditorSnapshots: SnapshotArea {
     undo.groupsByEvent = false
     func type(_ s: String, _ host: CodeEditorHost, line: Int) {
       host.text.setSelectedRange(NSRange(location: host.index.starts[line - 1], length: 0))
-      undo.beginUndoGrouping()
-      host.text.insertText(s, replacementRange: host.text.selectedRange())
-      undo.endUndoGrouping()
+      undo.grouped { host.text.insertText(s, replacementRange: host.text.selectedRange()) }
     }
     two.reveal(line: 10)
     let still = one.scroll.contentView.bounds.minY
@@ -1065,7 +1019,7 @@ enum EditorSnapshots: SnapshotArea {
 
     // Files open in the pane in use; one that is open is shown where it is.
     m.openInCode("package.json", in: chat.id)
-    guard let json = dock.selected else { throw MarkdownSnapshots.Failure(description: "no file") }
+    guard let json = dock.selected else { throw Snapshots.Failure(description: "no file") }
     try expect(dock.panes.pane(right)?.tabs == [doc.id, json.id] && dock.panes.pane(left)?.tabs == [doc.id], "into the pane in use")
     try expect(settles { two.text.window == nil && one.text.window === window && window.firstResponder === json.editor.text }, "over the other tab")
     dock.focusPane(left)
@@ -1119,7 +1073,7 @@ enum EditorSnapshots: SnapshotArea {
 
     // A tab dragged to an edge splits, onto a pane moves; never where nothing would change.
     m.openInCode("package.json", in: chat.id)
-    guard let other = dock.selected else { throw MarkdownSnapshots.Failure(description: "no file") }
+    guard let other = dock.selected else { throw Snapshots.Failure(description: "no file") }
     let pane = dock.panes.focused
     func drag(_ tab: MarkdownDocument, from: UUID, to point: CGPoint) -> Bool {
       // Only the installed app declares the type, so here nothing knows that it is data.
@@ -1131,16 +1085,9 @@ enum EditorSnapshots: SnapshotArea {
       EditorTabDrag.source = EditorTabDrag(tab: tab.id, pane: from)
       guard let view = PaneDragChecks.destination(at: point, in: window, types: [type, .init(UTType.data.identifier)]) else { return false }
       let info = PaneDragChecks.FakeDrag(window: window, location: point, pasteboard: board, source: nil)
-      _ = view.draggingEntered(info)
-      Snapshots.spin(0.05)
-      guard !view.draggingUpdated(info).isEmpty else {
-        view.draggingExited(info)
-        return false
-      }
+      guard !info.offer(to: view).isEmpty else { return false }
       let count = dock.panes
-      let done = view.prepareForDragOperation(info) && view.performDragOperation(info)
-      view.concludeDragOperation(info)
-      return done && settles { dock.panes != count }
+      return info.drop(on: view) && settles { dock.panes != count }
     }
     let area = CGRect(x: 0, y: 0, width: size.width - MarkdownDockGeometry.chatWidth, height: size.height)
     _ = settles { other.editor.text.window === window }
@@ -1179,17 +1126,12 @@ enum EditorSnapshots: SnapshotArea {
       }
       guard let view = text ?? PaneDragChecks.destination(at: point, in: window, types: board.types ?? []) else { return false }
       let info = PaneDragChecks.FakeDrag(window: window, location: point, pasteboard: board, source: nil)
-      _ = view.draggingEntered(info)
-      Snapshots.spin(0.05)
-      defer { view.draggingEnded(info) }
-      guard !view.draggingUpdated(info).isEmpty else {
-        view.draggingExited(info)
+      guard !info.offer(to: view).isEmpty else {
+        view.draggingEnded(info)
         return false
       }
       let count = dock.panes
-      let done = view.prepareForDragOperation(info) && view.performDragOperation(info)
-      view.concludeDragOperation(info)
-      return done && settles { dock.panes != count }
+      return info.drop(on: view) && settles { dock.panes != count }
     }
     _ = settles { other.editor.text.window === window }
     let texts = dock.docs.map(\.text), json2 = checkout.appendingPathComponent("package.json")
@@ -1238,15 +1180,12 @@ enum EditorSnapshots: SnapshotArea {
     }
     func picture(_ name: String) throws {
       Snapshots.spin(0.1)
-      if let content = window.contentView, let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
-        content.cacheDisplay(in: content.bounds, to: rep)
-        try rep.representation(using: .png, properties: [:])?.write(to: shots.dir.appendingPathComponent("\(name).png"))
-      }
+      try window.contentView?.writePNG(to: shots.dir.appendingPathComponent("\(name).png"))
     }
     SessionDrag.source = chat.id
     try expect(hold(.walrusSession, at: over) == nil, "the chat there already is refused")
     SessionDrag.source = beside.id
-    guard let (view, info) = hold(.walrusSession, at: over) else { throw MarkdownSnapshots.Failure(description: "panes: a chat is refused") }
+    guard let (view, info) = hold(.walrusSession, at: over) else { throw Snapshots.Failure(description: "panes: a chat is refused") }
     try expect(view.prepareForDragOperation(info) && view.performDragOperation(info) && m.workspace.active == beside.id
       && m.showingCode && dock.panes == before2, "a chat comes beside the code")
     m.bringForward(chat.id)
@@ -1323,9 +1262,7 @@ enum EditorSnapshots: SnapshotArea {
     let saved = EditorTabs.decode(EditorTabs.encode(m.editorTabs)!)
     try expect(saved[project.id]?.split?.panes.count == 2 && saved[project.id]?.tabs.count == 2, "saved, with every file listed")
     let next = Snapshots.scratchModel(in: tmp, prefix: "panes-next-")
-    next.projects = [project]
-    next.threads = [chat]
-    next.selection = chat.id
+    next.stage([project], [chat])
     next.restoreEditorTabs(saved)
     let names = { (dock: MarkdownDock?) in dock?.panes.panes.map { $0.tabs.map { dock?.doc($0)?.title ?? "" } } ?? [] }
     try expect(names(next.markdownDock) == names(dock) && next.markdownDock?.selected?.title == "Panes.swift", "as it was: \(names(next.markdownDock))")
@@ -1357,28 +1294,17 @@ enum EditorSnapshots: SnapshotArea {
   /// Settings > Editor in open files: the size with the caret and scroll kept, the keys, wrapping,
   /// indentation, and what a save tidies.
   private static func checkSettings(tmp: URL, checkout: URL) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "settings: " + what) } }
+    let expect = Snapshots.requirement("settings: ")
     let file = checkout.appendingPathComponent("Settings.swift")
     let text = (1...3000).map { "\tlet row\($0) = \($0)" }.joined(separator: "\n") + "\n"
     try text.write(to: file, atomically: true, encoding: .utf8)
     defer { try? FileManager.default.removeItem(at: file) }
-    let project = Project(name: "app", path: checkout.path)
-    let chat = ThreadInfo(projectID: project.id, agent: "claude", title: "claude", cwd: checkout.path)
-    let m = Snapshots.scratchModel(in: tmp, prefix: "settings-")
-    m.projects = [project]
-    m.threads = [chat]
-    m.selection = chat.id
+    let (m, _, chats) = model(tmp, checkout, "settings", sessions: false), chat = chats[0]
     m.openInCode("Settings.swift:2000", in: chat.id)
-    guard let dock = m.markdownDock, let doc = dock.selected else { throw MarkdownSnapshots.Failure(description: "no dock") }
+    guard let dock = m.markdownDock, let doc = dock.selected else { throw Snapshots.Failure(description: "no dock") }
     let size = CGSize(width: 900, height: 500)
-    let host = NSHostingView(rootView: MarkdownPanel(dock: dock, mode: .cover, width: size.width, viewport: size.width, liveFraction: .constant(nil))
-      .environment(m).frame(width: size.width, height: size.height))
-    let window = Snapshots.hiddenWindow(host, size: size)
-    defer {
-      window.contentView = nil
-      window.close()
-      for doc in dock.docs { doc.close() }
-    }
+    let (window, host, close) = editorWindow(panel(dock, .cover, size.width, viewport: size.width), m, size)
+    defer { close() }
     func settles(_ done: () -> Bool) -> Bool { Snapshots.wait(upTo: 4, step: 0.03, until: done) }
     let editor = doc.editor, tv = editor.text
     try expect(settles { tv.window === window && doc.caret.lines == 2000...2000 }, "mounted")
@@ -1423,11 +1349,6 @@ enum EditorSnapshots: SnapshotArea {
     // What Tab types: the file's own indent, unless told.
     let undo = other.undoManager(for: other.text)!
     undo.groupsByEvent = false
-    func event(_ body: () -> Void) {
-      undo.beginUndoGrouping()
-      body()
-      undo.endUndoGrouping()
-    }
     try expect(other.text.unit == "\t", "the file's tabs")
     m.changeEditor { $0.indent = .spaces; $0.tabWidth = 3 }
     try expect(settles { other.text.unit == "   " && tv.unit == "   " }, "spaces when asked for")
@@ -1440,12 +1361,12 @@ enum EditorSnapshots: SnapshotArea {
       try expect(settles { saved != nil } && saved == true && !doc.isDirty, "saved")
     }
     let end = NSRange(location: (other.text.string as NSString).length, length: 0)
-    event { other.text.insertText("let last = 1  ", replacementRange: end) }
+    undo.grouped { other.text.insertText("let last = 1  ", replacementRange: end) }
     try save(tidy: true)
     try expect(doc.text.hasSuffix("last = 1  "), "off by default")
     m.changeEditor { $0.trimsOnSave = true; $0.endsWithNewline = true }
     _ = settles { other.shared.look?.settings.trimsOnSave == true }
-    event { other.text.insertText(" ", replacementRange: NSRange(location: 0, length: 0)) }
+    undo.grouped { other.text.insertText(" ", replacementRange: NSRange(location: 0, length: 0)) }
     try save(tidy: false)
     try expect(doc.text.hasSuffix("last = 1  "), "a file saved for an agent is written as it is")
     undo.undo()
@@ -1486,27 +1407,22 @@ enum EditorSnapshots: SnapshotArea {
     try "one\ntwo\n".write(to: hidden, atomically: true, encoding: .utf8)
     defer { try? FileManager.default.removeItem(at: hidden) }
     m.openInCode("Hidden.txt", in: checkout.path)
-    guard let away = dock.selected, away !== doc else { throw MarkdownSnapshots.Failure(description: "no hidden file") }
+    guard let away = dock.selected, away !== doc else { throw Snapshots.Failure(description: "no hidden file") }
     try expect(settles { away.editor.text.window === window }, "shown once")
     let steps = away.editor.undoManager(for: away.editor.text)!
     steps.groupsByEvent = false
-    func edit(_ body: () -> Void) {
-      steps.beginUndoGrouping()
-      body()
-      steps.endUndoGrouping()
-    }
-    edit { away.editor.text.insertText("three  ", replacementRange: NSRange(location: 8, length: 0)) }
+    steps.grouped { away.editor.text.insertText("three  ", replacementRange: NSRange(location: 8, length: 0)) }
     // Saved under a name where those spaces mean something, they stay.
-    edit { away.tidy(for: checkout.appendingPathComponent("Hidden.md")) }
-    edit { away.tidy(for: checkout.appendingPathComponent("Hidden.csv")) }
+    steps.grouped { away.tidy(for: checkout.appendingPathComponent("Hidden.md")) }
+    steps.grouped { away.tidy(for: checkout.appendingPathComponent("Hidden.csv")) }
     try expect(away.text == "one\ntwo\nthree  ", "Save As to markdown or CSV keeps spaces")
     m.openInCode("Notes.md", in: checkout.path)
     try expect(settles { away.editor.text.window == nil }, "out of sight")
     m.changeEditor { $0.trimsOnSave = false; $0.endsWithNewline = false }
-    edit { away.tidy() }
+    steps.grouped { away.tidy() }
     try expect(away.text == "one\ntwo\nthree  ", "turned off since: written as it is")
     m.changeEditor { $0.trimsOnSave = true; $0.endsWithNewline = true }
-    edit { away.tidy(for: checkout.appendingPathComponent("Other.swift")) }
+    steps.grouped { away.tidy(for: checkout.appendingPathComponent("Other.swift")) }
     try expect(away.text == "one\ntwo\nthree\n", "turned on since: tidied")
 
     // A formatter rewrote the file: the next lines and indents are in its new style.
@@ -1514,37 +1430,19 @@ enum EditorSnapshots: SnapshotArea {
     away.reloadFromDisk()
     m.openInCode("Hidden.txt", in: checkout.path)
     try expect(settles { away.editor.text.string.contains("\r\n") && away.editor.text.ending == "\r\n" && away.editor.text.unit == "\t" }, "endings and indent are read again")
-    edit { away.tidy() }
+    steps.grouped { away.tidy() }
     try expect(away.text == "a {\r\n\tb\r\n\tc\r\n}\r\n", "and the last line ends like the rest")
     print("editor settings: ok")
   }
 
   /// Files changes sides with the view: the left column in Agents, the right in Code.
   private static func checkFilesSide(tmp: URL, checkout: URL) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "files side: " + what) } }
-    let project = Project(name: "app", path: checkout.path)
-    let chat = ThreadInfo(projectID: project.id, agent: "claude", title: "claude", cwd: checkout.path)
-    let m = Snapshots.scratchModel(in: tmp, prefix: "side-")
-    m.projects = [project]
-    m.threads = [chat]
-    m.selection = chat.id
-    _ = m.session(for: chat, cachedItems: [])
+    let expect = Snapshots.requirement("files side: ")
+    let (m, _, chats) = model(tmp, checkout, "side"), chat = chats[0]
     let size = CGSize(width: 1440, height: 700)
-    let host = NSHostingView(rootView: RootView(git: ChromeGitMonitor()).environment(m).environment(\.surfacePreview, .bitmap)
-      .frame(width: size.width, height: size.height))
-    let window = Snapshots.hiddenWindow(host, size: size)
-    defer {
-      window.contentView = nil
-      window.close()
-      for doc in m.markdownDock?.docs ?? [] { doc.close() }
-    }
-    func settles(_ done: () -> Bool) -> Bool {
-      Snapshots.wait(upTo: 4, step: 0.03) {
-        host.needsLayout = true
-        host.layoutSubtreeIfNeeded()
-        return done()
-      }
-    }
+    let (window, host, close) = editorWindow(RootView(git: ChromeGitMonitor()).environment(\.surfacePreview, .bitmap), m, size)
+    defer { close() }
+    func settles(_ done: () -> Bool) -> Bool { host.settles(upTo: 4, done) }
     /// Each text field that filters files.
     func searchFields() -> [NSTextField] {
       host.descendants(of: NSTextField.self).filter { $0.placeholderString?.hasSuffix("iles…") == true && $0.window != nil }
@@ -1605,15 +1503,15 @@ enum EditorSnapshots: SnapshotArea {
   private static func checkReader(
     _ m: AppModel, chat: ThreadInfo, checkout: URL, host: NSView, window: NSWindow, settles: (() -> Bool) -> Bool
   ) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "reader: " + what) } }
+    let expect = Snapshots.requirement("reader: ")
     var composer: ComposerNSTextView? { host.descendants(of: ComposerNSTextView.self).first }
     var chatHasKeyboard: Bool { window.firstResponder is ComposerNSTextView }
-    func key(_ s: String, _ code: UInt16) { if let e = Snapshots.keyDown(s, code: code, [], in: window) { window.sendEvent(e) } }
+    func key(_ s: String, _ code: UInt16) { window.press(s, code: code) }
     m.focusPane(chat.id)
     try expect(settles { chatHasKeyboard }, "the chat has the keyboard")
     m.showDiff = true
     m.openFile("Sources/Measure.swift:5", in: checkout.path)
-    guard let doc = m.reader else { throw MarkdownSnapshots.Failure(description: "reader: nothing opened") }
+    guard let doc = m.reader else { throw Snapshots.Failure(description: "reader: nothing opened") }
     try expect(!m.showingCode && m.markdownDocks.values.allSatisfy { $0.docs.isEmpty && !$0.isShown }, "still in Agents, nothing open in Code")
     try expect(!m.changesShown && m.inspectorPlace == nil, "in the place of the changes")
     try expect(settles { doc.editor.text.window === window && doc.caret.lines == 5...5 }, "on its line: \(doc.caret)")
@@ -1693,33 +1591,16 @@ enum EditorSnapshots: SnapshotArea {
   /// what puts them away, new chats behind a maximized editor, and one set of changes for
   /// both views.
   private static func checkWindow(tmp: URL, checkout: URL) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: "window: " + what) } }
-    let project = Project(name: "app", path: checkout.path)
+    let expect = Snapshots.requirement("window: ")
+    let (m, project, chats) = model(tmp, checkout, "window", agents: ["claude", "codex"])
     let bare = Project(name: "bare", path: tmp.appendingPathComponent("bare").path)
     try FileManager.default.createDirectory(atPath: bare.path, withIntermediateDirectories: true)
-    let chats = ["claude", "codex"].map { ThreadInfo(projectID: project.id, agent: $0, title: $0, cwd: checkout.path) }
-    let m = Snapshots.scratchModel(in: tmp, prefix: "window-")
     m.config.unifiedByDefault = true
-    m.projects = [project, bare]
-    m.threads = chats
-    m.selection = chats[0].id
-    for chat in chats { _ = m.session(for: chat, cachedItems: []) }
+    m.projects.append(bare)
     let size = CGSize(width: 1000, height: 640)
-    let host = NSHostingView(rootView: RootView(git: ChromeGitMonitor()).environment(m).environment(\.surfacePreview, .bitmap)
-      .frame(width: size.width, height: size.height))
-    let window = Snapshots.hiddenWindow(host, size: size)
-    defer {
-      window.contentView = nil
-      window.close()
-      for doc in m.markdownDocks.values.flatMap(\.docs) { doc.close() }
-    }
-    func settles(_ done: () -> Bool) -> Bool {
-      Snapshots.wait(upTo: 4, step: 0.03) {
-        host.needsLayout = true
-        host.layoutSubtreeIfNeeded()
-        return done()
-      }
-    }
+    let (window, host, close) = editorWindow(RootView(git: ChromeGitMonitor()).environment(\.surfacePreview, .bitmap), m, size)
+    defer { close() }
+    func settles(_ done: () -> Bool) -> Bool { host.settles(upTo: 4, done) }
     var responder: String { window.firstResponder.map { String(reflecting: type(of: $0)) } ?? "none" }
     var chatHasKeyboard: Bool { window.firstResponder is ComposerNSTextView }
     var searching: Bool { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
@@ -1727,7 +1608,7 @@ enum EditorSnapshots: SnapshotArea {
     /// keyboard has left it) has run its course.
     func escape() {
       Snapshots.spin(0.1)
-      if let e = Snapshots.keyDown("\u{1b}", code: 53, [], in: window) { window.sendEvent(e) }
+      window.press(53)
     }
 
     // One message for a checkout, in either view, and nothing to act on until Git is read again.
@@ -1748,7 +1629,7 @@ enum EditorSnapshots: SnapshotArea {
     m.openChanges()
     try expect(m.changes(in: checkout.path) === changes && settles { changes.loaded && !changes.status.files.isEmpty }
       && changes.commitMessage == "half a message", "the tab has the same message, over a new read")
-    guard let dock = m.markdownDock, let doc = dock.selected else { throw MarkdownSnapshots.Failure(description: "no dock") }
+    guard let dock = m.markdownDock, let doc = dock.selected else { throw Snapshots.Failure(description: "no dock") }
 
     // ⇧⌘M in a small window with nothing open: the files, over the code.
     m.removeMarkdown(doc, from: dock)
@@ -1908,9 +1789,7 @@ enum EditorSnapshots: SnapshotArea {
   private static func checkIntelligence(
     _ m: AppModel, chat: ThreadInfo, checkout: URL, window: NSWindow, tmp: URL, shots: Snapshots.Renderer, live: Bool
   ) throws {
-    func expect(_ ok: Bool, _ what: String) throws {
-      if !ok { throw MarkdownSnapshots.Failure(description: (live ? "live: " : "") + what) }
-    }
+    let expect = Snapshots.requirement(live ? "live: " : "")
     func wait(_ what: String, _ done: () -> Bool) throws {
       try expect(Snapshots.wait(upTo: live ? 40 : 6, step: 0.03, until: done), what)
     }
@@ -1934,7 +1813,7 @@ enum EditorSnapshots: SnapshotArea {
     m.languageServers.launcher = live ? { spec, _ in spec.launch() } : { _, _ in [python, script.path] }
 
     m.openPanelDocument(use.path, project: chat.projectID, from: chat.id)
-    guard let doc = m.markdownDock?.selected else { throw MarkdownSnapshots.Failure(description: "no document") }
+    guard let doc = m.markdownDock?.selected else { throw Snapshots.Failure(description: "no document") }
     let tv = doc.editor.text
     try wait("mounted") { tv.window === window && doc.loaded }
     // Nothing of the project's runs until the user says so.
@@ -1950,24 +1829,16 @@ enum EditorSnapshots: SnapshotArea {
     window.makeFirstResponder(tv)
     let undo = doc.editor.undoManager(for: tv)!
     undo.groupsByEvent = false
-    func event(_ body: () -> Void) {
-      undo.beginUndoGrouping()
-      body()
-      undo.endUndoGrouping()
-    }
     let blank = (tv.string as NSString).range(of: "  \n}").location + 2
     tv.setSelectedRange(NSRange(location: blank, length: 0))
-    for c in "help" { event { tv.insertText(String(c), replacementRange: tv.selectedRange()) } }
+    for c in "help" { undo.grouped { tv.insertText(String(c), replacementRange: tv.selectedRange()) } }
     try wait("names are offered") { doc.editor.completion.shown && doc.editor.completion.items.first?.filter.hasPrefix("helper") == true }
     try expect(window.firstResponder === tv && !doc.editor.completion.items.contains { $0.label == "other" }, "only what matches")
     if !live {
       Snapshots.spin(0.2)
-      if let content = window.contentView, let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
-        content.cacheDisplay(in: content.bounds, to: rep)
-        try rep.representation(using: .png, properties: [:])?.write(to: shots.dir.appendingPathComponent("editor-completion.png"))
-      }
+      try window.contentView?.writePNG(to: shots.dir.appendingPathComponent("editor-completion.png"))
     }
-    event { tv.insertTab(nil) }
+    undo.grouped { tv.insertTab(nil) }
     try expect(tv.string.contains("\n  helper(") && !doc.editor.completion.shown, "Tab takes the name: \(tv.string)")
     if !live { try expect((tv.string as NSString).substring(from: tv.selectedRange().location).hasPrefix("n)"), "the caret is inside the call") }
     undo.undo()
@@ -1987,7 +1858,7 @@ enum EditorSnapshots: SnapshotArea {
     // The list belongs to its word: with the caret elsewhere, Return is only Return.
     if !live {
       let before = tv.string
-      event { tv.insertText("h", replacementRange: tv.selectedRange()) }
+      undo.grouped { tv.insertText("h", replacementRange: tv.selectedRange()) }
       try wait("offered again") { doc.editor.completion.shown }
       tv.moveLeft(nil)
       try expect(!doc.editor.completion.shown, "moving the caret closes the list")
@@ -1998,8 +1869,8 @@ enum EditorSnapshots: SnapshotArea {
     // Not in a comment, where Return has to stay Return.
     if !live {
       tv.setSelectedRange(NSRange(location: 0, length: 0))
-      event { tv.insertText("// ", replacementRange: tv.selectedRange()) }
-      event { tv.insertText("h", replacementRange: tv.selectedRange()) }
+      undo.grouped { tv.insertText("// ", replacementRange: tv.selectedRange()) }
+      undo.grouped { tv.insertText("h", replacementRange: tv.selectedRange()) }
       Snapshots.spin(0.5)
       try expect(!doc.editor.completion.shown, "nothing is offered in a comment")
       doc.text = try String(contentsOf: use, encoding: .utf8)
@@ -2019,14 +1890,12 @@ enum EditorSnapshots: SnapshotArea {
     // A real server reports none for a moment after each edit, while it looks again.
     try wait("the error is back") { doc.problems.contains { $0.message.contains("wrong") } }
     guard let problem = doc.problems.first(where: { $0.message.contains("wrong") }) else {
-      throw MarkdownSnapshots.Failure(description: "problem gone")
+      throw Snapshots.Failure(description: "problem gone")
     }
     doc.editor.fixWithAgent(problem)
     try expect(doc.asking && doc.askText.hasPrefix("Fix this error: ") && doc.caret == EditorCaret(lines: 2...2, selected: true), "Fix with Agent")
     if !live {
-      shots.shot("editor-problem", CGSize(width: 700, height: 420), settle: 0.8) {
-        MarkdownPanel(dock: m.markdownDock!, mode: .push, width: 700, viewport: 1280, liveFraction: .constant(nil))
-      }
+      shots.shot("editor-problem", CGSize(width: 700, height: 420), settle: 0.8) { panel(m.markdownDock!, .push, 700) }
       shots.shot("editor-hover", CGSize(width: 460, height: 190), settle: 0.4) {
         HoverCard(problems: [problem], text: "```swift\nfunc helper(_ n: Int) -> Int\n```\nReturns `n`.") { _ in }
       }
@@ -2042,7 +1911,7 @@ enum EditorSnapshots: SnapshotArea {
       try "let a = 1\n".write(to: stranger.appendingPathComponent("a.swift"), atomically: true, encoding: .utf8)
       let running = m.languageServers.running
       m.openPanelDocument(stranger.appendingPathComponent("a.swift").path, project: chat.projectID)
-      guard let foreign = m.markdownDock?.selected else { throw MarkdownSnapshots.Failure(description: "no foreign file") }
+      guard let foreign = m.markdownDock?.selected else { throw Snapshots.Failure(description: "no foreign file") }
       try wait("foreign file shown") { foreign.loaded && foreign.editor.text.window === window }
       Snapshots.spin(0.5)
       try expect(foreign.languageStatus == .none && m.languageServers.running == running, "no server for a file outside the project")
@@ -2056,7 +1925,7 @@ enum EditorSnapshots: SnapshotArea {
       Task { await m.attachLanguageServer(doc) }
       Snapshots.wait(upTo: 3, step: 0.03) { if case .missing = doc.languageStatus { true } else { false } }
       guard case .missing = doc.languageStatus else {
-        throw MarkdownSnapshots.Failure(description: "a missing server is explained: \(doc.languageStatus), \(m.languageServers.running) running, trusted \(m.allowsIntelligence(doc))")
+        throw Snapshots.Failure(description: "a missing server is explained: \(doc.languageStatus), \(m.languageServers.running) running, trusted \(m.allowsIntelligence(doc))")
       }
     }
     m.languageServers.stopAll()
@@ -2067,7 +1936,7 @@ enum EditorSnapshots: SnapshotArea {
 
   /// Tabs come back unread, in order, on the line they were left, and a deleted one goes quietly.
   private static func checkTabs(_ m: AppModel, tmp: URL) throws {
-    func expect(_ ok: Bool, _ what: String) throws { if !ok { throw MarkdownSnapshots.Failure(description: what) } }
+    let expect = Snapshots.requirement()
     guard let id = m.projects.first?.id, let dock = m.markdownDock, let doc = dock.selected else { return }
     doc.editor.reveal(line: 3)
     let saved = EditorTabs.decode(EditorTabs.encode(m.editorTabs)!)
@@ -2079,16 +1948,13 @@ enum EditorSnapshots: SnapshotArea {
     next.threads = m.threads
     next.selection = m.selection
     next.restoreEditorTabs([id: tabs, UUID(): tabs])
-    guard let back = next.markdownDock, let first = back.selected else { throw MarkdownSnapshots.Failure(description: "no tabs back") }
+    guard let back = next.markdownDock, let first = back.selected else { throw Snapshots.Failure(description: "no tabs back") }
     try expect(next.markdownDocks.count == 1 && back.isShown && first.title == doc.title && back.docs.allSatisfy { !$0.loaded }, "restored, unread")
     try expect(next.editorTabs[id] == tabs, "saving again before reading loses nothing")
     let size = CGSize(width: 700, height: 400)
-    let host = NSHostingView(rootView: MarkdownPanel(dock: back, mode: .push, width: 700, viewport: 1280, liveFraction: .constant(nil))
-      .environment(next).frame(width: size.width, height: size.height))
-    let window = Snapshots.hiddenWindow(host, size: size)
+    let window = Snapshots.mount(panel(back, .push, 700), next, size: size).window
     defer {
-      window.contentView = nil
-      window.close()
+      window.discard()
       for open in back.docs { open.close() }
     }
     try expect(Snapshots.wait(upTo: 6, step: 0.03) { first.loaded && first.caret.lines == 3...3 }, "shown on its line: \(first.caret)")
@@ -2100,19 +1966,15 @@ enum EditorSnapshots: SnapshotArea {
   /// The whole window in the layouts people work in: one chat, a pair and a quartet, with the
   /// editor open and with Files beside it, at a laptop's size.
   static func layouts(_ r: Snapshots.Renderer) {
-    let tmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-      .appendingPathComponent("walrus-editor-layouts-\(UUID().uuidString)")
+    let tmp = Snapshots.tempDirectory("editor-layouts")
     let checkout = tmp.appendingPathComponent("walrus")
-    defer { try? FileManager.default.removeItem(at: tmp) }
     let files = ["Sources/App/Measure.swift", "Sources/App/Main.swift", "Sources/Core/Store.swift", "Tests/StoreTests.swift", "README.md"]
     for file in files {
       let url = checkout.appendingPathComponent(file)
       try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
       try? committed.write(to: url, atomically: true, encoding: .utf8)
     }
-    for args in [["init", "-q"], ["add", "."], ["-c", "user.name=T", "-c", "user.email=t@example.com",
-      "-c", "commit.gpgSign=false", "commit", "-qm", "one"]]
-    { _ = Shell.run(["git", "-C", checkout.path] + args) }
+    for args in [["init", "-q"], ["add", "."], ["commit", "-qm", "one"]] { _ = try? Snapshots.git(checkout.path, args) }
     // Work in progress, for the Changes tab.
     try? committed.replacingOccurrences(of: "    var best = 0\n", with: "    var best = 0  // columns\n    var seen = 0\n")
       .replacingOccurrences(of: "// One per window.\n", with: "")
@@ -2128,9 +1990,7 @@ enum EditorSnapshots: SnapshotArea {
     for panes in [1, 2, 4] {
       for withFiles in [false, true] {
         let m = Snapshots.scratchModel(in: tmp, prefix: "\(panes)\(withFiles)-")
-        m.projects = [project]
-        m.threads = chats
-        m.selection = chats[0].id
+        m.stage([project], chats)
         for chat in chats { _ = m.session(for: chat, cachedItems: Array(DemoData.items.prefix(4))) }
         if panes > 1 { m.placeThread(chats[1].id, beside: chats[0].id, edge: .trailing) }
         if panes > 2 {

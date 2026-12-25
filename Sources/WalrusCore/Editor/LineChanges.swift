@@ -1,7 +1,6 @@
 import Foundation
 
-/// How the lines on screen differ from the committed version: the colored marks in the
-/// editor's gutter, and what "Revert" puts back.
+/// Gutter marks and Revert share the HEAD comparison.
 package struct LineChange: Equatable, Sendable {
   package enum Kind: Sendable { case added, modified, deleted }
   /// 0-based lines of the new text. Empty for a deletion, which sits before `new.lowerBound`.
@@ -36,10 +35,8 @@ package enum LineChanges {
     return out
   }
 
-  /// The changes from `old` to `new`, top to bottom. Cost stays near linear however different
-  /// the two are: `CollectionDifference` is quadratic in the number of changes, so a file an
-  /// agent rewrote is first cut at lines that appear once on both sides (as patience diff
-  /// does), and a stretch with nothing to cut at is reported as one modified block.
+  /// Anchor on lines unique to both versions and collapse unanchored runs into one change. This
+  /// keeps rewrites near linear where CollectionDifference would be quadratic.
   package static func between(_ old: String, _ new: String) -> [LineChange] {
     var old = old, new = new
     old.makeContiguousUTF8()
@@ -145,8 +142,7 @@ package enum GitFileBase: Equatable, Sendable {
   case new
   case text(String, blob: String)
 
-  /// Reads HEAD's version of `file`. `known` is the blob the caller already holds; when HEAD
-  /// still has it the text isn't read again (nil), so asking often is cheap.
+  /// Return nil for an unchanged HEAD blob to avoid rereading text on frequent polls.
   package static func read(_ file: URL, known: String? = nil) -> GitFileBase? {
     // The editor shows what a link points at. Git's copy of the link itself is only a path.
     let file = file.resolvingSymlinksInPath()
@@ -160,8 +156,8 @@ package enum GitFileBase: Equatable, Sendable {
     let blob = git(["rev-parse", "--verify", "--quiet", spec])
     guard blob.ok else {
       guard git(["rev-parse", "--is-inside-work-tree"]).stdout.hasPrefix("true"),
-        // check-ignore takes names, not patterns, and refuses --literal-pathspecs. The "./"
-        // keeps a name such as `:(top)` from being read as pathspec magic.
+        // check-ignore rejects --literal-pathspecs. Prefix ./ to neutralize pathspec magic like
+        // :(top).
         !git(["check-ignore", "--quiet", "--", "./" + file.lastPathComponent]).ok
       else { return GitFileBase.none }
       return .new

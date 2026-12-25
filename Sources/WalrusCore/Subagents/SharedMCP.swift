@@ -1,8 +1,8 @@
 import Darwin
 import Foundation
 
-/// Only the private support file encodes these. In particular, never put a server
-/// in ThreadInfo, WalrusConfig, an agent command line or a session delivery.
+/// Only the private support file encodes these. Never put a server in ThreadInfo, WalrusConfig, an
+/// agent command line or a session delivery.
 package struct SharedMCPServer: Codable, Equatable, Identifiable, Sendable {
   package var id = UUID()
   package var name = ""
@@ -63,8 +63,8 @@ package struct SharedMCPServer: Codable, Equatable, Identifiable, Sendable {
     }
   }
 
-  /// A pasted value can contain credentials even if parsing fails. Never echo it
-  /// or show the decoder's diagnostics. The user reviews each entry before saving.
+  /// A pasted value can contain credentials even if parsing fails: never echo it or show the
+  /// decoder's diagnostics.
   package static func imported(_ text: String, project: UUID) throws -> [Self] {
     let invalid = MCPProblem("Paste mcpServers JSON with a command or HTTP URL for each server.")
     guard let root = try? JSON.parse(text), let entries = (root["mcpServers"] ?? root["servers"] ?? root).object,
@@ -136,14 +136,16 @@ package struct SharedMCPServer: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
-package struct MCPProblem: LocalizedError {
+package struct MessageError: LocalizedError, Sendable {
   package let message: String
   package init(_ message: String) { self.message = message }
   package var errorDescription: String? { message }
 }
 
-/// The host reads a fresh snapshot at connect. Rename a file that was private
-/// from creation, so it can see only a complete old or complete new list.
+package typealias MCPProblem = MessageError
+
+/// The host reads a fresh snapshot at connect. Saves rename a file that was private from creation,
+/// so it sees only a complete list.
 package struct SharedMCPStore: Sendable {
   package let file: URL
   package init(directory: URL) { file = directory.appendingPathComponent("mcp-servers.json") }
@@ -178,8 +180,8 @@ package struct SharedMCPStore: Sendable {
     return list.servers
   }
 
-  /// Changing the command or its secrets invalidates outstanding helper IDs.
-  /// A project switch, on the other hand, shouldn't affect other projects.
+  /// Changing the command or its secrets invalidates outstanding helper IDs; a project switch
+  /// doesn't affect other projects.
   package func replacing(_ old: SharedMCPServer?, with server: SharedMCPServer?,
     in current: [SharedMCPServer], projects: [Project] = []) throws -> [SharedMCPServer] {
     try server?.check(against: current.filter { $0 != old }, projects: projects)
@@ -193,7 +195,8 @@ package struct SharedMCPStore: Sendable {
         updated[index] = server
       } else { updated.remove(at: index) }
     } else if let server { updated.append(server) }
-    try save(updated, replacing: current)
+    try checkCurrent(current)
+    try save(updated)
     return updated
   }
 
@@ -201,8 +204,8 @@ package struct SharedMCPStore: Sendable {
     try forgetting(projects: [project], in: current)
   }
 
-  /// An older app can forget a project without knowing about this file. Only
-  /// offer cleanup with a complete project list, and never infer it from a path.
+  /// An older app can forget a project without knowing this file. Only offer cleanup with a
+  /// complete project list, and never infer it from a path.
   package static func disconnected(in servers: [SharedMCPServer], projects: [Project]?) -> Set<UUID> {
     guard let projects else { return [] }
     return Set(servers.compactMap(\.project)).subtracting(projects.map(\.id))
@@ -215,11 +218,6 @@ package struct SharedMCPStore: Sendable {
     for index in updated.indices { updated[index].disabled.subtract(projects) }
     if current != updated { try save(updated) }
     return updated
-  }
-
-  private func save(_ updated: [SharedMCPServer], replacing current: [SharedMCPServer]) throws {
-    try checkCurrent(current)
-    try save(updated)
   }
 
   private func checkCurrent(_ current: [SharedMCPServer]) throws {
@@ -277,7 +275,7 @@ package enum PrivateMCPFile {
 /// A mirror only needs the attempted revisions and whether the launch failed.
 public struct MCPLaunch: Codable, Equatable, Sendable {
   package var ids: [UUID]
-  // Older mirrors require this field. New hosts relay HTTP over stdio when needed.
+  // Older mirrors require this field.
   package var unsupported: [String] = []
   package var unavailable: Bool
 
@@ -297,8 +295,8 @@ public struct MCPLaunch: Codable, Equatable, Sendable {
 }
 
 extension SharedMCPServer {
-  /// Production adapters receive only an opaque ID. Tests explicitly select a scratch store.
-  /// Replacing an entry gives it a fresh ID so a stale launch cannot run new code.
+  /// Production adapters receive only an opaque ID. Replacing an entry gives it a fresh one, so a
+  /// stale launch cannot run new code.
   package func helperArgs(store: SharedMCPStore? = nil) -> [String] {
     var args = ["--shared-mcp", id.uuidString]
     #if DEBUG
@@ -309,8 +307,8 @@ extension SharedMCPServer {
     return args
   }
 
-  /// Agents can merge command, URL, working directory and environment from an
-  /// existing entry. Give each private revision its own short, recognizable key.
+  /// Agents can merge command, URL, working directory and environment from an existing entry, so
+  /// each private revision gets its own short, recognizable key.
   package var agentKey: String {
     "wr_\(name.prefix(32))_\(id.uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
   }
@@ -325,8 +323,8 @@ extension SharedMCPServer {
   }
 }
 
-/// Keep both transport drafts until the user saves. Never move environment
-/// values into HTTP headers or send the inactive transport to the helper.
+/// Keeps both transport drafts until saved. Never move environment values into HTTP headers or send
+/// the inactive transport to the helper.
 package struct MCPForm {
   package var server: SharedMCPServer
   package var arguments: String
@@ -343,8 +341,8 @@ package struct MCPForm {
     http = server.isHTTP
   }
 
-  /// Leave validation errors such as reserved names to the inline explanation.
-  /// A blank required field, though, means there's nothing to test or save yet.
+  /// Validation errors such as reserved names are explained inline; a blank required field means
+  /// there's nothing to test or save yet.
   package var hasRequiredFields: Bool {
     [server.name, http ? server.url : server.command].allSatisfy {
       !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

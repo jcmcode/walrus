@@ -31,11 +31,10 @@ enum FilesSnapshots {
     }
 
     // Live: a real folder and a real search process.
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-files-\(UUID().uuidString)")
+    let tmp = Snapshots.tempDirectory("files")
     let dir = tmp.appendingPathComponent("Notes")
     try? FileManager.default.createDirectory(
       at: dir.appendingPathComponent("docs"), withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: tmp) }
     let notes = (1...200).map { "Line \($0) of the notes" + ($0 % 50 == 0 ? " with a marker" : "") }
       .joined(separator: "\n")
     try? notes.write(to: dir.appendingPathComponent("docs/notes.md"), atomically: true, encoding: .utf8)
@@ -68,9 +67,7 @@ enum FilesSnapshots {
     let work = ThreadInfo(
       projectID: project.id, agent: "claude", title: "Update docs", cwd: dir.appendingPathComponent("docs").path,
       branch: "docs/reorganize-notes", isWorktree: true)
-    model.projects = [project]
-    model.threads = [main, work]
-    model.selection = main.id
+    model.stage([project], [main, work])
     model.session(for: main, cachedItems: []).status = .needsInput
     model.showFiles()
     let shots = Snapshots.Renderer(dir: renderer.dir, model: model)
@@ -126,9 +123,7 @@ enum FilesSnapshots {
     let project = Project(name: "Preview", path: checkout.path)
     let thread = ThreadInfo(projectID: project.id, agent: "codex", title: "Image previews", cwd: checkout.path)
     let model = Snapshots.scratchModel(in: dir)
-    model.projects = [project]
-    model.threads = [thread]
-    model.selection = thread.id
+    model.stage([project], [thread])
     let shots = Snapshots.Renderer(dir: renderer.dir, model: model)
     let sample = NSImage(size: CGSize(width: 900, height: 450), flipped: false) { rect in
       NSGradient(starting: .systemTeal, ending: .systemIndigo)?.draw(in: rect, angle: 25)

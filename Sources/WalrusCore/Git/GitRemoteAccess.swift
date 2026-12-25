@@ -1,18 +1,14 @@
 import Foundation
 
-/// Git calls that reach a remote on the user's behalf from a click (Create Pull Request's
-/// `ls-remote` and push, the rail's push, pull and fetch, fetching a pull request's head),
-/// where nobody can answer a prompt. A credential or SSH host-key
-/// prompt would otherwise sit there until the timeout, or open on a terminal Walrus was
-/// started from, so each one runs without any way to ask, in a session of its own, and is
-/// ended whole when its time is up.
+/// Git calls that reach a remote from a click, where nobody can answer a prompt. One would sit
+/// there until the timeout, or open on the terminal Walrus was started from, so each call runs with
+/// no way to ask, in its own session, and is ended whole when its time is up.
 extension Git {
-  /// Where Git really sends a fetch and a push for the literal address `url`, after the
-  /// `url.<base>.insteadOf` and `url.<base>.pushInsteadOf` rules: Create passes an address
-  /// it already resolved from the remote, and Git rewrites an address given on the command
-  /// line again, so a broad rule (everything on github.com to a personal mirror) could send
-  /// the push somewhere other than the one shown and probed. Git applies `pushInsteadOf` to
-  /// the address as given, and `insteadOf` when no push rule matched; the longest prefix wins.
+  /// Where Git really sends a fetch and a push for the literal address `url`, after
+  /// `url.<base>.insteadOf` and `pushInsteadOf`. Git rewrites an address on the command line again,
+  /// so a broad rule could send Create's push somewhere other than the address shown. Git applies
+  /// `pushInsteadOf` to the address as given, and `insteadOf` when no push rule matched; the
+  /// longest prefix wins.
   package static func rewrittenURLs(_ cwd: String, _ url: String) -> (fetch: String, push: String) {
     let fetched = g(cwd, ["ls-remote", "--get-url", "--", url]).stdout.trimmingCharacters(in: .newlines)
     let fetch = fetched.isEmpty ? url : fetched
@@ -31,13 +27,11 @@ extension Git {
     return (fetch, best.base + url.dropFirst(best.prefix.count))
   }
 
-  /// `base` with every way Git and SSH could ask the user turned off: Git's terminal
-  /// prompt, `GIT_ASKPASS` / `core.askPass` and `SSH_ASKPASS` (an askpass that fails, so
-  /// Git gives up instead of falling back to a terminal), Git Credential Manager's dialogs,
-  /// and SSH's own passphrase and host-key prompts (`BatchMode`). A configured credential
-  /// helper (the macOS keychain, `gh auth git-credential`) and a loaded ssh-agent key still
-  /// work: they answer without asking. An SSH command the user chose (`GIT_SSH_COMMAND`,
-  /// `GIT_SSH`, `core.sshCommand`) is left alone.
+  /// `base` with every prompt turned off: Git's terminal prompt, `GIT_ASKPASS` / `core.askPass` and
+  /// `SSH_ASKPASS` (an askpass that fails, so Git doesn't fall back to a terminal), Git Credential
+  /// Manager's dialogs, and SSH's passphrase and host-key prompts (`BatchMode`). A credential
+  /// helper (macOS keychain, `gh auth git-credential`) and a loaded ssh-agent key still work. An
+  /// SSH command the user chose (`GIT_SSH_COMMAND`, `GIT_SSH`, `core.sshCommand`) is left alone.
   package static func nonInteractiveEnvironment(_ cwd: String, base: [String: String] = Shell.repositoryNeutral())
     -> [String: String]
   {
@@ -55,10 +49,10 @@ extension Git {
     return env
   }
 
-  /// `git -C cwd <args>` against a remote: `nonInteractiveEnvironment`, stdin from
-  /// /dev/null, and its own session (`POSIX_SPAWN_SETSID`), so it has no controlling terminal
-  /// for SSH to open and is the leader of a process group of its own. At `timeout` the whole
-  /// group (git, ssh, a credential helper) is ended, SIGTERM then SIGKILL, and the status is 124.
+  /// With `nonInteractiveEnvironment`, stdin from /dev/null, and its own session
+  /// (`POSIX_SPAWN_SETSID`), so SSH has no controlling terminal to open. At `timeout` the whole
+  /// process group (git, ssh, a credential helper) is ended, SIGTERM then SIGKILL, and the status
+  /// is 124.
   package static func remote(_ cwd: String, _ args: [String], timeout: TimeInterval) -> Shell.Result {
     guard let git = Shell.which("git") else { return Shell.Result(status: 127, stdout: "", stderr: "not found: git") }
     var r = runInOwnSession(
@@ -71,8 +65,8 @@ extension Git {
     return r
   }
 
-  /// Runs `argv` (an absolute executable first) as described in `remote`. Blocks for at most
-  /// about `timeout` plus a few seconds of cleanup: call off the main thread.
+  /// `argv` starts with an absolute executable. Blocks for up to `timeout` plus a few seconds of
+  /// cleanup: call off the main thread.
   package static func runInOwnSession(_ argv: [String], env: [String: String], cwd: String? = nil, timeout: TimeInterval)
     -> Shell.Result
   {
@@ -112,8 +106,8 @@ extension Git {
       return failed(String(cString: strerror(spawned)))
     }
 
-    /// The leader has exited; it is only looked at, never reaped, until the last signal to
-    /// its group is sent, so its pid (the group's id) can't be handed to another process.
+    /// Looked at but not reaped until the last signal to its group is sent, so its pid (the group's
+    /// id) can't be handed to another process.
     func leaderExited() -> Bool {
       var info = siginfo_t()
       while waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) != 0 {
@@ -134,7 +128,7 @@ extension Git {
         break
       }
       if exitedAt == nil, leaderExited() { exitedAt = Date() }
-      // Something it started may keep a pipe open after it has gone: don't wait on that.
+      // Something it started may keep a pipe open: don't wait on that.
       if let exitedAt, Date().timeIntervalSince(exitedAt) > 2 { break }
       var fds = open.filter(\.value).map { pollfd(fd: $0.key, events: Int16(POLLIN), revents: 0) }
       let n = poll(&fds, nfds_t(fds.count), 50)
@@ -150,7 +144,7 @@ extension Git {
     }
     close(outPipe[0])
     close(errPipe[0])
-    // Its output may be closed before it has exited: it still gets until the deadline.
+    // Its output may close before it exits: it still gets until the deadline.
     while !timedOut, !leaderExited() {
       if Date() >= deadline { timedOut = true } else { usleep(10_000) }
     }
@@ -160,11 +154,11 @@ extension Git {
       while !leaderExited(), Date() < grace { usleep(20_000) }
       kill(-pid, SIGKILL)
     } else {
-      // Done: a helper it left behind (a credential helper, an ssh master) goes with it, while
-      // the unreaped leader still holds the group's id.
+      // A helper it left behind (a credential helper, an ssh master) goes too, while the unreaped
+      // leader still holds the group's id.
       kill(-pid, SIGTERM)
     }
-    // Reaped now, which after SIGKILL takes moments; never left a zombie.
+    // After SIGKILL this takes moments; never left a zombie.
     var status: Int32 = 0
     let stop = Date().addingTimeInterval(2)
     var reaped = false

@@ -1,8 +1,29 @@
 import SwiftUI
 import WalrusCore
 
-/// Edit a proposed task before approving it. Saving marks it user-edited so the planner
-/// keeps the changes when it revises the plan.
+/// A picker for an agent's model or effort, whose first choice leaves it to the agent.
+struct AgentOptionPicker<Title: View>: View {
+  @Binding var selection: String?
+  let choices: [String]
+  @ViewBuilder let title: Title
+
+  var body: some View {
+    Picker(selection: $selection) {
+      Text("Agent default").tag(String?.none)
+      ForEach(choices, id: \.self) { Text($0).tag(String?.some($0)) }
+    } label: {
+      title
+    }
+  }
+}
+
+extension AgentOptionPicker where Title == Text {
+  init(_ title: String, selection: Binding<String?>, choices: [String]) {
+    self.init(selection: selection, choices: choices) { Text(title) }
+  }
+}
+
+/// Saving marks the task user-edited, so the planner keeps the changes when it revises.
 struct RambleTaskEditor: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -57,20 +78,14 @@ struct RambleTaskEditor: View {
           Picker("Agent", selection: $draft.agent) {
             ForEach(model.agentChoices(keeping: draft.agent)) { Text($0.name).tag($0.id) }
           }
-          .onChange(of: draft.agent) { old, new in
-            if old != new {
-              draft.model = nil
-              draft.effort = nil
-            }
+          .onChange(of: draft.agent) {
+            draft.model = nil
+            draft.effort = nil
           }
-          Picker("Model", selection: $draft.model) {
-            Text("Agent default").tag(String?.none)
-            ForEach(modelChoices, id: \.self) { Text($0).tag(String?.some($0)) }
-          }
-          Picker("Effort", selection: $draft.effort) {
-            Text("Agent default").tag(String?.none)
-            ForEach(effortChoices, id: \.self) { Text($0).tag(String?.some($0)) }
-          }
+          AgentOptionPicker("Model", selection: $draft.model, choices: Self.modelChoices(offer, current: draft.model))
+          AgentOptionPicker(
+            "Effort", selection: $draft.effort,
+            choices: Self.effortChoices(offer, model: draft.model, current: draft.effort))
           TextField(
             "Branch", text: Binding(get: { draft.branch ?? "" }, set: { draft.branch = $0.isEmpty ? nil : $0 }),
             prompt: Text("ramble/\(RambleScheduler.slug(draft.title))-…"))
@@ -103,11 +118,7 @@ struct RambleTaskEditor: View {
     .onAppear { model.refreshStatusOffers() }
   }
 
-  private var modelChoices: [String] { Self.modelChoices(offer, current: draft.model) }
-  private var effortChoices: [String] { Self.effortChoices(offer, model: draft.model, current: draft.effort) }
-
-  /// Offered models plus whatever is set now (it may be a name the agent hasn't advertised yet).
-  /// Shared with Settings › Ramble's planner pickers.
+  /// Offered models plus the current one, which the agent may not have advertised yet.
   static func modelChoices(_ offer: AgentOffer?, current: String?) -> [String] {
     var list = offer?.models.map(\.id) ?? []
     if let current, !list.contains(current) { list.insert(current, at: 0) }

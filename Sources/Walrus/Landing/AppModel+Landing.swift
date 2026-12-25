@@ -1,12 +1,11 @@
 import AppKit
 import WalrusCore
 
-/// Checkouts with a merge being planned, confirmed or run, so a second click can't start
-/// another. An extension can't hold stored state, and nothing needs to observe this.
+/// Checkouts with a merge being planned, confirmed or run, so a second click can't start another.
+/// An extension can't hold stored state, and nothing observes this.
 @MainActor private var mergesInFlight: Set<String> = []
 
-/// Landing an agent's work: which chats offer to merge their branch (the merge itself is
-/// reviewed in `AppModel+GitOperations.swift`), and handing work to a chat's composer.
+/// Merging itself is reviewed in `AppModel+GitOperations.swift`.
 extension AppModel {
   /// Subagent worktrees branch off their parent's checkout and land through the parent
   /// (`finish_agent_worktree`), so only a user thread's own worktree is offered.
@@ -24,8 +23,7 @@ extension AppModel {
 
   func finishMerge(_ key: String) { mergesInFlight.remove(key) }
 
-  /// A stale menu can outlive the conflict. Explain that click locally and leave
-  /// the draft alone if the new plan no longer offers a resolution request.
+  /// A stale menu can outlive the conflict: say so and leave the draft alone.
   func resolveWorktreeConflict(_ plan: MergePlan, chat: UUID) -> String? {
     guard let prompt = plan.resolutionRequest else {
       return plan.refusal ?? "Git no longer reports conflicts with \(plan.base)."
@@ -51,8 +49,7 @@ extension AppModel {
     if thread.isSubagent { SubagentNavigator.shared.open(.session(threadID: id), owner: owner.id) }
   }
 
-  /// "Bring Branch to This Mac…": fetches the branch of a chat on a device into this
-  /// repository, then opens the same review any merge gets. Closing it keeps the branch.
+  /// Then opens the same review any merge gets. Closing it keeps the branch.
   func bringBranchHere(_ thread: ThreadInfo) {
     guard canBringBranchHere(thread), let (wt, device) = deviceWorktree(of: thread),
       let repo = project(for: thread)?.path, !Snapshots.isIsolatedRun else { return }
@@ -64,26 +61,23 @@ extension AppModel {
           RemoteGit.status(of: wt, on: device).map { (dirty: $0.isDirty, base: Git.baseBranch(repo)) }
         }
       }.value
-      @MainActor func note(_ kind: AppNotification.Kind, _ title: String, _ body: String) {
-        postNotification(AppNotification(kind: kind, title: title, body: body, threadID: thread.id, agent: thread.agent))
-      }
       switch result {
-      case .failure(let e): note(.error, "Couldn’t bring “\(wt.branch)” to this Mac", e.message)
+      case .failure(let e): postNotification(.error, "Couldn’t bring “\(wt.branch)” to this Mac", e.message, thread: thread)
       case .success(let found):
         let left = "Uncommitted changes on \(device.displayName) are not in it. Ask the agent to commit them, then bring it again."
         guard let base = found.base, base != wt.branch else {
-          return note(.finished, "“\(wt.branch)” is now on this Mac",
-            "Walrus couldn’t find a main branch to merge it into." + (found.dirty ? " " + left : ""))
+          return postNotification(
+            .finished, "“\(wt.branch)” is now on this Mac",
+            "Walrus couldn’t find a main branch to merge it into." + (found.dirty ? " " + left : ""), thread: thread)
         }
-        if found.dirty { note(.finished, "“\(wt.branch)” is now on this Mac", left) }
+        if found.dirty { postNotification(.finished, "“\(wt.branch)” is now on this Mac", left, thread: thread) }
         reviewGitOperation(.merge(GitBranchName(wt.branch), into: base, fastForward: false),
           project: thread.projectID, cwd: repo)
       }
     }
   }
 
-  /// Puts `text` in the thread's composer and shows the thread. Nothing is sent: the
-  /// composer picks the text up when it is (or becomes) visible, and the user sends it.
+  /// Puts `text` in the thread's composer and shows the thread. Nothing is sent.
   func stageInComposer(_ text: String, thread: UUID) {
     insertIntoComposer(text, thread: thread)
     select(thread)

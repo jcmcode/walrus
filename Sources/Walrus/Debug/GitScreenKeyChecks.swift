@@ -8,31 +8,22 @@ import WalrusCore
 @MainActor
 enum GitScreenKeyChecks {
   static func run(_ model: AppModel, project: Project, feed: GitHubFeed) {
-    var failures: [String] = []
-    func expect(_ ok: Bool, _ what: String) { if !ok { failures.append(what) } }
+    let failures = CheckFailures(), expect = failures.expect
     let size = CGSize(width: 900, height: 500)
-    let characters: [UInt16: String] = [
-      36: "\r", 53: "\u{1b}",
-      125: String(UnicodeScalar(NSDownArrowFunctionKey)!), 126: String(UnicodeScalar(NSUpArrowFunctionKey)!),
-    ]
     func press(_ code: UInt16, _ flags: NSEvent.ModifierFlags = [], in window: NSWindow) {
-      guard let e = Snapshots.keyDown(characters[code] ?? "", code: code, flags, in: window) else { return }
+      guard let e = Snapshots.keyDown(code: code, flags, in: window) else { return }
       // As NSApplication does: a key with ⌘ is offered to the buttons' shortcuts.
       if flags.contains(.command) { _ = window.performKeyEquivalent(with: e) } else { window.sendEvent(e) }
       Snapshots.spin(0.1)
     }
     func type(_ text: String, in window: NSWindow) {
-      guard let field = field(in: window.contentView) else { return expect(false, "no filter field") }
+      guard let field = window.contentView?.descendants(of: NSTextField.self).first(where: \.isEditable) else { return expect(false, "no filter field") }
       window.makeFirstResponder(field)
       field.currentEditor()?.insertText(text)
       Snapshots.spin(0.1)
     }
     func mounted(_ view: some View, _ body: (NSWindow) -> Void) {
-      let window = Snapshots.hiddenWindow(NSHostingView(rootView: view.environment(model)), size: size)
-      Snapshots.spin(0.3)
-      body(window)
-      window.contentView = nil
-      window.close()
+      Snapshots.mounted(view, model, size: size, body)
     }
     /// What the last key asked to assign; nil if it asked nothing.
     func assigned() -> Int? {
@@ -102,16 +93,6 @@ enum GitScreenKeyChecks {
     }
     model.gitGraphProject = nil
 
-    if failures.isEmpty { return print("git screen keys: ok") }
-    for f in failures {
-      print("FAIL git screen keys: \(f)")
-      Snapshots.record("git screen keys: \(f)")
-    }
-  }
-
-  private static func field(in view: NSView?) -> NSTextField? {
-    guard let view else { return nil }
-    if let f = view as? NSTextField, f.isEditable { return f }
-    return view.subviews.lazy.compactMap { field(in: $0) }.first
+    failures.report("git screen keys")
   }
 }

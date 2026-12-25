@@ -43,8 +43,7 @@ enum ThemeSnapshots: SnapshotArea {
             let secondary = (foregrounds.map { ratio($0, over: surface) } + chips).min()!
             minimumSecondary = min(minimumSecondary, secondary, codeMinimum)
             guard body >= 7, secondary >= 4.5, codeMinimum >= 4.5 else {
-              print("theme-contrast failed for \(p.name) \(material) \(tint ?? "original"): \(body), \(secondary), code \(codeMinimum)")
-              exit(1)
+              Snapshots.die("theme-contrast failed for \(p.name) \(material) \(tint ?? "original"): \(body), \(secondary), code \(codeMinimum)")
             }
             minimumText = min(minimumText, body)
           }

@@ -1,12 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// Full-width 24pt bar at the bottom of the window.
-///   left:  project · branch ↑↓ · changes   (or the last git action result)
-///   mid:   agent connection status
-///   right: what is waiting or running, the terminal panel's switch, a View menu (notifications, text size, default
-///          agent, density, accent) and the Settings gear.
-/// The View menu writes straight to `model.config` and save, like the Settings window.
 struct StatusBar: View {
   @Environment(AppModel.self) private var model
   @State private var confirmHostRestart = false
@@ -70,7 +64,6 @@ struct StatusBar: View {
     .themedSurface(.bar)
   }
 
-  /// Active project name in its accent.
   private func projectItem(_ p: Project) -> some View {
     HStack(spacing: 5) {
       Circle().fill(Theme.projectColor(p)).frame(width: 6, height: 6)
@@ -98,17 +91,15 @@ struct StatusBar: View {
       .buttonStyle(.plain)
       .help("Switch checkout or branch · \(cwd)")
     }
-    if let s = summary {
-      if s.changed > 0 {
-        Button { model.toggleChanges() } label: {
-          HStack(spacing: 4) {
-            Circle().fill(Theme.amber).frame(width: 5, height: 5)
-            Text("\(s.changed) changed").foregroundStyle(Theme.textMuted)
-          }
+    if let s = summary, s.changed > 0 {
+      Button { model.toggleChanges() } label: {
+        HStack(spacing: 4) {
+          Circle().fill(Theme.amber).frame(width: 5, height: 5)
+          Text("\(s.changed) changed").foregroundStyle(Theme.textMuted)
         }
-        .buttonStyle(.plain)
-        .help("\(s.staged) staged · \(s.unstaged) modified · \(s.untracked) untracked")
       }
+      .buttonStyle(.plain)
+      .help("\(s.staged) staged · \(s.unstaged) modified · \(s.untracked) untracked")
     }
   }
 
@@ -217,18 +208,18 @@ struct StatusBar: View {
         Divider()
         Menu("Default Agent") {
           Button { update { $0.configuredDefaultAgent = nil } } label: {
-            checkLabel("Automatic", checked: cfg.configuredDefaultAgent == nil)
+            CheckMenuLabel("Automatic", checked: cfg.configuredDefaultAgent == nil)
           }
           ForEach(model.agentChoices(keeping: cfg.configuredDefaultAgent)) { a in
             Button { update { $0.defaultAgent = a.id } } label: {
-              checkLabel(a.name, checked: a.id == cfg.configuredDefaultAgent)
+              CheckMenuLabel(a.name, checked: a.id == cfg.configuredDefaultAgent)
             }
           }
         }
         Menu("Accent Color") {
           ForEach(Theme.accentPresets, id: \.hex) { preset in
             Button { update { $0.accentHex = preset.hex } } label: {
-              checkLabel(preset.name, checked: preset.hex.caseInsensitiveCompare(cfg.accentHex) == .orderedSame)
+              CheckMenuLabel(preset.name, checked: preset.hex.caseInsensitiveCompare(cfg.accentHex) == .orderedSame)
             }
           }
         }
@@ -253,10 +244,6 @@ struct StatusBar: View {
       .accessibilityLabel("Settings")
       .help("Settings (⌘,)")
     }
-  }
-
-  @ViewBuilder private func checkLabel(_ title: String, checked: Bool) -> some View {
-    if checked { Label(title, systemImage: "checkmark") } else { Text(title) }
   }
 
   private func update(_ change: (inout WalrusConfig) -> Void) {

@@ -8,8 +8,7 @@ package struct EditorSelection: Equatable, Sendable {
   package var lines: ClosedRange<Int>?
   /// The selected lines, or nil when there is only a caret.
   package var text: String?
-  /// What exactly was selected, when it is only part of one line: the lines alone wouldn't say
-  /// which name on them the question is about.
+  /// Quote partial lines to identify the exact name in question.
   package var exact: String?
   package var language: Language
   /// The editor holds edits that aren't on disk, so the agent would read something else.
@@ -73,10 +72,8 @@ package enum EditorHandoff {
 
   private static let contextLabel = "Editor context: "
 
-  /// `prompt` with the open file and lines appended, for the composer's "include what I'm
-  /// looking at" switch. The label is on its own last line, so the user sees in the chat
-  /// exactly what was added. A slash command is left alone (its arguments are parsed), and
-  /// so is a prompt that already carries a context (one that came back unsent).
+  /// Show added context on its own final line. Skip parsed slash commands and returned prompts that
+  /// already include context.
   package static func adding(_ s: EditorSelection, to prompt: String) -> String {
     let typed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !typed.hasPrefix("/"), !typed.isEmpty,
@@ -98,8 +95,7 @@ package enum EditorAskPlacement {
   static let gap: CGFloat = 6
   static let margin: CGFloat = 8
 
-  /// Under the selected lines, over them when there is no room, and at the bottom edge when they
-  /// fill the view. Always whole and in view, wherever the code has been scrolled to.
+  /// Keep the card fully visible below or above the selection, falling back to the bottom edge.
   package static func top(selection: ClosedRange<CGFloat>, card: CGFloat, viewport: CGFloat) -> CGFloat {
     let lowest = viewport - card - margin
     var top = selection.upperBound + gap
@@ -111,8 +107,7 @@ package enum EditorAskPlacement {
   }
 }
 
-/// Tab titles that tell apart files of the same name, which are common here: the same file
-/// is often open from two worktrees.
+/// Distinguish the same filename across worktrees.
 package enum EditorTabTitle {
   /// One label per path: the file name, with the nearest folder that differs when needed.
   package static func titles(_ paths: [String]) -> [String] {

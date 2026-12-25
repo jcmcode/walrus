@@ -2,8 +2,6 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Settings › App icon: pick a glyph (classic or a mascot) and its colors, from a preset
-/// palette, the theme accent, or custom colors. Changes apply live to the Dock and menu bar.
 struct AppIconSettingsPage: View {
   @Environment(AppModel.self) private var model
 
@@ -37,7 +35,6 @@ struct AppIconSettingsPage: View {
   }
 }
 
-/// The current icon large, with the menu bar glyph on a light and a dark bar.
 private struct AppIconPreview: View {
   let glyph: AppIconGlyph
   let look: AppIconLook
@@ -112,7 +109,6 @@ private struct GlyphTile: View {
   }
 }
 
-/// Preset palettes, the theme accent and Custom, as swatches.
 private struct PaletteRow: View {
   @Environment(AppModel.self) private var model
 
@@ -180,7 +176,6 @@ private struct PaletteSwatch: View {
   }
 }
 
-/// Background, optional gradient, glyph color and glow, each with quick tint swatches.
 private struct CustomIconColors: View {
   @Environment(AppModel.self) private var model
 

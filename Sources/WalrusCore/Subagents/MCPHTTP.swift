@@ -1,7 +1,6 @@
 import Foundation
 
-/// Limit the whole exchange, including comments, unrelated events and partial
-/// lines. JSON bodies arrive in URLSession chunks, never one byte at a time.
+/// Limits the whole exchange, including comments, unrelated events and partial lines.
 package struct MCPBody {
   package static let limit = 16 * 1024 * 1024
   private let id: RPCID
@@ -56,8 +55,8 @@ package struct MCPBody {
   }
 }
 
-/// One serial delegate queue parses all replies. Removing a pending exchange
-/// before cancellation guarantees exactly one resume, even on an open SSE stream.
+/// One serial delegate queue parses all replies. Removing a pending exchange before cancellation
+/// guarantees exactly one resume, even on an open SSE stream.
 private final class MCPResponses: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   typealias Reply = (HTTPURLResponse, JSON?)
   private final class Pending {
@@ -133,8 +132,8 @@ private final class MCPResponses: NSObject, URLSessionDataDelegate, @unchecked S
   }
 }
 
-/// Streamable HTTP for Test and the stdio helper. Never forward custom headers
-/// on redirects, or store responses in the user's URL cache or cookie jar.
+/// Never forward custom headers on redirects, or store responses in the user's URL cache or cookie
+/// jar.
 package actor MCPHTTP {
   private let responses = MCPResponses()
   private let session: URLSession

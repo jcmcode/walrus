@@ -2,8 +2,8 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// A problem as the editor shows it. Kept in the server's coordinates and placed on the text
-/// when drawn, so one that is a keystroke old lands near its code and never out of range.
+/// Kept in the server's coordinates and placed on the text when drawn, so one a keystroke old lands
+/// near its code and never out of range.
 typealias EditorProblem = LSPDiagnostic
 
 enum EditorLanguageStatus: Equatable {
@@ -18,8 +18,8 @@ enum EditorLanguageStatus: Equatable {
 }
 
 /// The language servers running for files in the editor: one per project folder and language,
-/// started when such a file is on screen. A worktree is its own project, and a server can hold
-/// a gigabyte, so few run at once and ones out of sight stop.
+/// started when such a file is on screen. A worktree is its own project, and a server can hold a
+/// gigabyte, so few run at once and ones out of sight stop.
 @MainActor
 final class LanguageServers {
   private struct Key: Hashable {
@@ -43,7 +43,7 @@ final class LanguageServers {
 
   static let limit = 4
   static let idleTime: Duration = .seconds(600)
-  /// With nothing open in it any more, a server only waits for a tab to come back.
+  /// With nothing open in it, a server only waits for a tab to come back.
   static let emptyTime: Duration = .seconds(30)
   private var entries: [Key: Entry] = [:]
   /// The latest `attach` of each document. One that was overtaken, or whose document has been
@@ -54,8 +54,8 @@ final class LanguageServers {
   /// Replaced by the editor's own checks, which must not start a real server.
   var launcher: (LanguageServerSpec, URL) -> [String]? = { spec, _ in spec.launch() }
 
-  /// Have the right server follow `doc`, starting it if needed. `allowed` is asked again after
-  /// each wait: the setting can be turned off, or the worktree start to go, in the meantime.
+  /// Has the right server follow `doc`, starting it if needed. `allowed` is asked again after each
+  /// wait: the setting can be turned off, or the worktree start to go, meanwhile.
   func attach(_ doc: MarkdownDocument, trusted: Bool, allowed: @MainActor () -> Bool) async {
     let attempt = UUID()
     attempts[ObjectIdentifier(doc)] = (attempt, doc.url.map(LanguageServerClient.key) ?? "")
@@ -128,7 +128,7 @@ final class LanguageServers {
     }
   }
 
-  /// `doc` went off screen. It stays open in the server for a while: switching back is common.
+  /// `doc` stays open in the server for a while: switching back is common.
   func hidden(_ doc: MarkdownDocument) {
     attempts[ObjectIdentifier(doc)] = nil
     for (key, entry) in entries where entry.visible.remove(ObjectIdentifier(doc)) != nil && entry.visible.isEmpty {
@@ -160,7 +160,7 @@ final class LanguageServers {
     doc.server = nil
   }
 
-  /// End the server `doc` uses, so that attaching starts a fresh one.
+  /// Attaching again starts a fresh one.
   func stop(for doc: MarkdownDocument) {
     for (key, entry) in entries where entry.docs.values.contains(where: { $0.doc === doc }) { stop(key) }
   }
@@ -188,7 +188,7 @@ final class LanguageServers {
 
   private static func holds(_ folder: String, _ root: String) -> Bool { root == folder || root.hasPrefix(folder + "/") }
 
-  /// Until those stopped in `folder` are really gone. They run from "/", so the check for
+  /// Waits until those stopped in `folder` are really gone. They run from "/", so the check for
   /// processes working in a worktree doesn't see them.
   func waitUntilStopped(in folder: String) async {
     let root = LanguageServerClient.key(URL(fileURLWithPath: folder))
@@ -245,8 +245,8 @@ extension AppModel {
 
   func allowsIntelligence(_ doc: MarkdownDocument) -> Bool { project(of: doc).map(intelligentProjects.contains) ?? false }
 
-  /// Whether `doc` is in its tab's project or one of its worktrees. A file from anywhere else
-  /// can be opened beside a trusted project, and that says nothing about the code around it.
+  /// Whether `doc` is in its tab's project or one of its worktrees. A file from anywhere else can
+  /// be opened beside a trusted project, and that says nothing about the code around it.
   private func isInProject(_ doc: MarkdownDocument) -> Bool {
     guard let url = doc.url, let id = project(of: doc), let project = projects.first(where: { $0.id == id }) else { return false }
     let folders = Set([project.path] + threads.filter { $0.projectID == id && $0.isWorktree }.map(\.effectiveWorktreePath))
@@ -258,7 +258,6 @@ extension AppModel {
     if let id = project(of: doc) { intelligentProjects.insert(id) }
   }
 
-  /// "Restart" and "Check Again".
   func restartLanguageServer(_ doc: MarkdownDocument) {
     languageServers.stop(for: doc)
     Task { await attachLanguageServer(doc) }
@@ -284,9 +283,8 @@ extension AppModel {
 
   private static let editorTabsKey = "editorTabs"
 
-  /// What a change of which should be saved: everything but where carets are, which moves
-  /// with every line and is picked up along with the next change or on quitting, and the picked
-  /// checkout, which is saved where it is picked.
+  /// What is saved on change: not carets, which move with every line and are picked up with the
+  /// next change or on quitting, nor the picked checkout, which is saved where it is picked.
   var editorTabsShape: [UUID: EditorTabs] {
     markdownDocks.mapValues { dock in
       EditorTabs(
@@ -327,7 +325,7 @@ extension AppModel {
     return saved
   }
 
-  /// Puts tabs back without reading a file: each is read when it is first shown.
+  /// Without reading a file: each is read when first shown.
   func restoreEditorTabs(_ saved: [UUID: EditorTabs]) {
     // A project missing from a state file that couldn't be read in full may be back next time.
     unrestoredTabs = saved.filter { id, _ in !projects.contains { $0.id == id } }
@@ -365,14 +363,13 @@ extension AppModel {
   }
 }
 
-/// What the text view asks of the app.
 struct EditorActions {
   var open: (LSPLocation) -> Void
   var back: () -> Void
   var zoom: (Double?) -> Void
   /// As they are now: a tab that isn't on screen has yet to take up a change.
   var settings: () -> EditorSettings
-  /// Send this to the agent Ask Agent would, about what is selected in that pane.
+  /// Sends this to the agent Ask Agent would, about what is selected in that pane.
   var ask: (String, CodeEditorHost) -> Void
   var handOff: (CodeEditorHost) -> Void
 }

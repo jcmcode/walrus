@@ -4,8 +4,6 @@ import WalrusBrowser
 import WalrusCore
 import WebKit
 
-/// An agent's Walrus browser docked in the workspace: the live page, what the agent is doing
-/// to it, and controls to navigate, take over (pausing the agent's actions) or close it.
 struct BrowserPaneView: View {
   @Environment(AppModel.self) private var model
   let page: BrowserPage
@@ -78,8 +76,7 @@ struct BrowserPaneView: View {
         if !servers.shown.isEmpty { LocalServerList(servers: servers, open: openServer) }
       }
       .overlay {
-        // While the user drives, an accent frame marks the page as theirs. Until the agent's
-        // running action ends, the page holds their input so the two never act at once.
+        // Block user input while `takeOverPending` so user and agent never act at once.
         if page.takeOverPending {
           Theme.bg.opacity(0.25).contentShape(Rectangle()).onTapGesture {}
             .overlay(Rectangle().strokeBorder(Theme.accent.opacity(0.5), style: StrokeStyle(lineWidth: 2, dash: [6, 4])))
@@ -108,13 +105,11 @@ struct BrowserPaneView: View {
   }
 }
 
-/// The local servers offered while the address field is focused and empty. They are looked up
-/// once each time the field gets the focus, never on a timer.
+/// Local servers suggested when the address field is focused and empty; probed on focus, never polled.
 @MainActor
 @Observable
 final class ServerSuggestions {
   private(set) var shown: [LocalServer] = []
-  /// The row the arrow keys are on.
   private(set) var selected: LocalServer?
   /// A row is being pressed. Losing the focus then mustn't take the row away before the click ends.
   @ObservationIgnored private var pressing = false
@@ -199,7 +194,6 @@ final class ServerSuggestions {
   }
 }
 
-/// Local ports that are listening, under the empty address field. The chat's own come first.
 private struct LocalServerList: View {
   let servers: ServerSuggestions
   let open: (LocalServer) -> Void
@@ -234,8 +228,7 @@ private struct LocalServerList: View {
       }
     }
     .padding(.bottom, 5)
-    .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border))
+    .outlined(Theme.raised, radius: Theme.radius)
     .shadow(color: .black.opacity(0.25), radius: 8, y: 3)
     .frame(maxWidth: 380)
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -245,8 +238,7 @@ private struct LocalServerList: View {
   }
 }
 
-/// Takes the pointer and Esc while the user picks an element. Nothing goes on to the page but
-/// scrolling, so they can reach what is off screen.
+/// Captures pointer/Esc during element picking; forwards only scroll events to the page.
 private struct PickerSurface: NSViewRepresentable {
   let page: BrowserPage
   let scale: CGFloat
@@ -319,7 +311,6 @@ final class BrowserPickerView: NSView {
   override func cancelOperation(_ sender: Any?) { onCancel() }
 }
 
-/// Puts `content` exactly over the page as the pane shows it, telling it the page's scale.
 private struct PagePlacement<Content: View>: View {
   let size: BrowserPageSize
   @ViewBuilder let content: (CGFloat) -> Content
@@ -367,7 +358,6 @@ private struct BrowserActionOverlay: View {
   }
 }
 
-/// Title bar: a scratch pane's, naming the page's thread and hiding the pane instead of popping it out.
 private struct BrowserBar: View {
   @Environment(AppModel.self) private var model
   let page: BrowserPage
@@ -397,7 +387,6 @@ private struct BrowserBar: View {
   }
 }
 
-/// Back, forward, reload, the address, and the take-over toggle.
 private struct BrowserToolbar: View {
   @Environment(AppModel.self) private var model
   let page: BrowserPage
@@ -405,13 +394,12 @@ private struct BrowserToolbar: View {
   let open: (LocalServer) -> Void
   var editing: FocusState<Bool>.Binding
   @State private var address = ""
-  /// Too narrow for everything: Take over loses its words and the default-browser button moves
-  /// into the size menu, so the address keeps some room.
+  /// Narrow-pane mode (<460pt): drops Take Over label and moves Open-in-Browser to size menu.
   @State private var compact = false
 
   var body: some View {
     HStack(spacing: 4) {
-      let held = page.takeOverPending  // the agent's last action is still finishing
+      let held = page.takeOverPending
       navButton("chevron.left", help: "Back", enabled: page.canGoBack && !held) { page.userBack() }
       navButton("chevron.right", help: "Forward", enabled: page.canGoForward && !held) { page.userForward() }
       navButton(page.isLoading ? "xmark" : "arrow.clockwise", help: page.isLoading ? "Stop" : "Reload",
@@ -448,8 +436,7 @@ private struct BrowserToolbar: View {
       .padding(.horizontal, 8)
       .frame(maxWidth: .infinity)  // an empty field would otherwise shrink to its placeholder
       .frame(height: 22)
-      .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(editing.wrappedValue ? Theme.accent.opacity(0.7) : Theme.border))
+      .outlined(Theme.raised, stroke: editing.wrappedValue ? Theme.accent.opacity(0.7) : Theme.border, radius: Theme.radius)
 
       PageSizeMenu(page: page, openInBrowser: compact)
       navButton("cursorarrow.rays", help: page.isPicking ? "Stop picking (Esc)" : "Pick an element to add to the thread's message",
@@ -473,8 +460,7 @@ private struct BrowserToolbar: View {
     .onChange(of: page.url) { _, url in if !editing.wrappedValue { address = url?.absoluteString ?? "" } }
   }
 
-  /// The user opened this browser themselves: put them straight into the address field. The
-  /// pane may appear a moment after the request (docking, then layout), hence the short delay.
+  /// Focuses the address field after a 50ms delay so docking/layout finishes first.
   private func focusIfAsked() {
     guard model.browserAddressFocus == page.id else { return }
     model.browserAddressFocus = nil
@@ -500,11 +486,9 @@ private struct BrowserToolbar: View {
   }
 }
 
-/// The size the page is laid out at. The agent's `browser_resize` sets the same one, so a size
-/// that isn't a preset is listed while it applies.
+/// Viewport size picker; includes any non-preset size set by `browser_resize` while active.
 private struct PageSizeMenu: View {
   let page: BrowserPage
-  /// Also offer the page in the default browser, when the toolbar has no room for its button.
   let openInBrowser: Bool
 
   var body: some View {
@@ -563,8 +547,7 @@ private struct TakeOverButton: View {
       .foregroundStyle(page.userInControl ? Theme.bg : Theme.textDim)
       .padding(.horizontal, 8)
       .frame(height: 22)
-      .background(page.userInControl ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(page.userInControl ? .clear : Theme.border))
+      .outlined(page.userInControl ? Theme.accent : Theme.raised, stroke: page.userInControl ? .clear : Theme.border, radius: Theme.radius)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -577,7 +560,6 @@ private struct TakeOverButton: View {
   private var title: String { page.userInControl ? "Hand back" : "Take over" }
 }
 
-/// The list the status line opens at the bottom of the pane.
 enum BrowserDrawer {
   case console, activity
 }
@@ -599,7 +581,6 @@ private struct BrowserDrawerView: View {
   }
 }
 
-/// A drawer's header: what it shows on the left, its actions and ✕ on the right.
 private struct BrowserDrawerHeader<Leading: View, Actions: View>: View {
   let close: () -> Void
   @ViewBuilder let leading: Leading
@@ -628,8 +609,7 @@ private struct BrowserDrawerHeader<Leading: View, Actions: View>: View {
   }
 }
 
-/// The page's console messages and requests. Rows have one fixed height, so the list can be
-/// lazy; the whole text is in the tooltip and the copy menu.
+/// Fixed-height rows so `LazyVStack` is safe; full text is in the tooltip and Copy menu.
 private struct BrowserConsoleList: View {
   @Environment(AppModel.self) private var model
   let page: BrowserPage
@@ -683,7 +663,6 @@ private struct BrowserConsoleList: View {
   }
 }
 
-/// What the agent did in this browser lately, and whether it worked.
 private struct BrowserActivityList: View {
   @Environment(AppModel.self) private var model
   let page: BrowserPage
@@ -744,15 +723,11 @@ private struct BrowserDrawerRow<Mark: View>: View {
     .contentShape(Rectangle())
     .help(text)
     .contextMenu {
-      Button("Copy") {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-      }
+      Button("Copy") { NSPasteboard.copyText(text) }
     }
   }
 }
 
-/// What the agent is doing (or that the user has the wheel), and the console at a glance.
 private struct BrowserStatusLine: View {
   @Environment(AppModel.self) private var model
   let page: BrowserPage
@@ -874,8 +849,7 @@ private struct NoticeStrip: View {
   }
 }
 
-/// Hosts the page's one WKWebView. A pane that goes away (project switch, close) hands it
-/// back to offscreen life, where it keeps loading and answering the agent.
+/// Hosts the page's single `WKWebView`; dismantling detaches it so it keeps running offscreen.
 private struct WebViewHost: NSViewRepresentable {
   let webView: WKWebView
   let pageSize: BrowserPageSize
@@ -887,9 +861,8 @@ private struct WebViewHost: NSViewRepresentable {
   static func dismantleNSView(_ stage: BrowserStage, coordinator: ()) { stage.clear() }
 }
 
-/// Lays the web view out at the page's size and scales it down to fit. The scaling is a view's
-/// bounds, so AppKit converts pointer events and WebKit's own popups to page coordinates, and
-/// the web view still captures at full size.
+/// Scales the web view via `bounds` so AppKit maps pointer events and WebKit popups to page
+/// coordinates while screenshots still capture at full page size.
 final class BrowserStage: NSView {
   private let scaler = NSView()
   private var pageSize = BrowserPageSize.fit

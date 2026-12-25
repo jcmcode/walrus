@@ -36,6 +36,19 @@ struct MessageFocusChecks {
     }
   }
 
+  /// The window the app's own views are driven in, off screen as well as invisible (a real sheet
+  /// comes up over it), and what takes it down again.
+  private func mountApp() -> (NSWindow, close: () -> Void) {
+    let main = Snapshots.hiddenWindow(NSHostingView(rootView: RootView().environment(model)), size: CGSize(width: 1200, height: 800))
+    let hideSheets = Self.hideSheets(over: main)
+    return (main, {
+      NotificationCenter.default.removeObserver(hideSheets)
+      SubagentNavigator.shared.close()
+      Snapshots.spin(0.6)
+      main.discard()
+    })
+  }
+
   /// Picks `hit` as the palette does and watches the keyboard in `windows` all the way to the
   /// find field; then presses Return there. `sheet` gives the window a subagent opens in.
   private func pick(
@@ -71,15 +84,12 @@ struct MessageFocusChecks {
     let session = model.existingSession(hit.chat.id)
     let rows = session?.items.count
     let find = TranscriptCommands.shared.controller(for: hit.chat.id)?.find
-    if model.savedTranscript != nil, let host = window.contentView, let dir = Snapshots.requested,
-      let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-      host.cacheDisplay(in: host.bounds, to: image)
+    if model.savedTranscript != nil, let host = window.contentView, let dir = Snapshots.requested {
       let url = dir.appendingPathComponent("palette-messages-terminal.png")
-      try? image.representation(using: .png, properties: [:])?.write(to: url)
-      print("snapshot \(url.path)")
+      if (try? host.writePNG(to: url)) == true { print("snapshot \(url.path)") }
     }
     let before = find?.current
-    if let press = Snapshots.keyDown("\r", code: 36, in: window) { editor.keyDown(with: press) }
+    if let press = Snapshots.keyDown(code: 36, in: window) { editor.keyDown(with: press) }
     Snapshots.spin(0.3)
     let stepped = (find?.matches.count ?? 0) < 2 || find?.current != before
     check("Return there steps and sends nothing: \(name)",
@@ -92,16 +102,8 @@ struct MessageFocusChecks {
     project: Project, front: ThreadInfo, visible: ThreadInfo, archived: ThreadInfo, unified: ThreadInfo, child: ThreadInfo,
     cold: ThreadInfo, hit: (ThreadInfo, String) -> MessageSearch.Hit?
   ) {
-    // Off screen as well as invisible: a real sheet comes up over this window.
-    let main = Snapshots.hiddenWindow(NSHostingView(rootView: RootView().environment(model)), size: CGSize(width: 1200, height: 800))
-    let hideSheets = Self.hideSheets(over: main)
-    defer {
-      NotificationCenter.default.removeObserver(hideSheets)
-      SubagentNavigator.shared.close()
-      Snapshots.spin(0.6)
-      main.contentView = nil
-      main.close()
-    }
+    let (main, close) = mountApp()
+    defer { close() }
     Snapshots.spin(0.6)
 
     // The checks below mean nothing if composers can't take the keyboard here.
@@ -181,15 +183,8 @@ struct MessageFocusChecks {
   /// The hold on the keyboard is only against what opening a message sets off. Whatever the
   /// user does next gets the keyboard at once.
   func release(front: ThreadInfo, visible: ThreadInfo, child: ThreadInfo, hit: (ThreadInfo, String) -> MessageSearch.Hit?) {
-    let main = Snapshots.hiddenWindow(NSHostingView(rootView: RootView().environment(model)), size: CGSize(width: 1200, height: 800))
-    let hideSheets = Self.hideSheets(over: main)
-    defer {
-      NotificationCenter.default.removeObserver(hideSheets)
-      SubagentNavigator.shared.close()
-      Snapshots.spin(0.6)
-      main.contentView = nil
-      main.close()
-    }
+    let (main, close) = mountApp()
+    defer { close() }
     let commands = TranscriptCommands.shared
     let query = "backoff"
     guard let inVisible = hit(visible, query), let inChild = hit(child, query) else { return check("found: release", false, "") }
@@ -219,11 +214,7 @@ struct MessageFocusChecks {
       guard let editor = editors.min(by: { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX }) else { return }
       // `NSTextView.mouseDown` follows the mouse until it goes up, so that has to be queued.
       let point = editor.convert(NSPoint(x: 4, y: 4), to: nil)
-      func mouse(_ kind: NSEvent.EventType) -> NSEvent? {
-        NSEvent.mouseEvent(
-          with: kind, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-          windowNumber: main.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
-      }
+      @MainActor func mouse(_ kind: NSEvent.EventType) -> NSEvent? { Snapshots.mouse(kind, at: point, in: main, pressure: 1) }
       if let up = mouse(.leftMouseUp) { NSApp.postEvent(up, atStart: true) }
       if let down = mouse(.leftMouseDown) { main.sendEvent(down) }
     }, gets: visible)
@@ -275,8 +266,7 @@ struct MessageFocusChecks {
       NotificationCenter.default.removeObserver(hideSheets)
       Snapshots.spin(0.6)
       model.showPalette = false
-      window.contentView = nil
-      window.close()
+      window.discard()
     }
     var editor: NSTextView? {
       (window.firstResponder as? NSTextView).flatMap { $0.isFieldEditor ? $0 : nil }
@@ -291,10 +281,7 @@ struct MessageFocusChecks {
       editor.insertText(text, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
     }
     func save(_ name: String) {
-      guard let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
-      host.cacheDisplay(in: host.bounds, to: image)
-      try? image.representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("\(name).png"))
-      print("snapshot \(dir.path)/\(name).png")
+      if (try? host.writePNG(to: dir.appendingPathComponent("\(name).png"))) == true { print("snapshot \(dir.path)/\(name).png") }
     }
     var places: Set<CGFloat> = []
     func watch(_ seconds: TimeInterval) {
@@ -314,7 +301,7 @@ struct MessageFocusChecks {
     type(only)
     Snapshots.spin(0.03)
     // Nothing but messages will match, and they aren't here yet.
-    if let editor, let press = Snapshots.keyDown("\r", code: 36, in: window) { editor.keyDown(with: press) }
+    if let editor, let press = Snapshots.keyDown(code: 36, in: window) { editor.keyDown(with: press) }
     Snapshots.spin(0.05)
     check("Return waits for the messages", model.showPalette, "it closed the palette")
     model.showPalette = true
@@ -329,13 +316,7 @@ struct MessageFocusChecks {
     let frame = list.convert(list.bounds, to: nil)
     let hint = NSPoint(x: frame.maxX - 34, y: frame.minY - 15)
     let top = list.documentVisibleRect.minY
-    for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-      if let event = NSEvent.mouseEvent(
-        with: kind, location: hint, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
-        window.sendEvent(event)
-      }
-    }
+    Snapshots.click(hint, in: window)
     Snapshots.spin(0.5)
     // All the way down: this query's one message is the last row.
     let end = (list.documentView?.frame.height ?? 0) - list.contentView.bounds.height
@@ -354,7 +335,7 @@ struct MessageFocusChecks {
         try? Data().write(to: folder.appendingPathComponent(name))
       }
       _ = Shell.run(["git", "init", "-q", cwd])
-      if let editor, let press = Snapshots.keyDown("\r", code: 36, in: window) { editor.keyDown(with: press) }
+      if let editor, let press = Snapshots.keyDown(code: 36, in: window) { editor.keyDown(with: press) }
       let loaded = Snapshots.wait(upTo: 10, step: 0.02) { model.fileIndex[cwd]?.contains("App.swift") == true }
       check("Return retries the file listing without closing search",
         loaded && model.showPalette && model.fileIndexErrors[cwd] == nil && editor?.string == "zzqx nothing says this",
@@ -366,7 +347,7 @@ struct MessageFocusChecks {
     watch(0.6)
     save("palette-messages-files")
     let listed = list.documentView?.frame.height ?? 0
-    if let editor { editor.keyDown(with: Snapshots.keyDown("\r", code: 36, in: window)!) }
+    if let editor { editor.keyDown(with: Snapshots.keyDown(code: 36, in: window)!) }
     Snapshots.spin(0.2)
     check("⌘P finds only files", listed < 120 && model.paletteScope == .files && model.selection != jitter, "\(listed) pt of rows")
     type("app")
@@ -376,15 +357,9 @@ struct MessageFocusChecks {
     type(query)
     watch(0.8)
     let messages = NSPoint(x: hint.x, y: list.convert(list.bounds, to: nil).minY - 15)
-    for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-      if let event = NSEvent.mouseEvent(
-        with: kind, location: messages, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
-        window.sendEvent(event)
-      }
-    }
+    Snapshots.click(messages, in: window)
     Snapshots.spin(0.5)
-    if let editor { editor.keyDown(with: Snapshots.keyDown("\r", code: 36, in: window)!) }
+    if let editor { editor.keyDown(with: Snapshots.keyDown(code: 36, in: window)!) }
     Snapshots.spin(0.3)
     check("Return then opens the message", !model.showPalette && SubagentNavigator.shared.path == [.session(threadID: jitter)],
       "in front \(model.selectedThread?.title ?? "nothing"), sheet \(window.attachedSheet != nil), palette \(model.showPalette), \(SubagentNavigator.shared.path), keyboard \(holder(window))")

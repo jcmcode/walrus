@@ -807,7 +807,7 @@ func acpStreamingSubagentTests(_ t: T) {
       t.expect(prev == items.indices.map { $0 > 0 ? items[$0 - 1].kind : nil }, "\(label): previous kinds")
     }
 
-    // Reducer reports the parent's top-level index for a nested child event.
+    // Reducer reports the parent's top-level index for a nested child event, and the child.
     do {
       var r = TranscriptReducer()
       let meta: JSON = ["claudeCode": ["toolName": "Agent"]]
@@ -815,9 +815,27 @@ func acpStreamingSubagentTests(_ t: T) {
       t.eq(r.apply(.assistant, ["content": ["type": "text", "text": "x"]], now: Date()), .row(1))
       t.eq(
         r.apply(.tool, ["toolCallId": "c", "title": "Read", "_meta": ["claudeCode": ["parentToolUseId": "p"]]], now: Date()),
-        .row(0))
+        .tool(0, child: 0))
       t.eq(r.items.count, 2)
       t.eq(r.items[0].tool?.subagent?.children.count, 1)
+      func tool(_ id: String, parent: String? = nil, agent: Bool = false) -> TranscriptReducer.Edit {
+        var claude: [String: JSON] = ["toolName": agent ? "Agent" : "Read"]
+        claude["parentToolUseId"] = parent.map(JSON.string)
+        return r.apply(.toolUpdate, ["toolCallId": .string(id), "title": .string(id), "_meta": ["claudeCode": .object(claude)]], now: Date())
+      }
+      t.eq(tool("p", agent: true), .tool(0, child: nil))
+      t.eq(tool("n", parent: "p", agent: true), .tool(0, child: 1))
+      t.eq(tool("d", parent: "p"), .tool(0, child: 2))
+      t.eq(tool("c", parent: "p"), .tool(0, child: 0))
+      // Two and three levels down, it is still the first level's child.
+      t.eq(tool("nn", parent: "n", agent: true), .tool(0, child: 1))
+      t.eq(tool("nnn", parent: "nn"), .tool(0, child: 1))
+      t.eq(tool("late", parent: "gone"), .row(2))
+      // Codex ends a nested subagent by its agent id.
+      t.eq(r.apply(.tool, ["toolCallId": "s", "title": "Start", "_meta": ["claudeCode": ["parentToolUseId": "p"]],
+        "rawInput": ["activityKind": "started", "agentThreadId": "x", "agentPath": "a/b"]], now: Date()), .tool(0, child: 3))
+      t.eq(r.apply(.tool, ["toolCallId": "e", "title": "Complete",
+        "rawInput": ["activityKind": "completed", "agentThreadId": "x"]], now: Date()), .tool(0, child: 3))
       t.eq(r.apply(.assistant, ["content": ["type": "text", "text": ""]], now: Date()), .none)
     }
 

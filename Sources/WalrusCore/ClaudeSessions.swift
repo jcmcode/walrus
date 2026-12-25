@@ -7,7 +7,6 @@ public enum ClaudeSessions {
     FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
   }
 
-  /// Claude's directory name for a working directory.
   public static func slug(_ cwd: String) -> String {
     String(cwd.map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" })
   }
@@ -18,9 +17,7 @@ public enum ClaudeSessions {
       atPath: root.appendingPathComponent(slug(cwd)).appendingPathComponent(id + ".jsonl").path)
   }
 
-  /// Id of the newest conversation created in `cwd` at or after `since` (minus a little clock
-  /// slack), skipping `excluding`. Used to adopt a conversation started in Claude's own TUI on a
-  /// thread that had none yet.
+  /// Adopt a new TUI conversation with clock slack when the thread had none.
   public static func newest(
     cwd: String, since: Date, excluding: Set<String> = [], in root: URL = projectsDir
   ) -> String? {

@@ -1,12 +1,11 @@
 import Foundation
 
-/// A directory tree built from flat relative paths (from FileIndex.list).
 public struct FileNode: Identifiable, Equatable, Sendable {
   public var name: String
   public var path: String  // relative to root, no trailing slash
   public let isDir: Bool
   public let children: [FileNode]
-  /// Count once when building the tree off the main thread, even for collapsed folders.
+  /// Counted once when building the tree, off the main thread.
   public let fileCount: Int
   public var id: String { path }
   public init(name: String, path: String, isDir: Bool, children: [FileNode] = []) {
@@ -19,12 +18,12 @@ public struct FileNode: Identifiable, Equatable, Sendable {
 }
 
 public enum FileTree {
-  /// POSIX separates components at every slash, including one followed by a combining mark.
+  /// POSIX separates at every slash, including one followed by a combining mark.
   public static func components(_ path: String) -> [String] {
     path.unicodeScalars.split(separator: "/").map(String.init)
   }
 
-  /// Build a sorted tree (directories first, then case-insensitive name order).
+  /// Directories first, then case-insensitive name order.
   public static func build(_ paths: [String]) -> [FileNode] {
     final class Box {
       var dirs: [String: Box] = [:]
@@ -34,20 +33,24 @@ public enum FileTree {
     let root = Box()
     for p in paths {
       let parts = components(p)
-      guard !parts.isEmpty else { continue }
+      guard let file = parts.last else { continue }
       var cur = root
       for d in parts.dropLast() {
-        let n = cur.dirs[d] ?? Box()
-        cur.dirs[d] = n
-        cur = n
+        if let child = cur.dirs[d] {
+          cur = child
+        } else {
+          let child = Box()
+          cur.dirs[d] = child
+          cur = child
+        }
       }
-      cur.files.insert(parts.last!)
+      cur.files.insert(file)
     }
     func make(_ b: Box, prefix: String) -> [FileNode] {
-      let dirs = b.dirs.keys.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-        .map { name -> FileNode in
+      let dirs = b.dirs.sorted { $0.key.localizedCaseInsensitiveCompare($1.key) == .orderedAscending }
+        .map { name, child -> FileNode in
           let path = prefix + name
-          return FileNode(name: name, path: path, isDir: true, children: make(b.dirs[name]!, prefix: path + "/"))
+          return FileNode(name: name, path: path, isDir: true, children: make(child, prefix: path + "/"))
         }
       let files = b.files.filter { b.dirs[$0] == nil }.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         .map { FileNode(name: $0, path: prefix + $0, isDir: false) }
@@ -69,12 +72,12 @@ public enum FileTree {
     return out
   }
 
-  /// Fuzzy-filter paths with FileIndex.score, best first.
+  /// By FileIndex.score, best first.
   public static func filter(_ paths: [String], query: String, limit: Int = 200) -> [String] {
     FileIndex.matches(paths, query: query, limit: limit).map(\.path)
   }
 
-  /// Ancestor directories of `path` ("a/b/c.txt" -> ["a", "a/b"]).
+  /// "a/b/c.txt" -> ["a", "a/b"].
   public static func ancestors(_ path: String) -> [String] {
     let parts = components(path).dropLast()
     var out: [String] = []

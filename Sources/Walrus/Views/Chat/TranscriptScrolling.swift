@@ -2,8 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Keep high-frequency scroll and layout observations local to this pane. Only a change
-/// in follow mode needs to update SwiftUI (to show or hide the jump button).
+/// Keeps scroll and layout observations local: only a change in follow mode updates SwiftUI.
 @MainActor
 final class TranscriptScrolling: NSObject, ObservableObject {
   @Published private(set) var following = true
@@ -32,13 +31,12 @@ final class TranscriptScrolling: NSObject, ObservableObject {
     var reveal: Reveal?
   }
 
-  /// A jump to a row that may sit in an unmounted page. Until its page and the pages
-  /// around it have mounted and measured, every pass aims at the row again; after that
-  /// the anchor holds an ordinary fixed offset like any reading position.
+  /// A jump to a row that may sit in an unmounted page. Every pass aims at the row again until the
+  /// pages around it have measured; then the anchor holds an ordinary offset.
   private struct Reveal {
-    /// How far into the row to aim, 0...1 of its height (0 puts the row's top in view).
+    /// How far into the row to aim, 0...1 of its height.
     let fraction: CGFloat
-    /// Extra room kept above the row, for a bar overlaid on the transcript.
+    /// Room kept above the row for a bar overlaid on the transcript.
     let margin: CGFloat
     let started: TimeInterval
     let token: Int
@@ -129,8 +127,7 @@ final class TranscriptScrolling: NSObject, ObservableObject {
   func removeRow(_ id: String, in page: Int) { rows[page]?.removeValue(forKey: id) }
 
   @objc private func documentChanged(_ note: Notification) {
-    // AppKit can also deliver the resize first. Sample the stationary clip before
-    // the deferred follow, so a subsequent request to reveal older text wins.
+    // AppKit can resize first: sample the clip now, so a later request to reveal text wins.
     let before = afterGrowth ?? last
     afterGrowth = nil
     if following, let scroll, let doc = scroll.documentView, let before {
@@ -145,8 +142,8 @@ final class TranscriptScrolling: NSObject, ObservableObject {
   }
 
   @objc private func clipChanged(_ note: Notification) {
-    // A request to reveal text can precede a document resize in the same run-loop
-    // pass. Record that movement while it is still distinguishable from reflow.
+    // A request to reveal text can precede a document resize in the same run-loop pass. Record that
+    // movement while it is still distinguishable from reflow.
     if !movingClip, let scroll, let doc = scroll.documentView, let previous = afterGrowth ?? last {
       let position = Position(scroll, doc)
       if (!layoutChanged || afterGrowth != nil), previous.document == position.document,
@@ -203,8 +200,8 @@ final class TranscriptScrolling: NSObject, ObservableObject {
     last = position
   }
 
-  /// The hosting view can measure pages several times before AppKit resizes its document.
-  /// Read the document and clip together after layout and honor intervening user input.
+  /// The hosting view can measure pages several times before AppKit resizes its document. Read the
+  /// document and clip together after layout and honor intervening user input.
   private func schedule() {
     guard !scheduled else { return }
     scheduled = true
@@ -281,23 +278,21 @@ final class TranscriptScrolling: NSObject, ObservableObject {
 // MARK: - Jumping to a row
 
 extension TranscriptScrolling {
-  /// How long a jump keeps re-aiming before its position becomes an ordinary anchor.
-  /// Long enough for the target's page and its neighbours to mount and measure.
+  /// How long a jump re-aims: enough for the target's page and neighbours to mount.
   private static let revealSettle: TimeInterval = 0.5
-  /// A page that never reports the row (it left the transcript) gives up after this.
+  /// Gives up on a page that never reports the row (it left the transcript).
   private static let revealLimit: TimeInterval = 3
 
-  /// Scroll so the row is at the top of the viewport, mounting its page if it is a
-  /// placeholder. `page` is the page's first row index and `estimate` how far down the
-  /// page the row starts (0...1), used until the row reports a real frame. A `fraction`
-  /// above zero aims that far into a tall row instead of at its top.
+  /// Scrolls so the row is at the top of the viewport, mounting its page if needed. `page` is the
+  /// page's first row index and `estimate` how far down the page the row starts (0...1), used until
+  /// the row reports a real frame. A `fraction` above zero aims that far into a tall row.
   ///
-  /// It stops following first: the follow loop detector only counts scrolls made while
-  /// following, so a jump can never look like a layout loop to it.
+  /// It stops following first: the follow loop detector only counts scrolls made while following,
+  /// so a jump can never look like a layout loop.
   func reveal(row id: String, page: Int, estimate: CGFloat, fraction: CGFloat, margin: CGFloat) {
     guard let scroll, let doc = scroll.documentView, let frame = pages[page] else { return }
     let position = Position(scroll, doc)
-    // Everything fits, so there is nowhere to scroll and nothing to stop following.
+    // Everything fits: nowhere to scroll and nothing to stop following.
     guard position.document.height > position.viewport.height else { return }
     setFollowing(false)
     pinRequested = false
@@ -330,10 +325,9 @@ extension TranscriptScrolling {
     }
   }
 
-  /// The row under the top edge of the viewport as an index into `transcript` (the transcript's
-  /// rows in order), and whether it starts at that edge. Nil before the first layout.
-  /// `margin` is the room `reveal` kept above a row (the find bar): the edge is taken
-  /// that far down, or the row a jump just landed on would read as the one after the top.
+  /// As an index into `transcript`, and whether it starts at that edge. Nil before the first
+  /// layout. `margin` is the room `reveal` kept above a row (the find bar): without it, the row a
+  /// jump just landed on would read as the one after the top.
   func topRow(in transcript: [TranscriptRow], margin: CGFloat = 0) -> (index: Int, aligned: Bool)? {
     guard let scroll, let doc = scroll.documentView, !pages.isEmpty, !transcript.isEmpty else { return nil }
     let edge = Position(scroll, doc).top + scroll.contentInsets.top + margin
@@ -352,22 +346,21 @@ extension TranscriptScrolling {
     return (index, abs(frame.minY + under.value.minY - edge) <= 4)
   }
 
-  /// The window this pane is in, for routing menu commands to the transcript in front.
+  /// For routing menu commands to the transcript in front.
   var window: NSWindow? { scroll?.window }
 
-  /// Where a mounted row's top sits below the top of the visible transcript, for the
-  /// layout soak. Nil while its page is a placeholder.
+  /// For the layout soak. Nil while the row's page is a placeholder.
   func visibleOffset(ofRow id: String, in page: Int) -> CGFloat? {
     guard let scroll, let doc = scroll.documentView, let frame = pages[page], let rect = rows[page]?[id]
     else { return nil }
     return frame.minY + rect.minY - Position(scroll, doc).top - scroll.contentInsets.top
   }
 
-  /// A mounted row's height, for the layout soak.
+  /// For the layout soak.
   func height(ofRow id: String, in page: Int) -> CGFloat? { rows[page]?[id]?.height }
 }
 
-/// A zero-size view inside the transcript identifies its own scroll view in a split workspace.
+/// A zero-size view that identifies the transcript's own scroll view in a split workspace.
 struct TranscriptScrollInput: NSViewRepresentable {
   let scrolling: TranscriptScrolling
 

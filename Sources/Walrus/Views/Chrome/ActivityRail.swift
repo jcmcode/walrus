@@ -2,10 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// The rail on the window's right edge: the one place for the open chat's code and git. Every
-/// button has its name under its icon. Panels first (Changes with a changed-file count, outside
-/// Code view, then GitHub, the branch graph), then the branch's pull request and checks, then sync. Push
-/// (Publish on a branch with no upstream) and Pull appear only when they apply.
+/// Right-edge rail for the open chat's code, git, PR, and sync actions.
 struct ActivityRail: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
@@ -67,14 +64,14 @@ struct ActivityRail: View {
       if let s, !elsewhere {
         if s.canPush || git.busy == "push" {
           RailButton(
-            s.hasUpstream ? "Push" : "Publish", symbol: "arrow.up", help: pushHelp(s),
+            s.hasUpstream ? "Push" : "Publish", symbol: "arrow.up", help: ChromeGitMonitor.pushHelp(s),
             badge: GitSyncSummary.badge(s.ahead), busy: git.busy == "push"
           ) { git.push() }
           .disabled(locked || git.busy != nil)
         }
         if s.canPull || git.busy == "pull" {
           RailButton(
-            "Pull", symbol: "arrow.down", help: pullHelp(s), badge: GitSyncSummary.badge(s.behind),
+            "Pull", symbol: "arrow.down", help: ChromeGitMonitor.pullHelp(s), badge: GitSyncSummary.badge(s.behind),
             badgeColor: Theme.blue, busy: git.busy == "pull"
           ) { model.pull(git) }
           .disabled(locked || git.busy != nil)
@@ -107,7 +104,7 @@ struct ActivityRail: View {
         if let u = URL(string: pr.url) { NSWorkspace.shared.open(u) }
       }
       if pr.ci != .none, let cwd = git.cwd {
-        // The roll-up says that something failed; this lists what, fetched on click.
+        // Lists individual check results, fetched on click.
         RailButton(
           "Checks", symbol: "checklist", help: "\(GitHubCIDot.label(pr.ci)) · show checks", active: checksShown,
           tint: checksShown ? nil : GitHubCIDot.color(pr.ci)
@@ -169,17 +166,6 @@ struct ActivityRail: View {
     return "Changes · \(s.changed) files (\(s.staged) staged, \(s.unstaged) modified, \(s.untracked) new) (⇧⌘D)"
   }
 
-  private func pushHelp(_ s: GitSyncSummary) -> String {
-    if s.detached { return "Push · detached HEAD" }
-    if !s.hasUpstream { return "Publish \(s.branch)" }
-    return s.ahead > 0 ? "Push \(s.ahead) commit\(s.ahead == 1 ? "" : "s")" : "Push · up to date"
-  }
-
-  private func pullHelp(_ s: GitSyncSummary) -> String {
-    guard s.hasUpstream else { return "Pull · no upstream" }
-    return s.behind > 0 ? "Pull \(s.behind) commit\(s.behind == 1 ? "" : "s") (fast-forward)" : "Pull · up to date"
-  }
-
   private func prHelp(_ pr: PullRequest) -> String {
     "#\(pr.number) \(pr.title) · \(pr.state.lowercased()) · \(GitHubCIDot.label(pr.ci).lowercased())"
   }
@@ -187,16 +173,10 @@ struct ActivityRail: View {
   private func prColor(_ pr: PullRequest) -> Color {
     if pr.state == "MERGED" { return Theme.purple }
     if pr.state == "CLOSED" { return Theme.textMuted }
-    switch pr.ci {
-    case .passing: return Theme.green
-    case .failing: return Theme.red
-    case .pending: return Theme.amber
-    case .none: return Theme.textDim
-    }
+    return pr.ci == .none ? Theme.textDim : GitHubCIDot.color(pr.ci)
   }
 }
 
-/// Flat: a full-height chrome strip. Glass: a floating inset glass card, like the sidebar.
 struct RailSurface: ViewModifier {
   func body(content: Content) -> some View {
     content
@@ -208,7 +188,6 @@ struct RailSurface: ViewModifier {
   }
 }
 
-/// A rail button: an icon with its name under it, so nothing in the rail has to be guessed.
 struct RailButton: View {
   let title: String
   let symbol: String

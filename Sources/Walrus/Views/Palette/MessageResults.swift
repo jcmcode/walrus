@@ -1,7 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// What a message row shows besides its chat's title.
 struct MessageMatch {
   let snippet: AttributedString
   let detail: String
@@ -60,7 +59,7 @@ extension AppModel {
     guard let thread = threadInfo(for: hit.chat.id) else { return nil }
     return PaletteItem(
       id: "m-" + thread.id.uuidString, category: "Messages", title: thread.title,
-      symbol: Theme.agentSymbol(thread.agent), agent: thread.agent,
+      agent: thread.agent,
       dimmed: hit.chat.archived,
       message: MessageMatch(hit, project: project(for: thread)?.name, device: deviceLabel(thread)),
       action: { [self] in openMessage(hit, query: query) })
@@ -68,8 +67,7 @@ extension AppModel {
 }
 
 extension View {
-  /// Searches messages for `query` once typing pauses, and again when the index has caught
-  /// up. Changing the query cancels the search.
+  /// Debounced message search (140ms) that re-runs when the index revision advances.
   func messageSearch(_ query: String?, results: Binding<MessageResults>) -> some View {
     modifier(MessageSearching(query: query, results: results))
   }

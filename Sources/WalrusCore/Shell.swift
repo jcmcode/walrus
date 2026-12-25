@@ -1,15 +1,13 @@
 import Foundation
 
-/// Running external commands. GUI apps launched from Finder get a minimal PATH,
-/// so we capture the user's login-shell PATH once and use it everywhere.
+/// Cache the login shell's PATH because Finder launches with a minimal one.
 public enum Shell {
   public struct Result: Sendable {
     public var status: Int32
     public var stdout: String
     public var stderr: String
     public var ok: Bool { status == 0 }
-    /// Set by `runBounded` when the program was stopped for printing more than the cap; the
-    /// status is then the signal's, not the program's own.
+    /// On overflow the status reflects the terminating signal.
     public var truncated = false
     package var interrupted = false
 
@@ -29,55 +27,42 @@ public enum Shell {
     return env
   }()
 
-  /// Compute `environment` on a background thread, so the first main-actor read (a login
-  /// shell can take up to 3 s to print its PATH) finds it ready. A static `let` initializes
-  /// once under a lock: a read that races the warm-up waits for that one computation
-  /// instead of starting a second login shell.
+  /// Warm PATH off-main because login shells can take 3 s. Static initialization serializes racing
+  /// reads so only one shell runs.
   public static func warmEnvironment() {
     DispatchQueue.global(qos: .utility).async { _ = environment }
   }
 
-  /// The variables Git reads to pick a repository, index or object store itself (the
-  /// `git rev-parse --local-env-vars` list without the `GIT_CONFIG*` settings). A Walrus
-  /// started from a hook, or by an agent inside one, can inherit them, and they override the
-  /// `-C` folder every call names, so a call would read or write another repository.
+  /// Git hook variables override -C and can redirect reads or writes to another checkout. Use git
+  /// rev-parse --local-env-vars excluding GIT_CONFIG*.
   package static let repositoryVariables: Set<String> = [
     "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX",
     "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE",
   ]
 
-  /// Removes `repositoryVariables` from this process. A Walrus started from a Git hook, or by
-  /// an agent inside one, inherits them, and no GUI app or session host has a use for them:
-  /// they would only point every Git command its agents run at the hook's repository. Call it
-  /// first thing at launch, before anything spawns a process.
+  /// Strip hook variables at launch before the GUI or host spawns anything that might inherit them.
   public static func dropInheritedRepositoryVariables() {
     for name in repositoryVariables { unsetenv(name) }
   }
 
-  /// `base` without `repositoryVariables`: the default environment of `run`, `runBytes` and
-  /// `runWithInput` (Git, `gh`, which runs Git, and the helpers around them). It is defence in
-  /// depth: the app and the session host also remove the variables from their own process
-  /// at launch (`dropInheritedRepositoryVariables`), and `environment`, which agents and
-  /// terminals start from, leaves them out too. A caller that wants one of them (a throwaway
-  /// `GIT_INDEX_FILE`) sets it on top of this.
+  /// Also sanitize command defaults for Git, gh and helpers independently of launch and agent
+  /// cleanup. Add intentional overrides such as a temporary GIT_INDEX_FILE afterward.
   package static func repositoryNeutral(_ base: [String: String] = environment) -> [String: String] {
     base.filter { !repositoryVariables.contains($0.key) }
   }
 
-  /// `environment` for the Git calls whose output or effect has to have a known shape (the
-  /// diffs hunk buttons cut patches from, and `git apply`). Variables Git reads after its
-  /// command line would otherwise reshape them: `GIT_DIFF_OPTS=--unified=0` overrides
-  /// `--unified=3`, `GIT_EXTERNAL_DIFF` replaces the diff, `GIT_CONFIG_*` adds settings,
-  /// and an inherited `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE` points Git at another
-  /// repository or index than the `-C` folder's.
+  private static let gitFormatVariables: Set<String> = [
+    "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF", "GIT_DIFF_PATH_COUNTER", "GIT_DIFF_PATH_TOTAL",
+    "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+  ]
+
+  /// Keep hunk diffs and git apply consistent. GIT_DIFF_OPTS=--unified=0 overrides --unified=3,
+  /// GIT_EXTERNAL_DIFF replaces output and GIT_CONFIG_* injects settings. Repository variables can
+  /// redirect the checkout or index despite -C.
   package static func gitEnvironment(_ base: [String: String] = environment) -> [String: String] {
-    let names: Set<String> = [
-      "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF", "GIT_DIFF_PATH_COUNTER", "GIT_DIFF_PATH_TOTAL",
-      "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
-    ]
-    return repositoryNeutral(base).filter { key, _ in
-      !names.contains(key) && !key.hasPrefix("GIT_CONFIG_KEY_") && !key.hasPrefix("GIT_CONFIG_VALUE_")
+    repositoryNeutral(base).filter { key, _ in
+      !gitFormatVariables.contains(key) && !key.hasPrefix("GIT_CONFIG_KEY_") && !key.hasPrefix("GIT_CONFIG_VALUE_")
     }
   }
 
@@ -101,7 +86,6 @@ public enum Shell {
     return parts.joined(separator: ":")
   }
 
-  /// Resolve a program name against our PATH.
   public static func which(_ name: String) -> String? {
     which(name, path: nil)
   }
@@ -121,11 +105,8 @@ public enum Shell {
     return nil
   }
 
-  /// Run a program synchronously and capture output. Don't call on the main thread
-  /// for anything slow.
-  ///
-  /// `path` replaces the PATH it is looked up in and given. `base` is the environment before
-  /// `repositoryNeutral`; tests pass one that carries `GIT_DIR`.
+  /// Run slow commands off-main. path controls lookup and child PATH. base precedes repository
+  /// cleanup.
   @discardableResult
   public static func run(
     _ args: [String], cwd: String? = nil, timeout: TimeInterval = 30, path: String? = nil,
@@ -139,17 +120,14 @@ public enum Shell {
     return capture(exe, Array(args.dropFirst()), env: env, cwd: cwd, timeout: timeout)
   }
 
-  /// Feed a CLI its prompt or Git its index entries without blocking the caller on stdin.
-  /// `env` is an environment of the caller's choosing (`gitEnvironment`).
+  /// Feed stdin without blocking the caller.
   public static func runWithInput(
     _ exe: String, _ args: [String], input: String, cwd: String?, timeout: TimeInterval, env: [String: String]? = nil
   ) -> Result {
     capture(exe, args, env: env ?? repositoryNeutral(), cwd: cwd, timeout: timeout, input: input)
   }
 
-  /// `run`, with stdout as the bytes the program wrote. `Result.stdout` is decoded with
-  /// replacement characters, so it can't tell a file that isn't UTF-8 from one that really
-  /// contains U+FFFD.
+  /// Decoded stdout can't distinguish invalid UTF-8 from a literal U+FFFD.
   package static func runBytes(
     _ args: [String], cwd: String? = nil, timeout: TimeInterval = 30, env: [String: String]? = nil,
     maxStdout: Int? = nil
@@ -161,9 +139,7 @@ public enum Shell {
       exe, Array(args.dropFirst()), env: env ?? repositoryNeutral(), cwd: cwd, timeout: timeout, maxStdout: maxStdout)
   }
 
-  /// `run` that keeps at most `maxStdoutBytes` of stdout: past that the program is terminated,
-  /// so a huge output (a monorepo's whole `git diff`) is never held in memory just to be cut.
-  /// `Result.truncated` says it happened.
+  /// Terminate on overflow and flag truncation to bound memory even for monorepo diffs.
   package static func runBounded(
     _ args: [String], cwd: String? = nil, timeout: TimeInterval = 30, maxStdoutBytes: Int
   ) -> Result {
@@ -182,8 +158,7 @@ public enum Shell {
     _ exe: String, _ args: [String], env: [String: String]?, cwd: String?,
     timeout: TimeInterval, input: String? = nil, maxStdout: Int? = nil
   ) -> (result: Result, stdout: Data) {
-    // A merge can run many Git commands in a single task. Drain Foundation's pipes
-    // after each capture so later commands can still open their own descriptors.
+    // Drain pipes after each command to avoid exhausting file descriptors during merges.
     autoreleasepool {
       captureProcess(exe, args, env: env, cwd: cwd, timeout: timeout, input: input, maxStdout: maxStdout)
     }
@@ -206,8 +181,7 @@ public enum Shell {
     if let stdin {
       p.standardInput = stdin
       let fd = stdin.fileHandleForWriting.fileDescriptor
-      // A tool may exit before consuming its prompt. Keep EPIPE local to this writer,
-      // and let cancellation close it even if a descendant inherited the reading end.
+      // Localize EPIPE on early exit and allow cancellation even if descendants inherited stdin.
       let flags = fcntl(fd, F_GETFL)
       guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1,
         fcntl(fd, F_SETNOSIGPIPE, 1) != -1 else {
@@ -228,8 +202,8 @@ public enum Shell {
     var outData = Data()
     var errData = Data()
     var truncated = false
-    // EOF may never come when a grandchild inherits a writer. A semaphore can time out
-    // without leaving a group permanently entered by a cancelled readability handler.
+    // Descendants can delay EOF indefinitely. A semaphore allows timeout even if the handler is
+    // cancelled.
     let drained = DispatchSemaphore(value: 0)
     for (pipe, isOut) in [(out, true), (err, false)] {
       pipe.fileHandleForReading.readabilityHandler = { h in

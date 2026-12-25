@@ -1,56 +1,32 @@
 import Foundation
 
-/// How much of the parent checkout's uncommitted work to carry into a new subagent worktree.
+/// How much of the parent's uncommitted work a new subagent worktree gets.
 public enum WorktreeChangesMode: String, Sendable, CaseIterable {
-  /// Start strictly from the resolved base commit with no uncommitted changes carried over.
   case none
-  /// Carry staged and unstaged edits to tracked files (excluding untracked and ignored files).
+  /// Staged and unstaged edits to tracked files.
   case tracked
-  /// Carry tracked edits plus untracked non-ignored files (excluding ignored files).
+  /// Also untracked files, but not ignored ones.
   case all
 }
 
-/// Metadata returned when creating a git worktree for a subagent.
 public struct SubagentWorktreeResult: Equatable, Sendable {
-  /// Root directory of the created git worktree.
-  public var worktreePath: String
-  /// Working directory for the child (either `worktreePath` or the matching subdirectory).
+  public var worktreePath: String { newWorktree.path }
+  /// `worktreePath` or the matching subdirectory.
   public var cwd: String
-  /// Branch checked out in the new worktree.
-  public var branch: String
-  /// Resolved commit SHA the branch started from.
+  public var branch: String { newWorktree.branch }
+  /// The commit the branch started from.
   public var baseSHA: String
-  /// Commit SHA marking the child's starting baseline (equals `baseSHA` unless changes were carried).
-  public var baselineSHA: String
-  /// True when parent's uncommitted changes were captured into the baseline commit.
-  public var changesCarried: Bool
-  /// Primary checkout the worktree is registered with.
-  package var repo = ""
-  /// Receipt for claiming worktree setup; nil unless this result created the checkout.
-  package var freshToken: FreshWorktrees.Token? = nil
-
-  /// Handle for `Git.discardUnusedWorktree` if the spawn is abandoned: the checkout
-  /// is pristine at the baseline, which is where its branch now points.
-  package var newWorktree: Git.NewWorktree {
-    Git.NewWorktree(repo: repo, path: worktreePath, branch: branch, head: baselineSHA, freshToken: freshToken)
-  }
-
-  public init(
-    worktreePath: String, cwd: String, branch: String, baseSHA: String,
-    baselineSHA: String, changesCarried: Bool
-  ) {
-    self.worktreePath = worktreePath
-    self.cwd = cwd
-    self.branch = branch
-    self.baseSHA = baseSHA
-    self.baselineSHA = baselineSHA
-    self.changesCarried = changesCarried
-  }
+  /// The child's starting point (equals `baseSHA` unless changes were carried).
+  public var baselineSHA: String { newWorktree.head }
+  public var changesCarried: Bool { baselineSHA != baseSHA }
+  /// Pristine at the baseline if the spawn is abandoned.
+  package let newWorktree: Git.NewWorktree
+  package var freshToken: FreshWorktrees.Token? { newWorktree.freshToken }
 }
 
 extension Git {
-  /// Symlink-free canonical path, resolving the longest existing ancestor so even removed
-  /// directories under `/var` or `/tmp` compare consistently with git's `/private/...` paths.
+  /// Resolves the longest existing ancestor, so even removed directories under `/var` or `/tmp`
+  /// compare consistently with git's `/private/...` paths.
   public static func canonicalPath(_ path: String) -> String {
     let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
     if let resolved = existingRealPath(standardized) { return resolved }
@@ -69,28 +45,27 @@ extension Git {
     return standardized
   }
 
-  /// True when `path` equals `directory` or is nested inside it (symlink-safe).
+  /// Or equal to it. Symlink-safe.
   public static func path(_ path: String, isInside directory: String) -> Bool {
     containsCheckoutKey(checkoutKey(directory), checkoutKey(path))
   }
 
-  /// Resolve `ref` to a full 40-char commit SHA inside `cwd`, or nil if invalid.
+  /// Nil if `ref` is invalid.
   public static func resolveCommit(_ cwd: String, ref: String = "HEAD") -> String? {
     let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else { return nil }
     return commitID(cwd, trimmed)
   }
 
-  /// Create a linked git worktree for a subagent starting from `base` (default: parent's HEAD),
-  /// mapping the child's `cwd` to the matching repo-relative subdirectory when present, and
-  /// optionally carrying the parent's uncommitted work into a clean baseline commit without
-  /// modifying the parent's index or working files. `skills` keeps Walrus's own skill copies out
-  /// of that baseline, so pass the store wherever there is one.
+  /// Create a linked worktree for a subagent from `base` (default: the parent's HEAD), with `cwd`
+  /// mapped to the matching subdirectory, optionally carrying the parent's uncommitted work into a
+  /// baseline commit without touching the parent's index or files. `skills` keeps Walrus's own
+  /// skill copies out of that baseline, so pass the store wherever there is one.
   package static func createSubagentWorktree(
     parentCWD: String, branch: String, root: String,
     base: String? = nil, changes: WorktreeChangesMode = .none, skills: SkillStore? = nil
   ) -> Result<SubagentWorktreeResult, GitError> {
-    // 1. Validate repo & base ref BEFORE creating any directories on disk.
+    // Validate repo and base ref before creating anything on disk.
     guard let parentTopLevel = topLevel(parentCWD) else {
       return .failure(GitError("'\(parentCWD)' is not inside a git repository"))
     }
@@ -102,14 +77,13 @@ extension Git {
     guard let baseSHA = resolveCommit(parentTopLevel, ref: effectiveBase) else {
       return .failure(GitError("Cannot resolve base '\(effectiveBase)' to a commit"))
     }
-    // 2. Compute parent's subdirectory relative to its worktree root.
     let realParentCWD = canonicalPath(parentCWD)
     let realParentTop = canonicalPath(parentTopLevel)
     let relSubdir = realParentCWD.hasPrefix(realParentTop + "/")
       ? String(realParentCWD.dropFirst(realParentTop.count + 1)) : nil
 
-    // Resolve the starting tree before creating the checkout. A custom worktree root
-    // may be inside the source tree. Post-checkout hooks must see the final files once.
+    // Before creating the checkout: a custom worktree root may be inside the source tree, and
+    // post-checkout hooks must see the final files once.
     var baselineSHA = baseSHA
     if changes != .none {
       guard let parentHeadSHA = effectiveBase == "HEAD" ? baseSHA : resolveCommit(parentTopLevel) else {
@@ -132,29 +106,24 @@ extension Git {
     }
     let wtPath = created.path
 
-    // Map the source subdirectory to the corresponding directory in the new checkout.
     var childCWD = wtPath
     if let relSubdir, !relSubdir.isEmpty {
       let candidate = (wtPath as NSString).appendingPathComponent(relSubdir)
       var isDir: ObjCBool = false
-      // A local directory may be a symlink in the commit we just checked out.
+      // A local directory may be a symlink in the commit just checked out.
       if FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir), isDir.boolValue,
         path(candidate, isInside: wtPath) {
         childCWD = candidate
       }
     }
 
-    var result = SubagentWorktreeResult(
-      worktreePath: wtPath, cwd: childCWD, branch: branch,
-      baseSHA: baseSHA, baselineSHA: baselineSHA, changesCarried: baselineSHA != baseSHA)
-    result.repo = created.repo
     markSubagentCheckout(wtPath, branch: branch)
-    result.freshToken = created.freshToken
-    return .success(result)
+    let handle = NewWorktree(repo: created.repo, path: wtPath, branch: branch, head: baselineSHA, freshToken: created.freshToken)
+    return .success(SubagentWorktreeResult(cwd: childCWD, baseSHA: baseSHA, newWorktree: handle))
   }
 
-  /// Snapshot parent's working tree in a throwaway index (never mutating parent's real index or
-  /// files) and commit any delta as a baseline commit on the child worktree's branch.
+  /// Snapshots the parent's working tree in a throwaway index, never touching its real index or
+  /// files, and commits any delta as a baseline on the child's branch.
   static func carryParentChanges(
     parentTopLevel: String, parentHeadSHA: String, baseSHA: String,
     mode: WorktreeChangesMode, skills: SkillStore?
@@ -163,8 +132,8 @@ extension Git {
       .appendingPathComponent("walrus-carry-index-\(UUID().uuidString)").path
     defer { try? FileManager.default.removeItem(atPath: tmpIndex) }
 
-    // Same neutralised config as `workingTreeForRemoval`: with `core.ignoreStat` (or a
-    // stale fsmonitor) `add` could silently skip edits, and hooks must not run.
+    // Neutralised as in `workingTreeForRemoval`: with `core.ignoreStat` (or a stale fsmonitor)
+    // `add` could silently skip edits, and hooks must not run.
     let indexGit = ["GIT_INDEX_FILE=\(tmpIndex)", "git", "-c", "core.quotepath=true",
                     "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "-c", "core.splitIndex=false",
                     "-c", "core.hooksPath=/dev/null", "-C", parentTopLevel]
@@ -172,8 +141,8 @@ extension Git {
       Shell.run(["env"] + indexGit + args, timeout: 60)
     }
 
-    // Seed the throwaway index from the parent's real index when present so already-staged
-    // new files are preserved under `tracked`; fall back to HEAD's tree otherwise.
+    // Seeded from the parent's real index so already-staged new files survive under `tracked`;
+    // HEAD's tree otherwise.
     let indexPathR = g(parentTopLevel, ["rev-parse", "--git-path", "index"])
     let rawIndex = indexPathR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     let realIndexPath: String? = {
@@ -187,8 +156,8 @@ extension Git {
       } catch {
         return .failure(GitError("Couldn't copy the source index: \(error.localizedDescription)"))
       }
-      // core.ignoreStat=false applies to new entries. The copied index can still
-      // have old assume-unchanged flags that hide real edits from git add.
+      // core.ignoreStat=false only covers new entries: the copied index can have assume-unchanged
+      // flags that hide real edits from git add.
       let flagged = gi(["ls-files", "-v"])
       guard flagged.ok else { return .failure(fail(flagged)) }
       let assumed = flagged.stdout.split(separator: "\n").filter { $0.first?.isLowercase == true }
@@ -206,8 +175,8 @@ extension Git {
     let addFlag = (mode == .all) ? "-A" : "-u"
     var addArgs = ["add", addFlag, "--", "."]
     if mode == .all {
-      // Earlier handoffs may already live below a custom root in this checkout.
-      // Git would stage each nested checkout as a gitlink with no corresponding submodule.
+      // Earlier handoffs may live below a custom root in this checkout, and Git would stage each
+      // nested checkout as a gitlink without a submodule.
       let parent = canonicalPath(parentTopLevel)
       let prefix = parent + "/"
       for tree in worktrees(parentTopLevel) {
@@ -218,7 +187,7 @@ extension Git {
       }
     }
     func skillFiles() -> Shell.Result {
-      gi(["ls-files", "-z", "--", ":(top,icase,glob)**/.agents/**", ":(top,icase,glob)**/.claude/skills/**"])
+      gi(["ls-files", "-z"] + SkillGit.pathspecs)
     }
     let carriesNew = mode == .all && skills != nil
     let before = carriesNew ? skillFiles() : nil
@@ -252,9 +221,8 @@ extension Git {
         repo: parentTopLevel, tree: snapshotTree, parent: baseSHA, message: message).map(Optional.some)
     }
 
-    // Different base commit: three-way merge the parent's edits (parent HEAD → snapshot)
-    // onto `base` entirely in the object database. Unlike a text patch this is byte-exact
-    // (no UTF-8 round trip) and ignores diff config (noprefix, external diff, textconv).
+    // Another base: three-way merge the parent's edits onto it in the object database. Unlike a
+    // text patch this is byte-exact and ignores diff config (noprefix, external diff, textconv).
     let snapshotCommit: String
     switch commitTreeWithFallbackIdentity(
       repo: parentTopLevel, tree: snapshotTree, parent: parentHeadSHA, message: message)
@@ -276,8 +244,8 @@ extension Git {
       repo: parentTopLevel, tree: mergedTree, parent: baseSHA, message: message).map(Optional.some)
   }
 
-  /// Run `commit-tree` (bypassing user hooks/signing) with a fallback identity only when
-  /// `user.name` or `user.email` is not configured in git.
+  /// `commit-tree` bypasses user hooks and signing. The fallback identity is only for when git has
+  /// no `user.name` or `user.email`.
   private static func commitTreeWithFallbackIdentity(
     repo: String, tree: String, parent: String, message: String
   ) -> Result<String, GitError> {
@@ -297,10 +265,14 @@ public struct WorktreeCommit: Equatable, Sendable {
   public var fullSHA: String
   public var subject: String
 
-  public init(sha: String, fullSHA: String, subject: String) {
-    self.sha = sha
-    self.fullSHA = fullSHA
-    self.subject = subject
+  static let format = "%h%x1f%H%x1f%s"
+
+  static func parse(_ log: String) -> [Self] {
+    log.split(separator: "\n").compactMap { line in
+      let fields = line.split(separator: "\u{1f}", maxSplits: 2, omittingEmptySubsequences: false)
+      guard fields.count == 3 else { return nil }
+      return Self(sha: String(fields[0]), fullSHA: String(fields[1]), subject: String(fields[2]))
+    }
   }
 }
 
@@ -343,9 +315,8 @@ public enum WorktreeMergeOutcome: Equatable, Sendable {
 }
 
 extension Git {
-  /// Inspect a subagent worktree: commits and changed files since `baselineSHA`, plus any
-  /// uncommitted edits currently in the checkout. Still inspects the branch via `parentCWD`
-  /// if the worktree directory was already removed.
+  /// Commits and changed files since `baselineSHA`, plus uncommitted edits. Without the worktree
+  /// directory, inspects the branch via `parentCWD`.
   public static func inspectWorktree(
     worktreePath: String, branch: String?, baseSHA: String?, baselineSHA: String?,
     parentCWD: String
@@ -360,7 +331,7 @@ extension Git {
     let headRef: String? = wtExists ? "HEAD" : effectiveBranch.map { "refs/heads/\($0)" }
     let headSHA = headRef.flatMap { resolveCommit(repo, ref: $0) }
 
-    // Resolve baseline: stored baseline → stored base → merge-base with parent HEAD (legacy).
+    // Stored baseline → stored base → merge-base with parent HEAD (legacy).
     var effectiveBaseline = baselineSHA.flatMap { resolveCommit(repo, ref: $0) }
       ?? baseSHA.flatMap { resolveCommit(repo, ref: $0) }
     if effectiveBaseline == nil, let headSHA, let parentTop = topLevel(parentCWD),
@@ -374,17 +345,8 @@ extension Git {
     var diffStat = ""
     if let effectiveBaseline, let headSHA {
       let range = "\(effectiveBaseline)..\(headSHA)"
-      let logR = g(repo, ["log", "--format=%h%x1f%H%x1f%s", range])
-      if logR.ok {
-        for line in logR.stdout.split(separator: "\n", omittingEmptySubsequences: true) {
-          let parts = line.split(separator: "\u{1F}", maxSplits: 2, omittingEmptySubsequences: false)
-          if parts.count == 3 {
-            commits.append(
-              WorktreeCommit(
-                sha: String(parts[0]), fullSHA: String(parts[1]), subject: String(parts[2])))
-          }
-        }
-      }
+      let log = g(repo, ["log", "--format=\(WorktreeCommit.format)", range])
+      if log.ok { commits = WorktreeCommit.parse(log.stdout) }
       if !commits.isEmpty {
         let diffR = g(repo, ["diff", "--name-status", "-z", "-M", range])
         if diffR.ok {
@@ -406,7 +368,6 @@ extension Git {
         uncommitted: uncommitted))
   }
 
-  /// Parse `git diff --name-status -z -M` output.
   static func parseNameStatusZ(_ raw: String) -> [WorktreeChangedFile] {
     var tokens = raw.split(separator: "\0", omittingEmptySubsequences: false)[...]
     var out: [WorktreeChangedFile] = []
@@ -427,11 +388,9 @@ extension Git {
     return WorktreeChangedFile(status: String(status), path: String(first))
   }
 
-  /// Merge a child subagent's branch into the parent's own checkout (which may itself be a
-  /// linked worktree). Refuses when the child has uncommitted edits, when the parent checkout
-  /// is dirty or on a detached HEAD, or when a merge is already in progress. On merge conflict,
-  /// collects the conflicted file list and aborts the merge so the parent checkout stays clean
-  /// and recoverable.
+  /// Merge a child's branch into the parent's own checkout (which may be a linked worktree).
+  /// Refuses when the child has uncommitted edits, or the parent checkout is dirty, detached or
+  /// mid-merge. On conflict it collects the files and aborts, so the parent stays clean.
   public static func mergeWorktreeBranch(
     intoParentCWD parentCWD: String, branch: String, childWorktreePath: String?, subagentID: String,
     expectedHead: String? = nil
@@ -467,8 +426,8 @@ extension Git {
     // A device fetch verified this exact commit. Don't merge a later local writer's work.
     if let expectedHead, tip != expectedHead { return .failure(GitError("The fetched branch moved. Inspect it again.")) }
     let source = expectedHead ?? "refs/heads/\(branch)"
-    // Same list `workingTreeForRemoval` refuses on: a clean tree mid cherry-pick, revert
-    // or rebase would otherwise get a merge commit in the middle of that operation.
+    // A clean tree mid cherry-pick, revert or rebase would otherwise get a merge commit in the
+    // middle of that operation.
     for op in inProgressOperations {
       let pathR = g(parentRoot, ["rev-parse", "--path-format=absolute", "--git-path", op])
       let path = pathR.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -488,9 +447,8 @@ extension Git {
         .alreadyUpToDate(parentPath: parentRoot, parentBranch: parentBranch, childBranch: branch))
     }
 
-    // Dry run in the object database first: a conflicting merge is refused without the
-    // parent checkout ever holding conflict markers that other agents working there
-    // could see, or that `merge --abort` would reset over their concurrent edits.
+    // Dry run in the object database first: the parent checkout must never hold conflict markers
+    // that other agents there could see, or that `merge --abort` would reset over their edits.
     let dryRun = g(
       parentRoot, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "HEAD", source],
       timeout: 120)
@@ -503,7 +461,7 @@ extension Git {
           conflictedFiles: conflicted, summary: "Merge would conflict; the parent checkout was not changed.",
           aborted: true))
     }
-    // `refs/heads/` so a same-named tag can't be merged instead.
+    // So a same-named tag can't be merged instead.
     let r = g(parentRoot, ["merge", "--no-ff", "--no-edit", source], timeout: 120)
     let outSummary = (r.stderr + r.stdout).trimmingCharacters(in: .whitespacesAndNewlines)
     if r.ok {
@@ -529,7 +487,7 @@ extension Git {
     return .failure(fail(r))
   }
 
-  /// "N uncommitted change(s): a, b, c (+k more)", or nil when the checkout is clean.
+  /// "N uncommitted change(s): a, b, c (+k more)", or nil when clean.
   private static func uncommittedSummary(_ cwd: String) -> String? {
     let paths = Set(changedFiles(cwd).map(\.path)).sorted()
     guard !paths.isEmpty else { return nil }

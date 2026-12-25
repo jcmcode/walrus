@@ -9,10 +9,9 @@ private struct PanelKey: Equatable {
   let polls: Bool
 }
 
-/// Git status, staging, inline commit box, and unified diff viewer for a thread's working tree.
+/// Git status, staging, commit box and unified diff viewer for a thread's working tree.
 struct DiffPanel: View {
-  /// The checkout's one model (`AppModel.changes(in:)`), so the panel in Agents and the tab in
-  /// Code share the commit message being written.
+  /// Shared (`AppModel.changes(in:)`), so Agents and Code show the same draft commit message.
   let model: DiffModel
   var threadID: UUID? = nil
   /// A tab of the editor rather than the panel in Agents.
@@ -60,8 +59,7 @@ struct DiffPanel: View {
     .diffModelHost(model, threadID: threadID)
   }
 
-  /// In an editor pane the switch shares the branch's row where there is room, so the header is
-  /// as tall as the one of the file beside it.
+  /// In an editor pane the switch shares the branch's row, to line up with a file's header.
   @ViewBuilder private var header: some View {
     let explain: (() -> Void)? = threadID.map { id in { appModel.explainChanges(model, in: id) } }
     let stacked = VStack(spacing: 0) {
@@ -72,7 +70,6 @@ struct DiffPanel: View {
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 0) {
           if let base = model.branchBase { DiffModeBar(model: model, base: base, inline: true).fixedSize() }
-          // Under this the branch name says too little.
           DiffHeader(model: model, explain: explain).frame(minWidth: 240, idealWidth: 240)
         }
         .frame(height: MarkdownTabBar.headerHeight)
@@ -101,21 +98,20 @@ struct DiffPanel: View {
 
 // MARK: - Hosting
 
-/// Everything a view needs to do to show a checkout's `DiffModel`: tell it that it is on
-/// screen, keep it polled and locked, and ask before discarding. The Changes tab and Source
-/// Control can show one model at once, so only the first of them polls and puts up alerts.
+/// Marks the model as on screen, keeps it polled and locked, and asks before discarding. Several
+/// views can show one model, so only the first of them polls and puts up alerts.
 private struct DiffModelHost: ViewModifier {
   let model: DiffModel
   let threadID: UUID?
   @Environment(AppModel.self) private var appModel
   @State private var host = UUID()
-  /// The model this view joined: its own can change under it without a new identity.
+  /// The view's own model can change under it without a new identity.
   @State private var joined: DiffModel?
 
   private var cwd: String { model.cwd }
   private var leads: Bool { model.leads(host) }
 
-  /// An alert's binding, true only in the view that leads.
+  /// True only in the view that leads.
   private func asking(_ pending: Bool, clear: @escaping () -> Void) -> Binding<Bool> {
     Binding(get: { leads && pending }, set: { if !$0, leads { clear() } })
   }
@@ -125,9 +121,7 @@ private struct DiffModelHost: ViewModifier {
       // Keyed by thread as well: two threads can share one worktree but not a branch base.
       .task(id: PanelKey(cwd: cwd, threadID: threadID, polls: leads)) {
         guard leads, !model.isStaticPreview else { return }
-        // Poll while visible; the task is cancelled when the view goes away. Polling
-        // pauses while Walrus is in the background (refreshing on return) and eases off
-        // while the tree stays the same.
+        // Pauses in the background (refreshing on return) and eases off while nothing changes.
         do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
         // Read here, not in `body`, so the panel doesn't re-render with the thread index.
         model.pinnedBase = threadID.flatMap { appModel.threadInfo(for: $0)?.worktreeBaseSHA }
@@ -213,10 +207,8 @@ final class DiffModel {
   var isStaticPreview = false
   /// Views showing this model. Two for a moment while one replaces the other.
   @ObservationIgnored private var views = 0
-  /// Shown before, and not now.
   @ObservationIgnored private(set) var offScreen = false
-  /// The thread's checkout is missing or being removed or recreated: the panel still shows
-  /// what it last read, but nothing stages, discards or commits into it (`DiffPanel` sets it).
+  /// The checkout is missing or changing: nothing stages, discards or commits into it.
   var locked = false
   var status = GitStatus() {
     didSet {
@@ -233,8 +225,7 @@ final class DiffModel {
   var pr: PullRequest?
   var refreshing = false
   var pendingDiscard: GitFileChange?
-  /// A hunk waiting for the discard confirmation: which hunk of which diff the user saw.
-  /// The diff is read again when they confirm (`Git.applyHunk`).
+  /// Of the diff the user saw; it is read again when they confirm (`Git.applyHunk`).
   struct PendingHunk {
     let reference: String
     let path: String
@@ -246,35 +237,30 @@ final class DiffModel {
   var commitMessage = ""
   var committing = false
   var commitSuccess: String?
-  /// What Stage All or a commit of everything did with skills that may or may not be the user's.
+  /// What Stage All or a commit of everything did with skills that may not be the user's.
   var skillNote: String?
-  /// A generated commit message is on its way (one CLI run of the thread's agent).
+  /// One CLI run of the thread's agent is generating a commit message.
   var generatingMessage = false
-  /// Why the last generation failed, shown under the commit field.
+  /// Shown under the commit field.
   var generateError: String?
-  /// A message that arrived after the user had started typing their own. It is offered
-  /// beside the field instead of replacing their text.
+  /// Arrived after the user started typing: offered beside the field, never replacing their text.
   var generatedMessage: String?
 
-  /// What the list and viewer show. Working tree is the staging view. Branch is a read-only
-  /// review of everything since the branch left its base, so work an agent has already
-  /// committed can still be read here.
+  /// Branch is a read-only review of everything since the branch left its base, commits included.
   enum Mode { case workingTree, branch }
   private(set) var mode = Mode.workingTree
-  /// Where the branch review starts. Nil hides the toggle: there is no base branch, this IS
-  /// the base branch, or nothing has been committed since.
+  /// Nil hides the toggle: no base branch, this IS it, or nothing committed since.
   var branchBase: BranchBase?
   var branchFiles: [GitFileChange] = []
   var branchStats: [String: [Int]] = [:]
   var branchLoaded = false
-  /// The commit the thread's worktree was created from, when Walrus recorded one.
+  /// The commit the thread's worktree was created from, when recorded.
   @ObservationIgnored var pinnedBase: String?
   /// HEAD and branch the base was last resolved for, and when (see `branchBaseMaxAge`).
   @ObservationIgnored private var branchBaseKey: String?
   @ObservationIgnored private var branchBaseResolved = Date.distantPast
   /// What the branch list was last built from; equal means nothing to redo.
   @ObservationIgnored private var branchToken: BranchToken?
-  /// The row to return to in the mode that isn't showing.
   @ObservationIgnored private var otherSelection: String?
 
   private var token: Token?
@@ -289,7 +275,7 @@ final class DiffModel {
 
   var isOnScreen: Bool { views > 0 }
 
-  /// The views showing this model, oldest first (`DiffModelHost`).
+  /// Oldest first (`DiffModelHost`).
   private var hosts: [UUID] = []
   func join(_ host: UUID) { if !hosts.contains(host) { hosts.append(host) } }
   func leave(_ host: UUID) { hosts.removeAll { $0 == host } }
@@ -301,10 +287,9 @@ final class DiffModel {
     offScreen = false
   }
 
-  /// Off screen nothing polls, so what was read is soon wrong: a Commit enabled by it could
-  /// stage more than the user saw. Drop it (diffs are also large) and keep only what is the
-  /// user's: the message, the mode and the picked file. Coming back shows, and allows, nothing
-  /// until Git has been read again.
+  /// Off screen nothing polls, so what was read is soon wrong: a Commit enabled by it could stage
+  /// more than the user saw. Drop it (diffs are also large) and keep only the user's message, mode
+  /// and picked file. Coming back shows, and allows, nothing until Git has been read again.
   func disappeared() {
     views -= 1
     // Another view still shows it and may be waiting for that diff.
@@ -334,7 +319,6 @@ final class DiffModel {
     .seconds(min(3 + max(0, unchanged - 20), 8))
   }
 
-  /// The files of the list that is showing.
   var listed: [GitFileChange] { mode == .branch ? branchFiles : status.files }
 
   var selected: GitFileChange? {
@@ -391,13 +375,10 @@ final class DiffModel {
       let sameStatus = raw == last?.raw
       let st = sameStatus ? previousStatus : Git.parseStatus(raw)
       if sameStatus, st.files.isEmpty { return .unchanged }
-      // Kept for a clean tree too: branch review rows are relative to the repository root,
-      // and a thread may run in a subdirectory of it.
-      // A forced refresh asks Git again: the folder can become a repository of its own
-      // while the panel is open, and Open and Reveal would keep using the old root.
+      // For a clean tree too: branch review rows are relative to the repository root, not `cwd`. A
+      // forced refresh asks Git again: the folder can become a repository of its own meanwhile.
       let root = force ? Git.topLevel(cwd) ?? knownRoot : knownRoot ?? Git.topLevel(cwd)
-      // Staged blob IDs are in porcelain. Only unstaged files have worktree
-      // changes that can affect numstat while the porcelain output stays equal.
+      // Porcelain has staged blob IDs; only unstaged files can change numstat without changing it.
       let modified = st.files.filter { $0.area == .unstaged }
         .map { file -> Date? in
           let path = (root ?? cwd) + "/" + file.path
@@ -455,8 +436,7 @@ final class DiffModel {
     await refreshBranch(force: force)
   }
 
-  /// The identity of HEAD inside a porcelain v2 status: its commit and branch name. Only the
-  /// header records at the front are read, not the file list after them.
+  /// The commit and branch of a porcelain v2 status, from the header records at the front only.
   private nonisolated static func headKey(_ raw: String) -> String {
     var key: [Substring] = []
     var rest = Substring(raw)
@@ -468,15 +448,13 @@ final class DiffModel {
     return key.joined(separator: "\n")
   }
 
-  /// How long a resolved base is trusted while HEAD stays put. The base branch can move on
-  /// its own (another worktree merges this branch into it), and nothing in this checkout's
-  /// status shows that.
+  /// How long a resolved base is trusted while HEAD stays put. The base branch can move on its own
+  /// (another worktree merges this branch into it), which this checkout's status doesn't show.
   nonisolated static let branchBaseMaxAge: TimeInterval = 30
 
-  /// Runs after every status poll and costs no Git call when nothing moved: the base is
-  /// resolved again when HEAD changes or every `branchBaseMaxAge`, and the file list is
-  /// rebuilt only while Branch is showing and the status token (which carries HEAD) or the
-  /// base changed.
+  /// Runs after every status poll and costs no Git call when nothing moved: the base is resolved
+  /// again when HEAD changes or every `branchBaseMaxAge`, and the file list is rebuilt only while
+  /// Branch is showing and the status token (which carries HEAD) or the base changed.
   private func refreshBranch(force: Bool = false) async {
     guard !isStaticPreview, !offScreen else { return }
     guard !notRepo, let token else {
@@ -539,7 +517,7 @@ final class DiffModel {
     loadDiff()
   }
 
-  /// Cancel and replace the request synchronously, even when the new selection has the same ID.
+  /// Replaces the request synchronously, even when the new selection has the same ID.
   @discardableResult
   private func loadDiff() -> Task<Void, Never>? {
     cancelDiffLoad()
@@ -572,7 +550,7 @@ final class DiffModel {
 
   // MARK: Actions
 
-  /// Runs a git operation on `cwd` off the main actor, then refreshes.
+  /// Off the main actor, then refreshes.
   private func mutate(_ op: @escaping @Sendable (String) -> Result<Void, GitError>) {
     guard !locked, loaded else { return }
     let cwd = cwd
@@ -603,9 +581,8 @@ final class DiffModel {
     mutate { Git.discard($0, path: c.path, untracked: c.area == .untracked, renamedFrom: c.renamedFrom) }
   }
 
-  /// Which per-hunk buttons a file's diff gets. A lone hunk is only safe to apply for a
-  /// plain modification: a new, deleted, renamed, copied, conflicted or binary file keeps
-  /// the whole-file buttons, and a branch review changes nothing.
+  /// A lone hunk is only safe to apply for a plain modification: a new, deleted, renamed, copied,
+  /// conflicted or binary file keeps the whole-file buttons, and a branch review changes nothing.
   enum HunkOps { case none, unstaged, staged }
 
   func hunkOps(_ c: GitFileChange, _ d: DiffPresentation) -> HunkOps {
@@ -617,10 +594,8 @@ final class DiffModel {
     }
   }
 
-  /// Stage, unstage or (after confirming) discard the hunk whose header is row `index`.
-  /// The diff on show only says which hunk is meant: `Git.applyHunk` reads the file's diff
-  /// again and refuses unless that exact hunk is still in it, and the refresh that follows
-  /// every action then shows what is really there.
+  /// The diff on show only says which hunk is meant: `Git.applyHunk` reads the file's diff again
+  /// and refuses unless that exact hunk is still in it.
   func applyHunk(at index: Int, _ action: HunkAction) {
     guard let c = selected, let d = diff, let h = d.hunk(at: index) else { return }
     let allowed: [HunkAction] =
@@ -674,8 +649,7 @@ final class DiffModel {
     }
   }
 
-  /// Fill the commit field from the staged diff, or from every change when nothing is staged.
-  /// Only ever called from a click: it runs the agent's CLI once and spends tokens.
+  /// From the staged diff, else every change. Only from a click: it spends the agent's tokens.
   func generateCommitMessage(agent: String) {
     guard !generatingMessage, !isStaticPreview, !Snapshots.isIsolatedRun,
       CommitMessageAI.supportedAgents.contains(agent)
@@ -723,7 +697,7 @@ final class DiffModel {
 
 private struct DiffHeader: View {
   let model: DiffModel
-  /// Ask the chat's agent about the whole set. Nil without a chat.
+  /// Asks the chat's agent about the whole set. Nil without a chat.
   let explain: (() -> Void)?
 
   var body: some View {
@@ -793,8 +767,7 @@ private struct DiffHeader: View {
   }
 }
 
-/// The Working Tree / Branch switch. It sits under the header in its own row, and only when
-/// the branch has a base to compare with.
+/// In its own row under the header, and only when the branch has a base to compare with.
 private struct DiffModeBar: View {
   let model: DiffModel
   let base: BranchBase
@@ -879,16 +852,15 @@ private struct PRBadge: View {
 
 // MARK: - Inline Commit Bar
 
-/// The commit message being written, with its generate button. ⌘⏎ commits.
+/// ⌘⏎ commits.
 struct CommitMessageField: View {
   @Bindable var model: DiffModel
   let threadID: UUID?
   let appModel: AppModel
   var lines = 1...3
 
-  /// The agent whose CLI writes the message: the thread's own, and only when the helper has
-  /// a command line for it and it is on and installed. The diff is never handed to another
-  /// provider, so a custom agent gets no button. Resolved when the bar appears and again on
+  /// The thread's own agent, only when the helper has a command line for it and it is on and
+  /// installed. The diff is never handed to another provider. Resolved when the bar appears and on
   /// click, not in `body`, so the bar doesn't re-render with the thread index.
   @State private var generator: AgentSpec?
 
@@ -922,7 +894,6 @@ struct CommitMessageField: View {
         : "Write message with \(generator.name) from \(model.stagedCount > 0 ? "the staged changes" : "all changes") (runs its CLI once)")
   }
 
-  /// Why generation failed, or a message that arrived after the user started typing.
   @ViewBuilder private var generateNote: some View {
     if let error = model.generateError {
       HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -993,8 +964,6 @@ private struct CommitBar: View {
   let threadID: UUID?
   let appModel: AppModel
 
-  private var canCommit: Bool { model.canCommit }
-
   private var buttonTitle: String {
     if model.committing { return "Committing…" }
     if model.stagedCount > 0 { return "Commit (\(model.stagedCount))" }
@@ -1003,6 +972,7 @@ private struct CommitBar: View {
 
   var body: some View {
     VStack(spacing: 6) {
+      let canCommit = model.canCommit
       CommitMessageField(model: model, threadID: threadID, appModel: appModel)
 
       HStack(spacing: 6) {
@@ -1044,8 +1014,7 @@ private struct CommitBar: View {
 
 // MARK: - File list
 
-/// The changed files over the selected one's diff, or beside it where there is room (the
-/// editor's Changes tab): stacked, the list takes height from lines that have width to spare.
+/// Beside it where there is room: stacked, the list takes height the diff needs.
 private struct DiffFiles: View {
   let model: DiffModel
   let threadID: UUID?
@@ -1074,8 +1043,7 @@ private struct FileListView: View {
 
   private static let headerHeight: CGFloat = 24, padding: CGFloat = 4
 
-  /// What the rows take, so a short list leaves the rest to the diff. Worked out rather than
-  /// measured: a lazy list only knows the rows it has made.
+  /// So a short list leaves the rest to the diff. A lazy list can't measure unmade rows.
   static func height(_ model: DiffModel) -> CGFloat {
     let sections = model.mode == .branch
       ? [model.branchFiles.count]
@@ -1100,7 +1068,7 @@ private struct FileListView: View {
     .background(Theme.sidebar)
   }
 
-  /// One flat, read-only list: a branch review has no staging areas.
+  /// A branch review has no staging areas.
   @ViewBuilder
   private var branchSection: some View {
     header("Changed on branch", count: model.branchFiles.count) {}
@@ -1142,7 +1110,7 @@ private struct FileListView: View {
   }
 }
 
-/// One changed file, in the Changes tab and in Source Control.
+/// In the Changes tab and in Source Control.
 struct ChangeRow: View {
   static let height: CGFloat = 24
   let model: DiffModel
@@ -1237,7 +1205,7 @@ struct ChangeRow: View {
       }
       if !readOnly && !model.locked {
         if !pinned { stageButton }
-        if change.area != .staged, change.canDiscard {
+        if change.canDiscard {
           icon(
             "arrow.uturn.backward.circle",
             change.area == .untracked ? "Delete file…" : "Discard…", Theme.red
@@ -1268,7 +1236,6 @@ struct ChangeRow: View {
   }
 }
 
-/// The color of a file's status letter, here and in a commit's file list.
 @MainActor func gitStatusColor(_ code: Character) -> Color {
   switch code {
   case "A", "?": Theme.green
@@ -1279,7 +1246,7 @@ struct ChangeRow: View {
   }
 }
 
-/// "+12 -3" for a file or its diff, leaving out a zero.
+/// "+12 -3", leaving out a zero.
 @MainActor private func addedRemoved(_ added: Int, _ removed: Int) -> some View {
   HStack(spacing: 4) {
     if added > 0 { Text("+\(added)").foregroundStyle(Theme.green) }
@@ -1295,18 +1262,16 @@ private let charWidth: CGFloat = {
   return ("M" as NSString).size(withAttributes: [.font: f]).width
 }()
 private let gutterWidth: CGFloat = 38
-/// Space after each line-number gutter.
 private let gutterGap: CGFloat = 4
 private let signWidth: CGFloat = 16
-/// Space after the text, inside the row.
 private let textTrailing: CGFloat = 12
-/// Everything in a code row that isn't text. `DiffRowView.line` lays out from these same
-/// constants, so the width reserved for the longest line can't drift from the drawn row.
+/// Everything in a code row that isn't text. `DiffRowView.line` lays out from these same constants,
+/// so the width reserved for the longest line can't drift from the drawn row.
 private let rowFixedWidth = (gutterWidth + gutterGap) * 2 + signWidth + textTrailing
 private let rowCap = 5000
 
-/// The SwiftUI body reads this immutable layout as selection, hover, and poll state
-/// change. Splitting and measuring a large patch belongs on the diff-loading task.
+/// An immutable layout for the SwiftUI body to read as selection, hover, and poll state change.
+/// Splitting and measuring a large patch belongs on the diff-loading task.
 struct DiffPresentation: Sendable {
   let rows: [DiffLine]
   let isBinary: Bool
@@ -1325,8 +1290,7 @@ struct DiffPresentation: Sendable {
   private(set) var untracked: Stamp?
   /// The diff as Git printed it. A single-hunk patch needs the file header `rows` leaves out.
   private(set) var raw = ""
-  /// False when no hunk of this diff can be applied on its own, so the hunk buttons stay
-  /// hidden: above all a file that is not UTF-8, whose bytes the diff text no longer holds.
+  /// False above all for a file that is not UTF-8, whose bytes the diff text no longer holds.
   private(set) var hunkable = true
 
   /// `base` is the commit a branch review starts from; nil shows the change's own area.
@@ -1334,7 +1298,7 @@ struct DiffPresentation: Sendable {
     cwd: String, change: GitFileChange, untracked: URL?, base: String? = nil
   ) async -> Self? {
     guard !Task.isCancelled else { return nil }
-    // Take the sample before reading so a write during git diff is picked up by the next poll.
+    // Sampled before reading so a write during git diff is picked up by the next poll.
     let before = untracked.map(Stamp.init)
     // A branch review has no hunk actions, so whether its text is exact doesn't matter.
     let read = base.map { (text: Git.fileDiff(cwd, change: change, base: $0), exact: false) }
@@ -1370,11 +1334,10 @@ struct DiffPresentation: Sendable {
     return pageWidths[(count - 1) / rowCap]
   }
 
-  /// The hunk whose header is row `index`: its place among the file's hunks, and its lines.
-  /// Worked out on a click, so rows don't each carry a copy of their hunk.
+  /// Its place among the file's hunks, and its lines. Worked out on a click, not kept per row.
   func hunk(at index: Int) -> (ordinal: Int, header: String, lines: [DiffLine])? {
     guard rows.indices.contains(index), rows[index].kind == .hunk else { return nil }
-    let ordinal = rows[..<index].reduce(0) { $0 + ($1.kind == .hunk ? 1 : 0) }
+    let ordinal = rows[..<index].count { $0.kind == .hunk }
     let end = rows[(index + 1)...].firstIndex { $0.kind == .hunk } ?? rows.endIndex
     return (ordinal, rows[index].text, Array(rows[(index + 1)..<end]))
   }
@@ -1491,20 +1454,17 @@ private struct DiffRowView: View {
   let row: DiffLine
   let minWidth: CGFloat
   let index: Int
-  /// Repo-relative path of the file on show, for `path:line` references.
+  /// Repo-relative, for `path:line` references.
   let path: String
   let threadID: UUID?
-  /// Which stage / unstage / discard buttons a hunk header shows.
   let hunkOps: DiffModel.HunkOps
-  // References only: `body` reads nothing from them, so a row re-renders for its own hover
-  // and never for the model's polls or another row's hover.
+  // `body` reads nothing from these, so polls and other rows' hovers never re-render a row.
   let model: DiffModel
   let appModel: AppModel
   @State private var hover = false
   @State private var commenting = false
-  /// The line the popover was opened on. Rows are matched by index, so a poll that changes
-  /// the file can put another line here while the popover is open; the comment still goes
-  /// to the line the user chose, and the popover quotes it.
+  /// The line the popover was opened on. Rows are matched by index, so a poll can put another line
+  /// here; the comment still goes to the line the user chose.
   @State private var commentTarget: DiffLine?
 
   var body: some View {
@@ -1554,8 +1514,7 @@ private struct DiffRowView: View {
         comment in
         commenting = false
         let block = DiffComment.line(path: path, row: target, comment: comment)
-        // After the popover lets go of the keyboard, so the composer can take it. The insert
-        // decides how the block is set off from the text already there, and never sends.
+        // After the popover lets go of the keyboard. The insert never sends.
         DispatchQueue.main.async { appModel.insertIntoComposer(block, thread: threadID) }
       }
     }
@@ -1575,7 +1534,7 @@ private struct DiffRowView: View {
     }
   }
 
-  /// Shorter than the header text beside it, so the row's height stays what it was.
+  /// Shorter than the header text beside it, so it doesn't change the row's height.
   private func hunkButton(_ title: String, _ color: Color, help: String, _ action: @escaping () -> Void)
     -> some View
   {
@@ -1677,7 +1636,7 @@ private struct DiffRowView: View {
   }
 }
 
-/// One line of comment for a diff line. Return or the button puts it in the composer.
+/// Return or the button puts it in the composer.
 private struct DiffCommentPopover: View {
   let reference: String
   let quoted: String
@@ -1729,7 +1688,7 @@ private struct DiffCommentPopover: View {
   }
 }
 
-/// Snapshot only: the comment popover's content (a popover itself can't render offscreen).
+/// For snapshots: a popover itself can't render offscreen.
 struct DiffCommentPreview: View {
   var body: some View {
     DiffCommentPopover(

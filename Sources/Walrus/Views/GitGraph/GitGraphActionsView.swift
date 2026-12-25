@@ -1,10 +1,33 @@
 import SwiftUI
 import WalrusCore
 
-/// A branch in the inspector: where it stands, where it is open and what can be done with it.
+extension AppModel {
+  func performGitGraphAction(_ action: GitGraphAction, project: Project, cwd: String) {
+    switch action.kind {
+    case .review(let operation):
+      reviewGitOperation(operation, project: project.id, cwd: cwd)
+    case .goTo(let path):
+      // Keep project.path's spelling when paths only differ by symlink.
+      let isProject = Git.canonicalPath(project.path) == Git.canonicalPath(path)
+      openGitGraph(project, cwd: isProject ? project.path : path)
+    case .removeWorktree(let path):
+      // Chat-owned worktrees use the sidebar's removal dialog.
+      let owner = threads.first {
+        $0.isWorktree && Git.canonicalPath($0.effectiveWorktreePath) == Git.canonicalPath(path)
+          && worktreeRelease(for: $0) != nil
+      }
+      if let owner {
+        worktreeRemovalRequest = owner.id
+      } else {
+        reviewGitOperation(.removeWorktree(path: path), project: project.id, cwd: cwd)
+      }
+    }
+  }
+}
+
 struct GitBranchSection: View {
   let branch: GitBranchSummary
-  /// Other branches whose latest commit is this one too.
+  /// Other branches at the same tip commit.
   let others: [GitBranchSummary]
   let graph: GitGraphData
   let worktrees: [GitWorktree]
@@ -68,8 +91,7 @@ struct GitBranchSection: View {
   }
 
   private func line(_ text: String) -> some View {
-    InlineCodeText(
-      text, baseFont: Theme.ui(12), monoFont: Theme.mono(11.5), baseColor: Theme.textMuted, codeColor: Theme.textDim)
+    InlineCodeText(raw: text)
       .fixedSize(horizontal: false, vertical: true)
   }
 }
@@ -97,7 +119,7 @@ private struct GitActionRow: View {
 
 // MARK: - Menus
 
-/// Its own view, so it is worked out when it opens and not for every row (agent-docs/ui.md).
+/// Separate view so menu actions compute on open, not per row (agent-docs/ui.md).
 struct GitBranchMenu: View {
   let branch: GitBranchSummary
   let graph: GitGraphData
@@ -130,7 +152,7 @@ struct GitRefMenu: View {
   let perform: (GitGraphAction) -> Void
 
   var body: some View {
-    // Tags and a detached HEAD have nothing of their own: their menu is the commit's.
+    // Tags and detached HEAD fall back to the commit menu.
     if ref.kind == .local || ref.kind == .remote,
       let branch = graph.branches.first(where: { $0.name == ref.name && $0.isRemote == (ref.kind == .remote) })
     {
@@ -166,7 +188,6 @@ struct GitCommitMenu: View {
 
 // MARK: - Bars
 
-/// A line over the graph about the repository's state, with what to do about it.
 private struct GitScreenBar<Actions: View>: View {
   let symbol: String
   let tint: Color
@@ -194,7 +215,6 @@ private struct GitScreenBar<Actions: View>: View {
   }
 }
 
-/// A merge or rebase left half done, by an agent or in a terminal.
 struct GitUnfinishedBar: View {
   let operation: GitUnfinishedOperation
   let chats: [ThreadInfo]
@@ -215,13 +235,11 @@ struct GitUnfinishedBar: View {
   }
 }
 
-/// What the last operation did, with the one way back.
 struct GitOutcomeBar: View {
   @Environment(AppModel.self) private var model
   let outcome: GitOperationOutcome
   let go: (String) -> Void
   @State private var undoing = false
-  /// Why undo wouldn't, once it has been tried.
   @State private var refusal: String?
 
   var body: some View {
@@ -248,7 +266,6 @@ struct GitOutcomeBar: View {
     Task {
       refusal = await model.undoGitOperation()
       undoing = false
-      // Undone, so what this bar says is no longer so.
       if refusal == nil, model.gitOperationOutcome?.id == outcome.id { model.gitOperationOutcome = nil }
     }
   }

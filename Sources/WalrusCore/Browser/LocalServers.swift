@@ -4,7 +4,6 @@ import Foundation
 /// A port on this Mac that a program is listening on, offered in the browser's address field.
 public struct LocalServer: Identifiable, Equatable, Sendable {
   public var port: Int
-  /// The program's name, e.g. `node`.
   public var process: String
   /// The folder it was started in, if it could be read.
   public var directory: String?
@@ -22,11 +21,9 @@ public struct LocalServer: Identifiable, Equatable, Sendable {
   }
 }
 
-/// Finds local servers by reading the system's process table (`libproc`): no subprocess and no
-/// connection to anything, so no server sees a request. Only the user's own processes are
-/// readable, which are the ones that matter. It takes some milliseconds: call it off the main thread.
+/// Read owned processes via libproc off the main thread (several ms), without launching tools or
+/// contacting servers.
 public enum LocalServers {
-  /// One listening socket, as read from the system.
   package struct Listener: Equatable {
     package var port: Int
     /// Bound to loopback or to every address, so `localhost` reaches it.
@@ -67,8 +64,8 @@ public enum LocalServers {
     return Array(byPort.values.sorted { ($0.inCheckout ? 0 : 1, $0.port) < ($1.inCheckout ? 0 : 1, $1.port) }.prefix(limit))
   }
 
-  /// The checkout `folder` is in: the nearest folder up with a `.git`, else `folder` itself.
-  /// Nil for the home folder and above, which would claim every server on the Mac.
+  /// Use the nearest .git ancestor or folder itself. Exclude home and above to avoid claiming every
+  /// server.
   package static func checkout(of folder: String) -> String? {
     let home = resolved(NSHomeDirectory())
     guard !folder.isEmpty else { return nil }  // an empty path means Walrus's own folder

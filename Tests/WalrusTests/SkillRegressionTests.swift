@@ -3,10 +3,6 @@ import WalrusCore
 
 private let copyPath = "/.agents/skills/demo"
 private let linkPath = "/.claude/skills/demo"
-private func present(_ path: String) -> Bool { access(path, F_OK) == 0 }
-private func chat(_ project: Project, _ path: String) -> ThreadInfo {
-  ThreadInfo(projectID: project.id, agent: "test", cwd: path, isWorktree: project.path != path)
-}
 
 func skillRaceChild() throws -> Never {
   let args = CommandLine.arguments
@@ -20,13 +16,13 @@ func skillRaceChild() throws -> Never {
   guard spin(10, until: { present(base.path + "/go") }) else { exit(8) }
   do {
     if index < 0 {
-      let rows = try store.refresh(projects: [project], threads: paths.map { chat(project, $0) })
+      let rows = try store.refresh(projects: [project], threads: paths.map { skillChat(project, $0) })
       let issues = rows[project.id]?.first?.issues ?? []
       for issue in issues { print("Refresh reported", issue.path, issue.message) }
       exit(rows[project.id]?.first?.issues.isEmpty == true ? 0 : 2)
     }
     let path = paths[index]
-    try store.beforeLaunch(chat(project, path), project: project)
+    try store.beforeLaunch(skillChat(project, path), project: project)
     let missing = !present(path + linkPath + "/SKILL.md") || !present(path + copyPath + "/SKILL.md")
     let warning = store.warning(for: project.id)
     if let warning { print("Launch reported", path, warning) }
@@ -42,9 +38,7 @@ func skillRaceTests(_ t: T) throws {
     var rounds = 0, missing = 0, warnings = 0, exposed = 0
     let end = Date().addingTimeInterval(long ? 60 : 0)
     repeat {
-      try withDirectory("race") { base in
-        let f = try SkillFixture(base)
-        try f.add()
+      try withAddedSkill("race") { f, base in
         var paths = [String]()
         for i in 0..<count {
           let path = base.path + "/w\(i)"
@@ -91,7 +85,6 @@ func skillRaceTests(_ t: T) throws {
 
 private typealias JSON = [String: Any]
 private extension SkillFixture {
-  var settings: URL { store.directory.appendingPathComponent("project-skills.json") }
   func off(_ t: T, _ path: String) {
     t.expect(!present(path + copyPath), path)
     t.expect((try? fm.destinationOfSymbolicLink(atPath: path + linkPath)) == nil, path)
@@ -101,10 +94,7 @@ private extension SkillFixture {
 func skillRecordTests(_ t: T) throws {
   // Lost or damaged records (C2d) leave the copies in place: see skillLeftBehindTests.
   for kind in ["U1", "U2", "U3", "U7", "U5", "remove"] {
-    try withDirectory(kind) { base in
-      let f = try SkillFixture(base)
-      try f.add()
-      _ = try f.refresh()
+    try withAddedSkill(kind, placed: true) { f, _ in
       var state = try JSONSerialization.jsonObject(with: Data(contentsOf: f.settings)) as! JSON
       var copies = state["copies"] as! [JSON]
       switch kind {
@@ -140,9 +130,7 @@ func skillRecordTests(_ t: T) throws {
       t.eq(f.store.warning(for: f.project.id), nil)
     }
   }
-  try withDirectory("retry-exclude") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("retry-exclude") { f, _ in
     let row = try f.refresh()
     let good = try Data(contentsOf: f.exclude)
     try skillWrite(f.exclude, "# >>> Walrus project skills\nbroken")
@@ -156,9 +144,7 @@ func skillRecordTests(_ t: T) throws {
   // V1 (a backup), V4 (another clone) and G5 (a stash) bring back a copy nobody can tell from
   // the user's own: see skillLeftBehindTests and skillHandMovedTests.
   for kind in ["V2", "V5"] {
-    try withDirectory(kind) { base in
-      let f = try SkillFixture(base)
-      try f.add()
+    try withAddedSkill(kind) { f, base in
       let tree = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get()
       _ = try f.refresh()
       let moved = base.appendingPathComponent("moved")
@@ -189,9 +175,7 @@ func skillRecordTests(_ t: T) throws {
 
 func skillSiblingTests(_ t: T) throws {
   for kind in ["A1", "A1b", "A2", "A3"] {
-    try withDirectory(kind) { base in
-      let f = try SkillFixture(base)
-      try f.add()
+    try withAddedSkill(kind) { f, _ in
       let a = try Git.addWorktree(from: f.repo.path, newBranch: "a", root: "sibling").get()
       let b = try Git.addWorktree(from: f.repo.path, newBranch: "b", root: "sibling").get()
       _ = try f.refresh()
@@ -207,7 +191,7 @@ func skillSiblingTests(_ t: T) throws {
         try f.fm.createSymbolicLink(atPath: b.path + "/.claude/skills", withDestinationPath: f.other.path)
       }
       if kind == "A2" { try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo", "edited")) }
-      try f.store.beforeLaunch(chat(f.project, a.path), project: f.project)
+      try f.store.beforeLaunch(skillChat(f.project, a.path), project: f.project)
       f.clean(t, f.repo)
       t.expect(present(a.path + copyPath))
       t.expect(present(f.copy.path))
@@ -227,9 +211,7 @@ func skillSiblingTests(_ t: T) throws {
       t.expect(present(f.copy.path))
     }
   }
-  try withDirectory("A4") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("A4") { f, base in
     try skillWrite(f.exclude, ".claude/\n")
     try skillWrite(f.repo.appendingPathComponent(".claude/skills/mine/SKILL.md"), skillMarkdown("mine"))
     let a = try Git.addWorktree(from: f.repo.path, newBranch: "topic", root: "sibling").get()
@@ -255,9 +237,7 @@ func skillSiblingTests(_ t: T) throws {
     }
     t.expect(present(f.repo.path + "/.claude/skills/mine/SKILL.md"))
   }
-  try withDirectory("A5") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("A5") { f, _ in
     let pkg = Project(name: "pkg", path: f.repo.path + "/pkg")
     try f.fm.createDirectory(atPath: pkg.path, withIntermediateDirectories: true)
     let rows = try f.store.refresh(projects: [f.project, pkg], threads: [])
@@ -269,9 +249,7 @@ func skillSiblingTests(_ t: T) throws {
 
 func skillSavedTests(_ t: T) throws {
   for kind in ["A6", "removed", "A7", "O1", "O1b", "O1c", "O2", "O5", "O6", "D8b", "D8c"] {
-    try withDirectory(kind) { base in
-      let f = try SkillFixture(base)
-      try f.add()
+    try withAddedSkill(kind) { f, base in
       try skillWrite(f.original.deletingLastPathComponent().appendingPathComponent("data.txt"), "old")
       let row = try f.refresh()
       let new = "references/new.md"
@@ -363,7 +341,7 @@ func skillSavedTests(_ t: T) throws {
         try skillWrite(f.original, skillMarkdown("demo", "new"))
         _ = try f.refresh()
         if kind == "D8b" {
-          try f.store.beforeLaunch(chat(f.project, f.repo.path), project: f.project)
+          try f.store.beforeLaunch(skillChat(f.project, f.repo.path), project: f.project)
           t.eq(faccessat(old, "data.txt", R_OK, 0), 0)
         } else {
           let handle = openat(old, "../../../result.txt", O_CREAT | O_EXCL | O_WRONLY, 0o600)
@@ -395,9 +373,7 @@ func skillCollectionTests(_ t: T) throws {
 }
 
 func skillDeadlineTests(_ t: T) throws {
-  try withDirectory("deadline") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("deadline") { f, _ in
     let lock = open(f.store.directory.path + "/project-skills.lock", O_RDONLY)
     defer { close(lock) }
     t.eq(flock(lock, LOCK_EX), 0)
@@ -406,7 +382,7 @@ func skillDeadlineTests(_ t: T) throws {
     for _ in 0..<80 {
       group.enter()
       Task.detached {
-        await f.store.prepareLaunch(chat(f.project, f.repo.path), project: f.project)
+        await f.store.prepareLaunch(skillChat(f.project, f.repo.path), project: f.project)
         group.leave()
       }
     }
@@ -425,14 +401,12 @@ func skillDeadlineTests(_ t: T) throws {
 /// clear its timeout without another launch or an app refresh.
 func skillTimeoutTests(_ t: T) throws {
   if ProcessInfo.processInfo.environment["WALRUS_TEST_SLOW_SKILLS"] != nil {
-    try withDirectory("slow") { base in
-      let f = try SkillFixture(base)
-      try f.add()
+    try withAddedSkill("slow") { f, _ in
       let start = Date()
       let group = DispatchGroup()
       group.enter()
       Task.detached {
-        await f.store.prepareLaunch(chat(f.project, f.repo.path), project: f.project)
+        await f.store.prepareLaunch(skillChat(f.project, f.repo.path), project: f.project)
         group.leave()
       }
       t.expect(group.wait(timeout: .now() + 2.8) == .success)

@@ -71,8 +71,8 @@ package struct WorktreeSummary: Identifiable, Sendable {
   }
 }
 
-/// One scan per project. In particular, every row compares against the same base commit.
-/// Keep merge-tree results across refreshes, but never cache a refusal to read Git state.
+/// One per project, so every row compares against the same base commit. Merge-tree results are kept
+/// across refreshes, but never a refusal to read Git state.
 package struct WorktreeScan: Sendable {
   private struct Tips: Hashable { let branch, base: String }
   private var cache: [Tips: [String]] = [:]
@@ -124,7 +124,7 @@ package struct WorktreeScan: Sendable {
 }
 
 extension Git {
-  /// Both arguments are checkout keys, including for checkouts without a chat.
+  /// Takes checkout keys, also for checkouts without a chat.
   package static func isManagedWorktree(path: String, folder: String) -> Bool {
     containsCheckoutKey(folder, path, includingRoot: false)
   }
@@ -152,12 +152,12 @@ extension Git {
     row.behind = behind
     guard ahead == 0, let branch = wt.branch, branch != row.base, !wt.isDetached else { return }
 
-    // An ancestor test alone also accepts a branch made five seconds ago. Require evidence
-    // of a commit on this branch. Expired or disabled reflogs and squash merges stay out.
+    // An ancestor test alone also accepts a branch made five seconds ago: require evidence of a
+    // commit on it. Expired or disabled reflogs and squash merges stay out.
     let log = try checked(g(repo, ["--no-optional-locks", "reflog", "show", "-1", "--format=%H%x00%gs", "refs/heads/" + branch]))
     row.merged = log.hasPrefix(head + "\0commit: ") || log.hasPrefix(head + "\0commit (")
-    // A rebase can drop every patch. Require both a prior commit made on this branch
-    // and a surviving tip beyond the exact onto commit Git recorded.
+    // A rebase can drop every patch: require a prior commit made on this branch and a tip beyond
+    // the exact onto commit Git recorded.
     guard !row.merged, log.hasPrefix(head + "\0rebase (finish): "),
       let onto = log.components(separatedBy: " onto ").last, onto.count == head.count,
       onto.allSatisfy(\.isHexDigit), onto != head else { return }
@@ -167,8 +167,8 @@ extension Git {
   }
 }
 
-/// Extra constraints on the existing recovery path. A bulk removal must never escalate to
-/// --force, even when the fresh index discovers edits that porcelain status missed.
+/// Extra constraints on the recovery path. A bulk removal must never escalate to --force, even when
+/// the fresh index finds edits that porcelain status missed.
 package struct ListedWorktreeRemoval {
   package let row: WorktreeSummary
   package let repo: String
@@ -221,8 +221,8 @@ package struct ListedWorktreeRemoval {
     if let reason = fresh.refusal(busy: false, terminal: false) { throw GitError(reason) }
   }
 
-  /// Do the expensive checks before asking any agents or language servers to stop.
-  /// A successful preflight never substitutes for the checks after they exit.
+  /// The expensive checks, before asking agents or language servers to stop. Never a substitute for
+  /// the checks after they exit.
   package func preflight() throws(GitError) {
     try checkActivity()
     try check()
@@ -249,8 +249,8 @@ package struct ListedWorktreeRemoval {
   }
 }
 
-/// A single low-priority caller can stop between entries. Count allocated blocks, including
-/// hidden build output, once per inode. APFS clones can still share those blocks.
+/// One low-priority caller, stoppable between entries. Counts allocated blocks once per inode,
+/// hidden build output included. APFS clones can still share them.
 package actor WorktreeSizes {
   package static let shared = WorktreeSizes()
   private var known: [String: (head: String?, bytes: Int64, date: Date)] = [:]

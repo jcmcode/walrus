@@ -1,11 +1,8 @@
 import CoreGraphics
 import Foundation
 
-/// The editor's split: one to four panes, each with its own tabs (documents, by id) and the one
-/// it shows. A file can have a tab in several panes, which is how two places in it are compared.
-///
-/// Only the arrangement lives here; the documents are the app's. The tree and its geometry are
-/// the workspace's (`WorkspaceNode`, `WorkspaceGeometry`), with panes of the editor as leaves.
+/// Up to four panes can share app-owned documents by ID to compare different locations. Reuse the
+/// workspace split tree and geometry.
 package struct EditorPanes: Equatable, Sendable {
   package struct Pane: Identifiable, Equatable, Sendable {
     package let id: UUID
@@ -57,8 +54,7 @@ package struct EditorPanes: Equatable, Sendable {
     return holders.first { $0 == focused } ?? holders.first { contents[$0]?.selected == tab } ?? holders.first
   }
 
-  /// The one pane that acts for a file on screen in several: where a line that was asked for is
-  /// scrolled to, and where the question for an agent opens.
+  /// Target one pane for jumps and questions even when several show the file.
   package func leads(_ pane: UUID, for tab: UUID) -> Bool {
     let shown = ids.filter { contents[$0]?.selected == tab && $0 != changesPane }
     return (shown.contains(focused) ? focused : shown.first) == pane
@@ -131,8 +127,7 @@ package struct EditorPanes: Equatable, Sendable {
 
   // MARK: Panes
 
-  /// A new pane at `edge` of `pane`, in use, with `tab` in it: the same file twice, nothing moved.
-  /// Nil when there are enough panes already.
+  /// Duplicate the tab without moving it unless already at the pane limit.
   @discardableResult
   package mutating func split(_ pane: UUID, _ edge: PaneEdge, showing tab: UUID? = nil) -> UUID? {
     guard canSplit, contents[pane] != nil else { return nil }
@@ -159,11 +154,9 @@ package struct EditorPanes: Equatable, Sendable {
 
   // MARK: Dropping
 
-  /// The panes once `tab` is let go at `zone` of `pane`; the one it lands in is in use. It leaves
-  /// `from`, whose last tab takes that pane along; without `from` it is a file from elsewhere,
-  /// and any tab it has stays. For `.center`, `index` places it at that slot in `pane`'s tabs as
-  /// shown now (before removing `tab`), clamped to range; nil keeps the append behavior. Nil when
-  /// there would be too many panes or nothing would change.
+  /// Focus the destination and remove an emptied source pane. External drops leave existing tabs
+  /// intact. Center indices refer to pre-removal slots, clamped to range or appended if nil. Reject
+  /// no-ops and excess panes.
   package func dropping(
     _ tab: UUID, from: UUID? = nil, at zone: PaneDropZone, of pane: UUID, index: Int? = nil
   ) -> EditorPanes? {
@@ -188,7 +181,6 @@ package struct EditorPanes: Equatable, Sendable {
       }
       next.select(tab, in: pane)
     case .edge(let edge):
-      // Nothing to put it beside.
       guard !target.tabs.isEmpty || changesPane == pane else { return nil }
       _ = next.add(tab) { root, new in root.splitting(pane, with: new, at: edge) }
     case .outer(let edge):
@@ -211,7 +203,6 @@ package struct EditorPanes: Equatable, Sendable {
     return next
   }
 
-  /// Where a drag over the editor would land.
   package struct Landing: Equatable, Sendable {
     package var pane: UUID
     package var zone: PaneDropZone
@@ -221,9 +212,8 @@ package struct EditorPanes: Equatable, Sendable {
     package var index: Int? = nil
   }
 
-  /// Where a drop at `x` goes among `tabs` (in order, with each tab's frame in the same
-  /// coordinate space as `x`; tabs without a frame are skipped). Before a tab when left of its
-  /// midpoint, else after. Nil when `tabs` is empty or no tab has a frame.
+  /// Compare x to tab midpoints in the same coordinates. Skip missing frames and return nil if none
+  /// remain.
   package static func tabInsertionIndex(at x: CGFloat, in tabs: [UUID], frames: [UUID: CGRect]) -> Int? {
     var after: Int?
     for (i, id) in tabs.enumerated() {
@@ -247,10 +237,8 @@ package struct EditorPanes: Equatable, Sendable {
     }
   }
 
-  /// Where `tab` (nil for a file that isn't a tab yet) lands when let go at `point` of an editor
-  /// of `size`. A split there is no room for becomes a tab of the pane under the pointer. Over a
-  /// non-empty tab bar, `tabFrames` (where a pane's tabs are in sight) chooses an insertion index. Nil where letting go would change
-  /// nothing.
+  /// Fall back to a tab when a split won't fit. Visible tab frames determine insertion order. Nil
+  /// means no change.
   package func landing(
     at point: CGPoint, in size: CGSize, header: CGFloat, tab: UUID? = nil, from: UUID? = nil,
     tabFrames: (_ pane: UUID) -> [UUID: CGRect] = { _ in [:] }
@@ -356,8 +344,7 @@ package struct EditorPanes: Equatable, Sendable {
 // MARK: - Between launches
 
 extension EditorPanes {
-  /// Put back a saved split. `id` finds the document of a path. What is damaged or gone is left
-  /// out: every document in `all` ends up in some pane, whatever the saved layout says.
+  /// Skip corrupt layout entries but give every document in `all` a pane.
   package init(_ saved: EditorTabs.Split?, all: [UUID], selected: UUID?, id: (String) -> UUID?) {
     self.init()
     if let saved {
@@ -385,8 +372,7 @@ extension EditorPanes {
     }
   }
 
-  /// What to save of the split, naming documents by path. Nil for one pane: the plain list of
-  /// tabs says it all, as it did before there were panes.
+  /// Save paths only for splits. The tab list suffices for a single pane.
   package func saved(path: (UUID) -> String?) -> EditorTabs.Split? {
     var panes: [String: EditorTabs.Split.Pane] = [:]
     let tree = root.mapPanes { pane in

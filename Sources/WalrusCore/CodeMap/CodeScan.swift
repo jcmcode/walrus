@@ -9,14 +9,12 @@ package enum CodeSymbolKind: String, Sendable {
   case value
 }
 
-/// How one piece of code uses another. For a type these are its data flow: who makes it, hands
-/// it out, takes it in and keeps it.
+/// Type links track construction, return, input and storage.
 package enum CodeLinkRole: String, Sendable, CaseIterable {
   case calls, makes, returns, takes, holds, inherits, uses
 }
 
-/// What reading one file on its own finds: its declarations, and names that may be somebody
-/// else's. `CodeMapBuilder` works out whose.
+/// CodeMapBuilder resolves cross-file names after independent scans.
 struct ScannedFile: Sendable {
   /// The first is the file itself.
   var symbols: [ScannedSymbol]
@@ -24,7 +22,6 @@ struct ScannedFile: Sendable {
   var imports: [ScriptImport] = []
   var exports: [ScriptExport] = []
   var lines = 0
-  /// How many locals its symbols have between them.
   var locals = 0
   /// The generic functions declared inside others.
   var generic: [String] = []
@@ -41,17 +38,14 @@ struct ScannedSymbol: Sendable {
   var line: Int
   var endLine: Int
   var signature = ""
-  /// A value's type, or what a function returns. For another name of a type, that type; for an
-  /// interface, its fields.
+  /// Aliases store their target and interfaces their fields.
   var type: TypeName?
   /// What a value is set to, or a function returns, when its type isn't written.
   var origin: ScannedValue?
   /// Its parameters, whose labels tell Swift overloads apart. Nil when not known.
   var parameters: [ScannedParameter]?
-  /// What an enum's cases carry.
   var cases: [String: TypeName] = [:]
-  /// Names a function has of its own, which hide the ones outside it. One name can be many
-  /// things in one function, each where it is visible, in the order they start.
+  /// Keep same-name bindings in scope-start order to resolve shadowing.
   var locals: [String: [ScannedLocal]] = [:]
   /// Not visible in other files.
   var hidden = false
@@ -71,11 +65,9 @@ struct ScannedParameter: Sendable {
   var label: String
   var name: String
   var type: TypeName?
-  /// `String...`
   var repeats = false
   /// Can be left out of a call.
   var hasDefault = false
-  /// `[Row]?`
   var isOptional = false
 }
 
@@ -83,15 +75,18 @@ struct ScannedParameter: Sendable {
 struct ScannedValue: Sendable {
   var chain: [ChainPart]
   var at: Int
+
+  static func typed(_ type: TypeName, at: Int) -> ScannedValue { ScannedValue(chain: [.typed(type)], at: at) }
+  static func value(_ value: ChainValue, at: Int) -> ScannedValue { ScannedValue(chain: [.value(value)], at: at) }
+  func extended(_ part: ChainPart) -> ScannedValue { ScannedValue(chain: ScanState.extend(chain, part), at: at) }
+  func extended(_ name: String) -> ScannedValue { extended(ChainPart(name: name)) }
 }
 
 struct ScannedLocal: Sendable {
-  /// Numbers a file's locals.
   var id: Int
   /// The tokens it is visible in.
   var visible: Range<Int>
   var value: ScannedValue?
-  /// A type declared inside a function.
   var symbol: Int?
   /// What a function declared inside another takes.
   var parameters: [ScannedParameter]?
@@ -101,8 +96,7 @@ struct ScannedLocal: Sendable {
   var same = false
   /// Its type is written with a `?`.
   var isOptional = false
-  /// The one of the same name around it, by its place in the list. Looking outward hops along
-  /// these, past any number of blocks that are over.
+  /// Link enclosing bindings by index to skip expired scopes.
   var outer: Int?
 }
 
@@ -151,6 +145,7 @@ struct ChainPart: Sendable {
   static let written = ChainPart(name: "[list]")
   static let pairing = ChainPart(name: "[map]")
   static func typed(_ type: TypeName) -> ChainPart { ChainPart(name: "", value: .type(type)) }
+  static func value(_ value: ChainValue) -> ChainPart { ChainPart(name: "", value: value) }
 }
 
 /// What is known of a step besides its name.
@@ -211,8 +206,7 @@ struct ClosureParameter: Sendable {
   var assigned = false
   /// The call's own first argument: `ForEach(rows) { row in`.
   var first: ScannedValue?
-  /// What a system function hands on just as it is: `.sheet(item: $review) { review in`. With the
-  /// label it has there, which says it is the system's function.
+  /// The label identifies system calls that pass values through unchanged.
   var passed: (value: ScannedValue, label: String)?
   /// What else the call is given, for a key path: `T` of `KeyPath<T, Date>` is said there.
   var others: [(label: String, value: ScannedValue)] = []
@@ -227,10 +221,9 @@ struct ScannedReference: Sendable {
   var line: Int
   /// Where it is, among the file's tokens.
   var at: Int
-  /// The labels it is called with.
   var labels: [String]?
-  /// What it is called with first, which tells overloads with the same labels apart. With no
-  /// labels, what a function given by its name will be.
+  /// First arguments distinguish overloads with identical labels and help type bare function
+  /// references.
   var first: ScannedValue?
   /// And with after that, where it has a label. For `change { … }` what the closure returns.
   var others: [(label: String, value: ScannedValue)] = []
@@ -239,8 +232,7 @@ struct ScannedReference: Sendable {
   /// `rows.count == 3`: compared or asked for more, which a function that isn't called can't be.
   var isValue = false
 
-  /// Where the call whose name is the token `at` is among a file's mentions, which are in the
-  /// order they are read.
+  /// Mentions follow source order, indexed by call token.
   static func index(at: Int, in all: [ScannedReference]) -> Int? {
     var low = 0, high = all.count
     while low < high {
@@ -269,8 +261,7 @@ struct ScriptExport: Sendable {
 
 infix operator ..<| : RangeFormationPrecedence
 
-/// A range that is empty when its end comes first. In half-written code a bracket may never
-/// close, so where something ends can be before where it should have started.
+/// Unclosed brackets in partial edits can reverse bounds. Treat those ranges as empty.
 func ..<| (low: Int, high: Int) -> Range<Int> { low..<max(low, high) }
 
 extension String {
@@ -297,7 +288,6 @@ struct ScanState {
     var declares: Bool
     /// The chain the braces interrupted: `list.map { … }.first`.
     var chain: [ChainPart]?
-    /// Where its `{` is.
     var open = -1
     /// Where the first statement starts, past the names a closure is given.
     var body = -1
@@ -319,9 +309,11 @@ struct ScanState {
   }
 
   let tokens: [CodeToken]
-  /// For each bracket that opens, the index after the one that closes it. Looked up all the
-  /// time, so found once: searching from every bracket takes minutes in a file of nothing else.
+  /// Cache indices past matching brackets to avoid quadratic scans of deeply nested input.
   private let closings: [Int32]
+  var i = 0
+  /// Where the last call's `(` is, for a closure that follows it.
+  var lastOpen = -1
   var file: ScannedFile
   var scopes: [Scope]
   /// Saved at `(` and `[`, restored at the matching close.
@@ -330,8 +322,15 @@ struct ScanState {
   /// Where the bodies of the `if`s, `for`s and `switch`es being read open, the innermost last.
   var bodies: [Int] = []
   private var locals = 0
+  /// How deep in defaults inside defaults it is.
+  var reading = 0
   /// A value whose initializer is being read, and how many brackets were open at its start.
   var initializing: (symbol: Int, scopes: Int, chains: Int)?
+
+  init(text: String, name: String, dialect: CodeLexer.Dialect, jsx: Bool = false) {
+    let lines = text.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
+    self.init(CodeLexer.tokens(text, dialect: dialect, jsx: jsx), name: name, lines: lines)
+  }
 
   init(_ tokens: [CodeToken], name: String, lines: Int) {
     self.tokens = tokens
@@ -368,8 +367,33 @@ struct ScanState {
   /// The index after the bracket matching the one at `i`.
   func closing(_ i: Int) -> Int { i >= 0 && i < closings.count ? Int(closings[i]) : max(i, tokens.count) }
 
-  /// `chain` and one more step. A chain nobody would follow that far is given up on, or a long
-  /// builder would keep a copy of itself for every call in it.
+  mutating func end(_ scope: Scope, line: Int) {
+    file.symbols[scope.symbol].endLine = max(file.symbols[scope.symbol].endLine, line)
+  }
+
+  mutating func enter(_ symbol: Int, declares: Bool = false, at open: Int, result: Result? = nil) {
+    scopes.append(.init(symbol: symbol, declares: declares, chain: nil, open: open, result: result))
+    chain = nil
+    i = open + 1
+  }
+
+  func nextComma(_ start: Int, _ end: Int) -> Int {
+    var p = start
+    while p < end, !token(p).is(",") { p = closing(p) }
+    return p
+  }
+
+  func stepType(_ p: Int) -> Int {
+    token(p).isOpen ? closing(p) : max(p + 1, closingAngle(p))
+  }
+
+  func firstReturn(from start: Int, limit: Int) -> Int? {
+    var p = start
+    while p < limit, !token(p).isWord("return") { p = closing(p) }
+    return p < limit ? p + 1 : nil
+  }
+
+  /// Cap chains to avoid copying every prefix of a long builder.
   static func extend(_ chain: [ChainPart], _ part: ChainPart) -> [ChainPart] {
     chain.count < 12 ? chain + [part] : [.unknown]
   }
@@ -380,7 +404,6 @@ struct ScanState {
   /// The labels of a function that is called by whom it is given to: `rows.map(Row.title)`.
   static let byName = ["("]
 
-  /// The chain as a call.
   static func called(_ chain: [ChainPart], _ value: ChainValue? = nil, labels: [String]? = nil) -> [ChainPart] {
     var chain = chain
     guard let last = chain.indices.last else { return chain }
@@ -504,4 +527,58 @@ struct ScanState {
     }
     return out
   }
+}
+
+/// Shared loop, nested expression scan, and bracket-group recovery for both language scanners.
+protocol CodeScanner {
+  var s: ScanState { get set }
+  mutating func next()
+  func head(_ p: Int, depth: Int) -> (part: ChainPart, end: Int)?
+  func type(_ start: Int, _ limit: Int, depth: Int) -> (type: TypeName?, end: Int)
+}
+
+extension CodeScanner {
+  var i: Int {
+    get { s.i }
+    set { s.i = newValue }
+  }
+
+  mutating func run() {
+    while s.i < s.tokens.count { next() }
+    while let scope = s.scopes.popLast(), !s.scopes.isEmpty { s.end(scope, line: s.file.lines) }
+    s.finish()
+  }
+
+  /// Reads an expression out of turn, as part of a declaration.
+  mutating func read(_ range: Range<Int>, as symbol: Int) {
+    guard !range.isEmpty, s.reading < 3 else { return }
+    let kept = (s.i, s.chain, s.scopes, s.chains, s.bodies, s.initializing, s.lastOpen)
+    s.reading += 1
+    (s.i, s.chain, s.scopes, s.chains, s.initializing) = (range.lowerBound, nil, [.init(symbol: symbol, declares: false)], [], nil)
+    while s.i < range.upperBound { next() }
+    s.reading -= 1
+    (s.i, s.chain, s.scopes, s.chains, s.bodies, s.initializing, s.lastOpen) = kept
+  }
+
+  mutating func closeChain(
+    recordOpen: Bool = false, _ onChain: (Self, [ChainPart], Int, [String]?) -> [ChainPart]
+  ) {
+    let group = s.chains.popLast()
+    if recordOpen { s.lastOpen = group?.open ?? -1 }
+    if let group, let chain = group.chain {
+      s.chain = onChain(self, chain, group.open, group.labels)
+    } else {
+      s.chain = group.flatMap { head($0.open, depth: 0) }.map { [$0.part] } ?? [.unknown]
+    }
+  }
+
+  func typeName(_ range: Range<Int>) -> TypeName? { type(range.lowerBound, range.upperBound, depth: 0).type }
+}
+
+/// One slot per concurrent work item, each written once by its worker.
+final class LockedSlots<Element>: @unchecked Sendable {
+  private let lock = NSLock()
+  private(set) var all: [Element]
+  init(repeating initial: Element, count: Int) { all = Array(repeating: initial, count: count) }
+  func set(_ n: Int, _ value: Element) { lock.withLock { all[n] = value } }
 }

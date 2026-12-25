@@ -1,10 +1,7 @@
 import Foundation
 
-/// One running language server and the files open in it.
-///
-/// Files are sent as they are on screen, saved or not, whole and after a short pause in
-/// typing. A question first sends whatever is waiting, so its answer is about the text the
-/// user sees. Everything is best effort: a server that fails leaves a plain editor.
+/// Debounce full buffers including unsaved edits, but flush before requests to match visible text.
+/// Server failure leaves plain editing available.
 @MainActor
 package final class LanguageServerClient {
   package enum State: Equatable, Sendable {
@@ -36,8 +33,7 @@ package final class LanguageServerClient {
   private var pending: Set<String> = []
   private var flushTask: Task<Void, Never>?
   private var capabilities = JSON.null
-  /// Never repeats, even for a file closed and opened again: a late report about the earlier
-  /// text must not pass for one about the new.
+  /// Never reuse versions across reopens or stale diagnostics could match new text.
   private var lastVersion = 0
   /// Resolving a path asks the disk; this is wanted on every key.
   private var keys: [URL: String] = [:]
@@ -123,8 +119,8 @@ package final class LanguageServerClient {
     flushTask?.cancel()
   }
 
-  /// Ask it to finish, so that it ends its own helpers, then make sure. The task is done once
-  /// the process is gone. `now`: the app is quitting, so wait (briefly) right here.
+  /// Request graceful shutdown for child cleanup, then ensure exit before completing. On quit, wait
+  /// briefly inline.
   @discardableResult
   package func stop(now: Bool = false) -> Task<Void, Never> {
     let asks = state == .ready && !now
@@ -244,7 +240,6 @@ package final class LanguageServerClient {
   package func completions(_ url: URL, at p: LSPPosition) async -> (items: [LSPCompletion], incomplete: Bool)? {
     guard can("completionProvider") else { return nil }
     guard let reply = await ask("completion", url, ["position": p.json]) else { return nil }
-    // Thousands of items in a large project.
     return await Task.detached(priority: .userInitiated) {
       let parsed = LSPCompletion.parse(reply)
       return (LSPCompletion.ordered(parsed.items), parsed.incomplete)
@@ -275,8 +270,8 @@ package final class LanguageServerClient {
 
   private func received(_ method: String, _ params: JSON) {
     guard method == "textDocument/publishDiagnostics", let uri = params["uri"]?.string, let url = URL(string: uri) else { return }
-    // Servers report on every file of a project, so this doesn't ask the disk. They answer
-    // with the resolved names they were given, or spell out macOS's /private.
+    // Avoid disk access for project-wide diagnostics. Servers may spell resolved paths with
+    // /private.
     var key = url.path
     if files[key] == nil, key.hasPrefix("/private/") { key = String(key.dropFirst("/private".count)) }
     // About another text than the server was last given: the next report follows shortly.

@@ -8,17 +8,12 @@ import WalrusCore
 //                       [--model id] [--mode id] [--trace] [--timeout secs] [--cancel-after secs]
 //                       [--attach path]... [--ramble] [--status] [--effort level] [--subagents]
 //                       [--browser [--browser-external]]
-// --ramble treats the prompt as a ramble: it is sent as the planner's first message
-// (read-only mode) and the parsed plan is printed at the end.
-// --status runs the Status agent: the prompt is "demo" (a built-in synthetic project with a
-// known answer key) or a path to a digest text file; the parsed report is printed at the end.
-// --browser attaches the walrus MCP with the built-in browser tools, backed by a headless
-// page in this process; each browser call is printed. --browser-external lifts the
-// local-addresses-only policy. Add --subagents to offer the subagent tools too.
-// --options takes no prompt: it prints the settings a new chat would show for the agent, read the
-// way the app reads them before a first message (`SubagentCoordinator.lookUpOptions`).
-// Prints each session/update compactly, then the final transcript. Permission
-// requests are auto-answered (allow_once with --allow, otherwise reject).
+// --ramble sends the prompt as a planner's first message (read-only mode) and prints the plan.
+// --status takes "demo" (a synthetic project) or a path to a digest file, and prints the report.
+// --browser attaches the walrus MCP with a headless page; --browser-external also allows non-local
+// addresses. Add --subagents to offer the subagent tools too.
+// --options takes no prompt: it prints the settings a new chat would show for the agent.
+// Permission requests are auto-answered (allow_once with --allow, otherwise reject).
 
 func arg(_ v: String?) -> String {
   guard let v else { usage() }
@@ -51,10 +46,10 @@ var attachPaths: [String] = []
 var enableSubagents = false
 var rambleMode = false
 var statusMode = false
-/// Digest refs for parsing the reply. Declared up here: a global below `dispatchMain()` is never
-/// initialised (top-level code stops there), which the compiler flags as unreachable.
+/// Declared up here: a global below `dispatchMain()` is never initialised (top-level code stops
+/// there), which the compiler flags as unreachable.
 nonisolated(unsafe) var currentStatusRefs: [String: StatusDigest.ThreadRef] = [:]
-/// Private bridge socket and temp directory cleaned up on every `exit()`.
+/// Cleaned up on every `exit()`.
 nonisolated(unsafe) var smokeBridgeToStop: SubagentBridgeServer?
 nonisolated(unsafe) var smokeTempDirToRemove: IsolatedBridgeDir?
 var effort: String?
@@ -106,7 +101,7 @@ var config = WalrusConfig.load()
 if enableBrowser {
   config.browserEnabled = true
   config.browserAllowExternal = browserExternal
-  // Only the tools asked for: --browser alone offers just the browser.
+  // --browser alone offers just the browser.
   config.subagentsEnabled = enableSubagents
 }
 guard let spec = config.agent(agentID) ?? AgentSpec.defaults.first(where: { $0.id == agentID })
@@ -241,7 +236,7 @@ final class SmokeSubagentHost: SubagentHost {
   }
 }
 
-/// Print what `spec` offers, from a throwaway catalog, and exit.
+/// From a throwaway catalog, then exits.
 @MainActor func printOptions(of spec: AgentSpec) async {
   guard let iso = try? IsolatedBridgeDir(prefix: "walrus-smoke") else { fail("no temporary directory") }
   let coordinator = SubagentCoordinator(
@@ -327,14 +322,14 @@ MainActor.assumeIsolated {
   }
   session.onNeedsInput = { _ in
     guard let p = session.permission else { return }
-    // A ramble planner may read (the project is outside its folder) and nothing else, like the app.
+    // Like the app, a ramble planner may read (the project is outside its folder) and nothing else.
     let allowThis = isHelper ? ["read", "search"].contains(p.tool?.kind ?? "") : allow
     let pick =
       p.options.first { $0.kind == (allowThis ? "allow_once" : "reject_once") }
       ?? p.options.first { $0.kind.hasPrefix(allowThis ? "allow" : "reject") }
     print("? permission: \(p.tool?.title ?? "?") options=\(p.options.map { "\($0.id)(\($0.kind))" }) -> \(pick?.id ?? "none")")
     DispatchQueue.main.async {
-      // Answer exactly the prompt we looked at (a later one may be visible by now).
+      // A later prompt may be visible by now.
       if let pick { session.respond(promptID: p.id, optionID: pick.id) } else { session.cancel() }
     }
   }
@@ -353,8 +348,8 @@ MainActor.assumeIsolated {
       print("usage: \(live.gauges.map { "\($0.label) \(Int($0.percent))%" })")
     }
     dump(session.items)
-    if rambleMode { printPlan(session.items) }
-    if statusMode { printReport(session.items) }
+    if rambleMode { printPlan(session.latestAssistantReply) }
+    if statusMode { printReport(session.latestAssistantReply) }
     print("session id: \(session.thread.acpSessionID ?? "-")  agent: \(session.agentVersion ?? "-")")
     finish(reason == "end_turn" ? 0 : 3)
   }
@@ -393,7 +388,6 @@ MainActor.assumeIsolated {
   }
   if statusMode {
     let digest: StatusDigest.Result
-    // The built-in demo is a made-up "demo-app"; anything else is named after the --cwd folder.
     let projectName = prompt == "demo" ? "demo-app" : (cwd as NSString).lastPathComponent
     if prompt == "demo" {
       digest = StatusDigest.build(projectName: projectName, projectPath: cwd, inputs: StatusDemo.inputs())
@@ -415,7 +409,7 @@ MainActor.assumeIsolated {
 // WebKit needs the main run loop (dispatchMain alone doesn't service it).
 while true { _ = RunLoop.main.run(mode: .default, before: .distantFuture) }
 
-/// The headless page host for `--browser`, logging each call and its reply.
+/// Logs each call and its reply.
 @MainActor
 final class SmokeBrowser: BrowserDriver {
   let pages = BrowserManager()
@@ -428,15 +422,9 @@ final class SmokeBrowser: BrowserDriver {
     return reply
   }
 }
-/// The assistant text after the last user message: the reply the plan or report is parsed from.
-func lastReply(_ items: [ChatItem]) -> String {
-  let start = (items.lastIndex { $0.kind == .user } ?? -1) + 1
-  return items[start...].filter { $0.kind == .assistant }.map(\.text).joined(separator: "\n\n")
-}
 
-/// The plan parsed from the last reply (`--ramble`).
-func printPlan(_ items: [ChatItem]) {
-  guard let plan = RamblePlanner.parse(lastReply(items)) else {
+func printPlan(_ reply: String) {
+  guard let plan = RamblePlanner.parse(reply) else {
     print("\n!!! no parseable walrus-plan block in the reply")
     return
   }
@@ -447,8 +435,8 @@ func printPlan(_ items: [ChatItem]) {
     print(t.prompt.split(separator: "\n").map { "  | " + $0 }.joined(separator: "\n"))
   }
 }
-func printReport(_ items: [ChatItem]) {
-  let report = StatusParser.parse(lastReply(items), refs: currentStatusRefs, threadCount: currentStatusRefs.count)
+func printReport(_ reply: String) {
+  let report = StatusParser.parse(reply, refs: currentStatusRefs, threadCount: currentStatusRefs.count)
   if let text = report.fallbackText { print("\n!!! no parseable walrus-status block; fallback text:\n\(text)") }
   print("\n=== status: \(report.summary ?? "-")")
   for item in report.items {

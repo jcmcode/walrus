@@ -43,9 +43,7 @@ func skillScopeTests(_ t: T) throws {
 
 func skillSafetyTests(_ t: T) throws {
   for obstacle in [".agents", ".claude/skills", ".agents/skills", ".claude/skills/demo", ".git/info/exclude"] {
-    try withDirectory("links") { base in
-      let f = try SkillFixture(base)
-      try f.add()
+    try withAddedSkill("links") { f, base in
       let url = f.repo.appendingPathComponent(obstacle)
       let outside = base.appendingPathComponent("outside")
       try f.fm.createDirectory(at: outside, withIntermediateDirectories: true)
@@ -58,18 +56,14 @@ func skillSafetyTests(_ t: T) throws {
       t.eq(try f.fm.destinationOfSymbolicLink(atPath: url.path), outside.path)
     }
   }
-  try withDirectory("negation") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("negation") { f, _ in
     try skillWrite(f.repo.appendingPathComponent(".gitignore"), "*\n!*/\n!*.swift\n")
     try skillWrite(f.store.library.appendingPathComponent("demo/example.swift"), "test")
     t.expect(!(try f.refresh()).issues.isEmpty)
     t.expect(!f.fm.fileExists(atPath: f.copy.path))
     f.clean(t, f.repo)
   }
-  try withDirectory("tracked") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("tracked") { f, _ in
     let file = f.copy.appendingPathComponent("SKILL.md")
     try skillWrite(file, "repo")
     t.expect(!(try f.refresh()).issues.isEmpty)
@@ -83,9 +77,7 @@ func skillSafetyTests(_ t: T) throws {
     t.expect(!f.fm.fileExists(atPath: f.copy.path))
     t.expect(!(try String(contentsOf: f.exclude, encoding: .utf8)).contains("Walrus"))
   }
-  try withDirectory("replaced") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("replaced") { f, base in
     let row = try f.refresh()
     try f.fm.moveItem(at: f.copy, to: base.appendingPathComponent("moved"))
     try skillWrite(f.copy.appendingPathComponent("SKILL.md"), skillMarkdown("demo"))
@@ -95,9 +87,7 @@ func skillSafetyTests(_ t: T) throws {
     t.expect(f.fm.fileExists(atPath: base.path + "/moved/SKILL.md"))
     t.eq(f.store.verifiedPaths(in: f.repo.path), [])
   }
-  try withDirectory("managed") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("managed") { f, _ in
     let path = f.repo.path + ".worktrees/orphan"
     try git(f.repo, "worktree", "add", "-qb", "orphan", path)
     let row = try f.refresh()
@@ -113,9 +103,7 @@ func skillSafetyTests(_ t: T) throws {
     f.clean(t, URL(fileURLWithPath: path))
     t.expect(!(try String(contentsOf: f.exclude, encoding: .utf8)).contains("Walrus"))
   }
-  try withDirectory("recovery") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("recovery") { f, _ in
     let row = try f.refresh()
     try f.fm.removeItem(at: f.link)
     try f.fm.removeItem(at: f.exclude)
@@ -134,9 +122,7 @@ func skillSafetyTests(_ t: T) throws {
 }
 
 func skillRecoveryTests(_ t: T) throws {
-  try withDirectory("receipt") { base in
-    let f = try SkillFixture(base)
-    try f.add()
+  try withAddedSkill("receipt") { f, base in
     let before = try f.refresh()
     let file = base.appendingPathComponent("support/project-skills.json")
     typealias Object = [String: Any]
@@ -177,9 +163,7 @@ func skillRecoveryTests(_ t: T) throws {
 }
 
 func skillHostTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let f = try SkillFixture(rig.dir)
     try f.add()
     let capture = rig.dir.appendingPathComponent("at-start")
@@ -189,14 +173,12 @@ func skillHostTests(_ t: T) throws {
       """ + "\n" + fakeAgentScript
     try script.write(to: rig.script, atomically: true, encoding: .utf8)
     let spec = AgentSpec(id: "fake", name: "Test", command: [rig.python, rig.script.path, rig.dir.appendingPathComponent("pid").path])
-    var config = WalrusConfig()
-    config.agents = [spec]
+    var config = WalrusConfig(agents: [spec])
     config.browserEnabled = false
     config.subagentsEnabled = false
     let store = makeStore(in: f.store.directory)
     let thread = ThreadInfo(projectID: f.project.id, agent: spec.id, cwd: f.repo.path)
     store.seed(f.project, [thread])
-    store.flush()
     for legacy in [true, false] {
       let client = try SessionHostClient(helper: Bundle.main.executableURL!, store: store,
         handoffs: rig.dir.appendingPathComponent("hosts"), bridgePath: "/tmp/walrus-skills-\(UUID()).sock",

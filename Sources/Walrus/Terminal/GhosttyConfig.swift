@@ -1,10 +1,8 @@
 import Foundation
 
-/// Loads the user's Ghostty config so embedded terminals look like their Ghostty.
-///
-/// The libghostty package points GHOSTTY_RESOURCES_DIR at its own bundle, so theme
-/// names like `theme = Ayu` won't resolve. We rewrite theme values to absolute paths
-/// (user themes dir first, then Ghostty.app's bundled themes).
+/// The libghostty package points GHOSTTY_RESOURCES_DIR at its own bundle, so theme names like
+/// `theme = Ayu` won't resolve: they are rewritten to absolute paths (user themes dir first, then
+/// Ghostty.app's bundled themes).
 enum GhosttyUserConfig {
   static func load() -> String {
     let home = NSHomeDirectory()
@@ -20,7 +18,7 @@ enum GhosttyUserConfig {
     return rewrite(text, dir: dir)
   }
 
-  /// First `font-family` from the user's Ghostty config (used for the app's mono text).
+  /// The user's first `font-family`, for the app's mono text.
   static func fontFamily() -> String? {
     for line in load().split(separator: "\n") {
       let t = line.trimmingCharacters(in: .whitespaces)

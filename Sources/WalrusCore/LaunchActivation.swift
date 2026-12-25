@@ -1,24 +1,16 @@
 import Darwin
 import Foundation
 
-/// Whether a freshly launched Walrus should take focus. Agents build and launch Walrus to check
-/// their work while the user is busy in another app or Space. A launch that comes to the front
-/// pulls the user away (and switches Spaces), so anything an agent starts stays in the background
-/// by default, with no instructions needed.
-///
-/// The signal is the process tree rather than an environment marker: it needs no cooperation
-/// from whichever Walrus build (or other tool) started the agent, and unlike an environment
-/// variable it can't leak into the user's own shells through the shared tmux server.
+/// Keep agent launches in the background to avoid stealing focus or switching Spaces. Process
+/// ancestry needs no launcher cooperation and can't leak to user shells through shared tmux.
 public enum LaunchActivation {
   /// Explicit override: `0` brings a launch forward, any other non-empty value keeps it back.
   public static let backgroundOverride = "WALRUS_BACKGROUND"
-  /// Set on Terminal UI agents' tmux sessions only (`new-session -e`), for agent CLIs the name
-  /// list doesn't know: their process tree ends at the tmux server, not at Walrus. Session
-  /// scoped, it can't reach the server's global environment or the user's own panes.
+  /// Terminal UI ancestry stops at tmux. Mark unknown CLIs with new-session -e only so the flag
+  /// can't leak into server globals or user panes.
   public static let agentMarker = "WALRUS_AGENT"
 
-  /// Executable (or script) names of coding agents and their ACP adapters. `walrus-mcp` is the
-  /// session host that runs Walrus's own agents. Lowercased, without extension.
+  /// Lowercase extensionless names include ACP adapters and the walrus-mcp session host.
   static let agentNames: Set<String> = [
     "claude", "claude-agent-acp", "claude-code-acp", "codex", "codex-acp", "cursor-agent", "agent",
     "agy", "antigravity", "grok", "gemini", "opencode", "amp", "aider", "goose", "droid", "qwen",
@@ -26,9 +18,8 @@ public enum LaunchActivation {
   ]
   static let interpreters: Set<String> = ["node", "bun", "deno", "python", "python3"]
 
-  /// True if a bare binary (`swift run Walrus`) should activate itself. Bundled builds never
-  /// need to: LaunchServices activates them, and forcing it would defeat `open -g`.
-  /// `ancestors` is each parent process's argv, nearest first.
+  /// Only bare binaries need activation. LaunchServices handles bundles and explicit activation
+  /// defeats open -g. Ancestor argv starts with the nearest parent.
   public static func shouldActivate(env: [String: String], bundled: Bool, ancestors: [[String]]) -> Bool {
     if bundled { return false }
     switch env[backgroundOverride] {
@@ -102,10 +93,8 @@ public enum LaunchActivation {
   }
 }
 
-/// Commands Walrus puts first on its agents' PATH. Today that's only `open`, which adds `-g`
-/// so an app, page or document an agent opens never comes to the front. macOS activates a
-/// bundle before any of its own code runs, so the app can't refuse focus itself.
-/// An agent that really needs the foreground can call `/usr/bin/open` directly.
+/// Prepend an open -g shim to agent PATH because macOS activates bundles before their code runs.
+/// Explicit /usr/bin/open bypasses it.
 public enum AgentShims {
   static let openScript = """
     #!/bin/sh
@@ -115,8 +104,7 @@ public enum AgentShims {
 
     """
 
-  /// The shim directory, created on first use in the per-user temporary folder (so isolated
-  /// runs never write to the real support folder). Nil if it can't be written.
+  /// Use per-user temporary storage so isolated runs avoid real support files. Nil on write failure.
   public static func directory() -> String? {
     let dir = (NSTemporaryDirectory() as NSString).appendingPathComponent("walrus-agent-bin")
     let file = (dir as NSString).appendingPathComponent("open")
@@ -134,15 +122,12 @@ public enum AgentShims {
     }
   }
 
-  /// Config key that pins Codex's command PATH. Codex runs each command in a login shell
-  /// (`zsh -lc`) that rebuilds PATH from the user's profile, dropping an inherited prefix; a
-  /// value set through its own `shell_environment_policy` survives. Dotted, so the rest of
-  /// the user's policy table is kept.
+  /// Codex runs zsh -lc, rebuilding PATH from the profile. Pin it through shell_environment_policy
+  /// using a dotted key to preserve other settings.
   static let codexPathKey = "shell_environment_policy.set.PATH"
 
-  /// Give an agent process the shims: first on PATH for agents that keep the environment
-  /// they're given (Claude, …), and through `CODEX_CONFIG` (read by codex-acp, ignored by
-  /// everything else) for Codex. Any `CODEX_CONFIG` the user configured is kept.
+  /// Prepend shims to PATH and merge into existing CODEX_CONFIG for codex-acp. Other agents ignore
+  /// that variable.
   public static func apply(to env: inout [String: String]) {
     guard directory() != nil, let path = prepending(to: env["PATH"]) else { return }
     env["PATH"] = path

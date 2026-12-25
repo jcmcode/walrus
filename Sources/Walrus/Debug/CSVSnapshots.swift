@@ -6,7 +6,7 @@ import WalrusCore
 @MainActor
 enum CSVSnapshots: SnapshotArea {
   static func render(_ renderer: Snapshots.Renderer) {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-csv-\(UUID())")
+    let dir = Snapshots.tempDirectory("csv")
     let checkout = dir.appendingPathComponent("project")
     let csv = dir.appendingPathComponent("inventory.CSV")
     let text = """
@@ -17,7 +17,6 @@ enum CSVSnapshots: SnapshotArea {
       Pivot arm,West,12
       Hinge plate,South,6,Reserved
       """
-    defer { try? FileManager.default.removeItem(at: dir) }
     do {
       try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: true)
       try checkFileSaves(in: dir)
@@ -26,8 +25,7 @@ enum CSVSnapshots: SnapshotArea {
       let project = Project(name: "Inventory", path: checkout.path)
       let chat = ThreadInfo(projectID: project.id, agent: "codex", title: "Review inventory", cwd: checkout.path)
       let other = ThreadInfo(projectID: project.id, agent: "claude", title: "Release notes", cwd: checkout.path)
-      model.projects = [project]
-      model.threads = [chat, other]
+      model.stage([project], [chat, other], select: false)
       model.selection = other.id
       model.openInCode(csv.path, in: chat.id)
       guard let dock = model.markdownDock, let doc = dock.selected, doc.isCSV, doc.text == text,
@@ -85,7 +83,7 @@ enum CSVSnapshots: SnapshotArea {
     let window = LayoutSoakSnapshots.soakWindow(size: size, styleMask: .borderless)
     window.contentView = host
     window.orderBack(nil)
-    defer { window.contentView = nil; window.close() }
+    defer { window.discard() }
     func shows(_ spelling: String) -> Bool {
       host.layoutSubtreeIfNeeded()
       guard let editor = host.firstDescendant(of: ScratchTextView.self),

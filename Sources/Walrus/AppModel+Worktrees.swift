@@ -1,16 +1,10 @@
 import AppKit
 import WalrusCore
 
-// Removing a worktree while its threads stay, and recreating it.
-//
-// A thread owns its transcript and its branch; the worktree is only a checkout of that branch
-// and can go and come back. "Remove Worktree…" and archiving free the disk space, and
-// "Recreate Worktree" checks the branch out again at the same path with the uncommitted work
-// that was there (`Git.removeWorktreeKeepingThreads`, `Git.recreateWorktree`). Deleting a
-// thread is the only thing that removes a transcript.
+// Removing a worktree while its threads stay, and recreating it. A thread owns its transcript and
+// branch; the worktree is only a checkout. Only deleting a thread removes a transcript.
 
-/// A closed section observes only its own count. An open one also needs path changes
-/// from other projects, since a chat anywhere can share a checkout.
+/// A closed section observes only its count; an open one also paths from other projects' chats.
 @MainActor @Observable final class WorktreeChanges {
   @ObservationIgnored private var counts: [UUID: Int] = [:]
   @ObservationIgnored var repositories: [UUID: String] = [:]
@@ -29,7 +23,7 @@ import WalrusCore
       withMutation(keyPath: \Self.[project: id]) { counts[id, default: 0] += 1 }
     }
     bump(project)
-    // A merge or removal from a sibling project changes both views of the same repo.
+    // A merge or removal from a sibling project changes both views of the repo.
     guard let repo = repositories[project] else { return }
     for (id, other) in repositories where id != project && other == repo { bump(id) }
   }
@@ -44,8 +38,8 @@ import WalrusCore
 }
 
 extension AppModel {
-  /// A host can die while the app stays open. Coalesce overlapping activation
-  /// and reconnect events, but never lose a retry just as the old lock is released.
+  /// A host can die while the app stays open. Coalesces overlapping activation and reconnect
+  /// events, but never loses a retry just as the old lock is released.
   func retryWorktreeRecovery() {
     guard !Snapshots.isIsolatedRun && !DemoData.isEnabled || WorktreeLiveCheck.recovering === self else { return }
     if worktreeChanges.recovering {
@@ -68,8 +62,7 @@ extension AppModel {
         refreshMissingWorktrees()
         for project in projects { worktreeChanges.refresh(project.id) }
         for notice in notices where !previous.contains(notice) {
-          postNotification(AppNotification(kind: notice.reveal == nil ? .finished : .error,
-            title: "Interrupted worktree removal", body: notice.message))
+          postNotification(notice.reveal == nil ? .finished : .error, "Interrupted worktree removal", notice.message)
         }
       }
       // Skills stay out of a checkout until its recovery is done.
@@ -82,26 +75,26 @@ extension AppModel {
     }
   }
 
-  /// The folder is gone and only its record keeps asking. Files are never touched here.
+  /// Only the record is dismissed; files are never touched here.
   func dismissWorktreeRecovery(_ notice: Git.RemovalNotice, givingUpDisk: Bool = false) {
     guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
     Task {
       let result = await Task.detached(priority: .utility) { Git.dismissRemoval(notice, givingUpDisk: givingUpDisk) }.value
       if case .failure(let error) = result {
-        postNotification(AppNotification(kind: .error, title: "Couldn’t dismiss the removal", body: error.message))
+        postNotification(.error, "Couldn’t dismiss the removal", error.message)
       }
       retryWorktreeRecovery()
     }
   }
 
-  /// Connecting the disk is the normal way on, so this one asks first.
+  /// Connecting the disk is the normal way on, so this asks first.
   func giveUpOnDisk(_ notice: Git.RemovalNotice) {
     guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
     Task {
-      let alert = NSAlert()
-      alert.messageText = "Is the disk with “\((notice.path as NSString).lastPathComponent)” gone for good?"
-      alert.informativeText = "If it is only disconnected, cancel, connect it and choose Try Again. If it was erased, replaced or lost, "
-        + "Walrus can stop asking. No files are changed. If the disk does come back, so does this removal.\n\n" + notice.path
+      let alert = NSAlert(
+        "Is the disk with “\((notice.path as NSString).lastPathComponent)” gone for good?",
+        "If it is only disconnected, cancel, connect it and choose Try Again. If it was erased, replaced or lost, "
+          + "Walrus can stop asking. No files are changed. If the disk does come back, so does this removal.\n\n" + notice.path)
       guard await confirmCleanup(alert, button: "Stop Asking") else { return }
       dismissWorktreeRecovery(notice, givingUpDisk: true)
     }
@@ -109,18 +102,13 @@ extension AppModel {
 
   /// Hidden tabs in another project can hold the only copy of an edit.
   func unsavedWorktreeMessage(_ path: String) -> String? {
-    for dock in markdownDocks.values {
-      for doc in dock.docs where doc.isDirty {
-        if let file = doc.url?.path, Git.path(file, isInside: path) {
-          return "An open editor tab has unsaved changes. Save the file or close the tab first."
-        }
-      }
+    let unsaved = markdownDocks.values.contains { dock in
+      dock.docs.contains { doc in doc.isDirty && doc.url.map { Git.path($0.path, isInside: path) } == true }
     }
-    return nil
+    return unsaved ? "An open editor tab has unsaved changes. Save the file or close the tab first." : nil
   }
 
-  /// The worktree thread whose checkout `thread` runs in: itself, or for a subagent that
-  /// inherited a folder, the thread that checkout was made for.
+  /// `thread` itself, or for a subagent that inherited a folder, the thread it was made for.
   func worktreeOwner(of thread: ThreadInfo) -> ThreadInfo? {
     if thread.isWorktree { return thread }
     return threads.first {
@@ -128,14 +116,12 @@ extension AppModel {
     }
   }
 
-  /// The thread's checkout is missing, or being removed or recreated: no terminal, agent or
-  /// file write may start in it.
+  /// Missing, or being removed or recreated: no terminal, agent or file write may start in it.
   func worktreeUnavailable(_ id: UUID) -> Bool {
     missingWorktrees.contains(id) || worktreeWork.contains(id)
   }
 
-  /// "New Thread in Same Folder": a new thread sharing `thread`'s checkout. Refused (with a
-  /// beep) while that checkout is missing or being removed or recreated.
+  /// Refused (with a beep) while the checkout is missing or being removed or recreated.
   func newThreadInSameFolder(as thread: ThreadInfo, in project: Project) {
     guard !worktreeUnavailable(thread.id) else { return NSSound.beep() }
     createThread(
@@ -143,10 +129,8 @@ extension AppModel {
       isWorktree: thread.isWorktree, worktreePath: thread.worktreePath, placement: DevicePlacement(sharing: thread))
   }
 
-  /// Whether to offer "Remove Worktree…": the thread has a worktree of its own on disk (a
-  /// subagent working in its parent's folder doesn't offer to remove that), no open project
-  /// lives inside it (as `WorktreeRelease` refuses), and nothing is being done to it. Cheap:
-  /// menus and rows ask this, and only the action reads the disk.
+  /// The thread has its own worktree on disk, no open project lives inside it (as `WorktreeRelease`
+  /// refuses), and nothing is being done to it. Cheap: menus and rows ask this.
   func offersWorktreeRemoval(_ thread: ThreadInfo) -> Bool {
     thread.isWorktree && !thread.isHidden && !worktreeUnavailable(thread.id) && !isRemote(thread)
       && !projects.contains(where: {
@@ -154,29 +138,26 @@ extension AppModel {
       })
   }
 
-  /// What "Remove Worktree…" would remove for `thread`, with everyone working in it.
+  /// What "Remove Worktree…" would remove, with everyone working in it.
   func worktreeRelease(for thread: ThreadInfo) -> WorktreeRelease? {
     guard offersWorktreeRemoval(thread) else { return nil }
     return WorktreeRelease(thread: thread, in: threads, projects: projects)
   }
 
-  /// True when Walrus made this checkout: it is in the folder Walrus keeps the project's
-  /// worktrees in. One the user made elsewhere (a GitHub item assigned to an existing
-  /// worktree) is only removed when they ask for that by name, never by archiving. Both
-  /// paths are resolved through symlinks (`/tmp` is `/private/tmp`), without running git:
-  /// menus ask this.
+  /// In the folder Walrus keeps the project's worktrees in. One the user made elsewhere is never
+  /// removed by archiving. Both paths must be resolved through symlinks (`/tmp` is `/private/tmp`)
+  /// before comparing, without running git: menus ask this.
   func isManagedWorktree(_ thread: ThreadInfo, resolve: (String) -> String = Git.checkoutKey) -> Bool {
     guard thread.isWorktree, !isRemote(thread), let project = project(for: thread) else { return false }
-    // Only a spawn records a base on a subagent, so Walrus made it wherever it is: the
-    // worktree location may have been changed in Settings since.
+    // Only a spawn records a base, so Walrus made it, wherever Settings now puts worktrees.
     if thread.isSubagent, thread.worktreeBaseSHA != nil { return true }
     let folder = resolve(Git.worktreeFolder(repo: project.path, root: config.worktreeRoot))
     let path = resolve(thread.effectiveWorktreePath)
     return Git.isManagedWorktree(path: path, folder: folder)
   }
 
-  /// The checkouts archiving `thread` would free: as `removeWorktreesOnArchive` decides, so a
-  /// checkout another listed thread shares, or one an open project lives in, isn't counted.
+  /// The checkouts archiving `thread` would free, as `removeWorktreesOnArchive` decides: not one
+  /// shared with another listed thread or holding an open project.
   private func worktreesRemovedOnArchive(of thread: ThreadInfo) -> [WorktreeRelease] {
     guard config.archiveRemovesWorktree, !DemoData.isEnabled else { return [] }
     // Menus ask this for every row: resolve paths only when the subtree has a candidate.
@@ -186,9 +167,8 @@ extension AppModel {
       .filter { !worktreeUnavailable($0.owner.id) && isManagedWorktree($0.owner, resolve: resolvedForWording) }
   }
 
-  /// `Git.checkoutKey`, remembered until the next `refreshMissingWorktrees`. SwiftUI keeps a
-  /// menu's view after the menu closes and evaluates it whenever any thread changes, so wording
-  /// it must not resolve every thread's folder each time. Archiving itself never uses this.
+  /// `Git.checkoutKey`, cached: SwiftUI re-evaluates a closed menu's view whenever any thread
+  /// changes, so its wording must not resolve every folder. Archiving itself never uses this.
   func resolvedForWording(_ path: String) -> String {
     if let known = wordingPaths[path] { return known }
     let resolved = Git.checkoutKey(path)
@@ -196,7 +176,7 @@ extension AppModel {
     return resolved
   }
 
-  /// What archiving `thread` does to worktrees, for the wording of every Archive button.
+  /// For the wording of every Archive button.
   enum ArchiveWorktreeEffect { case none, own, subagents }
 
   func archiveWorktreeEffect(of thread: ThreadInfo) -> ArchiveWorktreeEffect {
@@ -205,8 +185,7 @@ extension AppModel {
     return removed.contains { $0.users.contains { $0.id == thread.id } } ? .own : .subagents
   }
 
-  /// "Archive", then what it removes. `verb` is the button's own wording ("Archive Thread",
-  /// "Archive Instead"), so the sidebar, its menus and the palette say the same thing.
+  /// `verb` is the button's own wording ("Archive Thread", "Archive Instead").
   func archiveTitle(for thread: ThreadInfo, verb: String = "Archive") -> String {
     switch archiveWorktreeEffect(of: thread) {
     case .none: verb
@@ -215,7 +194,7 @@ extension AppModel {
     }
   }
 
-  /// What "Remove Worktree…" asks before it goes: what stays, what is lost, who else stops.
+  /// What "Remove Worktree…" asks first: what stays, what is lost, who else stops.
   func worktreeRemovalMessage(for thread: ThreadInfo) -> String {
     guard let release = worktreeRelease(for: thread) else { return "This thread has no worktree that can be removed." }
     let others = release.users.filter { $0.id != thread.id }.map { "“\($0.title)”" }
@@ -230,19 +209,16 @@ extension AppModel {
       + shared + typed + "\n\n" + release.root
   }
 
-  /// False, with a notice, while a removal or recreation is working on one of these threads'
-  /// checkouts: deleting then would race it for the same folder.
+  /// False while one of these checkouts is being removed or recreated: deleting would race it.
   func worktreeIdle(for deleting: [ThreadInfo]) -> Bool {
     guard let busy = deleting.first(where: { worktreeWork.contains($0.id) }) else { return true }
-    postNotification(AppNotification(
-      kind: .error, title: "“\(busy.title)” was not deleted",
-      body: "Its worktree is being removed or recreated. Delete it once that has finished.",
-      threadID: busy.id, agent: busy.agent))
+    postNotification(
+      .error, "“\(busy.title)” was not deleted",
+      "Its worktree is being removed or recreated. Delete it once that has finished.", thread: busy)
     return false
   }
 
-  /// Look at the disk again: an agent (`finish_agent_worktree remove`), another Walrus or
-  /// the user in a terminal can remove or restore a worktree. Off the main thread.
+  /// Off the main thread. An agent, another Walrus or a terminal can remove or restore a worktree.
   func refreshMissingWorktrees() {
     wordingPaths = [:]
     // Sample threads point at folders that were never there.
@@ -255,24 +231,21 @@ extension AppModel {
         let gone = candidates.filter {
           $0.isWorktree && (!fm.fileExists(atPath: $0.effectiveWorktreePath) || Git.removalPending($0.effectiveWorktreePath))
         }
-        // A subagent in its parent's folder is missing it with the parent, and only then:
-        // a folder gone for another reason has no worktree to recreate.
+        // Missing only with the parent's: a folder gone for another reason can't be recreated.
         let inherited = candidates.filter { child in
           !child.isWorktree && !fm.fileExists(atPath: child.cwd)
             && gone.contains { $0.projectID == child.projectID && Git.path(child.cwd, isInside: $0.effectiveWorktreePath) }
         }
         return Set((gone + inherited).map(\.id))
       }.value
-      // A removal or recreation that finished meanwhile knows better than this scan, and
-      // one still in flight reports its own result.
+      // A removal or recreation that finished meanwhile knows better than this scan.
       guard epoch == worktreeEpoch else { return }
       let settled = missing.subtracting(worktreeWork).union(missingWorktrees.intersection(worktreeWork))
       if settled != missingWorktrees { missingWorktrees = settled }
     }
   }
 
-  /// The user's "Remove Worktree…", after the confirmation. Refuses while an agent in the
-  /// checkout is mid-turn: removing the folder under it would lose what it is writing.
+  /// Refuses while an agent in the checkout is mid-turn: it would lose what it is writing.
   func removeWorktree(for thread: ThreadInfo) {
     guard let release = worktreeRelease(for: thread) else { return }
     if let busy = release.users.first(where: { existingSession($0.id)?.isBusy == true }) {
@@ -282,32 +255,25 @@ extension AppModel {
   }
 
   private func noteWorktreeInUse(_ release: WorktreeRelease, by user: String, thread: ThreadInfo) {
-    postNotification(AppNotification(
-      kind: .error, title: "Kept worktree for “\(release.owner.title)”",
-      body: "“\(user)” is still working in it. Stop it or wait for it to finish, then remove the worktree.",
-      threadID: thread.id, agent: thread.agent))
+    postNotification(
+      .error, "Kept worktree for “\(release.owner.title)”",
+      "“\(user)” is still working in it. Stop it or wait for it to finish, then remove the worktree.", thread: thread)
   }
 
-  /// Stop everything running in the checkout, then remove it. `quiet` (archiving) reports
-  /// only a failure. `archiveRoot`, for archiving, is the thread that was archived: restoring
-  /// it before the checkout is removed calls the removal off. `requireIdle` asks the session
-  /// host to refuse without stopping anything if any session (even one with no GUI mirror) is
-  /// mid-turn or still starting.
+  /// Stops everything running in the checkout, then removes it. `quiet` (archiving) reports only a
+  /// failure. `archiveRoot` is the thread being archived: restoring it before the checkout is
+  /// removed calls the removal off. `requireIdle` asks the session host to refuse, stopping
+  /// nothing, if any session (even one with no GUI mirror) is mid-turn or starting.
   ///
-  /// Stopping is not forgetting: panel tabs, ⌘T terminals and Terminal UI state are only
-  /// stopped here (their tmux sessions killed so nothing keeps running in the folder), and
-  /// forgotten in `worktreeRemoved` once the folder is really gone. A removal that is refused
-  /// (something still running, `lsof` failing, a locked worktree) leaves them all in place, with
-  /// new shells.
+  /// Terminals and Terminal UI state are only stopped here, and forgotten in `worktreeRemoved` once
+  /// the folder is really gone: a refused removal leaves them in place, with new shells.
   func removeWorktree(
     _ release: WorktreeRelease, quiet: Bool, archiveRoot: UUID? = nil, requireIdle: Bool = false
   ) {
     let ids = Set(release.users.map(\.id))
     guard worktreeWork.isDisjoint(with: ids) else { return }
     if let reason = unsavedWorktreeMessage(release.root) {
-      postNotification(AppNotification(kind: .error, title: "Kept worktree for “\(release.owner.title)”",
-                                       body: reason, threadID: release.owner.id, agent: release.owner.agent))
-      return
+      return postNotification(.error, "Kept worktree for “\(release.owner.title)”", reason, thread: release.owner)
     }
     worktreeWork.formUnion(ids)
     TerminalTabStore.shared.cancelRestores(in: release.root, threads: ids)
@@ -330,8 +296,7 @@ extension AppModel {
       }
       if let reason = refusal ?? unsavedWorktreeMessage(path) {
         worktreeRemoved(release, .failure(GitError(reason)), quiet: quiet)
-        archiveStepDone(archiveRoot)
-        return
+        return archiveStepDone(archiveRoot)
       }
       stopForWorktreeRemoval(release, ids: ids, quiet: quiet, archiveRoot: archiveRoot, requireIdle: requireIdle)
     }
@@ -380,26 +345,21 @@ extension AppModel {
     var tabPrefixes: [String] = []
     for user in release.users {
       let tui = OpenInTerminal.sessionName(user)
-      // A Terminal UI that already launched has sent its first prompt: killing it below must
-      // not let a remount send it a second time, whatever the removal's outcome. One still
-      // waiting to launch keeps it.
+      // A Terminal UI that already launched has sent its first prompt: a remount must not send it
+      // again, whatever the removal's outcome. One still waiting to launch keeps it.
       if TerminalCache.shared.states[tui] != nil || TerminalCache.shared.ended.contains(tui) {
         OpenInTerminal.forgetInitialPrompt(user.id)
       }
       guard !Snapshots.isIsolatedRun else { continue }
-      // A shell left in a folder that is gone is no use, and keeps its files open. The TUI's
-      // surface goes now, so its end doesn't read as the user leaving Terminal UI; the
-      // panel's tabs stay stored until the removal has succeeded.
+      // A shell in a removed folder keeps its files open. The TUI's surface goes first, so its end
+      // doesn't read as leaving Terminal UI; the panel's tabs stay stored until the removal
+      // succeeds.
       TerminalCache.shared.remove(tui)
-      let base = terminalSessionName(user)
-      terminalNames.formUnion([base, tui] + TerminalTabStore.shared.sessionNames(for: .thread(user.id)))
-      tabPrefixes.append(base + "-")
+      terminalNames.formUnion(terminalSessionNames(of: user))
+      tabPrefixes.append(terminalSessionName(user) + "-")
     }
     if !Snapshots.isIsolatedRun {
-      for entry in ScratchStore.shared.entries
-      where entry.item.isTerminal && entry.ownerThread.map(ids.contains) == true {
-        terminalNames.insert(ScratchWindows.sessionName(entry.id))
-      }
+      terminalNames.formUnion(companionTerminals(of: ids).map { ScratchWindows.sessionName($0.id) })
     }
     let root = release.root
     // Archiving removes a subagent's worktree without naming it: check it is still that one.
@@ -407,20 +367,13 @@ extension AppModel {
     Task.detached { [weak self, terminalNames, tabPrefixes] in
       await WorktreeSetupRuns.cancelAndWait(ids)
       if !waitedOnHost { await self?.subagentCoordinator.waitForWorktreeRemovals(for: ids) }
-      var names = terminalNames
-      if !tabPrefixes.isEmpty {
-        for name in Tmux.sessions() where tabPrefixes.contains(where: name.hasPrefix) { names.insert(name) }
-      }
-      // And those of the folder itself, opened while no chat worked there.
-      names.formUnion(Tmux.folderSessions(in: root))
-      for name in names { Tmux.kill(name) }
-      // A subagent's branch goes with an archived chat when nothing on it would be lost.
-      // Before the thread is reported idle, so a recreate can't meet it half way.
+      Self.endTerminals(terminalNames, prefixes: tabPrefixes, in: [root])
+      // A subagent's branch goes with an archived chat when nothing on it would be lost. Done
+      // before the thread is reported idle, so a recreate can't meet it half way.
       func cleanUpBranch() async {
         if let archiveRoot { await self?.cleanUpBranch(of: release, root: archiveRoot) }
       }
-      // Already gone (deleted by hand, or by the agent that owned it) is the result asked for.
-      // Checked here, off the main thread; archiving says nothing about it.
+      // Already gone is the result asked for. Checked here, off the main thread.
       if Git.removalPending(root) {
         await self?.worktreeRemoved(release, .failure(GitError("Worktree removal is already in progress or needs recovery.")), quiet: quiet)
         await self?.archiveStepDone(archiveRoot)
@@ -432,16 +385,14 @@ extension AppModel {
         await self?.archiveStepDone(archiveRoot)
         return
       }
-      // The agents were only told to stop, and an older session host may run one this window
-      // never opened. Nothing is removed while anything still runs in the folder: a late
-      // write would leave files behind where the worktree has to come back.
+      // The agents were only told to stop, and an older host may run one this window never opened.
+      // Nothing is removed while anything runs there: a late write would leave files in the way.
       await self?.waitForLanguageServers(in: root)
       let result: Result<String?, GitError>
       if let running = await CheckoutProcesses.waitUntilEmpty(root) {
         result = .failure(GitError("\(running) Stop it, then choose Remove Worktree again."))
       } else if let archiveRoot, await self?.archiveStillReleases(release, root: archiveRoot) != true {
-        // Restored while its agents were stopping: the user wants the thread back, with its
-        // checkout. Nothing was removed, so nothing is said.
+        // Restored while its agents were stopping. Nothing was removed, so nothing is said.
         await self?.worktreeWorkEnded(ids)
         await self?.archiveStepDone(archiveRoot)
         return
@@ -459,9 +410,8 @@ extension AppModel {
     }
   }
 
-  /// `SubagentHost` and `SessionHostClient`: an agent removed a subagent's worktree through
-  /// `finish_agent_worktree remove`. Refresh the missing-worktree set right away and announce
-  /// any recovery branch where uncommitted work was saved.
+  /// `SubagentHost` and `SessionHostClient`: an agent used `finish_agent_worktree remove`.
+  /// Refreshes the missing set and announces any recovery branch holding uncommitted work.
   func noteWorktreeRemoved(_ notice: WorktreeRemovedNotice) {
     worktreeEpoch += 1
     worktreeChanges.refresh(notice.thread.projectID)
@@ -472,25 +422,22 @@ extension AppModel {
     guard let saved = notice.savedBranch else { return }
     let owner = threadInfo(for: notice.thread.id) ?? notice.thread
     let kept = owner.branch.map { "Branch “\($0)” is kept. " } ?? ""
-    postNotification(AppNotification(
-      kind: .finished, title: "Removed worktree for “\(owner.title)”",
-      body: kept
-        + "Uncommitted changes were saved to branch \(saved) and are put back with the worktree. "
+    postNotification(
+      .finished, "Removed worktree for “\(owner.title)”",
+      kept + "Uncommitted changes were saved to branch \(saved) and are put back with the worktree. "
         + "The thread and its transcript stay; use Recreate Worktree to continue it.",
-      threadID: owner.id, agent: owner.agent))
+      thread: owner)
   }
 
-  /// True while archiving `root` still frees this checkout, by `WorktreeRelease.onArchive`'s
-  /// rule: `root` is still archived, and every thread using the checkout is in its subtree or
-  /// archived itself (or gone).
+  /// By `WorktreeRelease.onArchive`'s rule: `root` is still archived, and every thread using the
+  /// checkout is in its subtree, archived or gone.
   private func archiveStillReleases(_ release: WorktreeRelease, root: UUID) -> Bool {
     guard threadInfo(for: root)?.archived != false else { return false }
     let leaving = Set(ThreadInfo.subtree(rootedAt: root, in: threads).map(\.id))
     return release.users.allSatisfy { leaving.contains($0.id) || threadInfo(for: $0.id)?.archived != false }
   }
 
-  /// Where archiving `root` looks for the work on `release`'s branch. Nil when the thread was
-  /// restored meanwhile, or isn't a subagent.
+  /// Nil when the thread was restored meanwhile, or isn't a subagent.
   private func branchCleanup(for release: WorktreeRelease, root: UUID) -> (repo: String, landedIn: [String])? {
     guard release.owner.isSubagent, !Git.removalPending(release.root), archiveStillReleases(release, root: root),
       let project = project(for: release.owner)
@@ -498,12 +445,11 @@ extension AppModel {
     return (project.path, release.owner.ancestorBranches(in: threads))
   }
 
-  /// Archiving a chat whose subagents' worktrees were removed earlier (their parent usually
-  /// does, with `finish_agent_worktree remove`, which keeps the branches).
+  /// For subagents' worktrees removed earlier, whose branches were kept.
   private func cleanUpBranches(of releases: [WorktreeRelease], root: UUID) {
     let jobs = releases.filter { $0.owner.isSubagent && worktreeWork.isDisjoint(with: $0.users.map(\.id)) }
     guard !jobs.isEmpty else { return }
-    // Held like a removal, so the worktree isn't recreated while its branch is looked at.
+    // Held like a removal, so the worktree isn't recreated while its branch is examined.
     let ids = Set(jobs.flatMap(\.users).map(\.id))
     worktreeWork.formUnion(ids)
     archivesUnderWay[root, default: (0, [])].steps += 1
@@ -514,7 +460,7 @@ extension AppModel {
     }
   }
 
-  /// Off the main actor: only the bookkeeping around the Git call is on it.
+  /// Off the main actor except for the bookkeeping around the Git call.
   private nonisolated func cleanUpBranch(of release: WorktreeRelease, root: UUID) async {
     guard let job = await branchCleanup(for: release, root: root) else { return }
     let outcome = Git.cleanUpSubagentBranch(
@@ -526,22 +472,22 @@ extension AppModel {
     archivesUnderWay[root]?.kept.append(branch)
   }
 
-  /// One worktree (or the batch of leftover branches) of an archived chat is dealt with. After
-  /// the last, say once which subagent work never landed: the archived chat still leads to it.
+  /// One worktree (or batch of leftover branches) of an archived chat is dealt with. After the
+  /// last, say once which subagent work never landed: the archived chat still leads to it.
   private func archiveStepDone(_ root: UUID?) {
     guard let root, var archive = archivesUnderWay[root] else { return }
     archive.steps -= 1
     archivesUnderWay[root] = archive.steps > 0 ? archive : nil
     guard archive.steps <= 0, !archive.kept.isEmpty, let chat = threadInfo(for: root), chat.archived else { return }
     var seen: Set<String> = []  // archived again before the first time had finished
-    postNotification(AppNotification(
-      kind: .finished, title: "Unmerged subagent work in “\(chat.title)”",
-      body: "Kept \(UnmergedSubagentWork.branchList(archive.kept.filter { seen.insert($0).inserted })). Restore the chat to merge it.",
-      threadID: root, agent: chat.agent))
+    postNotification(
+      .finished, "Unmerged subagent work in “\(chat.title)”",
+      "Kept \(UnmergedSubagentWork.branchList(archive.kept.filter { seen.insert($0).inserted })). Restore the chat to merge it.",
+      thread: chat)
   }
 
-  /// Subagent work that deleting these threads would leave on branches nothing in Walrus
-  /// names. Nil when git took too long to say: a confirmation can't wait on a slow disk.
+  /// Subagent work that deleting these threads would leave on branches nothing in Walrus names. Nil
+  /// when git took too long: a confirmation can't wait on a slow disk.
   func unmergedSubagentWork(deleting ids: [UUID]) async -> [UnmergedSubagentWork]? {
     guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return [] }
     // Children first, as `deleteThreads` goes.
@@ -587,44 +533,67 @@ extension AppModel {
       missingWorktrees.formUnion(ids.filter { threadInfo(for: $0) != nil })
       forgetTerminals(of: release)
       forgetCheckouts(removed: owner.effectiveWorktreePath)
-      // Archiving says nothing about a clean (or already missing) checkout, but saved work is
-      // always named: this may be the only time its branch is mentioned.
+      // Archiving is silent about a clean or missing checkout, but always names saved work.
       guard !quiet || saved != nil else { return }
       // Archiving may just have cleaned up a subagent's branch.
       let kept = (quiet ? owner.keptBranch : owner.branch).map { "Branch “\($0)” is kept. " } ?? ""
       let work = saved.map { "Uncommitted changes were saved to branch \($0) and are put back with the worktree. " } ?? ""
-      postNotification(AppNotification(
-        kind: .finished, title: "Removed worktree for “\(owner.title)”",
-        body: kept + work + "The thread and its transcript stay; use Recreate Worktree to continue it.",
-        threadID: owner.id, agent: owner.agent))
+      postNotification(
+        .finished, "Removed worktree for “\(owner.title)”",
+        kept + work + "The thread and its transcript stay; use Recreate Worktree to continue it.", thread: owner)
     case .failure(let error):
       retryWorktreeRecovery()
       refreshMissingWorktrees()
-      postNotification(AppNotification(
-        kind: .error, title: "Removal needs attention for “\(owner.title)”",
-        body: "\(release.root)\n\(error.message)", threadID: owner.id, agent: owner.agent))
+      postNotification(
+        .error, "Removal needs attention for “\(owner.title)”", "\(release.root)\n\(error.message)", thread: owner)
     }
   }
 
-  /// The folder is gone: forget the terminals and Terminal UI state that lived in it. Their
-  /// tmux sessions were already killed; a recreated worktree starts them fresh.
+  func terminalSessionName(_ thread: ThreadInfo) -> String { Tmux.threadSessionName(thread.id) }
+
+  /// The tmux sessions of the panel's tabs and the agent's Terminal UI.
+  func terminalSessionNames(of thread: ThreadInfo) -> [String] {
+    [terminalSessionName(thread), OpenInTerminal.sessionName(thread)]
+      + TerminalTabStore.shared.sessionNames(for: .thread(thread.id))
+  }
+
+  /// Terminals opened beside these chats (⌘T).
+  func companionTerminals(of threads: Set<UUID>) -> [ScratchEntry] {
+    ScratchStore.shared.entries.filter { $0.item.isTerminal && $0.ownerThread.map(threads.contains) == true }
+  }
+
+  /// Also ends every session starting with one of `prefixes`, and folder sessions under `roots`,
+  /// which may have been opened while no chat worked there. Not on the main thread.
+  nonisolated static func endTerminals(_ names: Set<String>, prefixes: [String], in roots: Set<String>) {
+    var names = names
+    if !prefixes.isEmpty {
+      names.formUnion(Tmux.sessions().filter { name in prefixes.contains(where: name.hasPrefix) })
+    }
+    for root in roots { names.formUnion(Tmux.folderSessions(in: root)) }
+    for name in names { Tmux.kill(name) }
+  }
+
+  /// A checkout picked by hand keeps the files and terminal panel on it. This one is going.
+  func unpinCheckouts(in root: String) {
+    for dock in markdownDocks.values where dock.checkout.map({ Git.path($0, isInside: root) }) == true {
+      dock.checkout = nil
+    }
+  }
+
+  /// Their tmux sessions were already killed; a recreated worktree starts fresh.
   private func forgetTerminals(of release: WorktreeRelease) {
-    let ids = Set(release.users.map(\.id))
     for user in release.users {
       OpenInTerminal.forgetTUIState(user.id)
+      // The tabs first: a restore under way must not mount a surface again.
       let names = [terminalSessionName(user), OpenInTerminal.sessionName(user)]
         + TerminalTabStore.shared.removeAll(for: .thread(user.id))
       for name in names { TerminalCache.shared.remove(name) }
     }
-    for entry in ScratchStore.shared.entries
-    where entry.item.isTerminal && entry.ownerThread.map(ids.contains) == true {
-      discardScratch(entry)
-    }
+    for entry in companionTerminals(of: Set(release.users.map(\.id))) { discardScratch(entry) }
   }
 
-  /// Archiving frees the thread's worktree (Settings › General). The checkout stays when a
-  /// thread that is still in the list uses it too. Whether the folder is still there is
-  /// checked by the removal itself, off the main thread.
+  /// Frees the thread's worktree (Settings › General) unless a thread still in the list uses it.
+  /// Whether the folder exists is checked by the removal itself, off the main thread.
   func removeWorktreesOnArchive(of root: UUID) {
     // A sample thread's folder was never there, and must not read as removed.
     guard config.archiveRemovesWorktree, !DemoData.isEnabled else { return }
@@ -636,16 +605,14 @@ extension AppModel {
     cleanUpBranches(of: releases.filter { missingWorktrees.contains($0.owner.id) }, root: root)
   }
 
-  /// Check the branch out again where it was, put back the uncommitted work saved at
-  /// removal, and run the project's new-worktree setup (the copied files and installed
-  /// dependencies went with the old checkout). The thread reconnects once the folder is back.
+  /// Checks the branch out again where it was, puts back the uncommitted work saved at removal, and
+  /// runs the project's worktree setup. The thread reconnects once the folder is back.
   func recreateWorktree(for thread: ThreadInfo) {
     if refusesRemote(isRemote(thread)) { return }
     guard let owner = worktreeOwner(of: thread), let project = project(for: owner) else {
-      postNotification(AppNotification(
-        kind: .error, title: "Couldn’t recreate the worktree for “\(thread.title)”",
-        body: "Walrus has no record of a worktree for \(thread.cwd).", threadID: thread.id, agent: thread.agent))
-      return
+      return postNotification(
+        .error, "Couldn’t recreate the worktree for “\(thread.title)”",
+        "Walrus has no record of a worktree for \(thread.cwd).", thread: thread)
     }
     guard !worktreeWork.contains(owner.id) else { return }
     let root = owner.effectiveWorktreePath
@@ -665,8 +632,7 @@ extension AppModel {
       switch result {
       case .success(let (info, token)):
         missingWorktrees.subtract(ids)
-        // Walrus just made this checkout for this thread, so it gets setup like a new one
-        // (a fork pull request's thread is still withheld inside).
+        // A new checkout, so it gets setup (withheld inside for a fork pull request's thread).
         let folder = FreshWorktrees.claimedFolder(token, at: root)
         if let current = threadInfo(for: owner.id) { runWorktreeSetup(for: current, claimedFolder: folder) }
         var notes: [String] = []
@@ -692,13 +658,11 @@ extension AppModel {
           notes.append("Changes saved before that were never put back. They are on \(info.earlierBranches.joined(separator: ", ")).")
         }
         guard !notes.isEmpty else { return }
-        postNotification(AppNotification(
-          kind: .finished, title: "Recreated worktree for “\(owner.title)”", body: notes.joined(separator: " "),
-          threadID: owner.id, agent: owner.agent))
+        postNotification(
+          .finished, "Recreated worktree for “\(owner.title)”", notes.joined(separator: " "), thread: owner)
       case .failure(let error):
-        postNotification(AppNotification(
-          kind: .error, title: "Couldn’t recreate the worktree for “\(owner.title)”",
-          body: "\(root)\n\(error.message)", threadID: owner.id, agent: owner.agent))
+        postNotification(
+          .error, "Couldn’t recreate the worktree for “\(owner.title)”", "\(root)\n\(error.message)", thread: owner)
       }
     }
   }

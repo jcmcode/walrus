@@ -7,7 +7,7 @@ struct PaletteItem: Identifiable {
   var category: String
   var title: String
   var subtitle: String = ""
-  var symbol: String
+  var symbol: String? = nil
   /// When set, the row shows this agent's logo instead of `symbol`.
   var agent: String? = nil
   var tint: Color = Theme.textMuted
@@ -21,9 +21,7 @@ struct PaletteItem: Identifiable {
   var needsQuery = false
   /// Added to the fuzzy score; negative sinks bulk entries below threads/commands.
   var bias = 0
-  /// Archived threads read as set aside until picking one restores it.
   var dimmed = false
-  /// A message found in a chat: the row gets a second line with the words around the match.
   var message: MessageMatch? = nil
   var action: @MainActor () -> Void
   /// ⌘⏎ (or the row's context menu): open beside the active pane instead of in it.
@@ -92,8 +90,7 @@ private struct PaletteSearch: View {
   @State private var searchResults = FileSearch.Results()
   @State private var messageResults = MessageResults()
 
-  /// The query, once it is worth searching messages for. Not in a palette without the usual
-  /// entries: it is asking for something else.
+  /// Non-nil when the query is worth searching messages for (skipped in files-only scope).
   private var messageQuery: String? {
     let q = query.trimmingCharacters(in: .whitespaces)
     return !base.isEmpty && MessageSearch.isSearchable(q) ? q : nil
@@ -120,8 +117,7 @@ private struct PaletteSearch: View {
     // "42" / "#42" → exact issue/PR number.
     let wantNumber = Int(q.trimmingPrefix("#"))
     let characters = Array(q.lowercased())
-    // Beside messages, what merely has the query's letters somewhere is in the way. Chats still
-    // match as loosely as ever, and so do files when they are all that is searched.
+    // Require word/name match alongside messages; keep loose matching for chats and files-only scope.
     func isNamed(_ item: PaletteItem) -> Bool {
       base.isEmpty || item.agent != nil || (wantNumber != nil && item.number == wantNumber)
         || PaletteFilter.names(q, title: item.title, details: item.subtitle + " " + item.searchText)
@@ -135,7 +131,6 @@ private struct PaletteSearch: View {
       guard isNamed(item) else { return nil }
       return (item, s)
     }
-    // Also fuzzy-search files in the working checkout
     if let cwd = model.workPlace?.cwd {
       let hits = q.isEmpty ? FileIndex.matches(model.fileIndex[cwd] ?? [], query: "", limit: 8, showInitial: true)
         : searchResults.matches(for: fileSearch)
@@ -177,27 +172,22 @@ private struct PalettePanel: View {
   let searching: Bool
   @State private var selectedID: String?
   @FocusState private var focused: Bool
-  /// The rows as last drawn, for the key handlers. SwiftUI can go on calling the text field's
-  /// `onSubmit` from an earlier pass, which had the rows from before the messages arrived:
-  /// Return then opened another row than the one highlighted.
+  /// Latest rendered rows for key handlers: `TextField.onSubmit` can capture an earlier pass
+  /// before messages arrived and open the wrong row.
   @State private var shown = ShownItems()
   private final class ShownItems {
     var items: [PaletteItem] = []
     var retryFolder: String?
   }
-  /// Where the first message row is in the list, once the list has made one.
   @State private var firstMessage: (id: String, y: CGFloat)?
-  /// Goes up to bring the messages into view.
   @State private var messagesWanted = 0
   private static let messagesID = "messages"
   private static let rowHeight: CGFloat = 32
   private static let spacing: CGFloat = 2
   private static let listHeight: CGFloat = 390
-  /// The panel at its tallest. Kept free for it, so the search field stays put as results
-  /// come and go.
+  /// Fixed outer height so the search field stays put as results change.
   private static let height = listHeight + 76
 
-  /// How many messages were found, while none of them is in view.
   private var messagesBelow: Int {
     guard let first = items.first(where: { $0.message != nil }) else { return 0 }
     if let firstMessage, firstMessage.id == first.id, firstMessage.y < listHeight - 24 { return 0 }
@@ -302,8 +292,7 @@ private struct PalettePanel: View {
             if i < items.count { proxy.scrollTo(items[i].id) }
           }
           .onChange(of: messagesWanted) {
-            // The list only guesses how tall the rows it hasn't made are, so the first scroll can
-            // fall short. By the next pass it has made them.
+            // LazyVStack estimates unbuilt row heights; scroll again next pass once they exist.
             proxy.scrollTo(Self.messagesID, anchor: .top)
             DispatchQueue.main.async { proxy.scrollTo(Self.messagesID, anchor: .top) }
           }
@@ -355,8 +344,7 @@ private struct PalettePanel: View {
     }
     .onAppear { focused = true }
     .task {
-      // SwiftUI can drop the first request, and what is typed then goes into the chat behind the
-      // palette. Ask until it has stayed for a moment, or for two seconds, as the find bar does.
+      // SwiftUI can drop initial focus; retry until held for 4 ticks (200ms) or 2s elapse.
       var held = 0
       for _ in 0..<40 where held < 4 {
         guard model.showPalette else { return }
@@ -414,8 +402,8 @@ private struct PalettePanel: View {
       Group {
         if let agent = item.agent {
           AgentLogo(agent: agent, size: 12)
-        } else {
-          Image(systemName: item.symbol)
+        } else if let symbol = item.symbol {
+          Image(systemName: symbol)
             .font(.system(size: 12))
             .foregroundStyle(item.tint)
         }
@@ -458,7 +446,6 @@ private struct PalettePanel: View {
     selectedID.flatMap { id in items.firstIndex { $0.id == id } } ?? 0
   }
 
-  /// The highlighted row, for a key pressed now.
   private var current: PaletteItem? {
     let index = index(in: shown.items)
     return shown.items.indices.contains(index) ? shown.items[index] : nil
@@ -476,11 +463,9 @@ private struct PalettePanel: View {
     item.action()
   }
 
-  /// ⏎ runs the item; ⌘⏎ opens it split to the right when it can join the workspace. The
-  /// field's `onSubmit` is what reliably sees the return (the field editor takes it before an
-  /// ancestor's `onKeyPress` does), so it reads the modifier from the event. The `onKeyPress`
-  /// path stays for when it does fire first; whichever runs closes the palette, so the other
-  /// finds it closed and does nothing.
+  /// `onSubmit` reliably sees Return before an ancestor `onKeyPress` (the field editor eats it),
+  /// so it reads `commandHeld` from `NSApp.currentEvent`. Both paths guard on `model.showPalette`
+  /// so whichever fires first closes the palette and the other no-ops.
   private func submit(_ item: PaletteItem, split: Bool) {
     guard model.showPalette else { return }
     if split, let action = item.split {
@@ -491,7 +476,6 @@ private struct PalettePanel: View {
     }
   }
 
-  /// The return that submitted the field was ⌘⏎.
   private static var commandHeld: Bool {
     guard let event = NSApp.currentEvent, event.type == .keyDown else { return false }
     return event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.command)
@@ -501,7 +485,6 @@ private struct PalettePanel: View {
 private extension CommandPalette {
   // MARK: Items
 
-  /// Opening a thread beside the active pane, when it can join this workspace.
   func splitAction(_ id: UUID) -> (@MainActor (PaneEdge) -> Void)? {
     guard model.canPlace(id), let target = model.selection, target != id else { return nil }
     return { [model] edge in _ = model.placeThread(id, beside: target, edge: edge) }
@@ -529,7 +512,6 @@ private extension CommandPalette {
           category: "Threads",
           title: t.title,
           subtitle: subtitle(t),
-          symbol: Theme.agentSymbol(t.agent),
           agent: t.agent,
           status: model.status(of: t),
           searchText: [t.linkedItem.map { "#\($0.number)" }, device].compactMap { $0 }.joined(separator: " "),
@@ -774,8 +756,6 @@ private extension CommandPalette {
             }
           }))
     }
-    // From the chat or from one of its own terminals: the terminal in focus, else the open
-    // panel's tab, else the one beside the chat (`terminalOutputSource`).
     if let t = model.terminalOutputTarget, !t.isHidden, !t.archived {
       out.append(
         PaletteItem(
@@ -893,7 +873,6 @@ private extension CommandPalette {
     }
 
     for p in model.projects {
-      // One entry per kind, the default first; icon and subtitle follow the kind.
       let unifiedFirst = model.config.unifiedByDefault
       for (unified, id) in [(unifiedFirst, "n-"), (!unifiedFirst, "n-alt-")] {
         out.append(
@@ -910,9 +889,8 @@ private extension CommandPalette {
     return out
   }
 
-  /// One entry per open issue/PR across all projects' feeds. Hidden until the user types, and
-  /// biased below threads/commands so a short query doesn't bury them under 100s of titles;
-  /// an exact "#N" still jumps straight to the item.
+  /// Open issues/PRs across projects; requires a query and negative bias (-6) so bulk titles
+  /// don't bury threads, while exact `#N` still jumps straight to them.
   func githubItems() -> [PaletteItem] {
     var out: [PaletteItem] = []
     for p in model.localProjects {

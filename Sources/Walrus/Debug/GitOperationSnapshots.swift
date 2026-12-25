@@ -5,8 +5,7 @@ import WalrusCore
 /// here runs git.
 extension GitGraphSnapshots {
   static func renderOperations(_ r: Snapshots.Renderer) {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-gitops-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: dir) }
+    let dir = Snapshots.tempDirectory("gitops")
     let model = Snapshots.scratchModel(in: dir)
     let project = Project(name: "walrus", path: "/Users/dev/walrus")
     model.projects = [project]

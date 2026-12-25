@@ -15,17 +15,13 @@ enum BrowserSnapshots: SnapshotArea {
     var thread = ThreadInfo(
       projectID: project.id, agent: "claude", title: "Add a coupon field to checkout", cwd: project.path, branch: "coupons")
     thread.updated = Date()
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-browser-snap-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
 
-    let m = Snapshots.scratchModel(in: tmp)
+    let m = Snapshots.scratchModel("browser-snap")
     m.config.browserAutoOpen = true
     m.config.browserEnabled = true
     m.config.browserAllowExternal = false
     defer { m.browsers.closeAll() }
-    m.projects = [project]
-    m.threads = [thread]
-    m.selection = thread.id
+    m.stage([project], [thread])
     let session = m.session(for: thread)
     session.items = [
       ChatItem(id: "request", kind: .user, text: "Add a coupon field to checkout and test it in the browser."),
@@ -38,9 +34,9 @@ enum BrowserSnapshots: SnapshotArea {
     // Open the browser the way an agent does, through the app's own admission and docking:
     // a mistake in that wiring shows up here as a missing pane.
     func perform(_ command: BrowserCommand, for owner: ThreadInfo) -> Bool {
-      var reply: BrowserReply?
-      Task { reply = await m.browsers.perform(BrowserRequest(thread: owner, command: command, allowExternal: false)) }
-      Snapshots.wait(upTo: 10, step: 0.01) { reply != nil }
+      let reply = Snapshots.result(upTo: 10) {
+        await m.browsers.perform(BrowserRequest(thread: owner, command: command, allowExternal: false))
+      }
       if reply?.isError == false { return true }
       print("snapshot browser: \(command.activity): \(reply?.text ?? "no reply")")
       Snapshots.record("browser \(command.activity)")
@@ -69,6 +65,14 @@ enum BrowserSnapshots: SnapshotArea {
     page.stageForSnapshot(activity: "Clicking Apply coupon button", busy: true)
 
     let renderer = Snapshots.Renderer(dir: r.dir, model: m)
+    /// The page's pane as it is mounted beside a chat.
+    func pane(
+      _ shown: BrowserPage, active: Bool = true, drawer: BrowserDrawer? = nil, servers: ServerSuggestions? = nil
+    ) -> BrowserPaneView {
+      BrowserPaneView(
+        page: shown, context: .pane(active: active, multiple: true, zoomed: false), drawer: drawer, servers: servers)
+    }
+    let paneSize = CGSize(width: 760, height: 560)
     if let root = m.workspace.root {
       renderer.shot("browser-workspace", CGSize(width: 1400, height: 820), settle: 0.4) {
         VStack(spacing: 0) {
@@ -79,46 +83,34 @@ enum BrowserSnapshots: SnapshotArea {
       }
     }
     BrowserPaneView.snapshotPreviews[page.id] = narrow
-    renderer.shot("browser-pane", CGSize(width: 760, height: 560), settle: 0.3) {
-      BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
-    }
+    renderer.shot("browser-pane", paneSize, settle: 0.3) { pane(page) }
 
-    renderer.shot("browser-pane-console", CGSize(width: 760, height: 560), settle: 0.3) {
-      BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false), drawer: .console)
-    }
+    renderer.shot("browser-pane-console", paneSize, settle: 0.3) { pane(page, drawer: .console) }
 
     // What the agent did, a failure included.
-    var missed: BrowserReply?
-    Task {
-      missed = await m.browsers.perform(BrowserRequest(
+    _ = Snapshots.result(upTo: 10) {
+      await m.browsers.perform(BrowserRequest(
         thread: thread, command: .click(target: BrowserTarget(selector: "#pay", element: "Pay button"), double: false), allowExternal: false))
     }
-    Snapshots.wait(upTo: 10, step: 0.01) { missed != nil }
     _ = perform(.snapshot(target: nil), for: thread)
     if !page.activityLog.entries.contains(where: \.failed) || page.activity?.state != .done {
       print("FAIL snapshot browser: a failed action and the one after it should be listed")
       Snapshots.record("browser activity list")
     }
-    renderer.shot("browser-pane-activity", CGSize(width: 760, height: 560), settle: 0.3) {
-      BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false), drawer: .activity)
-    }
+    renderer.shot("browser-pane-activity", paneSize, settle: 0.3) { pane(page, drawer: .activity) }
 
     // The empty address field, with what is listening on this Mac.
     let blank = BrowserPage(thread: thread)
     renderer.shot("browser-pane-servers", CGSize(width: 760, height: 400), settle: 0.3) {
-      BrowserPaneView(
-        page: blank, context: .pane(active: true, multiple: true, zoomed: false),
-        servers: ServerSuggestions(showing: [
-          LocalServer(port: 5173, process: "node", inCheckout: true), LocalServer(port: 3000, process: "node"),
-          LocalServer(port: 8000, process: "python3.12"),
-        ]))
+      pane(blank, servers: ServerSuggestions(showing: [
+        LocalServer(port: 5173, process: "node", inCheckout: true), LocalServer(port: 3000, process: "node"),
+        LocalServer(port: 8000, process: "python3.12"),
+      ]))
     }
 
     // As narrow as a pane gets beside a chat.
     for width in [340, 400] {
-      renderer.shot("browser-pane-\(width)", CGSize(width: width, height: 480), settle: 0.3) {
-        BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false), drawer: .console)
-      }
+      renderer.shot("browser-pane-\(width)", CGSize(width: width, height: 480), settle: 0.3) { pane(page, drawer: .console) }
     }
 
     // Picking an element: outlined under the pointer, named in the status line.
@@ -126,9 +118,7 @@ enum BrowserSnapshots: SnapshotArea {
       page.setPicking(true)
       page.pickHover(at: CGPoint(x: 688, y: 247))
       Snapshots.wait(upTo: 3, step: 0.02) { page.pickTarget != nil }
-      renderer.shot("browser-pane-pick", CGSize(width: 760, height: 560), settle: 0.1) {
-        BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
-      }
+      renderer.shot("browser-pane-pick", paneSize, settle: 0.1) { pane(page) }
       page.setPicking(false)
     }
 
@@ -141,9 +131,7 @@ enum BrowserSnapshots: SnapshotArea {
       let phone = capture(page), perform(coupon, for: thread)
     {
       BrowserPaneView.snapshotPreviews[page.id] = phone
-      renderer.shot("browser-pane-phone", CGSize(width: 760, height: 560), settle: 0.05) {
-        BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
-      }
+      renderer.shot("browser-pane-phone", paneSize, settle: 0.05) { pane(page) }
     } else {
       print("FAIL snapshot browser: the phone page didn't render")
       Snapshots.record("browser phone page")
@@ -178,16 +166,12 @@ enum BrowserSnapshots: SnapshotArea {
       print("snapshot browser: Show should dock and focus the hidden page")
       return
     }
-    renderer.shot("browser-pane-click", CGSize(width: 760, height: 560), settle: 0.05) {
-      BrowserPaneView(page: page, context: .pane(active: true, multiple: true, zoomed: false))
-    }
+    renderer.shot("browser-pane-click", paneSize, settle: 0.05) { pane(page) }
 
     page.stageForSnapshot(activity: "Clicking Apply coupon button", busy: true)
     page.userInControl = true
     page.navigationBlocked(URL(string: "https://payments.example.com/checkout")!)
-    renderer.shot("browser-pane-takeover", CGSize(width: 760, height: 560), settle: 0.3) {
-      BrowserPaneView(page: page, context: .pane(active: false, multiple: true, zoomed: false))
-    }
+    renderer.shot("browser-pane-takeover", paneSize, settle: 0.3) { pane(page, active: false) }
 
     renderer.shot("browser-settings", CGSize(width: 660, height: 960), settle: 0.3) {
       BrowserSettings()
@@ -272,20 +256,19 @@ enum BrowserSnapshots: SnapshotArea {
   private static func load(_ page: BrowserPage, html: String, size: CGSize) -> NSImage? {
     page.webView.frame = CGRect(origin: .zero, size: size)
     page.webView.loadHTMLString(html, baseURL: URL(string: "http://localhost:5173/checkout"))
-    let deadline = Date().addingTimeInterval(5)
-    repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } while page.webView.isLoading && Date() < deadline
+    Snapshots.spin(0.05)
+    Snapshots.wait(upTo: 5, step: 0.05) { !page.webView.isLoading }
     return capture(page)
   }
 
   private static func capture(_ page: BrowserPage) -> NSImage? {
-    let deadline = Date().addingTimeInterval(5)
     var image: NSImage?
     var done = false
     page.webView.takeSnapshot(with: WKSnapshotConfiguration()) { img, _ in
       image = img
       done = true
     }
-    while !done && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+    Snapshots.wait(upTo: 5, step: 0.05) { done }
     return image
   }
 

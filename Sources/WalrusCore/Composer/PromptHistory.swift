@@ -1,31 +1,27 @@
 import Foundation
 
-/// Stepping through earlier prompts in the composer (⌘↑ / ⌘↓), like a shell's history.
+/// Stepping through earlier prompts (⌘↑ / ⌘↓), like a shell's history.
 ///
-/// What was being typed is stashed when stepping starts and comes back when the user
-/// steps past the newest prompt, so recalling a prompt never costs a draft. The list is
-/// frozen while stepping, so a prompt arriving from another thread can't shift what the
-/// cursor points at.
+/// The text being typed is stashed and comes back past the newest prompt, so recalling never costs
+/// a draft. The list is frozen while stepping, so a prompt from another thread can't shift the
+/// cursor.
 package struct PromptHistory: Equatable, Sendable {
-  /// Index into the frozen list (0 = newest); nil when the composer shows the user's own text.
+  /// 0 = newest; nil when the composer shows the user's own text.
   package private(set) var cursor: Int?
   private var entries: [String] = []
   private var stash = ""
 
-  /// More than anyone steps through; bounds the work of building the list.
+  /// Bounds the work of building the list.
   package static let limit = 200
 
   package init() {}
 
-  /// Forget the cursor and the stash (a prompt was sent).
   package mutating func reset() { self = PromptHistory() }
 
-  /// The text the composer should show after one step, or nil when nothing changes.
-  /// `current` is what the composer holds now. `source` is only asked for the prompts
-  /// (newest first, see `entries`) when stepping starts.
+  /// The text to show after one step, or nil when nothing changes. `source` (newest first, see
+  /// `entries`) is only asked when stepping starts.
   package mutating func step(older: Bool, current: String, source: () -> [String]) -> String? {
-    // A recalled prompt the user then edited is their draft now: don't step over it
-    // as if it were still the history entry.
+    // A recalled prompt the user then edited is their draft now.
     if let c = cursor, !entries.indices.contains(c) || entries[c] != current { reset() }
     guard let c = cursor else {
       guard older else { return nil }
@@ -52,18 +48,16 @@ package struct PromptHistory: Equatable, Sendable {
     return draft
   }
 
-  /// What to save as the thread's draft while the composer shows `text`. A recalled
-  /// prompt that hasn't been edited is not the user's writing, so the stash stays the
-  /// draft; once they change it (or step back out) the text is theirs.
+  /// What to save as the draft while the composer shows `text`. An unedited recalled prompt is not
+  /// the user's writing, so the stash stays the draft.
   package func draft(showing text: String) -> String {
     guard let c = cursor, entries.indices.contains(c), entries[c] == text else { return text }
     return stash
   }
 
-  /// The prompts to step through, newest first: this thread's own (`own`, in transcript
-  /// order), then prompts from the project's other threads (`others`, newest first), so a
-  /// fresh thread can recall something asked elsewhere. Blank prompts are skipped and a
-  /// repeated prompt appears once, at its most recent position.
+  /// Newest first: this thread's prompts (`own`, in transcript order), then the project's other
+  /// threads' (`others`, newest first). Blanks are skipped and a repeat appears once, at its most
+  /// recent position.
   package static func entries(own: [String], others: [String], limit: Int = limit) -> [String] {
     var seen: Set<String> = []
     var out: [String] = []

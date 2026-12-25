@@ -40,10 +40,7 @@ enum Snapshots {
         contentRect: NSRect(x: -10_000, y: -10_000, width: size.width, height: size.height),
         styleMask: [.borderless], backing: .buffered, defer: false)
       window.isReleasedWhenClosed = false
-      defer {
-        window.contentView = nil
-        window.close()
-      }
+      defer { window.discard() }
       window.appearance = appearance
       if hoverAt != nil {
         window.acceptsMouseMovedEvents = true
@@ -94,15 +91,6 @@ enum Snapshots {
     }
   }
 
-  /// Runs `body` in a new temporary folder (symlinks resolved) and removes it afterwards.
-  static func withDirectory(_ label: String = "snap", _ body: @MainActor (URL) throws -> Void) rethrows {
-    let dir = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-      .appendingPathComponent("walrus-\(label)-\(UUID().uuidString)")
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: dir) }
-    try body(dir)
-  }
-
   private struct GitFailure: LocalizedError, CustomStringConvertible {
     let message: String
     var errorDescription: String? { message }
@@ -124,6 +112,11 @@ enum Snapshots {
   static func scratchModel(in dir: URL, prefix: String = "") -> AppModel {
     AppModel(store: Store(
       stateURL: dir.appendingPathComponent(prefix + "state.json"), threadsDir: dir.appendingPathComponent(prefix + "threads")))
+  }
+
+  /// A model on a throwaway store in a folder of its own, for checks that need only the model.
+  static func scratchModel(_ label: String) -> AppModel {
+    scratchModel(in: tempDirectory(label))
   }
 
   /// Lets the main run loop turn for `seconds`, so SwiftUI, timers and file watchers catch up.
@@ -252,6 +245,7 @@ enum Snapshots {
     var sightings = 0
     for area in areas where want(area) {
       autoreleasepool { area.render(r) }
+      removeTemporaryDirectories()
       newSightings(after: "\(area)", since: &sightings)
     }
     if only == ["HandoffFlow"] {
@@ -310,24 +304,18 @@ enum ShellSnapshots: SnapshotArea {
     let t1 = ThreadInfo(
       projectID: p1.id, agent: "claude", title: "Redesign sidebar & Files panel",
       cwd: p1.path, branch: "ui-polish")
-    var t2 = ThreadInfo(
+    let t2 = ThreadInfo(
       projectID: p1.id, agent: "codex", title: "Fix ACP reconnect race on wake",
-      cwd: p1.path + ".worktrees/fix-acp", branch: "fix/acp-wake", isWorktree: true)
-    t2.updated = Date().addingTimeInterval(-420)
-    var t3 = ThreadInfo(
+      cwd: p1.path + ".worktrees/fix-acp", branch: "fix/acp-wake", isWorktree: true).aged(420)
+    let t3 = ThreadInfo(
       projectID: p2.id, agent: "agy", title: "Add streaming diff benchmarks",
-      cwd: p2.path, branch: "main")
-    t3.updated = Date().addingTimeInterval(-3600)
+      cwd: p2.path, branch: "main").aged(3600)
     var t4 = ThreadInfo(
       projectID: p1.id, agent: "claude", title: "Old prototype notes", cwd: p1.path)
     t4.archived = true
 
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-snap-\(UUID().uuidString)")
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let previewModel = Snapshots.scratchModel(in: tmp)
-    previewModel.projects = [p1, p2]
-    previewModel.threads = [t1, t2, t3, t4]
-    previewModel.selection = t1.id
+    let previewModel = Snapshots.scratchModel("snap")
+    previewModel.stage([p1, p2], [t1, t2, t3, t4])
     let s1 = previewModel.session(for: t1, cachedItems: [])
     s1.status = ThreadStatus.working
     s1.models = [SessionChoice(id: "sonnet", name: "Claude Sonnet 4")]
@@ -339,26 +327,8 @@ enum ShellSnapshots: SnapshotArea {
     let s2 = previewModel.session(for: t2, cachedItems: [])
     s2.status = ThreadStatus.needsInput
 
-    let usageSnaps = [
-      UsageSnapshot(
-        agent: "claude",
-        gauges: [
-          UsageGauge(label: "5h", percent: 42, resetsAt: Date().addingTimeInterval(7200)),
-          UsageGauge(label: "7d", percent: 78, resetsAt: Date().addingTimeInterval(172800)),
-        ],
-        updated: Date().addingTimeInterval(-90)),
-      UsageSnapshot(
-        agent: "codex",
-        gauges: [UsageGauge(label: "5h", percent: 18, resetsAt: Date().addingTimeInterval(10800))],
-        updated: Date().addingTimeInterval(-240)),
-      UsageSnapshot(
-        agent: "agy",
-        gauges: [
-          UsageGauge(label: "5h gemini", percent: 12, resetsAt: Date().addingTimeInterval(9000)),
-          UsageGauge(label: "7d gemini", percent: 64, resetsAt: Date().addingTimeInterval(400_000)),
-        ],
-        updated: Date().addingTimeInterval(-3 * 3600)),
-    ]
+    var usageSnaps = UsagePanelSnapshots.samples().filter { $0.agent != "cursor" }
+    usageSnaps[0].gauges.removeAll { $0.label == "7d opus" }
 
     let pr = Snapshots.Renderer(dir: r.dir, model: previewModel)
 

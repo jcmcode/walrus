@@ -47,9 +47,7 @@ func cursorModelSettingsTests(_ t: T) throws {
 
 /// Picking an agent no chat has used starts it once to learn its settings.
 func optionsLookupTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let catalog = rig.dir.appendingPathComponent("catalog.json")
     @MainActor func coordinator() -> SubagentCoordinator {
       SubagentCoordinator(
@@ -163,20 +161,16 @@ func optionsLookupTests(_ t: T) throws {
 
 /// The lookup through a real session host, and a window that never asks an older one.
 func optionsLookupHostTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let agent = AgentSpec(
       id: "fake", name: "Fake",
       command: [rig.python, rig.script.path, rig.dir.appendingPathComponent("one.pid").path])
-    var config = WalrusConfig()
-    config.agents = [agent]
+    let config = WalrusConfig(agents: [agent])
     for features in [nil, []] as [[String]?] {
       let dir = rig.dir.appendingPathComponent(features == nil ? "current" : "older")
       let store = makeStore(in: dir)
       let project = Project(name: "Test", path: rig.dir.path)
       store.seed(project, [])
-      store.flush()
       let bridge = "/tmp/walrus-lookup-test-\(UUID()).sock"
       defer { try? FileManager.default.removeItem(atPath: bridge) }
       let client = try SessionHostClient(
@@ -254,9 +248,7 @@ func settingsFollowPickTests(_ t: T) throws {
 
 /// Cursor's models are listed, never selected: it would save the choice as the user's default.
 func cursorLookupTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     let script = rig.dir.appendingPathComponent("cursor-agent")
     let log = rig.dir.appendingPathComponent("methods.log")
     try #"""
@@ -307,9 +299,7 @@ func cursorLookupTests(_ t: T) throws {
 
 /// The value shown for a setting nobody picked is the one that model starts with.
 func modelDefaultsTests(_ t: T) throws {
-  try MainActor.assumeIsolated {
-    guard let rig = FakeAgentRig() else { return t.fail("python3 required") }
-    defer { rig.cleanup() }
+  try withFakeAgent(t) { rig in
     // Fast is on by default on "a" and off on "b".
     let source = #"""
     import json, sys

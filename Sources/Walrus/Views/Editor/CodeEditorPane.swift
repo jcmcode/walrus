@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// A code file in the editor panel: the text, with "Ask Agent" over it when open, and a status bar.
+/// A code file in the editor panel, with "Ask Agent" over it when open, and a status bar.
 struct CodeEditorPane: View {
   let doc: MarkdownDocument
   let dock: MarkdownDock
@@ -15,8 +15,7 @@ struct CodeEditorPane: View {
   private var host: CodeEditorHost { doc.editor(in: pane) }
   private var inUse: Bool { dock.focused && dock.panes.focused == pane }
 
-  /// "Ask Agent" is about one pane's selection, and stays there while that pane has the file.
-  /// After that it goes on in the one that acts for it.
+  /// In the pane it was asked in while that has the file, then in the one that acts for it.
   private var asksHere: Bool {
     let holders = dock.panes.panes(holding: doc.id)
     if let asked = doc.askPane, holders.contains(asked) { return asked == pane }
@@ -48,8 +47,8 @@ struct CodeEditorPane: View {
       }
     }
     .task {
-      // Commits, checkouts and branch switches change what the marks compare with, and none
-      // of them touch this file. The check is one `git rev-parse` unless HEAD's copy changed.
+      // Commits, checkouts and branch switches change what the marks compare with without touching
+      // this file. The check is one `git rev-parse` unless HEAD's copy changed.
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(5))
         if !Task.isCancelled, AppActivity.shared.isForeground, dock.panes.leads(pane, for: doc.id) { host.refreshMarks() }
@@ -58,8 +57,7 @@ struct CodeEditorPane: View {
     .background {
       if inUse {
         Group {
-          // `focused` can outlast the keyboard (a terminal took it). The editor's other
-          // keys are the text view's own, so they never reach past it.
+          // `focused` can outlast the keyboard. The other keys are the text view's own.
           Button("Ask Agent") {
             if let window = model.mainWindow, MarkdownPanelHitArea.holdsKeyboard(in: window) { doc.askRequests += 1 }
           }
@@ -129,8 +127,8 @@ struct CodeEditorPane: View {
   }
 
   @ViewBuilder private var problemCount: some View {
-    let errors = doc.problems.filter { $0.severity == .error }.count
-    let warnings = doc.problems.filter { $0.severity == .warning }.count
+    let errors = doc.problems.count { $0.severity == .error }
+    let warnings = doc.problems.count { $0.severity == .warning }
     if errors + warnings > 0 {
       Button { host.nextProblem() } label: {
         HStack(spacing: 6) {
@@ -158,7 +156,6 @@ struct CodeEditorPane: View {
   }
 }
 
-/// How code looks, where it is read: the size, wrapping, and the way to the rest.
 private struct EditorTextMenu: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openSettings) private var openSettings
@@ -207,9 +204,8 @@ private struct GoToLine: View {
   }
 }
 
-/// Above the message box while a file of this chat's checkout is open in the editor: a switch
-/// that sends the file and lines along with every message. A view of its own, so moving the
-/// caret redraws this chip and not the composer.
+/// Sends the open file and lines along with every message. Its own view, so moving the caret
+/// doesn't redraw the composer.
 struct EditorContextChip: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo

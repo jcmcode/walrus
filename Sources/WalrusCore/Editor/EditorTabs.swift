@@ -1,7 +1,6 @@
 import Foundation
 
-/// A project's open editor tabs, as remembered between launches. Files only: a new document
-/// that was never saved is handled by the question asked on quitting.
+/// Persist only saved files. Quit handles unsaved documents separately.
 package struct EditorTabs: Codable, Equatable, Sendable {
   package struct Tab: Codable, Equatable, Sendable {
     package var path: String
@@ -16,8 +15,7 @@ package struct EditorTabs: Codable, Equatable, Sendable {
     }
   }
 
-  /// How the tabs are shared out between panes, by path. A field of its own beside the full
-  /// list, so a build without panes still opens every file.
+  /// Store pane paths separately so older builds can still open every file.
   package struct Split: Codable, Equatable, Sendable {
     package struct Pane: Codable, Equatable, Sendable {
       package var tabs: [String]
@@ -40,7 +38,6 @@ package struct EditorTabs: Codable, Equatable, Sendable {
 
   /// Every open file, whichever pane it is in.
   package var tabs: [Tab]
-  /// The file of the pane in use.
   package var selected: String?
   package var visible: Bool
   package var expanded: Bool
@@ -50,14 +47,12 @@ package struct EditorTabs: Codable, Equatable, Sendable {
   /// The checkout the user picked to work in. Nil follows the chat.
   package var checkout: String?
 
-  /// Set when the user closed the last chat beside the code, so a launch doesn't open another.
-  /// Older builds leave it out and fill the workspace as they always have.
+  /// Respect an intentionally empty workspace on launch. Older builds omit this flag.
   package var closed: Closed?
 
   package struct Closed: Codable, Equatable, Sendable {
     /// The chat that was closed; nil for a terminal or browser.
     package var chat: UUID?
-    /// The checkout the editor went on in.
     package var checkout: String?
     package init(chat: UUID? = nil, checkout: String? = nil) {
       self.chat = chat
@@ -87,7 +82,7 @@ package struct EditorTabs: Codable, Equatable, Sendable {
   /// Each field on its own, so a value another build wrote never loses the list.
   package init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
-    tabs = ((try? c.decode([Lossy].self, forKey: .tabs)) ?? []).compactMap(\.tab)
+    tabs = ((try? c.decode([LenientValue<Tab>].self, forKey: .tabs)) ?? []).compactMap(\.value)
     selected = try? c.decodeIfPresent(String.self, forKey: .selected)
     visible = (try? c.decodeIfPresent(Bool.self, forKey: .visible)) ?? false
     expanded = (try? c.decodeIfPresent(Bool.self, forKey: .expanded)) ?? false
@@ -95,12 +90,6 @@ package struct EditorTabs: Codable, Equatable, Sendable {
     split = try? c.decodeIfPresent(Split.self, forKey: .split)
     checkout = try? c.decodeIfPresent(String.self, forKey: .checkout)
     closed = try? c.decodeIfPresent(Closed.self, forKey: .closed)
-  }
-
-  /// A tab that can't be read is left out alone.
-  private struct Lossy: Decodable {
-    let tab: Tab?
-    init(from decoder: Decoder) throws { tab = try? Tab(from: decoder) }
   }
 
   package static func decode(_ data: Data) -> [UUID: EditorTabs] {
