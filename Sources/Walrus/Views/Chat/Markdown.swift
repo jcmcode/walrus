@@ -362,7 +362,7 @@ struct MarkdownView: View, Equatable {
         ForEach(segments.indices, id: \.self) { i in
           switch segments[i] {
           case .prose(let run):
-            SelectableProse(blocks: run, contentKey: run.hashValue, messageText: messageID == nil ? nil : text)
+            SelectableProse(blocks: run, messageText: messageID == nil ? nil : text)
               .padding(.top, ProseSegment.leadingPadding(run))
           case .block(let block): MDBlockView(block: block)
           }

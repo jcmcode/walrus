@@ -230,18 +230,15 @@ enum ProseStats {
 /// selection is carried across rebuilds so a streaming message doesn't drop it.
 struct SelectableProse: NSViewRepresentable {
   let blocks: [MDBlock]
-  /// Content identity, computed once per `MarkdownView` body: it walks every character.
-  let contentKey: Int
   /// For the context menu's "Copy Entire Message".
   var messageText: String?
 
   @Environment(\.chatFontSize) private var base
   @Environment(\.fileLinkMap) private var fileMap
 
-  /// Equal keys mean identical attributed text.
+  /// For the same blocks, equal keys mean identical attributed text.
   private var key: Int {
     var h = Hasher()
-    h.combine(contentKey)
     h.combine(base)
     h.combine(fileMap)
     h.combine(Theme.palette.colorCacheKey)
@@ -282,6 +279,7 @@ struct SelectableProse: NSViewRepresentable {
     /// Bumped on every rebuild so the view knows to swap its text.
     private(set) var version = 0
     private var key: Int?
+    private var blocks: [MDBlock] = []
     private var heights: [CGFloat: CGFloat] = [:]
     private let storage = NSTextStorage()
     private let layout = NSLayoutManager()
@@ -295,7 +293,10 @@ struct SelectableProse: NSViewRepresentable {
 
     func sync(_ prose: SelectableProse) {
       let key = prose.key
-      guard key != self.key else { return }
+      // Compared, not hashed: text the parser reused is recognized without walking its characters.
+      let changed = key != self.key || prose.blocks != blocks
+      blocks = prose.blocks
+      guard changed else { return }
       self.key = key
       let previous = content
       content = ProseBuilder(base: prose.base, fileMap: prose.fileMap).build(prose.blocks)
