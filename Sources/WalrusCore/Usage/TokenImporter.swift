@@ -1,8 +1,6 @@
 import Foundation
 
-/// Brings the ledger up to date with the agents' logs. Only what was added since the last run
-/// is read, so after the first import (gigabytes, for a heavy user) a run takes well under a
-/// second.
+/// Import incrementally because initial log scans can span gigabytes.
 package struct TokenImporter: Sendable {
   package struct Result: Equatable, Sendable {
     /// Compressed Codex logs that couldn't be read because `zstd` isn't installed.
@@ -123,8 +121,7 @@ package struct TokenImporter: Sendable {
       source.offset = source.size
     } else {
       let compressed = source.path.hasSuffix(".zst")
-      // Carry on where the last run stopped, unless the file was replaced. Reading
-      // a log again from the start is harmless.
+      // Restart replaced logs from zero. Duplicate reads are safe.
       if !compressed, let old, old.state.fileID == fileID, !old.path.hasSuffix(".zst"), old.offset <= source.size {
         source.offset = old.offset
         source.state = old.state
@@ -146,8 +143,7 @@ package struct TokenImporter: Sendable {
 
   private struct Unreadable: Error {}
 
-  /// Calls `body` with each complete line and returns how many bytes they took. An agent may be
-  /// halfway through writing the last one, which is left for next time.
+  /// Count only complete lines in bytes so the next pass can finish a partial write.
   private func lines(of path: String, from offset: Int, compressed: Bool, _ body: (UnsafeRawBufferPointer) -> Void) throws -> Int {
     var process: Process?
     let file: UnsafeMutablePointer<FILE>

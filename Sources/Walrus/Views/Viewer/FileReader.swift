@@ -2,21 +2,20 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Reading a file in Agents, beside the chats. Opening one there must not move the user to Code:
-/// it comes up in a panel on the right, to read and not to edit, and Code is a button away. One
-/// file per project, apart from the editor's tabs, so reading leaves nothing open in Code.
+/// Reading a file in Agents, beside the chats: opening one there must not move the user to Code.
+/// One read-only file per project, apart from the editor's tabs.
 extension AppModel {
-  /// The file being read, while Agents is what the window shows.
+  /// Only while Agents is what the window shows.
   var reader: MarkdownDocument? {
     guard markdownDock?.isShown != true, !coveredByBoard else { return nil }
     return markdownProjectID.flatMap { readers[$0] }
   }
 
-  /// It lies over the chats, which stay mounted and laid out as they were. They count as out of
-  /// sight, like under a maximized editor: `codeHidesPanes`, `markdownCoveredPanes`.
+  /// It lies over the chats, which stay mounted and laid out. They count as out of sight, like
+  /// under a maximized editor: `codeHidesPanes`, `markdownCoveredPanes`.
   var readerFillsContent: Bool { readerExpanded && reader != nil }
 
-  /// Always in the project on screen, wherever the file is: going to the file's own could mean Code.
+  /// Always in the project on screen: going to the file's own could mean Code.
   func openReader(_ path: String, line: Int?, from thread: UUID?) {
     guard let project = markdownProjectID else { return }
     if coveredByBoard { leaveBoards() }
@@ -59,7 +58,6 @@ extension AppModel {
     if inside { returnKeyboardFromReader() }
   }
 
-  /// Over the chats, and back beside them.
   func toggleReaderExpanded() {
     guard let doc = reader else { return }
     withAnimation(Self.markdownAnimation) { readerExpanded.toggle() }
@@ -83,7 +81,7 @@ extension AppModel {
     }
   }
 
-  /// ⌘F while reading: in the text itself, which has a find bar.
+  /// In the text itself, which has a find bar.
   func findInReader() -> Bool {
     guard let doc = reader, !terminalFillsContent, readerExpanded || FileReaderMarker.hasKeyboard else { return false }
     guard !doc.isMedia, doc.loaded, doc.loadError == nil else {
@@ -106,7 +104,7 @@ extension AppModel {
   /// Esc: one step back.
   func escapeReader() { if readerExpanded { toggleReaderExpanded() } else { closeReader() } }
 
-  /// The same file in the editor, at the line being read.
+  /// At the line being read.
   func openReaderInCode() {
     guard let doc = reader, let url = doc.url else { return }
     let line = doc.lineBeingRead
@@ -124,12 +122,12 @@ extension AppModel {
     }
   }
 
-  /// The file has edits in Code that aren't on disk, so what is read here isn't the latest.
+  /// The file has unsaved edits in Code, so what is read here isn't the latest.
   func hasUnsavedEdits(_ url: URL) -> Bool {
     markdownDock?.docs.contains { $0.isDirty && $0.url.map { Self.sameFile($0, url) } == true } == true
   }
 
-  /// Follow a file being read to its new name, or close it when that is nil: it went to the Trash.
+  /// Follows a file being read to its new name, or closes it when that is nil (the Trash).
   func moveReaders(from old: URL, to new: URL?) {
     for (project, doc) in readers where doc.url.map({ Self.sameFile($0, old) || $0.path == old.standardizedFileURL.path }) == true {
       guard let new else {
@@ -142,7 +140,6 @@ extension AppModel {
     }
   }
 
-  /// A link to a local file, clicked in `doc`'s preview.
   func openLink(_ path: String, in doc: MarkdownDocument) {
     let target = FileReference.resolve(path, cwd: doc.baseDirectory)
     let file = target?.absolutePath ?? path
@@ -163,8 +160,8 @@ extension MarkdownDocument {
   var lineBeingRead: Int? { showsSource && caret.lines.lowerBound > 1 ? caret.lines.lowerBound : lineJump?.line }
 }
 
-/// Puts the reader beside `content`, or over it when expanded. Either way `content` keeps the
-/// width it has beside a docked reader, so expanding lays no chat out again.
+/// Puts the reader beside `content`, or over it when expanded. `content` keeps the width it has
+/// beside a docked reader, so expanding lays no chat out again.
 struct FileReaderHost<Content: View>: View {
   @Environment(AppModel.self) private var model
   @AppStorage("readerWidth") private var stored: Double = 0
@@ -321,7 +318,7 @@ private struct FileReaderPanel: View {
 }
 
 /// Behind the reader: tells by place whether the keyboard or a click is in it, and holds the
-/// keyboard where nothing in it does, so that Esc and ⌘W are the reader's after a click there.
+/// keyboard where nothing in it does, so Esc and ⌘W are the reader's after a click there.
 struct FileReaderMarker: NSViewRepresentable {
   @Environment(AppModel.self) private var model
   let expanded: Bool

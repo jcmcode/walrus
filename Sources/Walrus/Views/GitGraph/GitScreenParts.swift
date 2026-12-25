@@ -1,10 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-// Controls shared by the two repository screens (GitHub and the branch graph), so their
-// headers, tabs and buttons read as one place.
+// Shared controls for the GitHub and branch graph screens.
 
-/// An underlined text tab, like the inspector's Changes and Files.
 struct GitScreenTab: View {
   let title: String
   var count: Int?
@@ -35,7 +33,6 @@ struct GitScreenTab: View {
   }
 }
 
-/// The header's search field. Keys it doesn't take over are left to the screen around it.
 struct GitFilterField: View {
   let placeholder: String
   @Binding var text: String
@@ -78,9 +75,8 @@ struct GitFilterField: View {
   }
 }
 
-/// A button with a name. The prominent one is the screen's main action; use it once.
 struct GitScreenButton: View {
-  /// Which ends are rounded: a button and the menu beside it read as one control.
+  /// Rounds selected corners so split buttons join seamlessly.
   enum Corners { case all, leading, trailing }
 
   let title: String
@@ -88,7 +84,7 @@ struct GitScreenButton: View {
   var prominent = false
   var key: String?
   var corners = Corners.all
-  /// Gives way in the middle where there isn't room, for a title with branch names in it.
+  /// Allows middle-truncation for long titles (e.g. branch names).
   var truncates = false
   let action: () -> Void
 
@@ -106,7 +102,7 @@ struct GitScreenButton: View {
   }
 }
 
-/// The button's look alone, also for a menu's label.
+/// Button chrome shared by `GitScreenButton` and `Menu` labels.
 struct GitButtonFace<Content: View>: View {
   let prominent: Bool
   var corners = GitScreenButton.Corners.all
@@ -138,10 +134,9 @@ struct GitButtonFace<Content: View>: View {
   }
 }
 
-/// Puts a request in a chat for its agent: a button for the one chat, a menu to pick from several.
 struct GitAskAgentButton: View {
   let title: String
-  /// The help's opening words, such as "Puts the request".
+  /// Tooltip prefix (e.g. "Puts the request").
   let request: String
   let chats: [ThreadInfo]
   let ask: (ThreadInfo) -> Void
@@ -168,7 +163,6 @@ struct GitAskAgentButton: View {
   }
 }
 
-/// A screen with nothing to list: what happened, in one line, and what to do about it.
 struct GitScreenMessage<Actions: View>: View {
   /// Nil shows a spinner.
   let symbol: String?
@@ -209,8 +203,6 @@ extension GitScreenMessage where Actions == EmptyView {
   }
 }
 
-/// Renders backtick-delimited inline code spans (e.g. `` `main` ``) cleanly in monospace
-/// without showing raw backtick characters.
 struct InlineCodeText: View {
   let raw: String
   let baseFont: Font
@@ -244,12 +236,11 @@ struct InlineCodeText: View {
   }
 }
 
-/// Simple wrapping horizontal flow layout for branch and label names (avoids LazyVGrid hangs).
+/// Wrapping flow layout that avoids `LazyVGrid` main-thread hangs.
 struct ChipFlowLayout: Layout {
   var spacing: CGFloat = 5
   var lineSpacing: CGFloat = 5
 
-  /// Each subview's size and wrapped origin, plus the overall size, within `maxWidth`.
   private func arrange(_ subviews: Subviews, maxWidth: CGFloat) -> (frames: [CGRect], size: CGSize) {
     var frames: [CGRect] = []
     var x: CGFloat = 0
@@ -258,7 +249,7 @@ struct ChipFlowLayout: Layout {
     var widest: CGFloat = 0
     for view in subviews {
       var s = view.sizeThatFits(.unspecified)
-      // A name longer than the whole line truncates instead of running out of the panel.
+      // Constrain oversized subviews so they truncate instead of overflowing.
       if s.width > maxWidth { s = view.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil)) }
       if x > 0 && x + s.width > maxWidth {
         x = 0
@@ -288,8 +279,7 @@ struct ChipFlowLayout: Layout {
 }
 
 extension String {
-  /// Cut in the middle to `limit` characters. Branch names differ at both ends, and cutting
-  /// the text itself keeps a label as wide as its name, where a maximum frame would stretch it.
+  /// Truncates in the middle (branch names differ at both ends) without stretching the label frame.
   func middleTruncated(to limit: Int) -> String {
     guard count > limit, limit > 2 else { return self }
     let tail = (limit - 1) / 2

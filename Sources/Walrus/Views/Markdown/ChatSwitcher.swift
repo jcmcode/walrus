@@ -2,9 +2,8 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Above the chat in Code view: the split's panes, one click away, with their status, so an
-/// agent that finishes or needs an answer still shows while you are in the code; then the two
-/// ways to have the room back, hiding the chat (the rail keeps it) and closing it.
+/// The split's panes above the chat in Code view, with their status, so an agent that finishes or
+/// needs an answer still shows while you are in the code.
 struct ChatSwitcher: View {
   @Environment(AppModel.self) private var model
   let panes: [UUID]
@@ -60,7 +59,6 @@ struct ChatSwitcher: View {
     .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.border, lineWidth: 1))
   }
 
-  /// What closing does to a pane, in one or two words.
   @MainActor static func closeTitle(_ id: UUID, in model: AppModel) -> String {
     if let entry = ScratchStore.shared.entry(id) { return entry.item.isTerminal ? "Close Terminal" : "Close Note" }
     return model.browsers.page(pane: id) != nil ? "Hide Browser" : "Close Chat"
@@ -128,8 +126,7 @@ private struct ChatSwitcherTab: View {
         unreadDot.padding(.trailing, 3)
       }
     }
-    // A tab without its title has no room to spare: the ✕ comes over the status, and the logo
-    // still picks the chat.
+    // A tab without its title has no room to spare: the ✕ covers the status.
     .overlay(alignment: .trailing) { if !showsTitle, hovered { close.background(Theme.raised) } }
     .padding(.leading, 7).padding(.trailing, 4)
     .frame(height: 22)
@@ -176,8 +173,7 @@ private struct TabCloseButton: View {
   }
 }
 
-/// The ⋯ menu above the chat, and a tab's context menu. A view of its own, so nothing here is
-/// worked out until it opens.
+/// Its own view, so nothing is worked out until it opens.
 private struct ChatPaneMenu: View {
   @Environment(AppModel.self) private var model
   /// Nil for a new chat, which has no thread yet.
@@ -208,8 +204,7 @@ private struct ChatPaneMenu: View {
   }
 }
 
-/// The rail's way back to a chat that was hidden or closed beside the code. It speaks for every
-/// pane out of sight: one that waits for an answer mustn't go unnoticed.
+/// Speaks for every pane out of sight: one that waits for an answer mustn't go unnoticed.
 struct ChatRailButton: View {
   @Environment(AppModel.self) private var model
 

@@ -1,8 +1,6 @@
 import Foundation
 import SwiftUI
 
-/// Lightweight, cached syntax highlighter for code blocks and the Files panel.
-/// Designed to stay fast while streaming and never depend on external libraries.
 enum SyntaxHighlight {
   private final class Box {
     let value: AttributedString
@@ -16,7 +14,7 @@ enum SyntaxHighlight {
     return c
   }
 
-  /// Colors are baked into the result, so key by theme too (no stale colors after a switch).
+  /// Includes theme ID because colors are baked into the cached `AttributedString`.
   private static func cacheKey(_ lang: String, _ code: String) -> NSString {
     "\(Theme.palette.id)|\(lang)|\(code.hashValue)|\(code.utf8.count)" as NSString
   }
@@ -27,11 +25,8 @@ enum SyntaxHighlight {
     return a
   }
 
-  /// Token colors for the active theme. Dark themes keep the original pastels (tuned to
-  /// Theme.raised / Theme.bg); light themes get deeper, GitHub-light-style tones.
   struct Colors {
     let keyword, string, comment, number, type, attr, key: Color
-    /// Foreground for inline `code` spans in markdown.
     let inlineCode: Color
 
     static let dark = Colors(
@@ -65,7 +60,6 @@ enum SyntaxHighlight {
   }
 
   static func highlight(_ code: String, language rawLang: String, cacheResult: Bool = true) -> AttributedString {
-    // Avoid expensive work on massive files
     if code.isEmpty || code.utf8.count > 80_000 { return plain(code) }
     let lang = normalize(rawLang)
     if !cacheResult { return render(code, lang: lang) }
@@ -77,12 +71,7 @@ enum SyntaxHighlight {
     return out
   }
 
-  /// Highlights a code block that is still streaming (its fence hasn't closed).
-  ///
-  /// The message is re-parsed on every flush, and highlighting the whole open block each
-  /// time made a long code block quadratic. Only the completed lines are highlighted, and
-  /// that result is reused until another line completes; the partial last line is
-  /// appended plain. The closed block is highlighted (and cached) as a whole.
+  /// Caches completed lines and appends the partial last line plain to avoid quadratic re-highlighting while streaming.
   static func highlightStreaming(_ lines: [String], language: String) -> AttributedString {
     guard let partial = lines.last else { return AttributedString() }
     let complete = lines.dropLast().joined(separator: "\n")
@@ -96,14 +85,12 @@ enum SyntaxHighlight {
       out = highlight(complete, language: language, cacheResult: false)
       streamingCache.setObject(Box(out), forKey: key)
     }
-    // By line count, not `complete.isEmpty`: a first completed line that is blank still
-    // needs its newline before the partial line.
+    // Check line count, not `complete.isEmpty`, so a blank first line still gets its newline.
     out.append(plain((lines.count > 1 ? "\n" : "") + partial))
     return out
   }
 
-  /// Completed lines of open code blocks. Each new line supersedes the last entry, so a
-  /// few slots cover the blocks streaming at once without keeping every prefix.
+  /// Small cache for in-flight streaming blocks so prefixes don't evict the main cache.
   nonisolated(unsafe) private static let streamingCache = makeCache(limit: 16)
 
   private static func normalize(_ raw: String) -> String {
@@ -205,7 +192,6 @@ enum SyntaxHighlight {
     let allowBacktick = lang == "ts" || lang == "js" || lang == "go"
     let hashAttr = lang == "swift" || lang == "c"
 
-    // Work directly on String.Index for Unicode safety
     var idx = code.startIndex
     let endIdx = code.endIndex
 
@@ -225,7 +211,6 @@ enum SyntaxHighlight {
         return n < endIdx && code[n] == ch
       }
 
-      // Line comments: //, #, SQL --
       if (slashComments && c == "/" && nextIs("/")) || (hashComments && c == "#") || (dashComments && c == "-" && nextIs("-")) {
         let start = idx
         while idx < endIdx, code[idx] != "\n" { idx = code.index(after: idx) }
@@ -233,7 +218,6 @@ enum SyntaxHighlight {
         continue
       }
 
-      // Block comment /* ... */
       if slashComments, c == "/", nextIs("*") {
         let start = idx
         idx = code.index(idx, offsetBy: 2)
@@ -248,7 +232,7 @@ enum SyntaxHighlight {
         continue
       }
 
-      // Strings ("...", '...', `...`); skip single quotes in Rust (lifetimes) and Markdown (apostrophes)
+      // Skip single quotes in Rust (lifetimes) and Markdown (apostrophes).
       if c == "\"" || (c == "'" && allowSingleQuote) || (c == "`" && allowBacktick) {
         let quote = c
         let start = idx
@@ -268,7 +252,6 @@ enum SyntaxHighlight {
           idx = code.index(after: idx)
         }
         if isJSON {
-          // Peek ahead for ':' to distinguish JSON keys from string values
           var peek = idx
           while peek < endIdx, code[peek] == " " || code[peek] == "\t" {
             peek = code.index(after: peek)
@@ -281,7 +264,6 @@ enum SyntaxHighlight {
         continue
       }
 
-      // Attributes / decorators / preprocessor (@MainActor, #if)
       if c == "@" || (c == "#" && hashAttr) {
         let start = idx
         idx = code.index(after: idx)
@@ -294,7 +276,6 @@ enum SyntaxHighlight {
         continue
       }
 
-      // Numbers
       if c.isNumber {
         let start = idx
         while idx < endIdx,
@@ -307,7 +288,6 @@ enum SyntaxHighlight {
         continue
       }
 
-      // Identifiers & keywords
       if c.isLetter || c == "_" {
         let start = idx
         while idx < endIdx, code[idx].isLetter || code[idx].isNumber || code[idx] == "_" {

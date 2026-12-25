@@ -3,7 +3,7 @@ import Foundation
 
 package struct SkillScope: Codable, Equatable, Sendable {
   package var all: Bool
-  /// In All Projects mode these are the explicit switch-offs.
+  /// In All Projects mode, the explicit switch-offs.
   package var projects: Set<UUID>
   package init(all: Bool = false, projects: Set<UUID> = []) {
     self.all = all
@@ -77,16 +77,16 @@ package struct SkillIssue: Sendable, Identifiable {
   }
 }
 
-/// Keep As Original or Discard, with what the user was looking at. The hashes make it safe to
-/// carry out later: anything that changed since is refused, as it is right away.
+/// Keep As Original or Discard, with hashes of what the user was looking at, so it can be carried
+/// out later: anything that changed since is refused.
 struct SkillChoice: Codable, Equatable {
   let name, path, edit: String
   let output, keep: Bool
   let original: String?
 }
 
-/// Preserve entries this version cannot understand. In particular a malformed
-/// selection must never look like an explicit switch-off.
+/// Preserves entries this version cannot understand. A malformed selection must never look like an
+/// explicit switch-off.
 struct SkillState {
   typealias Object = [String: Any]
   var scopes = [String: SkillScope]()
@@ -95,7 +95,7 @@ struct SkillState {
   private var extra = Object()
   private var unknownScopes = Object()
   private var unknownCopies = [Any]()
-  /// Entries of the saved list from a newer build, or damaged. They are written back as they are.
+  /// From a newer build, or damaged. Written back as they are.
   private var unknownSaved = [Any]()
   /// The list itself makes no sense, so nothing can be recorded in it.
   var savedUnreadable: Bool { extra["saved"] != nil }
@@ -104,14 +104,14 @@ struct SkillState {
   var saved = [SavedSkill]()
   var layouts = [String: SkillLayout]()
   var removed = [String: SkillStamp]()
-  /// Which project's skills a folder gets when more than one could claim it. The host starts
-  /// chats knowing only the chat's own project, so refresh writes the answer here.
+  /// Which project's skills a folder gets when several could claim it. The host starts chats
+  /// knowing only the chat's own project, so refresh writes the answer here.
   var owners = [String: UUID]()
-  /// Keep and Discard choices that still wait for their checkout, in case the app quits first.
+  /// Keep and Discard choices still waiting for their checkout, in case the app quits first.
   var choices = [SkillChoice]()
 
   func unreadable(_ name: String) -> Bool { unknownScopes[name] != nil }
-  /// With a name, a record that says it is about another skill doesn't count.
+  /// With a name, a record about another skill doesn't count.
   func uncertain(_ path: String, name: String? = nil) -> Bool {
     unknownCopies.contains { raw in
       if let name, let other = (raw as? Object)?["name"] as? String, other != name { return false }
@@ -212,8 +212,8 @@ struct SkillState {
   }
 }
 
-/// Protected by the settings file lock. Always compare the bytes from disk,
-/// including after an update by the other process.
+/// Protected by the settings file lock. Always compare the bytes from disk, since the other process
+/// can update them.
 private final class SkillCache: @unchecked Sendable {
   var last: (Data, SkillState)?
 }
@@ -228,8 +228,8 @@ package struct SkillStore: Sendable {
     self.directory = URL(fileURLWithPath: Git.canonicalPath(directory.path), isDirectory: true)
   }
 
-  /// Only hold the settings lock for short read/merge/write operations. Concurrent
-  /// launches and the window can prepare different worktrees independently.
+  /// Hold the settings lock only for short read/merge/write operations, so launches and the window
+  /// can prepare different worktrees independently.
   func withLock<T>(_ name: String, wait: TimeInterval = 1.8, _ body: () throws -> T) throws -> T {
     let lock = try openLock(name, wait: wait)
     defer { close(lock) }
@@ -301,9 +301,8 @@ package struct SkillStore: Sendable {
     _ = try SkillFolder("previous-skills", in: root.fd, create: true)
   }
 
-  /// Even a broken or unreadable original has a directory identity. Scope
-  /// edits do not require parsing its instructions, and a stale removal or
-  /// replacement still refuses a different original.
+  /// Even an unreadable original has a directory identity: scope edits needn't parse its
+  /// instructions, and a stale removal or replacement still refuses a different original.
   func fingerprint(_ name: String) throws -> String? {
     guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
       throw SkillProblem("Check the library folder name.")
@@ -351,8 +350,8 @@ package struct SkillStore: Sendable {
       guard row.source == nil, try fingerprint(row.name) == row.hash else {
         throw SkillProblem("The skill changed. Review it again.")
       }
-      // Keep a short-lived manifest until removal has reconciled even if
-      // all previous receipts were lost and a script left extra files.
+      // Keep a short-lived manifest until removal has reconciled, even if all receipts were lost
+      // and a script left extra files.
       var removal: SkillStamp?
       if scope == nil, let hash = row.hash, let folder = try? SkillFolder(library.path),
         let info = try folder.info(row.name) {
@@ -391,8 +390,8 @@ package struct SkillStore: Sendable {
     }
   }
 
-  /// Choices the last run quit on, before its checkout was free. Call before anything else can
-  /// make one. Returns why one couldn't be carried out. One whose checkout is busy again stays.
+  /// Choices the last run quit on. Call before anything else can make one. Returns why one couldn't
+  /// be carried out; one whose checkout is still busy stays.
   package func finishChoices() -> String? {
     guard let waiting = try? currentState().choices else { return nil }
     var problem: String?
@@ -415,7 +414,7 @@ package struct SkillStore: Sendable {
 
   private func carryOut(_ choice: SkillChoice) throws {
     let name = choice.name, keep = choice.keep, expected = choice.edit
-    // The window's own scan can hold this lock. Nothing retries a choice the user just made.
+    // The window's own scan can hold this lock, and nothing retries a choice the user just made.
     try checkoutLock(choice.path, wait: 10) {
       let changed = SkillProblem("The copy changed. Review it again.")
       if choice.output {
@@ -483,8 +482,8 @@ package struct SkillStore: Sendable {
     ((try? checkedPaths(in: path)) ?? []).filter { !$0.hasPrefix(".agents/.walrus-") }
   }
 
-  /// For worktree cleanup only. Exact checkout-relative files and links whose
-  /// contents still match. Never exempt a directory or a script's output.
+  /// For worktree cleanup only: checkout-relative files and links whose contents still match. Never
+  /// exempt a directory or a script's output.
   package func verifiedPlacedFiles(in path: String) -> [String] {
     (try? checkedPaths(in: path, filesOnly: true)) ?? []
   }

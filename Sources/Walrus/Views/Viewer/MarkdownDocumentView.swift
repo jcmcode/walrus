@@ -2,13 +2,12 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Full-document markdown preview for the file viewer: the app's chat renderer (headings, lists,
-/// tables, highlighted code, links) plus local/remote images, in a scrollable, selectable page.
+/// The chat's markdown renderer plus images, in a scrollable, selectable page.
 struct MarkdownDocumentView: View {
   let text: String
-  /// Absolute directory containing the document (relative links/images resolve from here).
+  /// Relative links and images resolve from here.
   let directory: String
-  /// Whether `open` accepts a `path:line` suffix (see `FileLinkContext.acceptsLine`).
+  /// See `FileLinkContext.acceptsLine`.
   var acceptsLine: Bool = false
   /// A stable owner avoids re-rendering every block when the opener is unchanged.
   let linkOwner: String

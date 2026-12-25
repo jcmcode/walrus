@@ -1,8 +1,7 @@
 import Foundation
 import WalrusCore
 
-/// A page of the Settings window. The raw value is saved as the last page shown, and other
-/// views set it to open Settings on a page, so existing values must keep their meaning.
+/// Raw values are persisted as the last opened tab; keep existing values stable.
 enum SettingsTab: String, CaseIterable, Identifiable {
   case general, appearance, appIcon, notifications, island
   case agents, devices, subagents, ramble, status
@@ -13,7 +12,6 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
   var id: String { rawValue }
 
-  /// The sidebar's groups, in order: the app, working with agents, the tools around them, and help.
   static let groups: [[SettingsTab]] = [
     [.general, .appearance, .appIcon, .notifications, .island],
     [.agents, .devices, .subagents, .ramble, .status],
@@ -64,14 +62,13 @@ enum SettingsTab: String, CaseIterable, Identifiable {
   }
 }
 
-/// Every setting the window's search can find. The pages label their rows from here and mark
-/// them with `.setting(_:)`, so a result always names a row as the page does. `SettingsSnapshots`
-/// fails when a page's rows and this list disagree.
+/// Searchable settings. Pages must label rows from here and mark them with `.setting(_:)`;
+/// `SettingsSnapshots` fails if a page and this enum disagree.
 enum SettingID: String, CaseIterable, Identifiable {
   // General
   case newSessionKind, newChatWorktree, defaultAgent, rememberAgent
   case worktreeLocation, worktreeFolder, archiveRemovesWorktree
-  /// `editor` is the app files open in from Walrus. The built-in one has its own page.
+  /// External editor app (the built-in editor has its own tab).
   case editor, languageServers, updates
   // Appearance
   case chatFontSize, codeFont, compactSidebar
@@ -214,7 +211,7 @@ enum SettingID: String, CaseIterable, Identifiable {
     }
   }
 
-  /// Whether the page shows this row now, so search never offers one that isn't there.
+  /// False when hidden on its page, so search doesn't offer unmounted rows.
   func isShown(_ c: WalrusConfig) -> Bool {
     switch self {
     case .worktreeFolder: c.usesWorktreeFolder
@@ -229,8 +226,6 @@ enum SettingID: String, CaseIterable, Identifiable {
     }
   }
 
-  /// Settings matching every word of `query`, best first: words in the row's own title count
-  /// for more than its page's name, which counts for more than the hidden keywords.
   static func search(_ query: String, in config: WalrusConfig) -> [SettingID] {
     let wanted = SettingsSearch.words(query)
     guard !wanted.isEmpty else { return [] }
@@ -245,9 +240,8 @@ enum SettingID: String, CaseIterable, Identifiable {
   }
 }
 
-/// How the window's search matches, shared by settings and docs.
 enum SettingsSearch {
-  /// nil unless every wanted word starts a word in one of `sources`, which are weighted.
+  /// nil unless every word in `wanted` prefix-matches a word in `sources`.
   static func score(_ wanted: [String], in sources: [(text: String, weight: Int)]) -> Int? {
     let sources = sources.map { (words($0.text), $0.weight) }
     var score = 0

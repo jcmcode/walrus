@@ -3,15 +3,15 @@ import WalrusCore
 
 // The terminal panel across the bottom of the window (⌘J), and running commands in it.
 //
-// There is one panel. It shows the terminals of the checkout being worked in (`workPlace`): the
-// chat's own when a chat works there, else the folder's. Following a chat never moves the
-// keyboard: a terminal gets it only when the user asks for one.
+// It shows the terminals of the checkout being worked in (`workPlace`): the chat's own when a chat
+// works there, else the folder's. Following a chat never moves the keyboard: a terminal gets it
+// only when the user asks for one.
 
 extension AppModel {
   var terminalPlace: TerminalPlace? {
     guard let work = workPlace else { return nil }
-    // A checkout picked by hand goes with its most recently active chat, which changes as
-    // agents work. The terminals on show stay: they must not be swapped under someone typing.
+    // A checkout picked by hand goes with its most recently active chat, which changes as agents
+    // work. The terminals on show stay: they must not be swapped under someone typing.
     if work.thread != chromeThread?.id, let shown = TerminalTabStore.shared.mounted.first, shown.cwd == work.cwd {
       let chat = shown.thread.flatMap(threadInfo(for:))
       if shown.thread == nil || (chat?.cwd == work.cwd && chat?.archived == false) { return shown }
@@ -19,17 +19,15 @@ extension AppModel {
     return TerminalPlace(owner: work.thread.map(TerminalOwner.thread) ?? .folder(work.cwd), cwd: work.cwd)
   }
 
-  /// The panel is on screen.
   var showTerminal: Bool {
     get { terminalOpen && !projects.isEmpty }
     set { if newValue { openTerminalPanel() } else { closeTerminalPanel() } }
   }
 
-  /// The panel has the content's whole height, so nothing behind it can be seen or typed into.
+  /// The panel has the content's whole height: nothing behind it can be seen or typed into.
   var terminalFillsContent: Bool { showTerminal && terminalFilled }
 
-  /// Why no shell may start at `place`: its folder isn't there (tmux would start in the home
-  /// folder), or is on its way out.
+  /// Its folder is missing (tmux would start in the home folder) or on its way out.
   func terminalUnavailable(_ place: TerminalPlace) -> String? {
     let bad = missingWorktrees.union(worktreeWork)
     func inside(_ root: String) -> Bool { place.cwd == root || place.cwd.hasPrefix(root + "/") }
@@ -45,16 +43,15 @@ extension AppModel {
 
   // MARK: Showing it
 
-  /// ⌘J: open it with the keyboard in it, move the keyboard into it, or hide it. Not from the
-  /// palette or a sheet: the keyboard would go to a terminal behind it.
+  /// ⌘J: opens the panel with the keyboard in it, moves the keyboard into it, or hides it. Not from
+  /// the palette or a sheet: the keyboard would go to a terminal behind it.
   func toggleTerminalPanel() {
     guard !showPalette, TerminalPanelMarker.window?.attachedSheet == nil else { return }
     let usable = terminalPlace.map { terminalUnavailable($0) == nil } ?? false
     if showTerminal, !usable || TerminalPanelMarker.hasKeyboard { closeTerminalPanel() } else { openTerminalPanel() }
   }
 
-  /// Show the panel, with the keyboard in its terminal. A maximized editor stays as it is: the
-  /// panel opens under it.
+  /// With the keyboard in its terminal. A maximized editor stays: the panel opens under it.
   func openTerminalPanel(addingTab: Bool = false) {
     guard let place = terminalPlace, terminalUnavailable(place) == nil else { return NSSound.beep() }
     if !TerminalPanelMarker.hasKeyboard { terminalFromEditor = MarkdownPanelHitArea.keyboardIsInside }
@@ -97,17 +94,15 @@ extension AppModel {
     if terminalUnavailable(place) == nil { focusTerminal(TerminalTabStore.shared.activeTab(for: place).sessionName) }
   }
 
-  /// A terminal that had the keyboard went out of sight. Back to where it was before, the
-  /// editor or the chat in front, so typing goes on where the user is instead of beeping. Only
-  /// fills that gap: a keyboard already somewhere else stays there.
+  /// A terminal that had the keyboard went out of sight: back to the editor or chat, so typing goes
+  /// on instead of beeping. Only fills that gap: a keyboard already somewhere else stays there.
   func returnKeyboardFromTerminal(to window: NSWindow) {
     let editor = terminalFromEditor
     DispatchQueue.main.async { [weak self, weak window] in
       guard let self, let window, window.firstResponder == nil || window.firstResponder === window,
         !self.terminalFillsContent, !self.showPalette
       else { return }
-      // `focused`: a file was asked for since (a terminal taking the keyboard ends that), and its
-      // editor may not be on screen yet to answer for itself.
+      // A file was asked for since, and its editor may not be on screen yet to answer for itself.
       if self.readerFillsContent {
         FileReaderMarker.takeKeyboard()
       } else if self.showingCode, let dock = self.markdownDock, editor || dock.alone || dock.focused {
@@ -141,17 +136,16 @@ extension AppModel {
 
   // MARK: Running commands
 
-  /// Put `command` in the panel's terminal, and run it when `execute`. It goes to a terminal
-  /// known to be at an empty prompt in this checkout: the one that ran it before, else the one on
-  /// show, else a new tab. So it never lands in a running program or behind something half
-  /// typed, at the price of a needless tab when that can't be told.
+  /// Goes to a terminal known to be at an empty prompt in this checkout: the one that ran it
+  /// before, else the one on show, else a new tab. It never lands in a running program or behind
+  /// something half typed, at the price of a needless tab when that can't be told.
   func runInTerminal(_ command: String, execute: Bool = true) {
     guard let line = ProjectCommands.singleLine(command), let place = terminalPlace, terminalUnavailable(place) == nil
     else { return NSSound.beep() }
     noteTerminalCommand(line)
     openTerminalPanel()
     guard TerminalCache.startsShells else { return }
-    // One at a time: a second command must see what the first one did to the tab.
+    // One at a time: a second command must see what the first did to the tab.
     let before = terminalRun
     let lookup = TerminalTabStore.shared.lookups[place.owner]
     terminalRun = Task { [weak self] in
@@ -171,7 +165,7 @@ extension AppModel {
       let state = await Task.detached { Tmux.prompt(name, in: place.cwd) }.value
       let free = switch state {
       case .missing: true  // starts when it is shown
-      // Its prompt again exactly as it was when nothing had been typed, or still starting.
+      // Its prompt exactly as when nothing had been typed, or still starting.
       case .editing(let now): cache.untouched.contains(name) || (cache.clean.contains(name) && cache.emptyPrompts[name] == now)
       case .busy: cache.untouched.contains(name)
       }
@@ -189,8 +183,7 @@ extension AppModel {
     if terminalPlace == place, showTerminal { focusTerminal(name) }
     if cache.states[name] == nil { cache.prepare(name: name, cwd: place.cwd, makeCommand: nil) }
 
-    // A new shell gets it once its prompt is known (`TerminalCache.learnPrompt`), unless it was
-    // typed into first: what is there now is the user's.
+    // Once its prompt is known (`TerminalCache.learnPrompt`), unless the user typed into it first.
     for _ in 0..<170 {
       if cache.states[name] != nil, !cache.clean.contains(name) { break }
       if cache.states[name] != nil, let empty = cache.emptyPrompts[name] {
@@ -229,7 +222,7 @@ extension AppModel {
     persist()  // as above; strings that differ only in Unicode normalization also compare equal
   }
 
-  /// Read again what the checkout can run. Off the main thread; the menus show what is there.
+  /// Rereads what the checkout can run, off the main thread.
   func refreshProjectCommands() {
     guard let cwd = workPlace?.cwd else { return }
     Task {
@@ -246,8 +239,7 @@ extension AppModel {
     return chat.flatMap { $0.archived || $0.isHidden ? nil : $0 }
   }
 
-  /// The panel's own buttons: the tab on show, whatever terminal is beside the chat. `question`
-  /// goes under the output. Nothing is sent.
+  /// The tab on show. `question` goes under the output. Nothing is sent.
   func sendPanelOutput(question: String? = nil) {
     guard let place = terminalPlace, let chat = terminalOutputChat else { return NSSound.beep() }
     let tab = TerminalTabStore.shared.activeTab(for: place)

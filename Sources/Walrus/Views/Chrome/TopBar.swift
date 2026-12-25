@@ -1,36 +1,25 @@
 import SwiftUI
 import WalrusCore
 
-/// The single full-width window bar (the system title bar/toolbar is hidden).
-///
-///   [traffic lights · sidebar toggle · Agents|Code] [● title  agent  branch] [ search ⌘K ] [terminal browser tools | bell]
-///
-/// It holds what opens beside the chat; the chat's code and git are in the `ActivityRail`, and
-/// everything else is named in `ToolsButton`.
-///
-/// The leading segment matches the sidebar's width so the title lines up with the content
-/// column. The search field is centered over the content column and shrinks/collapses
-/// (TopBarLayout) before the title or agent badge would be squeezed. Empty space drags.
+/// Full-width custom window bar (replaces the system title bar). The leading segment matches
+/// the sidebar width so the title aligns with the content column; search centers over content
+/// and collapses via `TopBarLayout` before squeezing the title or agent badge.
 struct TopBar: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
-  /// The left column stands beside the content, under this bar's leading segment.
   let sidebarVisible: Bool
   let sidebarWidth: CGFloat
   var fullScreen = false
 
   private static let button: CGFloat = 28
   private static let spacing: CGFloat = 2
-  /// Between the sidebar button and the view switch.
   private static let switchGap: CGFloat = 6
   /// Room the title needs before the project is named beside it.
   private static let projectRoom: CGFloat = 420
-  /// Glass themes wrap the trailing actions in a glass capsule with this side padding.
   private static let glassPad: CGFloat = 4
 
   private var namesProject: Bool { !sidebarVisible || model.showsThreadList || model.columnTool != .chats }
   private var leadingInset: CGFloat { fullScreen ? 8 : Theme.trafficLightsWidth }
-  /// The leading segment: the sidebar's width, or just its controls when there is no sidebar.
   private func segmentWidth(labels: Bool) -> CGFloat {
     let controls = leadingInset + Self.button
       + (model.projects.isEmpty ? 0 : Self.switchGap + ViewSwitch.width(labels: labels)) + 8
@@ -39,14 +28,12 @@ struct TopBar: View {
 
   var body: some View {
     GeometryReader { geo in
-      // A thread title needs room; plain crumbs ("walrus", New chat, GitHub, Git Graph) need much less.
+      // Thread titles need more room than plain crumbs.
       let showsThread = model.chromeThread != nil && model.githubProject == nil
         && model.gitGraphProject == nil && !model.showingNewChat
-      // When the project switcher is hidden, the search field
-      // gives way until the project fits too.
+      // Reserve room for the project name too when the sidebar isn't showing it.
       let minLeading: CGFloat = !showsThread ? 170 : namesProject ? Self.projectRoom : 300
-      // The view switch keeps its names while they fit: over the sidebar, in its width; without
-      // one, while the title keeps its room.
+      // Show text labels on the view switch only while they fit without crowding the title.
       let labels = sidebarVisible
         ? segmentWidth(labels: true) <= sidebarWidth
         : layout(geo.size.width, labels: true, minLeading).leadingMaxWidth >= (showsThread ? 300 : 170)
@@ -81,7 +68,6 @@ struct TopBar: View {
     .themedSurface(.bar)
   }
 
-  /// Lays out the bar with the search field, or with its icon among the actions when it doesn't fit.
   private func layout(_ width: CGFloat, labels: Bool, _ minLeading: CGFloat) -> TopBarLayout {
     func compute(searchCollapsed: Bool) -> TopBarLayout {
       TopBarLayout.compute(
@@ -98,18 +84,16 @@ struct TopBar: View {
 
   /// Trailing cluster width for TopBarLayout (keep in sync with `trailing`).
   private func trailingWidth(search collapsed: Bool) -> CGFloat {
-    // terminal, browser, status (when shown), tools (+ search when collapsed).
-    // Chat ⇄ Terminal UI lives in each chat pane (ThreadModeSwitch).
+    // terminal, browser, tools (+ search when collapsed) + optional status button
     let count: CGFloat = (collapsed ? 4 : 3) + (showsStatusButton ? 1 : 0)
-    // + hairline separator and the notifications bell.
+    // + hairline separator and notification bell
     let glassExtra: CGFloat = Theme.isGlass ? 2 * Self.glassPad - 3 : 0
     return count * Self.button + (count - 1) * Self.spacing + 8 + 8 + Self.button + 9 + glassExtra
   }
 
   // MARK: Leading segment (over the sidebar)
 
-  /// Puts the view switch on the sidebar's centre line, over its tabs. Where the traffic lights
-  /// and sidebar button reach that far, or there is no sidebar, it stays just after the button.
+  /// Centers the view switch over the sidebar, clamped after the traffic lights and toggle.
   private func switchLead(labels: Bool) -> CGFloat {
     guard sidebarVisible else { return Self.switchGap }
     // The glass sidebar is inset unevenly, which moves its centre.
@@ -147,8 +131,7 @@ struct TopBar: View {
     {
       crumb(p.name, detail: p.isRemote ? "New chat on \(model.deviceName(p))" : "New chat", symbol: "square.and.pencil")
     } else if let t = model.chromeThread {
-      // Only the sidebar's Project tab names the active project. A dragged sidebar has a
-      // fractional width, which can leave the room a rounding error short.
+      // `- 1` tolerates fractional widths from a dragged sidebar.
       let project = room >= Self.projectRoom - 1 && namesProject ? model.activeProject : nil
       HStack(spacing: 8) {
         if let p = project {
@@ -184,12 +167,9 @@ struct TopBar: View {
 
   // MARK: Trailing actions
 
-  /// Settings › Status can hide the button (master switch off, or just the button).
   private var showsStatusButton: Bool { model.config.status.enabled && model.config.status.showButton }
 
-  /// Status: opens the popover; shows a spinner while a run is going and, unless turned off, a
-  /// count of threads with something open. Stays enabled for a project that turned Status off
-  /// so its popover can say so and turn it back on.
+  /// Stays enabled even when Status is off for this project so the popover can re-enable it.
   @ViewBuilder private var statusButton: some View {
     let project = model.newThreadTarget
     let on = project.map { model.isStatusOn(for: $0) } ?? false
@@ -218,9 +198,6 @@ struct TopBar: View {
       if searchCollapsed {
         ChromeIconButton(symbol: "magnifyingglass", help: "Search (⌘K)", size: Self.button, iconSize: 13.5) { model.togglePalette(.all) }
       }
-      // ⌘T (`newTerminal`): a terminal of the chat's own, split beside it, that stays with that
-      // chat. One of its terminals on screen but not focused gets focus first; once focused,
-      // each press adds another. Without a chat, a project terminal beside the active pane.
       let owner = model.companionOwner
       let hasTerminal = owner.map(model.hasVisibleTerminal) ?? false
       let focusesTerminal = owner.flatMap(model.unfocusedTerminal) != nil
@@ -256,14 +233,11 @@ struct TopBar: View {
   }
 }
 
-/// Agents or Code: the two things the window can be, always named and in one place. Code keeps
-/// one chat beside it; Agents is the split as it was left.
 struct ViewSwitch: View {
   @Environment(AppModel.self) private var model
   let labels: Bool
 
-  /// Fixed, because the top bar's layout is worked out from it. Names stand without their
-  /// symbols so they fit over a sidebar of the default width.
+  /// Fixed width required by `TopBarLayout`; text-only mode omits icons to fit default sidebar.
   static func width(labels: Bool) -> CGFloat { labels ? 130 : 66 }
 
   var body: some View {
@@ -311,7 +285,6 @@ struct ViewSwitch: View {
   }
 }
 
-/// The Status popover for the current project, attached to whatever anchors it in the top bar.
 private struct StatusPopover: ViewModifier {
   let model: AppModel
 
@@ -327,9 +300,7 @@ private struct StatusPopover: ViewModifier {
   }
 }
 
-/// Status dot + thread title + agent badge + branch. The title always keeps at least
-/// ~100pt and truncates; the agent badge never shrinks. Lower-value details drop out as
-/// `room` shrinks: first the model name, then the branch chip (also in the status bar).
+/// Drops model name (<470pt) then branch chip (<430pt) as `room` shrinks; agent badge never shrinks.
 struct ThreadTitleCluster: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
@@ -405,7 +376,6 @@ struct ThreadTitleCluster: View {
   }
 }
 
-/// Active project name with its accent dot (top bar breadcrumb).
 struct ProjectCrumb: View {
   @Environment(AppModel.self) private var model
   let project: Project
@@ -424,7 +394,6 @@ struct ProjectCrumb: View {
   }
 }
 
-/// Faux search field: opens the command palette (threads, messages, files, commands).
 struct SearchField: View {
   @Environment(AppModel.self) private var model
   @State private var hover = false

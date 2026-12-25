@@ -3,9 +3,7 @@ import Observation
 import SwiftUI
 import WalrusCore
 
-/// Thread-safe observable holder for the active palette. Views reading `Theme.*` in `body`
-/// register with Observation and re-render on a theme switch; background work (syntax
-/// highlighting, markdown) can read it too.
+/// Thread-safe observable palette holder so both SwiftUI views and background highlighters can read `Theme.*`.
 final class PaletteStore: Observable, @unchecked Sendable {
   static let shared = PaletteStore()
   private let registrar = ObservationRegistrar()
@@ -23,14 +21,12 @@ final class PaletteStore: Observable, @unchecked Sendable {
   }
 }
 
-/// Observable theme overrides driven by `WalrusConfig` so changing theme, accent, mono font,
-/// or density in Settings updates every open view immediately. Views read colors through
-/// `Theme.*`, which reads `palette` here, so Observation re-renders them on a theme switch.
+/// Main-actor theme overrides driven by `WalrusConfig`.
 @MainActor
 @Observable
 final class ThemeState {
   static let shared = ThemeState()
-  /// The active palette. Stored in `PaletteStore` so tokens can be read off the main actor.
+  /// Backed by `PaletteStore` so background threads can read tokens.
   var palette: ThemePalette {
     get { PaletteStore.shared.palette }
     set { PaletteStore.shared.palette = newValue }
@@ -62,7 +58,7 @@ final class ThemeState {
     TerminalCache.shared.refresh(config)
   }
 
-  /// "system" follows macOS light/dark; re-resolve when the user flips it.
+  /// Re-resolves the "system" theme when macOS light/dark mode flips.
   private func observeSystemAppearance() {
     guard systemObserver == nil else { return }
     systemObserver = DistributedNotificationCenter.default().addObserver(
@@ -77,7 +73,7 @@ final class ThemeState {
     }
   }
 
-  /// Resolve either a PostScript name or a font family name (like Ghostty's "JetBrains Mono").
+  /// Accepts either a PostScript name or a family name (e.g. from Ghostty config).
   static func resolvePostScriptName(_ name: String) -> String? {
     if let direct = NSFont(name: name, size: 12) { return direct.fontName }
     if let family = NSFontManager.shared.font(withFamily: name, traits: [], weight: 5, size: 12) {
@@ -87,12 +83,7 @@ final class ThemeState {
   }
 }
 
-/// Design tokens for walrus. The default "Walrus" theme is a dark, dense, dev-tool look
-/// (think Zed / Linear / Warp) anchored on the logo's #121212: flat surfaces separated by
-/// 1px hairlines, small radii, mono for metadata, a single accent. Other themes swap the
-/// `ThemePalette` (see Themes.swift); glass themes render chrome surfaces as Liquid Glass.
-/// Every view should take colors, fonts and metrics from here instead of system colors or
-/// materials, so the whole app re-themes in one place.
+/// Design tokens for all views. Use these instead of system colors/materials so the app re-themes in one place.
 enum Theme {
   static var palette: ThemePalette { PaletteStore.shared.palette }
   @MainActor static var finish: ComponentFinish { ThemeState.shared.finishOverride ?? palette.finish }
@@ -126,10 +117,8 @@ enum Theme {
   static var diffDelBg: Color { palette.red.opacity(palette.isLight ? 0.14 : 0.11) }
   static var diffHunkBg: Color { palette.blue.opacity(palette.isLight ? 0.10 : 0.09) }
 
-  /// User-configurable accent (config.accentHex). Reactive via ThemeState.
   @MainActor static var accent: Color { ThemeState.shared.accent }
 
-  /// Preset accent swatches offered in Appearance settings.
   static let accentPresets: [(name: String, hex: String)] = [
     ("Periwinkle", "#7C9CFF"),
     ("Teal", "#5EC4B6"),
@@ -140,7 +129,6 @@ enum Theme {
   ]
 
   // MARK: Projects
-  /// Per-project accent (`ProjectColors.keys`), used as a thin rule on the switcher and status bar.
   static func projectColor(_ key: String) -> Color {
     let light = isLight  // deeper tones so thin rules and dots hold up on pale surfaces
     switch key {
@@ -172,16 +160,11 @@ enum Theme {
   }
 
   // MARK: Type
-  /// UI text: SF at small dev-tool sizes.
-  /// Themes may swap the design (Cyber and Phosphor use a monospaced UI).
-  ///
-  /// Sizes snap up to whole points: half-point steps (10.5 beside 11 beside 11.5) read as
-  /// uneven rather than as a hierarchy.
+  /// Snaps up to whole points (>= 10pt) because half-point steps read as uneven rather than hierarchical.
   static func ui(_ size: CGFloat = 13, _ weight: Font.Weight = .regular) -> Font {
     .system(size: max(10, size.rounded(.up)), weight: weight, design: palette.uiDesign)
   }
 
-  /// Monospace for metadata, paths, branches, counts, code, keyboard hints.
   @MainActor static func mono(_ size: CGFloat = 11.5, _ weight: Font.Weight = .regular) -> Font {
     if let name = ThemeState.shared.resolvedMonoFontName {
       return .custom(name, size: size).weight(weight)
@@ -192,7 +175,6 @@ enum Theme {
   @MainActor static var compact: Bool { ThemeState.shared.compact }
 
   // MARK: Metrics
-  // Corner radii scale per theme (Cyber is sharp-cornered, glass themes are rounder).
   static var radiusSmall: CGFloat { 5 * palette.radiusScale }  // chips, icon buttons
   static var radius: CGFloat { 7 * palette.radiusScale }  // rows, inputs, buttons
   static var radiusLarge: CGFloat { 10 * palette.radiusScale }  // cards, popovers
@@ -209,11 +191,10 @@ enum Theme {
   static let sidebarDefaultWidth: CGFloat = 256
 
   // MARK: Motion
-  /// Short ease-out for panel/selection changes. Keep chrome motion snappy; never springy.
+  /// Chrome motion should stay snappy, never springy.
   static let snappy = Animation.easeOut(duration: 0.12)
   static let quick = Animation.easeOut(duration: 0.08)
 
-  /// Apply config: accent, mono font (falls back to the Ghostty font-family), appearance.
   @MainActor static func apply(_ config: WalrusConfig) {
     ThemeState.shared.apply(config)
   }
@@ -235,13 +216,10 @@ extension Color {
 }
 
 extension Theme {
-  /// A corner radius of `base` points in the default theme, scaled by the active theme
-  /// (0 in Cyber for sharp corners, larger in glass themes). Use for radii that don't map
-  /// onto `radiusSmall/radius/radiusLarge`.
+  /// Scaled corner radius for values outside `radiusSmall/radius/radiusLarge`.
   static func corner(_ base: CGFloat) -> CGFloat { base * palette.radiusScale }
 
-  /// Drop-shadow color. `darkOpacity` is the tuned value for dark themes; light themes get a
-  /// much softer shadow so floating elements don't look smudged on pale surfaces.
+  /// Drop-shadow color; attenuated on light themes so shadows don't look smudged.
   static func shadow(_ darkOpacity: Double) -> Color {
     .black.opacity(isLight ? darkOpacity * 0.35 : darkOpacity)
   }
@@ -249,7 +227,6 @@ extension Theme {
   @MainActor static var onAccent: Color { accent.contrastingInk }
 }
 
-/// Small keyboard-hint chip, e.g. KeyHint("⌘K").
 struct KeyHint: View {
   let keys: String
   init(_ keys: String) { self.keys = keys }
@@ -262,7 +239,6 @@ struct KeyHint: View {
   }
 }
 
-/// The one style for a small heading over a list or a group of controls.
 struct SectionLabel: View {
   let title: String
   init(_ title: String) { self.title = title }
@@ -271,7 +247,6 @@ struct SectionLabel: View {
   }
 }
 
-/// Subtle 1px divider using Theme.border.
 struct Hairline: View {
   var vertical = false
   var body: some View {

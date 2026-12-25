@@ -19,8 +19,7 @@ public struct EditorSettings: Codable, Hashable, Sendable {
   public var wraps = false
   public var lineNumbers = true
   public var highlightsLine = true
-  /// Both only as part of the user's own Save, and off: they change lines an agent or a
-  /// colleague will see in the diff.
+  /// Opt in only on manual Save because cleanup changes the diff.
   public var trimsOnSave = false
   public var endsWithNewline = false
 
@@ -68,8 +67,7 @@ public struct EditorSettings: Codable, Hashable, Sendable {
 }
 
 extension CodeEditing {
-  /// The edit Save makes first: no spaces or tabs at the ends of lines, and a line ending after
-  /// the last one. Nil when there is nothing to do. The caret stays on its text.
+  /// Preserve the caret during whitespace and final newline cleanup. Nil skips a no-op.
   package static func tidied(
     _ text: NSString, selection: NSRange, trim: Bool, newline: Bool, ending: String
   ) -> CodeEdit? {

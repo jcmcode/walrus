@@ -1,14 +1,12 @@
 import SwiftUI
 import WalrusCore
 
-/// A thread: transcript + composer, or in Terminal UI mode the agent's own TUI. Inspector
-/// (Diff / Files) lives beside the workspace, and its terminals in the panel under everything.
 struct ThreadView: View {
   @Environment(AppModel.self) private var model
   @Bindable var session: ThreadSession
   /// The pane has room for the subagent panel (`SubagentPanelState.minimumPaneWidth`).
   var fitsSubagents = false
-  /// A file/image drag is over the composer's editor (which takes it before SwiftUI does).
+  /// True when a drag is over the composer's editor (which intercepts drops before SwiftUI).
   @State private var composerDropTargeted = false
 
   var body: some View {
@@ -71,8 +69,7 @@ struct ThreadView: View {
     }
     .frame(minWidth: WorkspaceGeometry.minimumPane.width)
     .task(id: thread.id) {
-      // Connect so the pickers populate (idle sessions are reaped by AppModel). A brief
-      // settle avoids spawning agent processes for threads the user only clicks past.
+      // Connect to populate pickers; brief settle avoids spawning agents when clicking past threads.
       guard connectsOnShow, !session.isConnected else { return }
       try? await Task.sleep(for: .milliseconds(120))
       if !Task.isCancelled, connectsOnShow { session.connect() }
@@ -87,7 +84,6 @@ struct ThreadView: View {
   }
 }
 
-/// The Changes panel on the right in Agents.
 struct InspectorPanel: View {
   let cwd: String
   let threadID: UUID?
@@ -136,8 +132,7 @@ struct ArchivedBanner: View {
     .slimBanner(border: Theme.borderStrong)
   }
 
-  /// What happened to the checkout, worded like `WorktreeRemovedBanner`: only changes Walrus
-  /// saved when it removed the worktree come back (one deleted outside Walrus kept nothing).
+  /// Matches `WorktreeRemovedBanner`: only changes saved by Walrus on removal are restored.
   private var archivedText: String {
     let missing = model.missingWorktrees.contains(thread.id)
     if model.worktreeWork.contains(thread.id) {
@@ -152,8 +147,7 @@ struct ArchivedBanner: View {
   }
 }
 
-/// The thread's checkout is not on disk. The transcript above stays readable; continuing
-/// the conversation needs the folder back, at the same path the agent knew it by.
+/// Shown when the worktree is missing; continuing requires recreating it at the same path.
 struct WorktreeRemovedBanner: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
@@ -183,8 +177,6 @@ struct WorktreeRemovedBanner: View {
   }
 }
 
-/// Shown from the moment a removal starts until the folder is gone: nothing can be sent
-/// into a checkout that is on its way out.
 struct WorktreeRemovingBanner: View {
   var body: some View {
     HStack(spacing: 8) {
@@ -197,8 +189,6 @@ struct WorktreeRemovingBanner: View {
   }
 }
 
-/// "Remove Worktree…" or "Recreate Worktree" for a thread's context menu, whichever applies.
-/// Nothing for a thread on the project's own checkout.
 struct WorktreeMenuItems: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
@@ -213,7 +203,6 @@ struct WorktreeMenuItems: View {
   }
 }
 
-/// Single-line status note beneath the transcript (`OfflineLine`, `BringingBranchLine`).
 private struct ThreadStatusLine<Leading: View>: View {
   let text: String
   @ViewBuilder let leading: Leading
@@ -232,8 +221,6 @@ private struct ThreadStatusLine<Leading: View>: View {
   }
 }
 
-/// The connection to a chat's device dropped. Nothing to do: it is made again by itself, and
-/// what was said meanwhile arrives.
 struct OfflineLine: View {
   let device: String
   var body: some View {
@@ -243,7 +230,6 @@ struct OfflineLine: View {
   }
 }
 
-/// While "Bring Branch to This Mac…" fetches. What it found comes in the merge question after.
 struct BringingBranchLine: View {
   let branch: String
   let device: String
@@ -256,7 +242,7 @@ struct BringingBranchLine: View {
 
 struct AgentUnavailableBanner: View {
   let message: String
-  /// What is wrong is put right on the Devices page.
+  /// Links to Devices settings instead of general Settings.
   var devices = false
   var body: some View {
     HStack(spacing: 8) {

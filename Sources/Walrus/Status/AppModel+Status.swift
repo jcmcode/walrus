@@ -1,7 +1,6 @@
 import Foundation
 import WalrusCore
 
-/// One Status run in flight for a project.
 struct StatusRun {
   let id = UUID()
   let agentName: String
@@ -25,26 +24,24 @@ struct StatusRun {
   var latestActivity: Date?
 }
 
-/// Status reads cached transcripts and live permission state to report what needs a decision,
-/// needs work, or is blocked. A disposable read-only session writes the report.
+/// Status reads cached transcripts and live permission state to report what needs a decision, needs
+/// work, or is blocked. A disposable read-only session writes the report.
 extension AppModel {
   static let statusTickInterval: TimeInterval = 20
 
   // MARK: - Queries
 
-  /// The master switch (Settings › Status). Off hides the feature everywhere but Settings.
+  /// The master switch. Off hides the feature everywhere but Settings.
   var statusFeatureOn: Bool { config.status.enabled }
 
   func statusSettings(for project: Project) -> StatusSettings { project.status?.settings ?? config.status.defaults }
 
-  /// Master switch and the project's own switch.
   func isStatusOn(for project: Project) -> Bool { config.status.enabled && project.status?.isOn != false }
 
   func statusReport(for projectID: UUID) -> ProjectStatus? { project(projectID)?.status }
 
-  /// Newest activity across a project's open threads, judged without reading transcripts:
-  /// the index entry or the transcript cache, whichever changed last. Compare at the
-  /// same Unix timestamp precision as the persisted watermark.
+  /// The index entry or the transcript cache, whichever changed last. Compared at the persisted
+  /// watermark's Unix timestamp precision.
   private nonisolated static func latestActivity(
     _ open: [ThreadInfo], ignoring: [UUID: StatusDigest.CacheVersion], store: Store
   ) throws -> Date? {
@@ -59,8 +56,7 @@ extension AppModel {
 
   func isStatusRunning(_ projectID: UUID) -> Bool { statusRuns[projectID] != nil }
 
-  /// What a run in flight is doing, for the popover: "Reading 12 threads" while the digest is
-  /// built, then "Claude · sonnet is writing the report". Nil when nothing is running.
+  /// What a run is doing, for the popover. Nil when nothing is running.
   func statusRunProgress(_ projectID: UUID) -> (phase: String, started: Date)? {
     guard let run = statusRuns[projectID] else { return nil }
     guard run.threadID != nil else { return ("Reading saved transcripts", run.started) }
@@ -69,10 +65,8 @@ extension AppModel {
     return ("\(who) is reviewing \(threads)", run.started)
   }
 
-  /// The thread changed after the report read it: same activity signal as the scheduler (index
-  /// entry or transcript cache, whichever is newer), so a plain reply counts too. The cache
-  /// times come from `statusTranscriptsChanged`, which stats off the main thread; a view's
-  /// `body` must not stat files.
+  /// By the scheduler's activity signal, so a plain reply counts too. Cache times come from
+  /// `statusTranscriptsChanged`: a view's `body` must not stat files.
   func statusThreadChanged(_ info: ThreadInfo, since report: StatusReport, changedTranscripts: Set<UUID>) -> Bool {
     info.updated > (report.readAt ?? report.generated) || changedTranscripts.contains(info.id)
   }
@@ -86,29 +80,26 @@ extension AppModel {
     }.value
   }
 
-  /// The top-bar badge: threads in the last report that still have something open. A thread
-  /// archived or deleted since the run no longer counts (the popover still lists it, dimmed).
+  /// Not threads archived or deleted since the report, which the popover lists dimmed.
   func statusOpenCount(for project: Project) -> Int {
     guard let report = project.status?.report else { return 0 }
     return report.threads.filter { entry in entry.threadID.map(isAvailable) ?? true }.count
   }
 
-  /// The configured agent when enabled, else the default agent.
   func statusAgentSpec(_ settings: StatusSettings) -> AgentSpec? {
     let enabled = config.agents.filter(\.enabled)
     return enabled.first { $0.id == settings.agent }
       ?? enabled.first { $0.id == config.defaultAgent } ?? enabled.first
   }
 
-  /// Why the chosen agent can't run Status as configured, for an inline warning.
   func statusAgentWarning(_ settings: StatusSettings) -> String? {
     StatusAgentCheck.warning(
       agent: settings.agent, agents: config.agents, fallback: statusAgentSpec(settings),
       knownModes: knownAgentModes)
   }
 
-  /// Bundled sessions report their modes to the host. Its latest catalog takes precedence
-  /// over the copy the GUI loaded at launch, including when the host has no modes on record.
+  /// Sessions report their modes to the host, so its latest catalog takes precedence over the copy
+  /// the GUI loaded at launch, even when the host has none on record.
   func knownAgentModes(_ id: String) -> [SessionChoice]? {
     if let offer = statusOffers?.first(where: { $0.id == id }) {
       return offer.modes.isEmpty ? nil : offer.modes
@@ -116,9 +107,8 @@ extension AppModel {
     return subagentCoordinator.knownModes(agent: id)
   }
 
-  /// Whether an "only when active" schedule is idle: nothing changed since the last run it
-  /// covered. The transcripts are stat-ed off the main thread, so the settings view fills this
-  /// in from `.task` and shows the schedule without it until then.
+  /// Whether an "only when active" schedule is idle: nothing changed since the last run it covered.
+  /// Transcripts are stat-ed off the main thread, so the settings view fills this in from `.task`.
   func statusWaitingForActivity(for project: Project) async -> Bool {
     let settings = statusSettings(for: project)
     guard settings.onlyWhenActive, settings.intervalMinutes != nil else { return false }
@@ -136,8 +126,7 @@ extension AppModel {
 
   // MARK: - Settings
 
-  /// Advertised models/efforts for the pickers. Starts from the local catalog straight away and
-  /// asks the session host in the background; views render whatever is cached.
+  /// The local catalog straight away, then the session host's in the background.
   func refreshStatusOffers() {
     let local = config.agents.filter(\.enabled).map { subagentCoordinator.offer(for: $0) }
     guard let host = sessionHost else {
@@ -156,9 +145,8 @@ extension AppModel {
     }
   }
 
-  /// Agents were edited in Settings. Untouched ones keep what is known about them, which an
-  /// open new chat is showing; the rest is fetched once the session host has the new config
-  /// (it is sent after a short delay).
+  /// Untouched agents keep what is known about them, which an open new chat is showing; the rest is
+  /// fetched once the session host has the new config (sent after a short delay).
   func refreshOffersAfterEdit(from old: [AgentSpec]) {
     if let offers = statusOffers {
       statusOffers = config.agents.filter(\.enabled).map { spec in
@@ -176,8 +164,8 @@ extension AppModel {
     }
   }
 
-  /// An agent was picked in a new chat: when none of its sessions has said what it offers yet,
-  /// have it start once to find out, so its settings show before the first message.
+  /// An agent was picked in a new chat: if none of its sessions has said what it offers, start it
+  /// once to find out, so its settings show before the first message.
   func lookUpAgentOptions(_ agent: String) {
     guard !Snapshots.isIsolatedRun, !agentOptionLookups.contains(agent), needsOptionsLookup(agent) != nil else { return }
     if let sessionHost, !sessionHost.supports(.optionsLookup) { return }
@@ -190,7 +178,7 @@ extension AppModel {
           self?.refreshStatusOffers()
         }
       }
-      // While its adapter is being installed nothing can start: keep asking for two minutes.
+      // Nothing can start while its adapter is being installed: keep asking for two minutes.
       for _ in 0..<24 {
         guard let self, let spec = needsOptionsLookup(agent) else { break }
         let installing = await Task.detached(priority: .utility) { AdapterInstaller.needsInstall(spec) }.value
@@ -216,8 +204,8 @@ extension AppModel {
       await subagentCoordinator.lookUpOptions(for: spec)
       return refreshStatusOffers()
     }
-    // Another agent's lookup finished meanwhile, the agents were edited, or the host doesn't
-    // have this one yet (just turned on): ask for the current list rather than show this one.
+    // Another agent's lookup finished meanwhile, the agents were edited, or the host doesn't have
+    // this one yet (just turned on): ask for the current list instead.
     guard let offers = try? await host.lookUpOptions(agent: spec.id), statusOffersGeneration == generation,
       offers.contains(where: { $0.id == spec.id })
     else {
@@ -225,20 +213,20 @@ extension AppModel {
       await statusOffersTask?.value
       return
     }
-    // A plain refresh asked for earlier would bring back the older list.
+    // An earlier plain refresh would bring back the older list.
     statusOffersTask?.cancel()
     statusOffersTask = nil
     statusOffersGeneration = UUID()
     statusOffers = offers
   }
 
-  /// A project's own switch. Turning it off cancels its run; the saved report stays.
+  /// Turning it off cancels the project's run; the saved report stays.
   func setStatusOn(_ on: Bool, for projectID: UUID) {
     updateProjectStatus(projectID) { $0.enabled = on ? nil : false }
     if !on { cancelStatus(projectID) }
   }
 
-  /// Forget the last report and run state (the project shows its first-run setup again).
+  /// Forgets the last report and run state (the project shows its first-run setup again).
   func clearStatusResult(_ projectID: UUID) {
     cancelStatus(projectID)
     statusCorruptCaches[projectID] = nil
@@ -266,8 +254,7 @@ extension AppModel {
     }
   }
 
-  /// Top-bar button / palette: show this project's status. A project that has never run shows
-  /// its first-run setup (schedule + Run) rather than spending a run on being opened.
+  /// A project that has never run shows its first-run setup rather than starting a run.
   func openStatus() {
     guard statusFeatureOn else { return }
     showStatus = true
@@ -275,8 +262,7 @@ extension AppModel {
 
   // MARK: - Running
 
-  /// Start a run now (manual, or from the schedule). Nothing happens when one is already
-  /// running, Status is off (globally or for the project), or an update is preparing.
+  /// Nothing happens when a run is in flight, Status is off, or an update is preparing.
   func runStatus(_ projectID: UUID) {
     guard let project = project(projectID), statusRuns[projectID] == nil, isStatusOn(for: project), !statusUpdatePending
     else { return }
@@ -295,7 +281,7 @@ extension AppModel {
       $0.lastError = nil
     }
 
-    // Capture live state without opening a session. Read the transcript caches off the main thread.
+    // Capture live state without opening a session; read the caches off the main thread.
     let infos = StatusDigest.openThreads(threads, in: projectID)
     var live: [UUID: StatusDigest.LiveState] = [:]
     for info in infos {
@@ -330,8 +316,8 @@ extension AppModel {
         if result.coverageKnown {
           statusCorruptCaches[projectID] = result.corruptCaches
           if !result.reachedReadLimit, digest.eligibleCount == result.unreadable {
-            // The other threads have empty or absent caches. Cover their index activity so
-            // it doesn't wake the scheduler to read the same malformed files again.
+            // The other threads have empty or absent caches. Cover their index activity so it
+            // doesn't wake the scheduler to read the same malformed files again.
             updateProjectStatus(projectID) { $0.activityWatermark = result.latestActivity }
           }
         }
@@ -355,8 +341,8 @@ extension AppModel {
   private func startStatusSession(
     _ projectID: UUID, project: Project, spec: AgentSpec, settings: StatusSettings, digest: String
   ) {
-    // Walrus's own folder, not the project: the run stays out of the project's agent history
-    // and doesn't load its AGENTS.md. The project is readable (read-only) to check a claim.
+    // Not the project's folder: the run stays out of its agent history and doesn't load its
+    // AGENTS.md. The project is readable (read-only) to check a claim.
     try? FileManager.default.createDirectory(at: statusWorkDir, withIntermediateDirectories: true)
     var t = ThreadInfo(
       projectID: projectID, agent: spec.id, title: "\(StatusFeature.name): \(project.name)",
@@ -395,7 +381,7 @@ extension AppModel {
     var report = StatusParser.parse(
       text, refs: run.refs, threadCount: run.threadCount, eligibleCount: run.eligibleCount, source: source)
     report.readAt = run.started
-    // A thread's title can change after the run; show what it is called now.
+    // A thread's title can change after the run.
     for i in report.items.indices {
       if let id = report.items[i].threadID, let t = threadInfo(for: id) { report.items[i].threadTitle = t.title }
     }
@@ -436,16 +422,14 @@ extension AppModel {
 
   // MARK: - Schedule
 
-  /// Called from the activity timer. Sweeps leftovers once, times out stuck runs, and starts
-  /// runs that are due.
+  /// From the activity timer: sweeps leftovers once, times out stuck runs, starts due ones.
   func tickStatus(now: Date = Date()) {
     guard now.timeIntervalSince(lastStatusTick) >= Self.statusTickInterval else { return }
     lastStatusTick = now
     if !statusSwept {
       statusSwept = true
-      // A run left behind by a quit: nothing tracks it any more. A run started since launch is
-      // tracked and must be left alone. Only threads in the Status folder are deleted: a
-      // garbled flag (decoded as hidden) on anything else is left alone.
+      // Runs left behind by a quit; one started since launch is tracked and left alone. Only
+      // threads in the Status folder are deleted, in case a garbled flag marks another as hidden.
       let cleanup = StatusHelperCleanup(threads)
       var removed = false
       for t in threads where statusRuns[t.projectID]?.threadID != t.id {
@@ -458,14 +442,14 @@ extension AppModel {
     for project in projects
     where statusRuns[project.id] == nil && !statusActivityChecks.contains(project.id) && isStatusOn(for: project) {
       let settings = statusSettings(for: project)
-      // The interval first: it is free, while activity stats every open thread's transcript.
+      // The interval first: activity stats every open thread's transcript.
       guard StatusSchedule.intervalElapsed(settings, lastRun: project.status?.lastRun, now: now) else { continue }
       checkStatusActivity(project.id, onlyWhenActive: settings.onlyWhenActive)
     }
   }
 
-  /// Stats the project's open transcripts off the main thread (once its interval is up, an
-  /// "only when active" schedule re-checks on every tick), then starts the run if still due.
+  /// Stats the project's open transcripts off the main thread, then starts the run if still due.
+  /// Once its interval is up, an "only when active" schedule re-checks on every tick.
   private func checkStatusActivity(_ projectID: UUID, onlyWhenActive: Bool) {
     statusActivityChecks.insert(projectID)
     let open = StatusDigest.openThreads(threads, in: projectID)
@@ -476,14 +460,13 @@ extension AppModel {
         Result { try Self.latestActivity(open, ignoring: ignoring, store: store) }
       }.value
       statusActivityChecks.remove(projectID)
-      // The switches, an update or a manual run may have changed while the stats ran.
+      // The switches, an update or a manual run may have changed meanwhile.
       guard statusFeatureOn, !statusUpdatePending, statusRuns[projectID] == nil,
         let project = project(projectID), isStatusOn(for: project)
       else { return }
       let settings = statusSettings(for: project)
-      // The stats describe the threads as they were. If one was archived or deleted, or the
-      // corrupt-cache filter changed meanwhile, the result may rest on a thread that no
-      // longer counts: check again rather than start a run (or move `lastRun`) on it.
+      // If a thread went away or the corrupt-cache filter changed, the result may rest on a thread
+      // that no longer counts: check again rather than start a run (or move `lastRun`) on it.
       let openNow = StatusDigest.openThreads(threads, in: projectID)
       let ignoringNow = statusIgnoredCaches(projectID, onlyWhenActive: settings.onlyWhenActive)
       guard settings.onlyWhenActive == onlyWhenActive, ignoringNow == ignoring,
@@ -498,14 +481,14 @@ extension AppModel {
           settings, lastRun: project.status?.lastRun, latestActivity: latestActivity,
           coveredActivity: project.status?.activityWatermark, now: now) else { return }
       } else {
-        // A cached watermark cannot tell us whether an inaccessible transcript changed.
+        // A cached watermark cannot tell whether an inaccessible transcript changed.
         guard StatusSchedule.intervalElapsed(settings, lastRun: project.status?.lastRun, now: now) else { return }
       }
       runStatus(projectID)
     }
   }
 
-  /// End runs past their time limit or whose session errored.
+  /// Ends runs past their time limit or whose session errored.
   func expireStatusRuns(now: Date = Date()) {
     for (projectID, run) in statusRuns {
       if now.timeIntervalSince(run.started) > run.timeout {
@@ -516,8 +499,8 @@ extension AppModel {
     }
   }
 
-  /// The installer has 20 seconds for the entire handoff. Release only Status work once
-  /// its grace period expires so the host has time to preserve the user's turns.
+  /// The installer has 20 seconds for the entire handoff. Release only Status work once its grace
+  /// period expires, so the host has time to preserve the user's turns.
   func stopStatusForUpdate() {
     for id in Array(statusRuns.keys) {
       finishStatus(id, report: nil, error: "Stopped for an app update.")

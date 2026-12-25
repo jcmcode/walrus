@@ -2,23 +2,22 @@ import Foundation
 
 /// Keeps one agent on a device connected (`walrus-mcp --device-link`).
 ///
-/// It stands where the agent's process would: `RPCConnection` writes ACP lines to its stdin
-/// and reads the agent's from its stdout, and never sees that `ssh` came and went. Every line
-/// is numbered both ways, so after a closed laptop or a lost network the link dials again
-/// and `RemoteRelay` and it each resend only what the other didn't get.
+/// It stands where the agent's process would: `RPCConnection` writes ACP lines to its stdin and
+/// reads its stdout, and never sees `ssh` come and go. Lines are numbered both ways, so after a
+/// lost network the link dials again and it and `RemoteRelay` resend only what the other didn't
+/// get.
 ///
-/// It is a process of its own rather than part of `RPCConnection` so that local agents keep
-/// exactly the code path they have.
+/// A process of its own, so local agents keep exactly the code path they have.
 public enum RemoteLink {
   struct Plan: Codable {
     var executable: String
     var arguments: [String]
     var device: String
     var agent: String
-    /// Set for the errand of ending an agent the link couldn't reach when it was told to: the
-    /// client to do it as.
+    /// Set when this runs only to end an agent the link couldn't reach: the client to do it as.
     var ending: String? = nil
-    /// While this file exists the user has devices turned off, and no errand may connect.
+    /// While this file exists the user has devices turned off, and nothing may connect to end an
+    /// agent.
     var offSwitch: String
   }
 
@@ -28,30 +27,30 @@ public enum RemoteLink {
   static let offlineMark = "walrus-status: offline"
   static let onlineMark = "walrus-status: online"
   static let withdrawnMark = "walrus-status: withdrawn "
-  /// Written to stdin before it closes to end the agent there too. A bare close, or the link
-  /// being killed, only disconnects.
+  /// Written to stdin before it closes to end the agent there too. A bare close, or killing the
+  /// link, only disconnects.
   package static let end = #"{"walrus":"end"}"#
-  /// The same, but if the device can't be reached now, leave it: its relay ends the agent in
-  /// time. For when the user has turned devices off, after which nothing may connect.
+  /// The same, but an unreachable device is left alone: its relay ends the agent in time. For when
+  /// the user has turned devices off, after which nothing may connect.
   static let endOrLeave = #"{"walrus":"end","later":false}"#
-  /// Exit status when the agent was to be ended and the device didn't confirm that it was.
+  /// The agent was to be ended and the device didn't confirm it.
   static let unconfirmed: Int32 = 75
 
-  /// Turning devices off stops errands too: they are processes of their own, and may outlive
-  /// Walrus. `anchor` is any thread's folder; the switch lies beside them all.
+  /// Also stops processes still trying to end an agent, which may outlive Walrus. `anchor` is any
+  /// thread's folder; the switch lies beside them all.
   static func offSwitch(beside anchor: String) -> String {
     (anchor as NSString).deletingLastPathComponent + "/off"
   }
   public static func setAllowed(_ allowed: Bool, in supportDir: URL) {
     let file = offSwitch(beside: RemoteAnchor.path(for: UUID(), in: supportDir))
     let folder = (file as NSString).deletingLastPathComponent
-    // Nothing was ever on a device: nothing to stop, and no folder to make for saying so.
+    // Nothing was ever on a device: no folder to make for saying so.
     guard FileManager.default.fileExists(atPath: folder) else { return }
     if allowed { try? FileManager.default.removeItem(atPath: file) }
     else { FileManager.default.createFile(atPath: file, contents: nil) }
   }
 
-  /// The program to run as the link: this one when it knows how (the session host, tests).
+  /// This program when it knows how (the session host, tests).
   @MainActor static func helper() -> String? {
     if let main = Bundle.main.executableURL, ["walrus-mcp", "walrus-tests"].contains(main.lastPathComponent) {
       return main.path
@@ -65,7 +64,7 @@ public enum RemoteLink {
     return env
   }
 
-  /// Runs the link until the agent, or whoever started us, is done. Never returns.
+  /// Runs until the agent, or whoever started us, is done.
   public static func run() -> Never {
     signal(SIGPIPE, SIG_IGN)
     guard let raw = ProcessInfo.processInfo.environment[variable],
@@ -107,7 +106,7 @@ public enum RemoteLink {
       everAttached = plan.ending != nil
     }
 
-    /// How long this Mac has slept since it started, whatever its clock is set to.
+    /// How long this Mac has slept, whatever its clock is set to.
     static func sleepTime() -> UInt64 {
       clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) &- clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
     }
@@ -136,8 +135,8 @@ public enum RemoteLink {
       dispatchMain()
     }
 
-    /// The timer stops while the Mac sleeps. A connection from before is dead more often than
-    /// not and `ssh` would take a minute to notice, so start over at once.
+    /// The timer stops while the Mac sleeps. A connection from before is usually dead, and `ssh`
+    /// would take a minute to notice, so start over at once.
     func tick() {
       if let deadline, Date() > deadline || FileManager.default.fileExists(atPath: plan.offSwitch) { finish(0) }
       let now = Self.sleepTime()
@@ -177,7 +176,7 @@ public enum RemoteLink {
         return
       }
       if line.starts(with: Data(#"{"walrus":"withdraw""#.utf8)) {
-        // A prompt the user stopped before there was a connection to send it on.
+        // Stopped by the user before there was a connection to send it on.
         guard let item = (try? JSONDecoder().decode(JSON.self, from: line))?["item"]?.string,
           let i = unacked.firstIndex(where: { $0.0 > written && Self.item(of: $0.1) == item })
         else { return }
@@ -194,8 +193,8 @@ public enum RemoteLink {
       (try? JSONDecoder().decode(JSON.self, from: line))?["params"]?["_meta"]?["walrus"]?["item"]?.string
     }
 
-    /// The agent has to be ended, but there is no connection now and Walrus won't wait. A
-    /// process of its own keeps trying for a while; past that the relay's own timer does it.
+    /// There is no connection now and Walrus won't wait. A process of its own keeps trying to end
+    /// the agent for a while; past that the relay's timer does it.
     func unended() {
       if later, !finished { endLater() }
       finish(RemoteLink.unconfirmed)
@@ -259,14 +258,14 @@ public enum RemoteLink {
       ssh = p
       input = stdin.fileHandleForWriting
       send(Data("{\"walrus\":\"hello\",\"client\":\"\(client)\",\"seen\":\(seen),\"first\":\(!everAttached),\"agent\":\(JSON.string(plan.agent).compact)}\n".utf8))
-      // A dial that hangs somewhere ssh's own timeout doesn't cover (a proxy command).
+      // A dial that hangs where ssh's own timeout doesn't reach (a proxy command).
       if everAttached {
         queue.asyncAfter(deadline: .now() + 45) { [self] in if ssh === p, !attached { p.terminate() } }
       }
     }
 
-    /// Passed on until the first connection is up, when it explains a failure. After that it
-    /// only says why the link is down.
+    /// Passed on until the first connection is up, when it explains a failure. After that it only
+    /// says why the link is down.
     func note(_ line: String) {
       stderrTail = Array((stderrTail + [line]).suffix(20))
       if !everAttached { RemoteLink.say(line) }
@@ -311,7 +310,6 @@ public enum RemoteLink {
       let message = line[line.index(after: space)...]
       if message.starts(with: Data(#"{"walrus":"exit""#.utf8)), let m = try? JSONDecoder().decode(JSON.self, from: Data(message)) {
         for l in m["stderr"]?.array ?? [] { RemoteLink.say(l.string ?? "") }
-        // The relay has nothing left to keep.
         ending = true
         let status = Int32(clamping: m["code"]?.int ?? 1)
         ended = status
@@ -333,7 +331,7 @@ public enum RemoteLink {
       if ending {
         return ended.map(finish) ?? unended()  // a hang-up alone proves nothing
       }
-      // Never connected: this is the launch failing, and ssh has said why.
+      // The launch itself failed, and ssh has said why.
       guard everAttached else { return finish(p.terminationStatus == 0 ? 255 : p.terminationStatus) }
       if wasAttached { RemoteLink.say(RemoteLink.offlineMark) }
       failures += 1
@@ -344,7 +342,7 @@ public enum RemoteLink {
       guard !finished else { return }
       finished = true
       if let ssh, ssh.isRunning { ssh.terminate() }
-      // What the agent said last, unless Walrus has stopped reading.
+      // The agent's last words, unless Walrus has stopped reading.
       let flushed = DispatchSemaphore(value: 0)
       output.async { flushed.signal() }
       _ = flushed.wait(timeout: .now() + 0.5)

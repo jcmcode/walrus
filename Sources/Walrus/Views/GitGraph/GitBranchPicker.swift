@@ -1,7 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// The button over the graph that says which branches it shows, and opens the full list.
 struct GitBranchPickerButton: View {
   let graph: GitGraphData
   let showRemotes: Bool
@@ -45,8 +44,6 @@ struct GitBranchPickerButton: View {
   }
 }
 
-/// Every branch, searchable. A click goes to its latest commit; the button beside it narrows
-/// the graph to that branch and the main one.
 struct GitBranchList: View {
   let branches: [GitBranchEntry]
   let graph: GitGraphData

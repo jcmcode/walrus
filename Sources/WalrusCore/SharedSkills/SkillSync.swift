@@ -38,8 +38,8 @@ extension SkillStore {
     try? String(contentsOf: notices.appendingPathComponent(project.uuidString), encoding: .utf8)
   }
 
-  /// Neither a stuck filesystem nor Git can hold up ACP or a terminal.
-  /// The independent worker still finishes any journalled changes safely.
+  /// Neither a stuck filesystem nor Git can hold up ACP or a terminal. The independent worker still
+  /// finishes any journalled changes safely.
   package func prepareLaunch(_ thread: ThreadInfo, project: Project) async {
     await withCheckedContinuation { continuation in
       let gate = SkillDeadline(continuation)
@@ -79,7 +79,7 @@ extension SkillStore {
   package func refresh(projects: [Project], threads: [ThreadInfo], home: String? = nil,
     complete: Bool = true, removed: Set<UUID> = [], worktreeRoot: String = "sibling", launch: ThreadInfo? = nil) throws -> [UUID: [SkillRow]]
   {
-    // A project or chat on a device only has an empty stand-in folder here.
+    // On a device there is only an empty stand-in folder here.
     let projects = projects.filter { !$0.isRemote }, threads = threads.filter { !$0.isRemote }
     try prepare()
     let libraryFolder = try SkillFolder(library.path)
@@ -89,7 +89,7 @@ extension SkillStore {
     for thread in threads where launch == nil && thread.isWorktree && ids.contains(thread.projectID) && !thread.isHidden {
       claims[Git.canonicalPath(thread.effectiveWorktreePath), default: []].append(thread.projectID)
     }
-    // A change can be saved while this runs. Adding publishes the folder before its scope and
+    // A change can be saved while this runs. Adding publishes the folder before its scope, and
     // removing does both under this lock, so read the names here or a new scope looks stale.
     var names = Set<String>()
     var state = try locked { state in
@@ -126,8 +126,8 @@ extension SkillStore {
     func siblings(_ git: SkillGit) -> [GitWorktree] {
       if let known = trees[git.common] { return known }
       var list = Git.worktrees(git.path)
-      // With a submodule or --separate-git-dir Git may report the common
-      // directory itself in the first slot. Use the verified project root.
+      // With a submodule or --separate-git-dir Git may report the common directory first. Use the
+      // verified project root.
       if let first = list.first, !first.isBare, first.path == git.common {
         let main = paths.values.compactMap { try? checkout($0).git }.first { $0.common == git.common } ?? git
         list[0].path = main.prefix.isEmpty ? main.path : String(main.path.dropLast(main.prefix.count))
@@ -161,8 +161,8 @@ extension SkillStore {
         }
         locations[path] = project.id
       }
-      // Git reports the new path after `git worktree move`. That brings in a worktree outside
-      // Walrus's own folder too, but only one that already holds a copy.
+      // Git reports the new path after `git worktree move`. That also brings in a worktree outside
+      // Walrus's own folder, but only one that already holds a copy.
       state = try relocate(to: Set(locations.keys).union(trees.values.joined().filter { !$0.isBare }.map(\.path)))
       for copy in state.copies where locations[copy.path] == nil && (complete || ids.contains(copy.project) || removed.contains(copy.project)) {
         locations[copy.path] = copy.project
@@ -212,8 +212,8 @@ extension SkillStore {
           issues[id, default: []].append(issue)
         }
       }
-      // Only a positive finding about this name can pause other checkouts.
-      // Never hold two checkout locks, or a settings lock during Git or a scan.
+      // Only a positive finding about this name can pause other checkouts. Never hold two checkout
+      // locks, or a settings lock during Git or a scan.
       func collision(_ git: SkillGit) throws -> SkillIssue? {
         let group = key(git)
         guard reviewed.insert(group).inserted else { return conflicts[group] }
@@ -237,15 +237,15 @@ extension SkillStore {
               }
             }
             if tracked || foreign {
-              // The rules must not hide it, also when the record that asked for them is lost.
+              // The rules must not hide it, even when the record that asked for them is lost.
               if foreign { withdraw[group] = git }
               let message = tracked ? "Git already tracks this skill." : precedence(other)
               conflicts[group] = SkillIssue(path, message + " Walrus pauses this name across the repository.")
               break
             }
           } catch {
-            // A sibling can still be creating its parents. Diagnose any
-            // persistent obstruction under that checkout's lock below.
+            // A sibling can still be creating its parents. Persistent obstructions are diagnosed
+            // under that checkout's lock below.
             continue
           }
         }
@@ -263,7 +263,7 @@ extension SkillStore {
             guard FileManager.default.fileExists(atPath: path) else {
               if let old = recorded, let common = old.common, Self.removed(old, from: trees[common] ?? []) {
                 try checkoutLock(path) {
-                  // Old generations had a rule of their own in the shared file.
+                  // Old generations had their own rule in the shared file.
                   if let id = state.layouts[path]?.history, let metadata = try? SkillFolder(common) {
                     let git = SkillGit(path: path, common: common, prefix: old.prefix ?? "", metadata: metadata)
                     _ = try withLock("skills-exclude.lock") {
@@ -307,7 +307,7 @@ extension SkillStore {
               let tracked = try target.git?.tracked(name, shared: target.shared(), removing: desired == nil) == true
               if !tracked {
                 let ours = try target.recognize(&current, previous: previous)
-                // Git checkouts were told by `collision`. A plain folder has no siblings to check.
+                // `collision` handled Git checkouts. A plain folder has no siblings to check.
                 if !ours && desired != nil { throw SkillProblem(precedence(target)) }
                 if !ours && existing == nil { return }
               }
@@ -323,8 +323,8 @@ extension SkillStore {
                     edited: next?.editPaths?.contains(location) == true, stamp: SkillStamp(info, hash: "", files: [:]))
                 }
                 try locked { latest in
-                  // Save a completed filesystem step even if the user toggled
-                  // the scope during it. The queued refresh needs its receipt.
+                  // Save a completed filesystem step even if the user toggled the scope during it:
+                  // the queued refresh needs its receipt.
                   guard receipt(latest, path) == existing,
                     existing != nil || next == nil || latest.scopes[name] == scope
                   else { throw SkillProblem("The skill changed. Try again.") }
@@ -371,8 +371,8 @@ extension SkillStore {
           } catch { note(SkillIssue(path, error.localizedDescription), id) }
         }
       }
-      // Publication saves intent before acquiring the exclude lock. A new
-      // placement either has a receipt here, or must re-add the rules first.
+      // Publication saves intent before acquiring the exclude lock: a new placement either has a
+      // receipt here, or must re-add the rules first.
       if launch == nil {
         for git in withdraw.values {
           let list = trees[git.common] ?? []
@@ -392,9 +392,8 @@ extension SkillStore {
           do {
             try withLock("skills-exclude.lock") {
               let needed = try locked { latest in
-                // A checkout that is away can't keep the user's own skill hidden here. Its copy
-                // is withdrawn once it is back.
-                // Nor can a record that has nothing left at these paths.
+                // A checkout that is away can't keep the user's own skill hidden here; its copy is
+                // withdrawn once it is back. Nor can a record with nothing left at these paths.
                 latest.copies.contains { belongs($0) && $0.withdrawn != true
                   && ($0.copy != nil || $0.link != nil || $0.pending != nil)
                   && (conflicts[key(git)] == nil || access($0.path, F_OK) == 0) }
@@ -439,8 +438,7 @@ extension SkillStore {
           }
           row.issues.append(SkillIssue(output.location, message, edit: digest, output: true))
         }
-        // Old output records didn't contain a project. Keep them accessible
-        // without multiplying the row across the sidebar.
+        // Old output records have no project. Show them once instead of in every project's row.
         if project.id == projects.first?.id {
           for path in state.outputs[name] ?? [] where FileManager.default.fileExists(atPath: path) {
             row.issues.append(SkillIssue(path, "Saved files from this skill", output: true))
@@ -496,8 +494,8 @@ extension SkillStore {
     return rows
   }
 
-  /// Folders more than one project could claim. A project's own root always wins. A worktree
-  /// with chats from several keeps the project it had, so a launch can't change its skills.
+  /// Folders several projects could claim. A project's own root always wins. A worktree with chats
+  /// from several keeps the project it had, so a launch can't change its skills.
   private static func owners(projects: [Project], paths: [UUID: String], claims: [String: [UUID]],
     previous: [String: UUID], complete: Bool) -> [String: UUID] {
     var owners = complete ? [:] : previous
@@ -508,9 +506,9 @@ extension SkillStore {
     return owners
   }
 
-  /// Git has dropped the worktree and its folder is gone, so nothing is left to hide there. A
-  /// chat that still names it can be restored: that places the skill and its rules again.
-  /// A disk that isn't mounted, or a removal that can still be undone, isn't an answer.
+  /// Git has dropped the worktree and its folder is gone, so nothing is left to hide there.
+  /// Restoring its chat places the skill and rules again. An unmounted disk, or a removal that can
+  /// still be undone, isn't an answer.
   private static func removed(_ copy: SkillCopy, from trees: [GitWorktree]) -> Bool {
     let path = copy.path, prefix = copy.prefix ?? ""
     let root = prefix.isEmpty ? path : String(path.dropLast(prefix.count))
@@ -522,15 +520,14 @@ extension SkillStore {
     return parts.first != "Volumes" || parts.count < 2 || access("/Volumes/" + parts[1], F_OK) == 0
   }
 
-  /// A removal or a recreate of this checkout was cut off. Recovery tells its files from someone
-  /// else's by comparing them, so nothing may be added or taken away before it is done. The
-  /// refresh after that catches up.
+  /// A removal or recreate of this checkout was cut off. Recovery compares its files to tell them
+  /// from someone else's, so nothing may be added or removed until it is done.
   private static func waits(_ path: String, _ git: SkillGit?) -> Bool {
     let prefix = git?.prefix ?? ""
     return Git.removalPending(prefix.isEmpty ? path : String(path.dropLast(prefix.count)))
   }
 
-  /// The name of a folder for replaced copies. Nobody else makes one like it.
+  /// A folder for replaced copies. Nobody else makes a name like it.
   static func isHistory(_ name: String) -> Bool {
     name.hasPrefix(".walrus-") && UUID(uuidString: String(name.dropFirst(8))) != nil
   }

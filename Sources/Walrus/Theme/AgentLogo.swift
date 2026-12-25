@@ -1,11 +1,7 @@
 import SwiftUI
 
-/// The real brand mark per agent (claude, codex, agy, cursor, grok), drawn from SVG path data so
-/// it is crisp at any size. Brand colors by default (Claude terracotta, Antigravity gradient, and
-/// the monochrome Codex, Cursor and Grok marks white on dark themes and the theme's ink on light
-/// ones); pass `color` to tint. Unknown agents get a neutral glyph. Follows the active theme, not
-/// the SwiftUI color scheme, so it stays legible in every theme even where the environment's
-/// scheme doesn't match.
+/// Vector brand mark per agent; pass `color` to tint. Reads `Theme.isLight` rather than
+/// SwiftUI's color scheme so monochrome marks stay legible when the environment scheme differs.
 struct AgentLogo: View {
   let agent: String
   var size: CGFloat = 12
@@ -29,7 +25,6 @@ struct AgentLogo: View {
       let s = min(sz.width, sz.height)
       let t = CGAffineTransform(translationX: (sz.width - s) / 2, y: (sz.height - s) / 2)
         .scaledBy(x: s / 24, y: s / 24)
-      /// The monochrome marks: white on dark themes, the theme's ink on light ones.
       func mono() -> GraphicsContext.Shading { .color(color ?? (Theme.isLight ? Theme.text : .white)) }
       switch agent {
       case "claude":

@@ -2,13 +2,10 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// A glyph the app icon and menu bar can show: the classic walrus (outline or solid) or one of
-/// the mascots in `MascotGlyphs`.
 enum AppIconGlyph: Identifiable, Hashable {
   case classic(WalrusLogo.GlyphStyle)
   case mascot(MascotGlyph)
 
-  /// The picker's sections. The classic walrus leads the first.
   static let groups: [(id: String, name: String, glyphs: [AppIconGlyph])] =
     MascotGlyphs.groups.enumerated().map { index, group in
       let classics: [AppIconGlyph] = index == 0 ? [.classic(.outline), .classic(.solid)] : []
@@ -17,10 +14,10 @@ enum AppIconGlyph: Identifiable, Hashable {
 
   static let all: [AppIconGlyph] = groups.flatMap(\.glyphs)
 
-  /// An unknown id (a typo, or a newer build's glyph after a downgrade) shows the classic walrus.
+  /// Falls back to classic outline for unknown IDs (e.g. after downgrade).
   static func resolve(_ id: String) -> AppIconGlyph {
     switch id {
-    // Answered without parsing the mascot sheets: this runs at launch for the default icon.
+    // Fast path at launch: avoid parsing mascot sheets for the default icon.
     case "classic": return .classic(.outline)
     case "classic-solid": return .classic(.solid)
     default: return MascotGlyphs.glyph(id).map { .mascot($0) } ?? .classic(.outline)
@@ -68,7 +65,6 @@ enum AppIconGlyph: Identifiable, Hashable {
     }
   }
 
-  /// A template image for the menu bar (16×18pt), cached per glyph.
   @MainActor var menuBarIcon: NSImage {
     if let cached = Self.menuBarCache[id] { return cached }
     let image: NSImage
@@ -82,8 +78,7 @@ enum AppIconGlyph: Identifiable, Hashable {
   @MainActor private static var menuBarCache: [String: NSImage] = [:]
 }
 
-/// Draws a `MascotGlyph`'s elements in order inside one transparency layer, so `cutout` paint
-/// clears to whatever is behind it, as the tile color did in the source sheets.
+/// Renders `MascotGlyph` inside a transparency layer so `cutout` paint clears to the background.
 enum MascotRenderer {
   static func path(_ shape: MascotElement.Shape) -> CGPath {
     switch shape {
@@ -98,8 +93,7 @@ enum MascotRenderer {
     }
   }
 
-  /// `strokeScale` thickens lines for small renders (the menu bar), where a 4-unit stroke would
-  /// be a hairline.
+  /// `strokeScale` thickens strokes for small renders (e.g. menu bar) where 4 units becomes hairline.
   static func draw(_ glyph: MascotGlyph, in ctx: CGContext, ink: CGColor, strokeScale: CGFloat = 1) {
     ctx.saveGState()
     ctx.beginTransparencyLayer(auxiliaryInfo: nil)
@@ -147,7 +141,6 @@ enum MascotRenderer {
   }
 }
 
-/// A named color scheme for the icon.
 struct AppIconPalette: Identifiable, Hashable {
   let id: String
   let name: String
@@ -197,7 +190,6 @@ struct AppIconPalette: Identifiable, Hashable {
   static func preset(_ id: String) -> AppIconPalette? { presets.first { $0.id == id } }
 }
 
-/// The colors an icon is drawn with, resolved from `AppIconSettings`.
 struct AppIconLook: Hashable {
   var background: [Color]
   var ink: Color
@@ -213,7 +205,6 @@ struct AppIconLook: Hashable {
     self.init(background: palette.background.map { Color(hex: $0) }, ink: Color(hex: palette.ink), glow: palette.glow)
   }
 
-  /// `accentHex` feeds the theme-accent palette.
   init(_ settings: AppIconSettings, accentHex: String) {
     switch settings.palette {
     case AppIconSettings.customPalette:
@@ -229,7 +220,6 @@ struct AppIconLook: Hashable {
     }
   }
 
-  /// The theme accent as a gradient: lifted toward white at the top, deepened at the bottom.
   static func accentPalette(_ accentHex: String) -> AppIconPalette {
     let base = NSColor(Color(hexString: accentHex) ?? Color(hex: 0x7C9CFF)).usingColorSpace(.sRGB) ?? .systemBlue
     func hex(_ c: NSColor?) -> UInt32 {
@@ -244,9 +234,7 @@ struct AppIconLook: Hashable {
 
   private static func cg(_ c: Color) -> CGColor { NSColor(c).usingColorSpace(.sRGB)?.cgColor ?? CGColor(gray: 0, alpha: 1) }
 
-  /// The full icon on the grid of `walrus.svg` and the bundled `AppIcon.icns` (an 896-unit
-  /// rounded square inside 1024), so every choice sits at the same size in the Dock.
-  /// Vector-backed, so it is sharp at every size it is drawn.
+  /// Vector-backed icon on the 896-in-1024 grid matching `walrus.svg` and `AppIcon.icns` so Dock sizing stays uniform.
   func image(_ glyph: AppIconGlyph, size: CGFloat = 1024) -> NSImage {
     let colors = (background.count > 1 ? background : [background.first ?? .black, background.first ?? .black]).map(Self.cg)
     let ink = Self.cg(ink)
@@ -271,11 +259,10 @@ struct AppIconLook: Hashable {
   }
 }
 
-/// Shows the chosen icon in the Dock and app switcher while Walrus runs, and on the app bundle
-/// so Finder and a Dock icon pinned while Walrus is closed show it too.
+/// Updates the running Dock icon and writes the custom icon onto the app bundle for Finder/pinned Dock.
 @MainActor
 enum AppIconApplier {
-  /// What the bundle's custom icon was last written from; skips rewriting it every launch.
+  /// Cached fingerprint of the last bundle icon write to avoid rewriting on every launch.
   private static let appliedKey = "walrus.appliedBundleIcon"
   private static var pendingBundleWrite: Task<Void, Never>?
 
@@ -285,25 +272,20 @@ enum AppIconApplier {
     let isDefault = settings.isDefault
     let image = AppIconLook(settings, accentHex: accentHex).image(AppIconGlyph.resolve(settings.glyph))
     let bundled = Bundle.main.bundleIdentifier != nil
-    // nil restores the bundle's own AppIcon.icns. An unbundled build has none, so it draws the
-    // classic icon itself.
+    // nil restores AppIcon.icns; unbundled builds have none and must draw the classic icon.
     NSApp.applicationIconImage = isDefault && bundled ? nil : image
     guard bundled else { return }
 
-    // Includes the accent only when the icon follows it.
     let fingerprint = isDefault ? "default" : "\(settings)|\(settings.palette == AppIconSettings.accentPalette ? accentHex : "")"
-    // An update replaces the bundle and drops its custom icon, so a stored fingerprint alone
-    // isn't proof: check the bundle still carries one.
+    // App updates replace the bundle and drop its custom icon, so verify `Icon\r` still exists.
     let hasCustom = FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appendingPathComponent("Icon\r").path)
     pendingBundleWrite?.cancel()
     if UserDefaults.standard.string(forKey: appliedKey) == fingerprint, hasCustom == !isDefault { return }
-    // Dragging a color picker changes the icon many times a second; write the bundle (which
-    // renders every icon size) once the choice settles.
+    // Debounce bundle writes while dragging a color picker.
     pendingBundleWrite = Task {
       try? await Task.sleep(for: .seconds(1))
       guard !Task.isCancelled else { return }
-      // Writing a custom icon only needs write access to the bundle, which a user who installed
-      // Walrus has; on failure the Dock still shows the icon while Walrus runs.
+      // Best-effort; if the bundle isn't writable, the runtime Dock icon still applies.
       if NSWorkspace.shared.setIcon(isDefault ? nil : image, forFile: Bundle.main.bundlePath) {
         UserDefaults.standard.set(fingerprint, forKey: appliedKey)
       }

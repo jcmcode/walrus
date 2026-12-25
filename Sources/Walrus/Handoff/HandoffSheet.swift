@@ -1,9 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-/// Hands one thread to another agent. A read-only pass writes a brief, then a new thread starts.
-/// For code from the editor (`HandoffDraft.subject`) there is nothing to sum up: one step.
-/// Cancel calls `dismissHandoff`. The sheet cannot be swiped away while a summary is running.
+/// A read-only pass writes a brief, then a new thread starts. Code from the editor
+/// (`HandoffDraft.subject`) has nothing to sum up. Can't be swiped away while a summary runs.
 struct HandoffSheet: View {
   @Environment(AppModel.self) private var model
   @Bindable var draft: HandoffDraft
@@ -145,8 +144,7 @@ struct HandoffSheet: View {
     }
   }
 
-  /// The checkbox is optional and off unless the user turns it on. Checked, it copies
-  /// tracked and untracked files into the new worktree and leaves ignored files behind.
+  /// Off by default. Copies tracked and untracked files into the new worktree, not ignored ones.
   private var checkoutNote: String {
     guard draft.newWorktree else { return "Continues in this checkout, with its current files." }
     if draft.includeChanges {

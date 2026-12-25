@@ -1,9 +1,6 @@
-/// Fewer boxes for a screen that still has too many after a file's own sections: its constants
-/// go in one box, and then functions that stand together in the file. Authors keep what
-/// belongs together next to one another, so their order is kept and only cut where the least is
-/// torn.
+/// Group constants first, then cut adjacent functions at their weakest links to preserve source
+/// order.
 struct CodeMapCrowd {
-  /// Few enough to take in at once.
   static let wanted = 24
   /// More than this in one box is a file again.
   static let mostInGroup = 12
@@ -75,8 +72,7 @@ struct CodeMapCrowd {
 
   // MARK: Neighbors
 
-  /// The functions in their order, cut into runs. How much two must have in common to stay
-  /// together is lowered only until there are few enough boxes, so a small edit moves little.
+  /// Lower the grouping threshold only enough to fit so small edits move few boxes.
   private func runs(besides left: Int) -> [[Int]] {
     let some = all.indices.filter { Self.lead(all[$0], map) != nil }
     var runs: [[Int]] = []
@@ -114,8 +110,7 @@ struct CodeMapCrowd {
     return out.reversed()
   }
 
-  /// How much two functions have to do with each other: one uses the other, or their names
-  /// share a word. What everything here uses, or is called, says little.
+  /// Discount ubiquitous calls and name fragments when scoring related functions.
   private func common(_ a: Int, _ b: Int) -> Double {
     var out = 0.0
     if users[b].contains(a) { out += 1 / Double(users[b].count).squareRoot() }
@@ -125,7 +120,6 @@ struct CodeMapCrowd {
     return out
   }
 
-  /// `removeQueuedRows`: remove, queued, row.
   static func words(_ name: String) -> Set<String> {
     var out: Set<String> = []
     var word = ""

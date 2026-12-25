@@ -1,10 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-/// Sheet for adding a project located on a remote SSH device: pick or add a device, browse
-/// its folders over SSH, then resolve and add the chosen folder.
 struct AddRemoteProjectSheet: View {
-  /// Pre-populated state for offscreen snapshots; prevents any live SSH connection.
+  /// Pre-populated state for snapshots; suppresses live SSH.
   struct PreviewState {
     var deviceID: UUID?
     var path: String = "~"
@@ -35,7 +33,7 @@ struct AddRemoteProjectSheet: View {
   @State private var lastRequestedPath: String?
   @State private var loading = false
   @State private var adding = false
-  /// Bumped on every navigation, device change or dismissal so stale SSH replies are dropped.
+  /// Bumped on navigation, device change, or dismissal to drop stale SSH replies.
   @State private var browseGeneration = 0
   @State private var browseTask: Task<Void, Never>?
 
@@ -77,7 +75,6 @@ struct AddRemoteProjectSheet: View {
     return parent.isEmpty ? "/" : parent
   }
 
-  /// Matching project already in Walrus for the currently targeted device and path.
   private var existingProject: Project? {
     guard let device = selectedDevice, !trimmedPath.isEmpty else { return nil }
     let place = RemoteLocation(deviceID: device.id, path: trimmedPath)
@@ -120,14 +117,14 @@ struct AddRemoteProjectSheet: View {
         return
       }
       if old?.id != device.id {
-        // The previously selected device was removed in Settings; switch cleanly to the new one.
+        // Selected device was removed in Settings.
         selectedDeviceID = device.id
         pathInput = "~"
         currentFolder = nil
         lastRequestedPath = nil
         if !addingDevice { loadFolder("~", on: device) }
       } else if !addingDevice {
-        // The same device's address/port/key was edited in Settings; reload on the updated target.
+        // Same device was edited in Settings; reload.
         currentFolder = nil
         loadFolder(trimmedPath.isEmpty ? "~" : trimmedPath, on: device)
       }
@@ -209,7 +206,6 @@ struct AddRemoteProjectSheet: View {
 
   private var folderBrowser: some View {
     VStack(alignment: .leading, spacing: 14) {
-      // Device picker + inline "Add Device…" trigger.
       VStack(alignment: .leading, spacing: 6) {
         SectionLabel("Device")
         HStack(spacing: 8) {
@@ -231,7 +227,6 @@ struct AddRemoteProjectSheet: View {
         }
       }
 
-      // Folder path input, parent navigation and subfolder list.
       VStack(alignment: .leading, spacing: 6) {
         HStack(spacing: 8) {
           SectionLabel("Folder")
@@ -518,8 +513,7 @@ struct AddRemoteProjectSheet: View {
     }
   }
 
-  /// Resolves the typed folder again on the device before adding, so symlinks, `~`, and any
-  /// unsubmitted edits always become a verified absolute path.
+  /// Re-resolves on the device so symlinks, `~`, and unsubmitted edits become a verified absolute path.
   private func addProject() {
     guard preview == nil, !Snapshots.isIsolatedRun, let device = selectedDevice else { return }
     let target = trimmedPath.isEmpty ? "~" : trimmedPath

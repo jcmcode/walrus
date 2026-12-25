@@ -6,11 +6,11 @@ import WalrusCore
 
 /// A message split into what can share one text view and what can't.
 ///
-/// SwiftUI's `.textSelection(.enabled)` makes every `Text` its own selection island: a drag
-/// stops at the end of a paragraph, a list item's bullet is never copied with its text, and
-/// ⌘A selects one block. So consecutive paragraphs, headings, lists and quotes render in a
-/// single read-only `NSTextView` (`SelectableProse`), where a drag runs through all of them.
-/// Code blocks, tables and rules keep their own views (horizontal scrolling, Copy button).
+/// `.textSelection(.enabled)` makes every `Text` its own selection island: a drag stops at the end
+/// of a paragraph, a list item's bullet is never copied, and ⌘A selects one block. So consecutive
+/// paragraphs, headings, lists and quotes render in a single read-only `NSTextView`
+/// (`SelectableProse`). Code blocks, tables and rules keep their own views (horizontal scrolling,
+/// Copy button).
 enum ProseSegment {
   case prose([MDBlock])
   case block(MDBlock)
@@ -31,8 +31,7 @@ enum ProseSegment {
     return out
   }
 
-  /// TextKit ignores spacing before the first paragraph; a heading opening a run gets
-  /// the top padding it had as a SwiftUI view.
+  /// TextKit ignores spacing before the first paragraph: a leading heading gets it as padding.
   static func leadingPadding(_ run: [MDBlock]) -> CGFloat {
     guard case .heading(let level, _) = run.first else { return 0 }
     return level <= 2 ? 8 : 3
@@ -40,7 +39,7 @@ enum ProseSegment {
 }
 
 extension MDBlock {
-  /// Text that a single `NSTextView` can lay out as well as SwiftUI did.
+  /// Text that a single `NSTextView` can lay out as well as SwiftUI.
   var isProse: Bool {
     switch self {
     case .paragraph, .heading, .list: true
@@ -53,15 +52,14 @@ extension MDBlock {
 // MARK: - Attributed string
 
 extension NSAttributedString.Key {
-  /// What a copy writes instead of the characters it covers: a list marker and its tabs
-  /// copy as markdown ("  - ", "1. ") so a pasted list keeps its shape.
+  /// What a copy writes instead: list markers copy as markdown ("  - ", "1. ").
   fileprivate static let walrusCopy = NSAttributedString.Key("walrusCopy")
   /// Quote nesting depth; `ProseTextView` draws one bar per level beside these ranges.
   fileprivate static let walrusQuote = NSAttributedString.Key("walrusQuote")
 }
 
-/// Builds the attributed string for a run of prose blocks with the same metrics the SwiftUI
-/// renderer used (block spacing 10, list rows 5, 16 pt per list level, 13 pt per quote level).
+/// Builds the attributed string for a run of prose blocks with the SwiftUI renderer's metrics
+/// (block spacing 10, list rows 5, 16 pt per list level, 13 pt per quote level).
 @MainActor
 private struct ProseBuilder {
   let base: CGFloat
@@ -69,16 +67,14 @@ private struct ProseBuilder {
 
   static let blockGap: CGFloat = 10
   static let quoteStep: CGFloat = 13  // 3 pt bar + 10 pt gap
-  /// Inside a paragraph a newline is a line break, not a new paragraph (which would get
-  /// paragraph spacing). Copy turns it back into "\n".
+  /// A line break inside a paragraph, which "\n" would end. Copy turns it back into "\n".
   static let lineBreak = "\u{2028}"
 
   private struct Paragraph {
     var text: NSMutableAttributedString
     var style: NSMutableParagraphStyle
     var spacingAfter: CGFloat
-    /// Last paragraph of a block (not a list item followed by another): copies with a
-    /// blank line after it, so pasted markdown keeps its paragraphs and lists apart.
+    /// Last paragraph of a block: copies with a blank line after it.
     var endsBlock = true
   }
 
@@ -88,8 +84,8 @@ private struct ProseBuilder {
     let out = NSMutableAttributedString()
     for (i, p) in paragraphs.enumerated() {
       let last = i == paragraphs.count - 1
-      // TextKit also adds line spacing under a paragraph's last line, which SwiftUI's
-      // `lineSpacing` doesn't, so it comes out of the gap. Nothing goes under the last one.
+      // TextKit also adds line spacing under a paragraph's last line, unlike SwiftUI's
+      // `lineSpacing`, so it comes out of the gap. Nothing goes under the last one.
       p.style.paragraphSpacing = last ? 0 : max(0, p.spacingAfter - p.style.lineSpacing)
       if !last {
         p.text.append(NSAttributedString(string: "\n", attributes: p.endsBlock ? [.walrusCopy: "\n\n"] : [:]))
@@ -141,7 +137,7 @@ private struct ProseBuilder {
     let left = indent + CGFloat(item.indent) * 16
     let style = paragraphStyle(indent: left + 23, lineSpacing: 2.5)
     style.firstLineHeadIndent = left
-    // Marker right-aligned in a 16 pt column, text 7 pt after it, wrapped lines aligned to the text.
+    // Marker right-aligned in 16 pt, text 7 pt after it, wrapped lines aligned to the text.
     style.tabStops = [
       NSTextTab(textAlignment: .right, location: left + 16),
       NSTextTab(textAlignment: .left, location: left + 23),
@@ -173,7 +169,6 @@ private struct ProseBuilder {
     return style
   }
 
-  /// Inline markdown (bold, italic, code, links, strikethrough) as AppKit attributes.
   private func inline(_ source: AttributedString, font: NSFont, color: NSColor) -> NSMutableAttributedString {
     let a = FileLinkRewriter.apply(source, map: fileMap)
     let out = NSMutableAttributedString()
@@ -219,7 +214,7 @@ private struct ProseBuilder {
 
 // MARK: - View
 
-/// Work counters for the debug checks in ChatSnapshots: a settled transcript must do none.
+/// Work counters for ChatSnapshots' checks: a settled transcript must do none.
 @MainActor
 enum ProseStats {
   static var builds = 0
@@ -229,23 +224,21 @@ enum ProseStats {
 
 /// A run of markdown prose in one read-only, selectable `NSTextView`.
 ///
-/// Layout is deterministic for a width, so it can't feed the lazy-stack height loops
-/// described in AGENTS.md: the height comes from `sizeThatFits` (measured once per width
-/// and cached) and the view never resizes itself. The text is only rebuilt when the
-/// blocks, theme, font size or resolved file links change, and the selection is carried
-/// across rebuilds so a streaming message doesn't drop what the reader is selecting.
+/// Layout is deterministic for a width, so it can't feed lazy-stack height loops: the height comes
+/// from `sizeThatFits` (measured once per width and cached) and the view never resizes itself. The
+/// text is rebuilt only when the blocks, theme, font size or resolved file links change, and the
+/// selection is carried across rebuilds so a streaming message doesn't drop it.
 struct SelectableProse: NSViewRepresentable {
   let blocks: [MDBlock]
-  /// Content identity of a run, computed once per `MarkdownView` body rather than on
-  /// every sizing pass (it walks every character).
+  /// Content identity, computed once per `MarkdownView` body: it walks every character.
   let contentKey: Int
-  /// The whole message's markdown, for the context menu's "Copy Entire Message".
+  /// For the context menu's "Copy Entire Message".
   var messageText: String?
 
   @Environment(\.chatFontSize) private var base
   @Environment(\.fileLinkMap) private var fileMap
 
-  /// Identifies the built string; equal keys mean identical attributed text.
+  /// Equal keys mean identical attributed text.
   private var key: Int {
     var h = Hasher()
     h.combine(contentKey)
@@ -276,7 +269,7 @@ struct SelectableProse: NSViewRepresentable {
     let coordinator = context.coordinator
     coordinator.sync(self)
     if let width = proposal.width, width.isFinite {
-      // Never narrower than the width it was measured at, so text can't wrap past its frame.
+      // Never narrower than the measured width, so text can't wrap past its frame.
       let width = max(width, Coordinator.minWidth)
       return CGSize(width: width, height: coordinator.height(forWidth: width))
     }
@@ -316,8 +309,7 @@ struct SelectableProse: NSViewRepresentable {
     /// A zero or tiny probe would lay out one glyph per line.
     static let minWidth: CGFloat = 40
 
-    /// Same TextKit 1 setup as `ProseTextView` (no padding, no insets), so the measured
-    /// height is the height the view lays out at that width.
+    /// Same TextKit 1 setup as `ProseTextView`, so the measured height is the laid-out one.
     func height(forWidth width: CGFloat) -> CGFloat {
       let width = max(width, Self.minWidth)
       if let cached = heights[width] { return cached }
@@ -347,8 +339,8 @@ struct SelectableProse: NSViewRepresentable {
   }
 }
 
-/// The text view behind `SelectableProse`: read-only, transparent, no scroll view of its own
-/// (wheel events go on to the transcript), plain-text copy, and a short context menu.
+/// The text view behind `SelectableProse`: read-only, no scroll view of its own (wheel events go on
+/// to the transcript), plain-text copy, and a short context menu.
 final class ProseTextView: NSTextView {
   var messageText: String?
   var openURL: OpenURLAction?
@@ -387,11 +379,11 @@ final class ProseTextView: NSTextView {
     return view
   }
 
-  /// Replace only from the paragraph where `new` starts to differ. A streamed token then
-  /// re-lays out the last paragraph instead of the whole run; TextKit keeps the lines above.
+  /// Replaces only from the paragraph where `new` starts to differ, so a streamed token re-lays out
+  /// the last paragraph instead of the whole run.
   ///
-  /// `previous` is the string last built for this storage. The comparison is against it, not
-  /// the storage, because layout swaps fallback fonts (emoji, CJK) into the storage.
+  /// `previous` is the string last built for this storage. The storage itself can't be compared:
+  /// layout swaps fallback fonts (emoji, CJK) into it.
   static func update(_ storage: NSTextStorage, from previous: NSAttributedString?, to new: NSAttributedString) {
     let old = storage.string as NSString
     let prefix = (old.commonPrefix(with: new.string, options: .literal) as NSString).length
@@ -411,7 +403,7 @@ final class ProseTextView: NSTextView {
     storage.endEditing()
   }
 
-  /// Swap in rebuilt text, keeping the reader's selection where it still fits.
+  /// Swaps in rebuilt text, keeping the reader's selection where it still fits.
   func show(_ content: NSAttributedString, version: Int) {
     guard version != self.version, let storage = textStorage else { return }
     // Not under a drag that is selecting here: the tracking loop holds its anchor index.
@@ -422,13 +414,12 @@ final class ProseTextView: NSTextView {
     pending = nil
     self.version = version
     let selection = selectedRanges.map(\.rangeValue).filter { $0.length > 0 }
-    // A copy: `storage.string` is the storage's live string and would read as the new text.
+    // A copy: `storage.string` is live and would read as the new text.
     let old = selection.isEmpty ? "" : NSString(string: storage.string)
     Self.update(storage, from: shown, to: content)
     shown = content
     let new = storage.string as NSString
-    // Kept only where the text up to its end is unchanged: a stream that appends keeps it,
-    // but closing `**bold**` or a line becoming a list item shifts what an offset points at.
+    // Only where the text up to its end is unchanged: a closing `**bold**` shifts offsets.
     let kept = selection.compactMap { r -> NSValue? in
       let upTo = NSRange(location: 0, length: NSMaxRange(r))
       guard NSMaxRange(r) <= new.length, new.substring(with: upTo) == old.substring(with: upTo) else { return nil }
@@ -441,8 +432,7 @@ final class ProseTextView: NSTextView {
     NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
   }
 
-  /// Only the keyboard should scroll the transcript to a selection; restoring a selection
-  /// after a rebuild, or a click, must never move what the reader is looking at.
+  /// Only the keyboard may scroll to a selection; restoring one must never move the reader.
   override func scrollRangeToVisible(_ range: NSRange) {
     guard NSApp.currentEvent?.type == .keyDown else { return }
     super.scrollRangeToVisible(range)
@@ -450,14 +440,12 @@ final class ProseTextView: NSTextView {
 
   // MARK: Focus
 
-  /// Where keyboard focus was before a click here (normally the composer). A message is
-  /// for reading: a click that selects nothing gives focus straight back, and typing or
-  /// Escape after selecting returns it, so text still goes into the composer.
+  /// Where keyboard focus was before a click here (normally the composer). A click that selects
+  /// nothing gives focus straight back, and typing or Escape after selecting returns it.
   private weak var returnFocus: NSResponder?
 
-  /// AppKit asks this while the old responder still has focus, then makes this view first
-  /// responder before `mouseDown` runs, so this is where the click's previous focus is seen.
-  /// Remembering it on any other query is harmless: it is only where focus goes back to.
+  /// AppKit asks this while the old responder still has focus, before `mouseDown` runs, so this is
+  /// where the click's previous focus is seen. Remembering it on any other query is harmless.
   override var acceptsFirstResponder: Bool {
     if let previous = window?.firstResponder, previous !== self {
       if let other = previous as? ProseTextView {
@@ -519,7 +507,7 @@ final class ProseTextView: NSTextView {
 
   // MARK: Copy
 
-  /// Plain text only: rich text would paste this theme's colors (light text) into documents.
+  /// Rich text would paste this theme's colors (light text) into documents.
   override var writablePasteboardTypes: [NSPasteboard.PasteboardType] { [.string] }
 
   override func writeSelection(to pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
@@ -543,7 +531,7 @@ final class ProseTextView: NSTextView {
     return out.replacingOccurrences(of: ProseBuilder.lineBreak, with: "\n")
   }
 
-  /// AppKit's own menu (Copy, Look Up, Translate, Share, Services) plus Copy Entire Message.
+  /// AppKit's own menu plus Copy Entire Message.
   override func menu(for event: NSEvent) -> NSMenu? {
     let menu = super.menu(for: event) ?? NSMenu()
     if messageText?.isEmpty == false {

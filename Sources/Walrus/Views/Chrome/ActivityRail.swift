@@ -2,10 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// The rail on the window's right edge: the one place for the open chat's code and git. Every
-/// button has its name under its icon. Panels first (Changes with a changed-file count, outside
-/// Code view, then GitHub, the branch graph), then the branch's pull request and checks, then sync. Push
-/// (Publish on a branch with no upstream) and Pull appear only when they apply.
+/// Right-edge rail for the open chat's code, git, PR, and sync actions.
 struct ActivityRail: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
@@ -107,7 +104,7 @@ struct ActivityRail: View {
         if let u = URL(string: pr.url) { NSWorkspace.shared.open(u) }
       }
       if pr.ci != .none, let cwd = git.cwd {
-        // The roll-up says that something failed; this lists what, fetched on click.
+        // Lists individual check results, fetched on click.
         RailButton(
           "Checks", symbol: "checklist", help: "\(GitHubCIDot.label(pr.ci)) · show checks", active: checksShown,
           tint: checksShown ? nil : GitHubCIDot.color(pr.ci)
@@ -180,7 +177,6 @@ struct ActivityRail: View {
   }
 }
 
-/// Flat: a full-height chrome strip. Glass: a floating inset glass card, like the sidebar.
 struct RailSurface: ViewModifier {
   func body(content: Content) -> some View {
     content
@@ -192,7 +188,6 @@ struct RailSurface: ViewModifier {
   }
 }
 
-/// A rail button: an icon with its name under it, so nothing in the rail has to be guessed.
 struct RailButton: View {
   let title: String
   let symbol: String

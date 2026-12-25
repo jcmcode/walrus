@@ -2,8 +2,6 @@ import Charts
 import SwiftUI
 import WalrusCore
 
-/// Tokens and what they would cost on the API, by day, model, agent and project. The top of
-/// Settings > Usage.
 struct TokenUsageSections: View {
   @Environment(AppModel.self) private var model
   let store: TokenUsageStore
@@ -129,7 +127,6 @@ struct TokenUsageSections: View {
   private static let costNote =
     "What these tokens would cost at API list prices (\(ModelPrice.checked)). Your subscriptions don’t charge this."
 
-  /// What is and isn't in the numbers.
   private func coverage(_ report: TokenUsageReport) -> String {
     var lines = ["Counts every Claude, Codex and Antigravity session on this Mac, including those outside Walrus."]
     if !report.unpriced.isEmpty {
@@ -148,7 +145,6 @@ struct TokenUsageSections: View {
   }
 }
 
-/// The headline numbers.
 private struct TokenUsageSummary: View {
   let report: TokenUsageReport
 
@@ -174,8 +170,7 @@ private struct TokenUsageSummary: View {
   }
 }
 
-/// Cost over time, stacked by agent. The line above it is the legend, and gives one bar's
-/// numbers while the pointer is on it, so nothing covers the chart or moves.
+/// Legend doubles as hover readout so nothing overlays or shifts the chart.
 private struct TokenUsageChart: View {
   let report: TokenUsageReport
   let name: (String) -> String
@@ -260,7 +255,6 @@ private struct TokenUsageChart: View {
   }
 }
 
-/// A row of the breakdown: a name, then right-aligned numbers in fixed columns.
 private struct TokenUsageColumns<Label: View>: View {
   @ViewBuilder let label: Label
   let values: () -> [(String, Color)]

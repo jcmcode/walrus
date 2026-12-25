@@ -14,7 +14,6 @@ import Foundation
 public enum UsageProbe {
   public static let agents = ["claude", "agy", "cursor"]
 
-  /// The CLI that serves an agent's `/usage` screen.
   public static func executable(_ agent: String) -> String {
     agent == "cursor" ? "cursor-agent" : agent
   }
@@ -27,8 +26,8 @@ public enum UsageProbe {
     case noTmux, notInstalled, startFailed, timeout(stage: String)
   }
 
-  /// Blocking (up to `timeout` + a little); call off the main thread.
-  /// `tmuxConfDir` is required (no default) so tests can't write into `Paths.supportDir` by accident.
+  /// Block off-main for roughly timeout at most. Require tmuxConfDir to protect installed config in
+  /// tests.
   public static func run(
     agent: String, timeout: TimeInterval = 25, tmuxConfDir: URL
   ) -> Result<UsageSnapshot, Failure> {
@@ -53,8 +52,7 @@ public enum UsageProbe {
     }
     var env = ["-u", "CLAUDECODE", "-u", "CLAUDE_CODE_ENTRYPOINT"]
     if agent == "cursor" {
-      // The probe folder is Walrus' own, so trusting it is safe; it skips the
-      // workspace-trust screen. An English locale keeps "Resets Dec 8" parseable.
+      // Trust only Walrus's probe directory. Force English for dates like “Resets Dec 8”.
       argv.append("--trust")
       env += ["LC_ALL=en_US.UTF-8"]
     }
@@ -104,8 +102,7 @@ public enum UsageProbe {
         typeTries += 1
         continue
       }
-      // Only press Enter once the CLI itself offers `/usage` as a command, so the
-      // text can never go to a model as a prompt.
+      // Wait for the CLI to offer /usage before Enter so the text never reaches a model.
       if commandSelected(screen) {
         guard tmux(["send-keys", "-t", target, "Enter"]).ok else { break }
         entered = true
@@ -168,8 +165,7 @@ public enum UsageProbe {
     }
   }
 
-  /// Patterns are few and fixed, but the screen parsers ask for them per line on every poll of a
-  /// probe (every 0.4s), so each is compiled once.
+  /// Compile once because every line is checked every 0.4 s.
   private static let regexCache = NSCache<NSString, NSRegularExpression>()
 
   private static func regex(_ pattern: String, options: NSRegularExpression.Options = []) -> NSRegularExpression? {
@@ -333,9 +329,8 @@ public enum UsageProbe {
     return UsageMerge.sorted(out)
   }
 
-  /// Cursor's monthly plan: "Included" is the whole allowance ("month"); "Auto" and
-  /// "API" split it by model pool ("month auto", "month api"). The cycle end is shown
-  /// as a UTC calendar date only, so it resolves to that day's start in UTC.
+  /// Cursor's Included covers the month. Auto and API split that allowance by pool. Resolve
+  /// date-only cycle ends at UTC midnight.
   public static func parseCursor(_ screen: String, now: Date) -> [UsageGauge] {
     let ls = lines(screen)
     guard ls.contains(where: { $0.hasPrefix("Usage •") || $0.hasPrefix("Usage ·") }) else { return [] }

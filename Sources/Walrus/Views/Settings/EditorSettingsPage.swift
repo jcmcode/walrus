@@ -2,12 +2,9 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// The built-in code editor's text and habits, with a few lines set the way it will set them.
-/// (Which app files open in from Walrus is on the General page.)
 struct EditorSettingsPage: View {
   @Environment(AppModel.self) private var model
 
-  /// "12.5 pt", "13 pt".
   static func points(_ size: Double) -> String { "\(size.formatted(.number.precision(.fractionLength(0...1)))) pt" }
 
   var body: some View {
@@ -74,7 +71,6 @@ struct EditorSettingsPage: View {
   }
 }
 
-/// A few lines in the editor's font, size and spacing, with its colors.
 private struct EditorTextSample: View {
   let settings: EditorSettings
   private static let code = ["func widest(_ rows: [String]) -> Int {", "  // The longest row decides.", "  rows.map(\\.count).max() ?? 0", "}"]
@@ -110,7 +106,7 @@ private struct EditorTextSample: View {
 }
 
 extension AppModel {
-  /// A change made in the editor itself rather than in Settings, which saves its own.
+  /// Persists editor changes made outside Settings (which saves via `onChange`).
   func changeEditor(_ change: (inout EditorSettings) -> Void) {
     var next = config.editor
     change(&next)
@@ -119,10 +115,10 @@ extension AppModel {
     saveConfig()
   }
 
-  /// ⌘+ and ⌘- by a point, ⌘0 (nil) back to the default, in every open editor.
+  /// nil resets to the default size (⌘0).
   func zoomEditor(_ step: Double?) { changeEditor { $0.zoom(step) } }
 
-  /// The one editor setting there was before Settings > Editor. Read once.
+  /// One-time migration of the legacy `editorWraps` UserDefaults key.
   func adoptOldEditorWraps() {
     let key = "editorWraps"
     guard !Snapshots.isIsolatedRun, let old = UserDefaults.standard.object(forKey: key) as? Bool else { return }

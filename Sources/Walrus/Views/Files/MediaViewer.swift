@@ -3,8 +3,7 @@ import PDFKit
 import SwiftUI
 import WalrusCore
 
-/// A picture or PDF read off the main thread. `PDFDocument` isn't `Sendable`; the reader makes
-/// it and lets go of it, so only one thread ever has it.
+/// `PDFDocument` isn't `Sendable`; the reader lets go of it, so only one thread ever has it.
 struct MediaRead: @unchecked Sendable {
   enum Content {
     case picture(NSImage)
@@ -37,8 +36,7 @@ struct MediaRead: @unchecked Sendable {
   }
 }
 
-/// The view a picture or PDF is shown in. It belongs to the document, like the code editor's, so
-/// a tab keeps its page, zoom and position.
+/// Belongs to the document, so a tab keeps its page, zoom and position.
 @MainActor
 @Observable
 final class MediaViewer {
@@ -83,7 +81,7 @@ final class MediaViewer {
     })
   }
 
-  /// Copy what the view shows to the toolbar. Only what changed: it runs on every scroll.
+  /// Copies what the view shows to the toolbar. Only what changed: it runs on every scroll.
   private func sync() {
     if let picture {
       if scale != picture.magnification { scale = picture.magnification }
@@ -142,7 +140,7 @@ final class MediaViewer {
 
   func move(into container: NSView) { container.fill(with: view) }
 
-  /// ⌘+, ⌘− and ⌘0, only while the keyboard is in `view`: elsewhere they size the text.
+  /// Only while the keyboard is in `view`: elsewhere ⌘+, ⌘− and ⌘0 size the text.
   fileprivate static func zoom(for event: NSEvent, in view: NSView) -> Zoom? {
     guard event.modifierFlags.intersection([.command, .option, .control]) == .command,
       let holder = view.window?.firstResponder as? NSView, holder.isDescendant(of: view)
@@ -158,8 +156,7 @@ final class MediaViewer {
 
 struct MediaViewerView: NSViewRepresentable {
   let viewer: MediaViewer
-  /// Whether to take the keyboard when shown. Asked again when it is taken: the user can have
-  /// moved on by then. Later requests are the panel's (`MarkdownPanelFocus`).
+  /// Asked again when the keyboard is taken. Later requests are `MarkdownPanelFocus`'s.
   let wantsKeyboard: () -> Bool
 
   func makeNSView(context: Context) -> NSView {
@@ -222,8 +219,7 @@ struct SVGPreview: View {
 
 // MARK: - Picture
 
-/// Shows the whole picture until the user zooms. Pinch, ⌘+ and ⌘−, double-click for full size,
-/// and drag to move around.
+/// Pinch, ⌘+ and ⌘−, double-click for full size, drag to move around.
 final class PictureScrollView: NSScrollView {
   fileprivate let canvas = PictureCanvas()
   private(set) var fits = true
@@ -280,7 +276,7 @@ final class PictureScrollView: NSScrollView {
     refit()
   }
 
-  /// The magnification that shows all of it. Small pictures stay at their own size.
+  /// Small pictures stay at their own size.
   private var fitting: CGFloat {
     guard let size = canvas.image?.size, size.width > 0, size.height > 0 else { return 1 }
     let room = CGSize(width: max(1, frame.width - 2 * Self.margin), height: max(1, frame.height - 2 * Self.margin))
@@ -314,7 +310,6 @@ final class PictureScrollView: NSScrollView {
   }
 }
 
-/// Keeps a picture smaller than the panel in the middle of it.
 private final class CenteringClipView: NSClipView {
   override func constrainBoundsRect(_ proposed: NSRect) -> NSRect {
     var rect = super.constrainBoundsRect(proposed)
@@ -339,14 +334,13 @@ private final class PictureCanvas: NSView {
     image.draw(in: bounds)
   }
 
-  /// Behind the see-through parts, so a dark icon still shows on a dark theme. The squares keep
-  /// their size on screen at any zoom.
+  /// So a dark icon still shows on a dark theme. The squares keep their size at any zoom.
   private func drawChecks(_ dirty: NSRect) {
     guard !dirty.isEmpty else { return }
     let side = 8 / max(0.01, scroller?.magnification ?? 1)
     NSColor(white: 0.62, alpha: 1).setFill()
     dirty.fill()
-    // AppKit can ask for far more than is on screen of a picture zoomed a long way in.
+    // AppKit can ask for far more than is on screen when zoomed a long way in.
     guard dirty.width / side * (dirty.height / side) < 200_000 else { return }
     NSColor(white: 0.54, alpha: 1).setFill()
     var squares: [NSRect] = []
@@ -403,7 +397,7 @@ final class PageView: PDFView {
 
   required init?(coder: NSCoder) { nil }
 
-  /// A PDF written again (an agent rebuilding it) stays on the page being read, at its zoom.
+  /// A PDF written again stays on the page being read, at its zoom.
   func show(_ next: PDFDocument) {
     let fitted = autoScales, scale = scaleFactor
     let place = currentDestination
@@ -443,7 +437,6 @@ private final class PageLinks: NSObject, @preconcurrency PDFViewDelegate {
 
 // MARK: - Toolbar
 
-/// What the file is, and how large it is shown.
 struct MediaControls: View {
   let viewer: MediaViewer
   let width: CGFloat

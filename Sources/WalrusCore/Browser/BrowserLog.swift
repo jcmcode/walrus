@@ -6,8 +6,7 @@ public struct BrowserConsoleEntry: Identifiable, Equatable, Sendable {
   /// `log`, `info`, `warn`, `error`, `debug`, or Walrus's own `navigation` and `dialog`.
   public let level: String
   public let text: String
-  /// Something the page did that the agent didn't ask for and can't otherwise see (a dialog,
-  /// a popup loaded here, an ignored download): the action's reply lists it.
+  /// Surface otherwise invisible events such as dialogs, redirected popups and ignored downloads.
   public var notable = false
 
   public init(id: Int, date: Date, level: String, text: String, notable: Bool = false) {
@@ -21,7 +20,6 @@ public struct BrowserConsoleEntry: Identifiable, Equatable, Sendable {
   public var isError: Bool { level == "error" }
 }
 
-/// What the pane's console list shows.
 public enum BrowserLogFilter: String, CaseIterable, Sendable {
   case all, errors, network
 
@@ -38,10 +36,7 @@ public struct BrowserLogLine: Identifiable, Equatable, Sendable {
   public let isError: Bool
 }
 
-/// What one page logged and requested. The page writes nearly all of it, so it is never more
-/// than the page's word, and a page can write a great deal: the hooks limit how much gets here,
-/// and this decides what is kept. Counts are worked out when it changes, because the status line
-/// asks for them on every redraw.
+/// Treat page reports as untrusted even after hook limits. Cache counts for status redraws.
 public struct BrowserLogBook: Equatable, Sendable {
   public enum Item: Equatable, Sendable {
     case message(BrowserConsoleEntry)
@@ -54,12 +49,10 @@ public struct BrowserLogBook: Equatable, Sendable {
   /// Oldest first, like `requests`; both share one numbering.
   public private(set) var messages: [BrowserConsoleEntry] = []
   public private(set) var requests: [BrowserRequestRecord] = []
-  /// Console errors and failed requests.
   public private(set) var errorCount = 0
   /// What `lines(.all)` lists.
   public private(set) var lineCount = 0
-  /// The page sent more at once than was let through. Kept for each list, until that list is
-  /// cleared or another page opens, so one noisy second isn't held against everything after it.
+  /// Track drops per list until clear or navigation.
   public private(set) var missedMessages = false
   public private(set) var missedRequests = false
 
@@ -143,10 +136,8 @@ public struct BrowserLogBook: Equatable, Sendable {
     lineCount = failed + messages.count
   }
 
-  /// Down to `limit`. Routine entries go first, oldest first, while they fill more than half. After
-  /// that the errors are thinned out where they are thickest: a loop writes hundreds in one
-  /// second, and the lone failure from a minute earlier, which may be the cause, stays. Within a
-  /// second the first ones stay, for the same reason.
+  /// Evict oldest routine entries while they exceed half the limit. Thin errors from the busiest
+  /// seconds first, preserving early failures that may explain a loop.
   static func trim<T>(_ list: inout [T], to limit: Int, date: (T) -> Date, matters: (T) -> Bool) {
     var excess = list.count - limit
     guard excess > 0 else { return }

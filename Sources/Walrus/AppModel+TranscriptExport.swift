@@ -2,16 +2,13 @@ import AppKit
 import UniformTypeIdentifiers
 import WalrusCore
 
-/// Copy / export a thread as Markdown (`TranscriptMarkdown`).
 extension AppModel {
-  /// The rows of an open thread. Nil without a session, or while its host mirror waits for its
-  /// first delivery: read the cached transcript then.
+  /// Nil without a session or before the host's first delivery: read the cached transcript then.
   func liveItems(_ thread: UUID) -> [ChatItem]? {
     existingSession(thread).flatMap { $0.items.isEmpty ? nil : $0.items }
   }
 
-  /// The thread's conversation as Markdown, or nil when it has none yet. No session is started
-  /// for a thread that isn't open.
+  /// Nil when it has none yet. Never starts a session.
   func transcriptMarkdown(for thread: ThreadInfo) async -> String? {
     let live = liveItems(thread.id)
     let store = self.store

@@ -24,9 +24,8 @@ struct CodeToken: Sendable {
   func isWord(_ word: String) -> Bool { kind == .word && text == word }
 }
 
-/// Splits Swift, TypeScript and JavaScript into tokens. Unlike `Syntax`, which colors with
-/// regular expressions, it follows string interpolation, template strings, regex literals and
-/// JSX: one brace taken from the wrong side of a string would shift every scope after it.
+/// Track interpolation, templates, regexes and JSX because one misread brace shifts all later
+/// scopes.
 struct CodeLexer {
   enum Dialect { case swift, script, markup }
 
@@ -300,8 +299,7 @@ struct CodeLexer {
     case 47 where expectsValue:
       return regex()
     case 60 where jsx && !noElements && expectsValue && opensElement():
-      // Generics can look like an element. One that never ends wasn't, and would take the rest
-      // of the file with it.
+      // Reject unterminated elements so generics can't swallow the rest of the file.
       let start = (i, line, fresh, spaced, out.count, heads)
       if !element() {
         noElements = true
@@ -358,7 +356,6 @@ struct CodeLexer {
   private static let constPrefix = Array("const ".utf8)
   private static let extendsPrefix = Array("extends ".utf8)
 
-  /// Reads an element, and says whether it ended.
   private mutating func element() -> Bool {
     depth += 1
     defer { depth -= 1 }
@@ -406,7 +403,6 @@ struct CodeLexer {
     return false
   }
 
-  /// `<Select<Option> value={…}>`
   private mutating func typeArguments() {
     var level = 0
     repeat {

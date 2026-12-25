@@ -1,9 +1,7 @@
 import AppKit
 import WalrusCore
 
-/// User prompts of threads that have no live session, read from their cached
-/// transcripts off the main thread so the composer's history (⌘↑) can offer them
-/// without any disk I/O on a keypress.
+/// Prompts of threads with no live session, read off the main thread so ⌘↑ does no disk I/O.
 @MainActor
 final class PromptRecall {
   struct Prompt: Sendable {
@@ -13,7 +11,6 @@ final class PromptRecall {
 
   /// Newest prompts last, per thread.
   var prompts: [UUID: [Prompt]] = [:]
-  /// When each project's threads were last read.
   var warmed: [UUID: Date] = [:]
 
   /// Threads read per project, most recently updated first.
@@ -31,8 +28,7 @@ final class PromptRecall {
 }
 
 extension AppModel {
-  /// Even removing a file and putting it back is a new tray. The previous check and
-  /// any missing-file notice belonged to the one the user submitted.
+  /// Even the same files make a new tray: a check or missing-file notice belonged to the old one.
   func setComposerAttachments(_ tray: [Attachment]?, for id: UUID) {
     guard draftAttachments[id] != tray else { return }
     if let session = existingSession(id) {
@@ -46,13 +42,11 @@ extension AppModel {
     (draftRestores[thread] ?? 0) &+ composerPeers.revision(thread)
   }
 
-  /// Return commits to this session and the draft the editor showed. A file check may
-  /// finish with a different thread on screen, or with no editor mounted at all.
+  /// A file check may finish with a different thread, or no editor, on screen: name the session.
   func submitComposerDraft(_ text: String, in session: ThreadSession) {
     let id = session.thread.id
     guard existingSession(id) === session, session.acceptsSends, !session.returningEdit else { return }
-    // Nothing goes into a checkout that is missing or on its way out: the composer is
-    // disabled then, and a key path that slips past it stops here.
+    // The composer is disabled for a missing checkout; this stops a key path that slips past.
     guard !worktreeUnavailable(id), !isSwitchingCheckout(session.thread.cwd) else {
       if !Snapshots.isIsolatedRun { NSSound.beep() }
       return
@@ -96,18 +90,16 @@ extension AppModel {
     }
   }
 
-  /// Threads whose prompts another thread's composer may recall: the same project's
-  /// ordinary threads. Helpers (Ramble planners, Status) and subagents are left out,
-  /// because their "user" messages were written by Walrus or by another agent.
+  /// Threads whose prompts another thread's composer may recall: the project's ordinary ones.
+  /// Helpers' and subagents' "user" messages were written by Walrus or another agent.
   private func recallSources(for thread: ThreadInfo) -> [ThreadInfo] {
     threads.filter {
       $0.projectID == thread.projectID && $0.id != thread.id && !$0.isHidden && !$0.isSubagent
     }
   }
 
-  /// The prompts ⌘↑ steps through in `session`'s composer, newest first: its own, then
-  /// recent ones from the project's other threads. Memory only: live sessions' items,
-  /// and whatever `warmPromptRecall` has read.
+  /// The prompts ⌘↑ steps through, newest first: the session's own, then recent ones from the
+  /// project's other threads. Memory only: live sessions and what `warmPromptRecall` has read.
   func recallablePrompts(for session: ThreadSession) -> [String] {
     let own = session.items.filter { $0.kind == .user }.map(\.text)
     var others: [PromptRecall.Prompt] = []
@@ -122,8 +114,7 @@ extension AppModel {
     return PromptHistory.entries(own: own, others: others.prefix(PromptHistory.limit).map(\.text))
   }
 
-  /// Read the recent prompts of the project's threads that aren't loaded, so a later ⌘↑
-  /// can offer them. Called when a composer takes focus; cheap to call often.
+  /// Reads the project's unloaded threads for a later ⌘↑. Cheap to repeat on composer focus.
   func warmPromptRecall(for thread: ThreadInfo) {
     let recall = promptRecall
     if let last = recall.warmed[thread.projectID], Date().timeIntervalSince(last) < PromptRecall.refreshInterval {

@@ -1,14 +1,13 @@
 import SwiftUI
 import WalrusCore
 
-/// What the Files panel's search field looks through.
 enum FileSearchMode: String, CaseIterable {
   case names = "Names"
   case contents = "Contents"
 }
 
-/// A search inside the files of one checkout. As with `FileSearch`, the request travels
-/// with its results so a late answer for another checkout or query is never shown.
+/// A search inside the files of one checkout. As with `FileSearch`, the request travels with its
+/// results so a late answer for another checkout or query is never shown.
 struct ContentSearch: Equatable, Sendable {
   let cwd: String
   let query: String
@@ -28,13 +27,12 @@ struct ContentSearch: Equatable, Sendable {
     }
   }
 
-  /// Typing restarts the search; wait for a pause before starting a process per keystroke.
+  /// Wait for a pause before starting a process per keystroke.
   static let debounce: Duration = .milliseconds(250)
 }
 
 extension View {
-  /// Runs `request` off the main thread. A changed request cancels the task, which stops
-  /// the search process of the previous one.
+  /// Off the main thread. A changed request cancels the task, stopping the previous process.
   func contentSearch(_ request: ContentSearch?, results: Binding<ContentSearch.Results>, live: Bool = true)
     -> some View
   {
@@ -52,7 +50,7 @@ extension View {
   }
 }
 
-/// A narrow column leaves no room for the match beside its path. Keep both lines at a fixed height.
+/// A narrow column has no room for the match beside its path. Keep both lines at a fixed height.
 struct ContentHitRow: View {
   let hit: FileContentSearch.Hit
   let selected: Bool
@@ -98,7 +96,7 @@ struct ContentHitRow: View {
 
 /// The Contents-mode list: hits, then a note when the list isn't everything.
 struct ContentHitList: View {
-  /// Nil while the search for the current query is still running.
+  /// Nil while the current query's search is still running.
   let results: FileContentSearch.Results?
   let isSelected: (FileContentSearch.Hit) -> Bool
   let onSelect: (FileContentSearch.Hit) -> Void

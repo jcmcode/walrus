@@ -1,13 +1,13 @@
 import Foundation
 import ImageIO
 
-/// The editor's viewers read through one descriptor so a FIFO can't block a worker and a
-/// growing file can't exceed the preview budget between the size check and the read.
+/// Reads through one descriptor, so a FIFO can't block a worker and a growing file can't exceed the
+/// budget between the size check and the read.
 package enum FilePreview {
   case text(String)
-  /// `pixels` is the picture's own size, upright: the image may have been scaled down.
+  /// `pixels` is the picture's own size, upright: the image may be scaled down.
   case image(CGImage, pixels: CGSize)
-  /// The file's bytes, not mapped: a PDF rewritten while it is shown would pull a mapping away.
+  /// Not mapped: a PDF rewritten while shown would pull a mapping away.
   case pdf(Data)
   case unavailable(String)
 
@@ -33,8 +33,8 @@ package enum FilePreview {
 
     if asImage {
       guard !Task.isCancelled else { return (.unavailable("Preview cancelled"), size) }
-      // A compressed photo can expand to hundreds of MB. Decode just the first frame
-      // at a bounded size and apply its orientation before handing it to the UI.
+      // A compressed photo can expand to hundreds of MB: decode only the first frame, at a bounded
+      // size, with its orientation applied.
       let options: [CFString: Any] = [
         kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceCreateThumbnailWithTransform: true,
@@ -53,8 +53,7 @@ package enum FilePreview {
     return (.text(text), size)
   }
 
-  /// The size in the file, turned the way `image` came out: whether an orientation is applied
-  /// depends on the format, so the picture itself says.
+  /// Turned the way `image` came out: whether an orientation is applied depends on the format.
   private static func pixels(of source: CGImageSource, shownAs image: CGImage) -> CGSize {
     guard let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
       let width = info[kCGImagePropertyPixelWidth] as? CGFloat, let height = info[kCGImagePropertyPixelHeight] as? CGFloat

@@ -1,7 +1,7 @@
 import Foundation
 
-/// Blocking Git operations. Only commits cross the SSH connection. In particular, the
-/// device's own checkout is never the staging area for an agent's work.
+/// Blocking Git operations. Only commits cross the SSH connection, and the device's own checkout is
+/// never the staging area for an agent's work.
 public enum RemoteGit {
   public struct Worktree: Hashable, Sendable {
     public let copy: RemoteCopy
@@ -56,8 +56,8 @@ public enum RemoteGit {
 
     """
 
-  /// Login banners aren't Git data, and a shell startup file can exit successfully without
-  /// running our script. Require both ends of the reply.
+  /// Login banners aren't Git data, and a startup file can exit successfully without running our
+  /// script: require both ends of the reply.
   private static func run(_ device: RemoteDevice, _ script: String) throws -> String {
     try check(device)
     let mark = UUID().uuidString
@@ -87,9 +87,9 @@ public enum RemoteGit {
     return Shell.run(["git", "-C", repo] + flags + args, cwd: nil, timeout: 300, path: nil, base: env)
   }
 
-  /// Use the pack plumbing so remotes, URL rewrites, push defaults, tracking refs and
-  /// pre-push hooks have no say. Git supplies two arguments (host and command). Ignore
-  /// both: ssh gets exactly the argv the device probe uses, including the wrapped script.
+  /// Pack plumbing, so remotes, URL rewrites, push defaults, tracking refs and pre-push hooks have
+  /// no say. Git's two arguments (host and command) are ignored: ssh gets exactly the argv the
+  /// device probe uses.
   private static func transfer(_ repo: String, _ copy: RemoteCopy, _ device: RemoteDevice,
     _ ref: String, push commit: String? = nil) throws -> String {
     try check(device, copy)
@@ -120,8 +120,8 @@ public enum RemoteGit {
     else { throw RemoteError(message: "Invalid Git branch name.") }
   }
 
-  /// A gitlink or LFS pointer alone would look like a successful checkout but leave files
-  /// missing. Don't let a filter try to download them with the device's credentials.
+  /// A gitlink or LFS pointer alone would look like a successful checkout with files missing. Don't
+  /// let a filter download them with the device's credentials.
   private static func supported(_ repo: String, commit: String) throws {
     let entries = try Git.checked(local(repo, ["ls-tree", "-r", commit])) + "\n"
     if entries.split(separator: "\n").contains(where: { $0.hasPrefix("160000 ") || $0.hasSuffix("\t.gitmodules") }) {
@@ -138,7 +138,7 @@ public enum RemoteGit {
     }
   }
 
-  /// Read the literal value, never a URL expanded through the user's insteadOf rules.
+  /// The literal value, never a URL expanded through the user's insteadOf rules.
   private static func origin(_ repo: String) -> String? {
     guard let raw = Git.output(local(repo, ["config", "--local", "--get", "remote.origin.url"])),
       !raw.hasPrefix("-"), !raw.contains("?"), !raw.contains("#"), !raw.contains("\n") else { return nil }
@@ -205,8 +205,8 @@ public enum RemoteGit {
     }
   }
 
-  /// `skills` has no default: a baseline with Walrus's own skill copies in it would be pushed
-  /// to the device and come back with the work.
+  /// `skills` has no default: a baseline with Walrus's own skill copies would be pushed to the
+  /// device and come back with the work.
   package static func createWorktree(repo: String, copy: RemoteCopy, device: RemoteDevice, branch: String,
     commit: String = "HEAD", changes: WorktreeChangesMode = .none, skills: SkillStore?) -> Result<Worktree, RemoteError> {
     result {
@@ -259,8 +259,8 @@ public enum RemoteGit {
     }
   }
 
-  /// The marker lives in the registration, so replacing the worktree at the same path
-  /// with a user's checkout (even of the same branch) loses the marker.
+  /// Lives in the registration, so replacing the worktree at this path with a user's checkout (even
+  /// of the same branch) loses it.
   private static func receipt(_ wt: Worktree) -> String {
     [wt.copy.id.uuidString, wt.path, wt.branch, wt.baselineSHA].joined(separator: "\n")
   }
@@ -319,8 +319,8 @@ public enum RemoteGit {
     }
   }
 
-  /// Fetch objects first. Check the actual advertised tip, then publish only that commit
-  /// with an expected old value. No FETCH_HEAD, remote tracking ref, index or checkout.
+  /// Fetches objects first, checks the actual advertised tip, then publishes only that commit with
+  /// an expected old value. No FETCH_HEAD, remote tracking ref, index or checkout.
   public static func fetch(branch: String, from device: RemoteDevice, copy: RemoteCopy, into repo: String,
     requiringClean wt: Worktree? = nil) -> Result<String, RemoteError> {
     result {
@@ -336,8 +336,8 @@ public enum RemoteGit {
         Git.resolveCommit(repo, ref: sha) == sha else {
         throw RemoteError(message: "The branch on the device changed or is missing. Inspect it again.")
       }
-      // Check after the network transfer. No local ref moves if the agent made another
-      // commit or left edits (including ones hidden by assume-unchanged or skip-worktree).
+      // After the network transfer: no local ref moves if the agent made another commit or left
+      // edits (including ones hidden by assume-unchanged or skip-worktree).
       if let wt {
         _ = try run(device, """
           \(try openWorktree(wt, device))
@@ -368,12 +368,12 @@ public enum RemoteGit {
     }
   }
 
-  /// An abandoned spawn may drop its branch only while both the checkout and the
-  /// branch are untouched. Ordinary removal always leaves the branch on the device.
+  /// An abandoned spawn may drop its branch only while checkout and branch are untouched. Ordinary
+  /// removal always leaves the branch on the device.
   ///
-  /// `threads` are the ones it goes with. Whether an agent still works in the folder is asked
-  /// there, where it can be known: this Mac may have lost the connection before hearing that
-  /// one ended. Theirs are ended first, and anyone else's keeps the folder.
+  /// Whether an agent still works in the folder is asked there: this Mac may have lost the
+  /// connection before hearing that one ended. Agents of `threads` are ended first; anyone else's
+  /// keeps the folder.
   public static func removeWorktree(_ wt: Worktree, on device: RemoteDevice, endingAgentsOf threads: [UUID] = [])
     -> Result<String?, RemoteError> {
     remove(wt, device, discardUnused: false, endingAgentsOf: threads)

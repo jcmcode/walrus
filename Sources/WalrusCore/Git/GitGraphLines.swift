@@ -1,16 +1,15 @@
 import Foundation
 
-// What the drawing alone doesn't say: which branch a line belongs to, where the line left
-// another one, and which merge brought it back.
+// What the drawing alone doesn't say: which branch a line belongs to, where it forked, and which
+// merge brought it back.
 
-/// Which branches the graph loads.
 public enum GitGraphScope: Equatable, Sendable {
   case all
-  /// One branch beside the main branch, so the graph shows only how those two relate.
+  /// Beside the main branch, so the graph shows only how those two relate.
   case branch(name: String, isRemote: Bool)
 }
 
-/// A branch of the repository, listed whether or not its commits are among the loaded ones.
+/// Listed whether or not its commits are loaded.
 public struct GitBranchEntry: Equatable, Sendable, Identifiable {
   public var id: String { "\(isRemote ? "r:" : "l:")\(name)" }
   public var name: String
@@ -19,7 +18,6 @@ public struct GitBranchEntry: Equatable, Sendable, Identifiable {
   public var isMain: Bool
   public var tipHash: String
   public var date: Date?
-  /// Where the branch is checked out, if anywhere.
   public var worktreePath: String?
 }
 
@@ -27,13 +25,13 @@ public struct GitBranchEntry: Equatable, Sendable, Identifiable {
 public struct GitGraphConnections: Equatable, Sendable {
   /// Nil when no loaded ref or merge message names the line.
   public var branchName: String?
-  /// Commits on the line, among the loaded ones.
+  /// Among the loaded ones.
   public var commitCount: Int
-  /// The commit on another line that this one grew from.
+  /// On another line.
   public var startedFrom: GitGraphNode?
-  /// The merge that took this commit into another line. Nil while it is unmerged.
+  /// Nil while this commit is unmerged.
   public var mergedBy: GitGraphNode?
-  /// Commits made directly on top of this one, on any line.
+  /// On any line.
   public var children: [GitGraphNode]
 }
 
@@ -43,8 +41,8 @@ extension GitGraphData {
   public func connections(of node: GitGraphNode) -> GitGraphConnections {
     let line = nodes.filter { $0.colorIndex == node.colorIndex }
     let hashesAbove = Set(line.filter { $0.row <= node.row }.map(\.commit.hash))
-    // The closest merge above is the one that brought this commit in; later ones of the same
-    // branch only added newer work.
+    // The closest merge above brought this commit in; later ones of the same branch only added
+    // newer work.
     let merge = node.isOnMainSpine ? nil : nodes.last { candidate in
       candidate.row < node.row && candidate.colorIndex != node.colorIndex
         && candidate.commit.parents.dropFirst().contains(where: hashesAbove.contains)
@@ -58,7 +56,7 @@ extension GitGraphData {
       children: nodes.filter { $0.commit.parents.contains(node.commit.hash) })
   }
 
-  /// The edges that make up one line: its own commits, where it forked, and where it merged.
+  /// Its own commits, where it forked, and where it merged.
   public func edges(ofLine line: Int) -> [GitGraphEdge] {
     edges.filter { edge in
       guard edge.isMerge else { return nodes[edge.fromRow].colorIndex == line }
@@ -67,21 +65,21 @@ extension GitGraphData {
     }
   }
 
-  /// The line drawn at a spot of the rail, which on most rows is one passing by without a commit.
+  /// On most rows this is a line passing by without a commit.
   public func line(atRow row: Int, lane: Int) -> Int? {
     guard nodes.indices.contains(row) else { return nil }
     if nodes[row].lane == lane { return nodes[row].colorIndex }
     return edges.first { edge in
       guard !edge.isTruncated, row > edge.fromRow, row < edge.toRow else { return false }
-      // The same rule the drawing follows: a fork stays in its own lane until it reaches the
-      // parent, everything else moves to the parent's lane right away.
+      // As drawn: a fork stays in its own lane until it reaches the parent, everything else moves
+      // to the parent's lane right away.
       let staysInOwnLane = edge.fromLane > edge.toLane && !edge.isMerge
       return (staysInOwnLane ? edge.fromLane : edge.toLane) == lane
     }.map { nodes[$0.isMerge ? $0.toRow : $0.fromRow].colorIndex }
   }
 
-  /// The latest commit of the branch a line belongs to at a given height. A branch on top of
-  /// another shares its line, so below the lower one's tip the answer is that tip, not the top.
+  /// A branch on top of another shares its line, so below the lower one's tip the answer is that
+  /// tip, not the top.
   public func branchTip(ofLine line: Int, atRow row: Int) -> GitGraphNode? {
     let commits = nodes.lazy.filter { $0.colorIndex == line }
     guard let top = commits.first, !top.isOnMainSpine else { return commits.first }
@@ -90,7 +88,7 @@ extension GitGraphData {
     } ?? top
   }
 
-  /// The next commit along the same line: up is newer. Stops at the line's ends.
+  /// Stops at the line's ends.
   public func neighborOnLine(of node: GitGraphNode, newer: Bool) -> GitGraphNode? {
     newer
       ? nodes.last { $0.row < node.row && $0.colorIndex == node.colorIndex }
@@ -99,8 +97,8 @@ extension GitGraphData {
 }
 
 extension GitGraph {
-  /// The branch a merge commit's message says it merged. Messages are free text, so this only
-  /// names a line that no ref names any more, usually because the branch was deleted.
+  /// From a merge commit's message. Messages are free text, so this only names a line no ref names
+  /// any more, usually because the branch was deleted.
   package static func mergedBranchName(subject: String) -> String? {
     for prefix in ["Merge branch '", "Merge remote-tracking branch '"] where subject.hasPrefix(prefix) {
       let name = subject.dropFirst(prefix.count).prefix { $0 != "'" }
@@ -112,8 +110,8 @@ extension GitGraph {
     return name.isEmpty ? nil : name
   }
 
-  /// Name every commit's line. A branch on top of another shares its line, so a commit takes
-  /// the nearest name at or above it rather than the one at the line's top.
+  /// A branch on top of another shares its line, so a commit takes the nearest name at or above it,
+  /// not the one at the line's top.
   static func nameLines(_ nodes: inout [GitGraphNode], mainBranch: String?, rows: [String: Int]) {
     var names: [Int: String] = [:]
     for i in nodes.indices {
@@ -139,9 +137,8 @@ extension GitGraph {
   static let refFormat =
     "%(refname)%09%(objectname)%09%(*objectname)%09%(symref)%09%(committerdate:unix)%09%(worktreepath)"
 
-  /// Every branch in `for-each-ref --format=<refFormat>` output, the ones people look for first:
-  /// checked out, main, then local and remote ones by latest commit. A remote branch at the same
-  /// commit as its local one adds nothing.
+  /// From `for-each-ref --format=<refFormat>`: checked out, main, then local and remote ones by
+  /// latest commit. A remote branch at the same commit as its local one adds nothing.
   package static func parseBranchEntries(
     _ raw: String, currentBranch: String?, mainBranch: String?
   ) -> [GitBranchEntry] {
@@ -175,9 +172,9 @@ extension GitGraph {
       }
   }
 
-  /// The revisions `git log` starts from. Full ref names that exist, so a name that looks like
-  /// an option or was deleted meanwhile can't reach git. Nil when the scoped branch is gone or
-  /// is a hidden remote one.
+  /// Where `git log` starts. Full names of refs that exist, so one that looks like an option or was
+  /// deleted meanwhile can't reach git. Nil when the scoped branch is gone or is a hidden remote
+  /// one.
   package static func logRevisions(
     scope: GitGraphScope, includeRemotes: Bool, hasHead: Bool, mainBranch: String?, refs: Set<String>
   ) -> [String]? {
@@ -191,7 +188,7 @@ extension GitGraph {
     lazy var mainRefs = mainBranch.map(copies) ?? []
     switch scope {
     case .all:
-      // With nothing local yet, hiding the remote branches would leave an empty graph.
+      // With nothing local, hiding the remote branches would leave an empty graph.
       let anyLocal = hasHead || refs.contains { $0.hasPrefix("refs/heads/") }
       if includeRemotes || !anyLocal { return ["--exclude=refs/stash", "--exclude=refs/walrus/*", "--all"] + head }
       // Without its local branch, main's only copy is the remote one, and the graph hangs off it.

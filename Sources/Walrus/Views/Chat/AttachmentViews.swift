@@ -4,8 +4,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WalrusCore
 
-/// Downscaled image thumbnails, decoded off the main thread and cached by path, so a
-/// multi-megabyte screenshot in the tray or transcript doesn't stall typing or scrolling.
+/// Decoded off the main thread and cached by path, so a big screenshot doesn't stall typing.
 @MainActor
 enum Thumbnails {
   private static let cache: NSCache<NSString, NSImage> = {
@@ -38,8 +37,7 @@ enum Thumbnails {
   }
 }
 
-/// An image thumbnail filling its frame (aspect fill), with a neutral placeholder while
-/// it decodes or if the file is gone.
+/// Fills its frame, with a neutral placeholder while decoding or if the file is gone.
 struct AttachmentThumbnail: View {
   let path: String
   let maxPixel: Int
@@ -54,8 +52,7 @@ struct AttachmentThumbnail: View {
         Image(systemName: "photo").font(.system(size: 13)).foregroundStyle(Theme.textFaint)
       }
     }
-    // An aspect-filled wide screenshot would otherwise spill (and take hovers and
-    // clicks) over its neighbours.
+    // An aspect-filled wide screenshot would spill over its neighbours and take their clicks.
     .clipped()
     .contentShape(Rectangle())
     .task(id: path) {
@@ -65,7 +62,6 @@ struct AttachmentThumbnail: View {
   }
 }
 
-/// The composer's attachment tray: image thumbnails and file chips, each removable.
 struct AttachmentTray: View {
   let attachments: [Attachment]
   let onOpenImage: (String) -> Void
@@ -90,8 +86,8 @@ private struct TrayItem: View {
   let onOpenImage: (String) -> Void
   let onRemove: () -> Void
   @State private var hover = false
-  /// Its file is there. One that isn't (a volume not mounted yet) stays in the tray, dimmed
-  /// and marked, and the composer won't send while it is (`DraftStore.probeAvailable`).
+  /// A missing file (a volume not mounted yet) stays in the tray, dimmed and marked, and the
+  /// composer won't send while it is (`DraftStore.probeAvailable`).
   @State private var available = true
 
   static let side: CGFloat = 52
@@ -109,9 +105,8 @@ private struct TrayItem: View {
         }
       }
       .task(id: attachment.path) {
-        // Checked off the main thread (a file on a stalled network mount would otherwise
-        // freeze input and drawing), and again every few seconds only while missing, so it
-        // comes back on its own when the volume does. No answer in time reads as missing.
+        // Off the main thread (a stalled network mount would freeze input), repeated only while
+        // missing. No answer in time reads as missing.
         while !Task.isCancelled {
           let found = await DraftStore.probeAvailable([attachment])
           guard !Task.isCancelled else { return }
@@ -193,7 +188,7 @@ struct MessageAttachments: View {
     let images = attachments.filter { $0.kind == .image }
     let files = attachments.filter { $0.kind == .file }
     VStack(alignment: .trailing, spacing: 6) {
-      // Rows of three so a handful of screenshots wraps instead of overflowing a narrow pane.
+      // Rows of three, so a handful of screenshots wraps in a narrow pane.
       ForEach(Array(stride(from: 0, to: images.count, by: 3)), id: \.self) { start in
         HStack(spacing: 6) {
           ForEach(images[start..<min(start + 3, images.count)]) { a in
@@ -222,7 +217,6 @@ struct MessageAttachments: View {
   }
 }
 
-/// Drop overlay shown over a chat while files or images are dragged onto it.
 struct AttachDropOverlay: View {
   var body: some View {
     RoundedRectangle(cornerRadius: Theme.radiusLarge)
@@ -250,9 +244,8 @@ struct AttachDropOverlay: View {
 enum AttachmentDrop {
   static let types: [UTType] = [.fileURL, .image]
 
-  /// What every provider carries, in drop order. All of them load at once, so one slow item
-  /// (an image still coming from a browser) doesn't hold up the rest. Staging runs off the
-  /// main thread.
+  /// What every provider carries, in drop order. All load at once, so one slow item (an image still
+  /// coming from a browser) doesn't hold up the rest. Staging runs off the main thread.
   @MainActor
   static func load(_ providers: [NSItemProvider]) async -> DroppedContent {
     let loads = providers.map { p in
@@ -267,8 +260,7 @@ enum AttachmentDrop {
     return out
   }
 
-  /// A file URL if the provider has one that resolves to a file or folder, else its best
-  /// image representation (so an image whose URL fails to load still attaches).
+  /// A file URL if it resolves, else the best image representation.
   @MainActor
   private static func payload(_ p: NSItemProvider) async -> AttachmentPayload? {
     if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -284,7 +276,7 @@ enum AttachmentDrop {
     return data.map { .image($0, typeIdentifier: type) }
   }
 
-  /// The best image representation a provider offers: formats agents take as-is first.
+  /// Formats agents take as-is first.
   private static func imageType(of p: NSItemProvider) -> String? {
     let preferred: [UTType] = [.png, .jpeg, .gif, .webP, .heic, .tiff, .image]
     for t in preferred {
@@ -297,19 +289,17 @@ enum AttachmentDrop {
 }
 
 extension View {
-  /// Makes the whole view a drop target that hands files, folders and images to `onAttach`
-  /// (a chat's composer), so a drop doesn't have to land precisely on the text box.
-  /// `composerTargeted` is the composer editor's own drag state (it is an AppKit view and
-  /// takes drags over it before SwiftUI sees them); either one shows the overlay.
+  /// Makes the whole view a drop target that hands files, folders and images to `onAttach`.
+  /// `composerTargeted` is the composer editor's own drag state (an AppKit view, it takes drags
+  /// over it before SwiftUI sees them); either one shows the overlay.
   func attachmentDropZone(
     enabled: Bool = true, composerTargeted: Bool = false, onAttach: @escaping (DroppedContent) -> Void
   ) -> some View {
     modifier(AttachmentDropZone(enabled: enabled, composerTargeted: composerTargeted, onAttach: onAttach))
   }
 
-  /// Lets a file row be dragged into the editor, a chat, a terminal or another app. `url` is
-  /// asked only when a drag starts; nil (a file outside the checkout) carries nothing. `opens`
-  /// is what the editor shows, nil for a folder.
+  /// `url` is asked only when a drag starts; nil (a file outside the checkout) carries nothing.
+  /// `opens` is what the editor shows, nil for a folder.
   func fileDragSource(
     name: String, symbol: String, opens: EditorFileDrag? = nil, url: @escaping () -> URL?
   ) -> some View {
@@ -332,15 +322,14 @@ extension View {
 }
 
 private struct AttachmentDropZone: ViewModifier {
-  /// The workspace pane this chat is in. AppKit gives a drag only to the frontmost drop target
-  /// under the pointer, which over a chat is this one, so a session dragged here to split the
-  /// pane is passed on to the pane (see `PaneDropTarget`).
+  /// AppKit gives a drag only to the frontmost drop target under the pointer, which over a chat is
+  /// this one, so a session dragged here is passed on to the workspace pane (see `PaneDropTarget`).
   @Environment(\.paneDropTarget) private var pane
   let enabled: Bool
   let composerTargeted: Bool
   let onAttach: (DroppedContent) -> Void
   @State private var targeted = false
-  /// This zone's origin in the pane, to turn a drop location into the pane's.
+  /// This zone's origin in the pane, to convert drop locations.
   @State private var origin: CGPoint = .zero
 
   private var showing: Bool { enabled && (targeted || composerTargeted) }
@@ -369,10 +358,8 @@ private struct AttachmentDropZone: ViewModifier {
       }
   }
 
-  /// A delegate rather than the closure form so a disabled (archived, handed-off)
-  /// thread refuses the drag up front instead of showing a copy cursor and then failing.
-  /// A session drag goes to the pane whatever the thread's state, so a split still works
-  /// beside an archived chat.
+  /// A delegate, so a disabled thread refuses the drag up front instead of showing a copy cursor
+  /// and failing. A session drag goes to the pane whatever the thread's state.
   struct Delegate: DropDelegate {
     let enabled: Bool
     @Binding var targeted: Bool
@@ -380,7 +367,6 @@ private struct AttachmentDropZone: ViewModifier {
     let origin: CGPoint
     let perform: ([NSItemProvider]) -> Void
 
-    /// The pane, when the drag is a session rather than files or images.
     private func session(_ info: DropInfo) -> PaneDropTarget? {
       info.hasItemsConforming(to: [.walrusSession]) ? pane : nil
     }

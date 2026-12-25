@@ -1,6 +1,5 @@
 import Foundation
 
-/// A contextual git command suggestion paired with a plain-English explanation.
 public struct GitCommandSuggestion: Equatable, Sendable, Identifiable {
   public enum Category: String, Equatable, Sendable, CaseIterable {
     case inspect = "Diff & Log"
@@ -30,10 +29,9 @@ public struct GitCommandSuggestion: Equatable, Sendable, Identifiable {
   }
 }
 
-/// Generates plain-English explanations and safe git commands tailored to a selected
-/// commit node and the repository's current state.
+/// Plain-English explanations and safe git commands for a selected commit and the repository's
+/// state.
 public enum GitGraphCommands {
-  /// Contextual command suggestions for the selected node.
   public static func suggestions(
     for node: GitGraphNode,
     in graph: GitGraphData,
@@ -50,7 +48,6 @@ public enum GitGraphCommands {
     let anyLocal = commit.refs.first(where: { $0.kind == .local })?.name
     let remoteOnly = commit.refs.first(where: { $0.kind == .remote })?.name
 
-    // Local branch names known in the graph (preserves slash names like `feat/login`).
     let localBranchNames = Set(graph.branches.filter { !$0.isRemote }.map(\.name))
     let remoteBranchNames = Set(graph.branches.filter(\.isRemote).map(\.name))
     let hasLocalMain = localBranchNames.contains(main)
@@ -166,18 +163,18 @@ public enum GitGraphCommands {
     return out
   }
 
-  /// Ensure commit hashes inserted into commands are safe tokens.
+  /// Hashes inserted into commands must be safe tokens.
   private static func safeCommitRef(_ hash: String) -> String {
     GitGraph.isValidHash(hash) ? hash : shellQuote(hash)
   }
 
-  /// Protect option-like ref names (e.g. `-weird`) with `-- ` while keeping normal commands clean.
+  /// Option-like names (`-weird`) get `-- `; normal commands stay clean.
   package static func refArg(_ name: String) -> String {
     let quoted = shellQuote(name)
     return name.hasPrefix("-") ? "-- \(quoted)" : quoted
   }
 
-  /// Quote a ref name only when it contains whitespace or shell metacharacters.
+  /// Only when it contains whitespace or shell metacharacters.
   package static func shellQuote(_ value: String) -> String {
     let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "/._-@+"))
     if !value.isEmpty && value.unicodeScalars.allSatisfy({ safe.contains($0) }) {
@@ -187,35 +184,33 @@ public enum GitGraphCommands {
   }
 }
 
-/// Something the graph offers to do with a branch or a commit. Every change goes to the
-/// review sheet first, so a title ending in "…" never runs anything by itself.
+/// Something the graph offers to do with a branch or commit. Every change goes to the review sheet
+/// first, so a title ending in "…" never runs anything by itself.
 package struct GitGraphAction: Equatable, Sendable, Identifiable {
   package enum Kind: Equatable, Sendable {
     case review(GitOperation)
-    /// The branch is open in another folder: show that one instead of switching this one.
+    /// The branch is open in another folder: show that one instead.
     case goTo(path: String)
-    /// A linked folder. Whoever handles this knows whether a chat owns it.
+    /// Whoever handles this knows whether a chat owns the folder.
     case removeWorktree(path: String)
   }
   package var title: String
   package var symbol: String
   package var kind: Kind
-  /// The one most people want here.
   package var primary = false
   package var id: String { title }
 }
 
 package enum GitGraphActions {
-  /// What can be done with a branch while looking at `graph`'s folder. `branch` is the name as
-  /// the graph shows it (`origin/x` for a remote one). Merges and rebases already known to have
-  /// nothing to do are left out.
+  /// What can be done with a branch from `graph`'s folder. `branch` is the name as shown
+  /// (`origin/x` for a remote one). Merges and rebases known to have nothing to do are left out.
   package static func branch(
     _ branch: GitBranchSummary, in graph: GitGraphData, worktrees: [GitWorktree]
   ) -> [GitGraphAction] {
     allowed(all(branch, in: graph, worktrees: worktrees), in: graph)
   }
 
-  /// Without what would take a chat's own folder off its branch, which is always refused.
+  /// Drops what would take a chat's own folder off its branch, which is always refused.
   private static func allowed(_ actions: [GitGraphAction], in graph: GitGraphData) -> [GitGraphAction] {
     guard graph.keepsBranch else { return actions }
     return actions.filter {
@@ -236,7 +231,7 @@ package enum GitGraphActions {
 
     if branch.isRemote {
       let local = GitGraph.stripRemotePrefix(name)
-      // With a local branch of that name there is nothing to create: it is offered on its own.
+      // A local branch of that name is offered on its own.
       if !graph.branches.contains(where: { !$0.isRemote && $0.name == local }),
         !graph.allBranches.contains(where: { !$0.isRemote && $0.name == local })
       {
@@ -259,8 +254,8 @@ package enum GitGraphActions {
 
     if isMain {
       if let here, !isHere {
-        // This folder's branch is the one that changes, so its own counts decide.
-        // Narrowed to another branch, the graph doesn't have them, so it can't say.
+        // This folder's branch is the one that changes, so its counts decide. A graph narrowed to
+        // another branch doesn't have them.
         let mine = graph.branches.first { !$0.isRemote && $0.name == here }
         if let mine, mine.behindMain != 0 {
           out.append(GitGraphAction(
@@ -294,8 +289,8 @@ package enum GitGraphActions {
     return out
   }
 
-  /// Fills in how far each branch is from main when the loaded commits are too few to count it.
-  /// Reads git, so call it off the main thread. A git older than 2.41 leaves the counts out.
+  /// How far each branch is from main when too few commits are loaded to count it. Reads git: call
+  /// it off the main thread. A git older than 2.41 leaves the counts out.
   package static func countingBranches(_ graph: GitGraphData, cwd: String) -> GitGraphData {
     guard graph.wasTruncated, let main = graph.mainBranch else { return graph }
     let ref = localMain(graph) != nil || !main.contains("/") ? "refs/heads/" + main : "refs/remotes/" + main
@@ -331,7 +326,7 @@ package enum GitGraphActions {
     return allowed(out, in: graph)
   }
 
-  /// Merging and rebasing need a branch that can move; a main branch only on the remote can't.
+  /// A main branch only on the remote can't move.
   private static func localMain(_ graph: GitGraphData) -> String? {
     graph.mainBranch.flatMap { main in
       graph.branches.contains { !$0.isRemote && $0.name == main } ? main : nil
@@ -357,8 +352,8 @@ package enum GitGraphActions {
            .rebase(branch, onto: .init(target)))
   }
 
-  /// A branch that isn't open anywhere can go in its own folder as it is. Git allows a branch in
-  /// one folder only, so from any other the worktree starts a new one.
+  /// Git allows a branch in one folder only: one that is open somewhere starts a new branch
+  /// instead.
   private static func new(from branch: GitBranchSummary, worktrees: [GitWorktree]) -> [GitGraphAction] {
     let free = !branch.isRemote && !worktrees.contains { $0.branch == branch.name }
     return [
@@ -368,7 +363,7 @@ package enum GitGraphActions {
     ]
   }
 
-  /// Menus and buttons are one line. Both ends of a branch name matter, so the middle goes.
+  /// Both ends of a branch name matter, so the middle goes.
   private static func short(_ name: String) -> String {
     guard name.count > 30 else { return name }
     return name.prefix(15) + "…" + name.suffix(14)

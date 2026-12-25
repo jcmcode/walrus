@@ -1,23 +1,13 @@
 import CoreGraphics
 import Foundation
 
-/// Where a pane or sidebar row dragged over a workspace pane would land.
-///
-/// The pane is split like a picture frame: the outer `edgeFraction` of each side splits toward
-/// that side, and the middle opens or swaps. In a corner, where two bands overlap, the pane's
-/// longer dimension is split (the bottom-right corner of a tall column gives its bottom half,
-/// a square quarter of a side-by-side workspace); a roughly square pane goes to the side the
-/// pointer is proportionally closer to. The bands scale with the pane, so
-/// "drag to the right half" splits right whatever the pane's size, and the very edge of the
-/// workspace splits too (people push the pointer all the way to the side they want). Dropping
-/// on a pane's own header strip means "here" rather than "split above".
+/// Scale edge bands with the pane and include the workspace boundary. Center and header drops open
+/// or swap.
 public enum PaneDropZone: Equatable, Sendable {
   /// Open the dragged thread in this pane, or swap with it if it's already shown.
   case center
-  /// Split this pane and put the dragged thread on `edge`.
   case edge(PaneEdge)
-  /// Put the dragged thread along a whole side of the workspace (a full-height column, a
-  /// full-width row), for a drop in the outermost strip of a pane on that side.
+  /// An outer strip drop docks a full workspace row or column.
   case outer(PaneEdge)
 
   /// Share of a pane's width or height, from each side, that splits toward that side.
@@ -25,8 +15,7 @@ public enum PaneDropZone: Equatable, Sendable {
   /// How much longer one dimension must be for a corner to always split it (see `zone`).
   public static let cornerBias: CGFloat = 1.15
 
-  /// The zone under `point` (in the pane's own coordinates), or nil for a pane with no area.
-  /// - Parameter header: height of the pane's title strip; a drop on it opens/swaps, never splits.
+  /// Use pane coordinates. The title strip opens or swaps even inside the top band.
   public static func zone(at point: CGPoint, in size: CGSize, header: CGFloat = 0) -> PaneDropZone? {
     guard size.width > 0, size.height > 0 else { return nil }
     if header > 0, point.y < header { return .center }
@@ -42,9 +31,8 @@ public enum PaneDropZone: Equatable, Sendable {
     case (true, false): return .edge(side.0)
     case (false, true): return .edge(end.0)
     case (true, true):
-      // A corner, inside both bands. Split the pane's longer dimension, so the corner of a
-      // tall column gives a square quarter rather than a sliver of a third column (and a wide
-      // pane's corner a column). A roughly square pane goes to the proportionally closer side.
+      // Split the longer dimension to avoid slivers. Near-square corners favor the proportionally
+      // nearer edge.
       if height > size.width * cornerBias { return .edge(end.0) }
       if size.width > height * cornerBias { return .edge(side.0) }
       return .edge(side.1 <= end.1 ? side.0 : end.0)
@@ -57,22 +45,18 @@ public enum PaneDropZone: Equatable, Sendable {
     return false
   }
 
-  /// How close to the workspace's own side a drop docks along that whole side: the outer part
-  /// of a pane's side band, deep enough to hit on purpose, thin enough to leave the pane split.
+  /// Reserve a hittable outer strip while leaving room for pane splits.
   public static let outerBand: CGFloat = 28
 
-  /// The zone under `point` in a pane at `frame` of a workspace of `workspace` size holding
-  /// `panes` panes. Like `zone(at:in:header:)`, except that the outermost `outerBand` of a side
-  /// that lies on the workspace's own side docks along all of it (`outer`). With one pane the
-  /// two would be the same split, so there's no outer zone. The header strip still opens here.
+  /// Only shared workspace edges allow outer docking. A single pane would split identically. Headers
+  /// still open in place.
   public static func zone(
     at point: CGPoint, in size: CGSize, header: CGFloat = 0, frame: CGRect, workspace: CGSize, panes: Int
   ) -> PaneDropZone? {
     guard let inner = zone(at: point, in: size, header: header) else { return nil }
     guard panes > 1, case .edge = inner else { return inner }
     let slack: CGFloat = 1
-    // Distance to each of the pane's sides that is also the workspace's (the top one measured
-    // from below the header, which opens here).
+    // Measure the top edge below the header.
     var sides: [(PaneEdge, CGFloat)] = []
     if frame.minX <= slack { sides.append((.leading, point.x)) }
     if frame.maxX >= workspace.width - slack { sides.append((.trailing, size.width - point.x)) }
@@ -90,8 +74,7 @@ public enum PaneDropZone: Equatable, Sendable {
     return .outer(nearest.0)
   }
 
-  /// The part of the pane the drop would occupy: all of it, or the half it splits off.
-  /// For `outer`, `size` is the workspace's and `share` the part the docked pane takes.
+  /// Outer previews use workspace size and the docked pane's share.
   public func highlight(in size: CGSize, share: CGFloat = 0.5) -> CGRect {
     let rect = CGRect(origin: .zero, size: size)
     switch self {
@@ -107,8 +90,7 @@ public enum PaneDropZone: Equatable, Sendable {
     }
   }
 
-  /// The label shown in the drop preview, so the outcome is clear before release.
-  /// `moving` is true when the dragged thread is already a pane in this workspace.
+  /// moving means the thread already occupies a pane in this workspace.
   public func title(moving: Bool) -> String {
     switch self {
     case .center: return moving ? "Swap Panes" : "Open Here"
@@ -128,9 +110,7 @@ public enum PaneDropZone: Equatable, Sendable {
     }
   }
 
-  /// The label for a center drop from the sidebar onto a chat or one of its companions: the
-  /// incoming thread takes the whole group's place (like opening it from the sidebar), so the
-  /// preview names what goes away. `terminals` and `others` count the chat's visible companions.
+  /// A sidebar center drop replaces the whole chat group. Count visible companions in the preview.
   public static func replaceTitle(chat: String, terminals: Int = 0, others: Int = 0) -> String {
     let name = chat.count > 40 ? String(chat.prefix(39)) + "…" : chat
     let title = "Replace ‘\(name)’"
@@ -142,7 +122,6 @@ public enum PaneDropZone: Equatable, Sendable {
     }
   }
 
-  /// SF Symbol for the preview label.
   public func symbol(moving: Bool) -> String {
     switch self {
     case .center: return moving ? "arrow.left.arrow.right" : "rectangle.inset.filled"

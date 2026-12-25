@@ -2,8 +2,7 @@ import SwiftUI
 import WalrusCore
 
 extension AppModel {
-  /// Switch theme: store the id (which re-applies the theme live) and reset the accent to the
-  /// theme's own, so every theme opens with its intended look. Users can re-tint afterwards.
+  /// Resets the accent to the theme's default so each theme opens with its intended look.
   func selectTheme(_ id: String) {
     var cfg = config
     cfg.appearance = id
@@ -21,9 +20,6 @@ extension AppModel {
   }
 }
 
-/// Appearance › Theme: Match System, then every theme, as live preview cards. Each is a
-/// miniature of the app drawn entirely from that theme's own palette; its tagline is in the
-/// tooltip, and the page shows the selected one's under the grid.
 struct ThemePicker: View {
   @Environment(AppModel.self) private var model
 
@@ -48,7 +44,6 @@ struct ThemePicker: View {
 
 // MARK: - Cards
 
-/// Shared selection chrome: the preview's shape, a ring in the accent plus a check badge.
 private struct SelectionChrome: ViewModifier {
   let selected: Bool
   let hovering: Bool
@@ -87,7 +82,7 @@ private struct SelectionChrome: ViewModifier {
 private struct ThemeCard: View {
   let palette: ThemePalette
   let selected: Bool
-  /// The live accent when this card is the active theme, so the preview reflects a custom tint.
+  /// Live accent for the active theme so the card reflects custom tints.
   let accent: Color?
   let action: () -> Void
   @State private var hovering = false
@@ -125,7 +120,6 @@ private struct ThemeCardName: View {
   }
 }
 
-/// Tiny glyphs for a theme's traits (light/dark, glass), in secondary tint.
 private struct ThemeBadges: View {
   let palette: ThemePalette
   var body: some View {
@@ -141,8 +135,6 @@ private struct ThemeBadges: View {
   }
 }
 
-/// "Match System": a card whose preview is split diagonally between the dark and light
-/// themes it alternates between.
 private struct SystemThemeCard: View {
   let selected: Bool
   let accent: Color?
@@ -178,7 +170,6 @@ private struct SystemThemeCard: View {
 }
 
 extension View {
-  /// Plain button chrome with the cards' hover and selection animations, read as one button.
   fileprivate func themeCardButton(hovering: Binding<Bool>, selected: Bool) -> some View {
     buttonStyle(.plain)
       .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering.wrappedValue = h } }
@@ -188,7 +179,6 @@ extension View {
   }
 }
 
-/// The lower-right triangle of a rect, used to split the Match System preview.
 private struct DiagonalHalf: Shape {
   func path(in r: CGRect) -> Path {
     var p = Path()
@@ -236,9 +226,6 @@ struct ThemePreviewDesktop: View {
   }
 }
 
-/// A miniature Walrus window painted from one palette: title bar with traffic lights, sidebar
-/// with a selected thread, a chat with a user bubble, an agent reply with a code block, and a
-/// composer. Everything scales with the card, and respects the theme's radius, glow and glass.
 struct ThemeMock: View {
   let palette: ThemePalette
   let accent: Color
@@ -266,7 +253,6 @@ struct ThemeMock: View {
         palette.bg.opacity(palette.windowOpacity)
 
         VStack(spacing: 0) {
-          // Title bar
           HStack(spacing: 2.4 * u) {
             ForEach([palette.red, palette.amber, palette.green], id: \.self) { c in
               Circle().fill(c.opacity(0.9)).frame(width: 3.2 * u, height: 3.2 * u)
@@ -309,7 +295,6 @@ struct ThemeMock: View {
             SidebarArtwork(motif: motif, palette: palette, accent: accent)
           }
         }
-      // Usage gauge
       VStack(alignment: .leading, spacing: 1.4 * u) {
         line(12, palette.textFaint, u, height: 1.6)
         ZStack(alignment: .leading) {
@@ -359,7 +344,6 @@ struct ThemeMock: View {
 
   private func chat(u: CGFloat, r: CGFloat) -> some View {
     VStack(alignment: .leading, spacing: 3.6 * u) {
-      // User bubble
       HStack {
         Spacer(minLength: 0)
         VStack(alignment: .trailing, spacing: 1.6 * u) {
@@ -374,7 +358,6 @@ struct ThemeMock: View {
           } else { surface(.message, u) }
         }
       }
-      // Agent reply
       VStack(alignment: .leading, spacing: 1.8 * u) {
         HStack(spacing: 1.8 * u) {
           Circle().fill(accent).frame(width: 2.8 * u, height: 2.8 * u).themeMockGlow(palette, accent, u)
@@ -382,7 +365,6 @@ struct ThemeMock: View {
         }
         line(70, palette.text, u)
         line(56, palette.textDim, u)
-        // Code block
         VStack(alignment: .leading, spacing: 1.5 * u) {
           HStack(spacing: 1.6 * u) {
             line(8, palette.purple, u, height: 1.8)
@@ -400,7 +382,6 @@ struct ThemeMock: View {
         .background(RoundedRectangle(cornerRadius: r, style: .continuous).fill(palette.raised))
         .overlay(RoundedRectangle(cornerRadius: r, style: .continuous).stroke(palette.border, lineWidth: max(0.5, 0.5 * u)))
         .padding(.top, 0.6 * u)
-        // Tool call rows: one done, one still running in the accent.
         HStack(spacing: 1.8 * u) {
           Circle().fill(palette.green).frame(width: 2.4 * u, height: 2.4 * u)
           line(10, palette.textMuted, u, height: 1.8)
@@ -415,7 +396,6 @@ struct ThemeMock: View {
         }
       }
       Spacer(minLength: 0)
-      // Composer
       VStack(alignment: .leading, spacing: u) {
         if finish == .racing {
           HStack(spacing: u) {
@@ -451,8 +431,7 @@ extension View {
   }
 }
 
-/// Material and tint belong to the selected theme. The accent remains a separate control
-/// so a tinted workspace can keep its familiar action and focus colors.
+/// Material and tint are per-theme, kept separate from the accent.
 struct ThemeSurfaceControls: View {
   let themeID: String
   @Environment(AppModel.self) private var model

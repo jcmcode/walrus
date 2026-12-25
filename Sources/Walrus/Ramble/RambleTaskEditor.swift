@@ -23,8 +23,7 @@ extension AgentOptionPicker where Title == Text {
   }
 }
 
-/// Edit a proposed task before approving it. Saving marks it user-edited so the planner
-/// keeps the changes when it revises the plan.
+/// Saving marks the task user-edited, so the planner keeps the changes when it revises.
 struct RambleTaskEditor: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -119,8 +118,7 @@ struct RambleTaskEditor: View {
     .onAppear { model.refreshStatusOffers() }
   }
 
-  /// Offered models plus whatever is set now (it may be a name the agent hasn't advertised yet).
-  /// Shared with Settings › Ramble's planner pickers.
+  /// Offered models plus the current one, which the agent may not have advertised yet.
   static func modelChoices(_ offer: AgentOffer?, current: String?) -> [String] {
     var list = offer?.models.map(\.id) ?? []
     if let current, !list.contains(current) { list.insert(current, at: 0) }

@@ -1,7 +1,6 @@
 import Foundation
 
-/// JSON-RPC id. Agents may use ints or strings (agy sends `"id":"1"`); replies
-/// must echo the same type.
+/// Ints or strings (agy sends `"id":"1"`); replies must echo the same type.
 public enum RPCID: Hashable, Sendable, CustomStringConvertible {
   case int(Int)
   case string(String)
@@ -67,9 +66,8 @@ public struct RPCError: Error, Hashable, Sendable, CustomStringConvertible {
   static func failed(_ message: String) -> RPCError { RPCError(code: internalError, message: message) }
 }
 
-/// The text an agent (or the user) should read for `error`. For a Swift error that isn't a
-/// `LocalizedError`, `localizedDescription` is only "The operation couldn't be completed.
-/// (… error 1.)", which hides an `RPCError`'s message or why the bridge failed.
+/// For a Swift error that isn't a `LocalizedError`, `localizedDescription` is only "The operation
+/// couldn't be completed. (… error 1.)", which hides an `RPCError`'s message.
 package func errorText(_ error: Error) -> String {
   if let e = error as? LocalizedError, let text = e.errorDescription { return text }
   switch error {
@@ -82,7 +80,6 @@ package func errorText(_ error: Error) -> String {
   }
 }
 
-/// One decoded JSON-RPC 2.0 message.
 public enum RPCMessage: Hashable, Sendable {
   case request(id: RPCID, method: String, params: JSON)
   case notification(method: String, params: JSON)
@@ -123,7 +120,6 @@ public enum RPCMessage: Hashable, Sendable {
     }
   }
 
-  /// Wire form: compact JSON + "\n".
   public var line: Data {
     var d = json.data()
     d.append(0x0A)
@@ -131,14 +127,13 @@ public enum RPCMessage: Hashable, Sendable {
   }
 }
 
-/// Splits a byte stream into newline-delimited frames.
 public struct LineBuffer: Sendable {
   private var buf = Data()
   public init() {}
 
   public mutating func feed(_ data: Data) -> [Data] {
     var lines: [Data] = []
-    // Search only the new bytes. A large frame can span hundreds of pipe reads.
+    // Only the new bytes: a large frame can span hundreds of pipe reads.
     var start = data.startIndex
     while let nl = data[start...].firstIndex(of: 0x0A) {
       let part = data[start..<nl]
@@ -161,20 +156,19 @@ public struct LineBuffer: Sendable {
   /// Bytes held for a line that hasn't ended yet.
   public var pendingCount: Int { buf.count }
 
-  /// Whatever is left after EOF (an unterminated final line).
+  /// An unterminated final line, after EOF.
   public mutating func flush() -> Data? {
     defer { buf = Data() }
     return buf.isEmpty ? nil : buf
   }
 }
 
-/// Fixed-size buffer of the most recent stderr lines.
 public struct RingBuffer<Element>: Sendable where Element: Sendable {
   public let capacity: Int
   private var storage: [Element] = []
   private var oldest = 0
 
-  /// Only diagnostics need the elements in order. Appending stderr is the hot path.
+  /// Ordering is only for diagnostics. Appending stderr is the hot path.
   public var elements: [Element] {
     guard oldest != 0 else { return storage }
     return Array(storage[oldest...] + storage[..<oldest])
@@ -193,8 +187,7 @@ public struct RingBuffer<Element>: Sendable where Element: Sendable {
   }
 }
 
-/// An answer that arrives once, for one waiter. The first `resolve` wins, and one that comes
-/// before the waiter does is kept for it.
+/// An answer that arrives once, for one waiter. The first `resolve` wins, even before the waiter.
 final class OneShot<Value: Sendable>: @unchecked Sendable {
   private let lock = NSLock()
   private var answer: Value?

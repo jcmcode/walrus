@@ -1,11 +1,9 @@
 import SwiftUI
 import WalrusCore
 
-/// The history before and after an operation. Both pictures sit on the same baseline, so the
-/// commits they share line up and what is new rises above them.
+/// Before/after mini-graphs bottom-aligned so shared commits line up.
 struct GitOperationPictures: View {
   let plan: GitOperationPlan
-  /// One above the other, where side by side would leave no room for the commit messages.
   let stacked: Bool
 
   var body: some View {
@@ -19,20 +17,19 @@ struct GitOperationPictures: View {
   }
 }
 
-/// One of the two pictures, with everything about it worked out: colors, marks and words.
 struct GitPicture: Identifiable {
   let title: String
   var graph: GitGraphData
   let plan: GitOperationPlan
   let isAfter: Bool
-  /// The lane color of each branch by name, the same in both pictures.
+  /// Stable lane color index per branch across both pictures.
   let colors: [String: Int]
   var id: String { title }
 
   static func pair(_ plan: GitOperationPlan) -> [GitPicture] {
     guard let before = plan.before, !before.nodes.isEmpty else { return [] }
     let colors = branchColors([before, plan.after].compactMap { $0 }, first: plan.operation.branchNames)
-    // The same picture twice explains nothing (opening a branch in a folder moves no branch).
+    // Skip duplicate picture when the graph is unchanged.
     guard let after = plan.after, !after.nodes.isEmpty, after != before else {
       return [GitPicture(title: "Now", graph: before, plan: plan, isAfter: false, colors: colors)]
     }
@@ -44,10 +41,8 @@ struct GitPicture: Identifiable {
     ]
   }
 
-  /// Lanes are colored in the order they appear, which an operation changes. A branch keeps the
-  /// color it has in the first picture, and one with no lane of its own gets a free color, so its
-  /// label isn't mistaken for main's. The branches the operation is about choose before others
-  /// at the same commit, and a remote branch shares its local one's.
+  /// Assigns stable lane colors across before/after: target branches claim colors first,
+  /// remote branches share their local color, and branches without a lane get a free non-main color.
   private static func branchColors(_ graphs: [GitGraphData], first: Set<String>) -> [String: Int] {
     var colors: [String: Int] = [:]
     for graph in graphs {
@@ -73,7 +68,7 @@ struct GitPicture: Identifiable {
     for node in after.nodes where map[node.colorIndex] == nil {
       if let color = known[node.commit.hash], color != 0 { map[node.colorIndex] = color }
     }
-    // A lane of nothing but copies is told by the label on it.
+    // Fallback for lanes made only of copied commits.
     for branch in after.branches where map[branch.colorIndex] == nil { map[branch.colorIndex] = colors[branch.name] }
     var graph = after
     for i in graph.nodes.indices { graph.nodes[i].colorIndex = map[graph.nodes[i].colorIndex] ?? graph.nodes[i].colorIndex }
@@ -83,7 +78,7 @@ struct GitPicture: Identifiable {
 
   func mark(_ node: GitGraphNode) -> GitOperationPlan.Mark? {
     let mark = plan.marks[node.commit.hash]
-    // Before the rebase the commits it replaces are ordinary ones.
+    // Replaced commits look normal in the "Before" picture.
     return mark == .replaced && !isAfter ? nil : mark
   }
 
@@ -115,7 +110,7 @@ struct GitPicture: Identifiable {
     }
   }
 
-  /// Names in the order they matter: those that moved, then the one checked out, then the rest.
+  /// Orders refs: moved, current/HEAD, local, remote.
   func labels(_ node: GitGraphNode) -> [GitRef] {
     node.commit.refs.filter { $0.kind != .tag }.enumerated().sorted { a, b in
       (rank(a.element), a.offset) < (rank(b.element), b.offset)
@@ -126,14 +121,13 @@ struct GitPicture: Identifiable {
     moved(ref) ? 0 : ref.isCurrent || ref.kind == .head ? 1 : ref.kind == .local ? 2 : 3
   }
 
-  /// The label the operation creates, which has nowhere to move from.
+  /// True for a branch newly created by this operation.
   func created(_ ref: GitRef) -> Bool {
     moved(ref) && plan.before?.branches.contains { $0.name == ref.name && !$0.isRemote } == false
   }
 
   func moved(_ ref: GitRef) -> Bool { isAfter && ref.kind == .local && plan.movedBranches.contains(ref.name) }
 
-  /// A row read aloud: "Merge fix-login into main, new commit, main moves here".
   func spoken(_ node: GitGraphNode) -> String {
     var parts = [node.commit.subject]
     switch mark(node) {
@@ -157,7 +151,7 @@ struct GitPicture: Identifiable {
 
 private struct GitPictureView: View {
   let picture: GitPicture
-  /// Rows of the taller picture; a shorter one leaves the difference empty at the top.
+  /// Max row count of the pair; shorter picture pads the top to align baselines.
   let rows: Int
   let hidden: Int
 
@@ -224,7 +218,7 @@ private struct GitPictureRow: View {
     .accessibilityLabel(picture.spoken(node))
   }
 
-  /// As many names as leave the message most of the row; the rest are counted.
+  /// Fits as many ref badges as leave room for the commit subject.
   private static func fitting(_ labels: [GitRef]) -> Int {
     var room = 34, count = 0
     for ref in labels.prefix(3) {
@@ -251,8 +245,6 @@ private struct GitPictureRow: View {
   }
 }
 
-/// A branch name: filled with an arrow where it moves to (a plus where it is made), outlined
-/// where it stays.
 private struct GitPictureLabel: View {
   let ref: GitRef
   let moved: Bool
@@ -294,7 +286,6 @@ private struct GitPictureTag: View {
 }
 
 extension GitOperation {
-  /// The branches it is about, as the graph names them.
   fileprivate var branchNames: Set<String> {
     switch self {
     case .switchBranch(let branch): [branch.name]

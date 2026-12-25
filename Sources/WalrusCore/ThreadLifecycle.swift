@@ -7,8 +7,7 @@ extension ThreadInfo {
     return [cwd]
   }
 
-  /// The branch that is certain to outlive the worktree. A subagent's may be cleaned up with
-  /// it (`Git.cleanUpSubagentBranch`); recreating the worktree makes it again.
+  /// Subagent branches may be deleted with their checkout and recreated later.
   public var keptBranch: String? { isSubagent && isWorktree ? nil : branch }
 
   /// The branches of the threads above this one, nearest first: where a subagent's work lands.
@@ -24,9 +23,7 @@ extension ThreadInfo {
     return branches
   }
 
-  /// Why an agent can't start here, when the thread's folder is gone. The worktree wording
-  /// only when the whole checkout is missing: a subagent can start in a subdirectory of one
-  /// that is still there, and recreating would not bring that back.
+  /// Offer recreation only for missing checkouts. It can't restore a missing subagent subdirectory.
   package var missingFolderMessage: String? {
     if isWorktree && Git.removalPending(effectiveWorktreePath) { return "Worktree removal in progress or interrupted." }
     guard !FileManager.default.fileExists(atPath: cwd) else { return nil }
@@ -69,8 +66,8 @@ public struct ThreadDeletion: Sendable {
     self.init(deletingThreads: [id], from: all, projects: projects)
   }
 
-  /// Several roots at once (Delete All Archived). A checkout two of them share has no survivor
-  /// to protect it, so it is cleaned up once rather than kept by whichever went first.
+  /// Evaluate bulk deletions together so shared checkouts without survivors are removed exactly
+  /// once.
   public init(deletingThreads ids: [UUID], from all: [ThreadInfo], projects: [Project]) {
     var seen: Set<UUID> = []
     threads = ids.flatMap { ThreadInfo.subtree(rootedAt: $0, in: all) }.filter { seen.insert($0.id).inserted }
@@ -91,23 +88,17 @@ public struct ThreadDeletion: Sendable {
   }
 }
 
-/// Removing a worktree while its threads stay ("Remove Worktree", and archiving). One checkout
-/// can serve several threads: handoffs share it, and a subagent that inherits its parent's
-/// folder runs inside it.
+/// Handoffs and subagents can share a checkout even when their threads survive removal.
 public struct WorktreeRelease: Equatable, Sendable {
-  /// The checkout's root.
   public let root: String
-  /// Every thread whose folder is this checkout or inside it. Their agents and terminals
-  /// stop before it goes, and each shows as having no worktree afterwards.
+  /// Stop every affected agent and terminal before removal and mark their threads without a
+  /// worktree.
   public let users: [ThreadInfo]
   /// The thread whose branch the checkout holds: the one that recreates it.
   public var owner: ThreadInfo { users[0] }
 
-  /// Nil when `thread` has no worktree of its own to remove, or when a project is opened on
-  /// a folder inside it (the project would point at a missing folder).
-  ///
-  /// `resolve` follows symlinks, which reads the disk for every thread. Only wording may pass
-  /// one that remembers its answers; whatever removes a checkout resolves afresh.
+  /// Require an owned worktree containing no open project. Cache symlink resolution only for
+  /// display. Resolve afresh before removal.
   public init?(
     thread: ThreadInfo, in all: [ThreadInfo], projects: [Project],
     resolve: (String) -> String = Git.checkoutKey
@@ -121,9 +112,8 @@ public struct WorktreeRelease: Equatable, Sendable {
     users = [thread] + all.filter { other in other.id != thread.id && Self.uses(other, inside: inside) }
   }
 
-  /// Whether `other` works in the checkout at `root`: its folder is in it, or its own
-  /// worktree is it or sits inside it. The second covers a thread whose `cwd` has moved
-  /// elsewhere (a handoff, a nested worktree): removing `root` would still take its checkout.
+  /// Check both cwd and owned worktree roots, including nested ones. A handoff can move cwd while
+  /// leaving a checkout at risk.
   package static func uses(
     _ other: ThreadInfo, root: String, resolve: (String) -> String = Git.checkoutKey
   ) -> Bool {
@@ -142,8 +132,7 @@ public struct WorktreeRelease: Equatable, Sendable {
     inside(other.cwd) || (other.isWorktree && inside(other.effectiveWorktreePath))
   }
 
-  /// The checkouts archiving `root`'s subtree frees: each worktree in it that no thread
-  /// still in the list uses. An archived thread elsewhere doesn't hold a checkout.
+  /// Only threads remaining in the list retain checkouts. Archived threads elsewhere don't count.
   public static func onArchive(
     of root: UUID, in all: [ThreadInfo], projects: [Project], resolve: (String) -> String = Git.checkoutKey
   ) -> [WorktreeRelease] {
@@ -160,22 +149,17 @@ public struct WorktreeRelease: Equatable, Sendable {
   }
 }
 
-/// What the session host answers before the window removes a worktree whose threads stay
-/// (`SessionHostClient.prepareWorktreeRemoval`).
 public enum WorktreeRemovalPrep: Equatable, Sendable {
   /// Every listed thread's agent and setup has stopped, and no `finish_agent_worktree
   /// remove` of theirs is still running.
   case ready
   /// This thread is mid-turn (or has a prompt or spawn on its way); nothing was stopped.
   case busy(UUID)
-  /// The host predates `SessionHostFeature.worktreeControl`, or couldn't be asked: the
-  /// window stops the agents its own way and relies on `CheckoutProcesses` alone.
+  /// Without host worktreeControl the window stops agents and relies on CheckoutProcesses.
   case unsupported
 }
 
-/// A worktree the session host removed on an agent's request (`finish_agent_worktree
-/// remove`), for the window to show the thread without its checkout at once rather than
-/// on its next scan. Only sent to a window that lists `SessionHostFeature.worktreeControl`.
+/// Only windows advertising SessionHostFeature.worktreeControl can receive removal notices.
 public struct WorktreeRemovedNotice: Codable, Equatable, Sendable {
   public var thread: ThreadInfo
   /// The checkout's root as it was removed.

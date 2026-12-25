@@ -245,6 +245,7 @@ enum Snapshots {
     var sightings = 0
     for area in areas where want(area) {
       autoreleasepool { area.render(r) }
+      removeTemporaryDirectories()
       newSightings(after: "\(area)", since: &sightings)
     }
     if only == ["HandoffFlow"] {

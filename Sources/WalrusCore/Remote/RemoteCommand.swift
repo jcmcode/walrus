@@ -2,19 +2,17 @@ import Foundation
 
 /// Builds the `ssh` call for a device, and the scripts it runs there.
 package enum RemoteCommand {
-  /// The user's `ssh` as their shell finds it: a Homebrew one can use security keys that
-  /// Apple's can't.
+  /// As the user's shell finds it: a Homebrew one can use security keys that Apple's can't.
   static func executable() -> String {
     testExecutable ?? ProcessInfo.processInfo.environment["WALRUS_SSH_BIN"] ?? Shell.which("ssh") ?? "/usr/bin/ssh"
   }
-  /// Tests: a stand-in for `ssh`. (`WALRUS_SSH_BIN` reaches the session host, another process.)
+  /// Stands in for `ssh` in tests. (`WALRUS_SSH_BIN` reaches the session host, another process.)
   nonisolated(unsafe) package static var testExecutable: String?
 
-  /// `ssh` arguments that run `script` on `device`. Nothing here can stop to ask a question
-  /// nobody would see (`BatchMode`). A dead link is noticed in about a minute, long enough to
-  /// ride out a slow one. Walrus never becomes a multiplexing master, whose background process
-  /// would hold our pipes open, but it does share one the user already has, which is how
-  /// password and two-factor hosts work.
+  /// `BatchMode`, so nothing stops to ask a question nobody would see. A dead link is noticed in
+  /// about a minute, long enough to ride out a slow one. Walrus never becomes a multiplexing
+  /// master, whose background process would hold our pipes open, but it does share one the user
+  /// already has, which is how password and two-factor hosts work.
   package static func arguments(_ device: RemoteDevice, script: String) -> [String] {
     arguments(device, options: ["BatchMode=yes"], command: wrap(script))
   }
@@ -30,8 +28,8 @@ package enum RemoteCommand {
     ] { args += ["-o", option] }
     if let port = device.port { args += ["-p", String(port)] }
     if let key = device.identityFile, !key.isEmpty {
-      // Without IdentitiesOnly a loaded agent offers its own keys first, and a server gives
-      // up after a few.
+      // Without IdentitiesOnly a loaded agent offers its own keys first, and a server gives up
+      // after a few.
       args += ["-i", Paths.expand(key), "-o", "IdentitiesOnly=yes"]
     }
     return args + ["--", device.destination, command]
@@ -40,12 +38,11 @@ package enum RemoteCommand {
   /// `script` (POSIX sh) as one command any login shell passes on unchanged: base64 has no
   /// character that sh, fish or csh would touch.
   ///
-  /// It gets the environment of the user's interactive login shell, because that is where
-  /// people set up nvm, `~/.local/bin` and API keys: `ssh host command` alone has none of
-  /// them. That shell only prints its environment, between marks. It never holds our stdin or
-  /// stdout: startup files read and print what they like, and bash on macOS closes any other
-  /// descriptor it is handed. If the marks don't come back (a startup file that execs
-  /// something else), the script runs with what SSH gave us.
+  /// It gets the environment of the user's interactive login shell, where nvm, `~/.local/bin` and
+  /// API keys are set up. That shell only prints its environment, between marks, and never holds
+  /// our stdin or stdout: startup files read and print what they like, and bash on macOS closes any
+  /// other descriptor it is handed. If the marks don't come back, the script runs with what SSH
+  /// gave us.
   package static func wrap(_ script: String) -> String {
     // Fresh each time, so nothing a startup file prints can pass for the marks.
     let mark = "walrus-env-" + UUID().uuidString
@@ -69,11 +66,10 @@ package enum RemoteCommand {
     return "exec /bin/sh -c 's=$(echo \(encoded) | base64 -d) || { echo \"\(missing)\" >&2; exit 90; }; eval \"$s\"'"
   }
 
-  /// Always quoted, unlike `Shell.quote`, whose allowed characters include every letter
-  /// Unicode knows.
+  /// Always quoted: `Shell.quote` allows every letter Unicode knows.
   package static func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
-  /// Scripts report on stderr with these, so real program output is never mistaken for them.
+  /// Marks our scripts' reports on stderr, so program output is never mistaken for them.
   static let errorMark = "walrus-error: "
   static let installingMark = "walrus-status: installing"
 
@@ -82,12 +78,11 @@ package enum RemoteCommand {
 
     """
 
-  /// Node.js, which the relay and the npm adapters need. A new server often has none, or an old
-  /// one, so Walrus gets its own copy, checked against the published checksum, and leaves the
-  /// system's alone.
+  /// The relay and npm adapters need Node.js. A server often has none or an old one, so Walrus gets
+  /// its own copy, checked against the published checksum.
   ///
-  /// `~/.walrus` holds programs that run as the user, so on a shared server nobody else may
-  /// write there, whatever the account's umask. The umask itself is left for the agent's work.
+  /// `~/.walrus` holds programs that run as the user, so nobody else may write there, whatever the
+  /// umask. The umask itself is left for the agent's work.
   private static func ensureNode(_ device: String) -> String {
     let major = AdapterInstaller.minimumNodeMajor
     return """
@@ -125,13 +120,13 @@ package enum RemoteCommand {
       """
   }
 
-  /// Connects to the agent of the conversation `slot` in `path`, starting it if it isn't
-  /// running (`RemoteRelay`), after installing what it needs and this device doesn't have. Two
-  /// threads can do so at once, so each installs into a folder of its own, and a file replaced
-  /// in one step says which to use. Neither ever touches the other's, which may be running.
+  /// Connects to the agent of `slot` in `path`, starting it if needed (`RemoteRelay`), after
+  /// installing what this device lacks. Two threads can do so at once, so each installs into its
+  /// own folder, and a file replaced in one step says which to use: neither touches the other's,
+  /// which may be running.
   ///
-  /// `spec.env` stays here. It describes this Mac (PATH, CLI locations), and any key in it
-  /// would show in the server's process list. Agents there use the server's own login.
+  /// `spec.env` stays here: it describes this Mac, and any key in it would show in the server's
+  /// process list. Agents there use the server's own login.
   package static func launch(_ spec: AgentSpec, path: String, device: String, slot: String) throws -> String {
     guard let first = spec.command.first else { throw ACPAgent.LaunchError.noCommand }
     let args = spec.command.dropFirst().map(quote).joined(separator: " ")
@@ -171,7 +166,7 @@ package enum RemoteCommand {
 
         """
       if spec.id == "codex" {
-        // As on this Mac: the bundled CLI lags behind the installed one's models.
+        // The bundled CLI lags behind the installed one's models.
         script += "[ -n \"${CODEX_PATH+x}\" ] || { c=$(command -v codex 2>/dev/null) && export CODEX_PATH=\"$c\"; }\n"
       }
       command = "\"$bin\""
@@ -193,8 +188,8 @@ package enum RemoteCommand {
       """
   }
 
-  /// The program that says an agent is on a device, as `AgentSpec.isInstalled` has it here:
-  /// for npm adapters the agent's own CLI, which is also how the user signs in there.
+  /// The program that says an agent is installed there: for npm adapters the agent's own CLI, which
+  /// is also how the user signs in.
   static func marker(_ spec: AgentSpec) -> String? {
     spec.npmPackage != nil ? CommandLine.split(spec.tuiCommand ?? spec.id).first : spec.command.first
   }
@@ -215,7 +210,7 @@ package enum RemoteCommand {
     return script + "echo walrus:done=1\n"
   }
 
-  /// The folder's real path and the folders in it. `~` is the device's home.
+  /// The folder's real path and its subfolders. `~` is the device's home.
   static func list(_ path: String) -> String {
     let target =
       path.isEmpty || path == "~" ? "\"$HOME\""

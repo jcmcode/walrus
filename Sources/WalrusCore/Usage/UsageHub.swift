@@ -1,15 +1,13 @@
 import Foundation
 import Observation
 
-/// Live usage figures pushed by running agents (e.g. Claude's rate-limit info arrives
-/// inside ACP usage_update `_meta`, one window per event). The monitor overlays these
-/// on the complete snapshots from probes and file readers.
+/// Claude sends one window per ACP usage_update _meta event. Overlay live gauges on complete
+/// snapshots.
 @MainActor
 @Observable
 public final class UsageHub {
   public static let shared = UsageHub()
 
-  /// agent id → latest gauges reported live by that agent
   public private(set) var live: [String: UsageSnapshot] = [:]
   /// agent id → label → when that gauge was last reported (each event carries one window).
   public private(set) var observed: [String: [String: Date]] = [:]

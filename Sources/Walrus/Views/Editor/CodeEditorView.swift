@@ -8,20 +8,18 @@ struct EditorCaret: Equatable {
   var selected = false
 }
 
-/// The code editor: line numbers, syntax colors, change marks and code keys around an
-/// `NSTextView`. The view itself belongs to the document (`MarkdownDocument.editor(in:)`).
+/// The `NSTextView` itself belongs to the document (`MarkdownDocument.editor(in:)`).
 struct CodeEditorView: NSViewRepresentable {
   let host: CodeEditorHost
   /// Take the keyboard when shown, and again whenever `focusRequests` changes.
   let focus: Bool
   let focusRequests: Int
-  /// Still so when the keyboard is handed over, a moment later: another pane may have been
+  /// Asked again when the keyboard is handed over, a moment later: another pane may have been
   /// picked in between, and its keyboard must not be taken back.
   let wantsKeyboard: @MainActor () -> Bool
-  /// A line that was asked for is scrolled to here, not in another pane showing the file.
+  /// A requested line is scrolled to here, not in another pane showing the file.
   let leads: Bool
   let settings: EditorSettings
-  /// "Ask Agent" is open here.
   let asking: Bool
   /// Closes it and gives the code the keyboard again.
   let closeAsk: () -> Void
@@ -43,11 +41,10 @@ struct CodeEditorView: NSViewRepresentable {
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      // Gone with the editor in it: a mount still on screen gets it back, for nothing updates
-      // that one now.
+      // A mount still on screen gets the editor back: nothing else would update it.
       guard window != nil else { return host?.leave(self) ?? () }
       // The mount this one replaces can take the editor back while this is on its way in, and
-      // nothing updates either of them afterwards: the last to arrive has it.
+      // nothing updates either afterwards: the last to arrive has it.
       if let host, host.scroll.superview !== self { host.move(into: self) }
       if let arrived {
         self.arrived = nil
@@ -57,8 +54,8 @@ struct CodeEditorView: NSViewRepresentable {
   }
 
   func makeNSView(context: Context) -> Container {
-    // A container per mount: SwiftUI removes the view it was given after the next mount may
-    // already have taken the editor, which must not pull it out of its new place.
+    // A container per mount: SwiftUI removes the view it was given after the next mount may already
+    // have taken the editor, which must not pull it out of its new place.
     let container = Container()
     // A question longer than a short editor must not draw over the status bar.
     container.clipsToBounds = true
@@ -87,9 +84,9 @@ struct CodeEditorView: NSViewRepresentable {
   }
 }
 
-/// Keeps the start of the lines in view through a resize. The line numbers lie over the left of
-/// the scrolled area, so its left edge is a negative offset, and AppKit goes back to zero when
-/// the view is squeezed or moved to another window: the code then starts under the numbers.
+/// Keeps the start of the lines in view through a resize. The line numbers lie over the left of the
+/// scrolled area, so its left edge is a negative offset, which AppKit resets to zero when the view
+/// is squeezed or changes window, putting the code under the numbers.
 final class CodeScrollView: NSScrollView {
   /// Its size changed, or the find bar came or went.
   var onTile: (() -> Void)?
@@ -119,9 +116,8 @@ final class CodeScrollView: NSScrollView {
   }
 }
 
-/// What the editors of one document share: the text itself, its undo history, and everything
-/// worked out from the text. Each pane has a view of its own on it (`CodeEditorHost`), so an
-/// edit in one is in the others at once, with one history between them.
+/// What the editors of one document share: the text, its undo history, and everything worked out
+/// from the text. Each pane has its own view on it (`CodeEditorHost`).
 @MainActor
 final class CodeEditorText {
   let storage = NSTextStorage()
@@ -130,15 +126,13 @@ final class CodeEditorText {
   var revision = -1
   var index = LineIndex()
   var tokens: [SyntaxToken] = []
-  /// The indent the file itself uses.
   var detectedUnit = "  "
   /// HEAD's version of the file, and the blob it came from.
   var base: GitFileBase = .none
   var pendingBaseRead = false
   var highlightTask: Task<Void, Never>?
   var marksTask: Task<Void, Never>?
-  /// What the text is styled for. Font and spacing are attributes of the text, so all its views
-  /// change together.
+  /// Font and spacing are attributes of the text, so all its views change together.
   var look: Look?
 
   struct Look: Equatable {
@@ -175,22 +169,21 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   var tokens: [SyntaxToken] { shared.tokens }
   var server: LanguageServerClient? { doc?.server }
   var onGoToLine: (() -> Void)?
-  /// The keyboard came here, by a click or otherwise.
   var onKeyboard: (() -> Void)?
   var definitionTask: Task<Void, Never>?
   private(set) lazy var completion = CompletionController(self)
   private(set) lazy var hover = HoverController(self)
   private(set) lazy var ask = EditorAskController(self)
-  /// The worst problem on each line, for the gutter.
+  /// For the gutter.
   private(set) var problemLines: [Int: LSPDiagnostic.Severity] = [:]
   private var shownProblems: [EditorProblem] = []
-  /// Draw the most severe underline last. Scrolling reuses the order from the last diagnostics update.
+  /// The most severe is drawn last. Ordered when diagnostics change, not while scrolling.
   private var underlines: [EditorProblem] = []
   private let ruler: CodeRuler
   private var lastJump: UUID?
   /// Where to start, taken from the pane it was split from, once there is a size to scroll in.
   private var start: Anchor?
-  /// Colors past this size would lag behind typing; the text stays plain.
+  /// Colors past this size (UTF-16 units) would lag behind typing; the text stays plain.
   static let maxHighlighted = 600_000
 
   /// - Parameter other: another view of the same document, to share its text and start where
@@ -198,13 +191,13 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   init(_ doc: MarkdownDocument, beside other: CodeEditorHost? = nil) {
     self.doc = doc
     shared = other?.shared ?? CodeEditorText()
-    // TextKit 1: the gutter, line jumps and colors all work through the layout manager. Each
-    // view has one of its own on the shared storage, so colors, selection and scroll are its own.
+    // TextKit 1: the gutter, line jumps and colors all work through the layout manager. Each view
+    // has its own on the shared storage, so colors, selection and scroll are its own.
     let storage = shared.storage, layout = NSLayoutManager()
     let container = NSTextContainer(size: NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude))
     storage.addLayoutManager(layout)
     layout.addTextContainer(container)
-    // Lay out what is on screen first: a long file opens at once.
+    // Lay out what is on screen first, so a long file opens at once.
     layout.allowsNonContiguousLayout = true
     text = CodeTextView(frame: .zero, textContainer: container)
     ruler = CodeRuler(scrollView: scroll, orientation: .verticalRuler)
@@ -226,7 +219,6 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     }
   }
 
-  /// Every view of this text, this one included.
   private var views: [CodeEditorHost] {
     guard let doc, doc.editors.count > 1 else { return [self] }
     return doc.editors
@@ -247,8 +239,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     text.smartInsertDeleteEnabled = false
     ruler.host = self
     ruler.clientView = text
-    // Since macOS 14 views draw past their bounds unless told not to; an unclipped ruler
-    // paints its background over the text.
+    // Since macOS 14 views don't clip by default; the ruler would paint over the text.
     ruler.clipsToBounds = true
     scroll.verticalRulerView = ruler
     scroll.hasVerticalRuler = true
@@ -288,8 +279,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     move(into: other)
   }
 
-  /// The panel got the keyboard: it goes to a question open here, or typing would go into the
-  /// file under it.
+  /// It goes to a question open here, or typing would go into the file under it.
   func takeKeyboardWhenShown() {
     guard text.window != nil else { return }
     if ask.isOpen { doc?.askRequests += 1 } else { takeKeyboard() }
@@ -350,7 +340,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     }
   }
 
-  /// Put the caret on 1-based `line` and scroll it to the upper part of the view.
+  /// Puts the caret on 1-based `line` and scrolls it to the upper part of the view.
   @discardableResult
   func reveal(line: Int) -> Bool {
     let clip = scroll.contentView
@@ -369,13 +359,11 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     return true
   }
 
-  /// The minimal range in `old` and matching slice of `next` that differ, kept off
-  /// UTF-16 surrogate pair boundaries.
+  /// Kept off UTF-16 surrogate pair boundaries.
   static func changedRange(from old: NSString, to next: NSString) -> (range: NSRange, replacement: String) {
     let common = min(old.length, next.length)
     var start = 0
     while start < common, old.character(at: start) == next.character(at: start) { start += 1 }
-    // Not between the halves of a character outside the basic plane.
     if start > 0, UTF16.isLeadSurrogate(old.character(at: start - 1)) { start -= 1 }
     var tail = 0
     while tail < common - start, old.character(at: old.length - 1 - tail) == next.character(at: next.length - 1 - tail) {
@@ -387,8 +375,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     return (range, replacement)
   }
 
-  /// Replaces only what differs, so when an agent rewrites part of a file the user is
-  /// reading, the caret and the scroll position stay where they were.
+  /// Only what differs, so an agent's rewrite leaves the caret and scroll position alone.
   private func install(_ new: String, revision: Int) {
     let first = shared.revision < 0
     let views = views
@@ -404,7 +391,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     let places = views.map { (selection: $0.text.selectedRange(), origin: $0.scroll.contentView.bounds.origin) }
     shared.storage.replaceCharacters(
       in: range, with: NSAttributedString(string: replacement, attributes: text.typingAttributes))
-    // Undo steps recorded against the old text would now edit the wrong places.
+    // Undo steps recorded against the old text would edit the wrong places.
     shared.undo.removeAllActions()
     for view in views { view.text.breakUndoCoalescing() }
     textChanged(new, highlightNow: first)
@@ -463,8 +450,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
       ?? .monospacedSystemFont(ofSize: settings.fontSize, weight: .regular)
   }
 
-  /// A place in the text to come back to: the first character of the top row, and how far
-  /// that row is scrolled out.
+  /// The first character of the top row, and how far that row is scrolled out.
   private struct Anchor {
     var character: Int
     var offset: CGFloat
@@ -512,8 +498,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     return [.font: font, .paragraphStyle: paragraph, .foregroundColor: look.text]
   }
 
-  /// Font and spacing belong to the text, so every view of it changes at once, each staying on
-  /// the lines it was showing.
+  /// Every view of the text changes at once, each staying on the lines it was showing.
   private func restyle(_ look: CodeEditorText.Look) {
     let views = views
     let anchors = views.map { $0.anchor() }
@@ -527,7 +512,6 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     }
   }
 
-  /// This view's own part of the look.
   private func dress(_ look: CodeEditorText.Look) {
     let attributes = Self.attributes(look), settings = look.settings
     let left = scroll.isAtLeft
@@ -538,7 +522,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     text.unit = settings.unit(detected: shared.detectedUnit)
     text.tabWidth = settings.tabWidth
     text.applyPlainTheme(in: scroll)
-    // A little smaller than the code, as it always was beside the default size.
+    // A little smaller than the code.
     ruler.font = NSFont.monospacedDigitSystemFont(ofSize: max(8, settings.fontSize - 2), weight: .regular)
     ruler.showsNumbers = settings.lineNumbers
     ruler.lineHeight = settings.lineHeight
@@ -618,16 +602,15 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     ask.place()
   }
 
-  /// The line index describes the text as it is now. In the middle of an edit (an undo moves
-  /// the selection first) it is still the old one, and its offsets may not exist.
+  /// The line index describes the current text. In the middle of an edit (an undo moves the
+  /// selection first) it is still the old one, and its offsets may not exist.
   var isSettled: Bool { index.length == shared.storage.length }
 
-  /// The text of whole selected lines: half a line is little use to an agent.
+  /// Whole selected lines: half a line is little use to an agent.
   func selectedLines(_ lines: ClosedRange<Int>) -> String {
     (text.string as NSString).substring(with: index.range(ofLines: lines))
   }
 
-  /// Exactly what is selected.
   var selectedText: String { (text.string as NSString).substring(with: text.selectedRange()) }
 
   @objc private func scrolled() {
@@ -673,8 +656,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     }
   }
 
-  /// Colors are temporary attributes on what is on screen: they never touch the text, its
-  /// layout or undo, and a long file costs no more than a short one.
+  /// Temporary attributes on what is on screen: they never touch the text, its layout or undo.
   private func colorVisible() {
     guard let layout = text.layoutManager, let container = text.textContainer else { return }
     let area = text.visibleBounds.insetBy(dx: 0, dy: -200).offsetBy(dx: -text.textContainerOrigin.x, dy: -text.textContainerOrigin.y)
@@ -720,7 +702,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
 
   // MARK: Change marks
 
-  /// Compare with HEAD again. Cheap to call often: HEAD's text is read only when its blob changed.
+  /// Cheap to call often: HEAD's text is read only when its blob changed.
   func refreshMarks() { scheduleMarks(rereadBase: true, after: .zero) }
 
   private func scheduleMarks(rereadBase: Bool = false, after delay: Duration = .milliseconds(250)) {
@@ -762,7 +744,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     return lines[change.old].map { String($0) ?? "" }.joined()
   }
 
-  /// Put the committed lines back, as an edit ⌘Z undoes. Nothing is written until Save.
+  /// Puts the committed lines back, as an edit ⌘Z undoes. Nothing is written until Save.
   func revert(_ change: LineChange) {
     // The marks trail typing slightly; only a change still on screen as it was is reverted.
     guard let doc, doc.changes.contains(change), change.new.upperBound <= index.count, shared.revision == doc.textRevision,
@@ -778,7 +760,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
       selection: NSRange(location: start, length: 0)), name: "Revert Change")
   }
 
-  /// The change after (or before) the caret, wrapping around.
+  /// The change after (or before) the caret, wrapping.
   func step(_ delta: Int) {
     guard let doc, !doc.changes.isEmpty else { return }
     let at = shown.caret.lines.lowerBound
@@ -802,7 +784,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
 
   func select(lines: ClosedRange<Int>) { text.setSelectedRange(index.range(ofLines: lines)) }
 
-  /// The committed text of the change on `line`, in a popover on its mark.
+  /// In a popover on the change's mark.
   func showChange(at line: Int, from rect: NSRect) {
     guard let doc, !doc.readOnly, doc.changesRevision == doc.textRevision, let change = change(at: line) else { return }
     let popover = NSPopover()

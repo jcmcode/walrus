@@ -1,8 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// Settings › Subagents: which agents can start each other and how those subagents run, the
-/// bridge's live health, applying changes to open sessions, and the setup flow again.
 struct SubagentsSettings: View {
   @Environment(AppModel.self) private var model
   @State private var readiness: [String: SubagentCoordinator.AgentReadiness] = [:]
@@ -175,17 +173,13 @@ struct SubagentsSettings: View {
 
 // MARK: - Guided Setup Flow (First-Run + Re-runnable Anytime)
 
-/// Guided setup sheet for configuring and applying Cross-Agent Subagents to all
-/// Walrus-managed agents. Shown once on initial setup and re-openable anytime from
-/// Settings → Subagents, the Welcome screen, or ⌘K Command Palette.
 struct SubagentSetupSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   var isFirstRun: Bool = true
 
   @State private var draftAgents: [AgentSpec] = []
-  /// What the sheet opened with: only a field changed from this is written back, so a toggle
-  /// flipped in the Settings window meanwhile isn't rolled back by an untouched control.
+  /// Baseline at open; only changed fields are written back so concurrent Settings edits aren't clobbered.
   @State private var loaded = SubagentSheetSnapshot()
   @State private var enabled = true
   @State private var autoApprove = true
@@ -198,7 +192,6 @@ struct SubagentSetupSheet: View {
     let helperReady = model.subagentCoordinator.resolvedHelperPath != nil
 
     VStack(spacing: 0) {
-      // Header
       HStack(alignment: .top, spacing: 12) {
         ZStack {
           RoundedRectangle(cornerRadius: 9)
@@ -243,7 +236,6 @@ struct SubagentSetupSheet: View {
             .outlined(Theme.amber.opacity(0.1), stroke: Theme.amber.opacity(0.35), radius: Theme.radiusLarge)
           }
 
-          // Master toggle card
           HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
               Text("Enable Cross-Agent Subagents")
@@ -261,7 +253,6 @@ struct SubagentSetupSheet: View {
           .padding(12)
           .setupCard()
 
-          // Agents matrix
           VStack(alignment: .leading, spacing: 8) {
             HStack {
               SectionLabel("Agents to configure")
@@ -305,7 +296,6 @@ struct SubagentSetupSheet: View {
           }
           .opacity(enabled ? 1 : 0.5)
 
-          // Execution defaults
           VStack(alignment: .leading, spacing: 8) {
             SectionLabel("Defaults")
               .padding(.horizontal, 4)
@@ -351,7 +341,6 @@ struct SubagentSetupSheet: View {
 
       Hairline()
 
-      // Footer
       HStack(spacing: 10) {
         Text("You can change this anytime in Settings → Subagents.")
           .font(Theme.ui(11))
@@ -460,7 +449,6 @@ struct SubagentSetupSheet: View {
       errorMessage = "Could not update global skill: \(error.localizedDescription)"
       return
     }
-    // Only fields the user changed here, onto the config as it is now.
     for draft in draftAgents {
       guard let i = model.config.agents.firstIndex(where: { $0.id == draft.id }),
         let before = loaded.agents.first(where: { $0.id == draft.id })
@@ -481,7 +469,6 @@ struct SubagentSetupSheet: View {
   }
 }
 
-/// The values the setup sheet loaded, to tell what the user changed.
 private struct SubagentSheetSnapshot {
   var agents: [AgentSpec] = []
   var enabled = true
@@ -489,7 +476,7 @@ private struct SubagentSheetSnapshot {
   var maxDepth = 3
 }
 
-/// Probes every agent off the main thread; nil when the calling task was cancelled meanwhile.
+/// Returns nil if the calling task was cancelled.
 @MainActor
 private func probeReadiness(_ agents: [AgentSpec]) async -> [String: SubagentCoordinator.AgentReadiness]? {
   let probed = await Task.detached(priority: .utility) {
@@ -500,7 +487,6 @@ private func probeReadiness(_ agents: [AgentSpec]) async -> [String: SubagentCoo
 }
 
 extension View {
-  /// Panel fill and hairline border of the setup sheet's cards.
   fileprivate func setupCard() -> some View {
     outlined(Theme.panel, radius: Theme.radiusLarge)
   }

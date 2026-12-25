@@ -1,13 +1,10 @@
 import AppKit
 import SwiftUI
 
-/// An SF Symbol whose effect repeats for as long as something runs.
-///
-/// Use this, never SwiftUI's `.symbolEffect(…, options: .repeating)`. SwiftUI redraws its own
-/// effect on the main thread every display frame and waits for the render server each time,
-/// which kept the main thread 30% to 100% busy whenever two agents ran, with Walrus in the
-/// background too. `NSImageView` plays the same system effect without the main thread.
-/// `WALRUS_SNAPSHOT_ONLY=IslandSoak` measures it.
+/// Repeating SF Symbol backed by `NSImageView` so the animation runs off the main thread.
+/// Never use SwiftUI's `.symbolEffect(..., options: .repeating)`: it redraws every display
+/// frame on the main thread and stalls on the render server (30-100% CPU even in background).
+/// Measured by `WALRUS_SNAPSHOT_ONLY=IslandSoak`.
 struct AnimatedSymbol: NSViewRepresentable {
   enum Effect { case variableColor, pulse }
 
@@ -15,17 +12,15 @@ struct AnimatedSymbol: NSViewRepresentable {
   let size: CGFloat
   let weight: NSFont.Weight
   let color: Color
-  /// The effect to repeat, or nil to hold still.
   let effect: Effect?
-  /// Swap a changed symbol with the system's replace transition rather than at once.
   var animatesReplacement = false
 
   func makeNSView(context: Context) -> SymbolView { SymbolView() }
 
   func updateNSView(_ view: SymbolView, context: Context) {
     view.contentTintColor = NSColor(color)
-    // The old effect stops before the symbol changes: stopping removes every effect on the
-    // view, which would cut the replace transition short.
+    // Stop the old effect before replacing the image; `removeAllSymbolEffects` would cut the
+    // replace transition short.
     let changed = view.effect != effect
     if changed { view.effect = nil }
     view.show(name, size: size, weight: weight, animated: animatesReplacement)

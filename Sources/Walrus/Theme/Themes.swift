@@ -1,13 +1,10 @@
 import SwiftUI
 import WalrusCore
 
-/// One complete app theme. `config.appearance` stores the selected `id`; "system" follows
-/// macOS light/dark between Walrus and Daylight. Add a theme by adding a static palette and
-/// listing it in `all`.
+/// App theme palette; `config.appearance` stores `id` ("system" switches between Walrus and Daylight).
 struct ThemePalette: Equatable, Identifiable, Sendable {
   let id: String
   let name: String
-  /// One-line description shown in the theme picker.
   let tagline: String
   var isLight = false
   var material: WindowMaterial = .opaque
@@ -16,11 +13,8 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
   /// Text levels depend on the tint and the material (see `quietedText`), so both are in the key.
   var colorCacheKey: String { "\(id)\(tintHex ?? "")\(material)" }
   var isGlass: Bool { material != .opaque }
-  /// Font design for UI text (`Theme.ui`). Mono text always uses the mono font.
   var uiDesign: Font.Design = .default
-  /// Multiplier for `Theme.radius*`. 0 gives sharp corners.
   var radiusScale: CGFloat = 1
-  /// Neon glow on accents and status dots (see `View.themeGlow`).
   var glow = false
   var artwork: SidebarArtwork.Motif?
   var finish: ComponentFinish = .classic
@@ -46,7 +40,6 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
   var blue: Color
   var purple: Color
   var cyan: Color
-  /// Accent applied when the theme is picked; the user can still change it afterwards.
   var accentHex: String
 
   var defaultAccent: Color { Color(hexString: accentHex) ?? Color(hex: 0x7C9CFF) }
@@ -61,7 +54,6 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
 
   static func named(_ id: String) -> ThemePalette? { all.first { $0.id == id } }
 
-  /// Resolve a stored id (including "system" and unknown ids) to a palette.
   static func resolve(_ id: String) -> ThemePalette {
     if id == systemID {
       return UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark" ? .walrus : .daylight
@@ -71,7 +63,7 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
 
   // MARK: - Themes
 
-  /// The original: near-black, flat, hairlines. id stays "dark" for existing configs.
+  /// id stays "dark" for backwards compatibility with existing configs.
   static let walrus = ThemePalette(
     id: "dark", name: "Walrus", tagline: "Graphite surfaces and periwinkle accents.",
     adjustableSurfaces: true,
@@ -84,7 +76,6 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
     blue: Color(hex: 0x8BBDFB), purple: Color(hex: 0xC2AFFC), cyan: Color(hex: 0x6ECABD),
     accentHex: "#7C9CFF")
 
-  /// Clean light mode: white canvas, cool greys.
   static let daylight = ThemePalette(
     id: "light", name: "Daylight", tagline: "Crisp light mode for bright rooms.",
     isLight: true, adjustableSurfaces: true,
@@ -97,7 +88,6 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
     blue: Color(hex: 0x1B47A9), purple: Color(hex: 0x5F2DB6), cyan: Color(hex: 0x085951),
     accentHex: "#4562E8")
 
-  /// Dark Liquid Glass: the desktop blurs through translucent chrome.
   static let liquidGlass = ThemePalette(
     id: "glass", name: "Liquid Glass", tagline: "Silver-edged glass over charcoal.",
     material: .glass, adjustableSurfaces: true, radiusScale: 1.35,
@@ -111,7 +101,6 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
     blue: Color(hex: 0x97C6FF), purple: Color(hex: 0xCBB8FF), cyan: Color(hex: 0x6ED8CA),
     accentHex: "#8AB4FF")
 
-  /// Light Liquid Glass: frosted, airy.
   static let frost = ThemePalette(
     id: "frost", name: "Frost", tagline: "Soft daylight through frosted glass.",
     isLight: true, material: .foggy, adjustableSurfaces: true, radiusScale: 1.35,
@@ -125,7 +114,6 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
     blue: Color(hex: 0x15479F), purple: Color(hex: 0x5C2BAF), cyan: Color(hex: 0x09564E),
     accentHex: "#265BBB")
 
-  /// Neon on void: magenta accent, electric cyan, sharp corners, mono UI, glow.
   static let cyber = ThemePalette(
     id: "cyber", name: "Cyber", tagline: "Neon on void. Sharp edges, mono everything.",
     uiDesign: .monospaced, radiusScale: 0, glow: true,
@@ -138,7 +126,6 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
     blue: Color(hex: 0x00E5FF), purple: Color(hex: 0xC77DFF), cyan: Color(hex: 0x00FFF0),
     accentHex: "#FF2BD6")
 
-  /// Green-phosphor CRT terminal.
   static let phosphor = ThemePalette(
     id: "phosphor", name: "Phosphor", tagline: "Green-screen CRT, straight from 1983.",
     uiDesign: .monospaced, radiusScale: 0.5, glow: true,
@@ -151,7 +138,6 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
     blue: Color(hex: 0x7FF0E8), purple: Color(hex: 0xB9F5A0), cyan: Color(hex: 0x5FFFD7),
     accentHex: "#33FF66")
 
-  /// Warm sepia light theme, like reading on paper.
   static let paper = ThemePalette(
     id: "paper", name: "Paper", tagline: "Warm sepia, easy on the eyes.",
     isLight: true,
@@ -164,7 +150,6 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
     blue: Color(hex: 0x1D5FA8), purple: Color(hex: 0x6E3FA3), cyan: Color(hex: 0x0F766E),
     accentHex: "#B04A24")
 
-  /// Deep-ocean blues.
   static let abyss = ThemePalette(
     id: "abyss", name: "Abyss", tagline: "Deep-sea blues, calm and cool.",
     adjustableSurfaces: true,
@@ -177,9 +162,6 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
     blue: Color(hex: 0x7DC1FF), purple: Color(hex: 0xBCB1FF), cyan: Color(hex: 0x4FD8E8),
     accentHex: "#3DC2FF")
 
-  /// Drafting table: white linework on cobalt blueprint stock, a yellow pencil for the accent.
-  /// The only mid-tone dark theme: surfaces step lighter like stacked tracing paper, borders
-  /// are drawn bolder than usual so the layout reads like a technical drawing.
   static let blueprint = ThemePalette(
     id: "blueprint", name: "Blueprint", tagline: "White linework on cobalt drafting stock.",
     uiDesign: .monospaced, radiusScale: 0.4,
@@ -194,8 +176,7 @@ struct ThemePalette: Equatable, Identifiable, Sendable {
 }
 
 extension View {
-  /// Neon glow for accents and status dots in themes with `glow` (Cyber, Phosphor).
-  /// No-op elsewhere, so it is safe to apply unconditionally.
+  /// No-op unless the active theme enables `glow`.
   func themeGlow(_ color: Color, radius: CGFloat = 4) -> some View {
     shadow(color: Theme.palette.glow ? color.opacity(0.75) : .clear, radius: Theme.palette.glow ? radius : 0)
   }

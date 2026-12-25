@@ -1,8 +1,6 @@
 import Foundation
 
-/// Public API list prices, used to say what subscription usage would have cost on the API.
-/// Bundled rather than fetched, so the usage page never touches the network. Costs are worked
-/// out when shown, so a corrected price also corrects the past.
+/// Apply bundled API list prices at display time so corrections update historical estimates offline.
 public struct ModelPrice: Equatable, Sendable {
   /// Dollars per million tokens.
   public var input: Double
@@ -34,8 +32,7 @@ public struct ModelPrice: Equatable, Sendable {
   /// When the table below was last checked against the vendors' published prices.
   public static let checked = "December 2026"
 
-  /// Prompt sizes at which some model's price changes. The ledger sums requests on either
-  /// side of these separately.
+  /// Aggregate each prompt tier separately because prices change at these thresholds.
   static let promptTiers = [100_000, 200_000, 272_000]
 
   /// The price on `day`, which matters for models launched at a temporary discount.

@@ -3,7 +3,7 @@ import Observation
 import SwiftUI
 import WalrusCore
 
-/// Only the unadorned command is shown in the pane. The launch command can carry private bridge flags.
+/// The pane shows only the unadorned command: the launch command can carry private bridge flags.
 struct TerminalLaunch {
   let label: String
   let command: String
@@ -22,39 +22,35 @@ extension EnvironmentValues {
   }
 }
 
-/// Terminal states keyed by tmux session name, so a surface (and its ghostty
-/// controller) is built once per session instead of on every view init / ⌘J.
-/// The attach command (tmux lookup, conf write, login-shell env) is computed off the
-/// main thread before the state is created.
+/// Keyed by tmux session name, so a surface is built once per session, not on every view init / ⌘J.
+/// The attach command is computed off the main thread first.
 @MainActor
 @Observable
 final class TerminalCache {
   static let shared = TerminalCache()
 
   private(set) var states: [String: TerminalViewState] = [:]
-  /// Sessions whose shell/attach process exited; the view offers a restart.
+  /// Sessions whose shell or attach process exited; the view offers a restart.
   private(set) var ended: Set<String> = []
   private(set) var terminalMCP: [String: Tmux.TerminalMCP] = [:]
   private(set) var commandLabels: [String: String] = [:]
   @ObservationIgnored private var pending: [String: Task<Void, Never>] = [:]
-  /// The terminal the user asked to type in, while its surface is still being built.
+  /// The terminal the user asked to type in while its surface is still being built.
   @ObservationIgnored private var focusWhenReady: String?
-  /// Sessions this launch created and nothing has been typed into yet. Their shell may still be
-  /// starting up.
+  /// Created this launch and never typed into. Their shell may still be starting.
   @ObservationIgnored private(set) var untouched: Set<String> = []
   /// Sessions whose last key was Return, or that had none. Only a hint: Return can also take a
   /// completion or expand history, leaving a line half typed (`emptyPrompts` is the proof).
   @ObservationIgnored private(set) var clean: Set<String> = []
   /// How each shell created here looks with nothing typed, read before the first key.
   @ObservationIgnored private(set) var emptyPrompts: [String: Tmux.InputLine] = [:]
-  /// The terminal that last had the keyboard. Asking for its output from the palette or a menu
-  /// means that one, though the keyboard has just moved on.
+  /// Last to have the keyboard: the one meant when the palette or a menu asks for output.
   @ObservationIgnored var lastFocused: String?
 
   /// A snapshot run draws the panel's terminals blank: it must not start real shells.
   static var startsShells: Bool { Snapshots.requested == nil || TerminalModeSnapshots.liveTerminals }
 
-  /// Give terminal `name` the keyboard, now or once its shell is up.
+  /// Gives terminal `name` the keyboard, now or once its shell is up.
   func focus(_ name: String) {
     if let state = states[name] {
       focusWhenReady = nil
@@ -64,8 +60,7 @@ final class TerminalCache {
     }
   }
 
-  /// Redirect a still-pending request for the panel to the tab that survived.
-  /// A click elsewhere while tmux answered already cleared the request.
+  /// Redirects a pending focus request to the tab that survived; a click elsewhere cleared it.
   func restored(_ owner: TerminalOwner, active: String) {
     if focusWhenReady == owner.sessionName { focus(active) }
   }
@@ -73,15 +68,14 @@ final class TerminalCache {
   /// The user went elsewhere before the terminal they asked for was up.
   func forgetFocus() { focusWhenReady = nil }
 
-  /// The same, for `owner`'s terminals only: the one asked for may be of the place gone to.
+  /// For `owner`'s terminals only: the one asked for may be of the place gone to.
   func forgetFocus(of owner: TerminalOwner) {
     guard let name = focusWhenReady, name == owner.sessionName || name.hasPrefix(owner.sessionName + "-") else { return }
     focusWhenReady = nil
   }
 
-  /// Read the prompt of a shell just created, once it has settled and before anything is typed.
-  /// A shell that never gets there (typed into while it started, or without a line editor)
-  /// has no known empty prompt, and Run leaves it alone.
+  /// Once it has settled and before anything is typed. A shell that never gets there has no known
+  /// empty prompt, and Run leaves it alone.
   private func learnPrompt(of name: String, in cwd: String) {
     Task {
       var last: Tmux.Prompt?
@@ -107,7 +101,7 @@ final class TerminalCache {
     emptyPrompts[name] = nil
   }
 
-  /// `name` was typed into. `entered`: with Return, or given up with ⌃C.
+  /// `entered`: with Return, or given up with ⌃C.
   func noteTyping(in name: String, entered: Bool) {
     untouched.remove(name)
     if entered { clean.insert(name) } else { clean.remove(name) }
@@ -116,8 +110,7 @@ final class TerminalCache {
   @ObservationIgnored private var currentConfig: String?
   @ObservationIgnored private var refreshTask: Task<Void, Never>?
 
-  /// Rebuild the terminal config from the active theme (or the user's Ghostty config when
-  /// `terminalUsesGhosttyConfig` is on) and apply it to every open terminal live.
+  /// From the active theme, or the user's Ghostty config when `terminalUsesGhosttyConfig` is on.
   /// Called from `ThemeState.apply` and on macOS light/dark flips.
   func refresh(_ config: WalrusConfig, force: Bool = false) {
     refreshTask?.cancel()
@@ -125,7 +118,7 @@ final class TerminalCache {
       refreshTask = Task {
         let c = await Task.detached(priority: .userInitiated) { GhosttyUserConfig.load() }.value
         guard !Task.isCancelled else { return }
-        // The app's shortcuts win here: the user's file was written for Ghostty.app's own tabs.
+        // The app's shortcuts win: the user's file was written for Ghostty.app's own tabs.
         let unbinds = TerminalThemeConfig.appShortcutUnbinds.joined(separator: "\n")
         self.install(c + "\n" + unbinds + "\n", force: force)
       }
@@ -139,7 +132,7 @@ final class TerminalCache {
     }
   }
 
-  /// Re-read config files (Ghostty config or terminal.conf overrides) and re-apply.
+  /// Re-reads the Ghostty config or terminal.conf overrides.
   func reloadConfig() { refresh(AppModel.shared.config, force: true) }
 
   private func install(_ text: String, force: Bool) {
@@ -192,7 +185,7 @@ final class TerminalCache {
       }
       self.states[name] = s
       if self.focusWhenReady == name { self.focus(name) }
-      // The theme (or Ghostty config) may have changed while this state was being built.
+      // The config may have changed while this state was being built.
       if let latest = self.currentConfig, latest != config {
         s.controller.updateConfigSource(.generated(latest))
       }
@@ -201,8 +194,7 @@ final class TerminalCache {
         terminalMCP[name] = launch.mcp.map(Tmux.TerminalMCP.launched)
         return
       }
-      // The surface starts its command asynchronously. Only publish the
-      // report actually found on tmux, even if another window won creation.
+      // The surface starts asynchronously: publish only what tmux has, whoever created it.
       for delay in [0, 100, 200, 400, 800, 1600, 3200] {
         try? await Task.sleep(for: .milliseconds(delay))
         guard states[name] === s else { return }
@@ -214,7 +206,7 @@ final class TerminalCache {
     }
   }
 
-  /// Forget a session's state (its surface is torn down when no view shows it).
+  /// The surface is torn down when no view shows it.
   func remove(_ name: String) {
     pending.removeValue(forKey: name)?.cancel()
     states[name] = nil
@@ -230,8 +222,7 @@ final class TerminalCache {
     return currentConfig ?? ""
   }
 
-  /// Throwaway tmux config folder for isolated snapshot/check runs so they never rewrite the
-  /// installed app's `tmux.conf` / `tmux-copy-mode.conf`.
+  /// So isolated runs never rewrite the installed app's `tmux.conf` / `tmux-copy-mode.conf`.
   private static let isolatedConfDir = FileManager.default.temporaryDirectory
     .appendingPathComponent("walrus-tmux-isolated-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
 
@@ -252,16 +243,14 @@ final class TerminalCache {
   }
 }
 
-/// An embedded Ghostty terminal attached to a tmux session on the walrus socket.
-/// The tmux session outlives the view and the app, so terminals persist.
+/// Attached to a tmux session on the walrus socket, which outlives the view and the app.
 struct TerminalPane: View {
   let sessionName: String
   let cwd: String
   var makeCommand: (@MainActor () async -> TerminalLaunch)? = nil
-  /// False while kept mounted but hidden (e.g. in the hidden terminal panel): stops rendering and
-  /// gives up keyboard focus, so a hidden terminal never keeps receiving keystrokes.
+  /// False while mounted but hidden: stops rendering and never keeps receiving keystrokes.
   var visible = true
-  /// Take keyboard focus when the terminal appears or becomes visible again.
+  /// Take focus when the terminal appears or becomes visible again.
   var focusOnShow = false
 
   @Environment(\.terminalPaneVisible) private var paneVisible
@@ -302,8 +291,7 @@ struct TerminalPane: View {
     cache.prepare(name: sessionName, cwd: cwd, makeCommand: makeCommand)
   }
 
-  /// Drop first responder if (and only if) this terminal holds it — other panes' terminals
-  /// keep theirs.
+  /// Drops first responder only if this terminal holds it.
   static func resignFocus(_ state: TerminalViewState) {
     guard let view = state.attachedPlatformView, let window = view.window,
       window.firstResponder === view

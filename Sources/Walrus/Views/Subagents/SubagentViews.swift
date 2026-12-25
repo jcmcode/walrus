@@ -2,16 +2,13 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Either a harness-native subagent tool call (Claude Agent/Task, Codex) or a full
-/// interactive Walrus cross-agent subagent session.
+/// A native subagent tool call (Claude Agent/Task, Codex) or a full Walrus session.
 enum SubagentTarget: Hashable {
   case native(toolID: String, ownerThreadID: UUID?)
   case session(threadID: UUID)
 }
 
-/// Which subagent is open ("jumped into"). A stack, so a subagent launched by a
-/// subagent (native or cross-agent, arbitrarily nested) can be opened from inside
-/// and backed out of with ⌘[.
+/// A stack, so a subagent's own subagent can be opened from inside and backed out of with ⌘[.
 @MainActor
 @Observable
 final class SubagentNavigator {
@@ -35,7 +32,7 @@ final class SubagentNavigator {
     path = [target]
   }
 
-  /// A row in the panel or list: inside the sheet it pushes onto the stack, otherwise it opens the sheet.
+  /// Inside the sheet a pick pushes onto the stack, otherwise it opens the sheet.
   func select(_ target: SubagentTarget, inSheet: Bool, owner: UUID?) {
     if inSheet { show(target) } else { open(target, owner: owner) }
   }
@@ -52,8 +49,7 @@ final class SubagentNavigator {
   }
 }
 
-/// Extracts a Walrus cross-agent `subagent_id` from a `walrus` MCP tool call
-/// (`spawn_agent` / `send_to_agent`) so its transcript row links straight to the live session.
+/// The `subagent_id` in a `spawn_agent` / `send_to_agent` call, to link to the live session.
 enum WalrusSubagentLink {
   static func extractThreadID(from tool: ToolInfo) -> UUID? {
     let t = tool.title.lowercased()
@@ -152,7 +148,6 @@ func crossSubagentName(_ thread: ThreadInfo) -> String {
   return thread.title
 }
 
-/// What the subagent is doing now (running) or what it concluded.
 func subagentActivityLine(_ info: SubagentInfo) -> String? {
   if info.isRunning {
     if let last = info.visibleChildren.last(where: { $0.kind == .tool })?.tool { return last.title }
@@ -169,8 +164,8 @@ func subagentActivityLine(_ info: SubagentInfo) -> String? {
 @MainActor
 func crossSubagentActivityLine(_ session: ThreadSession?) -> String? {
   guard let session else { return nil }
-  // `summary`, not `items`: a streaming child would otherwise re-render this card in its
-  // parent's transcript on every flush and rescan the child's whole transcript each time.
+  // `summary`, not `items`: a streaming child would otherwise re-render this card in its parent's
+  // transcript on every flush and rescan the child's whole transcript.
   let summary = session.summary
   if session.isBusy {
     if let title = summary.lastToolTitle { return title }
@@ -182,7 +177,7 @@ func crossSubagentActivityLine(_ session: ThreadSession?) -> String? {
   return summary.lastUserPrompt.map(subagentFirstLine)
 }
 
-/// First non-empty line, with light markdown markup removed (for one-line previews).
+/// First non-empty line, without light markdown markup.
 func subagentFirstLine(_ s: String) -> String {
   var line = s.split(whereSeparator: \.isNewline)
     .first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
@@ -195,7 +190,7 @@ func subagentFirstLine(_ s: String) -> String {
 @MainActor
 func copySubagentID(_ id: UUID) { NSPasteboard.copyText(id.uuidString.lowercased()) }
 
-/// The one-line summary under a detail header: whatever is known, in order.
+/// Whatever is known, in order.
 @MainActor
 private func subagentMetaLine(_ parts: [String?]) -> some View {
   Text(parts.compactMap { $0 }.joined(separator: "  ·  "))
@@ -204,7 +199,6 @@ private func subagentMetaLine(_ parts: [String?]) -> some View {
     .lineLimit(1)
 }
 
-/// Small capsule tag: agent name and nested count on a cross-agent card, readiness in setup.
 @MainActor
 func subagentTag(_ text: String, color: Color) -> some View {
   Text(text)
@@ -214,7 +208,6 @@ func subagentTag(_ text: String, color: Color) -> some View {
     .background(color.opacity(0.14), in: Capsule())
 }
 
-/// A transcript card's second line: latest activity, tool count, and the "Open ›" / "Inspect ›" hint.
 @MainActor
 private func cardActivity(_ line: String?, running: Bool, tools: Int?, hint: String, hover: Bool) -> some View {
   HStack(spacing: 6) {
@@ -238,7 +231,6 @@ private func cardActivity(_ line: String?, running: Bool, tools: Int?, hint: Str
   }
 }
 
-/// Trail button back to the previous subagent (⌘[).
 @MainActor
 private func subagentBackButton(_ label: String, action: @escaping () -> Void) -> some View {
   Button(action: action) {
@@ -268,7 +260,6 @@ private func subagentCloseButton(action: @escaping () -> Void) -> some View {
 }
 
 extension View {
-  /// Panel fill, rounded clip and hover border shared by both transcript cards.
   fileprivate func subagentCardChrome(hover: Bool) -> some View {
     background(hover ? Theme.raised : Theme.panel, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
       .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))
@@ -282,8 +273,7 @@ extension View {
 
 // MARK: - Transcript cards
 
-/// The launching Agent/Task tool call, rendered as a subagent card. Click to open
-/// its own transcript.
+/// The launching Agent/Task tool call. Click to open its own transcript.
 struct SubagentCard: View {
   let toolID: String
   let info: SubagentInfo
@@ -328,8 +318,7 @@ struct SubagentCard: View {
   }
 }
 
-/// Transcript card for a Walrus cross-agent `spawn_agent` / `send_to_agent` tool call.
-/// Clicking jumps straight into the child agent's full interactive session view.
+/// A `spawn_agent` / `send_to_agent` tool call. Clicking opens the child's full session.
 struct CrossSubagentCard: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
@@ -387,8 +376,8 @@ struct CrossSubagentCard: View {
 
 // MARK: - Detail ("jump into" a subagent)
 
-/// Where the top and bottom of the transcript sit in the detail scroll view's space. The top
-/// moves only when the user scrolls; the bottom also moves when content grows.
+/// Where the transcript's top and bottom sit in the scroll view's space. The top moves only when
+/// the user scrolls; the bottom also moves when content grows.
 private struct DetailMarkers: Equatable {
   var top: CGFloat?
   var bottom: CGFloat?
@@ -406,19 +395,17 @@ private struct DetailMarkersKey: PreferenceKey {
 /// Last seen content top. A reference type so updating it on every scroll frame redraws nothing.
 private final class ScrollMemory { var top: CGFloat? }
 
-/// Detailed view for either a harness-native subagent transcript OR a full interactive
-/// Walrus cross-agent subagent session (with its own composer and nested subagents).
+/// A native subagent's transcript, or a full interactive Walrus subagent session.
 struct SubagentDetailView: View {
   let session: ThreadSession
   var onOpenFile: ((String, ThreadInfo) -> Void)? = nil
-  /// Snapshot/testing: show this native tool id instead of the navigator's.
+  /// For snapshots: show this native tool id instead of the navigator's.
   var fixedID: String? = nil
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   @State private var promptExpanded = false
   @State private var pinnedToBottom = true
   @State private var viewportHeight: CGFloat = 0
-  /// Plain storage, not state: only read in the preference callback, never drawn.
   @State private var memory = ScrollMemory()
   private var nav: SubagentNavigator { SubagentNavigator.shared }
 
@@ -530,10 +517,8 @@ struct SubagentDetailView: View {
     }
     return ScrollViewReader { proxy in
       ScrollView {
-        // Eager on purpose, like the sidebar (603b094). A live sample of a hung 0.1.77 showed
-        // this stack as a LazyVStack spinning the main thread at 100% for half an hour with
-        // nothing streaming: its own AllItemsPhaseMutation transactions re-dirtied layout
-        // every pass and never settled. A subagent holds tens of mostly collapsed rows.
+        // Eager on purpose, like the sidebar (603b094): as a LazyVStack this spun the main thread
+        // at 100% (0.1.77), its own AllItemsPhaseMutation re-dirtying layout every pass.
         VStack(alignment: .leading, spacing: 0) {
           if let prompt = info.prompt, !prompt.isEmpty {
             section("Prompt")
@@ -584,8 +569,7 @@ struct SubagentDetailView: View {
         Color.clear.onChange(of: g.size.height, initial: true) { _, h in viewportHeight = h }
       })
       .onPreferenceChange(DetailMarkersKey.self) { m in
-        // Unpin only when the content top rises (the user scrolled up): growth at the end
-        // moves the bottom marker but never the top. Re-pin once the end is back in view.
+        // Unpin only when the content top rises (a scroll up): growth never moves the top.
         if let top = m.top {
           if let last = memory.top, top > last + 1, pinnedToBottom { pinnedToBottom = false }
           memory.top = top
@@ -594,7 +578,6 @@ struct SubagentDetailView: View {
           pinnedToBottom = true
         }
       }
-      // Follow new activity only while the user is at the bottom; scrolling up to read stays put.
       .onChange(of: kids.count) { if pinnedToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
       .environment(\.fileLinks, links)
     }
@@ -641,9 +624,7 @@ struct SubagentDetailView: View {
 
 // MARK: - Full interactive detail view for a Walrus cross-agent subagent
 
-/// Renders a spawned cross-agent subagent as a complete interactive session:
-/// full live transcript, its own subagents in the header, and its own ComposerView
-/// so you can talk to it directly or dock it into a split pane.
+/// With its own subagents and composer; it can also be docked into a split pane.
 private struct CrossSubagentDetailView: View {
   @Environment(AppModel.self) private var model
   let childThread: ThreadInfo
@@ -682,7 +663,7 @@ private struct CrossSubagentDetailView: View {
         .attachmentDropZone(enabled: canCompose, composerTargeted: composerDropTargeted) {
           model.attach($0, to: session.thread.id)
         }
-        // Fresh composer state (draft text, focus, drag) per subagent shown in this sheet.
+        // Fresh composer state (draft text, focus, drag) per subagent shown.
         .id(session.thread.id)
       } else {
         ProgressView()

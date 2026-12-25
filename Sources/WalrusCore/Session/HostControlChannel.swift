@@ -9,15 +9,13 @@ extension SessionDelivery: HostDeliveryReply {
   package var deliverySequence: Int { sequence }
 }
 
-/// Every request the GUI makes of its session host, deliveries included, crosses the socket one
-/// at a time on a background queue, in the order the main actor issued it. The host answers
-/// each request in its own task, so waiting for each reply is what keeps a send from overtaking
-/// an earlier mode change. Replies are decoded on that queue and handed to the main actor in
-/// the same order.
+/// Every request the GUI makes of its session host crosses the socket one at a time on a background
+/// queue, in the order the main actor issued it. The host answers each in its own task, so waiting
+/// for each reply is what keeps a send from overtaking an earlier mode change. Replies reach the
+/// main actor in the same order.
 ///
-/// Each acknowledging request carries the newest delivery sequence this queue has received. The
-/// host only builds delivery N+1 once a request acknowledges N, so deliveries reach the main
-/// actor strictly in sequence, and one not newer than the last applied is a repeat.
+/// An acknowledging request carries the newest delivery sequence received. The host builds delivery
+/// N+1 only once N is acknowledged, so a delivery not newer than the last applied is a repeat.
 package final class HostControlChannel: @unchecked Sendable {
   package typealias Transport = @Sendable (_ method: String, _ params: [String: JSON],
     _ timeout: TimeInterval?) throws -> JSON
@@ -30,14 +28,14 @@ package final class HostControlChannel: @unchecked Sendable {
   private var inbox: [@MainActor () -> Void] = []
   private var flushScheduled = false
   private var outstanding = 0
-  /// Called on the control queue when a request times out. The client drops its connection
-  /// there, so the delivery loop's long poll fails and reports the host as disconnected.
+  /// Called on the control queue when a request times out. The client drops its connection, so the
+  /// delivery loop's long poll fails and reports the host as disconnected.
   package var onStall: (@Sendable () -> Void)?
   /// Set (on `queue`) by the first request that failed for want of a connection. Later controls
-  /// were issued assuming the earlier ones landed (a send after a Plan-mode switch), so they
-  /// fail with it instead of quietly running on a new connection. Only a new client clears it.
+  /// assumed the earlier ones landed (a send after a Plan-mode switch), so they fail too. Only a
+  /// new client clears it.
   private var lostConnection: Error?
-  /// Called once, on the control queue, when the connection is first found lost.
+  /// Called once, on the control queue.
   package var onConnectionLost: (@Sendable (Error) -> Void)?
 
   package init(sequence: Int, transport: @escaping Transport) {
@@ -45,12 +43,11 @@ package final class HostControlChannel: @unchecked Sendable {
     self.transport = transport
   }
 
-  /// Whether a request has been issued whose outcome the main actor hasn't seen yet.
+  /// Whether the main actor has yet to see the outcome of an issued request.
   package var hasOutstanding: Bool { lock.withLock { outstanding > 0 } }
 
-  /// Queue a request behind every earlier one. `decode` runs off the main actor;
-  /// `completion` runs on it, after the completions of every earlier request.
-  /// `extra` adds parameters that are costly to build (a transcript digest), on the queue.
+  /// `decode` runs off the main actor; `completion` on it, after every earlier request's. `extra`
+  /// adds parameters that are costly to build (a transcript digest), on the queue.
   package func submit<T>(_ method: String, params: [String: JSON] = [:], acknowledge: Bool = false,
     timeout: TimeInterval?, extra: (@Sendable () -> [String: JSON])? = nil,
     decode: @escaping @Sendable (JSON) throws -> T,
@@ -64,7 +61,6 @@ package final class HostControlChannel: @unchecked Sendable {
     }
   }
 
-  /// Queue a request whose reply is a session delivery.
   func submitDelivery(_ method: String, params: [String: JSON] = [:], timeout: TimeInterval?,
     extra: (@Sendable () -> [String: JSON])? = nil,
     completion: @escaping @MainActor (Result<SessionDelivery, Error>) -> Void) {
@@ -72,13 +68,11 @@ package final class HostControlChannel: @unchecked Sendable {
       decode: { try $0.unpack(SessionDelivery.self) }, completion: completion)
   }
 
-  /// Wait on the main actor for a request that has to answer synchronously (launch, Quit, update
-  /// handoff). It goes out after everything queued before it, and those earlier replies are
-  /// applied before this returns. The wait is bounded, and so is the request: one that reaches
-  /// the front after its caller gave up is dropped, and one sent late only gets what is left of
-  /// the wait. Otherwise a handoff stuck behind a stalled control could report failure and then
-  /// release the host anyway. Lifecycle calls go out even after the connection was lost: they
-  /// are how this window lets go of its agents.
+  /// Wait (bounded) on the main actor for a request that has to answer synchronously (launch, Quit,
+  /// update handoff), after everything queued before it. A request whose caller gave up is dropped,
+  /// and a late one gets only the rest of the wait: a handoff stuck behind a stalled control must
+  /// not report failure and then release the host anyway. Lifecycle calls go out even after the
+  /// connection was lost: they are how this window lets go of its agents.
   @MainActor
   package func call<T>(_ method: String, params: [String: JSON] = [:], acknowledge: Bool = false,
     timeout: TimeInterval, decode: @escaping @Sendable (JSON) throws -> T) throws -> T {
@@ -116,17 +110,16 @@ package final class HostControlChannel: @unchecked Sendable {
     flush()
   }
 
-  /// The link was found lost elsewhere (the delivery poll): fail later controls as well.
+  /// The delivery poll found the link lost: fail later controls as well.
   package func connectionLost(_ error: Error) {
     queue.async { [self] in
       if lostConnection == nil { lostConnection = error }
     }
   }
 
-  /// Whether a control that failed reached the host. False: it was never written (the link
-  /// was already lost, or could not be dialled) or the host refused it. True: the host
-  /// answered, but the reply could not be read. Nil: written, then the link dropped or the
-  /// reply was late, so the host may or may not have acted on it.
+  /// Whether a failed control reached the host. False: never written, or refused. True: answered,
+  /// but unreadably. Nil: written, then the link dropped or the reply was late, so the host may
+  /// have acted.
   package static func reachedHost(_ error: Error) -> Bool? {
     switch error {
     case is NotSent, is RPCError: return false
@@ -138,8 +131,7 @@ package final class HostControlChannel: @unchecked Sendable {
     }
   }
 
-  /// What a send that failed with `error` tells the user once its prompt is back in the
-  /// composer (`reached` from `reachedHost`).
+  /// What the user is told once the prompt of a failed send is back in the composer.
   package static func unsentNotice(_ error: Error, reached: Bool?) -> String {
     var reason = error.localizedDescription
     if reason.hasSuffix(".") { reason.removeLast() }
@@ -149,14 +141,12 @@ package final class HostControlChannel: @unchecked Sendable {
         + "dropped. It is back in the composer: check the transcript before sending it again."
   }
 
-  /// A control failed without being written, for the reason `underlying`.
   package struct NotSent: LocalizedError {
     package let underlying: Error
     package init(_ underlying: Error) { self.underlying = underlying }
     package var errorDescription: String? { underlying.localizedDescription }
   }
 
-  /// The host answered, but not in a form this window reads.
   struct UnreadableReply: LocalizedError {
     let underlying: Error
     var errorDescription: String? { underlying.localizedDescription }
@@ -199,8 +189,8 @@ package final class HostControlChannel: @unchecked Sendable {
     }
   }
 
-  /// One completion at a time, so a completion that waits on `call` (and flushes again)
-  /// can't run later replies ahead of the earlier ones still in this pass.
+  /// One completion at a time, so one that waits on `call` (and flushes again) can't run later
+  /// replies ahead of earlier ones.
   @MainActor
   package func flush() {
     while let next = lock.withLock({ () -> (@MainActor () -> Void)? in

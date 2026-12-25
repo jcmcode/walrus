@@ -1,7 +1,6 @@
 import Foundation
 
-/// Finds a Swift file's declarations and what they mention. Not a compiler: types are followed
-/// only where the source writes them down or where they come from a single plain expression.
+/// Follow only explicit types or those inferred from a single simple expression.
 struct SwiftCodeScanner {
   private var s: ScanState
   private var i = 0
@@ -9,7 +8,6 @@ struct SwiftCodeScanner {
   private var lastOpen = -1
   /// What the `switch` whose body comes next is on.
   private var subject: ScannedValue?
-  /// Where that body opens.
   private var switched = -1
   /// The label of the trailing closure that comes next.
   private var closureLabel: String?
@@ -330,7 +328,6 @@ struct SwiftCodeScanner {
     guard let label = Self.handsOn[name], s.token(open).is("("), s.token(open - 1).isWord(name),
       let start = arguments(open, label: label).first
     else { return nil }
-    // `Binding(get: { tint }, set: { … })`
     if label == "get" { return s.token(start).is("{") ? result(ofClosure: start).map { ($0, label) } : nil }
     guard ["type", "for", "_"].contains(label) else { return value(start).map { ($0, label) } }
     // `loadTransferable(type: Foo.self)` gives a `Result` of one, and a preference key what it is of.
@@ -428,7 +425,6 @@ struct SwiftCodeScanner {
       let (type, end) = type(start, s.closing(open) - 1)
       return isMetatype(end) ? type.map { .type($0) } : nil
     }
-    // `Task.detached(priority: .utility, operation: { … })`
     if name == "detached" || name == "Task", let operation = arguments(open, label: "operation").first { start = operation }
     if s.token(start).is("{") { return result(ofClosure: start, depth: depth).map { .returns($0) } }
     guard s.token(start).is("\\") else {
@@ -460,7 +456,6 @@ struct SwiftCodeScanner {
     /// After `in`, or after the brace.
     var body: Int
     var named = false
-    /// `() -> Foo in`
     var result: TypeName?
   }
 
@@ -508,7 +503,6 @@ struct SwiftCodeScanner {
     var list = i + 1
     while s.token(list).is("@") { list += 2 }
     if s.token(list).is("["), head.body > i + 1 {
-      // `[weak self, id = thread.id]`
       for p in (list + 1)..<|min(s.closing(list), list + 60) where s.token(p).is("=") && s.token(p - 1).kind == .word {
         s.local(s.token(p - 1).text, inside, value(p + 1))
       }
@@ -595,7 +589,6 @@ struct SwiftCodeScanner {
         i += 1  // `private(set)`
         return
       case "import":
-        // `import struct Foo.Bar`
         i += 1
         while i < s.tokens.count, !s.token(i).startsLine { i += 1 }
         return
@@ -721,8 +714,7 @@ struct SwiftCodeScanner {
     i += 1
   }
 
-  /// Whether what stands before the dot is asked itself, and not what is in it: `a.b`, not `a?.b` or `a!.b`.
-  /// Only told for the two an optional has too, as this is read for every name.
+  /// Check direct access only for methods shared with Optional to avoid work on every name.
   private func isDirect(_ name: String, _ dot: Int) -> Bool {
     guard name == "map" || name == "flatMap" else { return false }
     let before = s.token(dot - 1)
@@ -735,8 +727,7 @@ struct SwiftCodeScanner {
     return result(ofClosure: start).map { ScannedValue(chain: [ChainPart(name: "", value: .closure($0))], at: start) }
   }
 
-  /// What a call is given after its first argument. Those without a label only say what a generic
-  /// function returns, so they are left out where nobody asks.
+  /// Keep later unlabeled arguments only for generic return inference.
   private func others(_ rest: [(label: String, start: Int)], alone: Bool) -> [(label: String, value: ScannedValue)] {
     var out: [(label: String, value: ScannedValue)] = []
     for (label, start) in rest.prefix(4) where label != "_" || !alone {
@@ -769,8 +760,7 @@ struct SwiftCodeScanner {
     return n >= 0 && s.chains[n].open > s.opened ? s.chains[n] : nil
   }
 
-  /// What the `.name` whose dot is at `dot` is a member of. The same for any expression that
-  /// starts there, of which it is one side.
+  /// Infer a leading dot's type from the enclosing expression.
   private func expected(at dot: Int, depth: Int = 0) -> ChainValue? {
     guard depth < 4 else { return nil }
     var start = dot
@@ -819,8 +809,7 @@ struct SwiftCodeScanner {
     }
   }
 
-  /// Where the `a ? b : c` starts that the mark at `mark` is part of, when everything before it
-  /// on the way there can only be its condition.
+  /// Scan back only through tokens that can belong to the ternary condition.
   private func choice(around mark: Int) -> Int? {
     var p = mark - 1, level = 0
     while p >= 0, p > mark - 200 {
@@ -879,8 +868,7 @@ struct SwiftCodeScanner {
 
   private func after(_ p: Int) -> CodeToken { s.token(p + 1) }
 
-  /// Where the body of the `if`, `for` or `switch` whose condition starts at `start` opens. A
-  /// closure in a condition has to be in brackets, so it is the first brace outside any.
+  /// The first unbracketed brace opens the body because condition closures require brackets.
   private func bodyOpen(_ start: Int) -> Int? {
     var p = start
     while p < s.tokens.count, p < start + 600 {
@@ -897,8 +885,7 @@ struct SwiftCodeScanner {
     return nil
   }
 
-  /// What a `do` throws, as Swift infers it: everything it tries has to throw one type. Nil when
-  /// something in it is more than a plain chain of calls.
+  /// Infer one shared thrown type only for simple call chains.
   private func tried(_ body: Range<Int>) -> ScannedValue? {
     guard body.count < 600 else { return nil }
     var out: [ScannedValue] = []
@@ -1089,7 +1076,6 @@ struct SwiftCodeScanner {
     return p
   }
 
-  /// The labels of the call whose `(` is at `open`.
   private func arguments(_ open: Int) -> [String] {
     var rest: [(label: String, start: Int)] = []
     return arguments(open, &rest)
@@ -1168,7 +1154,6 @@ struct SwiftCodeScanner {
     i += 1
     var name = s.token(i).text
     i += 1
-    // `extension Outer.Inner`
     while s.token(i).is("."), s.token(i + 1).kind == .word {
       name = s.token(i + 1).text
       i += 2
@@ -1314,7 +1299,6 @@ struct SwiftCodeScanner {
     let start = i
     i += 1
     guard s.token(i).kind == .word, !isKeyword(i) else {
-      // `let (a, b) = …`
       if s.token(i).is("(") {
         let end = s.closing(i)
         let set = s.token(end).is("=")
@@ -1480,7 +1464,6 @@ struct SwiftCodeScanner {
     return out
   }
 
-  /// Where a type that starts at `start` stops.
   private func typeEnd(_ start: Int) -> Int {
     var p = start
     while p < s.tokens.count {
@@ -1513,8 +1496,7 @@ struct SwiftCodeScanner {
     }
   }
 
-  /// Mentions the type written at `at`, and returns where its last name is: `Outer.Middle.Inner`
-  /// is one type, the last, and only mentions the others.
+  /// Only the last name identifies the nested type. Record outer names as mentions.
   private mutating func refer(type at: Int, _ role: CodeLinkRole, from: Int? = nil) -> Int {
     var p = at
     var outer: [ChainPart] = []
@@ -1541,7 +1523,6 @@ struct SwiftCodeScanner {
 
   private func typeName(_ range: Range<Int>) -> TypeName? { type(range.lowerBound, range.upperBound).type }
 
-  /// The type at `start`, and where it ends.
   private func type(_ start: Int, _ limit: Int, depth: Int = 0) -> (type: TypeName?, end: Int) {
     guard depth < 8 else { return (nil, limit) }
     var p = start, isAutomatic = false
@@ -1637,8 +1618,7 @@ struct SwiftCodeScanner {
 
   // MARK: Expressions
 
-  /// What the expression at `start` is, when it is a chain that can be followed, or starts with
-  /// one that decides: `a ?? b`, `a as? B`. With `end`, it has to be all there is up to there.
+  /// Infer from the leading chain. A supplied end requires a complete match.
   private func value(_ start: Int, depth: Int = 0, upTo end: Int? = nil) -> ScannedValue? {
     guard depth < 9 else { return nil }
     if s.token(start).is("!") { return chosen(after: start + 1, depth: depth, upTo: end) }
@@ -1697,7 +1677,6 @@ struct SwiftCodeScanner {
     return nil
   }
 
-  /// What a chain can start with, and what follows it.
   private func head(_ p: Int, depth: Int = 0) -> (part: ChainPart, end: Int)? {
     guard depth < 9 else { return nil }
     let t = s.token(p)
@@ -1738,7 +1717,6 @@ struct SwiftCodeScanner {
     return (ChainPart(name: "", value: parts.count == 1 ? .of(one.value) : .object(parts)), end)
   }
 
-  /// The chain at `start` and where it ends.
   private func expression(_ start: Int, depth: Int = 0) -> (chain: [ChainPart], end: Int)? {
     var p = start
     while s.token(p).isWord("try") || s.token(p).isWord("await") || ((s.token(p).is("?") || s.token(p).is("!")) && s.token(p - 1).isWord("try")) { p += 1 }

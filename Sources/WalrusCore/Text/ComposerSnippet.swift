@@ -1,21 +1,15 @@
 import Foundation
 
-/// Text the user hands to an agent from another pane (a terminal's scrollback, a page's
-/// console errors), formatted for the composer. It is only ever inserted, never sent: the
-/// user reads it and adds their question first.
+/// Insert snippets for user review. Never send them automatically.
 public enum ComposerSnippet {
-  /// Terminal scrollback is capped at this many lines and UTF-8 bytes: enough for a stack trace or
-  /// a failing test, without one click costing the agent a whole build log.
+  /// Cap lines and UTF-8 bytes to fit a trace without including a whole build log.
   public static let terminalLines = 200
   public static let terminalBytes = 16_000
-  /// Console errors: the newest few, each cut to this many bytes, marker included (a
-  /// minified bundle logs whole lines).
+  /// Limit each recent error in bytes including its marker. Minified lines can span a bundle.
   public static let consoleErrors = 20
   public static let consoleErrorBytes = 1_000
 
-  /// `body` in a fenced block under a one-line `title`, ending with a blank line so typing
-  /// continues below it. The fence is longer than any run of backticks in the body, so
-  /// output that itself contains a fence can't close the block early.
+  /// Use a longer fence than any embedded backtick run so the output can't close it early.
   public static func fenced(_ body: String, title: String, info: String = "") -> String {
     let fence = CIFailures.fence(for: body)
     return "\(title)\n\(fence)\(info)\n\(body)\n\(fence)\n\n"
@@ -23,10 +17,8 @@ public enum ComposerSnippet {
 
   // MARK: Terminal
 
-  /// A raw `capture-pane` dump made presentable: escape sequences and stray control
-  /// characters removed, trailing spaces and the blank rows below the prompt dropped, then
-  /// the last `maxLines` lines, cut further (from the top, at a line break) to `maxBytes`
-  /// of UTF-8, the "trimmed" line included.
+  /// Strip controls, escapes, trailing spaces and blank rows. Keep the last maxLines within maxBytes
+  /// of UTF-8 including the trim notice, cutting at line breaks.
   public static func cleanTerminal(
     _ raw: String, maxLines: Int = terminalLines, maxBytes: Int = terminalBytes
   ) -> String {
@@ -43,8 +35,7 @@ public enum ComposerSnippet {
     // Joined size: every line plus the newlines between them.
     var bytes = lines.reduce(0) { $0 + $1.utf8.count } + max(0, lines.count - 1)
     guard bytes > maxBytes else { return lines.joined(separator: "\n") }
-    // The marker line counts toward the cap too. A cap too small to hold it gets no marker:
-    // just as much of the end as fits.
+    // Count the marker toward the cap. Prefer the tail if the marker won't fit.
     let marked = maxBytes > trimmedMarker.utf8.count + 1
     let budget = marked ? maxBytes - trimmedMarker.utf8.count - 1 : max(0, maxBytes)
     while bytes > budget, lines.count > 1 {
@@ -61,8 +52,7 @@ public enum ComposerSnippet {
   static let trimmedMarker = "… (earlier output trimmed)"
   static let cutMarker = " … (cut)"
 
-  /// The longest start of `s` that fits `maxBytes` of UTF-8 without splitting a character
-  /// (an emoji is four bytes or, joined with others, many more).
+  /// Respect UTF-8 byte limits without splitting characters.
   package static func prefix(_ s: String, maxBytes: Int) -> Substring {
     var used = 0
     var end = s.startIndex
@@ -112,14 +102,12 @@ public enum ComposerSnippet {
     if let ansi {
       out = ansi.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "")
     }
-    // Whatever control characters are left (a bell, a lone escape, backspaces) would be
-    // invisible noise in the composer.
+    // Strip leftover invisible controls before insertion.
     out.unicodeScalars.removeAll { $0.value < 0x20 && $0 != "\n" && $0 != "\t" && $0 != "\r" || $0.value == 0x7F }
     return out
   }
 
-  /// Text from a web page, for a message or a list: no escape sequences or control characters,
-  /// and none of the invisible ones that reorder or hide text, so it reads as what it is.
+  /// Remove escapes, controls and invisible characters that hide or reorder page text.
   package static func plain(_ s: String) -> String {
     var out = stripANSI(s)
     out.unicodeScalars.removeAll { c in
@@ -133,8 +121,7 @@ public enum ComposerSnippet {
 
   // MARK: Browser console
 
-  /// The composer text for a page's console errors (oldest first), or nil when there are none.
-  /// `url` is the page they came from; the newest `consoleErrors` are kept.
+  /// Keep recent errors in chronological order.
   public static func consoleErrors(_ errors: [String], url: String?) -> String? {
     pageLog(errors, noun: "browser console error", short: "error", url: url)
   }

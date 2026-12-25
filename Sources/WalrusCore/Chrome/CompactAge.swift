@@ -1,7 +1,6 @@
 import Foundation
 
-/// How long ago something happened, as short as a list row needs: "now", "7m", "2h", "3d",
-/// "5w", "2y". A sidebar title shares its line with this, so every character counts.
+/// Keep ages short to leave room for sidebar titles.
 public enum CompactAge {
   public static func text(since date: Date, now: Date = Date()) -> String {
     let minutes = Int(max(0, now.timeIntervalSince(date))) / 60

@@ -1,10 +1,8 @@
 import Foundation
 
-// Creating and editing issues. Reads and writes go through `gh api` with a JSON body, not
-// `gh issue create` / `edit`: their `--label` splits names on commas, and the REST reply is the
-// saved issue, so the list can show it without another fetch.
+// Creating and editing issues, through `gh api` with a JSON body: `gh issue create` / `edit` split
+// `--label` names on commas, and the REST reply is the saved issue, so no other fetch is needed.
 
-/// A repository on one GitHub host.
 public struct GitHubRepository: Equatable, Sendable {
   public var host: String
   public var owner: String
@@ -27,7 +25,6 @@ public struct GitHubRepository: Equatable, Sendable {
   public var slug: String { "\(owner)/\(name)" }
 }
 
-/// The parts of an issue the editor writes.
 public struct GitHubIssueDraft: Codable, Equatable, Sendable {
   public var title: String
   public var body: String
@@ -41,8 +38,8 @@ public struct GitHubIssueDraft: Codable, Equatable, Sendable {
     self.assignees = assignees
   }
 
-  /// GitHub's web editor saves CRLF line endings. They are read as plain newlines, so an
-  /// untouched description never counts as changed.
+  /// GitHub's web editor saves CRLF. Read as plain newlines, so an untouched description never
+  /// counts as changed.
   public init(_ item: GitHubItem) {
     self.init(
       title: item.title, body: item.body.replacingOccurrences(of: "\r\n", with: "\n"), labels: item.labels,
@@ -60,9 +57,8 @@ public struct GitHubIssueDraft: Codable, Equatable, Sendable {
   public var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
-/// An issue being written: what it was when editing began (empty for a new one) and what it
-/// says now. Knowing both lets a save send only what was changed, and notice when someone else
-/// changed the same text on GitHub meanwhile.
+/// An issue as it was when editing began (empty for a new one) and as it is now, so a save sends
+/// only what changed and notices when someone else changed the same text.
 public struct GitHubIssueEdit: Codable, Equatable, Sendable {
   public var original: GitHubIssueDraft
   public var draft: GitHubIssueDraft
@@ -78,13 +74,13 @@ public struct GitHubIssueEdit: Codable, Equatable, Sendable {
   public var assigneesChanged: Bool { Set(draft.assignees) != Set(original.assignees) }
   public var isChanged: Bool { titleChanged || bodyChanged || labelsChanged || assigneesChanged }
 
-  /// Take in the issue as GitHub has it now. Text not edited here follows GitHub, and labels
-  /// and people added or removed here are applied to GitHub's current ones. Returns what was
-  /// changed in both places: those keep the text typed here and the old `original`.
+  /// Take in the issue as GitHub has it now. Unedited text follows GitHub, and labels and people
+  /// added or removed here are applied to its current ones. Returns what changed in both places:
+  /// those keep the text typed here and the old `original`.
   @discardableResult
   public mutating func absorb(_ latest: GitHubIssueDraft) -> [Conflict] {
     var conflicts: [Conflict] = []
-    // As typed, not trimmed: a space may be the start of the next word.
+    // As typed: a trailing space may be the start of the next word.
     if draft.title == original.title {
       original.title = latest.title
       draft.title = latest.title
@@ -113,9 +109,9 @@ public struct GitHubIssueEdit: Codable, Equatable, Sendable {
     return conflicts
   }
 
-  /// `absorb`, keeping the text typed here where both sides changed it, so the next save
-  /// replaces GitHub's. Only for a save the user made after being told: until then a stored
-  /// draft keeps its old `original`, so reopening it warns again.
+  /// `absorb`, keeping the text typed here where both sides changed it, so the next save replaces
+  /// GitHub's. Only for a save made after the user was told: until then a stored draft keeps its
+  /// old `original`, so reopening it warns again.
   public mutating func keepMine(over latest: GitHubIssueDraft) {
     absorb(latest)
     original = latest
@@ -132,7 +128,7 @@ public struct GitHubIssueEdit: Codable, Equatable, Sendable {
   public enum Conflict: String, Sendable { case title, description }
 }
 
-/// What the editor offers: where the issue goes and the labels and people it can carry.
+/// Where the issue goes and the labels and people it can carry.
 public struct GitHubIssueForm: Equatable, Sendable {
   public struct Label: Equatable, Hashable, Sendable {
     public var name: String
@@ -144,14 +140,13 @@ public struct GitHubIssueForm: Equatable, Sendable {
   }
 
   public var repository: GitHubRepository
-  /// GitHub silently drops labels and assignees from anyone without triage access, so they
-  /// are only offered to those who have it.
+  /// GitHub silently drops labels and assignees from anyone without triage access, so only offer
+  /// them to those who have it.
   public var canTriage: Bool
   public var labels: [Label]
   public var people: [String]
-  /// The issue as it is on GitHub now; nil for a new one.
+  /// On GitHub now; nil for a new one.
   public var latest: GitHubItem?
-  /// The labels or people couldn't be listed.
   public var incomplete: Bool
 
   public init(
@@ -169,14 +164,14 @@ public struct GitHubIssueForm: Equatable, Sendable {
 
 public enum GitHubIssueSave: Equatable, Sendable {
   case saved(GitHubItem)
-  /// Someone changed the same text since editing began. Nothing was written.
+  /// Someone changed the same text meanwhile. Nothing was written.
   case conflict([GitHubIssueEdit.Conflict], latest: GitHubItem)
   case failed(GitHubError)
 }
 
 /// Every function blocks; call off the main thread.
 public enum GitHubIssues {
-  /// Runs one `gh` command with optional standard input. Tests pass a stand-in.
+  /// `input` is standard input. Tests pass a stand-in.
   package typealias Runner = @Sendable (_ args: [String], _ input: String?) -> Shell.Result
 
   package static func gh(cwd: String) -> Runner {
@@ -192,14 +187,14 @@ public enum GitHubIssues {
 
   // MARK: Loading
 
-  /// The editor's choices for a new issue, or for `item` with its current text.
+  /// For a new issue, or for `item` with its current text.
   public static func form(cwd: String, item: GitHubItem?) -> Result<GitHubIssueForm, GitHubError> {
     form(item: item, run: gh(cwd: cwd))
   }
 
   package static func form(item: GitHubItem?, run: @escaping Runner) -> Result<GitHubIssueForm, GitHubError> {
-    // An existing issue names its own repository. For a new one `gh` picks the one it also
-    // lists issues from.
+    // An existing issue names its own repository. For a new one, use the one `gh` lists issues
+    // from.
     var view = ["gh", "repo", "view"]
     if let item {
       guard let repo = GitHubRepository(url: item.url) else { return .failure(GitHubError("This issue has no address.")) }
@@ -270,7 +265,8 @@ public enum GitHubIssues {
     let r = run(api(repo, "issues/\(number)"), nil)
     guard r.ok else { return .failure(failure(r, writing: false)) }
     guard let item = parse(r.stdout) else { return .failure(GitHubError("Couldn't read issue #\(number) from GitHub.")) }
-    // GitHub answers for a transferred issue with the one it became. Never write to the old address.
+    // GitHub answers for a transferred issue with the one it became. Never write to the old
+    // address.
     let now = GitHubRepository(url: item.url)
     guard item.number == number,
       now?.host.lowercased() == repo.host.lowercased(),
@@ -302,8 +298,8 @@ public enum GitHubIssues {
     return send("POST", "issues", fields, to: repo, run: run)
   }
 
-  /// Reads the issue again, then sends only the fields `edit` changed. Refuses when someone
-  /// else changed the same title or description since `edit.original`.
+  /// Reads the issue again, then sends only the fields `edit` changed. Refuses when someone else
+  /// changed the same title or description since `edit.original`.
   public static func save(
     _ edit: GitHubIssueEdit, number: Int, in repo: GitHubRepository, cwd: String
   ) -> GitHubIssueSave {
@@ -354,7 +350,7 @@ public enum GitHubIssues {
 
   /// `gh api` prints the reason on stderr as "gh: Not Found (HTTP 404)".
   package static func failure(_ r: Shell.Result, writing: Bool) -> GitHubError {
-    // A write whose answer never came may still have happened, and trying again would post it twice.
+    // A write whose answer never came may have happened: trying again could post it twice.
     if r.status == 124, writing {
       return GitHubError(
         "GitHub took too long to answer, so this may already be saved. Check on GitHub before trying again.",
@@ -377,7 +373,7 @@ public enum GitHubIssues {
 
   // MARK: Parsing
 
-  /// One issue in the REST API's shape.
+  /// In the REST API's shape.
   package static func parse(_ json: String) -> GitHubItem? {
     guard var o = object(json), o["number"] != nil, let url = o["html_url"] as? String else { return nil }
     o["url"] = url
@@ -394,8 +390,8 @@ public enum GitHubIssues {
 
   // MARK: The list
 
-  /// The result of a fetch that began at `started`, with the issues saved after that on top:
-  /// the fetch may have read them before the save. `late` is what the next fetch still needs.
+  /// A fetch that began at `started`, with the issues saved after that on top: it may have read
+  /// them before the save. `late` is what the next fetch still needs.
   public static func merging(
     _ writes: [(item: GitHubItem, at: Date)], into items: [GitHubItem], fetchStarted started: Date
   ) -> (items: [GitHubItem], late: [(item: GitHubItem, at: Date)]) {
@@ -403,8 +399,7 @@ public enum GitHubIssues {
     return (late.reduce(items) { applying($1.item, to: $0) }, late)
   }
 
-  /// `items` with `written` put in place of its older copy, or added. One that isn't open
-  /// leaves, because the list only holds open ones.
+  /// `written` replaces its older copy or is added. One that isn't open leaves the list.
   public static func applying(_ written: GitHubItem, to items: [GitHubItem]) -> [GitHubItem] {
     var out = items.filter { $0.id != written.id }
     if written.state == "OPEN" { out.append(written) }
@@ -412,8 +407,8 @@ public enum GitHubIssues {
   }
 }
 
-/// Unsent issue text, one per project and issue, kept on disk so closing the editor, an update
-/// or a crash doesn't lose it.
+/// Unsent issue text, one per project and issue, kept on disk so closing the editor, an update or a
+/// crash doesn't lose it.
 public final class GitHubIssueDraftStore: @unchecked Sendable {
   private let url: URL?
   private let lock = NSLock()
@@ -473,6 +468,5 @@ public final class GitHubIssueDraftStore: @unchecked Sendable {
     }
   }
 
-  /// Block until pending writes finish.
   public func flush() { queue.sync {} }
 }

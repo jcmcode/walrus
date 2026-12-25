@@ -19,8 +19,8 @@ public final class TranscriptRow: Identifiable {
     items.indices.map { TranscriptRow(items[$0], previousKind: $0 > 0 ? items[$0 - 1].kind : nil) }
   }
 
-  /// Rows for `items`, reusing `old` rows whose identity (id + previous kind) still
-  /// matches so only rows whose item actually changed invalidate their observers.
+  /// Reuses `old` rows whose identity (id + previous kind) matches, so only changed rows invalidate
+  /// their observers.
   static func reconcile(_ old: [TranscriptRow], with items: [ChatItem]) -> [TranscriptRow] {
     var byID: [String: TranscriptRow] = [:]
     byID.reserveCapacity(old.count)
@@ -38,14 +38,13 @@ public final class TranscriptRow: Identifiable {
 
 /// Live state + controls for one thread's agent. The UI binds to this.
 ///
-/// `currentMode` / `currentModel` show the value the agent confirmed, so a failed change
-/// reverts the picker. `onThreadChange` fires when ThreadInfo should be persisted, and
-/// `onItemsChange` after each turn and (debounced ~1s) while streaming, to cache the transcript.
+/// `currentMode` / `currentModel` show what the agent confirmed, so a failed change reverts the
+/// picker. `onItemsChange` fires after each turn and (debounced ~1s) while streaming.
 @MainActor
 @Observable
 public class ThreadSession {
   public internal(set) var thread: ThreadInfo
-  /// Launch spec. Changes via `updateSpec` take effect on the next connect.
+  /// Changes via `updateSpec` take effect on the next connect.
   public private(set) var spec: AgentSpec
 
   public private(set) var rows: [TranscriptRow]
@@ -65,14 +64,12 @@ public class ThreadSession {
       onRowEdits?(nil)
     }
   }
-  /// Counts and previews for cards and headers. Unlike `items`, it changes only when one of
-  /// them does, not on every streaming flush.
+  /// Unlike `items`, changes only when a count or preview does, not on every streaming flush.
   public private(set) var summary = TranscriptSummary()
   public var status: ThreadStatus = .idle
   public var permission: PermissionPrompt?
   public var lastError: String?
-  /// Shown beside a prompt restored by the host until the next send. A queued follow-up
-  /// can be refused while its preceding turn is still running or waiting for permission.
+  /// Shown beside a prompt restored by the host until the next send.
   public package(set) var submissionNotice: String?
   package static let transcriptSaveRefusal =
     "Message not sent. Walrus couldn’t confirm the transcript was saved. Try sending again."
@@ -91,10 +88,9 @@ public class ThreadSession {
     return min(100, Double(u) / Double(s) * 100)
   }
 
-  /// True once an agent session exists (created or loaded) and the process is alive.
+  /// An agent session exists and the process is alive.
   public internal(set) var isConnected = false
-  /// Messages sent while connecting / mid-turn, waiting to be sent.
-  /// A Retry attempt waiting to go out is not one of them: its bubble is history, not a
+  /// Messages waiting to be sent. A waiting Retry is not one: its bubble is history, not a
   /// follow-up that can be edited or removed.
   public var queued: [String] {
     _ = queueRevision
@@ -110,136 +106,123 @@ public class ThreadSession {
   /// Bumps with `queue` so observers of `queued` update.
   private var queueRevision = 0
   private struct QueuedMessage {
-    /// The id of this prompt's bubble in the transcript.
+    /// The id of this prompt's bubble.
     var id: String
     var text: String
     var attachments: [Attachment]
-    /// A Retry attempt. Its bubble already has the failed attempt's output under it, so
-    /// dropping the attempt never removes the bubble or hands the text back.
+    /// A Retry's bubble already has the failed attempt's output under it, so dropping the attempt
+    /// never removes the bubble or hands the text back.
     var isRetry = false
-    /// The prompt was written to the agent, which may have recorded the turn.
+    /// Written to the agent, which may have recorded the turn.
     var sent = false
 
-    /// As it goes back to the composer. The bubble's id names the return: a bubble leaves
-    /// the transcript once, so the window can tell a repeat delivery from a new prompt.
+    /// The bubble's id names the return: a bubble leaves the transcript once, so the window can
+    /// tell a repeat delivery from a new prompt.
     var returned: ReturnedPrompt { ReturnedPrompt(id: id, text: text, attachments: attachments) }
   }
-  /// Whether a prompt is waiting to go out: a queued follow-up, or a Retry attempt held
-  /// for a reconnect or a mode choice (which `queued` leaves out). A session that has one
-  /// is not idle, whatever its status says.
+  /// A queued follow-up, or a held Retry (which `queued` leaves out). A session that has one is not
+  /// idle, whatever its status says.
   public var hasPendingPrompts: Bool {
     _ = queueRevision
     return !queue.isEmpty || steering != nil
   }
-  /// One id per `queued` entry, for removing or editing it. Nil when the queue can only be
-  /// shown: a session host from before queue editing, or a subagent, whose parent may be
-  /// waiting on the very prompt a removal would take away.
+  /// One id per `queued` entry. Nil when the queue can only be shown: an older session host, or a
+  /// subagent, whose parent may be waiting on the very prompt a removal would take away.
   public var queuedIDs: [String]? {
     _ = queueRevision
     return thread.isSubagent ? nil : followUps.map(\.id)
   }
-  /// The `queuedIDs` that "Send now" can steer into the running turn (`steerQueued`): none
-  /// until the turn's own prompt is written, nor while another steer is on its way.
+  /// The `queuedIDs` that "Send now" can steer in: none until the turn's own prompt is written, nor
+  /// while another steer is on its way.
   public var steerableIDs: [String] {
     _ = queueRevision
     guard steeringSupported, steering == nil, turnActive, promptSent, !thread.isSubagent, !thread.isHidden
     else { return [] }
     return followUps.map(\.id)
   }
-  /// Follow-ups waiting behind the running turn: the composer's queued bar shows them, not the
-  /// transcript. Each moves to where the agent reads it when it is handed over (`moveToEnd`),
-  /// or below the reply when the turn ends. A prompt sent while connecting shows at once.
+  /// Follow-ups behind the running turn, shown in the composer's queued bar instead of the
+  /// transcript. Each moves to where the agent reads it (`moveToEnd`), or below the reply when the
+  /// turn ends.
   public var hiddenQueuedIDs: Set<String> {
     guard turnStarted != nil, let ids = queuedIDs, !ids.isEmpty else { return [] }
     return Set(ids)
   }
   /// The connected agent takes `_session/steering` (`ACPAgent.supportsSteering`).
   public private(set) var steeringSupported = false
-  /// The follow-up being steered into the running turn. Out of the queue but not yet known
-  /// to be the agent's: a Stop or a lost connection before it is written puts it back
-  /// with the queue (`dropQueue`, `resetConnection`).
+  /// The follow-up being steered in. Out of the queue but not yet known to be the agent's: a Stop
+  /// or a lost connection before it is written puts it back (`dropQueue`, `resetConnection`).
   private var steering: QueuedMessage? {
     didSet { if steering == nil { (steerWritten, steerReceived) = (false, false) } }
   }
   /// `steering` is on the writer, so the agent may have it whatever happens next.
   @ObservationIgnored private var steerWritten = false
-  /// Bumped by every Stop this process applies (`cancelTurn`), including one the session
-  /// host applies for its window, which doesn't touch `stopCount` here. A steer handed back
-  /// after one is returned rather than run.
+  /// Bumped by every Stop applied in this process (`cancelTurn`), including the session host's,
+  /// which doesn't touch `stopCount` here. A steer handed back after one is returned, not run.
   @ObservationIgnored private var cancels = 0
 
-  /// Prompts the agent never received (Stop, a crash, "edit" on a queued row) come back
-  /// through here for the composer, after their bubbles have left the transcript.
+  /// Prompts the agent never received, for the composer, after their bubbles have left the
+  /// transcript.
   @ObservationIgnored public var onPromptsReturned: ((ThreadInfo, [ReturnedPrompt]) -> Void)?
-  /// Off for a window that can't take prompts back (an older GUI on this host): the queue
-  /// is then dropped the way it always was, bubbles kept.
+  /// Off for a window that can't take prompts back (an older GUI): a dropped queue keeps its
+  /// bubbles.
   @ObservationIgnored package var returnsUnsentPrompts = true
-  /// With nothing to take prompts back (the session host stopping with no window): a
-  /// dropped queue stays in the transcript, but marked as never sent (`putBack`).
+  /// With nothing to take prompts back, a dropped queue stays in the transcript marked as never
+  /// sent (`putBack`).
   @ObservationIgnored package var marksUnsentPrompts = false
-  /// The window saved these returned prompts in a draft; `confirmed` runs once their ids need
-  /// not be remembered. In-process, the transcript without their bubbles goes to
-  /// `onItemsChange` first: until that is on disk, the ids are what lets a relaunch drop the
-  /// bubbles the draft already holds (`ReturnedPrompt.withoutReturned`).
+  /// The window saved these in a draft; `confirmed` runs once their ids need not be remembered.
+  /// In-process that is after the transcript without their bubbles is on disk: until then the ids
+  /// let a relaunch drop bubbles the draft already holds (`ReturnedPrompt.withoutReturned`).
   public func returnsSaved(_ ids: [String], confirmed: @escaping @MainActor () -> Void) {
     flushItems()
     confirmed()
   }
-  /// The window could not save these returned prompts whole. In-process they go back in the
-  /// transcript, marked unsent, so a crash finds a copy there. A session host keeps them and
-  /// offers them again.
+  /// The window could not save these. In-process they go back in the transcript, marked unsent; a
+  /// session host keeps them and offers them again.
   public func returnsNotSaved(_ prompts: [ReturnedPrompt]) { putBack(prompts) }
-  /// Permission prompt ids are unique to one prompt (see `PermissionPrompt.id`), so an
-  /// answer held outside the session, such as a notification banner's, is safe to deliver
-  /// late. False only for a session host from before that.
+  /// Prompt ids are unique (see `PermissionPrompt.id`), so an answer held outside the session is
+  /// safe to deliver late. False only for an older session host.
   public var hasUniquePromptIDs: Bool { true }
-  /// Nobody reads a subagent's or a hidden helper's composer, so theirs are dropped as before.
+  /// Nobody reads a subagent's or a hidden helper's composer.
   private var returnsPrompts: Bool { returnsUnsentPrompts && !thread.isSubagent && !thread.isHidden }
   /// The prompt of the turn in flight (written to the agent or not yet).
   @ObservationIgnored private var activeMessage: QueuedMessage?
-  /// The prompt of a turn that started but was provably never written to the agent (its
-  /// attachments were still being prepared).
+  /// The prompt of a turn that provably never reached the agent (attachments still being prepared).
   private var unsentActive: QueuedMessage? { turnActive && !promptSent ? activeMessage : nil }
-  /// The prompt handed to a device's link that the device hasn't confirmed, and what to note
-  /// when it does. Always nil for an agent here, whose pipe is delivery enough.
+  /// The prompt a device's link hasn't confirmed, and what to note when it does. Always nil for a
+  /// local agent, whose pipe is delivery enough.
   @ObservationIgnored private var awaitingReceipt: (id: String, delivered: () -> Void)?
   @ObservationIgnored private var steerReceived = false
-  /// The agent on a device was told to end while it couldn't be reached. `thread.remoteTurn`
-  /// stays, in case the turn is found running after all, but nobody has to wait for it.
+  /// The device's agent was told to end while unreachable. `thread.remoteTurn` stays, in case the
+  /// turn is found running after all, but nobody has to wait for it.
   @ObservationIgnored package private(set) var endRequested = false
-  /// The prompt a failure interrupted, kept for `retry()`. Its bubble stays in the transcript.
-  /// Without one there is nothing for `retryItemID` to offer.
+  /// Kept for `retry()`; its bubble stays in the transcript.
   @ObservationIgnored private var failedPrompt: QueuedMessage? {
     didSet { if failedPrompt == nil, retryItemID != nil { retryItemID = nil } }
   }
-  /// The error row `retry()` answers: the view offers Retry under it while it is the last
-  /// row. Nil when there is nothing to resend, and always nil from an older session host.
+  /// The error row `retry()` answers, offered while it is the last row. Always nil from an older
+  /// session host.
   public internal(set) var retryItemID: String?
-  /// When the turn in flight started, for the elapsed time beside "Working…".
   public var turnStarted: Date?
-  /// Agent-reported name/version from `initialize`, e.g. "@agentclientprotocol/claude-agent-acp 0.113.0".
+  /// From `initialize`, e.g. "@agentclientprotocol/claude-agent-acp 0.113.0".
   public internal(set) var agentVersion: String?
-  /// Set while the agent's ACP adapter is being installed before first launch.
-  /// Shown in the empty state rather than the transcript so a fresh thread
-  /// still opens on the agent's welcome screen.
+  /// Shown in the empty state rather than the transcript, so a fresh thread still opens on the
+  /// agent's welcome screen.
   public internal(set) var installingAdapter = false
-  /// Tests can exercise a missing adapter through connect without installing into the user's folder.
+  /// Tests avoid installing into the user's folder.
   @ObservationIgnored package var adapterInstallDir = Paths.adaptersDir
-  /// True when re-applying the saved mode failed after (re)connecting: queued
-  /// messages are held (so they can't run in a less restrictive mode) until the
-  /// user picks a mode that the agent accepts.
+  /// Re-applying the saved mode failed: queued messages are held, so they can't run in a less
+  /// restrictive mode, until the user picks one the agent accepts.
   public internal(set) var modeRestoreFailed = false
-  /// The connection to the thread's device is down and being made again. The agent works on.
+  /// The connection to the thread's device is being made again. The agent works on.
   public internal(set) var isOffline = false
   /// Snapshots only.
   public func previewOffline(_ offline: Bool) { isOffline = offline }
-  /// A subagent's requested model / config option wasn't available on connect,
-  /// so its queued task was dropped and reported (see `reapplyPreferences`).
+  /// A subagent's requested model or option wasn't available, so its queued task was dropped and
+  /// reported (see `reapplyPreferences`).
   @ObservationIgnored private var preferencesFailed = false
 
-  /// The conversation is continued in the agent's own TUI. While set, the agent
-  /// isn't started here (send() just explains); `resumeHere()` clears it and the
-  /// next connect reloads the session.
+  /// The conversation continues in the agent's own TUI. The agent isn't started here until
+  /// `resumeHere()`; the next connect then reloads the session.
   public var handedOff: Bool {
     get { thread.terminalHandoff == true }
     set {
@@ -250,48 +233,44 @@ public class ThreadSession {
   }
 
   @ObservationIgnored public var onThreadChange: ((ThreadInfo) -> Void)?
-  /// Exact row edits for the GUI mirror. A wholesale replay or reorder requires a full snapshot.
+  /// Exact row edits for the GUI mirror. Nil requires a full snapshot.
   @ObservationIgnored var onRowEdits: ((IndexSet?) -> Void)?
   @ObservationIgnored public var onItemsChange: (([ChatItem]) -> Void)?
   @ObservationIgnored public var onTurnEnd: ((ThreadInfo, String?) -> Void)?  // stopReason
   /// Fires when a (new) permission prompt becomes the visible one.
   @ObservationIgnored public var onNeedsInput: ((ThreadInfo) -> Void)?
-  /// A connection or turn failed. Observers see its error before the next queued turn starts.
+  /// Observers see the error before the next queued turn starts.
   @ObservationIgnored public var onError: ((ThreadInfo, String) -> Void)?
   /// Every raw `session/update` payload (debugging, acp-smoke).
   @ObservationIgnored public var onUpdate: ((JSON) -> Void)?
   /// Raw JSON-RPC lines (`true` = from agent). Set before connecting.
   @ObservationIgnored public var onTrace: ((Bool, String) -> Void)?
-  /// Fires when the advertised modes / models / settings change (e.g. on connect),
-  /// so the subagent tools can tell callers what each agent offers.
+  /// On connect and later changes, so the subagent tools can tell callers what each agent offers.
   @ObservationIgnored public var onOptionsChange: ((ThreadSession) -> Void)?
-  /// Setting values the agent gave this thread's session when it was created, before any saved
-  /// pick was applied: what a new chat starts with. Empty for a restored session, which
-  /// reports the thread's own values.
+  /// What a new chat with this agent starts with, before any saved pick was applied. Empty for a
+  /// restored session, which reports the thread's own values.
   @ObservationIgnored public internal(set) var newSessionSettings: [String: String] = [:]
-  /// The model that session started on, likewise; nil for a restored one.
+  /// Likewise; nil for a restored session.
   @ObservationIgnored public internal(set) var newSessionModel: String?
-  /// Fires when `cancel()` is invoked on this session.
   @ObservationIgnored public var onCancel: (() -> Void)?
   @ObservationIgnored package var projectSkills: (store: SkillStore, project: Project)?
   package internal(set) var mcpLaunch: MCPLaunch?
   var mcpCapabilities: JSON? { agent?.capabilities?["mcpCapabilities"] }
 
-  /// Evaluated on each connect to supply ACP `mcpServers` (e.g. Walrus's subagent bridge).
+  /// Evaluated on each connect.
   @ObservationIgnored public var mcpServersProvider: (() -> [JSON])?
   /// Auto-approve permission requests in permissive modes for autonomous subagents.
   @ObservationIgnored public var autoApprovePermissions = false
   /// Auto-approve permission prompts for Walrus's own MCP bridge tools (`mcp_walrus_*`, etc.).
   @ObservationIgnored public var autoApproveWalrusTools = true
-  /// Prefer the agent's own auto mode when no explicit mode is saved (every session but
-  /// the ramble planner).
+  /// When no mode is saved (every session but the ramble planner).
   @ObservationIgnored public var preferAutoMode = false
-  /// Prefer a plan / read-only mode when no explicit mode is saved (brain-dump planners).
+  /// When no mode is saved (ramble planners).
   @ObservationIgnored public var preferReadOnlyMode = false
   /// A direct, disposable helper. The session host owns adapter installation.
   @ObservationIgnored package var isHandoffSummarizer = false
-  /// Directories outside the cwd the agent may read through client `fs/*` (a planner reads
-  /// the project from Walrus's own folder). Read-only sessions also lose client writes.
+  /// Directories outside the cwd readable through client `fs/*` (a planner reads the project from
+  /// Walrus's own folder). Read-only sessions also lose client writes.
   @ObservationIgnored public var extraReadRoots: [String] = []
 
   /// Where the agent runs. Unknown for a remote thread until `configurePermissions`.
@@ -300,15 +279,13 @@ public class ThreadSession {
   @ObservationIgnored private var agent: ACPAgent?
   @ObservationIgnored private var sessionID: String?
   @ObservationIgnored private var connectTask: Task<Void, Never>?
-  /// Bumped whenever the connection is torn down or replaced; async work
-  /// started under an older generation is ignored when it completes.
+  /// Bumped whenever the connection is torn down or replaced; async work from an older generation
+  /// is ignored.
   @ObservationIgnored private var generation = 0
   /// Observed: `steerableIDs` reads it.
   private var turnActive = false
-  /// Whether the active turn's session/prompt has actually been written. Observed:
-  /// `steerableIDs` reads it.
+  /// The turn's session/prompt has been written. Observed: `steerableIDs` reads it.
   private var promptSent = false
-  /// Tests: the turn in flight has its prompt on the writer.
   package var promptWritten: Bool { turnActive && promptSent }
   /// cancel() arrived before the prompt went out: drop it instead.
   @ObservationIgnored private var turnDropped = false
@@ -323,14 +300,12 @@ public class ThreadSession {
   @ObservationIgnored private var options = SessionOptions()
   @ObservationIgnored private var permissions: [(id: RPCID, prompt: PermissionPrompt)] = []
   @ObservationIgnored private var saveTask: Task<Void, Never>?
-  /// Items that existed when connecting started (the cache); newer ones are kept
-  /// after a load replay.
+  /// Items from before connecting (the cache); newer ones are kept after a load replay.
   @ObservationIgnored private var preConnectIDs: Set<String> = []
 
-  /// `holdsQueue`: this session runs the agent and its prompt queue, so a cached row still
-  /// marked `awaitingSend` was left by a queue that died with an earlier process (see
-  /// `settleOrphanedQueue`). False for a window's mirror of a session host, whose host may
-  /// still hold that queue.
+  /// `holdsQueue`: this session runs the prompt queue, so a cached `awaitingSend` row was left by a
+  /// process that died (see `settleOrphanedQueue`). False for a mirror, whose host may still hold
+  /// it.
   public init(thread: ThreadInfo, spec: AgentSpec, cachedItems: [ChatItem] = [], holdsQueue: Bool = true) {
     self.thread = thread
     self.spec = spec
@@ -346,9 +321,8 @@ public class ThreadSession {
     publishSummary()
   }
 
-  /// Both the bundled host and direct sessions must enforce the same planner and subagent policy.
-  /// Also places the session: `route` says which machine its agent runs on from the next
-  /// connect. Until this is called a remote thread has nowhere to run.
+  /// Bundled host and direct sessions must enforce the same planner and subagent policy. Also sets
+  /// `route`: until this is called a remote thread has nowhere to run.
   public func configurePermissions(config: WalrusConfig, project: Project?) {
     let route = SessionRoute.resolve(thread, project: project, config: config)
     let moved = !route.sameEndpoint(as: self.route)
@@ -361,7 +335,6 @@ public class ThreadSession {
         if case .unavailable = route { shutdown(deferred: false) } else { shutdown() }
       }
     }
-    // Every session starts in the agent's own auto mode unless the user picked another.
     preferAutoMode = !thread.isHidden
     autoApprovePermissions = thread.isSubagent && config.subagentAutoApprove && !hasRestrictiveMode
     preferReadOnlyMode = thread.isHidden
@@ -371,13 +344,13 @@ public class ThreadSession {
 
   // MARK: - Subagents
 
-  /// The strip observes only these cards. A token in an ordinary assistant or tool row
-  /// must not invalidate the strip or cause it to search the entire transcript again.
+  /// The strip observes only these cards, so a token in an ordinary row doesn't invalidate it or
+  /// make it search the transcript.
   private var subagentRows: [(index: Int, row: TranscriptRow)] = []
   private var lastUserIndex = -1
   @ObservationIgnored private var lastToolIndex = -1
-  /// `summary` in progress: counts move as rows are indexed, and `publishSummary` assigns
-  /// it only when it differs, so unchanged previews don't invalidate readers.
+  /// `publishSummary` assigns this only when it differs, so unchanged previews don't invalidate
+  /// readers.
   @ObservationIgnored private var summaryDraft = TranscriptSummary()
 
   private func rebuildSubagentRows() {
@@ -389,7 +362,7 @@ public class ThreadSession {
     summaryDraft.recount(reducer.items)
   }
 
-  /// `previousKind` is the row's kind before an in-place edit (nil for an appended row).
+  /// `previousKind`: the row's kind before an in-place edit (nil when appended).
   private func indexSubagentRow(
     _ row: TranscriptRow, at i: Int, wasSubagent: Bool = false, previousKind: ChatItem.Kind? = nil
   ) {
@@ -404,7 +377,7 @@ public class ThreadSession {
     let isSubagent = row.item.tool?.subagent != nil
     guard isSubagent != wasSubagent else { return }
     if isSubagent {
-      // A later tool update can reveal that an earlier row actually launched a subagent.
+      // A later tool update can reveal that an earlier row launched a subagent.
       let insertion = subagentRows.firstIndex { $0.index > i } ?? subagentRows.count
       subagentRows.insert((i, row), at: insertion)
     } else {
@@ -420,7 +393,7 @@ public class ThreadSession {
     indexSubagentRow(row, at: i, wasSubagent: wasSubagent, previousKind: previousKind)
   }
 
-  /// Every subagent launched in this thread (nested ones included), in launch order.
+  /// Nested ones included, in launch order.
   public var subagents: [SubagentEntry] {
     TranscriptReducer.subagents(in: subagentRows.map { $0.row.item })
   }
@@ -429,7 +402,6 @@ public class ThreadSession {
     let start = subagentRows.firstIndex { $0.index > lastUserIndex } ?? subagentRows.count
     return TranscriptReducer.recentSubagents(in: subagentRows.map { $0.row.item }, startingAt: start)
   }
-  /// The launching tool call (with its live `subagent`) for `toolID`.
   public func subagentTool(_ toolID: String) -> ToolInfo? {
     TranscriptReducer.findTool(toolID, in: items)
   }
@@ -442,8 +414,7 @@ public class ThreadSession {
 
   public var isBusy: Bool { status == .working || status == .starting || status == .needsInput }
 
-  /// Mirrors can see turns, queued prompts and running subagents. Only the host can
-  /// also check pending ACP requests and the live adapter's ability to load history.
+  /// Only the host can also check pending ACP requests and the adapter's ability to load history.
   package var hasWorkForUpdate: Bool {
     isBusy || hasPendingPrompts || subagents.contains { $0.info.isRunning }
   }
@@ -458,37 +429,33 @@ public class ThreadSession {
     Self.isRestrictiveMode(currentMode) || Self.isRestrictiveMode(thread.mode)
       || (isConnected && Self.isRestrictiveMode(options.currentMode))
   }
-  /// pid of the running agent process, if any.
   public var agentPID: Int32? { agent?.pid }
 
   // MARK: - Public controls
 
-  /// Send a user message. Starts the agent process / session lazily; messages
-  /// sent while connecting or mid-turn are queued and sent in order.
+  /// Starts the agent lazily; messages sent while connecting or mid-turn are queued in order.
   public func send(_ text: String, attachments: [Attachment] = []) { submit(text, attachments: attachments, id: nil) }
 
-  /// Whether `send(_:attachments:submission:)` is worth calling: the window then keeps the
-  /// prompt in its outbox (`DraftStore`) until the session host says it queued it. Only a
-  /// mirror of a host that names bubbles after submissions.
+  /// Whether to use `send(_:attachments:submission:)`, which keeps the prompt in the window's
+  /// outbox (`DraftStore`) until the session host has queued it. Only for a mirror of a host that
+  /// names submissions.
   public var namesSubmissions: Bool { false }
 
-  /// A send from the composer whose text the window keeps in its outbox under `submission`
-  /// until `onSubmissionAccepted` reports it. In-process there is nothing in between: it is
-  /// queued at once, like `send`.
+  /// The window keeps the text in its outbox under `submission` until `onSubmissionAccepted`.
+  /// In-process it is queued at once.
   public func send(_ text: String, attachments: [Attachment], submission: String) {
     send(text, attachments: attachments)
   }
 
-  /// Invalidates a composer's pending file check. A window counts its own Stops at once,
-  /// and a mirror also counts Stops initiated on the host (including by a parent).
+  /// Invalidates a composer's pending file check. A mirror also counts Stops initiated on the host.
   public internal(set) var stopCount = 0 {
     didSet { cancelComposerFileCheck() }
   }
-  /// A GUI submit can outlive the editor that started it. All editors of this session
-  /// share one check, and tearing down the session invalidates its result.
+  /// A submit can outlive the editor that started it: all editors of this session share one check,
+  /// and tearing down the session invalidates its result.
   @ObservationIgnored package var composerFileCheck: Task<Void, Never>?
-  /// A window can be changing the files under an idle session. Check again at
-  /// dispatch because a prompt can outlive the view or callback that sent it.
+  /// A window can be changing the files under an idle session. Checked again at dispatch, since a
+  /// prompt can outlive the view that sent it.
   @ObservationIgnored package var checkoutChanging: (String) -> Bool = { _ in false }
 
   func returnIfChangingCheckout(_ text: String, _ attachments: [Attachment], id: String? = nil) -> Bool {
@@ -502,24 +469,20 @@ public class ThreadSession {
     composerFileCheck?.cancel()
     composerFileCheck = nil
   }
-  /// Kept with the tray's session so a failed check is still visible on return.
+  /// Kept here so a failed check is still visible on return.
   package var missingComposerFiles = 0
 
-  /// Whether a send would be taken now: not with the agent switched off, the thread
-  /// archived, or the conversation open in the terminal (where `send` only explains).
+  /// In Terminal UI mode `send` only explains.
   public var acceptsSends: Bool { spec.enabled && !thread.archived && !handedOff }
 
-  /// "Edit" on a queued prompt was asked for and its text hasn't come back yet. In-process
-  /// it comes back at once; a session host's mirror waits for the reply.
+  /// An edited queued prompt's text hasn't come back yet; only a mirror waits for it.
   public var returningEdit: Bool { false }
 
-  /// The session host queued the submission (see `send(_:attachments:submission:)`).
   @ObservationIgnored public var onSubmissionAccepted: ((ThreadInfo, String) -> Void)?
 
-  /// `send`, with the bubble named `id` when one is given (a window's submission id, so a
-  /// later return of the prompt carries it). Returns whether the prompt is queued: false
-  /// for an empty one, a Terminal UI thread or an attachment check overtaken by a Stop.
-  /// An id already in the transcript is a repeat of a prompt queued before.
+  /// `send`, with the bubble named `id` when given, so a later return carries it. Returns whether
+  /// the prompt is queued: false for an empty one, a Terminal UI thread or a check overtaken by a
+  /// Stop. An id already in the transcript is a repeat.
   @discardableResult
   package func submit(_ text: String, attachments: [Attachment], id: String?, ifStopCount expected: Int? = nil) -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -531,19 +494,18 @@ public class ThreadSession {
     }
     let id = id.flatMap { $0.isEmpty || $0.utf8.count > 128 ? nil : $0 }
     if let id, items.contains(where: { $0.id == id }) { return true }
-    // A repeat still acknowledges the original submission. Only a new prompt must pass
-    // the window's check before this session connects, creates a bubble or queues it.
+    // A repeat still acknowledges the original submission. Only a new prompt must pass the window's
+    // check before anything is connected or queued.
     if let expected, expected != stopCount { return false }
     if returnIfChangingCheckout(text, attachments, id: id) { return false }
     let needsConnect = agent == nil && connectTask == nil
     if needsConnect { connect() }  // before appending, so a load replay keeps this message
-    // A new message supersedes the failed one: Retry would run that one after this, out of order.
+    // Retry would run the failed prompt after this one, out of order.
     failedPrompt = nil
     var bubble = ChatItem(id: id ?? UUID().uuidString, kind: .user, text: trimmed,
       attachments: attachments.isEmpty ? nil : attachments)
     bubble.awaitingSend = true
-    // Queued before its bubble is appended, so the reducer knows the row waits (and a reply
-    // still streaming merges past it rather than splitting around it).
+    // Before its bubble, so the reducer knows the row waits and merges a streaming reply past it.
     queue.append(QueuedMessage(id: bubble.id, text: trimmed, attachments: attachments))
     appendItem(bubble)
     updateThread {
@@ -557,10 +519,8 @@ public class ThreadSession {
     return true
   }
 
-  /// Take back the prompt `id` the agent hasn't been sent (it waits in the queue, or its
-  /// turn is still preparing it), bubble and all, without handing it to the composer: the
-  /// caller tells the window it wasn't queued. A prompt that already left the queue
-  /// may have been written, returned, or removed.
+  /// Take back a prompt the agent hasn't been sent, bubble and all, without handing it to the
+  /// composer: the caller tells the window it wasn't queued.
   @discardableResult
   package func withdraw(_ id: String) -> Bool {
     func dropped(_ msg: QueuedMessage) -> Bool {
@@ -568,9 +528,9 @@ public class ThreadSession {
       flushItems()
       return true
     }
-    // A failed dispatch save may have returned this submission before the host's
-    // acceptance wait failed. If its return journal failed too, putBack left an unsent
-    // row only in memory. Hand ownership back to the window's outbox in that order too.
+    // A failed dispatch save may already have returned this submission; if its journal failed too,
+    // `putBack` left only an unsent row in memory. Hand ownership to the window's outbox in that
+    // case too.
     flushStream()
     if let i = items.firstIndex(where: { $0.id == id && $0.unsent == true && $0.dispatched != true }) {
       var kept = items
@@ -586,7 +546,7 @@ public class ThreadSession {
     if let i = queue.firstIndex(where: { $0.id == id && !$0.sent }) {
       return dropped(queue.remove(at: i))
     }
-    // Being steered but not yet written: its task finds `steering` gone and stops.
+    // Its task finds `steering` gone and stops.
     if let s = steering, s.id == id, !steerWritten {
       steering = nil
       defer { pump() }
@@ -602,8 +562,8 @@ public class ThreadSession {
     return dropped(active)
   }
 
-  /// Concurrent host actions for one outbox entry share the same delivery evidence.
-  /// The host releases it once it knows whether the window can drop its copy.
+  /// Concurrent host actions for one outbox entry share the same delivery evidence, released once
+  /// the host knows whether the window can drop its copy.
   package final class NamedSubmission {
     fileprivate let id: String
     fileprivate var written = false
@@ -621,8 +581,8 @@ public class ThreadSession {
     ifStopCount expected: Int? = nil) -> NamedSubmission? {
     guard !id.isEmpty, id.utf8.count <= 128 else { return nil }
     if let pending = pendingSubmissions[id] { return pending }
-    // An existing bubble outside an outstanding action belongs to the session already,
-    // including legacy rows loaded from its cache. Never withdraw it for a duplicate.
+    // A bubble outside an outstanding action already belongs to the session (or its cache). Never
+    // withdraw it for a duplicate.
     if items.contains(where: { $0.kind == .user && $0.id == id }) { return NamedSubmission(id, accepted: true) }
     guard submit(text, attachments: attachments, id: id, ifStopCount: expected) else { return nil }
     let submission = NamedSubmission(id)
@@ -630,16 +590,16 @@ public class ThreadSession {
     return submission
   }
 
-  /// A failed or stalled save cannot take back a message the writer already accepted.
-  /// Every waiter for this submission gets the same answer, even after a later retry.
+  /// A failed or stalled save cannot take back a message the writer accepted. Every waiter for this
+  /// submission gets the same answer, even after a later retry.
   package func acceptsSubmission(_ submission: NamedSubmission, transcriptSaved: Bool, returned: Bool = false) -> Bool {
     if let accepted = submission.accepted { return accepted }
     let id = submission.id
     let present = items.contains { $0.kind == .user && $0.id == id }
     let accepted = submission.written || returned || (transcriptSaved && present)
     if !accepted, !withdraw(id), present {
-      // A subagent or an older window keeps a dropped prompt's bubble. The outbox
-      // is taking it back and the writer never took it, even if its turn already ended.
+      // A subagent or an older window keeps a dropped prompt's bubble. The outbox takes it back,
+      // since the writer never took it, even if its turn already ended.
       items = items.filter { !($0.kind == .user && $0.id == id) }
       flushItems()
     }
@@ -648,9 +608,7 @@ public class ThreadSession {
     return accepted
   }
 
-  /// Take one waiting follow-up out of the queue and its bubble out of the transcript.
-  /// `edit` hands its text and attachments back to the composer. Does nothing once the
-  /// prompt has started (it is no longer in the queue).
+  /// `edit` hands the text and attachments back to the composer. No-op once the prompt has started.
   public func removeQueued(_ id: String, edit: Bool) {
     guard !thread.isSubagent, let i = queue.firstIndex(where: { $0.id == id && !$0.isRetry }) else { return }
     let msg = queue.remove(at: i)
@@ -659,29 +617,28 @@ public class ThreadSession {
     flushItems()
   }
 
-  /// "Send now" on a waiting follow-up: steer it into the running turn (`_session/steering`),
-  /// whose `session/prompt` reply then covers it too. Does nothing unless `steerableIDs` lists it.
+  /// Steer a waiting follow-up into the running turn (`_session/steering`), whose `session/prompt`
+  /// reply then covers it too.
   ///
-  /// The agent has it only once it answers `injected`. If the turn ended meanwhile
-  /// (`promptRequired`) or the agent refused, it goes first in the queue as an ordinary turn;
-  /// a Stop before the answer returns it to the composer.
+  /// The agent has it only once it answers `injected`. If the turn ended (`promptRequired`) or the
+  /// agent refused, it goes first in the queue as an ordinary turn; a Stop before the answer
+  /// returns it to the composer.
   public func steerQueued(_ id: String) {
     guard !checkoutChanging(thread.cwd), steerableIDs.contains(id), let a = agent, let sid = sessionID,
       let i = queue.firstIndex(where: { $0.id == id && !$0.isRetry })
     else { return }
     let msg = queue.remove(at: i)
     steering = msg
-    // Out of the queue, so no longer hidden: placed where the agent will read it in the same
-    // step, never shown back where it was queued.
+    // Placed where the agent will read it in the same step, never shown back where it was queued.
     moveToEnd(msg.id)
     let gen = generation
     let stops = cancels
     Task {
-      /// Still this steer's to settle: no Stop, withdrawal, reconnect or crash took it over.
+      /// No Stop, withdrawal, reconnect or crash took this steer over.
       @MainActor func current() -> Bool { self.isLive(gen, a) && self.steering?.id == msg.id }
       guard let encoder = a.promptEncoder else { return self.unsteer(msg, stops) }
-      // As for a turn: a file that is gone (or a mount that doesn't answer) is never sent
-      // as a dead link. Checked again just before the write.
+      // A file that is gone (or a mount that doesn't answer) is never sent as a dead link. Checked
+      // again just before the write.
       var missing = await self.missingFiles(msg)
       guard current() else { return }
       if !missing.isEmpty { return self.unsteer(msg, stops, note: "an attachment can't be found") }
@@ -692,8 +649,7 @@ public class ThreadSession {
         self.appendInfo("Not sent: " + Self.unsendable(linked, to: device.displayName))
         return self.unsteer(msg, -1)
       }
-      // Below anything streamed while its files were read, then on disk as being handed
-      // over before it is, as a turn's prompt is.
+      // Below anything streamed meanwhile, then on disk as being handed over before it is.
       self.moveToEnd(msg.id)
       if self.markDispatched(msg.id, true, digests: digests), let saved = self.itemsSaved {
         let written = await saved()
@@ -719,15 +675,15 @@ public class ThreadSession {
         case .promptRequired:
           self.unsteer(msg, stops)
         case .other(let o):
-          // `failed`, or an adapter that ignored `promptRequired` and ran it as a turn of its
-          // own: not known to be in this turn, so it goes again as an ordinary one.
+          // `failed`, or an adapter that ignored `promptRequired` and ran it as its own turn: not
+          // known to be in this one, so it goes again as an ordinary turn.
           self.unsteer(msg, stops, note: o == "failed" || o.isEmpty ? "the agent couldn't take it" : "the agent answered “\(o)”")
         }
       } catch let error as RPCError {
         guard current() else { return }
         self.unsteer(msg, stops, note: error.message)
       } catch {
-        // The connection failed after the write: shown as sent, as a turn's prompt is.
+        // The connection failed after the write: shown as sent.
         guard current() else { return }
         self.steering = nil
         self.markWritten(msg.id)
@@ -735,18 +691,17 @@ public class ThreadSession {
     }
   }
 
-  /// `msg`'s files that can't be read now, checked off the main actor
-  /// (`DraftStore.probeAvailable`, bounded, so a stalled mount can't freeze the sessions). A
-  /// check that doesn't answer counts them all as missing.
+  /// `msg`'s unreadable files, checked off the main actor and bounded, so a stalled mount can't
+  /// freeze the sessions. A check that doesn't answer counts them all.
   private func missingFiles(_ msg: QueuedMessage) async -> [Attachment] {
     guard !msg.attachments.isEmpty else { return [] }  // without leaving the main actor
     guard let found = await DraftStore.probeAvailable(msg.attachments) else { return msg.attachments }
     return zip(msg.attachments, found).filter { !$0.1 }.map(\.0)
   }
 
-  /// `msg`'s prompt as the request `encode` makes of its blocks, its attachments' fingerprints,
-  /// and the names of any only linked, which a device can't open. Reading attachments is slow:
-  /// off the main thread, so the caller checks for a Stop meanwhile.
+  /// The request `encode` makes of `msg`'s blocks, its attachments' fingerprints, and the names of
+  /// any only linked, which a device can't open. Reads off the main thread, so the caller must
+  /// check for a Stop.
   private func prepare(
     _ msg: QueuedMessage, for a: ACPAgent, encode: @escaping @Sendable ([JSON]) -> RPCConnection.PreparedRequest
   ) async -> (RPCConnection.PreparedRequest, digests: [Data]?, linked: [String]) {
@@ -760,10 +715,9 @@ public class ThreadSession {
     }.value
   }
 
-  /// A steer the agent didn't take. After a Stop (`stops` is out of date) it goes back to
-  /// the composer on its own: anything queued now was sent after that Stop and stays. Else
-  /// it is first in the queue again, sent when the turn ends (at once if it already has),
-  /// with an info row saying why when there is a reason worth showing.
+  /// A steer the agent didn't take. After a Stop (`stops` is out of date) it goes back to the
+  /// composer alone: anything queued by then was sent after that Stop. Otherwise it is first in the
+  /// queue again.
   private func unsteer(_ msg: QueuedMessage, _ stops: Int, note: String? = nil) {
     guard steering?.id == msg.id else { return }
     steering = nil
@@ -786,22 +740,22 @@ public class ThreadSession {
     pump()
   }
 
-  /// Puts the waiting bubble `id` where the agent is about to read it: after everything but the
-  /// follow-ups queued behind it. The reply it waited behind has streamed in under it since.
+  /// Puts the bubble `id` where the agent is about to read it: below the reply it waited behind,
+  /// above the follow-ups still queued.
   private func moveToEnd(_ id: String) {
     moveToTail([id])
     reducer.breakMerge()
     reducer.endPlan()
   }
 
-  /// Moves the bubbles `ids` (in that order) below every row that isn't a queued bubble,
-  /// in one transcript replacement. No-op when they are already there.
+  /// Moves the bubbles `ids` (in that order) below every row that isn't a queued bubble, in one
+  /// transcript replacement.
   private func moveToTail(_ ids: [String]) {
     flushStream()
     let moving = Set(ids)
     let waiting = reducer.waitingIDs.union(moving)
     let all = reducer.items
-    // Rows that aren't queued keep their order; the moved ones follow, then the rest of the queue.
+    // Unqueued rows keep their order; then the moved ones, then the rest of the queue.
     let kept = all.filter { !($0.kind == .user && moving.contains($0.id)) }
     let byID = Dictionary(all.filter { $0.kind == .user && moving.contains($0.id) }.map { ($0.id, $0) },
       uniquingKeysWith: { a, _ in a })
@@ -810,9 +764,8 @@ public class ThreadSession {
     if reordered.map(\.id) != all.map(\.id) { items = reordered }
   }
 
-  /// Prompts on their way back to a composer when the window that was to take them went away
-  /// for good: they go back in the transcript, marked unsent, rather than vanish. At most once
-  /// by row id, since the original bubble can still be in a transcript saved before the return.
+  /// Prompts whose window went away for good go back in the transcript, marked unsent. At most once
+  /// by row id: a transcript saved before the return still has the original bubble.
   package func putBack(_ prompts: [ReturnedPrompt]) {
     let present = Set(items.map(\.id))
     let prompts = prompts.filter { p in p.id.map { !present.contains($0) } ?? true }
@@ -827,12 +780,10 @@ public class ThreadSession {
     flushItems()
   }
 
-  /// The line above prompts the agent never received.
   package nonisolated static let notSentHeader = "Not sent to the agent:"
 
-  /// A cached transcript whose queued prompts outlived the process that held their queue: their
-  /// rows still say `awaitingSend`. They stay where they are, marked `unsent` under the "Not
-  /// sent to the agent:" line, rather than look sent. Nil when there are none. The line's id
+  /// Rows still `awaitingSend` after the process holding their queue died stay in place, marked
+  /// `unsent` under the "Not sent to the agent:" line. Nil when there are none. The line's id
   /// follows the row's, so every read of the file gives the same result.
   package nonisolated static func settleOrphanedQueue(_ items: [ChatItem]) -> [ChatItem]? {
     guard items.contains(where: { $0.awaitingSend == true }) else { return nil }
@@ -857,8 +808,8 @@ public class ThreadSession {
     return out
   }
 
-  /// The prompt `id` is on its way to the agent: its bubble no longer waits. Saved at once,
-  /// so a crash from here on doesn't show it as never sent.
+  /// The prompt `id` is on its way to the agent. Saved at once, so a crash doesn't show it as never
+  /// sent.
   private func markWritten(_ id: String) {
     editWaitingRow(id) {
       $0.awaitingSend = nil
@@ -866,9 +817,8 @@ public class ThreadSession {
     }
   }
 
-  /// The waiting prompt `id` is about to be handed to the agent (`dispatching`), or was
-  /// refused before anything was written. False when it isn't waiting (a Retry of a
-  /// prompt the agent already had).
+  /// `id` is about to be handed to the agent (`dispatching`), or was refused before anything was
+  /// written. False when it isn't waiting (a Retry of a prompt the agent already had).
   @discardableResult
   private func markDispatched(_ id: String, _ dispatching: Bool, digests: [Data]? = nil) -> Bool {
     editWaitingRow(id) {
@@ -877,7 +827,6 @@ public class ThreadSession {
     }
   }
 
-  /// Edit the bubble of the waiting prompt `id` in place and save the transcript.
   @discardableResult
   private func editWaitingRow(_ id: String, _ change: (inout ChatItem) -> Void) -> Bool {
     flushStream()
@@ -896,7 +845,7 @@ public class ThreadSession {
     return true
   }
 
-  /// One row edited in place: a mirror gets that row, not a snapshot.
+  /// A mirror gets that row, not a snapshot.
   private func replaceRow(_ item: ChatItem, at i: Int) {
     withMutation(keyPath: \.items) {
       reducer.replacePresentationItem(item, at: i)
@@ -905,13 +854,13 @@ public class ThreadSession {
     onRowEdits?(IndexSet(integer: i))
   }
 
-  /// Returns once what `onItemsChange` was last handed is on disk. Set by whatever saves
-  /// transcripts; a prompt is marked `dispatched` and saved through this before it is
-  /// written to the agent, so a crash can't leave a delivered prompt looking unsent.
+  /// Returns once what `onItemsChange` was last handed is on disk. A prompt is marked `dispatched`
+  /// and saved through this before it is written to the agent, so a crash can't leave a delivered
+  /// prompt looking unsent.
   @ObservationIgnored package var itemsSaved: (@MainActor () async -> Bool)?
 
-  /// Capture the marked save's version on the session actor. A follow-up may supersede
-  /// that write while we wait, in which case its replacement must reach disk first.
+  /// Captures the marked save's version on the session actor. If a follow-up supersedes that write,
+  /// its replacement must reach disk first.
   package func persistTranscript(in store: Store, didChange: (() -> Void)? = nil) {
     let id = thread.id
     onItemsChange = { items in
@@ -926,9 +875,8 @@ public class ThreadSession {
     }
   }
 
-  /// The device may or may not have the prompt `id`: the connection went before it said. It
-  /// is shown as not sent, which its text survives, and marked so that the next `session/load`
-  /// decides (`replayAlignment`). Back in the composer it could be there twice.
+  /// The connection went before the device confirmed `id`. Shown as not sent, and marked so the
+  /// next `session/load` decides (`replayAlignment`). Back in the composer it could be there twice.
   private func settleUncertain(_ id: String) {
     flushStream()
     guard let i = items.lastIndex(where: { $0.id == id && $0.awaitingSend == true }) else { return }
@@ -937,7 +885,7 @@ public class ThreadSession {
     items = Array(items[..<i]) + (Self.settleOrphanedQueue([row]) ?? [row]) + items[(i + 1)...]
   }
 
-  /// Snapshots only: a waiting queue and a failed turn, without starting an agent.
+  /// Snapshots only.
   package func stageForSnapshot(queued texts: [String], failed: (prompt: String, error: String)? = nil) {
     if let failed {
       let bubble = ChatItem(kind: .user, text: failed.prompt)
@@ -952,19 +900,16 @@ public class ThreadSession {
     }
   }
 
-  /// Retry, for the button under the error row `errorID`: does nothing if that is no
-  /// longer the error Retry answers (another prompt failed between render and click).
+  /// No-op if `errorID` is no longer the error Retry answers.
   public func retry(errorID: String) {
     guard retryItemID == errorID else { return }
     retry()
   }
 
-  /// Reconnect if needed and send the interrupted prompt again, with its attachments and
-  /// without a second bubble. The agent runs it from the start: anything the failed turn
-  /// already did may happen twice.
+  /// Send the interrupted prompt again without a second bubble. The agent runs it from the start:
+  /// anything the failed turn already did may happen twice.
   public func retry() {
-    // Not with the agent switched off in Settings (the composer is disabled then too), and
-    // never in a subagent: its parent owns what it is asked.
+    // Not with the agent switched off, and never in a subagent: its parent owns what it is asked.
     guard var msg = failedPrompt, spec.enabled, !thread.isSubagent, !handedOff, !modeRestoreFailed,
       !checkoutChanging(thread.cwd)
     else { return }
@@ -976,9 +921,8 @@ public class ThreadSession {
     if !needsConnect { pump() }
   }
 
-  /// Empty the queue. In a thread the user drives, the prompts go back to the composer and
-  /// their bubbles leave the transcript, so it never shows a message the agent didn't get.
-  /// `first` is the prompt of a turn in flight that was never written to the agent.
+  /// In a thread the user drives, the prompts go back to the composer and their bubbles leave the
+  /// transcript. `first` is the prompt of a turn that was never written to the agent.
   private func dropQueue(first: QueuedMessage? = nil) {
     // A steer not yet written goes back too, ahead of the follow-ups queued after it.
     var steered: [QueuedMessage] = []
@@ -987,7 +931,7 @@ public class ThreadSession {
       markDispatched(s.id, false)
       steered = [s]
     }
-    // A Retry attempt is only dropped: its bubble stays where the failed attempt left it.
+    // A Retry is only dropped: its bubble stays where the failed attempt left it.
     let unsent = ((first.map { [$0] } ?? []) + steered + queue).filter { !$0.isRetry }
     queue.removeAll()
     guard !unsent.isEmpty else { return }
@@ -995,33 +939,28 @@ public class ThreadSession {
       removeBubbles(unsent)
       onPromptsReturned?(thread, unsent.map(\.returned))
     } else if marksUnsentPrompts, !thread.isSubagent, !thread.isHidden {
-      // Still in the transcript, but under a line that says the agent never got them.
       removeBubbles(unsent)
       putBack(unsent.map(\.returned))
     } else {
-      // Dropped the old way: bubbles kept, as cancelled, and no longer waiting.
+      // Bubbles kept, as cancelled, and no longer waiting.
       for msg in unsent { markWritten(msg.id) }
     }
   }
 
-  /// Removing rows isn't an in-place edit: the `items` setter re-syncs every row and
-  /// tells a mirror to take a full snapshot.
+  /// Not an in-place edit: the `items` setter re-syncs every row and a mirror takes a snapshot.
   private func removeBubbles(_ messages: [QueuedMessage]) {
-    // Output still in the stream buffer must reach `items` first. The setter flushes too,
-    // but only after this has filtered the older copy, which it would then put back over
-    // the flushed rows.
+    // Before filtering: the setter's own flush would put the older copy back over the flushed rows.
     flushStream()
     let ids = Set(messages.map(\.id))
     let kept = items.filter { !($0.kind == .user && ids.contains($0.id)) }
     if kept.count != items.count { items = kept }
   }
 
-  /// After a failure: keep the interrupted prompt for `retry()` and give the rest of the
-  /// queue back. A connection that failed before any turn interrupts the first one waiting.
+  /// Keep the interrupted prompt for `retry()` and give the rest of the queue back. A connection
+  /// that failed before any turn interrupts the first one waiting.
   private func holdForRetry(_ active: QueuedMessage?, clearingQueue: Bool) -> QueuedMessage? {
     if let active, !active.sent { markDispatched(active.id, false) }
     var failed = active
-    // An earlier failure's prompt is not what this error interrupted.
     failedPrompt = nil
     if clearingQueue {
       if failed == nil, returnsPrompts, !queue.isEmpty { failed = queue.removeFirst() }
@@ -1031,14 +970,14 @@ public class ThreadSession {
     return thread.isHidden || thread.isSubagent ? nil : failed
   }
 
-  /// Cancel the running turn (and anything still queued while connecting).
+  /// Also drops anything queued.
   public func cancel() {
     stopCount += 1
     cancelTurn()
   }
 
-  /// The host also calls this for a Stop its window already counted. Any busy children
-  /// stopped by `onCancel` go through their own `cancel()`, so their mirrors hear of it.
+  /// The host also calls this for a Stop its window already counted. Busy children stopped by
+  /// `onCancel` go through their own `cancel()`, so their mirrors hear of it.
   func cancelTurn() {
     cancels += 1
     onCancel?()
@@ -1046,7 +985,7 @@ public class ThreadSession {
     if turnActive {
       if promptSent, let a = agent, let sid = sessionID {
         dropQueue()
-        // Written while its device was out of reach: taken back rather than sent there later.
+        // Written while its device was out of reach: take it back rather than send it later.
         if isOffline {
           if let waiting = awaitingReceipt { a.withdraw(waiting.id) }
           if let s = steering, steerWritten, !steerReceived { a.withdraw(s.id) }
@@ -1054,35 +993,32 @@ public class ThreadSession {
         a.cancel(sid)
       } else {
         turnDropped = true  // not sent yet: never send it
-        // The agent never got this one either, so it goes back with the queue.
+        // The agent never got this one either.
         dropQueue(first: returnsPrompts ? activeMessage : nil)
-        // Kept as a bubble, cancelled, where nothing takes it back.
+        // Nothing takes it back: kept as a cancelled bubble.
         if !returnsPrompts, let kept = activeMessage { markWritten(kept.id) }
         activeMessage = nil
       }
-      // The turn can run on for a while after Stop: save the transcript without the
-      // returned bubbles now, or a crash meanwhile brings them back beside the draft.
+      // The turn can run on after Stop: save now, or a crash meanwhile brings the returned bubbles
+      // back beside the draft.
       flushItems()
       setStatus(.working)
     } else if !queue.isEmpty || (steering != nil && !steerWritten) {
-      // A dropped Retry attempt leaves its bubble, so it is said to be cancelled.
       let returned = returnsPrompts && !queue.contains { $0.isRetry }
       dropQueue()
-      // With the prompts back in the composer, nothing left in the transcript was cancelled.
+      // With the prompts back in the composer, nothing in the transcript was cancelled.
       if !returned { appendInfo("Cancelled.") }
       flushItems()
       if status != .starting && status != .error { setStatus(.idle) }
     }
   }
 
-  /// Answer the visible permission prompt.
   public func respond(optionID: String) {
     guard let head = permission else { return }
     respond(promptID: head.id, optionID: optionID)
   }
 
-  /// Answer a specific permission prompt. Ignored if the prompt is no longer
-  /// pending or `optionID` isn't one of its options.
+  /// Ignored if the prompt is no longer pending or doesn't have `optionID`.
   public func respond(promptID: String, optionID: String) {
     guard let i = permissions.firstIndex(where: { $0.prompt.id == promptID }),
       permissions[i].prompt.options.contains(where: { $0.id == optionID })
@@ -1100,15 +1036,15 @@ public class ThreadSession {
 
   public func setMode(_ id: String) {
     guard let a = agent, let sid = sessionID, isConnected else {
-      // Not connected: remember it; applied (and confirmed) on connect.
+      // Not connected: applied (and confirmed) on connect.
       currentMode = id
       setThread(\.mode, id)
       return
     }
     let gen = generation
     currentMode = id  // optimistic; reverted on failure
-    // Counted now, not inside the Task, so a send() right after this waits for
-    // the mode instead of running in the old (possibly less restrictive) one.
+    // Counted now, not inside the Task, so a send() right after this waits for the mode instead of
+    // running in the old one.
     modeChanges += 1
     Task { await self.applyMode(id, agent: a, session: sid, gen: gen, counted: true) }
   }
@@ -1121,8 +1057,8 @@ public class ThreadSession {
     guard isLive(gen, a) else { return false }  // its count was already reset
     if !counted { modeChanges += 1 }
     defer {
-      // resetConnection() zeroes the count for a new connection; a stale
-      // change must not decrement that one (pump() would never run again).
+      // resetConnection() zeroes the count; a stale change must not decrement the new connection's
+      // (pump() would never run again).
       if isLive(gen, a) {
         modeChanges -= 1
         pump()
@@ -1162,7 +1098,7 @@ public class ThreadSession {
   public func setSetting(_ id: String, value: String) {
     if let i = settings.firstIndex(where: { $0.id == id }) { settings[i].current = value }
     guard let a = agent, let sid = sessionID, isConnected else {
-      // Not connected: remember it; applied (and validated) on connect.
+      // Not connected: applied (and validated) on connect.
       rememberSetting(id, value)
       return
     }
@@ -1194,9 +1130,8 @@ public class ThreadSession {
     }
   }
 
-  /// After a model change the agent may move a setting to another value (e.g. an
-  /// effort level the new model lacks): save what it now uses, so the next
-  /// reconnect doesn't ask for a value that no longer exists.
+  /// A model change may move a setting to another value: save what the agent uses, so the next
+  /// reconnect doesn't ask for one that no longer exists.
   private func reconcileSavedSettings() {
     for (key, value) in thread.settings ?? [:] {
       guard let s = Self.matchSetting(key, in: options.settings) else { continue }
@@ -1204,7 +1139,6 @@ public class ThreadSession {
     }
   }
 
-  /// Persist a chosen config-option value so it survives reconnects.
   private func rememberSetting(_ id: String, _ value: String?) {
     guard thread.settings?[id] != value else { return }
     updateThread {
@@ -1214,13 +1148,12 @@ public class ThreadSession {
     }
   }
 
-  /// Change model / mode / config options on behalf of a caller that can't see the pickers
-  /// (the subagent tools), and wait for the agent to confirm.
+  /// Change options on behalf of a caller that can't see the pickers (the subagent tools), and wait
+  /// for the agent to confirm.
   ///
-  /// Values match what the agent offers by id or name (`matchChoice`), setting keys as in
-  /// `matchSetting`. Everything is validated before anything is applied (except setting values
-  /// that depend on a new model, checked once it's applied), and a mismatch throws with the
-  /// values on offer. With no agent running the request is saved and applied on next connect.
+  /// Values match by id or name (`matchChoice`, `matchSetting`). Everything is validated before
+  /// anything is applied (except settings that depend on a new model), and a mismatch throws with
+  /// the values on offer. With no agent running the request is saved and applied on connect.
   public func applyRequestedOptions(
     model: String? = nil, mode: String? = nil, settings requested: [String: String] = [:]
   ) async throws {
@@ -1229,7 +1162,7 @@ public class ThreadSession {
     guard let a = agent, let sid = sessionID, isConnected else {
       // Validated by reapplyPreferences once the agent is running.
       if let model {
-        // An old Cursor id brings its own values: they replace the ones saved before it.
+        // An old Cursor id brings its own values, replacing the ones saved before it.
         for (key, value) in Self.modelParameters(model) {
           for (old, saved) in thread.settings ?? [:]
           where old == key || (Self.namesEffort(key, value: value) && Self.namesEffort(old, value: saved)) {
@@ -1258,12 +1191,11 @@ public class ThreadSession {
       }
     }
     if let model, modelID == nil { problems.append(Self.unavailable("model", model, offered: models)) }
-    // Applied after validation, so a refused request elsewhere changes nothing.
+    // Applied after validation, so a refused request changes nothing.
     let defaultAuto = mode.map { Self.isDefaultAutoRequest($0, modes: options.modes) } ?? false
     let modeID = defaultAuto ? nil : mode.flatMap { Self.matchMode($0, in: modes) }
     if let mode, !defaultAuto, modeID == nil { problems.append(Self.unavailable("mode", mode, offered: modes)) }
-    // A model change can change the levels on offer (effort differs per model),
-    // so values are then checked again once the new model's options are in.
+    // Levels on offer differ per model, so values are checked again once the new model is in.
     let modelChanging = modelID != nil && modelID != options.currentModel
     if !modelChanging { problems += matchRequestedSettings(requested).problems }
     if !problems.isEmpty { throw OptionsError(problems.joined(separator: " ")) }
@@ -1278,8 +1210,8 @@ public class ThreadSession {
     } else if let modelID {
       setThread(\.model, modelID)
     }
-    // Settings are checked against the new model's options; if one isn't
-    // offered there, put the old model back so a refused request changes nothing.
+    // If the new model lacks a setting, put the old model back so a refused request changes
+    // nothing.
     let (settingsToApply, settingProblems) = matchRequestedSettings(requested)
     if !settingProblems.isEmpty {
       if modelChanging, let previousModel, isLive(gen, a),
@@ -1306,7 +1238,7 @@ public class ThreadSession {
         throw failure("Couldn't change \(s.name).", gen, a)
       }
     }
-    // Re-sent even when it's the current mode, so a failed restore can be cleared.
+    // Re-sent even when it's current, so a failed restore can be cleared.
     if let modeID, modeID != options.currentMode || modeRestoreFailed {
       guard isLive(gen, a) else { throw OptionsError("\(spec.name) disconnected.") }
       currentMode = modeID
@@ -1317,15 +1249,15 @@ public class ThreadSession {
       setThread(\.mode, modeID)
     }
     if defaultAuto {
-      // Already on the agent's only behaviour: forget the older explicit pick and, like a
-      // successful applyMode, release prompts held by an earlier failed mode.
+      // Already the agent's only behaviour: forget the older pick and, like a successful applyMode,
+      // release prompts held by a failed one.
       setThread(\.mode, nil)
       currentMode = options.currentMode
       if clearModeRestoreFailure() { pump() }
     }
   }
 
-  /// Each requested setting resolved against the advertised options, in key order, or why it can't be.
+  /// In key order; each resolved, or why it can't be.
   private func matchRequestedSettings(
     _ requested: [String: String]
   ) -> (matched: [(SessionSetting, String)], problems: [String]) {
@@ -1345,10 +1277,9 @@ public class ThreadSession {
     return (matched, problems)
   }
 
-  /// Store a requested value while disconnected under the option's real id when
-  /// it's known from the last connection, replacing any other key naming the same
-  /// option (e.g. an "effort" request vs a saved "reasoning_effort"), so the
-  /// newer request is the one re-applied.
+  /// Store a value while disconnected under the option's real id when known, replacing any other
+  /// key naming the same option ("effort" vs a saved "reasoning_effort"), so the newer request
+  /// wins.
   private func rememberRequestedSetting(_ key: String, _ value: String) {
     let target = Self.matchSetting(key, in: settings)
     // Cursor's on/off Thinking sits beside its effort option; it isn't another name for it.
@@ -1383,11 +1314,9 @@ public class ThreadSession {
     public var errorDescription: String? { message }
   }
 
-  /// The reasoning-effort option, if the agent advertises one.
   public var effortSetting: SessionSetting? { Self.matchSetting("effort", in: settings) }
 
-  /// Start the agent and create/load the session without sending anything
-  /// (e.g. to populate model/mode pickers when a thread is opened).
+  /// Start the agent without sending anything (to populate the pickers).
   public func connect() {
     guard agent == nil, connectTask == nil, !handedOff else { return }
     generation += 1
@@ -1399,22 +1328,21 @@ public class ThreadSession {
     connectTask = Task { await self.establish(gen) }
   }
 
-  /// Wait for an in-flight handshake and preference restoration without starting a stopped session.
+  /// Doesn't start a stopped session.
   func waitForConnection() async {
     while let task = connectTask { await task.value }
   }
 
-  /// Stop the agent process (non-blocking: SIGTERM now, SIGKILL later if needed).
+  /// Non-blocking: SIGTERM now, SIGKILL later if needed.
   public func shutdown() { shutdown(deferred: true) }
 
   /// `deferred`: see `ACPAgent.stop`.
   private func shutdown(deferred: Bool) {
     for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
     let a = agent
-    // A turn still preparing its attachments never reached the agent: it goes back with
-    // the queue instead of staying behind as a bubble that looks sent.
+    // A turn still preparing its attachments never reached the agent: it goes back with the queue.
     let unsent = unsentActive
-    // Ended there with it, so nothing is left to come back to. Offline that isn't known yet.
+    // Ended there with it. Offline that isn't known yet.
     let ended = !isOffline, uncertain = awaitingReceipt?.id
     resetConnection()
     if let uncertain { settleUncertain(uncertain) }
@@ -1427,7 +1355,7 @@ public class ThreadSession {
     if ended { clearRemoteTurn() } else { endRequested = true }
   }
 
-  /// Only a turn noted as running: a saved `false` is left alone, so the thread isn't restamped.
+  /// A saved `false` is left alone, so the thread isn't restamped.
   private func clearRemoteTurn() {
     if thread.remoteTurn == true { updateThread { $0.remoteTurn = nil } }
   }
@@ -1439,10 +1367,9 @@ public class ThreadSession {
     flushItems()
   }
 
-  /// `shutdown`, then return once the agent process has exited (or was killed after
-  /// `grace`). Unlike `terminate`, the queue goes back the way `shutdown` sends it, since
-  /// the thread stays (its worktree is about to be removed).
-  /// False when the agent is on a device that didn't confirm its end: it may still write there.
+  /// `shutdown`, then return once the agent has exited (or was killed after `grace`). Unlike
+  /// `terminate`, the queue goes back, since the thread stays (its worktree is about to be
+  /// removed). False when a device didn't confirm the end: the agent may still write there.
   @discardableResult
   package func shutdownAndWait(grace: TimeInterval = 1.5) async -> Bool {
     let a = agent
@@ -1461,23 +1388,22 @@ public class ThreadSession {
     return !endRequested
   }
 
-  /// Stop the agent process synchronously: SIGTERM, wait up to `grace` seconds,
-  /// then SIGKILL. Blocks the main thread; meant for app termination
-  /// (`applicationWillTerminate`), where async cleanup would never run.
+  /// SIGTERM, wait up to `grace` seconds, then SIGKILL. Blocks the main thread: for
+  /// `applicationWillTerminate`, where async cleanup would never run.
   public func terminateNow(grace: TimeInterval = 1.5) {
     let a = agent
     let unsent = unsentActive  // one a device may have stays marked, for the next launch
     resetConnection()
-    // Back to the composer when something takes them (`onPromptsReturned` saves the draft
-    // before it returns); otherwise the bubbles stay, as they always did.
+    // Back to the composer when something takes them (`onPromptsReturned` saves the draft before it
+    // returns); otherwise the bubbles stay.
     dropQueue(first: unsent)
     a?.terminateNow(grace: grace)
     if status != .error { setStatus(.idle) }
     flushItems()
   }
 
-  /// `terminateNow` without blocking the caller: returns once the agent process has exited,
-  /// for callers that must not touch its checkout before then (deleting a worktree).
+  /// `terminateNow` without blocking: returns once the process has exited, for callers that must
+  /// not touch its checkout before then.
   public func terminate(grace: TimeInterval = 1.5) async {
     let a = agent
     resetConnection()
@@ -1487,13 +1413,13 @@ public class ThreadSession {
     await a?.terminate(grace: grace)
   }
 
-  /// Use a new launch spec from the next connect on (a running agent keeps going).
+  /// From the next connect on; a running agent keeps going.
   public func updateSpec(_ spec: AgentSpec) {
     if !spec.enabled { cancelComposerFileCheck() }
     self.spec = spec
   }
 
-  /// Take the conversation back from the terminal; the next connect reloads it.
+  /// The next connect reloads the conversation from the terminal.
   public func resumeHere() {
     handedOff = false
     if agent != nil && !turnActive { shutdown() }  // its view of the session is stale
@@ -1501,30 +1427,26 @@ public class ThreadSession {
 
   // MARK: - Switching agents
 
-  /// Whether the user can hand this conversation to another agent now. Not mid-turn, with
-  /// prompts waiting (they were written for the current agent), in Terminal UI mode (the
-  /// agent's own TUI owns the session), or for subagents and hidden helpers, whose agent
-  /// was chosen by whoever started them.
+  /// Not mid-turn, with prompts waiting (written for the current agent), in Terminal UI mode (the
+  /// TUI owns the session), or for subagents and hidden helpers.
   public var canSwitchAgent: Bool {
     !handedOff && !thread.isSubagent && !thread.isHidden && status != .working
       && status != .needsInput && !hasPendingPrompts
-      // On a device a turn may be running that is only found out about while connecting.
+      // A device's running turn is only found out about while connecting.
       && !(thread.isRemote && (status == .starting || isOffline || thread.remoteTurn == true))
   }
 
-  /// Continue this thread with another agent. The transcript stays as it is, with a row
-  /// marking the switch; the old agent stops, the new one starts a fresh ACP session, and
-  /// the next prompt carries a text record of the conversation so far (`AgentHandoff`).
-  /// Model, mode and settings were the old agent's ids, so they start at the new agent's
-  /// defaults. Returns false when the switch isn't possible right now.
+  /// Continue this thread with another agent: a fresh ACP session, whose next prompt carries a text
+  /// record of the conversation (`AgentHandoff`). Model, mode and settings were the old agent's
+  /// ids, so they reset. False when a switch isn't possible right now.
   @discardableResult
   public func switchAgent(to newSpec: AgentSpec) -> Bool {
     guard canSwitchAgent, newSpec.id != thread.agent else { return false }
     let from = spec
     shutdown()
     var note = AgentSwitchNote(from: from.id, fromName: from.name, to: newSpec.id, toName: newSpec.name)
-    // Switching again before anything was sent: the newest switch is the one that counts,
-    // and the context still runs up to the first one, which never went out.
+    // Switching again before anything was sent: the newest switch counts, and the context still
+    // runs up to the first one.
     let earlier = thread.pendingAgentHandoff.flatMap { id in items.lastIndex { $0.id == id } }
     if let earlier, let first = items[earlier].agentSwitch {
       note.from = first.from
@@ -1533,7 +1455,6 @@ public class ThreadSession {
     var marker = ChatItem(kind: .info, text: AgentHandoff.noticeText(note))
     marker.agentSwitch = note
     if let earlier, earlier == items.count - 1 {
-      // Nothing happened since the last switch: one row says where the thread went.
       marker.id = items[earlier].id
       replaceRow(marker, at: earlier)
     } else {
@@ -1556,8 +1477,8 @@ public class ThreadSession {
     preferencesFailed = false
     lastError = nil
     if status == .error { setStatus(.idle) }
-    // No `onOptionsChange` here: empty options would make the subagent catalog forget an
-    // agent's models. The new connection publishes its own (`publishOptions`).
+    // No `onOptionsChange` here: empty options would make the subagent catalog forget an agent's
+    // models. The new connection publishes its own.
     updateThread {
       $0.agent = newSpec.id
       $0.acpSessionID = nil
@@ -1571,14 +1492,11 @@ public class ThreadSession {
     return true
   }
 
-  /// A switch sent to a session host that hasn't answered yet (always false in process,
-  /// where a switch is immediate).
+  /// A session host hasn't answered a switch yet (always false in process).
   public var isSwitchingAgent: Bool { false }
 
-  /// Switch, then pick `model` for the new agent (nil: its default). The new session is still
-  /// connecting, so the model is saved on the thread and applied on connect. A session host
-  /// sends it only once the host has made the switch (`HostedThreadSession`), so a refused
-  /// switch can never set the new agent's model on the old one.
+  /// The model is saved on the thread and applied on connect (nil: the default). A mirror sends it
+  /// only once the host has made the switch, so a refused switch can't set it on the old agent.
   @discardableResult
   public func switchAgent(to newSpec: AgentSpec, thenModel model: String?) -> Bool {
     guard switchAgent(to: newSpec) else { return false }
@@ -1586,8 +1504,8 @@ public class ThreadSession {
     return true
   }
 
-  /// What the next prompt hands the new agent, if a switch is waiting: the rows before the
-  /// switch marker (or, if an older build dropped the marker, everything before `prompt`).
+  /// What the next prompt hands the new agent: the rows before the switch marker (or, if an older
+  /// build dropped the marker, everything before `prompt`).
   private func handoffSource(before prompt: String) -> (marker: String, items: [ChatItem], from: String)? {
     guard let marker = thread.pendingAgentHandoff else { return nil }
     let all = reducer.items
@@ -1596,7 +1514,7 @@ public class ThreadSession {
     return (marker, Array(all[..<end]), from ?? "another agent")
   }
 
-  /// The handoff went out with a prompt: clear it and say on the marker what it carried.
+  /// Clear the handoff and say on the marker what it carried.
   private func handoffDelivered(_ marker: String, _ context: AgentHandoff.Context?) {
     if thread.pendingAgentHandoff == marker { updateThread { $0.pendingAgentHandoff = nil } }
     flushStream()
@@ -1618,7 +1536,7 @@ public class ThreadSession {
     onThreadChange?(thread)
   }
 
-  /// `updateThread` for one field, only when it changes: every call stamps and saves the thread.
+  /// Only when it changes: every `updateThread` stamps and saves the thread.
   private func setThread<Value: Equatable>(_ field: WritableKeyPath<ThreadInfo, Value>, _ value: Value) {
     if thread[keyPath: field] != value { updateThread { $0[keyPath: field] = value } }
   }
@@ -1634,7 +1552,7 @@ public class ThreadSession {
     gen == generation && agent === a && agent != nil
   }
 
-  /// Forget the current agent/session and invalidate in-flight work.
+  /// Also invalidates in-flight work.
   private func resetConnection() {
     cancelComposerFileCheck()
     flushStream()
@@ -1651,8 +1569,7 @@ public class ThreadSession {
       if written, route != .local, !received {
         settleUncertain(s.id)
       } else if written {
-        // The agent may have taken it before the connection went: shown as sent, like a
-        // turn's prompt.
+        // The agent may have taken it before the connection went: shown as sent.
         markWritten(s.id)
       } else {
         markDispatched(s.id, false)
@@ -1681,8 +1598,7 @@ public class ThreadSession {
     func stale() -> Bool { gen != generation || Task.isCancelled }
     do {
       guard !stale() else { return }
-      // A folder that is gone fails here, before any adapter install: installing would take
-      // minutes (or fail on its own) only to end in the same refusal.
+      // Before any adapter install, which takes minutes only to end in the same refusal.
       if case .unavailable(let reason) = route { throw RemoteError(message: reason) }
       // Another device's folder and adapter are checked there, by the launch script.
       let isLocal = route == .local
@@ -1691,7 +1607,7 @@ public class ThreadSession {
       let needsInstall = !isLocal ? false : await Task.detached { AdapterInstaller.needsInstall(spec, dir: dir) }.value
       guard !stale() else { return }
       if needsInstall {
-        // Direct reporting sessions share adapters with the host and must not race its installer.
+        // Direct sessions share adapters with the host and must not race its installer.
         if isHandoffSummarizer {
           throw AdapterInstaller.InstallError(description:
             "\(spec.name)’s adapter is missing. Open a thread with it once, then prepare the handoff again.")
@@ -1706,8 +1622,8 @@ public class ThreadSession {
         guard !stale() else { return }
       }
 
-      // Again: the folder can go while the adapter installs. Starting a process in a folder
-      // that is gone fails with "The file doesn't exist".
+      // Again: the folder can go while the adapter installs, and the process then fails with "The
+      // file doesn't exist".
       if isLocal, let missing = thread.missingFolderMessage { throw OptionsError(missing) }
       if isLocal, let (store, project) = projectSkills, !thread.isHidden {
         let info = thread
@@ -1785,8 +1701,8 @@ public class ThreadSession {
       started = a
       try await a.start()
       guard !stale() else { return a.stop() }
-      // HTTP support is known only after initialize. Hidden helpers never
-      // receive user tools, even if a provider was inadvertently attached.
+      // HTTP support is known only after initialize. Hidden helpers never receive user tools, even
+      // if a provider was attached.
       mcpLaunch = nil
       // The servers are programs and private files on this Mac, so an agent on a device gets none.
       if isLocal, !thread.isHidden, !isHandoffSummarizer { a.mcpServers = mcpServersProvider?() ?? [] }
@@ -1806,19 +1722,15 @@ public class ThreadSession {
           let replayed = replay?.items ?? []
           replay = nil
           let sampled = items.filter { preConnectIDs.contains($0.id) }
-          // The alignment is quadratic in long histories, so it runs off the main actor.
-          // Nothing below depends on it until it is back, and the cache is read again
-          // afterwards: a prompt queued or edited meanwhile changes rows, and the result
-          // is only used if the cached rows are still the ones it was computed from.
-          // Updates that arrive meanwhile take the live path: a chunk must not merge into
-          // the last cached row.
+          // Quadratic in long histories, so off the main actor. The cache is read again afterwards,
+          // and the result used only if its rows are unchanged. Updates meanwhile take the live
+          // path: a chunk must not merge into the last cached row.
           reducer.breakMerge()
           var aligned = await Task.detached(priority: .userInitiated) {
             Self.replayAlignment(cache: sampled, replay: replayed)
           }.value
           guard !stale() else { return a.stop() }
-          // Chunks queued while waiting aren't in `items` yet, and the `items =` below would
-          // drop them.
+          // The `items =` below would drop chunks still buffered.
           flushStream()
           var cache = items.filter { preConnectIDs.contains($0.id) }
           if cache != sampled { aligned = Self.replayAlignment(cache: cache, replay: replayed) }
@@ -1827,15 +1739,14 @@ public class ThreadSession {
             let whole = Self.replayAlignment(cache: open.items, replay: replayed)
             if whole.sent.contains(open.id) {
               cache = open.items
-              // Below the reply that has just been completed, what was never sent.
+              // Below the completed reply, what was never sent.
               aligned = (whole.tail + open.unsent.filter { row in
-                // Unless it was: one the device never confirmed can be in what it tells now.
+                // Unless it was: one the device never confirmed can be in the replay.
                 row.kind != .user || row.dispatched != true || !whole.tail.contains {
                   $0.kind == .user && $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
                     == row.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
               }, whole.sent)
-              // A heading with nothing left under it.
               if aligned.tail.last.map({ $0.kind == .info && $0.text == Self.notSentHeader }) == true { aligned.tail.removeLast() }
             }
           }
@@ -1847,8 +1758,8 @@ public class ThreadSession {
           }
           if let copyNotice { appendInfo(copyNotice) }
         } catch {
-          // A session that is only in use still has its memory: keep its id, so the next try
-          // can get it back, rather than replacing it with an empty one.
+          // A session that is only in use still has its memory: keep its id for the next try rather
+          // than replace it with an empty one.
           guard !stale(), agent === a, a.isRunning, !(error is SessionInUse) else { throw error }
           replay = nil
           sessionID = nil
@@ -1870,7 +1781,7 @@ public class ThreadSession {
       publishOptions(refreshCatalog: true)
       isConnected = true
       let statusRequest = thread.isStatusAgent == true ? thread : nil
-      // First: an agent in the middle of a turn may not answer about settings until it ends.
+      // First: an agent mid-turn may not answer about settings until it ends.
       if let running = setup.runningTurn { adopt(running, on: a) }
       await reapplyPreferences(agent: a, session: setup.sessionID, gen: gen)
       guard !stale() else { return a.stop() }
@@ -1880,9 +1791,8 @@ public class ThreadSession {
         flushItems()  // an adopted turn, whose end does the rest
       } else if modeRestoreFailed || preferencesFailed {
         clearRemoteTurn()  // it ended, whatever else is wrong
-        // A follow-up sent while the preferences were being applied would sit
-        // in the queue (and hang the parent's wait); a user thread's queue is
-        // deliberately held until a mode is picked.
+        // A follow-up sent while the preferences were being applied would sit in the queue and hang
+        // the parent's wait; a user thread's queue is deliberately held until a mode is picked.
         if thread.isSubagent { queue.removeAll() }
         setStatus(.error)
         flushItems()
@@ -1912,9 +1822,8 @@ public class ThreadSession {
     item.awaitingSend == true || item.unsent == true || (item.kind == .info && item.text == notSentHeader)
   }
 
-  /// `items` with the last turn cut back to its prompt, marked as one whose fate the replay
-  /// decides (`replayAlignment`): if it has the prompt, its whole reply follows.
-  /// `unsent` are rows below it that were never part of a turn.
+  /// `items` with the last turn cut back to its prompt, whose fate the replay then decides
+  /// (`replayAlignment`). `unsent` are rows below it that were never part of a turn.
   package nonisolated static func reopeningLastTurn(_ items: [ChatItem])
     -> (items: [ChatItem], id: String, unsent: [ChatItem])? {
     guard let i = items.lastIndex(where: { $0.kind == .user && !standsAlone($0) }) else { return nil }
@@ -1927,8 +1836,8 @@ public class ThreadSession {
   /// Rows never sent that were above the adopted turn's output while it ran.
   @ObservationIgnored private var belowAdoptedTurn: [String] = []
 
-  /// Joins a turn that has been running on the device without us: the transcript goes back
-  /// to its prompt, and the device sends everything since.
+  /// Joins a turn that ran on the device without us: the transcript goes back to its prompt, and
+  /// the device sends everything since.
   private func adopt(_ running: ACPSessionSetup.RunningTurn, on a: ACPAgent) {
     flushStream()
     if let id = running.item, let i = items.lastIndex(where: { $0.id == id }) {
@@ -1958,9 +1867,8 @@ public class ThreadSession {
     }
   }
 
-  /// Load the thread's session, leaving what it replayed in `replay`. One that another client
-  /// holds open is copied, and the copy loaded instead (with a `copyNotice` for the chat): the
-  /// chat goes on with its whole history and the other client keeps the original.
+  /// Leaves the history in `replay`. A session another client holds open is copied and the copy
+  /// loaded (with a `copyNotice`), so the chat keeps its history and the other client the original.
   private func restoreSession(_ sid: String, agent a: ACPAgent, gen: Int) async throws
     -> (setup: ACPSessionSetup, copyNotice: String?) {
     func load(_ id: String) async throws -> ACPSessionSetup {
@@ -1978,8 +1886,7 @@ public class ThreadSession {
         throw SessionInUse(agent: spec.name, reason: errorText(error))
       }
     }
-    // The holder may be this chat's own previous process on its way out, so wait a moment
-    // before making a copy.
+    // The holder may be this chat's own previous process on its way out, so wait before copying.
     for delay in [500, 1000, nil] {
       do { return (try await load(sid), nil) } catch {
         guard isLive(gen, a), ACPAgent.isSessionInUse(error) else { throw error }
@@ -1992,31 +1899,30 @@ public class ThreadSession {
       }
     }
     let notice = "This chat's \(spec.name) session is open in another app. Walrus continued in a copy with its full history."
-    // Making a copy doesn't replay it. Loading it brings in turns added in the other app.
+    // Copying doesn't replay. Loading the copy brings in turns added in the other app.
     let made = try await copy()
     do { return (try await load(made.sessionID), notice) } catch {
       guard isLive(gen, a), a.isRunning else { throw error }
-      // The adapter closes a session it failed to replay, so that copy is no use now. A new
-      // one has the same memory; only the rows from the other app are missing.
+      // The adapter closes a session it failed to replay. A new copy has the same memory; only the
+      // rows from the other app are missing.
       replay = TranscriptReducer()
       return (try await copy(), notice + " Messages added in the other app aren't shown here.")
     }
   }
 
-  /// Drop the task: a preference or read-only mode it depends on couldn't be applied.
+  /// A preference or read-only mode the task depends on couldn't be applied.
   private func failReadOnly(_ msg: String) {
     preferencesFailed = true
     queue.removeAll()
     showError(msg)
   }
 
-  /// Check the original cost choices before releasing a scheduled prompt. Applying a later
-  /// option can change an earlier one, and chat's restore logic can discard a stale preference.
+  /// Check the cost choices before releasing a scheduled prompt: applying one option can change an
+  /// earlier one, and the restore logic can discard a stale preference.
   private func verifyStatusPreferences(_ requested: ThreadInfo) throws {
     func require(_ setting: String, _ value: String, choices: [SessionChoice], current: String?) throws {
       let match = setting == "model" ? Self.matchModel(value, in: choices) : Self.matchChoice(value, in: choices)
       guard let id = match, id == current else {
-        // A retry of this helper must use the same explicit choices.
         updateThread {
           $0.model = requested.model
           $0.settings = requested.settings
@@ -2034,13 +1940,12 @@ public class ThreadSession {
     }
   }
 
-  /// Re-apply the user's last chosen model/mode after (re)connecting. A mode
-  /// that can't be restored holds queued prompts (`modeRestoreFailed`).
+  /// A mode that can't be restored holds queued prompts (`modeRestoreFailed`).
   private func reapplyPreferences(agent a: ACPAgent, session sid: String, gen: Int) async {
     modeRestoreFailed = false
     preferencesFailed = false
-    // Subagents ask by name ("opus", "high"); nobody is watching to notice a
-    // fallback to the defaults, so a value the agent doesn't offer fails the task.
+    // Nobody is watching a subagent fall back to defaults, so a value the agent doesn't offer fails
+    // the task.
     var problems: [String] = []
     var savedParameters: [String: String] = [:]
     if let m = thread.model {
@@ -2064,7 +1969,7 @@ public class ThreadSession {
       }
     }
     guard isLive(gen, a) else { return }
-    // A Cursor model saved with its settings in its id keeps them, unless they were picked since.
+    // A Cursor model saved with settings in its id keeps them, unless they were picked since.
     for (key, value) in savedParameters {
       guard let s = Self.matchSetting(key, in: options.settings), Self.matchChoice(value, in: s.choices) != nil,
         !(thread.settings ?? [:]).keys.contains(where: { Self.matchSetting($0, in: options.settings)?.id == s.id })
@@ -2096,8 +2001,8 @@ public class ThreadSession {
       failReadOnly(problems.joined(separator: " ")
         + " The task wasn't started; the unavailable choices were cleared, so a follow-up runs on \(spec.name)'s current setting.")
     }
-    // A read-only session (ramble planner) never runs a prompt in a mode that can edit:
-    // no plan/read-only mode, or a failed switch, stops the turn instead.
+    // A read-only session never runs a prompt in a mode that can edit: with no such mode, or a
+    // failed switch, the turn stops.
     if preferReadOnlyMode {
       guard let ro = Self.preferredReadOnlyModeID(in: modes) else {
         if isHandoffSummarizer {
@@ -2122,15 +2027,14 @@ public class ThreadSession {
       setThread(\.mode, ro)
       return
     }
-    // A subagent's saved mode that subagents no longer get (an old read-only,
-    // manual or plan pick) falls back to auto instead of holding its task.
+    // A saved mode subagents no longer get falls back to auto instead of holding the task.
     if let m = thread.mode, Self.matchMode(m, in: modes) == nil,
       Self.matchChoice(m, in: options.modes) != nil
     {
       updateThread { $0.mode = nil }
     }
-    // An agent with no modes at all (Grok) already runs as its own default, which is what a
-    // generic "auto" asks for; only a specific or full-access request has nothing to map to.
+    // An agent with no modes (Grok) already runs as its default, which is what a generic "auto"
+    // asks for; a specific or full-access request has nothing to map to.
     if let m = thread.mode, Self.isDefaultAutoRequest(m, modes: options.modes) {
       updateThread { $0.mode = nil }
       currentMode = options.currentMode
@@ -2149,7 +2053,7 @@ public class ThreadSession {
       }
       return
     }
-    // A caller can use the agent's display name before its exact mode id is known.
+    // A caller can use the display name before the exact mode id is known.
     if let m = thread.mode, !modes.contains(where: { $0.id == m }),
       let hit = Self.matchMode(m, in: modes)
     {
@@ -2175,9 +2079,8 @@ public class ThreadSession {
         let name = modes.first { $0.id == m }?.name ?? m
         let msg: String
         if thread.isSubagent {
-          // Nobody is watching to pick a mode, and running in a less restrictive
-          // one than asked for isn't safe: drop the task and report back so the
-          // caller's wait returns instead of hanging on a held queue.
+          // Nobody is watching to pick a mode, and a less restrictive one isn't safe: drop the task
+          // and report back so the caller's wait returns.
           queue.removeAll()
           let offered = modes.map(\.id).joined(separator: ", ")
           msg =
@@ -2185,7 +2088,7 @@ public class ThreadSession {
         } else {
           msg = "Couldn't restore mode “\(name)” (\(failure)). Messages are on hold: pick a mode to continue."
         }
-        // Keep an earlier model/effort failure visible to the caller too.
+        // Keep an earlier model/effort failure visible too.
         lastError = preferencesFailed ? [lastError, msg].compactMap { $0 }.joined(separator: " ") : msg
         appendItem(ChatItem(kind: .error, text: msg))
       }
@@ -2225,7 +2128,7 @@ public class ThreadSession {
     newSessionSettings = Dictionary(options.settings.compactMap { s in s.current.map { (s.id, $0) } }) { a, _ in a }
   }
 
-  /// What each offered model has, from an agent that can say so without selecting them.
+  /// From an agent that can say so without selecting each model.
   func listModelSettings() async -> [String: [SessionSetting]]? {
     guard let a = agent, isConnected else { return nil }
     let gen = generation
@@ -2233,8 +2136,8 @@ public class ThreadSession {
     return isLive(gen, a) ? listed : nil
   }
 
-  /// Select each offered model in turn so `onOptionsChange` reports what each one has. Only for
-  /// a session made to find that out, of an agent that keeps the choice to the session.
+  /// Select each offered model in turn so `onOptionsChange` reports what each one has. Only for a
+  /// session made for that, of an agent that keeps the choice to the session.
   func visitModels() async {
     guard let a = agent, let sid = sessionID, isConnected else { return }
     let gen = generation
@@ -2256,8 +2159,7 @@ public class ThreadSession {
     guard !turnActive, connectTask == nil, let a = agent, let sid = sessionID, isConnected,
       !modeRestoreFailed, modeChanges == 0, !queue.isEmpty, steering == nil, !checkoutChanging(thread.cwd)
     else { return }
-    // A read-only session only ever prompts while the agent reports a read-only mode, so a
-    // failed switch (or the agent changing mode) holds prompts instead of running them.
+    // A read-only session prompts only while the agent reports a read-only mode.
     if preferReadOnlyMode && !inReadOnlyMode { return }
     let msg = queue.removeFirst()
     // A Retry's bubble already has the failed attempt's output under it.
@@ -2273,7 +2175,7 @@ public class ThreadSession {
     reducer.breakMerge()
     setStatus(.working)
     let gen = generation
-    // A Retry's prompt already reached this agent once; the handoff went with it then.
+    // A Retry's prompt already reached this agent once, and the handoff with it.
     let handoff = msg.isRetry && msg.sent ? nil : handoffSource(before: msg.id)
     var thread = self.thread
     if case .remote(_, let path) = a.route { thread.cwd = path }  // the folder the handoff names
@@ -2285,14 +2187,14 @@ public class ThreadSession {
         guard let encoder = a.promptEncoder else { throw RPCConnection.Failure.notRunning }
         var context: AgentHandoff.Context?
         if let handoff {
-          // Bounded, but it walks the whole transcript: off the main thread.
+          // Bounded, but it walks the whole transcript.
           context = await Task.detached(priority: .userInitiated) {
             AgentHandoff.context(items: handoff.items, thread: thread, from: handoff.from, to: toName)
           }.value
           if self.turnStopped(gen, a) { return }
         }
-        // The handoff is its own block ahead of the user's. Replays strip it again
-        // (`AgentHandoff.strip`), so fingerprints cover only the user's blocks.
+        // Its own block ahead of the user's. Replays strip it (`AgentHandoff.strip`), so
+        // fingerprints cover only the user's blocks.
         let lead: [JSON] = context.map { [["type": "text", "text": .string($0.text + "\n\n")]] } ?? []
         let (request, digests, linked) = await self.prepare(msg, for: a) {
           encoder.encode(sid, blocks: lead + $0, item: msg.id)
@@ -2301,8 +2203,8 @@ public class ThreadSession {
         if case .remote(let device, _) = a.route, !linked.isEmpty {
           return self.refuseBeforeSend(msg, reason: Self.unsendable(linked, to: device.displayName))
         }
-        // On disk as being handed over before it is: a crash from here on leaves a row a
-        // later replay can confirm, not one that says the agent never got it.
+        // On disk before it is handed over: a crash from here leaves a row a later replay can
+        // confirm, not one that says the agent never got it.
         if self.markDispatched(msg.id, true, digests: digests), let saved = self.itemsSaved {
           let written = await saved()
           if self.turnStopped(gen, a) { return }
@@ -2311,14 +2213,14 @@ public class ThreadSession {
             return
           }
         }
-        // A file can go while it is read or while the mark is saved (a volume ejected):
-        // checked again last, so it is never sent as a dead link.
+        // A file can go while it is read or the mark is saved (a volume ejected): checked last, so
+        // it is never sent as a dead link.
         if await self.filesGone(msg, gen, a) { return }
-        // Queued on the writer in the same main-actor step that marks it sent: a cancel
-        // after this is written after the prompt, never ahead of it.
+        // Queued on the writer in the same main-actor step that marks it sent, so a cancel is never
+        // written ahead of the prompt.
         let sent = a.send(request)
-        // Refused before anything was written (the connection closed meanwhile): the agent
-        // never had it, so it is neither sent nor resent. `reply()` fails with the reason.
+        // Refused before anything was written: neither sent nor resent. `reply()` fails with the
+        // reason.
         if sent.accepted {
           self.pendingSubmissions[msg.id]?.written = true
           self.promptSent = true
@@ -2328,8 +2230,8 @@ public class ThreadSession {
             if msg.isRetry, msg.sent { self.noteResent(msg.id, digests: digests) }
             if let handoff { self.handoffDelivered(handoff.marker, context) }
           }
-          // Until a device confirms it, the row stays marked as being handed over, so if we
-          // quit first the next launch asks the agent's own history whether it arrived.
+          // Until a device confirms it, the row stays marked as being handed over, so after a quit
+          // the next launch asks the agent's history.
           if a.route == .local { delivered() } else { self.awaitingReceipt = (msg.id, delivered) }
         } else {
           self.markDispatched(msg.id, false)
@@ -2347,8 +2249,8 @@ public class ThreadSession {
     }
   }
 
-  /// After a suspension in a turn that hasn't written its prompt: true when the turn can't
-  /// go on, because the connection was replaced or a Stop dropped it (which ends it here).
+  /// After a suspension before the prompt is written: true when the connection was replaced or a
+  /// Stop dropped the turn (which ends it here).
   private func turnStopped(_ gen: Int, _ a: ACPAgent) -> Bool {
     guard isLive(gen, a) else { return true }
     guard turnDropped else { return false }
@@ -2356,8 +2258,8 @@ public class ThreadSession {
     return true
   }
 
-  /// True when the turn stops here: some of `msg`'s files are missing (the prompt is refused,
-  /// see `refuseBeforeSend`), it was stopped meanwhile, or the connection was replaced.
+  /// True when the turn stops here: files are missing (see `refuseBeforeSend`), it was stopped, or
+  /// the connection was replaced.
   private func filesGone(_ msg: QueuedMessage, _ gen: Int, _ a: ACPAgent) async -> Bool {
     let missing = await missingFiles(msg)
     if turnStopped(gen, a) { return true }
@@ -2367,8 +2269,8 @@ public class ThreadSession {
     return true
   }
 
-  /// The prompt failed before the writer took it. Return it with the queue in submission
-  /// order. A Retry keeps its existing bubble and can be tried again after recovery.
+  /// The writer never took the prompt: return it with the queue in submission order. A Retry keeps
+  /// its bubble and can be tried again.
   private func refuseBeforeSend(_ msg: QueuedMessage, reason: String) {
     markDispatched(msg.id, false)
     turnActive = false
@@ -2412,7 +2314,7 @@ public class ThreadSession {
     case "refusal": appendInfo("The agent refused to continue.")
     default: appendInfo("Stopped: \(stopReason).")
     }
-    // Follow-ups still waiting were hidden while it ran: below its reply now, in queue order.
+    // Follow-ups hidden while it ran go below its reply, in queue order.
     if !belowAdoptedTurn.isEmpty {
       let below = Set(belowAdoptedTurn)
       belowAdoptedTurn = []
@@ -2422,16 +2324,15 @@ public class ThreadSession {
     if !waiting.isEmpty { moveToTail(waiting) }
     reducer.breakMerge()
     flushItems()
-    // Record activity at turn boundaries so session lists can read the index without watching streaming rows.
+    // At turn boundaries, so session lists needn't watch streaming rows.
     if !thread.isHidden { updateThread { $0.remoteTurn = nil } }
     setStatus(.idle)
     onTurnEnd?(thread, stopReason)
     pump()
   }
 
-  /// "Worked 3m 12s" goes on the turn's last reply. Follow-ups queued meanwhile put their
-  /// bubbles after it, so the reply is found by when it began, not by being last. The row
-  /// is edited in place (one row for a mirror, not a snapshot); a turn with no reply shows nothing.
+  /// The turn's last reply is found by when it began: follow-ups queued meanwhile put bubbles after
+  /// it. Edited in place, so a mirror gets one row, not a snapshot.
   private func recordWorked(_ seconds: TimeInterval, since started: Date) {
     guard seconds >= 1, let i = reducer.items.lastIndex(where: { $0.kind == .assistant }),
       reducer.items[i].date >= started
@@ -2439,9 +2340,8 @@ public class ThreadSession {
     editRow(at: i) { $0.worked = seconds }
   }
 
-  /// A Retry of a prompt the agent had already been sent: its history may now hold that turn
-  /// twice under the one bubble shown here. The count lets a later `session/load` line the
-  /// replay up with the cache instead of appending the second attempt again.
+  /// The agent's history may now hold this turn twice under one bubble. The count lets a later
+  /// `session/load` line up instead of appending the second attempt.
   private func noteResent(_ id: String, digests: [Data]?) {
     flushStream()
     guard let i = reducer.items.lastIndex(where: { $0.kind == .user && $0.id == id }) else { return }
@@ -2453,28 +2353,23 @@ public class ThreadSession {
     }
   }
 
-  /// What a `session/load` replay adds after the cached transcript: the turns that
-  /// continued elsewhere (the agent's own TUI). See `replayAlignment`.
+  /// What a `session/load` replay adds after the cache: turns continued in the agent's own TUI.
   package nonisolated static func replayTail(cache: [ChatItem], replay: [ChatItem]) -> [ChatItem] {
     replayAlignment(cache: cache, replay: replay).tail
   }
 
-  /// How a `session/load` replay lines up with the cached transcript: `tail` is what it adds
-  /// after the cache (turns continued in the agent's own TUI), and `sent` the rows shown as
-  /// never sent that the agent did get.
+  /// How a `session/load` replay lines up with the cache: `tail` is what it adds after it, `sent`
+  /// the rows shown as never sent that the agent did get.
   ///
-  /// The cache is authoritative for what it has; turns are lined up by user-message text. A row
-  /// that was never sent is not a turn, unless it was `dispatched`: its process died handing it
-  /// over, so it is one exactly when the replay has it there. A retried prompt (`resent`) may be
-  /// in the agent's history once or once per attempt, so a turn takes one copy of its prompt
-  /// plus up to that many more.
+  /// The cache is authoritative; turns line up by user-message text. An unsent row is not a turn,
+  /// unless it was `dispatched` (its process died handing it over): then it is one exactly when the
+  /// replay has it. A retried prompt (`resent`) takes one copy plus up to that many more.
   ///
-  /// Every way of lining the whole cache up is weighed: going turn by turn would let a retried
+  /// Every alignment of the whole cache is weighed: going turn by turn would let a retried
   /// "continue" swallow a later, real one. A replay prompt whose reply is found in its turn's
-  /// cached replies after the previous copy's counts for the pairing, one whose reply isn't
-  /// counts against it, and no reply on either side is neutral. Ties go to more confirmed
-  /// dispatched rows, then to keeping more replay turns: a prompt shown twice is better than a
-  /// real turn hidden.
+  /// cached replies, after the previous copy's, counts for the pairing; one whose reply isn't
+  /// counts against; no reply on either side is neutral. Ties go to more confirmed dispatched rows,
+  /// then to keeping more replay turns: a prompt shown twice beats a real turn hidden.
   package nonisolated static func replayAlignment(cache: [ChatItem], replay: [ChatItem])
     -> (tail: [ChatItem], sent: Set<String>) {
     if cache.isEmpty { return (replay, []) }
@@ -2499,15 +2394,14 @@ public class ThreadSession {
     func says(_ i: Int, _ j: Int) -> Bool {
       if let forms = digests[i] {
         if forms.contains(replayDigests[j]) { return true }
-        // Some agents replay only the caption. It can anchor an already delivered turn,
-        // but is no evidence that an interrupted attachment was actually delivered.
+        // Some agents replay only the caption. It can anchor a delivered turn, but doesn't prove an
+        // interrupted attachment was delivered.
         guard !maybeSent(turns[i]), !captions[i].isEmpty else { return false }
       }
       return captions[i] == said[j]
     }
 
-    // What each turn's agent said, whitespace aside: the replies after its prompt, up to
-    // the next prompt.
+    // The replies after a prompt, up to the next one, without whitespace.
     func replies(_ items: [ChatItem], after start: Int) -> String {
       var out = ""
       for item in items[(start + 1)...] {
@@ -2520,8 +2414,8 @@ public class ThreadSession {
     }
     let cached = turnIndices.map { replies(cache, after: $0) }
     let replayed = at.map { replies(replay, after: $0) }
-    /// The weight of turn `turn` taking replay prompt `prompt`, its reply looked for in the
-    /// cached replies from `cursor` on; a match moves `cursor` past it.
+    /// The weight of `turn` taking replay prompt `prompt`, its reply looked for from `cursor` on; a
+    /// match moves `cursor` past it.
     func weight(_ turn: Int, _ prompt: Int, _ cursor: inout String.Index) -> Int {
       let c = cached[turn], r = replayed[prompt]
       if c.isEmpty || r.isEmpty { return 0 }
@@ -2537,8 +2431,8 @@ public class ThreadSession {
       var lastDispatched: (prompt: Int, turn: Int)?
       func beats(_ other: Path) -> Bool { (score, sent.count) > (other.score, other.sent.count) }
     }
-    // The best way of lining up the first `i` turns so that they end before replay prompt
-    // `j`, for every `j` that can be reached (rolled over `i`).
+    // The best alignment of the first `i` turns ending before replay prompt `j`, for every
+    // reachable `j` (rolled over `i`).
     var reached: [Int: Path] = [0: Path()]
     var unrecognizedAttachment: Int?
     for (i, turn) in turns.enumerated() {
@@ -2558,9 +2452,9 @@ public class ThreadSession {
       } else {
         let extra = min(max(turn.resent ?? 0, 0), said.count)
         for (j, path) in reached where j < said.count {
-          // Old caches lack the embedded bytes. For a required turn in its original
-          // position, its recorded reply can corroborate the surviving prompt blocks.
-          // Extra retry copies and interrupted sends still need a prompt match.
+          // Old caches lack the embedded bytes. For a required turn in its original position, the
+          // recorded reply can corroborate the surviving blocks. Retry copies and interrupted sends
+          // still need a prompt match.
           guard says(i, j) || (!cached[i].isEmpty && cached[i] == replayed[j]
             && PromptReplay.matchesLegacyEmbedded(turn, text: replay[at[j]].text)) else { continue }
           var cursor = cached[i].startIndex
@@ -2580,8 +2474,8 @@ public class ThreadSession {
       }
       if next.isEmpty, digests[i] != nil, let j = reached.keys.min(), j < at.count,
         j > 0 || (!cached[i].isEmpty && cached[i] == replayed[j]) {
-        // The prefix or the reply overlaps, but we can't verify the attachment (e.g.
-        // an old embedded file). Keep that part visible if no later cached turn aligns.
+        // An overlap whose attachment can't be verified (an old embedded file). Keep that part
+        // visible if no later cached turn aligns.
         unrecognizedAttachment = j
       }
       reached = next
@@ -2590,14 +2484,14 @@ public class ThreadSession {
     guard let best = reached.min(by: { a, b in
       a.value.beats(b.value) || (!b.value.beats(a.value) && a.key < b.key)
     }) else {
-      // Not the same history from the start: continue after the last cached turn, if
-      // the replay has it at all.
+      // Not the same history from the start: continue after the last cached turn, if the replay has
+      // it.
       guard let last = turns.lastIndex(where: { !maybeSent($0) }) else { return (replay, []) }
       if let j = said.indices.last(where: { says(last, $0) }) { return (from(j + 1), []) }
       return (unrecognizedAttachment.map(from) ?? [], [])
     }
-    // A dispatched row the agent got, last and with nothing under it here: its process
-    // died before the reply arrived, so the replay's reply follows it.
+    // The last dispatched row reached the agent but its process died before the reply: the replay's
+    // reply follows it.
     if let (prompt, turn) = best.value.lastDispatched, cached[turn].isEmpty {
       let start = at[prompt] + 1
       return (start < replay.count ? Array(replay[start...]) : [], Set(best.value.sent))
@@ -2605,8 +2499,8 @@ public class ThreadSession {
     return (from(best.key), Set(best.value.sent))
   }
 
-  /// `items` with the rows in `ids` shown as sent after all (a replay has them), and the
-  /// "Not sent to the agent:" lines left with nothing under them removed.
+  /// `items` with the rows in `ids` shown as sent after all, and any "Not sent to the agent:" line
+  /// left with nothing under it removed.
   package nonisolated static func confirmingSent(_ ids: Set<String>, in items: [ChatItem]) -> [ChatItem] {
     guard !ids.isEmpty else { return items }
     var out: [ChatItem] = []
@@ -2674,8 +2568,7 @@ public class ThreadSession {
       }
       pendingUpdates.removeAll(keepingCapacity: true)
       let items = reducer.items
-      // Row diffing assumes in-place edits + appends. Anything else (a removal, a
-      // reorder, an edit we weren't told about the index of) → re-sync every row.
+      // Row diffing assumes in-place edits + appends. Anything else re-syncs every row.
       if !rebuild, items.count >= oldCount,
         edited.allSatisfy({ rows[$0].id == items[$0].id }),
         oldCount == 0 || rows[oldCount - 1].id == items[oldCount - 1].id
@@ -2722,7 +2615,7 @@ public class ThreadSession {
       // The account signed in on another device can be a different one.
       if route == .local { for g in gauges { UsageHub.shared.report(agent: spec.id, gauge: g) } }
     case .title(let t):
-      // Only replace a title we generated (never one the user typed).
+      // Never replace a title the user typed.
       let title = Self.title(from: t)
       let auto = items.first { $0.kind == .user }.map { Self.title(from: $0.text) }
       if title != thread.title, thread.title == "New thread" || thread.title == auto {
@@ -2731,16 +2624,16 @@ public class ThreadSession {
     }
   }
 
-  /// Some adapters publish a mode change during the turn. A disposable read-only
-  /// helper must stop as soon as it reports switching to an editing mode.
+  /// Some adapters publish a mode change mid-turn. A disposable read-only helper must stop as soon
+  /// as it reports an editing mode.
   private func checkHandoffMode() {
     if isHandoffSummarizer, turnActive, !inReadOnlyMode {
       fail(OptionsError("The summarizer left read-only mode before finishing."), fatal: true)
     }
   }
 
-  /// Parse ACP `session/request_permission` options, preserving missing or non-string kinds
-  /// as `"unknown"` so ambiguous options are never mistaken for one-time approvals.
+  /// Missing or non-string kinds become `"unknown"`, so ambiguous options are never mistaken for
+  /// one-time approvals.
   nonisolated package static func parsePermissionOptions(from params: JSON) -> [PermissionOption] {
     (params["options"]?.array ?? []).compactMap { o in
       guard let oid = o["optionId"]?.string else { return nil }
@@ -2754,20 +2647,18 @@ public class ThreadSession {
     var tool: ToolInfo?
     if var call = params["toolCall"], call["toolCallId"] != nil {
       tool = TranscriptReducer.tool(from: call)
-      // Reflect the tool call in the transcript as well (it may be the first we hear of it).
+      // This may be the first we hear of the tool call.
       if case .object(var o) = call {
         o["sessionUpdate"] = "tool_call_update"
         call = .object(o)
         pendingUpdates.append((.toolUpdate, call, Date()))
       }
     }
-    // The prompt's tool row must exist before the prompt shows: publish now.
+    // The prompt's tool row must exist before the prompt shows.
     flushStream()
     let opts = Self.parsePermissionOptions(from: params)
-    // A restrictive mode blocks blanket auto-approval. Walrus's own bridge tools
-    // stay auto-approved in the user's threads (they always were, whatever the
-    // mode), but not for a restricted subagent, which could otherwise spawn an
-    // unrestricted one.
+    // A restrictive mode blocks blanket auto-approval. Walrus's own bridge tools stay approved in
+    // the user's threads, but not for a restricted subagent, which could spawn an unrestricted one.
     let bridgeTool = autoApproveWalrusTools && Self.isWalrusBridgePermission(tool: tool, params: params)
     if (autoApprovePermissions && !hasRestrictiveMode)
       || (bridgeTool && !(thread.isSubagent && hasRestrictiveMode)),
@@ -2779,9 +2670,8 @@ public class ThreadSession {
       flushItems()
       return
     }
-    // Its own id, not the adapter's request id (kept beside it for the reply): that one
-    // starts over after a reconnect, where an answer still held for an old prompt, in a
-    // notification banner say, would match a new one.
+    // Not the adapter's request id (kept for the reply): that starts over after a reconnect, where
+    // an answer still held for an old prompt would match a new one.
     let prompt = PermissionPrompt(id: UUID().uuidString, tool: tool, options: opts)
     permissions.append((id, prompt))
     flushItems()
@@ -2825,7 +2715,7 @@ public class ThreadSession {
       || ACPAgent.isCursor(spec))
   }
 
-  /// Every mode the agent advertises, before any subagent narrowing.
+  /// Before any subagent narrowing.
   public var advertisedModes: [SessionChoice] { Self.presentedModes(options.modes) }
 
   private func publishOptions(refreshCatalog: Bool = false) {
@@ -2837,8 +2727,8 @@ public class ThreadSession {
     if models != options.models { models = options.models; changed = true }
     if currentModel != options.currentModel { currentModel = options.currentModel }
     if settings != options.settings { settings = options.settings; changed = true }
-    // A new connection, a hidden mode, or the same effort list on a different model can
-    // supersede the catalog even if the choices displayed by the composer are unchanged.
+    // A new connection, a hidden mode, or the same effort list on a different model can supersede
+    // the catalog with the displayed choices unchanged.
     if changed || refreshCatalog { onOptionsChange?(self) }
   }
 
@@ -2868,15 +2758,14 @@ public class ThreadSession {
     if !fatal { pump() }
   }
 
-  /// Answer every pending permission prompt with a refusal, as a turn ends or stops.
+  /// With a refusal, as a turn ends or stops.
   private func declinePermissions() {
     for p in permissions { agent?.respondPermission(p.id, optionID: nil) }
     permissions.removeAll()
     permission = nil
   }
 
-  /// `failed` is the prompt a failed turn or connection interrupted: what Retry would
-  /// resend, offered under this error row.
+  /// `failed` is the interrupted prompt Retry would resend, offered under this error row.
   private func showError(_ msg: String, retrying failed: QueuedMessage? = nil) {
     let item = ChatItem(kind: .error, text: msg)
     lastError = msg
@@ -2887,8 +2776,8 @@ public class ThreadSession {
     }
   }
 
-  /// A mode the agent accepted releases prompts held by an earlier failed restore.
-  /// Returns whether one was held.
+  /// Releases prompts held by a failed restore, once the agent accepted a mode. Returns whether any
+  /// were.
   @discardableResult
   private func clearModeRestoreFailure() -> Bool {
     guard modeRestoreFailed else { return false }
@@ -2898,7 +2787,6 @@ public class ThreadSession {
     return true
   }
 
-  /// Why files or folders didn't go to an agent on `device`.
   package static func unsendable(_ names: [String], to device: String) -> String {
     "\(names.joined(separator: ", ")) can't be sent to \(device). Only images and text files go with a message to another device."
   }
@@ -2908,7 +2796,7 @@ public class ThreadSession {
     flushItems()
   }
 
-  /// `message`, with what to do when an agent on a device isn't signed in there.
+  /// Adds what to do when an agent on a device isn't signed in there.
   private func explainingSignIn(_ message: String) -> String {
     guard case .remote(let device, _) = route,
       message.range(of: #"auth[a-z_ ]*(required|failed|error)|not (logged|signed) in|log ?in|unauthorized|api key"#,
@@ -2925,15 +2813,14 @@ public class ThreadSession {
     flushStream()
     withMutation(keyPath: \.items) {
       appendRow(item)
-      // A queued follow-up isn't where the turn's output ends (see `waitingIDs`).
+      // A queued follow-up isn't where the turn's output ends.
       if !isWaiting(item) { reducer.breakMerge() }
       publishSummary()
     }
     onRowEdits?(IndexSet(integer: rows.count - 1))
   }
 
-  /// The host streams in-place edits and appends. Keep existing row identities and
-  /// avoid scanning or reindexing the whole transcript on each token batch.
+  /// Keeps row identities and avoids rescanning the whole transcript on each token batch.
   func applyHostedRows(_ change: SessionChange) {
     if change.full {
       items = (0..<change.count).compactMap { change.edits[$0] }
@@ -2964,7 +2851,7 @@ public class ThreadSession {
     reducer.append(item)
   }
 
-  /// Tests drive the mirror path with `source`'s rows, as the host would send them.
+  /// Test entry to the mirror path.
   package func applyHostedRows(from source: ThreadSession, changedRows: IndexSet?) {
     applyHostedRows(SessionChange(source, changedRows: changedRows))
   }
@@ -2995,11 +2882,10 @@ public class ThreadSession {
     onItemsChange?(items)
   }
 
-  /// Resolve a requested mode to one `modes` offers (`matchChoice`). Deliberately few synonyms:
-  /// one agent's "plan" doesn't enforce another's "read-only", and a match that would change
-  /// `isRestrictiveMode` (which drives auto-approval) is refused. Only the generic `auto` and
-  /// `full-access` resolve to the agent's own, so callers needn't know that Codex calls them
-  /// `agent` and `agent-full-access`.
+  /// Deliberately few synonyms: one agent's "plan" doesn't enforce another's "read-only", and a
+  /// match that would change `isRestrictiveMode` (which drives auto-approval) is refused. Only the
+  /// generic `auto` and `full-access` resolve to the agent's own (Codex: `agent`,
+  /// `agent-full-access`).
   nonisolated public static func matchMode(_ requested: String, in modes: [SessionChoice]) -> String? {
     if let id = matchChoice(requested, in: modes) {
       return isRestrictiveMode(id) == isRestrictiveMode(requested) ? id : nil
@@ -3010,8 +2896,8 @@ public class ThreadSession {
     return nil
   }
 
-  /// A generic "auto" for an agent that advertises no modes at all (Grok): it already runs as
-  /// its own default, so there is nothing to switch. Full-access still has nothing to map to.
+  /// A generic "auto" for an agent with no modes (Grok), which already runs as its default.
+  /// Full-access has nothing to map to.
   nonisolated static func isDefaultAutoRequest(_ requested: String, modes: [SessionChoice]) -> Bool {
     modes.isEmpty && autoModeAliases.contains(norm(requested))
   }
@@ -3026,8 +2912,7 @@ public class ThreadSession {
     s.lowercased().filter { $0.isLetter || $0.isNumber }
   }
 
-  /// Resolve a requested value (model, effort level, …) to one `choices` offers:
-  /// exact id first, then id or name ignoring case and punctuation.
+  /// Exact id first, then id or name ignoring case and punctuation.
   public nonisolated static func matchChoice(_ requested: String, in choices: [SessionChoice]) -> String? {
     if let exact = choices.first(where: { $0.id == requested }) { return exact.id }
     let want = norm(requested)
@@ -3035,14 +2920,14 @@ public class ThreadSession {
     return choices.first { norm($0.id) == want || norm($0.name) == want }?.id
   }
 
-  /// `matchChoice` for models, also finding a Cursor model saved while its settings were
-  /// part of the id (`grok-4.7[effort=high,fast=true]`, now `grok-4.7`).
+  /// `matchChoice`, also finding a Cursor model saved with settings in its id
+  /// (`grok-4.7[effort=high,fast=true]`, now `grok-4.7`).
   public nonisolated static func matchModel(_ requested: String, in models: [SessionChoice]) -> String? {
     matchChoice(requested, in: models) ?? modelWithoutParameters(requested).flatMap { matchChoice($0, in: models) }
   }
 
-  /// `id` without a trailing `[key=value,…]` or `[]`; nil when it has none. Claude's `opus[1m]` is a
-  /// different model, not a parameter, so it is left alone.
+  /// `id` without a trailing `[key=value,…]` or `[]`; nil when it has none. Claude's `opus[1m]` is
+  /// a different model, so it is left alone.
   nonisolated static func modelWithoutParameters(_ id: String) -> String? {
     guard id.hasSuffix("]"), let open = id.lastIndex(of: "["), open != id.startIndex,
       id[open...].contains("=") || id[open...] == "[]"
@@ -3060,10 +2945,9 @@ public class ThreadSession {
     return Dictionary(pairs) { a, _ in a }
   }
 
-  /// Resolve a requested setting key to an advertised option: its id, its name
-  /// or its category. `"effort"` (and `"reasoning"` / `"thinking"`) name the
-  /// `thought_level` option, which each agent ids differently (claude `effort`,
-  /// codex `reasoning_effort`, agy `thought_level`).
+  /// By id, name or category. `"effort"` (`"reasoning"`, `"thinking"`) names the `thought_level`
+  /// option, which agents id differently (claude `effort`, codex `reasoning_effort`, agy
+  /// `thought_level`).
   public nonisolated static func matchSetting(_ key: String, in settings: [SessionSetting]) -> SessionSetting? {
     let want = norm(key)
     guard !want.isEmpty else { return nil }
@@ -3078,7 +2962,7 @@ public class ThreadSession {
     ["effort", "reasoningeffort", "reasoning", "thinking", "thoughtlevel"].contains(norm(key))
   }
 
-  /// The same, given the value too: an on/off "thinking" is Cursor's Thinking, not a level.
+  /// With the value: an on/off "thinking" is Cursor's Thinking, not a level.
   nonisolated static func namesEffort(_ key: String, value: String?) -> Bool {
     isEffortKey(key) && !["true", "false", "on", "off"].contains(value?.lowercased())
   }
@@ -3103,8 +2987,8 @@ public class ThreadSession {
     return m.contains("read") || m == "plan" || m == "default" || m.contains("manual")
   }
 
-  /// The agent's own auto mode: Claude and agy `auto`, Codex `agent` ("Approve for me").
-  /// Falls back to accept-edits for other ACP agents; nil keeps the agent's default.
+  /// Claude and agy `auto`, Codex `agent` ("Approve for me"). Falls back to accept-edits for other
+  /// agents; nil keeps the agent's default.
   nonisolated public static func preferredAutoModeID(in modes: [SessionChoice]) -> String? {
     func labels(_ mode: SessionChoice) -> [String] { [mode.id, mode.name].map(norm) }
     let eligible = modes.filter { mode in
@@ -3117,8 +3001,8 @@ public class ThreadSession {
       ?? eligible.first { labels($0).contains { $0.contains("acceptedits") } }?.id
   }
 
-  /// The mode that skips permission prompts entirely (Claude `bypassPermissions`,
-  /// Codex `agent-full-access`). Nil when the agent has none (agy).
+  /// Skips permission prompts entirely (Claude `bypassPermissions`, Codex `agent-full-access`). Nil
+  /// when the agent has none (agy).
   nonisolated public static func fullAccessModeID(in modes: [SessionChoice]) -> String? {
     modes.first { mode in
       [mode.id, mode.name].map(norm).contains { l in
@@ -3127,10 +3011,8 @@ public class ThreadSession {
     }?.id
   }
 
-  /// codex-acp names its permission presets differently from Codex's own
-  /// `/permissions` menu ("Auto review" is the CLI's "Approve for me"). Show the
-  /// CLI's names and order so the picker matches what Codex users know; ids are
-  /// unchanged, so saved modes and set_mode still work.
+  /// codex-acp's preset names differ from Codex's own `/permissions` menu ("Auto review" is
+  /// "Approve for me"). Show the CLI's names and order; ids are unchanged.
   nonisolated static let codexModeLabels: [(id: String, name: String)] = [
     ("workspace-write", "Ask for approval"), ("agent", "Approve for me"),
     ("agent-full-access", "Full Access"), ("read-only", "Read Only"),
@@ -3149,24 +3031,21 @@ public class ThreadSession {
     }
   }
 
-  /// Modes Walrus offers for a session, in the agent's order. A user-driven
-  /// session gets everything the agent has. Subagents run unattended, so they get
-  /// only the agent's auto mode (the one with the background reviewer) and its
-  /// full-access mode; an orchestrator that wants a read-only pass says so in the prompt.
+  /// Subagents run unattended, so they get only the agent's auto mode (with the background
+  /// reviewer) and its full-access mode; an orchestrator that wants read-only says so in the
+  /// prompt.
   nonisolated public static func offeredModes(_ modes: [SessionChoice], subagent: Bool) -> [SessionChoice] {
     guard subagent else { return modes }
     let keep = Set([preferredAutoModeID(in: modes), fullAccessModeID(in: modes)].compactMap { $0 })
     return modes.filter { keep.contains($0.id) }
   }
 
-  /// Known plan / read-only modes, matched exactly by id or name (ignoring case and
-  /// punctuation). Loose matching would accept modes like "Plan and execute".
+  /// Matched exactly by id or name: loose matching would accept "Plan and execute".
   nonisolated public static func isReadOnlyMode(_ mode: SessionChoice) -> Bool {
     let known: Set<String> = ["plan", "planmode", "readonly", "readonlymode"]
     return [mode.id, mode.name].contains { known.contains(norm($0)) }
   }
 
-  /// A mode that plans or reads without editing (plan first). Nil when none is offered.
   nonisolated public static func preferredReadOnlyModeID(in modes: [SessionChoice]) -> String? {
     let safe = modes.filter(isReadOnlyMode)
     return safe.first { $0.id.lowercased() == "plan" }?.id ?? safe.first?.id
@@ -3180,8 +3059,8 @@ public class ThreadSession {
       params["toolCall"]?["title"]?.string,
       params["toolCall"]?["_meta"]?["claudeCode"]?["toolName"]?.string,
     ].compactMap { $0?.lowercased() }
-    // Cursor's shape is matched only on MCP-like calls (kind "other" or none), never a
-    // shell / edit / fetch request that happens to carry a similar title.
+    // Cursor's shape is matched only on MCP-like calls (kind "other" or none), never a shell / edit
+    // / fetch request with a similar title.
     let kind = (tool?.kind ?? params["toolCall"]?["kind"]?.string)?.lowercased()
     let mcpKind = kind == nil || kind == "other"
     return candidates.contains { s in
@@ -3190,8 +3069,8 @@ public class ThreadSession {
     }
   }
 
-  /// Cursor titles MCP calls `<server>-<tool>: <tool>`. Only Walrus's own tool names count,
-  /// so a shell command that merely starts with `walrus-` (`walrus-tests`) isn't approved.
+  /// Cursor titles MCP calls `<server>-<tool>: <tool>`. Only Walrus's own tool names count, so a
+  /// shell command like `walrus-tests` isn't approved.
   nonisolated static func isCursorWalrusTool(_ title: String) -> Bool {
     guard title.hasPrefix("walrus-") else { return false }
     let parts = title.dropFirst("walrus-".count).components(separatedBy: ": ")

@@ -1,6 +1,6 @@
 import Foundation
 
-/// What went wrong with a device, in words for the user.
+/// In words for the user.
 public struct RemoteError: LocalizedError, CustomStringConvertible, Hashable, Sendable {
   public enum Kind: Hashable, Sendable { case other, unknownHost, changedHost, authentication, unreachable }
   public var kind: Kind
@@ -14,7 +14,7 @@ public struct RemoteError: LocalizedError, CustomStringConvertible, Hashable, Se
   public var description: String { message }
   public var errorDescription: String? { message }
 
-  /// Explains a finished `ssh`. 255 is ssh's own failure; anything else came from the device.
+  /// 255 is ssh's own failure; anything else came from the device.
   package static func explain(status: Int32, stderr: [String], device: RemoteDevice) -> RemoteError {
     let mark = RemoteCommand.errorMark
     if let line = stderr.last(where: { $0.hasPrefix(mark) }) {
@@ -69,11 +69,10 @@ public struct RemoteError: LocalizedError, CustomStringConvertible, Hashable, Se
   }
 }
 
-/// What a check found on a device.
 public struct RemoteCheck: Hashable, Sendable {
   public var os: String
   public var home: String
-  /// `node --version`, or nil without Node.js.
+  /// Nil without Node.js.
   public var node: String?
   public var hasNpm: Bool
   /// Ids of the agents whose CLI is there.
@@ -87,8 +86,8 @@ public struct RemoteCheck: Hashable, Sendable {
     self.agents = agents
   }
 
-  /// About Node.js on the device, which agents there need. Nil when it has what it takes; a
-  /// missing or old one is only worth knowing, since Walrus brings its own.
+  /// Nil when the device has the Node.js agents need. Only worth knowing, since Walrus brings its
+  /// own.
   public var nodeProblem: String? {
     guard let node, let major = AdapterInstaller.parseNodeMajor(node), major >= AdapterInstaller.minimumNodeMajor else {
       return "Walrus will put its own copy of Node.js in ~/.walrus there when you start a chat."
@@ -100,7 +99,7 @@ public struct RemoteCheck: Hashable, Sendable {
 public struct RemoteFolder: Hashable, Sendable {
   public var path: String
   public var isRepository: Bool
-  /// Names of the folders in it, hidden ones left out.
+  /// Hidden ones left out.
   public var folders: [String]
 
   public init(path: String, isRepository: Bool, folders: [String]) {
@@ -114,7 +113,7 @@ public struct RemoteFolder: Hashable, Sendable {
 public struct RemoteHostKey: Hashable, Sendable {
   /// `SHA256:…`
   public var fingerprint: String
-  /// SSH's own question, which names the host, address and key type.
+  /// Names the host, address and key type.
   public var prompt: String
 
   public init(fingerprint: String, prompt: String) {
@@ -123,9 +122,9 @@ public struct RemoteHostKey: Hashable, Sendable {
   }
 }
 
-/// One-off calls to a device. Each blocks on the network: call them off the main thread.
+/// Each call blocks on the network: call off the main thread.
 public enum RemoteConnection {
-  /// Set in isolated runs: nothing connects, and the reason is returned instead.
+  /// Set in isolated runs: nothing connects, and this reason is returned.
   nonisolated(unsafe) private static var refusal: String?
   private static let lock = NSLock()
   public static func refuse(_ reason: String?) { lock.withLock { refusal = reason } }
@@ -164,7 +163,7 @@ public enum RemoteConnection {
       guard line.hasPrefix("walrus:"), let eq = line.firstIndex(of: "=") else { return nil }
       return (String(line[line.index(line.startIndex, offsetBy: 7)..<eq]), String(line[line.index(after: eq)...]))
     }
-    // The last line proves the script ran to its end, whatever a logout file then returned.
+    // Proves the script ran to its end, whatever a logout file then returned.
     if fields.contains(where: { $0.0 == "done" }) { return .success(fields) }
     if r.status == 124 {
       return .failure(RemoteError(kind: .unreachable, message: "\(device.displayName) took too long to answer."))
@@ -178,19 +177,18 @@ public enum RemoteConnection {
 
   // MARK: - Host keys
 
-  /// The key a new host presents, for the user to compare. Nil when SSH has no question to
-  /// ask: the host is known already, or can't be reached. SSH itself asks, through its
-  /// askpass hook, so jump hosts and aliases work as they do in a terminal. The answer here
-  /// is always no.
+  /// The key a new host presents, for the user to compare. Nil when the host is known or can't be
+  /// reached. SSH itself asks, through its askpass hook, so jump hosts and aliases work as in a
+  /// terminal. The answer here is always no.
   public static func unknownHostKey(of device: RemoteDevice) -> RemoteHostKey? {
     guard let question = ask(device, accepting: nil).question, let range = question.range(
       of: #"SHA256:[A-Za-z0-9+/=]+"#, options: .regularExpression) else { return nil }
     return RemoteHostKey(fingerprint: String(question[range]), prompt: question)
   }
 
-  /// Let SSH remember `key`, which the user accepted. It says yes only to a question with that
-  /// fingerprint, so a host that shows another one this time is refused.
-  /// Returns why it wasn't remembered, if SSH says.
+  /// Let SSH remember the `key` the user accepted. Says yes only to a question with that
+  /// fingerprint, so a host that shows another one is refused. Returns why it wasn't remembered, if
+  /// SSH says.
   @discardableResult
   public static func trust(_ key: RemoteHostKey, of device: RemoteDevice) -> RemoteError? {
     guard key.fingerprint.range(of: #"^SHA256:[A-Za-z0-9+/]{43}=?$"#, options: .regularExpression) != nil else {

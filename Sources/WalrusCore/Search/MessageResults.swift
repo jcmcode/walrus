@@ -5,15 +5,13 @@ package struct MessageResults: Equatable, Sendable {
 
   package init() {}
 
-  /// While the next search runs, the rows that still match stay, so typing on doesn't make
-  /// the list blink.
+  /// Retain matching rows during searches to avoid flicker.
   package func shown(for current: String?) -> [MessageSearch.Hit] {
     guard let current else { return [] }
     return query == current ? hits : hits.compactMap { $0.matching(current) }
   }
 
-  /// Results of a search. One repeated because the index caught up leaves the rows that still
-  /// match where they are: the user may be about to press Return on one.
+  /// Keep matching rows in place during index refresh so Return still picks the intended result.
   package mutating func take(_ found: [MessageSearch.Hit], for query: String, limit: Int = 8) {
     guard query == self.query else {
       self.query = query

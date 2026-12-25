@@ -1,20 +1,18 @@
 import CryptoKit
 import Foundation
 
-/// The program that keeps an agent running on a device while no Walrus is connected.
+/// Keeps an agent running on a device while no Walrus is connected.
 ///
-/// `attach` is what `ssh` runs. It passes lines between its stdio and a Unix socket, starting
-/// `serve` first if nothing answers there. `serve` detaches from the SSH session, owns the
-/// agent process, and numbers every line, so a `RemoteLink` that comes back gets exactly what
-/// it missed and nothing twice.
+/// `ssh` runs `attach`, which passes lines between its stdio and a Unix socket, starting `serve` if
+/// nothing answers there. `serve` detaches from the SSH session, owns the agent process, and
+/// numbers every line, so a returning `RemoteLink` gets exactly what it missed.
 ///
-/// A link is one client. The same client resumes. Another one (Walrus was quit, or it is another
-/// Mac) adopts the agent only while a turn or a permission prompt is open: the relay answers
-/// its `initialize` and `session/load` itself, since the agent is mid-turn, and then sends the
-/// turn so far. An idle agent is ended instead, and a new one loads the conversation from disk
-/// as it would here. So there is one way to restore history, not two.
+/// A link is one client, and the same client resumes. Another (Walrus was quit, or another Mac)
+/// adopts the agent only while a turn or permission prompt is open: the relay answers its
+/// `initialize` and `session/load` itself, then sends the turn so far. An idle agent is ended
+/// instead, and a new one loads the conversation from disk, so there is one way to restore history.
 enum RemoteRelay {
-  /// Names the file on the device, so an update never rewrites one that is running.
+  /// Hashed, so an update never rewrites a file that is running.
   static let fileName = "relay-" + SHA256.hash(data: Data(source.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined() + ".js"
 
   static let source = #"""

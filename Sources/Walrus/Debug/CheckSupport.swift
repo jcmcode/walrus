@@ -9,19 +9,23 @@ extension Snapshots {
 
   private nonisolated(unsafe) static var temporaryDirectories: [URL] = []
 
-  /// A new folder under the temporary directory (symlinks resolved). It is removed when the
-  /// process exits, so also after a failed check.
+  /// A new folder under the temporary directory (symlinks resolved). It is removed after its area,
+  /// or when the process exits early.
   static func tempDirectory(_ label: String) -> URL {
     if temporaryDirectories.isEmpty {
-      atexit {
-        for dir in Snapshots.temporaryDirectories { try? FileManager.default.removeItem(at: dir) }
-      }
+      atexit { Snapshots.removeTemporaryDirectories() }
     }
     let dir = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
       .appendingPathComponent("walrus-\(label)-\(UUID().uuidString)")
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
+    catch { fail("temp folder \(label): \(error)") }
     temporaryDirectories.append(dir)
     return dir
+  }
+
+  static func removeTemporaryDirectories() {
+    for dir in temporaryDirectories { try? FileManager.default.removeItem(at: dir) }
+    temporaryDirectories = []
   }
 
   // MARK: Reporting
@@ -98,7 +102,12 @@ extension Snapshots {
 
   /// `keyDown` for one of `keyCharacters`; nil for any other key.
   static func keyDown(code: UInt16, _ flags: NSEvent.ModifierFlags = [], in window: NSWindow? = nil) -> NSEvent? {
-    keyCharacters[code].flatMap { keyDown($0, code: code, flags, in: window) }
+    // Sending nothing would let a "this key does nothing" check pass untested.
+    guard let characters = keyCharacters[code] else {
+      fail("no characters known for key \(code)")
+      return nil
+    }
+    return keyDown(characters, code: code, flags, in: window)
   }
 
   /// Both halves of a click, sent straight to `window`.
@@ -143,7 +152,8 @@ extension NSView {
   func writePNG(to url: URL) throws -> Bool {
     guard let rep = bitmapImageRepForCachingDisplay(in: bounds) else { return false }
     cacheDisplay(in: bounds, to: rep)
-    try rep.representation(using: .png, properties: [:])?.write(to: url)
+    guard let png = rep.representation(using: .png, properties: [:]) else { return false }
+    try png.write(to: url)
     return true
   }
 }

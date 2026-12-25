@@ -1,14 +1,13 @@
 import Foundation
 
 /// The only proof that a skill folder is Walrus's: the record has the identity (`SkillStamp`) of
-/// this very folder, either at this path or in a checkout that moved here
-/// as a whole. A withdrawn copy leaves the record, so putting one back proves nothing.
+/// this very folder, at this path or in a checkout that moved here as a whole. A withdrawn copy
+/// leaves the record, so putting one back proves nothing.
 ///
 /// Matching files, a record for the path, a rule in info/exclude or a missing old path are not
-/// proof. The user can write, download, copy, back up or move the same files. Such a folder and
-/// its links are the user's: never moved, replaced, hidden from Git, left out of a snapshot or
-/// treated as saved elsewhere. At worst a copy of Walrus's stays behind, where Git and the
-/// Skills list show it.
+/// proof: the user can write, copy, back up or move the same files. Such a folder and its links are
+/// the user's: never moved, replaced, hidden from Git, left out of a snapshot or treated as saved
+/// elsewhere. At worst a Walrus copy stays behind, where Git and the Skills list show it.
 extension SkillCopy {
   func relocated(to path: String) -> SkillCopy {
     func follow(_ parent: String) -> String {
@@ -34,8 +33,8 @@ extension SkillCopy {
   }
   func owns(_ info: stat) -> Bool { match(info) == .same }
 
-  /// `info` is the folder this record placed, and `checkout`, now somewhere else, is the one it
-  /// was placed in. A folder the user moved into another checkout is theirs.
+  /// `info` is the folder this record placed, and `checkout` the one it was placed in, now
+  /// elsewhere. A folder the user moved into another checkout is theirs.
   func moved(_ info: stat, name: String, to checkout: SkillFolder) -> SkillStamp.Match {
     var current = stat()
     guard name == self.name, match(info) != .other, fstat(checkout.fd, &current) == 0,
@@ -43,8 +42,8 @@ extension SkillCopy {
     return place == .same && owns(info) ? .same : .unsure
   }
 
-  /// A cloned disk has the same IDs. While the recorded checkout is mounted as well, on a
-  /// device of its own, the other one is a duplicate and not a move.
+  /// A cloned disk has the same IDs. While the recorded checkout is also mounted, on its own
+  /// device, the other is a duplicate and not a move.
   func stays(_ other: stat) -> Bool {
     var info = stat()
     return lstat(path, &info) == 0 && info.st_dev != other.st_dev && root?.match(info) == .same
@@ -52,8 +51,8 @@ extension SkillCopy {
 }
 
 extension SkillStore {
-  /// Lets records follow a checkout that moved or was renamed, also when a link or another folder
-  /// answers at its old path. The folder's identity is the proof, and nothing on disk changes.
+  /// Lets records follow a checkout that moved, even when something else answers at its old path.
+  /// The folder's identity is the proof, and nothing on disk changes.
   func relocate(to paths: Set<String>) throws -> SkillState {
     struct Key: Hashable { let inode: UInt64, seconds: Int, nanos: Int }
     var folders: [Key: (path: String, info: Darwin.stat)] = [:]
@@ -80,8 +79,8 @@ extension SkillStore {
     }
   }
 
-  /// Which of Walrus's own `paths` (from `managed`) hold something Walrus didn't place, such as
-  /// an edit or a script's output. Leaving those out has to be said.
+  /// Those of Walrus's own `paths` that hold something Walrus didn't place (an edit, a script's
+  /// output). Leaving those out has to be said.
   func changed(_ paths: [String], in top: String) throws -> [String] {
     let state = try locked { $0 }
     return try paths.filter { path in

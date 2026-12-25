@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// The grid shows records as they appear in the file, including a possible header on row 1.
+/// Records as they appear in the file, including a possible header on row 1.
 struct CSVPreview: View {
   let table: CSVTable
   let path: String
@@ -173,8 +173,8 @@ private struct CSVGrid: NSViewRepresentable {
   }
 }
 
-/// AppKit reuses visible cells and handles two-axis scrolling and column resizing. Selection
-/// belongs to the grid because NSTableView's built-in selection covers whole rows or columns.
+/// AppKit reuses visible cells and handles two-axis scrolling and column resizing. Selection is the
+/// grid's own because NSTableView's covers whole rows or columns.
 final class CSVGridView: NSTableView, NSTableViewDelegate, NSTableViewDataSource {
   private struct Position {
     let row: Int
@@ -313,7 +313,6 @@ final class CSVGridView: NSTableView, NSTableViewDelegate, NSTableViewDataSource
   }
 
   /// Rows otherwise claim the right-click and offer their own (empty) context menu.
-  /// Every point in this read-only grid belongs to the same rectangle selection.
   override func hitTest(_ point: NSPoint) -> NSView? {
     super.hitTest(point) == nil ? nil : self
   }
@@ -365,8 +364,8 @@ final class CSVGridView: NSTableView, NSTableViewDelegate, NSTableViewDataSource
   }
 
   @objc private func askAboutSelection(_ sender: NSMenuItem) {
-    // An agent can replace the file while the native menu is tracking. Only the mounted
-    // revision may contribute cells to the draft.
+    // An agent can replace the file while the native menu is tracking. Only the mounted revision
+    // may contribute cells to the draft.
     guard window != nil, let selection, let intent = sender.representedObject as? CSVSelectionIntent else { return }
     onAsk?(selection, intent)
   }

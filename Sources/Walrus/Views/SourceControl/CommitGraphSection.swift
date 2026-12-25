@@ -1,9 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// The compact, collapsible commit graph under Source Control: the full graph's commits and
-/// lanes, one short row each. Its menus are the full graph's, so every change still goes
-/// through the one review sheet.
+/// Collapsible commit graph in Source Control; reuses full-graph menus so mutations go through the review sheet.
 struct CommitGraphSection: View {
   let cwd: String
 
@@ -14,15 +12,13 @@ struct CommitGraphSection: View {
   @State private var loaded: CommitGraphSnapshot?
   @State private var reloads = 0
   @State private var loading = false
-  /// The height while its edge is dragged; saved when the drag ends.
   @State private var dragHeight: CGFloat?
-  /// What the panel had room for, which can be less than was asked for.
+  /// Actual rendered height, which may be clamped below `storedHeight`.
   @State private var shownHeight = Self.defaultHeight
   private let preview: CommitGraphSnapshot?
 
   private static let defaultHeight: CGFloat = 260
   private static let heights: ClosedRange<CGFloat> = 110...900
-  /// A side bar is narrow, and older history belongs to the full graph.
   nonisolated private static let commitCap = 150
 
   init(cwd: String) {
@@ -36,8 +32,7 @@ struct CommitGraphSection: View {
     self.preview = CommitGraphSnapshot(cwd: cwd, graph: preview, worktrees: worktrees)
   }
 
-  /// Everything that can mean the graph is out of date. A change restarts the watch, which
-  /// reads again; between changes the watch notices commits made elsewhere.
+  /// Task identity that restarts the git poller on relevant UI/repo changes.
   private struct WatchKey: Equatable {
     var cwd: String
     var collapsed: Bool
@@ -54,7 +49,7 @@ struct CommitGraphSection: View {
       reloads: reloads, syncing: git?.busy, summary: git?.summary(in: cwd))
   }
 
-  /// Never another folder's commits, whose menus would act on this one.
+  /// Guard against showing a previous folder's commits whose menus would act on `cwd`.
   private var current: CommitGraphSnapshot? { preview ?? loaded.flatMap { $0.cwd == cwd ? $0 : nil } }
 
   var body: some View {
@@ -74,7 +69,7 @@ struct CommitGraphSection: View {
       header
       if !collapsed { content }
     }
-    // As tall as asked while the panel has room, and it gives way before the files above do.
+    // Yields vertical space to the changed-files list above when constrained.
     .frame(
       minHeight: collapsed ? nil : Self.heights.lowerBound,
       idealHeight: collapsed ? nil : height, maxHeight: collapsed ? nil : height)
@@ -89,7 +84,6 @@ struct CommitGraphSection: View {
 
   // MARK: Reading
 
-  /// Runs only while the section is on screen and open: SwiftUI cancels it otherwise.
   private func watch() async {
     guard preview == nil, !collapsed else { return }
     let dir = cwd
@@ -139,8 +133,7 @@ struct CommitGraphSection: View {
     .frame(height: 30)
   }
 
-  /// The same rules as the window's rail: nothing writes to a locked checkout, one of these
-  /// runs at a time, and Pull goes through the model because it moves HEAD.
+  /// Matches rail rules: disabled when locked/busy; pull routes through `model` because it moves HEAD.
   @ViewBuilder private var syncButtons: some View {
     let s = git?.summary(in: cwd)
     let thread = model.workPlace.flatMap { $0.cwd == cwd ? $0.thread : nil }
@@ -171,7 +164,7 @@ struct CommitGraphSection: View {
       switch current.graph.state {
       case .loaded:
         CommitGraphList(snapshot: current, open: openGraph, perform: perform)
-          // Another folder starts at its own top.
+          // Reset scroll position on checkout change.
           .id(current.cwd)
       case .notARepo: notice("Not a Git repository")
       case .emptyRepo: notice("No commits yet")
@@ -197,7 +190,6 @@ struct CommitGraphSection: View {
     model.openGitGraph(project, cwd: cwd)
   }
 
-  /// What a menu item asks for, as the full graph does it.
   private func perform(_ action: GitGraphAction) {
     guard let project = model.newThreadTarget else { return }
     model.performGitGraphAction(action, project: project, cwd: cwd)

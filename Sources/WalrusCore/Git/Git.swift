@@ -6,10 +6,10 @@ public struct GitError: Error, Sendable {
   public init(_ message: String) { self.message = message }
 }
 
-/// Git operations (shelling out to `git`). Synchronous: call off the main thread.
+/// Shells out to `git`. Synchronous: call off the main thread.
 public enum Git {
-  /// A new checkout must never inherit another chat's recreation notes.
-  /// Hold the same lock as removal and recreate through the post-checkout hook.
+  /// A new checkout must never inherit another chat's recreation notes. Holds the same lock as
+  /// removal and recreate through the post-checkout hook.
   static func freshCheckout(_ repo: String, path: String, create: () throws(GitError) -> Shell.Result)
     throws(GitError) -> Shell.Result
   {
@@ -34,8 +34,7 @@ public enum Git {
     return result
   }
 
-  /// Create `<root>/<branch>` worktree on a new branch (or existing branch).
-  /// root "sibling" → `<repo>.worktrees/<branch>` next to the repo.
+  /// On a new or existing branch. Root "sibling" → `<repo>.worktrees/<branch>` next to the repo.
   public static func addWorktree(repo: String, branch: String, root: String)
     -> Result<String, GitError>
   {
@@ -47,8 +46,8 @@ public enum Git {
     return r.ok ? .success(path) : .failure(fail(r))
   }
 
-  /// `addWorktree(repo:branch:root:)` returning the `FreshWorktrees.Token` for the checkout
-  /// it created, so only this launch can claim worktree setup for it.
+  /// With the `FreshWorktrees.Token` of the checkout it created, so only this launch can claim
+  /// worktree setup for it.
   package static func addWorktreeWithReceipt(repo: String, branch: String, root: String)
     -> Result<(path: String, freshToken: FreshWorktrees.Token?), GitError>
   {
@@ -61,17 +60,17 @@ public enum Git {
     return worktreeFolder(repo: repo, root: root) + "/" + safe
   }
 
-  /// The folder Walrus makes this repository's worktrees in (`config.worktreeRoot`). A
-  /// checkout outside it was made by the user or another tool, and is theirs to remove.
+  /// Where Walrus makes this repository's worktrees (`config.worktreeRoot`). A checkout outside it
+  /// was made by the user or another tool, and is theirs to remove.
   public static func worktreeFolder(repo: String, root: String) -> String {
     root == "sibling" || root.isEmpty
       ? repo + ".worktrees" : Paths.expand(root) + "/" + URL(fileURLWithPath: repo).lastPathComponent
   }
 
-  /// The caller supplies HEAD even in a nested or detached checkout. The main checkout
-  /// supplies the destination layout, so siblings at every depth share the configured root.
-  /// `commit` starts the branch elsewhere (a subagent's requested base); it must already
-  /// be a resolved SHA, never a user string that could read as an option.
+  /// The caller supplies HEAD even in a nested or detached checkout. The main checkout supplies the
+  /// layout, so siblings at every depth share the configured root. `commit` starts the branch
+  /// elsewhere; it must already be a resolved SHA, never a user string that could read as an
+  /// option.
   package static func addWorktree(
     from cwd: String, newBranch branch: String, root: String, at commit: String? = nil,
     recovery: FreshWorktrees.Recovery? = nil
@@ -85,8 +84,8 @@ public enum Git {
     guard !FileManager.default.fileExists(atPath: path) else {
       return .failure(GitError("The worktree destination already exists at \(path)."))
     }
-    // Acquire a new branch before checkout. A name collision belongs to someone else,
-    // and even a failed checkout hook can leave a registered worktree behind.
+    // Acquire a new branch before checkout: a name collision belongs to someone else, and even a
+    // failed checkout hook can leave a registered worktree behind.
     var created = NewWorktree(repo: repo, path: path, branch: branch, head: head)
     let checkout: Shell.Result
     do {
@@ -110,13 +109,11 @@ public enum Git {
     return .success(created)
   }
 
-  /// A Ramble launch: reuse the checkout an interrupted launch already made for `branch`
-  /// (`reused`), else create one from `cwd`'s HEAD. Reused checkouts are never discarded.
-  /// Only a checkout at the exact path Walrus would have made counts: a branch the user
-  /// already has checked out elsewhere (their main checkout, their own worktree) is never
-  /// handed to an autonomous agent; creation then fails on the branch and the card says so.
-  /// A branch nobody has checked out can be left from an earlier try, or be the user's. Either
-  /// way it is left alone, and this launch gets the next free name.
+  /// A Ramble launch: reuse the checkout an interrupted launch made for `branch`, else create one
+  /// from `cwd`'s HEAD. Reused checkouts are never discarded. Only a checkout at the exact path
+  /// Walrus would have made counts: a branch the user has checked out elsewhere is never handed to
+  /// an autonomous agent, and creation then fails. A branch nobody has checked out may be the
+  /// user's, so it is left alone and this launch gets the next free name.
   package static func addOrReuseWorktree(
     from cwd: String, newBranch branch: String, root: String, recovery: FreshWorktrees.Recovery? = nil
   ) -> Result<(worktree: NewWorktree, reused: Bool), GitError> {
@@ -136,7 +133,7 @@ public enum Git {
         let path = worktreePath(repo: repo, branch: next, root: root)
         if let w = worktrees(repo).first(where: { $0.branch == next && ClientFS.canonical($0.path) == ClientFS.canonical(path) }),
           !w.removalInProgress, let token = recovery?.recover(at: path, branch: next) {
-          // The receipt says this very launch made it before it was interrupted.
+          // The receipt says this very launch made it.
           return .success((NewWorktree(repo: repo, path: w.path, branch: next, head: w.head ?? "", freshToken: token), true))
         }
         if commitID(repo, "refs/heads/" + next) == nil, !entryExists(path) {
@@ -145,7 +142,7 @@ public enum Git {
         }
       }
     }
-    // No checkout to retry. A fresh creation must supersede any abandoned receipt.
+    // A fresh creation must supersede any abandoned receipt.
     recovery?.discard()
     return addWorktree(from: cwd, newBranch: name, root: root, recovery: recovery).map { ($0, false) }
   }

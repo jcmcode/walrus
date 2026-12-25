@@ -2,9 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// "Set Up Walrus": what this Mac still needs (a coding agent, Node.js, git, tmux) with one
-/// button that installs it. A disk image install never ran the installer script, so without
-/// this a new user would land in an app that can't start a chat and doesn't say why.
+/// Checklist for missing local dependencies (DMG installs bypass the installer script).
 struct SetupSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -42,7 +40,6 @@ struct SetupSheet: View {
 
       Hairline()
 
-      // A handful of fixed rows: an eager stack.
       VStack(spacing: 0) {
         if let report {
           ForEach(Array(report.items.enumerated()), id: \.element.id) { index, item in
@@ -179,8 +176,7 @@ struct SetupSheet: View {
   }
 }
 
-/// One line that opens the setup sheet, shown wherever a missing tool would otherwise be a
-/// dead end (the welcome screen, a New Thread sheet with no agent to pick).
+/// Inline banner opening SetupSheet when missing local tools would block the user.
 struct SetupNotice: View {
   @Environment(AppModel.self) private var model
 
@@ -210,19 +206,17 @@ struct SetupNotice: View {
   }
 }
 
-/// Runs the installer script for missing tools in Terminal, where the user can see what it
-/// does and type their password for Homebrew. Nothing is installed from inside Walrus.
+/// Runs the dependency installer in Terminal so the user can review actions and enter Homebrew passwords.
 enum SetupInstaller {
   static let onlineScript = "https://raw.githubusercontent.com/jcmcode/walrus/main/scripts/install.sh"
 
-  /// The shell line Terminal runs: the script shipped in the app bundle, so it matches this
-  /// build, or the published one for an unbundled build.
+  /// Uses the bundled install script when present so it matches this build, else the published URL.
   static func command(bundledScript: String?) -> String {
     if let bundledScript { return "/bin/bash \(Shell.quote(bundledScript)) --deps-only" }
     return "/usr/bin/curl -fsSL \(onlineScript) | /bin/bash -s -- --deps-only"
   }
 
-  /// False when Terminal couldn't be started. Only ever called from the button.
+  /// Returns false if Terminal couldn't be launched.
   @MainActor @discardableResult
   static func runInTerminal() -> Bool {
     guard !Snapshots.isIsolatedRun else { return false }

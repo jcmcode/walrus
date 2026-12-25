@@ -9,7 +9,7 @@ extension Git {
     /// Set when the folders are gone and only the record is left (`Git.dismissRemoval`).
     package let record: String?
     package var canDismiss: Bool { record != nil && !diskMissing }
-    /// The disk isn't connected, or another one is in its place.
+    /// Not connected, or another disk is in its place.
     package let diskMissing: Bool
     package var id: String { reveal ?? path }
 
@@ -32,10 +32,9 @@ extension Git {
     return job.recordURL.lastPathComponent == file.lastPathComponent ? job : nil
   }
 
-  /// Forget an interrupted removal whose folder is gone. Only the record is set aside: no
-  /// checkout, branch or note is touched. The identity is checked again under the lock, so a
-  /// folder that came back, or a disk that was connected, stays reported. `givingUpDisk` is the
-  /// user's word that a missing disk is gone for good.
+  /// Forget an interrupted removal whose folder is gone. Only the record is set aside. The identity
+  /// is checked again under the lock, so a folder or disk that came back stays reported.
+  /// `givingUpDisk` is the user's word that a missing disk is gone for good.
   package static func dismissRemoval(_ notice: RemovalNotice, givingUpDisk: Bool = false) -> Result<Void, GitError> {
     do throws(GitError) {
       let changed = GitError("The folders changed. Choose Try Again.")
@@ -51,9 +50,8 @@ extension Git {
     } catch { return .failure(error) }
   }
 
-  /// An atomic write goes to a second file first, named after the record, and a kill can leave
-  /// it behind. Every record is written under its lock, so with the lock held nobody is
-  /// writing, and a file with exactly such a name was never finished.
+  /// An atomic write goes to a second file first, which a kill can leave behind. Records are
+  /// written under their lock, so with the lock held such a file was never finished.
   private static func discardStaleWrite(_ file: URL) {
     let name = file.lastPathComponent
     guard let range = name.range(of: #"^[0-9a-f]{20}\.(json|recreating|[0-9A-F-]{36}\.json)(\.retry)?\.sb-[0-9a-f]{8}-[A-Za-z0-9]{6}$"#,
@@ -65,8 +63,8 @@ extension Git {
     _ = unlink(file.path)
   }
 
-  /// A dismissed removal stays quiet until its folder turns up again. Then it is recovered
-  /// like any other, but gives way to whatever has used the path since.
+  /// A dismissed removal stays quiet until its folder turns up again. Then it is recovered, but
+  /// gives way to whatever has used the path since.
   private static func reviveDismissed(_ file: URL) -> UUID? {
     guard let data = try? Data(contentsOf: file), let job = try? JSONDecoder().decode(RemovalJournal.self, from: data),
       job.dismissedURL.lastPathComponent == file.lastPathComponent else { return nil }
@@ -82,15 +80,15 @@ extension Git {
     return job
   }
 
-  /// Whether a new checkout has to wait. Leftovers of a finished removal, or a recreate that
-  /// made nothing yet, give way in `freshCheckout`.
+  /// Whether a new checkout has to wait. Leftovers of a finished removal, or a recreate that made
+  /// nothing yet, give way in `freshCheckout`.
   static func removalHolds(_ path: String) -> Bool {
     guard removalPending(path) else { return false }
     return entryExists(journalURL(path).path) ? releasable(path) == nil : entryExists(path)
   }
 
-  /// Called with the original path lock held. Incomplete disposal of a committed
-  /// checkout can continue independently of a new checkout at the old name.
+  /// With the original path lock held. Disposal of a committed checkout can continue independently
+  /// of a new checkout at the old name.
   static func releaseCommittedPath(_ path: String) throws(GitError) {
     guard var job = releasable(path) else { return }
     try job.checkParents()
@@ -102,8 +100,8 @@ extension Git {
     recoverWorktreeRemovals(projects: []).map(\.message)
   }
 
-  /// Recovery is idempotent even when the app exits during rollback or disposal.
-  /// A live host or second copy still owning the lock has priority.
+  /// Idempotent even when the app exits during rollback or disposal. A live host or second copy
+  /// still owning the lock has priority.
   package static func recoverWorktreeRemovals(projects: [String], root: String = "sibling",
                                               checkouts: [String] = []) -> [RemovalNotice] {
     var notices = [RemovalNotice]()
@@ -139,7 +137,7 @@ extension Git {
       known.insert(initial.id)
       var job = initial
       do throws(GitError) {
-        // Check the volume before computing its case-sensitive lookup key.
+        // Before computing its case-sensitive lookup key.
         try initial.checkParents()
         guard initial.recordName == journalURL(initial.path).lastPathComponent else {
           throw GitError("Cannot verify the recovery record at \(file.path).")
@@ -198,7 +196,7 @@ extension Git {
           switch recreateWorktree(repo: job.main, path: job.path, branch: job.branch) {
           case .success(let again): result = again
           case .failure(let error):
-            // While it is still pending, keep the row in Worktrees, whose Try Again comes back here.
+            // Still pending: keep the row in Worktrees, whose Try Again comes back here.
             let waiting = removalPending(job.path)
             message += error.message + (waiting ? "" : " Choose Recreate Worktree to try again.")
             if !kept.isEmpty { message += " " + keptMessage(kept) }
@@ -223,12 +221,12 @@ extension Git {
       }
     }
 
-    // Only inspect immediate siblings. Discovery is for reporting, never authority
-    // to move or delete anything, even if a folder looks exactly like ours.
+    // Immediate siblings only. Discovery is for reporting, never authority to move or delete
+    // anything, even a folder that looks exactly like ours.
     var folders = [String: String]()
     for project in projects {
-      // A chatless checkout can be outside the configured root. Its lock
-      // remains discoverable from the project even if the journal was lost.
+      // A chatless checkout can be outside the configured root. Its lock is discoverable from the
+      // project even without the journal.
       let registrations = project + "/.git/worktrees"
       if let names = try? fm.contentsOfDirectory(atPath: registrations),
         names.contains(where: { entryExists(registrations + "/" + $0 + "/locked") }) {
@@ -259,7 +257,7 @@ extension Git {
           !known.contains(id) else { continue }
         let item = dir + "/" + name
         guard (try? DirectoryID(item)) != nil else { continue }
-        // Records are listed first. One written since belongs to a removal that is running now.
+        // Records are listed first: one written since belongs to a removal running now.
         guard !recordedNow(id) else { continue }
         let message = "Found \(item) without a readable recovery record. Walrus will leave it untouched. "
           + "Check the files in Finder or restore the record from backup, then choose Try Again."

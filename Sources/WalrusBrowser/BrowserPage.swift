@@ -3,8 +3,7 @@ import Observation
 import WalrusCore
 import WebKit
 
-/// Viewport coordinates from the action itself let the pane mark its target even if the
-/// event handler immediately changes the DOM.
+/// Capture viewport coordinates before handlers can change the DOM.
 public enum BrowserActionHighlight: Equatable {
   case click(CGPoint)
   case element(CGRect)
@@ -19,8 +18,7 @@ public enum BrowserActionHighlight: Equatable {
   }
 }
 
-/// One agent thread's browser: a WKWebView with a private, non-persistent profile. It runs
-/// whether or not a pane shows it (an offscreen web view loads, scripts and snapshots fine).
+/// Each thread keeps a private, ephemeral WKWebView that works offscreen too.
 @MainActor
 @Observable
 public final class BrowserPage {
@@ -39,41 +37,34 @@ public final class BrowserPage {
     // While an action runs, `run` does this once it ends instead (the pane holds input till then).
     didSet { if userInControl && !oldValue && !busy { endAgentScripts() } }
   }
-  /// What the agent did here lately.
   public private(set) var activityLog = BrowserActivityLog()
   public var activity: BrowserActivity? { activityLog.entries.last }
   public private(set) var actionHighlight: BrowserActionHighlight?
   @ObservationIgnored private var highlightExpiry: Task<Void, Never>?
-  /// An agent call is running on this page.
   public private(set) var busy = false
   /// The running call only reads the page. Taking over during anything else waits for it.
   public private(set) var busyObserving = false
-  /// The user asked to take over while an agent action was still running: the pane holds
-  /// their input until it ends, so neither acts on the page under the other.
+  /// Hold user input until the in-flight agent action finishes.
   public var takeOverPending: Bool { userInControl && busy && !busyObserving }
   /// A blocked navigation or failed load, shown in the pane until the next one starts.
   public private(set) var notice: String?
-  /// What the page logged and requested. Messages are collected for a moment and added together
-  /// (`flushLog`), so a page that logs in a loop redraws the pane ten times a second at most.
+  /// Batch logs in flushLog to cap redraws at ten per second.
   public private(set) var logBook = BrowserLogBook()
   public var console: [BrowserConsoleEntry] { logBook.messages }
   @ObservationIgnored private var unflushed: [BrowserLogBook.Item] = []
   @ObservationIgnored private var flushTimer: Task<Void, Never>?
   /// Known only to this page's hooks (see `BrowserScripts.consoleHook`).
   @ObservationIgnored private let hookKey: String
-  /// Finished `fetch` and `XMLHttpRequest` calls, newest last. Kept apart from the console, so an
-  /// app that polls can't push its messages out.
+  /// Keep completed fetch and XHR calls in arrival order, separate so polling can't evict console
+  /// messages.
   public var requests: [BrowserRequestRecord] { logBook.requests }
   public internal(set) var allowExternal = false
 
-  /// The size the page is laid out at, set by the user or the agent. The pane that shows the
-  /// page lays it out and scales it (`BrowserPageSize.placement`).
+  /// The pane scales the layout to fit via BrowserPageSize.placement.
   public private(set) var pageSize = BrowserPageSize.fit
 
-  /// The user is picking an element: the pane takes the mouse, so the page sees none of it.
-  /// Ends with a pick, Esc, a navigation, or the page or pane going away.
+  /// The pane intercepts mouse input until pick, Esc, navigation or dismissal.
   public private(set) var isPicking = false
-  /// What a click would pick now.
   public private(set) var pickTarget: (rect: CGRect, description: String)?
   @ObservationIgnored private var pickPoint: CGPoint?
   @ObservationIgnored private var pickLookup: Task<Void, Never>?
@@ -92,8 +83,8 @@ public final class BrowserPage {
   @ObservationIgnored private var nextConsoleID = 0
   @ObservationIgnored private var loadError: String?
   @ObservationIgnored private var blockedURL: URL?
-  /// The main frame's HTTP status: seen at the response, kept once that document commits, so a
-  /// response that never commits (a download) or a cached history load leaves no stale code.
+  /// Commit the main response status with its document to avoid stale codes on downloads or cached
+  /// history loads.
   @ObservationIgnored package var responseStatus: Int?
   @ObservationIgnored private var httpStatus: Int?
   @ObservationIgnored private var screenshotCount = 0
@@ -105,8 +96,7 @@ public final class BrowserPage {
   @ObservationIgnored private(set) var dialogPolicy: BrowserDialogPolicy?
   /// Closes (dismisses) a dialog sheet the user hasn't answered yet.
   @ObservationIgnored var userDialog: (() -> Void)?
-  /// A `browser_evaluate` ran in the current document: it may have left timers or listeners
-  /// acting on the page, which taking over must stop.
+  /// Takeover must stop timers and listeners left by browser_evaluate.
   @ObservationIgnored private var evaluatedSinceCommit = false
   /// A notice that must outlive the reload that follows it (a commit clears `notice`).
   @ObservationIgnored private var noticeAfterCommit: String?
@@ -185,10 +175,9 @@ public final class BrowserPage {
     pendingCalls.removeAll()
   }
 
-  /// End every document and script of this page for certain: a reload isn't enough (a 204
-  /// keeps the old document, the back-forward cache can keep one alive). The old view goes,
-  /// and with it its scripts and frames; cookies and storage stay, since the new view shares
-  /// the same in-memory store. `restoring` reopens a URL that is still allowed.
+  /// Replace the view to stop all scripts and frames. A 204 keeps the old document and the
+  /// back-forward cache can retain it. Share the in-memory store to preserve cookies and storage.
+  /// Restore only allowed URLs.
   private func replaceWebView(restoring target: URL?) {
     setPicking(false)
     actionHighlight = nil
@@ -226,14 +215,13 @@ public final class BrowserPage {
     // Screenshots stay in the per-user temp folder: an agent may read a saved path after closing.
   }
 
-  /// Settings changed whether other sites are allowed. Revoking it also leaves a page that is
-  /// now off limits, so an idle page can't keep following links on a site it may no longer show.
+  /// Revocation must also evict idle pages that could keep navigating off-site.
   func applyPolicy(allowExternal allow: Bool) {
     let revoked = allowExternal && !allow
     allowExternal = allow
     guard revoked else { return }
-    // Any document, about:blank included, may hold frames from other sites: replace them all,
-    // then reopen the page only if it is itself still allowed.
+    // Even about:blank can embed external frames. Replace every document before reopening allowed
+    // URLs.
     let current = webView.url
     replaceWebView(restoring: current)
     if let current, current.scheme != "about", !BrowserURLPolicy.permits(current, allowExternal: false) {
@@ -265,7 +253,6 @@ public final class BrowserPage {
 
   public func userBack() { webView.goBack() }
   public func userForward() { webView.goForward() }
-  /// Reload, or stop a load in progress.
   public func userReload() {
     if webView.isLoading { webView.stopLoading() } else if webView.url != nil { webView.reload() }
   }
@@ -288,8 +275,7 @@ public final class BrowserPage {
     pickLookup = nil
   }
 
-  /// The pointer moved to `point` (page coordinates; nil: it left). One lookup runs at a time and
-  /// only the latest position is asked about, so a fast pointer can't queue up work.
+  /// Coalesce pointer moves to one active lookup and the latest page point (nil on exit).
   public func pickHover(at point: CGPoint?) {
     guard isPicking else { return }
     pickPoint = point
@@ -320,15 +306,13 @@ public final class BrowserPage {
     notice = "Couldn't read an element there. The page may have changed; try again."
   }
 
-  /// Describe and photograph the element at `point`, and stop picking. Nil if nothing is there
-  /// or the page went away meanwhile. It only reads, so it works whoever is driving.
+  /// Read-only even during takeover. A missing element or closed page yields nil.
   public func pick(at point: CGPoint) async -> (element: BrowserPickedElement, screenshot: URL?)? {
     guard isPicking else { return nil }
     setPicking(false)
     let document = commitCount
     let args: [String: Any] = ["x": point.x, "y": point.y, "query": closedQuery]
-    // What to paint over is measured before the picture and checked again after it, so a page
-    // that moves or is typed into meanwhile can't show what the measurements missed.
+    // Recheck masks after capture so movement or typing can't expose private content.
     for attempt in 0..<2 {
       guard let details = try? await helper("return window.__walrus.pickDetails(x, y, query);", args) as? [String: Any],
         var element = BrowserPickedElement(message: details), commitCount == document, !closed
@@ -358,8 +342,7 @@ public final class BrowserPage {
 
   // MARK: - Agent commands
 
-  /// Calls run one at a time per page, in arrival order, so parallel tool calls can't interleave.
-  /// The current call's deadline: waits after an action stop in time to answer before it.
+  /// Serialize calls per page in arrival order. End post-action waits before the reply deadline.
   @ObservationIgnored private var currentDeadline: Date?
 
   func run(_ command: BrowserCommand, deadline: Date? = nil, dialog: BrowserDialogPolicy? = nil) async -> BrowserReply {
@@ -379,8 +362,7 @@ public final class BrowserPage {
       if self.userInControl && !command.isObserving {
         return .error(BrowserManager.takenOverMessage)
       }
-      // A dialog shown to the user blocks the page's scripts, so every call would hang behind
-      // it. Once the user has handed the page back, the agent's next call dismisses it.
+      // User dialogs block scripts. Dismiss on the first agent call after handback.
       if !self.userInControl, let dismiss = self.userDialog {
         self.userDialog = nil
         dismiss()
@@ -454,8 +436,7 @@ public final class BrowserPage {
       var rect: CGRect?
       var label = "the viewport (\(Int(webView.bounds.width))×\(Int(webView.bounds.height)))"
       if let target {
-        // This scrolls the element into view, which is why an element screenshot isn't an
-        // observing call: it never runs while the user drives.
+        // Element capture scrolls, so it must wait for handback.
         let r = try await helper(
           "const r = window.__walrus.rect(target, true); r.scrollX = window.scrollX; r.scrollY = window.scrollY; return r;",
           ["target": Self.argument(target)], mutating: true) as? [String: Any]
@@ -464,9 +445,8 @@ public final class BrowserPage {
         guard !visible.isNull, visible.width >= 1, visible.height >= 1 else {
           return .error("\(target.label) is outside the viewport.")
         }
-        // takeSnapshot leaves everything outside the visible area blank, so an element bigger than
-        // the viewport (a long infobox, a tall form) would come back cut off at the viewport edge.
-        // createPDF renders the document itself, without scrolling or resizing the page.
+        // takeSnapshot blanks offscreen content. createPDF captures oversized elements without
+        // scrolling or resizing.
         if visible.size != bounds.size {
           let scroll = CGPoint(x: Self.number(r?["scrollX"]) ?? 0, y: Self.number(r?["scrollY"]) ?? 0)
           let png = try await captureDocument(bounds.offsetBy(dx: scroll.x, dy: scroll.y))
@@ -511,8 +491,8 @@ public final class BrowserPage {
         ["target": Self.argument(target), "text": text, "clear": clear])
       var reply = "Typed into \(described ?? "the field")."
       if submit {
-        // Enter goes to the field just typed into or not at all (see `W.press`); the error
-        // still says the text went in, so the agent doesn't type it twice.
+        // W.press sends Enter only to the original field. Report successful typing even on failure
+        // to avoid duplicates.
         do {
           _ = try await action("return window.__walrus.press(key, true);", ["key": "Enter"])
         } catch {
@@ -528,8 +508,7 @@ public final class BrowserPage {
       let commits = commitCount
       let focused = try await action("return window.__walrus.press(key);", ["key": key])
       await settle()
-      // The focus was read before the key's effects settled: after a navigation it describes
-      // the old document, so it's left out and the new page's summary speaks for itself.
+      // After navigation the pre-key focus describes the old document.
       let focus = commitCount == commits ? " Focus: \(focused ?? "the page")." : " The page navigated."
       return BrowserReply(
         text: "Pressed \(key).\(focus)\n" + summary() + navigationNote()
@@ -617,12 +596,10 @@ public final class BrowserPage {
     if webView.isLoading { _ = await waitForLoad(timeout: loadBudget) }
   }
 
-  /// How long a load may be waited for: the usual limit, cut short so the reply beats the
-  /// caller's deadline (an action that already happened reports "still loading", not a timeout).
+  /// Reserve reply time so completed actions can report “still loading” before timeout.
   private var loadBudget: Double { budget(BrowserLimits.navigationTimeout) }
 
-  /// `limit`, or less when the call's deadline is nearer: nothing the page does may outlast
-  /// the moment the agent is told the call failed.
+  /// Bound each step by the remaining deadline so actions can't outlive a failure reply.
   private func budget(_ limit: Double) -> Double {
     guard let currentDeadline else { return limit }
     return max(0, min(limit, currentDeadline.timeIntervalSinceNow - 1))
@@ -717,9 +694,8 @@ public final class BrowserPage {
     if let url { log("navigation", "Navigated to \(Self.shown(url))") }
   }
 
-  /// Agent page code (an evaluate's `setInterval` clicking things) would keep acting under the
-  /// user, and refusing the agent's calls doesn't stop it. Only a script the agent ran can do
-  /// that, so a page it only clicked and read is left as it is.
+  /// Takeover must stop scripts left by evaluate, including timers. Clicks and reads alone need no
+  /// reset.
   private func endAgentScripts() {
     guard evaluatedSinceCommit, !closed else { return }
     let current = webView.url
@@ -733,8 +709,7 @@ public final class BrowserPage {
   @ObservationIgnored private var crashes: [Date] = []
   @ObservationIgnored private var crashedURL: URL?
 
-  /// A page that crashes WebKit on load would crash again on every reload, forever, so after
-  /// a few in quick succession it is left crashed until someone opens or reloads it.
+  /// Stop automatic reloads after repeated crashes to break crash loops.
   func contentProcessCrashed() {
     let now = Date()
     if webView.url != crashedURL { crashes = [] }
@@ -751,8 +726,7 @@ public final class BrowserPage {
     webView.reload()
   }
 
-  /// Capped like the page's own messages: Walrus's entries quote URLs and errors the page
-  /// controls, and a loop of huge `data:` navigations must not hold 500 copies of megabytes.
+  /// Cap even app entries since page-controlled errors and data: URLs can cost megabytes each.
   package func log(_ level: String, _ text: String, notable: Bool = false) {
     collect(level, text, notable: notable)
     flushLog()
@@ -787,8 +761,7 @@ public final class BrowserPage {
       id: nextConsoleID, date: Date(), level: level, text: Self.clipped(text, to: Self.maxConsoleText), notable: notable)))
   }
 
-  /// Add what has been collected. Anything that reads the log for a reply or the composer calls
-  /// it first, so nothing that already happened is missing.
+  /// Flush before reading for replies or the composer to include pending events.
   public func flushLog() {
     flushTimer?.cancel()
     flushTimer = nil
@@ -806,8 +779,7 @@ public final class BrowserPage {
 
   static let maxConsoleText = 4_000
 
-  /// A URL as Walrus quotes it in notices, replies and log lines: page-chosen URLs can be
-  /// megabytes long (`data:`), and the start says enough to recognize one.
+  /// A data: URL can span megabytes. Quote only a recognizable prefix.
   static func shown(_ url: URL) -> String { clipped(url.absoluteString) }
 
   static func clipped(_ text: String, to limit: Int = 300) -> String {
@@ -832,8 +804,7 @@ public final class BrowserPage {
     return oneLine ? "“\(t)” (\(u))\(status)" : "Page: \(t)\nURL: \(u)\(status)" + (isLoading ? " (still loading)" : "")
   }
 
-  /// Point the agent at what happened after `mark` (by its action, or by the current page):
-  /// notable events such as dialogs, then console errors.
+  /// Report notable events since mark before console errors.
   private func consoleHint(since mark: Int, events: Bool = true) -> String {
     flushLog()
     let recent = console.filter { $0.id > mark }
@@ -843,9 +814,8 @@ public final class BrowserPage {
       requests: requests.filter { $0.id > mark && $0.isFailure }.map(\.line))
   }
 
-  /// Run a helper from the isolated library. Its body sees `args` as local variables. A helper
-  /// that acts on the page (`mutating`) and times out may still be dispatched by WebKit later,
-  /// so the page is reset to make sure the agent's retry can't act twice.
+  /// Isolated helpers receive args as locals. Reset on mutating timeouts because WebKit may dispatch
+  /// late and duplicate a retry.
   private func helper(_ body: String, _ args: [String: Any] = [:], mutating: Bool = false) async throws -> Any? {
     do {
       return try await callAsync(BrowserScripts.library + "\n" + body, args, world: Self.world, limit: 30)
@@ -855,20 +825,16 @@ public final class BrowserPage {
     }
   }
 
-  /// The agent's script goes in as the function body itself, which page CSP doesn't govern
-  /// (unlike eval or new Function). It is first tried as an expression; only a parse failure,
-  /// which runs nothing, retries it as statements. Runtime errors come back as data, so they
-  /// can't be mistaken for a parse failure and run the script twice.
+  /// Page CSP can block eval and new Function. Retry an expression as statements only on parse
+  /// failure. Return runtime errors as data so a script never runs twice.
   private func evaluate(_ script: String) async throws -> String {
     let limit = 45.0  // below the relay's 60s, so the page answers before the agent gives up
-    // Decide the form by parsing in our own world, where a syntax error doesn't surface in the
-    // page as an "Uncaught Script error." the agent would then chase.
+    // Parse in isolation to avoid a spurious “Uncaught Script error.” in the page.
     let form: String?
     do {
       form = try await helper("return window.__walrus.evaluationForm(source);", ["source": script]) as? String
     } catch {
-      // Only a script error means the isolated world couldn't tell (e.g. it can't compile there);
-      // a timeout, a reset or a closed page ends the call.
+      // Only script errors leave parsing undecided. Timeouts, resets and closure end the call.
       let ns = error as NSError
       guard ns.domain == WKError.errorDomain, ns.code == WKError.javaScriptExceptionOccurred.rawValue else { throw error }
       form = nil
@@ -894,8 +860,7 @@ public final class BrowserPage {
     return text.count > cap ? String(text.prefix(cap)) + "\n… (truncated; the result is \(text.count) characters)" : text
   }
 
-  /// A page script that outlived its time could still act later (after the agent got an
-  /// error, or once the user took over), so the page is replaced to end it for certain.
+  /// Replace the page so expired scripts can't act after failure or takeover.
   private func runInPage(_ body: String, limit: Double) async throws -> Any? {
     do {
       return try await callAsync(body, [:], world: .page, limit: limit)
@@ -906,9 +871,8 @@ public final class BrowserPage {
     }
   }
 
-  /// The completion-handler form (the async overload traps when a script returns undefined),
-  /// with a deadline: a promise that never settles mustn't hold up every later call on the page.
-  /// `limit` is cut to the call's remaining budget here, at dispatch, after any earlier steps.
+  /// The async overload traps on undefined. Cap promise waits at dispatch by the remaining call
+  /// budget so an unsettled promise can't block later calls.
   private func callAsync(_ body: String, _ args: [String: Any], world: WKContentWorld, limit: Double) async throws -> Any? {
     let timeout = budget(limit)
     guard timeout > 0 else { throw BrowserArgumentError("Out of time for this call; nothing more was run.") }
@@ -956,27 +920,22 @@ public final class BrowserPage {
         done(image.map { .success($0) } ?? .failure(error ?? BrowserArgumentError("The screenshot failed.")))
       }
     }
-    // Redrawing and PNG-encoding a Retina snapshot is tens of ms, so it runs off the main
-    // actor. The image is handed over whole and not touched here again.
+    // Retina PNG encoding takes tens of ms. Transfer sole ownership to the background task.
     let handoff = UnsendableImage(image: image)
     let png = await Task.detached(priority: .userInitiated) { Self.png(handoff.image, maxWidth: 1600, covering: covered) }.value
     guard let png else { throw BrowserArgumentError("The screenshot couldn't be encoded.") }
     return png
   }
 
-  /// The user's own picture of the viewport, for their composer. The agent's screenshot call
-  /// can't serve: it runs under the agent's deadline, is refused or queued by take-over, and
-  /// answers with a tool reply. This only reads the page, so it works whoever is driving.
+  /// Composer capture is read-only during takeover and independent of agent deadlines and queues.
   public func userScreenshot() async throws -> URL {
     try saveScreenshot(try await capture(nil))
   }
 
-  /// Past this many CSS pixels on a side, an element screenshot is cut (and the reply says so):
-  /// a whole long page as one image costs the agent a lot of tokens and still gets downscaled.
+  /// Cap each side in CSS pixels and report cropping. Long images cost tokens even when downscaled.
   static let maxElementSide: CGFloat = 4_000
 
-  /// Captures `rect` (document coordinates, CSS pixels) through a PDF of the page, which
-  /// includes content outside the viewport, unlike `takeSnapshot`.
+  /// PDF includes offscreen content. rect uses document coordinates in CSS pixels.
   private func captureDocument(_ element: CGRect) async throws -> (data: Data, note: String?) {
     let origin = CGPoint(x: max(0, element.minX), y: max(0, element.minY))
     let full = CGSize(width: element.maxX - origin.x, height: element.maxY - origin.y)
@@ -986,8 +945,8 @@ public final class BrowserPage {
     let pdf: Data = try await finishOnce(timeout: max(1, budget(20)), timeoutMessage: "The screenshot didn't finish in time.") { done in
       webView.createPDF(configuration: config) { done($0) }
     }
-    // Up to 4000 px a side: the PDF is decoded, drawn and encoded off the main actor, with
-    // an image made there so no AppKit object is shared between threads.
+    // Decode, draw and encode up to 4000 px per side off the main actor without sharing AppKit
+    // objects.
     let png = await Task.detached(priority: .userInitiated) {
       NSImage(data: pdf).flatMap { Self.png($0, maxWidth: 1600) }
     }.value
@@ -1073,7 +1032,6 @@ public final class BrowserPage {
     try await highlightedAction(script, args)?["description"] as? String
   }
 
-  /// `action`, returning the helper's whole result.
   private func highlightedAction(_ script: String, _ args: [String: Any]) async throws -> [String: Any]? {
     let result = try await helper(script, args, mutating: true) as? [String: Any]
     highlightExpiry?.cancel()
@@ -1092,10 +1050,8 @@ public final class BrowserPage {
     return result
   }
 
-  /// Aim at the target in the page (scroll it into view, check nothing covers it), then move a
-  /// native pointer to its center, so the page gets trusted pointer events and CSS `:hover`
-  /// applies, as with a real mouse. The page synthesizes the events itself if the native move
-  /// didn't arrive, and asks for one more move if leaving the last element shifted the layout.
+  /// Scroll and check for occlusion before aiming at the center for trusted pointer events and CSS
+  /// hover. Synthesize missed events and aim again if leaving the last target shifted layout.
   private func movePointer(to target: BrowserTarget, for action: String) async throws {
     var point = try await helper(
       "return window.__walrus.aim(target, action);", ["target": Self.argument(target), "action": action],
@@ -1112,11 +1068,9 @@ public final class BrowserPage {
     }
   }
 
-  /// A mouse event straight to the web view, never posted to the window server: the user's own
-  /// cursor stays put. It is a left-drag rather than a plain move because WebKit gives plain
-  /// moves only a scrollbar hit test unless its window is active, which an agent's pane often
-  /// isn't and a headless page never is; a drag gets the full hover update. With no mousedown
-  /// before it, the page sees an ordinary move: WebKit reports the real buttons, none pressed.
+  /// Send directly to the view to keep the user's cursor still. WebKit hit-tests plain moves only
+  /// for scrollbars in inactive or headless windows. A left drag gives full hover and without a
+  /// preceding press WebKit reports the actual buttons (none).
   private func sendPointerMove(to css: CGPoint) {
     let scale = webView.pageZoom * webView.magnification
     let inView = CGPoint(
@@ -1157,8 +1111,8 @@ public final class BrowserPage {
   }
 }
 
-/// WebKit's delegates hold the page weakly: the web view (and its content controller,
-/// which retains message handlers) must not keep a closed page alive.
+/// Keep delegate references weak because the content controller retains handlers beyond page
+/// closure.
 @MainActor
 private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
   weak var page: BrowserPage?
@@ -1231,9 +1185,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     page?.contentProcessCrashed()
   }
 
-  // Dialogs are answered at once so a call never hangs on one: by the running call's policy
-  // (see `BrowserDialogPolicy`), and the action's reply says how. While the user drives the
-  // page they answer its dialogs themselves, as in any browser.
+  // Answer agent dialogs immediately per BrowserDialogPolicy and report the decision in the reply.
 
   func webView(
     _ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
@@ -1261,9 +1213,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     _ reply: @escaping @MainActor (Bool, String?) -> Void
   ) {
     guard let page else { return reply(false, nil) }
-    // While the user has taken over, the dialog comes from their own input: they answer it, as
-    // in any browser. Otherwise (an agent call, or an idle page raising one on its own) the
-    // default applies: a sheet would block the whole Walrus window for a dialog nobody asked for.
+    // Only user takeover warrants a sheet. Idle dialogs would block the whole window.
     if page.userInControl, !page.busy, let window = webView.window, window.isVisible {
       let call = "\(kind.rawValue)(\"\(BrowserEvents.clip(message, 200))\")"
       return askUser(page, window, kind, message: message, defaultText: defaultText) { accepted, text, byUser in
@@ -1276,8 +1226,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     reply(outcome.accepted, outcome.text)
   }
 
-  /// A sheet on the pane's window. The page registers how to dismiss it, so an agent call
-  /// (or closing the page) never waits behind a dialog nobody answers.
+  /// Register dismissal so agent calls and closure never wait on an unanswered sheet.
   private func askUser(
     _ page: BrowserPage, _ window: NSWindow, _ kind: BrowserDialogKind, message: String, defaultText: String?,
     _ done: @escaping @MainActor (Bool, String?, Bool) -> Void
@@ -1331,9 +1280,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
   }
 }
 
-/// A bitmap-backed snapshot moved to a background task for encoding. It has a single owner
-/// at a time (WebKit's completion handler gives it up, the task consumes it), which is what
-/// makes crossing the isolation boundary safe.
+/// WebKit relinquishes the bitmap before background encoding so only one task owns it at a time.
 private struct UnsendableImage: @unchecked Sendable {
   let image: NSImage
 }

@@ -1,14 +1,13 @@
 import Foundation
 
 extension SkillStore {
-  /// The skill folders and links among `added` that Walrus put there, relative to `top`.
+  /// The skill folders and links among `added` that Walrus put there, relative to `top`. Throws
+  /// when there is a record it can't settle.
   ///
-  /// `added` is what Git would newly commit from this working tree and `tracked` what it already
-  /// has. Walrus's copies are meant to be ignored, but a branch's own rules can show them, and
-  /// a snapshot of "all changes" would then commit them for good. This doesn't rely on those
-  /// rules or on a refresh having run. An edited copy still counts as Walrus's. A skill with
-  /// tracked files, or that no record proves is Walrus's, is the user's, whatever is in it.
-  /// Throws when there is a record it can't settle.
+  /// `added` is what Git would newly commit, `tracked` what it already has. A branch's own rules
+  /// can show Walrus's ignored copies, and a snapshot of "all changes" would commit them for good.
+  /// An edited copy still counts as Walrus's. A skill with tracked files, or that no record proves
+  /// is Walrus's, is the user's.
   package func managed(_ added: [String], tracked: [String], in top: String) throws -> [String] {
     let found = try claims(added, tracked: tracked, in: top)
     if let first = found.unclear.first { throw Self.unsure(first, lost: found.lost) }
@@ -17,14 +16,13 @@ extension SkillStore {
 
   struct Claims {
     var ours = [String]()
-    /// There is a record that may be about the folder, but it can't be read or its disk can't be
-    /// confirmed.
+    /// A record may be about the folder, but it can't be read or its disk can't be confirmed.
     var unclear = [String]()
-    /// The user's, as nothing proves otherwise. Its files also match a skill Walrus has or
-    /// placed, so it could be a copy left behind, which is worth a word where there is room.
+    /// The user's, as nothing proves otherwise, but its files match a skill Walrus has or placed:
+    /// possibly a copy left behind, worth a word where there is room.
     var alike = [String]()
-    /// Old copies in `.agents/.walrus-*` that no record names. Never a skill of the user's, so
-    /// they stop nothing, but nothing proves they may go either.
+    /// Old copies in `.agents/.walrus-*` that no record names. Never the user's skill, so they stop
+    /// nothing, but nothing proves they may go either.
     var leftovers = [String]()
     var lost = false
   }
@@ -53,7 +51,7 @@ extension SkillStore {
     }
     guard !paths.isEmpty else { return result }
 
-    // Look at the folders before the records: a copy is recorded before it is put in place.
+    // Folders before records: a copy is recorded before it is put in place.
     let roots = try paths.sorted { $0.key < $1.key }.map { path, depth in
       let parts = path.components(separatedBy: "/")
       let base = ([top] + parts[..<depth]).joined(separator: "/")
@@ -71,10 +69,10 @@ extension SkillStore {
     let library = try? SkillFolder(self.library.path)
     func missing() throws -> Bool { try support.info(stateURL.lastPathComponent) == nil }
     var state = SkillState()
-    // Reading settings that are damaged sets them aside.
+    // Reading damaged settings sets them aside.
     if try !missing() { do { state = try locked { $0 } } catch { guard try missing() else { throw error } } }
     if try missing() {
-      // Without any records only the names can tell: a skill Walrus never had isn't its copy.
+      // Without records only the names can tell: a skill Walrus never had isn't its copy.
       result.lost = try support.names().contains { $0.hasPrefix("unreadable-skills-") }
       let earlier = (try? SkillFolder("previous-skills", in: support.fd).names()) ?? []
       result.leftovers = roots.filter { Self.isHistory($0.name) }.map(\.path)
@@ -132,7 +130,7 @@ extension SkillStore {
     return result
   }
 
-  /// A staged skill counts as the user's, so that always works. Lost settings start again with
+  /// A staged skill counts as the user's, so staging always works. Lost settings start again with
   /// the next choice of projects.
   private static func unsure(_ path: String, lost: Bool) -> SkillProblem {
     SkillProblem((lost ? "Walrus couldn’t read its skill settings. " : "") + "Couldn’t tell whether Walrus or you put \(path) there. If it’s yours, stage it in Changes, then try again."

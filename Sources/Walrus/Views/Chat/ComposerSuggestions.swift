@@ -1,8 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// An edit already invalidates the composer through its text binding. Only caret
-/// moves without an edit need to invalidate the popup separately.
+/// Edits already invalidate the composer; only caret moves alone need to update the popup.
 @MainActor @Observable
 final class SuggestionState {
   var index = 0
@@ -11,13 +10,12 @@ final class SuggestionState {
   @ObservationIgnored var pending: (key: ComposerKey, text: String, cursor: Int, cwd: String)?
 }
 
-/// Both composers use the same editor, completion keys and asynchronous file index.
 struct ComposerSuggestions: View {
   let model: AppModel
   let cwd: String
   let text: String
   let commands: [SessionChoice]
-  /// The agent will work on another device, where the files of `cwd` may be missing or different.
+  /// The agent will work on another device, where `cwd`'s files may be missing or different.
   var elsewhere = false
   let editor: ComposerEditorSync
   let focused: Bool
@@ -30,7 +28,6 @@ struct ComposerSuggestions: View {
     return editor.cursor(in: text)
   }
 
-  /// Commands matching the "/query" being typed.
   private var slashMatches: [SessionChoice] {
     guard text.hasPrefix("/"), !text.contains(where: { $0 == " " || $0 == "\n" || $0 == "\t" }) else { return [] }
     let q = text.dropFirst().lowercased()
@@ -40,7 +37,7 @@ struct ComposerSuggestions: View {
   }
 
   private var mentionQuery: (range: NSRange, query: String)? {
-    // The files of a chat on a device are there, and none here are its project's.
+    // A chat on a device has its files there; none here are its project's.
     elsewhere || RemoteAnchor.isAnchor(cwd) ? nil : Mentions.active(in: text, cursor: cursor)
   }
 
@@ -61,7 +58,7 @@ struct ComposerSuggestions: View {
     return model.fileIndex[cwd] == nil || fileSearch != state.results.request
   }
 
-  /// Why `@` has nothing to offer: `git ls-files` failed, so the list is missing, not empty.
+  /// `git ls-files` failed, so the list is missing, not empty.
   private var mentionError: String? {
     guard mentionQuery != nil, model.fileIndex[cwd] == nil else { return nil }
     return model.fileIndexErrors[cwd]
@@ -131,8 +128,7 @@ struct ComposerSuggestions: View {
     return true
   }
 
-  /// Popup clicks bypass the editor's keyDown guard. Leave both the draft
-  /// and the selection to the input method until it commits or cancels.
+  /// Popup clicks bypass keyDown: leave the draft alone until the input method commits or cancels.
   private var composing: Bool { editor.textView?.hasMarkedText() == true }
 
   private func completeSlash(_ command: SessionChoice) {
@@ -142,8 +138,7 @@ struct ComposerSuggestions: View {
 
   func completeMention(_ path: String?) {
     guard !composing, let change = Mentions.replacing(in: text, cursor: cursor, with: path) else { return }
-    // Accepting an already complete path before a space changes only the
-    // selection. No text binding change will trigger an editor update.
+    // Completing an already complete path changes only the selection: no binding change follows.
     if change.text == text, let view = editor.textView, view.string == text {
       view.setSelectedRange(NSRange(location: change.cursor, length: 0))
       return
@@ -198,7 +193,6 @@ struct ComposerSuggestions: View {
     }
   }
 
-  /// The floating completion list above the editor, shared by `/` commands and `@` files.
   private func popup(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
     VStack(alignment: .leading, spacing: 1) {
       HStack {

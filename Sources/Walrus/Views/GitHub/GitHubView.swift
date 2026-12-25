@@ -2,8 +2,6 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// A project's open issues and pull requests (from the poller), with an item detail pane and
-/// "Assign to Agent…". Shown in the detail area while `model.githubProject` is set.
 struct GitHubView: View {
   @Environment(AppModel.self) private var model
   let project: Project
@@ -78,8 +76,8 @@ struct GitHubView: View {
     }
   }
 
-  /// ⌘↩ for the detail's Assign button. It can't sit on that button: the detail is rebuilt for
-  /// each item, and SwiftUI kept firing the first one's shortcut, assigning the wrong item.
+  /// ⌘↩ for Assign. Placed here because rebuilding the detail per item causes SwiftUI to fire
+  /// the first item's stale shortcut instead.
   private var assignShortcut: some View {
     Button("") { if let item = selectedItem { model.assign(item, in: project) } }
       .keyboardShortcut(.return, modifiers: .command)
@@ -95,7 +93,6 @@ struct GitHubView: View {
   /// `content` shows the list, not a message in its place (which can still hold old items).
   private var showsList: Bool { hasLoaded && feed?.hasNoGitHubRemote != true }
 
-  /// Select the item the model asked to focus (switching tab, clearing the filter), then clear it.
   private func consumeFocusItem() {
     guard feedOverride == nil, model.githubProject == project.id,
       let id = model.githubFocusItem
@@ -222,7 +219,6 @@ struct GitHubView: View {
     }
   }
 
-  /// The first load failed: say what is wrong and give the command that fixes it.
   private func failure(_ error: String, kind: GitHubError.Kind?) -> some View {
     let title =
       switch kind {
@@ -254,8 +250,7 @@ struct GitHubView: View {
     let sel = selectedItem?.id
     return ScrollViewReader { proxy in
       ScrollView {
-        // Eager: rows vary in height (one- or two-line titles, labels), the shape that keeps a
-        // lazy stack re-laying out at the viewport edge, and a feed holds at most 100 per kind.
+        // Eager: variable-height rows pin LazyVStack at the viewport edge (feed is capped at 100/kind).
         VStack(spacing: 2) {
           ForEach(items) { item in
             GitHubItemRow(
@@ -301,7 +296,6 @@ struct GitHubView: View {
     }
   }
 
-  /// The list scrolls to the new selection by itself (`onChange` of `selectedID`).
   @discardableResult
   private func move(_ d: Int, _ items: [GitHubItem]) -> Bool {
     guard !items.isEmpty else { return false }
@@ -408,7 +402,6 @@ struct GitHubItemRow: View {
   }
 }
 
-/// Checks and review in words: two bare glyphs side by side needed a key to read.
 struct GitHubPRStatus: View {
   let item: GitHubItem
 
@@ -491,7 +484,6 @@ struct GitHubItemDetailContent: View {
 
   // MARK: Actions
 
-  /// Putting an agent on it is what the screen is for. Once one is, its chat comes first.
   private func actions(linked: ThreadInfo?) -> some View {
     ChipFlowLayout(spacing: 8, lineSpacing: 8) {
       if let t = linked {
@@ -669,7 +661,6 @@ struct GitHubKindIcon: View {
   }
 }
 
-/// "Open issue #42" over a detail title.
 struct GitHubStateLine: View {
   let item: GitHubItem
 
@@ -689,8 +680,7 @@ struct GitHubStateLine: View {
   }
 }
 
-/// A repo label: its color as a dot beside its name. The dot uses the legibility-adjusted
-/// color, so a black label still shows on a dark theme. Grey when the color is unknown.
+/// Repo label with legibility-adjusted dot color so dark labels stay visible on dark themes.
 struct GitHubLabelChip: View {
   let name: String
   let hex: String?
@@ -785,7 +775,6 @@ struct GitHubReviewGlyph: View {
   }
 }
 
-/// "Updated 2m ago" (ticks every 30s). A fetch in flight shows on the refresh button.
 struct UpdatedLabel: View {
   let date: Date?
 
@@ -809,7 +798,6 @@ struct UpdatedLabel: View {
   }
 }
 
-/// Over a list that is still showing what loaded before.
 struct GitHubErrorBanner: View {
   let message: String
   var retry: () -> Void

@@ -3,48 +3,42 @@ import Foundation
 /// A subagent launched by a tool call (see `ToolInfo.subagent`).
 ///
 /// Wire formats (captured, see Tests/Fixtures/acp/{claude,codex}/*subagent*):
-/// - claude-agent-acp: the parent emits a tool call with `_meta.claudeCode.toolName`
-///   "Agent" (older: "Task"), `rawInput {description, prompt, subagent_type,
-///   run_in_background}`. The subagent's own tool calls arrive as ordinary
-///   `tool_call`/`tool_call_update`s carrying `_meta.claudeCode.parentToolUseId`
-///   = the parent's toolCallId (its text messages are not streamed). Completion:
-///   `_meta.claudeCode.toolResponse {status:"completed", agentId, agentType,
-///   handbackReport{text}, content, totalDurationMs, totalToolUseCount}` then the
-///   parent's `status:"completed"`. Background (async) agents instead complete the
-///   parent at once with `toolResponse {status:"async_launched", isAsync, agentId}`
-///   and keep streaming child events; they report through a `SubagentHandback`
-///   child tool call (`rawInput.message`).
-/// - codex-acp: a `tool_call` titled "Start subagent <name>" with `rawInput
-///   {agentThreadId, agentPath, activityKind:"started"}`, later a separate
-///   "Complete subagent <name>" call with `activityKind:"completed"`. No child
-///   events or results are sent.
+/// - claude-agent-acp: the parent's tool call has `_meta.claudeCode.toolName` "Agent" (older:
+///   "Task") and `rawInput {description, prompt, subagent_type, run_in_background}`. The subagent's
+///   own tool calls carry `_meta.claudeCode.parentToolUseId` = the parent's toolCallId (its text is
+///   not streamed). Completion: `_meta.claudeCode.toolResponse {status:"completed", agentId,
+///   agentType, handbackReport{text}, content, totalDurationMs, totalToolUseCount}`, then the
+///   parent's `status:"completed"`. Background agents complete the parent at once with
+///   `toolResponse {status:"async_launched", isAsync, agentId}`, keep streaming child events and
+///   report through a `SubagentHandback` child tool call (`rawInput.message`).
+/// - codex-acp: a `tool_call` titled "Start subagent <name>" with `rawInput {agentThreadId,
+///   agentPath, activityKind:"started"}`, later a separate "Complete subagent <name>" call with
+///   `activityKind:"completed"`. No child events or results are sent.
 public struct SubagentInfo: Codable, Hashable, Sendable {
   public enum Status: String, Codable, Sendable {
     case running, done, failed
-    /// Interrupted (turn cancelled, agent exited) before it reported back.
+    /// Interrupted before it reported back.
     case stopped
   }
 
-  /// e.g. "Explore", "general-purpose" (claude `subagent_type`).
+  /// claude `subagent_type`, e.g. "Explore", "general-purpose".
   public var agentType: String?
-  /// Short task name (claude `description`, codex agent path name).
+  /// claude `description`, codex agent path name.
   public var name: String
   public var prompt: String?
   public var status: Status
   public var startedAt: Date
   public var endedAt: Date?
-  /// Its lifetime is independent of the launching tool call (claude background
-  /// agents, codex subagents): the tool completing doesn't end it.
+  /// Outlives the launching tool call (claude background agents, codex subagents): the tool
+  /// completing doesn't end it.
   public var isAsync: Bool
-  /// Agent-side id (claude `agentId`, codex `agentThreadId`).
+  /// claude `agentId`, codex `agentThreadId`.
   public var agentID: String?
   public var model: String?
-  /// The subagent's final report.
   public var result: String?
-  /// Tool-use count reported by the agent at completion (else counted from children).
+  /// Reported by the agent at completion (else counted from children).
   public var reportedToolCount: Int?
   public var reportedDurationMs: Int?
-  /// The subagent's own transcript (nested tool calls / messages).
   public var children: [ChatItem]
 
   public init(
@@ -70,18 +64,16 @@ public struct SubagentInfo: Codable, Hashable, Sendable {
 
   public var isRunning: Bool { status == .running }
 
-  /// Number of tool calls the subagent made.
   public var toolCount: Int {
     let counted = children.filter { $0.kind == .tool && !Self.isHandback($0.tool) }.count
     return max(reportedToolCount ?? 0, counted)
   }
 
-  /// Children to show (the handback call is shown as the result instead).
+  /// Without the handback call, which is shown as the result.
   public var visibleChildren: [ChatItem] {
     children.filter { !Self.isHandback($0.tool) }
   }
 
-  /// Elapsed time at `now` (or until it ended).
   public func elapsed(at now: Date = Date()) -> TimeInterval {
     max(0, (endedAt ?? now).timeIntervalSince(startedAt))
   }
@@ -90,9 +82,8 @@ public struct SubagentInfo: Codable, Hashable, Sendable {
   static let handbackTool = "SubagentHandback"
 }
 
-/// A subagent somewhere in a transcript (possibly nested inside another).
+/// Possibly nested inside another subagent.
 public struct SubagentEntry: Identifiable, Hashable, Sendable {
-  /// The launching tool call's id.
   public var id: String { tool.id }
   public var tool: ToolInfo
   public var info: SubagentInfo { tool.subagent! }
@@ -103,18 +94,18 @@ public struct SubagentEntry: Identifiable, Hashable, Sendable {
 // MARK: - Reducer support
 
 extension TranscriptReducer {
-  /// Insert or update a tool call in `items`, routing subagent child events into
-  /// their parent's `subagent.children`. `folded` holds tool ids that were absorbed
-  /// into another card (codex "Complete subagent" calls).
+  /// Insert or update a tool call, routing subagent child events into their parent's
+  /// `subagent.children`. `folded` holds tool ids absorbed into another card (codex "Complete
+  /// subagent").
   ///
-  /// Returns the index in `items` that changed (a nested child edit reports its
-  /// top-level ancestor; a fold reports the absorbing card), or nil if nothing did.
+  /// Returns the index in `items` that changed (the top-level ancestor of a nested edit, or the
+  /// absorbing card), or nil.
   @discardableResult
   static func upsertTool(_ u: JSON, into items: inout [ChatItem], folded: inout Set<String>, now: Date) -> Int? {
     guard let id = u["toolCallId"]?.string else { return nil }
     if folded.contains(id) { return nil }
 
-    // A subagent's own tool call → nest under the parent (when we know it).
+    // A subagent's own tool call nests under its parent, when known.
     if let parent = u["_meta"]?["claudeCode"]?["parentToolUseId"]?.string, parent != id {
       let found = mutateTool(parent, in: &items) { p in
         guard var sa = p.subagent else { return }
@@ -163,7 +154,6 @@ extension TranscriptReducer {
     return ChatItem(id: "tool-\(id)-\(UUID().uuidString.prefix(8))", kind: .tool, tool: tool, date: now)
   }
 
-  /// Child event bookkeeping on the parent subagent.
   private static func noteChildActivity(_ u: JSON, in sa: inout SubagentInfo, now: Date) {
     let toolName = u["_meta"]?["claudeCode"]?["toolName"]?.string ?? u["name"]?.string
     guard toolName == SubagentInfo.handbackTool else { return }
@@ -174,7 +164,6 @@ extension TranscriptReducer {
     }
   }
 
-  /// Create / update `t.subagent` from a launching tool call's update.
   static func trackSubagent(_ u: JSON, in t: inout ToolInfo, now: Date) {
     let cc = u["_meta"]?["claudeCode"]
     let toolName = cc?["toolName"]?.string ?? u["name"]?.string
@@ -228,7 +217,6 @@ extension TranscriptReducer {
       }
     }
 
-    // The launching call's own status ends a foreground subagent.
     if !sa.isAsync, sa.status == .running, let s = u["status"]?.string, s == "completed" || s == "failed" {
       sa.status = s == "completed" ? .done : .failed
       sa.endedAt = now
@@ -236,8 +224,7 @@ extension TranscriptReducer {
     }
   }
 
-  /// Apply `body` to the tool call `id`, searching nested subagent transcripts too.
-  /// Returns the index in `items` (the top-level ancestor) that changed.
+  /// Searches nested subagent transcripts too. Returns the top-level index that changed.
   @discardableResult
   static func mutateTool(_ id: String, in items: inout [ChatItem], _ body: (inout ToolInfo) -> Void) -> Int? {
     mutateTool(where: { $0.id == id }, in: &items, body)
@@ -249,9 +236,8 @@ extension TranscriptReducer {
     for i in items.indices.reversed() {
       guard items[i].kind == .tool, var t = items[i].tool else { continue }
       if matches(t) {
-        // Drop the array's reference too, so a body that edits `subagent.children` (every
-        // native child event) mutates them in place instead of copying the whole list
-        // whenever the reducer is their only owner (a load replay, for example).
+        // Drop the array's reference too, so a body that edits `subagent.children` (every child
+        // event) mutates in place instead of copying the list when the reducer is its only owner.
         items[i].tool = nil
         body(&t)
         items[i].tool = t
@@ -271,7 +257,7 @@ extension TranscriptReducer {
     return nil
   }
 
-  /// Returns the index in `items` (the top-level ancestor) that changed.
+  /// The top-level index that changed.
   @discardableResult
   static func mutateSubagent(agentID: String, in items: inout [ChatItem], _ body: (inout SubagentInfo) -> Void) -> Int? {
     mutateTool(where: { $0.subagent?.agentID == agentID }, in: &items) { t in
@@ -281,7 +267,7 @@ extension TranscriptReducer {
 
   // MARK: Queries
 
-  /// All subagents in `items`, depth-first in launch order.
+  /// Depth-first in launch order.
   public static func subagents(in items: some Collection<ChatItem>, depth: Int = 0) -> [SubagentEntry] {
     var out: [SubagentEntry] = []
     for item in items {
@@ -292,8 +278,8 @@ extension TranscriptReducer {
     return out
   }
 
-  /// Subagents worth showing in the strip: any still running, plus those launched
-  /// (at top level) since the last user message (or `startingAt`).
+  /// Any still running, plus those launched (at top level) since the last user message (or
+  /// `startingAt`).
   public static func recentSubagents(in items: [ChatItem], startingAt start: Int? = nil) -> [SubagentEntry] {
     let start = start ?? (items.lastIndex(where: { $0.kind == .user }) ?? -1) + 1
     let recent = subagents(in: items[start...])
@@ -302,7 +288,7 @@ extension TranscriptReducer {
     return subagents(in: items[..<start]).filter { $0.info.isRunning || recentIDs.contains($0.id) } + recent
   }
 
-  /// The tool call `id`, wherever it is (top level or inside a subagent).
+  /// At top level or inside a subagent.
   public static func findTool(_ id: String, in items: [ChatItem]) -> ToolInfo? {
     for item in items.reversed() {
       guard let t = item.tool else { continue }
@@ -312,9 +298,8 @@ extension TranscriptReducer {
     return nil
   }
 
-  /// Mark running subagents as stopped (turn cancelled, agent gone). With
-  /// `includeAsync == false` only foreground ones (background ones outlive a turn).
-  /// Returns true if anything changed.
+  /// Mark running subagents as stopped. Without `includeAsync` only foreground ones: background
+  /// ones outlive a turn. Returns whether anything changed.
   @discardableResult
   public static func stopSubagents(in items: inout [ChatItem], includeAsync: Bool, now: Date = Date()) -> Bool {
     var changed = false

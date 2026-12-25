@@ -1,9 +1,7 @@
 import Foundation
 
-/// Finds what was said in any chat, for the command palette. Matches the way Find does
-/// (`TranscriptSearch`), so a result picked here is one the find bar can show, but only in
-/// prompts, replies, errors and notes: tool output is 200 times larger and rarely what
-/// someone remembers.
+/// Match TranscriptSearch so Find can display every hit. Exclude tool output, roughly 200 times
+/// larger than chat text.
 package enum MessageSearch {
   /// A chat the results may name, and where picking it leads.
   package struct Chat: Equatable, Sendable {
@@ -29,9 +27,7 @@ package enum MessageSearch {
     package let item: String
     package let date: Date
     package let snippet: String
-    /// Where the match is in `snippet`.
     package let match: NSRange
-    /// Messages in the chat that match.
     package let count: Int
 
     /// The same message for a query typed on to, if its snippet still shows it.
@@ -41,15 +37,13 @@ package enum MessageSearch {
     }
   }
 
-  /// One searchable message.
   struct Message: Equatable, Sendable {
     let item: String
     let date: Date
     let text: String
   }
 
-  /// Every chat whose messages may be shown. Hidden helpers are left out, and so is whatever
-  /// ran under one.
+  /// Exclude hidden helpers and their descendants.
   package static func chats(in threads: [ThreadInfo], project: UUID?) -> [Chat] {
     let byID = Dictionary(threads.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     return byID.values.compactMap { thread in
@@ -91,8 +85,7 @@ package enum MessageSearch {
     text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).precomposedStringWithCanonicalMapping
   }
 
-  /// `live` holds the messages of open chats, which may not be saved yet; they stand in for
-  /// what the index has for those chats. `shouldStop` is polled so a superseded search ends.
+  /// Unsaved live messages supersede indexed chats. Poll shouldStop to cancel stale searches.
   package static func hits(
     _ query: String, chats: [Chat], index: MessageIndex?, live: [UUID: [ChatItem]] = [:], limit: Int = 8,
     shouldStop: () -> Bool = { false }
@@ -140,8 +133,7 @@ package enum MessageSearch {
     return hits
   }
 
-  /// The latest message with the query as a word of its own, else the latest with it at all.
-  /// `messages` come newest first.
+  /// Search newest first, preferring whole words.
   private static func best(_ query: String, in messages: [Message]) -> (Message, NSRange)? {
     var partial: (Message, NSRange)?
     for message in messages {
@@ -179,13 +171,11 @@ package enum MessageSearch {
     return found.location == NSNotFound ? nil : found
   }
 
-  /// Whitespace as a snippet has it.
   static func line(_ text: String) -> String {
     text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
   }
 
-  /// Markdown that only styles the text: code ticks, `**` around words (not in a glob or a
-  /// power), and what opens a heading, quote or list item.
+  /// Strip only styling markup. Preserve globs and powers.
   private static let marks = try! NSRegularExpression(
     pattern: #"`+|(?<![/*])\*\*(?![/*])(?<!\w\*\*(?=\w))|^[ \t]*(?:#{1,6}|[-*+>])[ \t]+"#, options: .anchorsMatchLines)
 

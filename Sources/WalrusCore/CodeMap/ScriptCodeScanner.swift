@@ -1,8 +1,7 @@
 import Foundation
 
-/// Finds a TypeScript or JavaScript file's top-level declarations, its imports and exports, and
-/// what each declaration mentions. A name in a module is its own, imported, or built in, so most
-/// of what this finds can be placed exactly. Functions inside functions are part of the outer one.
+/// Module bindings resolve locally or through imports. Attribute nested functions to their enclosing
+/// declaration.
 struct ScriptCodeScanner {
   private var s: ScanState
   private var i = 0
@@ -85,7 +84,6 @@ struct ScriptCodeScanner {
       if t.is("}") || t.is(";") || t.is(",") || (t.startsLine && !continued(i)) {
         s.file.symbols[open.symbol].endLine = max(s.file.symbols[open.symbol].endLine, s.token(i - 1).line)
         s.initializing = nil
-        // `const a = 1, b = 2`
         if t.is(","), s.declares, inFile, s.token(i + 1).kind == .word {
           return constant(word: s.file.symbols[open.symbol].word, start: i)
         }
@@ -217,8 +215,7 @@ struct ScriptCodeScanner {
     return n
   }
 
-  /// Where the body that starts after an arrow stops. In `a => b => c` every body stops where
-  /// the first does, so that is looked for once.
+  /// Nested arrows share a body end, so find it once.
   private mutating func bodyEnd(_ start: Int) -> Int {
     if s.token(start).is("{") { return s.closing(start) }
     let depth = s.scopes.count + s.chains.count
@@ -789,8 +786,7 @@ struct ScriptCodeScanner {
     i = initial
   }
 
-  /// Where the parameters are, if the expression at `start` is a function, or a call given one
-  /// first: `memo(function X() {…})`, `cache(async () => …)`.
+  /// Include functions passed first to wrappers such as memo.
   private func functionValue(_ start: Int, deep: Bool = true) -> Int? {
     var p = start
     if s.token(p).isWord("async") { p += 1 }
@@ -812,7 +808,6 @@ struct ScriptCodeScanner {
     return s.token(p).is("(") ? functionValue(p + 1, deep: false) : nil
   }
 
-  /// `const a = b, { c } = d`, `for (const x of list)`
   private mutating func localVariable() {
     var visible = ((s.scopes.last?.open ?? -1) + 1)..<|s.blockEnd
     if s.token(i - 1).is("("), s.token(i - 2).isWord("for") || s.token(i - 2).isWord("await") {
@@ -943,7 +938,6 @@ struct ScriptCodeScanner {
       } else if s.token(first).kind == .word {
         out.append((s.token(first).text, known))
       }
-      // Past a default value.
       while p < end, !s.token(p).is(",") { p = s.closing(p) }
       p += 1
       n += 1
@@ -1121,8 +1115,7 @@ struct ScriptCodeScanner {
 
   // MARK: Expressions
 
-  /// What the expression at `start` is, when it is a chain that can be followed, or starts with
-  /// one that decides: `a ?? b`, `a as B`. A function is what it returns.
+  /// Infer from the leading chain or a function's return value.
   private func value(_ start: Int, depth: Int = 0) -> ScannedValue? {
     guard depth < 5 else { return nil }
     if let open = functionValue(start, deep: false) {
@@ -1154,7 +1147,6 @@ struct ScriptCodeScanner {
     return ends ? ScannedValue(chain: chain, at: start) : nil
   }
 
-  /// What a chain can start with, and what follows it.
   private func head(_ p: Int, depth: Int = 0) -> (part: ChainPart, end: Int)? {
     guard depth < 5 else { return nil }
     let t = s.token(p)
@@ -1192,7 +1184,6 @@ struct ScriptCodeScanner {
     return out
   }
 
-  /// The chain at `start` and where it ends.
   private func expression(_ start: Int, depth: Int) -> (chain: [ChainPart], end: Int)? {
     var p = start
     if s.token(p).isWord("await") { p += 1 }

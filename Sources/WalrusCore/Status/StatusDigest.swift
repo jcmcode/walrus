@@ -1,12 +1,12 @@
 import Foundation
 
-/// One open thread as the digest sees it: its index entry, cached transcript and live state.
+/// One open thread as the digest sees it.
 public struct StatusThreadInput: Sendable {
   public var info: ThreadInfo
   public var items: [ChatItem]
-  /// Live session status when a session exists (the cache can't know about a pending prompt).
+  /// Nil without a session (the cache can't know about a pending prompt).
   public var live: ThreadStatus?
-  /// Title of the tool call a live session is waiting for permission on.
+  /// The tool call waiting for permission.
   public var pendingPermission: String?
 
   public init(info: ThreadInfo, items: [ChatItem], live: ThreadStatus? = nil, pendingPermission: String? = nil) {
@@ -17,8 +17,7 @@ public struct StatusThreadInput: Sendable {
   }
 }
 
-/// Builds the bounded text digest of a project's open threads that the status agent reads
-/// instead of touching live sessions. Pure: everything comes in as values.
+/// Builds the bounded text digest the status agent reads instead of touching live sessions. Pure.
 public enum StatusDigest {
   public struct ThreadRef: Hashable, Sendable {
     public var id: UUID
@@ -30,9 +29,9 @@ public enum StatusDigest {
   }
 
   public struct Limits: Sendable {
-    /// Most threads one digest lists (`StatusSettings.maxThreads`).
+    /// `StatusSettings.maxThreads`.
     public var maxThreads: Int
-    /// Threads (most recent first) that get their messages; the rest get one line each.
+    /// Most recent first; the rest get one line each.
     public var detailedThreads = 12
     /// Stop adding detailed sections once the digest is this long.
     public var totalChars = 28_000
@@ -41,9 +40,8 @@ public enum StatusDigest {
     public var recentExchanges = 3
     public var failures = 3
     public var planLines = 5
-    /// Hard cap on the whole digest in UTF-8 bytes, header and omission note included.
-    /// Sections that don't fit are shortened to their compact form, then left out with a note
-    /// (and their refs dropped).
+    /// Hard cap in UTF-8 bytes, header and omission note included. Sections that don't fit are
+    /// compacted, then left out with a note (and their refs dropped).
     public var maxBytes = 48_000
     public init(maxThreads: Int = StatusSettings.defaultMaxThreads) { self.maxThreads = max(1, maxThreads) }
   }
@@ -52,13 +50,12 @@ public enum StatusDigest {
     public var text: String
     /// "T1" → thread, in the order the digest lists them.
     public var refs: [String: ThreadRef]
-    /// Threads listed in the digest (each has a ref).
+    /// Listed in the digest (each has a ref).
     public var threadCount: Int
-    /// Open threads with something to report on, listed or not: "reviewed 40 of 63".
+    /// With something to report on, listed or not: "reviewed 40 of 63".
     public var eligibleCount: Int
-    /// Newest activity across the threads, nil when there were none.
     public var latestActivity: Date?
-    /// Nothing listed: either there were no eligible threads, or none fit (`eligibleCount > 0`).
+    /// No eligible threads, or none fit (`eligibleCount > 0`).
     public var isEmpty: Bool { threadCount == 0 }
 
     public init(text: String, refs: [String: ThreadRef], threadCount: Int, eligibleCount: Int? = nil, latestActivity: Date?) {
@@ -70,8 +67,7 @@ public enum StatusDigest {
     }
   }
 
-  /// Threads a project's status covers: its own open, visible ones. Subagents are folded into
-  /// their parents' transcripts, hidden helpers (planners, status runs) are never reported on.
+  /// Subagents are folded into their parents' transcripts; hidden helpers are never reported on.
   public static func openThreads(_ threads: [ThreadInfo], in projectID: UUID) -> [ThreadInfo] {
     var seen: Set<UUID> = []
     return threads.filter {
@@ -79,13 +75,13 @@ public enum StatusDigest {
     }
   }
 
-  /// Last activity: the index entry's `updated` or the newest transcript item.
+  /// The index entry's `updated` or the newest transcript item.
   public static func activity(of input: StatusThreadInput) -> Date {
     max(input.info.updated, input.items.last?.date ?? .distantPast)
   }
 
-  /// Waiting threads get slots first. Return the chosen threads newest first so the cache
-  /// reader and final digest share both the priority rule and the presentation order.
+  /// Waiting threads get slots first; the result is newest first. Shared by the cache reader and
+  /// the final digest.
   public static func select<C>(_ candidates: [C], limit: Int, activity: (C) -> Date, waiting: (C) -> Bool) -> [C] {
     let limit = max(0, limit)
     let ranked = candidates.enumerated().sorted { a, b in
@@ -100,7 +96,7 @@ public enum StatusDigest {
 
   package typealias LiveState = (status: ThreadStatus, permission: String?)
 
-  /// Keep both timestamps so rewriting a corrupt cache is visible even if the index is newer.
+  /// Both timestamps, so rewriting a corrupt cache is visible even if the index is newer.
   package struct CacheVersion: Equatable, Sendable {
     let updated: Date
     let modified: Date?
@@ -110,16 +106,16 @@ public enum StatusDigest {
   package struct CacheRead: Sendable {
     package var digest: Result
     package var latestActivity: Date?
-    /// Unchanged malformed files need another attempt only after activity resumes.
+    /// Retried only after their activity resumes.
     package var corruptCaches: [UUID: CacheVersion]
-    /// With unknown modification times or a transient read failure we cannot cover this batch.
+    /// False with unknown modification times or a transient read failure.
     package var coverageKnown: Bool
     package var unreadable: Int
     package var reachedReadLimit: Bool
   }
 
-  /// A permanently malformed cache must neither move the readable watermark nor wake the
-  /// scheduler every interval. Its next edit makes it eligible again.
+  /// A permanently malformed cache must neither move the readable watermark nor wake the scheduler
+  /// every interval. Its next edit makes it eligible again.
   package static func latestActivity(
     of threads: [ThreadInfo], ignoring corruptCaches: [UUID: CacheVersion], modified: (UUID) throws -> Date?
   ) throws -> Date? {
@@ -129,8 +125,8 @@ public enum StatusDigest {
     }.max()
   }
 
-  /// A metadata pass bounds disk reads and preserves pending permissions even when their
-  /// transcripts are unavailable. Allow at most one extra batch to replace empty caches.
+  /// A metadata pass bounds disk reads and keeps pending permissions even without a transcript. At
+  /// most one extra batch replaces empty caches.
   package static func readCaches(
     projectName: String, projectPath: String, threads: [ThreadInfo], live: [UUID: LiveState], limit: Int,
     modified: (UUID) throws -> Date?, load: (UUID) throws -> [ChatItem]?, isCancelled: () -> Bool
@@ -182,8 +178,8 @@ public enum StatusDigest {
         }
       } catch {
         unreadable += 1
-        // A corrupt but dated file will trigger a new scan when it changes. A transient
-        // I/O error may resolve without a new mtime, so leave its coverage open.
+        // A corrupt but dated file triggers a new scan when it changes. A transient I/O error may
+        // resolve without a new mtime, so leave its coverage open.
         if error is DecodingError {
           corruptCaches[id] = candidate.version
           observed[id] = nil
@@ -204,8 +200,7 @@ public enum StatusDigest {
       reachedReadLimit: inputs.count < slots && picked.count < candidates.count)
   }
 
-  /// - Parameter eligibleCount: open threads the caller considered before narrowing `inputs`
-  ///   down (so the digest and report can say how many were left out). Defaults to the inputs.
+  /// `eligibleCount`: open threads considered before narrowing `inputs`. Defaults to the inputs.
   public static func build(
     projectName: String, projectPath: String, inputs: [StatusThreadInput], eligibleCount: Int? = nil,
     now: Date = Date(), limits: Limits = Limits(), isCancelled: () -> Bool = { Task.isCancelled }
@@ -216,7 +211,7 @@ public enum StatusDigest {
     let live = inputs.filter { !$0.items.isEmpty || $0.live == .working || $0.live == .needsInput }
     let eligible = max(inputs.count, eligibleCount ?? inputs.count) - (inputs.count - live.count)
     let shown = select(live, limit: limits.maxThreads, activity: activity(of:), waiting: { $0.live == .needsInput })
-    // Clipped by characters and by bytes: one "character" can carry any number of combining marks.
+    // By bytes too: one "character" can carry any number of combining marks.
     let name = clipBytes(clip(projectName, 200), 600), path = clipBytes(clip(projectPath, 400), 1200)
     func header(listed: Int) -> String {
       var h = "Project: \(name) (\(path))\nNow: \(timestamp(now))\n"
@@ -225,15 +220,15 @@ public enum StatusDigest {
       return h + "\n"
     }
     func omitted(_ n: Int) -> String { n > 0 ? "\n(\(n) more thread\(n == 1 ? "" : "s") omitted)\n" : "" }
-    // Worst case for what wraps the sections: the longest header (its "listed" count has at
-    // most as many digits as the total) and omission note, all in bytes.
+    // Worst case for what wraps the sections, in bytes: the longest header (its "listed" count has
+    // at most as many digits as the total) and the omission note.
     let reserve =
       header(listed: 0).utf8.count + String(eligible).utf8.count + omitted(max(eligible, 1)).utf8.count
     var remaining = max(0, limits.maxBytes) - reserve
 
     func heading(_ number: Int) -> String { "\n## [T\(number)] " }
-    // Reserve compact sections before offering detail to newer threads. If an earlier
-    // thread is omitted, the waiting thread's final ref can only get shorter.
+    // Reserve compact sections before giving detail to newer threads. If an earlier thread is
+    // omitted, a waiting thread's final ref can only get shorter.
     var waiting: [Int: (compact: String, bytes: Int)] = [:]
     for (i, input) in shown.enumerated() where input.live == .needsInput && remaining > 0 {
       guard !isCancelled() else { return cancelled }
@@ -269,8 +264,8 @@ public enum StatusDigest {
       remaining = room - part.utf8.count
     }
     let listed = refs.count
-    // Only a cap smaller than the header itself lands here with text to cut; refs are already
-    // empty then (the budget was negative), so cutting can't orphan one.
+    // Only a cap smaller than the header cuts here; refs are already empty then, so none is
+    // orphaned.
     let text = clipBytes(header(listed: listed) + body + omitted(eligible - listed), limits.maxBytes, marker: "")
     return Result(
       text: text, refs: refs, threadCount: listed, eligibleCount: eligible,
@@ -313,7 +308,7 @@ public enum StatusDigest {
         if !ex.assistant.isEmpty { lines.append("  agent: " + clipKeepingEnd(ex.assistant, limits.assistantChars)) }
       }
     } else if let last = exchanges.last {
-      // Compact: the last thing said is what tells you where it stands.
+      // The last thing said tells where it stands.
       if !last.assistant.isEmpty {
         lines.append("last agent message: " + clipKeepingEnd(last.assistant, 240))
       } else if let u = last.user {
@@ -346,7 +341,7 @@ public enum StatusDigest {
     let lastUser = items.lastIndex { $0.kind == .user }
     let turn = items[((lastUser ?? -1) + 1)...]
 
-    // The agent's last word is a question and the user hasn't answered.
+    // The agent's last word is a question the user hasn't answered.
     if let last = items.last(where: { [.user, .assistant].contains($0.kind) }), last.kind == .assistant,
       endsWithQuestion(last.text)
     {
@@ -375,8 +370,8 @@ public enum StatusDigest {
     var assistant: String
   }
 
-  /// User message followed by everything the assistant said before the next one (tool calls
-  /// split a reply into several items; this folds them back together).
+  /// A user message with everything the assistant said before the next one (tool calls split a
+  /// reply into several items).
   static func groupExchanges(_ items: [ChatItem]) -> [Exchange] {
     var out: [Exchange] = []
     for item in items {
@@ -409,7 +404,7 @@ public enum StatusDigest {
   }
 
   static func firstLine(of s: String) -> String {
-    // Walk line by line and stop at the first non-blank one: a multi-megabyte log needn't be split whole.
+    // Stop at the first non-blank line: a multi-megabyte log needn't be split whole.
     var rest = s[...]
     while !rest.isEmpty {
       let end = rest.firstIndex(of: "\n") ?? rest.endIndex
@@ -432,8 +427,7 @@ public enum StatusDigest {
     return String(flat.prefix(limit)) + "…"
   }
 
-  /// Cut to at most `maxBytes` UTF-8 bytes on a character boundary (never mid-character or
-  /// mid-grapheme), with `marker` appended when something was cut (the marker counts too).
+  /// At most `maxBytes` UTF-8 bytes, cut on a grapheme boundary; `marker` counts too.
   package static func clipBytes(_ s: String, _ maxBytes: Int, marker: String = "…") -> String {
     guard s.utf8.count > maxBytes else { return s }
     guard maxBytes > marker.utf8.count else { return "" }
@@ -449,7 +443,7 @@ public enum StatusDigest {
     return out + marker
   }
 
-  /// Long replies end with the conclusion: keep a little of the start and most of the end.
+  /// Long replies end with the conclusion.
   static func clipKeepingEnd(_ s: String, _ limit: Int) -> String {
     guard limit > 0 else { return "" }
     let flat = clip(s, .max)
@@ -458,9 +452,9 @@ public enum StatusDigest {
     return String(flat.prefix(head)) + " […] " + String(flat.suffix(limit - head))
   }
 
-  /// Transcript text can contain the literal `<thread_digest>` / `</thread_digest>` markers the
-  /// prompt wraps the digest in (e.g. a thread that discussed this very prompt). Swap their `<`
-  /// for a look-alike so untrusted text can't close the data section and speak as instructions.
+  /// Transcript text can contain the literal `<thread_digest>` markers the prompt wraps the digest
+  /// in. Swap their `<` for a look-alike so untrusted text can't close the data section and speak
+  /// as instructions.
   static func neutralize(_ s: String) -> String {
     guard s.range(of: "thread_digest", options: .caseInsensitive) != nil else { return s }
     return s.replacingOccurrences(
@@ -486,14 +480,13 @@ public enum StatusDigest {
   }
 }
 
-/// The message the status agent receives.
 public enum StatusPrompt {
   static let open = "<thread_digest>"
   static let close = "</thread_digest>"
 
   public static func message(projectName: String, digest: String) -> String {
-    // The digest is already defused when built by `StatusDigest`; doing it again here covers
-    // any other caller, and the project name is user-controlled too.
+    // Already defused by `StatusDigest`; again here for any other caller, and the project name is
+    // user-controlled too.
     let projectName = StatusDigest.clip(projectName, 200).replacingOccurrences(of: "\"", with: "'")
     let digest = StatusDigest.neutralize(digest)
     return """

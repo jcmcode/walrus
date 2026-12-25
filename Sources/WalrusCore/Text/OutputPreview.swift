@@ -1,18 +1,11 @@
 import Foundation
 
-/// A bounded head + tail view of long tool output.
-///
-/// Tool rows lay their output out in full (`Text(...).fixedSize()` inside a scroll view),
-/// and failed tools expand on their own, so a build log of tens of thousands of lines
-/// used to be shaped and measured on every mount. The preview keeps the start and the
-/// end, which is where commands print what they did and how they failed, and says how
-/// much was left out. Copy still uses the full text.
+/// Auto-expanded tool rows measure all displayed text. Bound layout work by showing the command's
+/// start, failure tail and omitted count. Copy retains full output.
 package struct OutputPreview: Equatable {
   /// The text to lay out: the whole output, or head + marker + tail.
   package let text: String
-  /// Lines in the full output.
   package let totalLines: Int
-  /// True when `text` leaves part of the output out.
   package let truncated: Bool
 
   package static let maxLines = 300

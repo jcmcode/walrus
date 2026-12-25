@@ -32,9 +32,8 @@ package final class MessageSearchStore {
     self.cleaning = cleaning
   }
 
-  /// Catch up with the transcripts in `dir`. Costs one `stat` per chat when nothing changed.
-  /// Call it freely: one pass runs at a time. Another asked for meanwhile takes over after the
-  /// transcript being read, and goes on from there without the chats deleted since.
+  /// Serialize refreshes, yielding after the current transcript to newer requests that exclude
+  /// deletions. Unchanged chats cost one stat each.
   package func refresh(_ dir: URL, chats: Set<UUID>, skipping: Set<UUID> = []) {
     guard let index else { return }
     guard pass == nil else {
@@ -45,8 +44,7 @@ package final class MessageSearchStore {
     self.stop = stop
     pass = Task { [weak self] in
       let (changed, unclean) = await withCheckedContinuation { done in
-        // A queue, not a task: a first pass reads for seconds and would hold one of the few
-        // threads every task shares.
+        // Use a dedicated queue so long initial reads don't occupy the cooperative pool.
         DispatchQueue.global(qos: .utility).async {
           var changed = 0
           do { changed = try index.sync(dir, chats: chats, skipping: skipping) { stop.isRaised } } catch {

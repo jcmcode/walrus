@@ -5,16 +5,13 @@ import WalrusCore
 
 /// "Open in Editor": the one place that decides which app or command gets a file.
 extension AppModel {
-  /// Open `url` in the editor from Settings, at `line` when the editor's command takes one.
-  /// With no editor set (or one that can't be found) a document opens in its default app, as
-  /// it always did. A file its default app would run instead (a `.command`, a script, an
-  /// app) is shown in the system's text editor when it is text, and otherwise not opened.
+  /// With no usable editor set, a document opens in its default app. A file that app would run (a
+  /// `.command`, a script, an app) opens in the system's text editor if text, else not at all.
   func openInExternalEditor(_ url: URL, line: Int? = nil) {
-    // An isolated run (snapshots, soaks) must not start the user's editor, or any other app.
+    // An isolated run must not start the user's editor or any other app.
     guard !Snapshots.isIsolatedRun else { return }
     if openInConfiguredEditor(url, line: line) { return }
-    // Judged and opened as the file it resolves to: a link's own name says nothing about
-    // what opening it starts.
+    // Judged as the file it resolves to: a link's name says nothing about what opening it starts.
     let url = URL(fileURLWithPath: ExternalEditor.resolved(url.path))
     switch ExternalEditor.defaultOpen(path: url.path) {
     case .defaultApp:
@@ -38,11 +35,10 @@ extension AppModel {
           : "The editor in Settings › General (\(editor)) wasn't found or can't be read."))
   }
 
-  /// False when no editor is set, it can't be found, or the file isn't something an editor
-  /// should get; the caller then opens the file its own way.
+  /// False when no editor can take the file; the caller then opens it its own way.
   @discardableResult
   func openInConfiguredEditor(_ url: URL, line: Int? = nil) -> Bool {
-    // An isolated run (snapshots, soaks) must not start the user's editor.
+    // An isolated run must not start the user's editor.
     guard !Snapshots.isIsolatedRun, Self.belongsInEditor(url),
       case .found(let target) = ExternalEditorTarget.resolve(config.externalEditor, path: url.path, line: line)
     else { return false }
@@ -72,13 +68,11 @@ extension AppModel {
   }
 }
 
-/// The editor setting resolved against this Mac: an installed app or a program on PATH.
 enum ExternalEditorTarget: Equatable {
   case application(URL)
   case command(executable: String, arguments: [String])
 
   enum Resolution: Equatable {
-    /// Nothing set: files open in their default app.
     case unset
     case found(ExternalEditorTarget)
     /// Names no app and no program on PATH.
@@ -97,7 +91,7 @@ enum ExternalEditorTarget: Equatable {
       return command(argv).map(Resolution.found) ?? .notFound
     case .application(let name):
       if let app = applicationURL(name) { return .found(.application(app)) }
-      // Not an app: a bare program such as `zed` or `code -g`, given the path as its last argument.
+      // A bare program such as `zed` or `code -g`, given the path as its last argument.
       return ExternalEditor.commandFallback(setting: setting, path: path, line: line).flatMap(command)
         .map(Resolution.found) ?? .notFound
     }
@@ -126,8 +120,7 @@ enum ExternalEditorTarget: Equatable {
       .map { URL(fileURLWithPath: $0) }
   }
 
-  /// What the setting will do, for the line under the Settings field. It looks at the
-  /// Applications folders and PATH: compute it off the main thread, not in a view's `body`.
+  /// Looks at the Applications folders and PATH: call off the main thread, not in a view's `body`.
   static func summary(_ setting: String) -> Summary {
     let sample = "/tmp/Example.swift"
     switch resolve(setting, path: sample, line: 12) {

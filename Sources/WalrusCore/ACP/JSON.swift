@@ -1,8 +1,7 @@
 import Foundation
 
-/// A flexible JSON value. ACP payloads vary between agents (extra fields,
-/// `_meta` blobs, string-or-object `rawOutput`…), so we parse loosely and
-/// pick fields out by key instead of decoding into rigid structs.
+/// ACP payloads vary between agents (extra fields, `_meta` blobs, string-or-object `rawOutput`…),
+/// so fields are picked out by key instead of decoding into rigid structs.
 public enum JSON: Codable, Hashable, Sendable {
   case null
   case bool(Bool)
@@ -108,7 +107,7 @@ public enum JSON: Codable, Hashable, Sendable {
     return (try? enc.encode(self)) ?? Data("null".utf8)
   }
 
-  /// Compact single-line JSON (no newlines: safe for ndjson framing).
+  /// No newlines: safe for ndjson framing.
   public var compact: String { String(decoding: data(), as: UTF8.self) }
   public var pretty: String { String(decoding: data(pretty: true), as: UTF8.self) }
 }

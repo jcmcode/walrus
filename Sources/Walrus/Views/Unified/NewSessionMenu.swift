@@ -1,8 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// Both kinds of new session, for the context menu of every "+" that makes one: a click there
-/// makes the kind Settings picks, and this keeps the other a right-click away.
+/// For the context menu of every "+", whose click makes the kind Settings picks.
 struct NewSessionMenuItems: View {
   @Environment(AppModel.self) private var model
   let project: Project

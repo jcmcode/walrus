@@ -2,20 +2,16 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Turns pasted / dropped content into `Attachment`s for the composer tray.
+/// Turns pasted / dropped content into `Attachment`s. Raw image data has no path, so it is written
+/// to `Paths.attachmentsDir` first.
 ///
-/// Files on disk are attached by path. Raw image data (a screenshot on the clipboard, an image
-/// dragged out of a browser) has no path, so it is written to `Paths.attachmentsDir` first.
-///
-/// Everything here does file I/O and image transcoding; call it off the main thread.
+/// Does file I/O and image transcoding; call it off the main thread.
 public enum AttachmentStaging {
-  /// Attachments for dropped / pasted file URLs. Directories and missing files are
-  /// skipped (an agent can't take a folder as a prompt block).
+  /// Skips directories (an agent can't take one as a prompt block) and missing files.
   ///
-  /// Images are copied into `imageDir`: a drag from the screenshot thumbnail or a
-  /// browser hands over a temporary file that is gone by the time you hit send, and the
-  /// transcript should keep its thumbnail even if the original is moved later. Other
-  /// files stay by path, since the agent may well want to read or edit the real thing.
+  /// Images are copied into `imageDir`: a drag from the screenshot thumbnail or a browser is a
+  /// temporary file gone by the time you send, and the transcript should keep its thumbnail. Other
+  /// files stay by path, since the agent may want to edit the real thing.
   public static func attachments(for urls: [URL], imageDir: URL? = Paths.attachmentsDir) -> [Attachment] {
     urls.compactMap { url in
       guard isAttachableFile(url) else { return nil }
@@ -28,8 +24,8 @@ public enum AttachmentStaging {
           kind: .image, path: copy, name: (copy as NSString).lastPathComponent,
           mimeType: PromptBuilder.mime(for: copy))
       }
-      // A format agents take as-is can still go by its original path; anything that
-      // needed converting and couldn't be would only reach the agent as a wrong type.
+      // A format agents take as-is can still go by its original path; one that couldn't be
+      // converted would reach the agent as a wrong type.
       return inlineImageExtensions.contains((path as NSString).pathExtension.lowercased())
         ? PromptBuilder.attachment(path: path) : nil
     }
@@ -42,15 +38,13 @@ public enum AttachmentStaging {
       && isDir.boolValue == wantDir
   }
 
-  /// An existing regular file (not a folder, not a web URL).
   public static func isAttachableFile(_ url: URL) -> Bool { exists(url, isDirectory: false) }
 
-  /// An existing folder. It can't be a prompt block, so a drop puts its path in the message.
+  /// It can't be a prompt block, so a drop puts its path in the message.
   public static func isFolder(_ url: URL) -> Bool { exists(url, isDirectory: true) }
 
-  /// What dropped folders add to the message: `@path/` for one inside `cwd` (relative, so it
-  /// still holds in a worktree of the same project), the full path for any other. A path with
-  /// a space in it is quoted, since a mention ends at the first space.
+  /// `@path/` for a folder inside `cwd` (relative, so it holds in any worktree of the project), the
+  /// full path otherwise. A path with a space is quoted, since a mention ends at the first space.
   public static func folderMentions(_ folders: [URL], cwd: String) -> String {
     let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath()
     return folders.map { folder in
@@ -61,10 +55,10 @@ public enum AttachmentStaging {
     }.joined()
   }
 
-  /// Formats agents take inline; anything else (HEIC, TIFF, BMP) is converted to PNG.
+  /// Anything else (HEIC, TIFF, BMP) is converted to PNG.
   static let inlineImageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp"]
 
-  /// `dir/<random>/<original name>`, so the copy keeps its name without colliding.
+  /// `dir/<random>/<original name>`: keeps the name without colliding.
   private static func copyImage(_ path: String, into dir: URL) -> String? {
     let fm = FileManager.default
     let sub = dir.appendingPathComponent(String(UUID().uuidString.prefix(8)).lowercased())
@@ -89,9 +83,8 @@ public enum AttachmentStaging {
     }
   }
 
-  /// Image bytes in a format agents take inline, plus its file extension.
-  /// PNG / JPEG / GIF / WebP pass through; anything else (TIFF on the clipboard, HEIC)
-  /// is re-encoded as PNG. nil if the bytes aren't a readable image.
+  /// Formats agents take inline pass through; anything else is re-encoded as PNG. nil if the bytes
+  /// aren't a readable image.
   public static func normalized(_ data: Data, typeIdentifier: String) -> (data: Data, ext: String)? {
     let type = UTType(typeIdentifier)
     for (t, ext) in [(UTType.png, "png"), (.jpeg, "jpeg"), (.gif, "gif"), (.webP, "webp")]
@@ -102,8 +95,7 @@ public enum AttachmentStaging {
     return (png, "png")
   }
 
-  /// PNG of the first image in `src`, with its EXIF orientation applied: a portrait
-  /// iPhone HEIC stores its pixels sideways, and a plain re-encode would send it that way.
+  /// PNG with the EXIF orientation applied: a portrait iPhone HEIC stores its pixels sideways.
   static func pngData(_ src: CGImageSource) -> Data? {
     let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
     let w = props?[kCGImagePropertyPixelWidth] as? Int ?? 0
@@ -121,8 +113,7 @@ public enum AttachmentStaging {
     return CGImageDestinationFinalize(dest) ? out as Data : nil
   }
 
-  /// Writes image bytes into `dir` and returns an image attachment for the file.
-  /// `ext` is the file extension matching the data ("png", "jpeg", …).
+  /// `ext` matches the data ("png", "jpeg", …).
   public static func stage(
     imageData data: Data, ext: String = "png", in dir: URL = Paths.attachmentsDir,
     now: Date = Date()
@@ -140,8 +131,8 @@ public enum AttachmentStaging {
       mimeType: PromptBuilder.mime(for: url.path))
   }
 
-  /// Deletes an unsent attachment's file if (and only if) staging created it under `dir`,
-  /// along with the per-copy folder it sat in. The user's own files are never touched.
+  /// Deletes an unsent attachment's file only if staging created it under `dir`, with its per-copy
+  /// folder. The user's own files are never touched.
   public static func discard(_ a: Attachment, dir: URL = Paths.attachmentsDir) {
     let root = dir.standardizedFileURL.path + "/"
     let path = URL(fileURLWithPath: a.path).standardizedFileURL.path
@@ -154,9 +145,8 @@ public enum AttachmentStaging {
     }
   }
 
-  /// `existing` plus any of `new` whose path isn't attached yet, in order.
-  /// (Copied images get fresh paths, so the same picture dropped twice shows twice;
-  /// that's visible in the tray and one click to remove.)
+  /// `existing` plus any of `new` whose path isn't attached yet. Copied images get fresh paths, so
+  /// the same picture dropped twice shows twice.
   public static func merge(_ existing: [Attachment], _ new: [Attachment]) -> [Attachment] {
     var out = existing
     var seen = Set(existing.map(\.path))

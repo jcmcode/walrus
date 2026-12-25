@@ -1,67 +1,60 @@
 import Foundation
 
-/// Bridge capabilities that `walrus-mcp` must not offer unless the host it talks to has them.
+/// Bridge capabilities that `walrus-mcp` must not offer unless its host has them.
 ///
-/// After an app update the session host from the previous build can keep running while
-/// agents it launches pick up the new `walrus-mcp`. An old host rejects tools it doesn't know
-/// and silently ignores parameters it doesn't read, so a `changes: "all"` spawn would quietly
-/// produce a clean worktree. The host lists what it supports in `bridge/meta`; the shim hides
-/// the rest and refuses calls that depend on it.
+/// After an update the previous build's host can keep running while its agents pick up the new
+/// `walrus-mcp`. An old host rejects unknown tools and silently ignores unknown parameters, so a
+/// `changes: "all"` spawn would quietly produce a clean worktree. The host lists its features in
+/// `bridge/meta`; the shim hides the rest and refuses calls that depend on them.
 public enum BridgeFeatures {
   /// `spawn_agent` honours worktree `base` and `changes`.
   public static let worktreeBaseChanges = "worktree_base_changes"
   /// An older host ignores the device argument and would silently spawn on this Mac.
   public static let deviceSpawn = "device_spawn"
-  /// The `finish_agent_worktree` tool exists.
   public static let finishAgentWorktree = "finish_agent_worktree"
-  /// The `browser_*` tools exist.
   public static let browser = "browser"
   /// `cancel_agent` also stops the agents below the one it names.
   public static let cancelDescendants = "cancel_descendants"
 
-  /// The tools in `BrowserTools.pageTools` exist.
   public static let browserPageTools = "browser_page_tools"
 
-  /// Everything this build's coordinator supports (advertised in `bridge/meta`).
+  /// Advertised in `bridge/meta`.
   public static let all = [worktreeBaseChanges, finishAgentWorktree, browser, browserPageTools, cancelDescendants, deviceSpawn]
 
-  /// What a host advertises: `all`, less the browser tools the window in front of it can't run.
+  /// `all`, less the browser tools the current window can't run.
   public static func offered(pageTools: Bool) -> [String] {
     pageTools ? all : all.filter { $0 != browserPageTools }
   }
 
-  /// Features a host advertised; a host from before this list existed advertises none.
+  /// Empty for a host from before this list.
   public static func advertised(in meta: JSON?) -> Set<String> {
     Set(meta?["features"]?.array?.compactMap(\.string) ?? [])
   }
 
-  /// How long `walrus-mcp` waits for `bridge/meta` before it carries on without it: a host whose
-  /// main actor is stuck never answers, and `initialize` / `tools/list` block the agent's whole
-  /// MCP stdin loop. Both waits together must fit Codex's 10 s MCP startup timeout.
+  /// A host whose main actor is stuck never answers `bridge/meta`, and `initialize` / `tools/list`
+  /// block the agent's whole MCP stdin loop. Both waits together must fit Codex's 10 s MCP startup
+  /// timeout.
   public static let metaTimeout: TimeInterval = 4
   public static let listMetaTimeout: TimeInterval = 3
 
-  /// Pauses between background `bridge/meta` retries after a listing was served without meta;
-  /// the schedule ends (about two minutes) rather than spinning for the life of the session.
+  /// Pauses between background `bridge/meta` retries; ends after about two minutes.
   public static let metaRetryDelays: [TimeInterval] = [1, 2, 4, 8, 15, 30, 30, 30]
 
-  /// Whether a recovered meta warrants `notifications/tools/list_changed`: only when the client
-  /// was given the no-meta listing and the real one now differs from it.
+  /// Only when the client was given the no-meta listing and the real one differs.
   public static func shouldNotifyListChanged(servedWithoutMeta: Bool, recovered: [JSON]) -> Bool {
     servedWithoutMeta && !recovered.isEmpty
   }
 
-  /// The families `bridge/meta` grants a caller. No meta (timeout, dropped bridge) grants nothing,
-  /// since the caller may be a browser-only token; a later `tools/list` shows the real set. Hosts
-  /// from before the browser send neither flag and always offered the subagent tools.
+  /// No meta (timeout, dropped bridge) grants nothing, since the caller may be a browser-only
+  /// token; a later `tools/list` shows the real set. Hosts from before the browser send neither
+  /// flag and always offered the subagent tools.
   public static func grants(_ meta: JSON?) -> (subagents: Bool, browser: Bool) {
     guard let meta else { return (false, false) }
     return (meta["subagentTools"]?.bool != false, meta["browser"]?.bool == true)
   }
 
-  /// The `tools/list` result for a caller: the families `bridge/meta` grants it, minus what
-  /// the host can't honour. Without meta nothing is listed (see `grants`); calls still reach the
-  /// coordinator, which checks the token at dispatch.
+  /// The `tools/list` result: the families granted, minus what the host can't honour. Calls still
+  /// reach the coordinator, which checks the token at dispatch.
   public static func tools(subagent: [JSON], browser browserTools: [JSON], meta: JSON?) -> [JSON] {
     guard let meta else { return [] }
     let granted = grants(meta)
@@ -70,7 +63,7 @@ public enum BridgeFeatures {
     return filter(tools: listed, supported: advertised(in: meta))
   }
 
-  /// Drop tools and parameters the host can't honour from a `tools/list` result.
+  /// Drops tools and parameters the host can't honour.
   public static func filter(tools: [JSON], supported: Set<String>) -> [JSON] {
     tools.compactMap { tool in
       let name = tool["name"]?.string

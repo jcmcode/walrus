@@ -1,10 +1,8 @@
 import SwiftUI
 
-/// Short answers to "how do I…", by topic. The words are in `DocsContent.swift`; the window's
-/// search finds them along with the settings.
 struct DocsSettings: View {
   @Environment(SettingsNavigator.self) private var navigator: SettingsNavigator?
-  /// Topics showing their entries. All start closed, so the page opens as a table of contents.
+  /// Starts closed so the page opens as a table of contents.
   @State var expanded: Set<String> = []
 
   var body: some View {

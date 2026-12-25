@@ -1,12 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// Full-width 24pt bar at the bottom of the window.
-///   left:  project · branch ↑↓ · changes   (or the last git action result)
-///   mid:   agent connection status
-///   right: what is waiting or running, the terminal panel's switch, a View menu (notifications, text size, default
-///          agent, density, accent) and the Settings gear.
-/// The View menu writes straight to `model.config` and save, like the Settings window.
 struct StatusBar: View {
   @Environment(AppModel.self) private var model
   @State private var confirmHostRestart = false
@@ -70,7 +64,6 @@ struct StatusBar: View {
     .themedSurface(.bar)
   }
 
-  /// Active project name in its accent.
   private func projectItem(_ p: Project) -> some View {
     HStack(spacing: 5) {
       Circle().fill(Theme.projectColor(p)).frame(width: 6, height: 6)

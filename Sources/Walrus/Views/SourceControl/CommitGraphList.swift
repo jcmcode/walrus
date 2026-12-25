@@ -1,8 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// The commit rows with their lanes drawn over them. Every row is the same height, so the
-/// stack can be lazy and the drawing lines up without measuring anything.
+/// Fixed-height commit rows overlaid with lane edges (safe for `LazyVStack` and needs no row measurement).
 struct CommitGraphList: View {
   let snapshot: CommitGraphSnapshot
   let open: () -> Void
@@ -11,7 +10,7 @@ struct CommitGraphList: View {
   static let rowHeight: CGFloat = 24
   private static let leftPadding: CGFloat = 11
   private static let rightPadding: CGFloat = 10
-  /// Many lanes are squeezed together, so the subjects keep most of a narrow side bar.
+  /// Caps total lane spread so commit subjects stay readable in a narrow sidebar.
   private static let widestSpread: CGFloat = 60
 
   var body: some View {

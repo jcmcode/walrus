@@ -13,8 +13,7 @@ public struct ProjectCommand: Hashable, Identifiable, Sendable {
   }
 }
 
-/// What the user keeps for a project's terminal: the commands they saved and the last ones they
-/// ran from a menu. Only ever written by the user's own choices, never read from the repository.
+/// Saved and recent commands come only from user choices, never repository files.
 public struct TerminalCommands: Codable, Hashable, Sendable {
   public struct Saved: Codable, Hashable, Identifiable, Sendable {
     public var id: UUID
@@ -61,18 +60,15 @@ public struct TerminalCommands: Codable, Hashable, Sendable {
   }
 }
 
-/// Finds what a checkout can run by reading its files. Nothing is executed, and reads are
-/// bounded: the files belong to whoever wrote the repository.
-///
-/// So do the names in them. A name becomes one quoted word of the command, and one that could
-/// hide what will run (control or invisible characters, an option in disguise) is left out.
+/// Bound reads and execute nothing during discovery. Quote untrusted names as single words and
+/// reject options, controls and invisible characters.
 public enum ProjectCommands {
   static let maximumBytes = 512 * 1024
   static let maximumName = 80
   static let maximumCommands = 60
 
-  /// `text` as one line a terminal can be given, or nil: a line break would run what comes
-  /// before it, and an escape or a direction mark could make it look like something else.
+  /// Reject line breaks that could execute a prefix and escapes or direction marks that disguise
+  /// commands.
   public static func singleLine(_ text: String) -> String? {
     let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !line.isEmpty, line.utf8.count <= 4_000, !line.unicodeScalars.contains(where: hides) else { return nil }
@@ -145,8 +141,7 @@ public enum ProjectCommands {
       return stat(path + "/" + name, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
     }
 
-    /// The first of `names` that is there, with its text; nil when it is too big to be written
-    /// by hand.
+    /// Skip oversized files when looking for hand-written commands.
     func text(_ names: String...) -> (name: String, text: String)? {
       guard let name = names.first(where: has), let file = FileHandle(forReadingAtPath: path + "/" + name) else { return nil }
       defer { try? file.close() }
@@ -263,8 +258,7 @@ public enum ProjectCommands {
     for name in makeTargets(file.text) { add(["make", name], name, file.name) }
   }
 
-  /// Targets that read as names. Files (`main.o`, `build/app`), patterns and variables are how
-  /// the work is done, not what someone asks for.
+  /// Exclude file targets, patterns and variables from runnable names.
   static func makeTargets(_ text: String) -> [String] {
     var targets: [String] = []
     for line in text.split(whereSeparator: \.isNewline) {

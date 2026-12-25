@@ -1,7 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// A project's new-worktree setup: files to copy from the main checkout and a command to run.
 struct WorktreeSetupSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -19,7 +18,6 @@ struct WorktreeSetupSheet: View {
     files.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
   }
 
-  /// Entries that can never be copied, named while the user can still fix them.
   private var refused: [String] { entries.filter { WorktreeSetup.refusal(for: $0) != nil } }
 
   var body: some View {
@@ -68,7 +66,7 @@ struct WorktreeSetupSheet: View {
         Spacer()
         Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
         Button("Save") {
-          // What the sheet has just said it won't copy isn't kept either.
+          // Strip refused entries before saving.
           let allowed = entries.filter { WorktreeSetup.refusal(for: $0) == nil }
           model.setWorktreeSetup(WorktreeSetup(copy: allowed, command: command), for: project)
           dismiss()

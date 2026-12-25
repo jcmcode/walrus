@@ -1,8 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// The proposed sessions as cards. Approving starts a task right away in its own
-/// worktree; after launch each card tracks its live thread.
+/// The proposed sessions as cards. After launch each card tracks its live thread.
 struct RambleBoard: View {
   @Environment(AppModel.self) private var model
   let ramble: Ramble
@@ -16,7 +15,6 @@ struct RambleBoard: View {
   private var proposed: [RambleTask] { visible.filter { $0.status == .proposed } }
   private var dismissed: [RambleTask] { ramble.tasks.filter { $0.status == .dismissed } }
 
-  /// "#n" labels follow board order.
   private func number(_ key: String) -> Int { (ramble.tasks.firstIndex { $0.key == key } ?? -1) + 1 }
 
   var body: some View {
@@ -33,8 +31,7 @@ struct RambleBoard: View {
         ScrollView {
           VStack(alignment: .leading, spacing: 14) {
             if let summary = ramble.summary, !summary.isEmpty { summaryCard(summary) }
-            // Eager: a board holds a handful of variable-height cards, the shape that kept
-            // lazy stacks re-laying themselves out (see TranscriptLayout).
+            // Eager: variable-height cards keep lazy stacks re-laying out (see TranscriptLayout).
             AdaptiveGrid(minimum: 310, maximum: 460, spacing: 12, fillsRows: true) {
               ForEach(visible) { task in
                 RambleTaskCard(
@@ -54,8 +51,8 @@ struct RambleBoard: View {
         .environment(model)
     }
     .task(id: !busy && !proposed.isEmpty) {
-      // Resizing cards measures both chip arrangements. Read the catalog once per plan,
-      // outside layout, so a slow session host can't stall a window resize.
+      // Resizing cards measures both chip arrangements. Read the catalog once per plan, outside
+      // layout, so a slow session host can't stall a window resize.
       guard !busy, !proposed.isEmpty else { return }
       offers = model.localAgentOffers
       if let host = model.sessionHost, let fetched = try? await host.fetchOffers(), !Task.isCancelled {
@@ -176,8 +173,8 @@ struct RambleTaskCard: View {
   let ramble: Ramble
   let task: RambleTask
   let number: Int
-  /// While the planner revises, proposals can't be edited, dismissed or approved: its reply
-  /// would overwrite the change, or revise a task that already started.
+  /// While the planner revises, proposals can't be edited, dismissed or approved: its reply would
+  /// overwrite the change, or revise a task that already started.
   var plannerBusy = false
   let offer: AgentOffer?
   let edit: () -> Void
@@ -254,7 +251,7 @@ struct RambleTaskCard: View {
     }
   }
 
-  /// Markdown headings/emphasis stripped so the preview reads as prose.
+  /// Strips Markdown headings/emphasis so the preview reads as prose.
   static func preview(_ prompt: String) -> String {
     prompt.split(separator: "\n", omittingEmptySubsequences: true)
       .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -268,7 +265,7 @@ struct RambleTaskCard: View {
       .joined(separator: " ")
   }
 
-  /// Numbered items under a "Steps" heading in the prompt (nil without one).
+  /// Numbered items under a "Steps" heading (nil without one).
   static func stepCount(_ prompt: String) -> Int? {
     var inSteps = false
     var n = 0
@@ -477,15 +474,13 @@ struct RambleTaskCard: View {
   }
 }
 
-/// Eager equivalent of `LazyVGrid(columns: [GridItem(.adaptive(minimum:maximum:), spacing:)],
-/// spacing:)`: as many columns as fit at `minimum`, each at most `maximum` wide, the grid
-/// centered, and each cell centered in its row like the lazy grid's.
+/// Eager equivalent of an adaptive `LazyVGrid`: as many columns as fit at `minimum`, each at most
+/// `maximum` wide, the grid centered, and each cell centered in its row.
 struct AdaptiveGrid: Layout {
   var minimum: CGFloat
   var maximum: CGFloat
   var spacing: CGFloat
-  /// Task cards share a leading edge with the summary and align their action rows.
-  /// The theme picker centers its previews at their natural heights.
+  /// On for task cards, whose action rows align; off for the theme picker's previews.
   var fillsRows = false
 
   private func columns(_ width: CGFloat, items: Int) -> (count: Int, width: CGFloat) {
@@ -505,8 +500,7 @@ struct AdaptiveGrid: Layout {
   }
 
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    // Unspecified or unbounded (an ideal-size query): ask for two columns' worth, the
-    // way the lazy grid sizes itself.
+    // Unspecified or unbounded: ask for two columns' worth, as the lazy grid does.
     let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? (minimum * 2 + spacing)
     let (count, column) = columns(width, items: subviews.count)
     let rows = rowHeights(subviews, count: count, width: column)

@@ -3,8 +3,7 @@ import Foundation
 import Observation
 import WalrusCore
 
-/// Deliver recursive edits, including atomic saves of scripts and references.
-/// Watch the library alone. Updating receipts beside it must not trigger a loop.
+/// Watches the library directory only; updating sibling receipts must not trigger a loop.
 final class SkillEvents {
   private var stream: FSEventStreamRef?
   private let change: () -> Void
@@ -36,8 +35,7 @@ final class SkillEvents {
 @MainActor @Observable final class ProjectSkills {
   let store: SkillStore?
   var rows = [UUID: [SkillRow]]()
-  /// From the last thing the user confirmed. No scan can answer for it, so only the next
-  /// change replaces it.
+  /// Error from the last user-confirmed change; only cleared by the next change, not by scans.
   private var changeError: String?
   private var scanError: String?
   var error: String? { changeError ?? scanError }
@@ -112,7 +110,7 @@ final class SkillEvents {
         guard let self else { return }
         self.scanning = false
         switch result {
-        // Rows read before a change would show the old choice again until the next scan.
+        // Discard stale scan results that raced with a user change.
         case .success(let rows): if !self.outdated { self.rows = rows; self.scanError = nil }
         case .failure(let error): self.scanError = error.localizedDescription
         }
@@ -145,8 +143,8 @@ final class SkillEvents {
     if !busy && pending { pending = false; refresh() }
   }
 
-  /// Quitting keeps what the user confirmed, but never waits for the checkouts to be scanned.
-  /// A Keep or Discard still waiting for its checkout is on record, and the next launch does it.
+  /// Flushes pending user-confirmed changes on quit (up to 3s) without waiting for scans;
+  /// unfinished choices resume on next launch.
   func finishChanges() {
     guard changing > 0 else { return }
     if !work.finishChanges(within: 3) { NSLog("walrus: quit before a skill change was saved") }

@@ -1,8 +1,6 @@
 import Foundation
 
-/// Where each box of a scope goes. Reading left to right follows use: what starts things is on
-/// the left, what everything rests on is on the right. The same code always lands in the same
-/// place, because nothing here is random or animated into position.
+/// Place callers left of dependencies with deterministic positions for unchanged code.
 package struct CodeMapLayout: Sendable {
   package struct Spot: Sendable, Equatable {
     package var column: Int
@@ -59,8 +57,7 @@ package struct CodeMapLayout: Sendable {
   /// Puts users before what they use. Where two use each other the stronger side decides.
   private static func layers(_ nodes: [Int], _ edges: [(from: Int, to: Int, weight: Double)], most limit: Int) -> [[Int]] {
     guard !nodes.isEmpty else { return [] }
-    // Take away what nothing uses from the front, what uses nothing from the back, and when only
-    // circles are left, what uses most compared with how much it is used.
+    // Peel sources from the front and sinks from the back. Break cycles by highest net outgoing use.
     var out: [Int: Double] = [:], into: [Int: Double] = [:]
     var next: [Int: [(Int, Double)]] = [:], previous: [Int: [(Int, Double)]] = [:]
     for e in edges {
@@ -103,8 +100,7 @@ package struct CodeMapLayout: Sendable {
     for n in order.reversed() where (previous[n] ?? []).isEmpty {
       if let nearest = (next[n] ?? []).filter({ position[$0.0]! > position[n]! }).map({ depth[$0.0]! }).min() { depth[n] = max(depth[n]!, nearest - 1) }
     }
-    // A long chain would make a strip nobody can take in, so neighboring depths share columns,
-    // of about the same length: one crowded column has to be folded, and then reads backwards.
+    // Balance adjacent depths across columns so long chains fit without folding backwards.
     let deepest = depth.values.max() ?? 0
     let most = min(limit, max(3, Int(Double(nodes.count).squareRoot().rounded(.up)) + 1))
     var byDepth = [[Int]](repeating: [], count: deepest + 1)
@@ -155,8 +151,7 @@ package struct CodeMapLayout: Sendable {
   }
 }
 
-/// How wide the boxes and the gaps between them are drawn, and how far out the map is zoomed to
-/// fit. With little room the columns give way before the text does.
+/// Narrow columns before shrinking text.
 package struct CodeMapWidths: Sendable, Equatable {
   package var box: Double
   package var gap: Double
@@ -175,8 +170,7 @@ package struct CodeMapWidths: Sendable, Equatable {
   package init(columns: Int, viewport: Double) {
     let n = Double(max(1, columns)), room = viewport - 2
     func total(_ w: (box: Double, gap: Double, margin: Double)) -> Double { n * w.box + (n - 1) * w.gap + 2 * w.margin }
-    // From 1080 points on nothing is squeezed, and at 680 as much as is needed. Between, in
-    // proportion, so nothing jumps while the window is resized.
+    // Interpolate compression from full at 680 points to none at 1080 to avoid resize jumps.
     let least = min(1, max(0, (viewport - 680) / 400))
     let fits = (room - total(Self.narrow)) / (total(Self.wide) - total(Self.narrow))
     let s = min(1, max(least, fits))

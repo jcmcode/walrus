@@ -10,8 +10,7 @@ public enum SessionEffect: Hashable, Sendable {
   case title(String)
 }
 
-/// Turns `session/update` notifications into transcript mutations. A value
-/// type: feed updates with `apply`, read `items`.
+/// Turns `session/update` notifications into transcript mutations.
 public struct TranscriptReducer: Sendable {
   private var storage: [ChatItem]
   private var toolIndices: [String: Int] = [:]
@@ -20,22 +19,21 @@ public struct TranscriptReducer: Sendable {
   public var items: [ChatItem] {
     get { storage }
     set {
-      // Wholesale replacement: re-derive the indices, keep merge/fold state.
+      // Re-derive the indices, keep merge/fold state.
       storage = newValue
       reindex()
     }
   }
-  /// messageId of the last streamed chunk (when the agent provides one), so two
-  /// distinct consecutive messages of the same kind don't get merged.
+  /// Last streamed chunk's messageId, when provided: distinct consecutive messages of the same kind
+  /// don't merge.
   private var lastMessageID: String?
-  /// Set by `breakMerge()` so the next chunk always opens a new item.
+  /// The next chunk opens a new item.
   private var mergeBroken = false
   /// Tool calls absorbed into another card (codex "Complete subagent").
   private var foldedToolIDs: Set<String> = []
-  /// Ids of user rows still waiting in their session's queue (`ThreadSession`). A follow-up
-  /// queued mid-turn is appended at once but hidden until it is sent, so streamed output
-  /// merges past such rows at the end instead of splitting the reply around them, and they
-  /// don't end the current plan.
+  /// Ids of user rows still waiting in their session's queue. They are appended at once but hidden
+  /// until sent, so streamed output merges past them instead of splitting the reply, and they don't
+  /// end the current plan.
   package var waitingIDs: Set<String> = []
 
   public init(items: [ChatItem] = []) {
@@ -58,20 +56,19 @@ public struct TranscriptReducer: Sendable {
     }
   }
 
-  /// Force the next chunk to start a new item (e.g. after a turn ends).
   public mutating func breakMerge() { mergeBroken = true }
 
   /// A prompt reached the agent: a plan it sends from now on is a new card.
   package mutating func endPlan() { planIndex = nil }
 
-  /// The row streamed text merges into: the last one, past any queued follow-ups after it.
+  /// The last row, past any queued follow-ups after it.
   private var mergeTarget: Int? {
     var i = storage.count - 1
     while i >= 0, storage[i].kind == .user, waitingIDs.contains(storage[i].id) { i -= 1 }
     return i >= 0 ? i : nil
   }
 
-  /// A streamed mirror edit retains the row's identity, kind and tool index.
+  /// Keeps the row's identity, kind and tool index.
   mutating func replacePresentationItem(_ item: ChatItem, at index: Int) {
     storage[index] = item
   }
@@ -87,14 +84,13 @@ public struct TranscriptReducer: Sendable {
     case tool = "tool_call", toolUpdate = "tool_call_update", plan
   }
 
-  /// What one content update did to `items`, so a batched flush can publish
-  /// just the changed rows.
+  /// What one content update did, so a batched flush can publish just the changed rows.
   package enum Edit: Equatable {
     case none
-    /// Exactly this index was edited in place, or appended (index == old count).
-    /// A subagent child event / codex fold reports the top-level card it changed.
+    /// Edited in place, or appended (index == old count). A child event / codex fold reports the
+    /// top-level card it changed.
     case row(Int)
-    /// Anything else (or not sure): the caller must re-sync all rows.
+    /// The caller must re-sync all rows.
     case unknown
   }
 
@@ -108,8 +104,7 @@ public struct TranscriptReducer: Sendable {
     case .tool, .toolUpdate: i = upsertTool(update, now)
     case .plan: i = plan(update, now)
     }
-    // Content updates only edit one row in place or append one; anything else
-    // (removal, multi-append) is reported as unknown so the UI rebuilds.
+    // Anything but one in-place edit or append (removal, multi-append) makes the UI rebuild.
     switch storage.count {
     case before: return i.map { $0 < before ? .row($0) : .unknown } ?? .none
     case before + 1: return i == before ? .row(before) : .unknown
@@ -148,8 +143,8 @@ public struct TranscriptReducer: Sendable {
   // MARK: Chunks
 
   private mutating func chunk(_ kind: ChatItem.Kind, _ u: JSON, _ now: Date) -> Int? {
-    // A prompt that carried an agent switch's handoff comes back with it in front; the
-    // transcript shows the user's own words only (and replays line up against them).
+    // A prompt that carried an agent switch's handoff comes back with it in front; show the user's
+    // own words only (replays line up against them).
     let raw = Self.text(of: u["content"])
     let text = kind == .user ? AgentHandoff.strip(raw) : raw
     let mid = u["messageId"]?.string
@@ -169,7 +164,6 @@ public struct TranscriptReducer: Sendable {
     return storage.count - 1
   }
 
-  /// Text for an ACP ContentBlock.
   public static func text(of block: JSON?) -> String {
     guard let b = block else { return "" }
     switch b["type"]?.string {
@@ -187,12 +181,12 @@ public struct TranscriptReducer: Sendable {
 
   // MARK: Tools
 
-  /// Returns the top-level index that changed (see `Edit`).
+  /// Returns the top-level index that changed.
   private mutating func upsertTool(_ u: JSON, _ now: Date) -> Int? {
     guard let id = u["toolCallId"]?.string else { return nil }
     lastMessageID = nil
-    // The index also tells us when a plain top-level call is new. Searching
-    // backward for every missing id makes replaying many calls quadratic.
+    // The index also says when a top-level call is new: searching backward for every missing id
+    // makes replaying many calls quadratic.
     let parent = u["_meta"]?["claudeCode"]?["parentToolUseId"]?.string
     let completesSubagent = u["rawInput"]?["activityKind"]?.string == "completed"
     guard !foldedToolIDs.contains(id) else { return nil }
@@ -205,14 +199,13 @@ public struct TranscriptReducer: Sendable {
       append(Self.newToolItem(id, update: u, now: now))
       return storage.count - 1
     }
-    // Subagent-aware: child events nest under their parent (see Subagents.swift).
     let before = storage.count
     let i = Self.upsertTool(u, into: &storage, folded: &foldedToolIDs, now: now)
     for j in before..<storage.count { index(storage[j], at: j) }
     return i
   }
 
-  /// Build a ToolInfo from a ToolCall object (e.g. inside request_permission).
+  /// For a ToolCall object inside request_permission.
   public static func tool(from j: JSON) -> ToolInfo? {
     j["toolCallId"]?.string.map { tool($0, from: j) }
   }
@@ -224,8 +217,7 @@ public struct TranscriptReducer: Sendable {
     return t
   }
 
-  /// Apply the fields present in a tool_call / tool_call_update. Absent fields
-  /// are left unchanged; present collections replace.
+  /// Absent fields are left unchanged; present collections replace.
   public static func merge(_ u: JSON, into t: inout ToolInfo) {
     if let s = u["title"]?.string, !s.isEmpty { t.title = s }
     if let s = u["kind"]?.string { t.kind = s }
@@ -292,7 +284,7 @@ public struct TranscriptReducer: Sendable {
         content: $0["content"]?.string ?? "", status: $0["status"]?.string ?? "pending",
         priority: $0["priority"]?.string)
     }
-    // Plans are sent whole: update this turn's plan in place.
+    // Plans are sent whole: update this turn's in place.
     lastMessageID = nil
     if let i = planIndex {
       storage[i].plan = entries
@@ -308,7 +300,7 @@ public struct TranscriptReducer: Sendable {
     (j?.array ?? []).compactMap { SessionOptions.choice($0, idKey: "name") }
   }
 
-  /// Claude's `_meta["_claude/rateLimit"]` → gauges (percent 0–100).
+  /// Claude's `_meta["_claude/rateLimit"]` (percent 0–100).
   public static func rateLimitGauges(_ j: JSON?) -> [UsageGauge] {
     guard let j else { return [] }
     func gauge(_ name: String, _ w: JSON) -> UsageGauge? {
@@ -331,9 +323,8 @@ public struct SessionOptions: Hashable, Sendable {
   public var currentMode: String?
   public var models: [SessionChoice] = []
   public var currentModel: String?
-  /// When set, the model is changed with `session/set_config_option` on this id
-  /// (claude only exposes it this way; for codex/agy it pairs with a separate
-  /// effort option). Otherwise `session/set_model`.
+  /// When set, the model is changed with `session/set_config_option` on this id (claude only offers
+  /// that; codex/agy pair it with an effort option). Otherwise `session/set_model`.
   public var modelConfigID: String?
   public var settings: [SessionSetting] = []
 
@@ -351,7 +342,7 @@ public struct SessionOptions: Hashable, Sendable {
     apply(configOptions: configOptions)
   }
 
-  /// Merge a (full) configOptions list.
+  /// `configOptions` is always the full list.
   public mutating func apply(configOptions: JSON?) {
     guard let opts = configOptions?.array else { return }
     var settings: [SessionSetting] = []
@@ -380,9 +371,8 @@ public struct SessionOptions: Hashable, Sendable {
     self.settings = settings
   }
 
-  /// Config options never shown as pickers. claude-agent-acp's `agent` picks a
-  /// main-thread persona from the user's installed subagents; it is rarely what
-  /// anyone wants mid-thread and just clutters the composer.
+  /// Never shown as pickers. claude-agent-acp's `agent` picks a main-thread persona from the user's
+  /// installed subagents, which only clutters the composer.
   static let hiddenSettingIDs: Set<String> = ["agent"]
 
   static func choice(_ j: JSON, idKey: String) -> SessionChoice? {

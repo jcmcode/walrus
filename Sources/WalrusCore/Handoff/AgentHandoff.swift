@@ -1,19 +1,19 @@
 import Foundation
 
-/// Where a thread changed agents mid-conversation, kept on the transcript row that shows it
-/// (`ChatItem.agentSwitch`). Additive: older builds ignore the field and show the row's text.
+/// Marks where a thread changed agents (`ChatItem.agentSwitch`). Older builds ignore the field and
+/// show the row's text.
 public struct AgentSwitchNote: Codable, Hashable, Sendable {
   public var from: String
   public var fromName: String
   public var to: String
   public var toName: String
-  /// Set once the handoff went out with a prompt: how many transcript rows it carried, of
-  /// how many there were. Nil while it waits for the next message.
+  /// How many transcript rows the handoff carried, of how many. Nil until it went out with a
+  /// prompt.
   public var sentRows: Int?
   public var totalRows: Int?
-  /// The thread had nothing to hand over when the first prompt went out.
+  /// There was nothing to hand over when the first prompt went out.
   public var empty: Bool?
-  /// Another switch came before any prompt went out, and took this one's place.
+  /// Another switch came before any prompt went out.
   public var superseded: Bool?
 
   public init(from: String, fromName: String, to: String, toName: String) {
@@ -24,12 +24,12 @@ public struct AgentSwitchNote: Codable, Hashable, Sendable {
   }
 }
 
-/// Mid-thread agent switching: the conversation stays in one thread, the new agent starts a
-/// fresh ACP session, and the first prompt it gets carries a text record of what came before.
+/// Mid-thread agent switching: the new agent starts a fresh ACP session, and its first prompt
+/// carries a text record of what came before.
 ///
-/// The record is built from the transcript Walrus shows, not from any agent's own state, so it
-/// travels between any two agents. The preamble tells the recipient what it is and what it
-/// leaves out, as `limitations` tells the user. Fitting reuses `HandoffBrief.pack`.
+/// The record is built from the transcript Walrus shows, not any agent's own state, so it travels
+/// between any two agents. The preamble tells the recipient what it leaves out, as `limitations`
+/// tells the user.
 public enum AgentHandoff {
   /// About 12k tokens: enough for a long session's gist, small next to any agent's window.
   public static let defaultBudget = 48 * 1024
@@ -37,17 +37,17 @@ public enum AgentHandoff {
   static let close = "</walrus-handoff>"
 
   public struct Context: Equatable, Sendable {
-    /// The whole block, sent as its own text content block ahead of the user's message.
+    /// Sent as its own text content block ahead of the user's message.
     public var text: String
-    /// Transcript rows carried, of `totalRows` worth carrying.
+    /// Of `totalRows` worth carrying.
     public var keptRows: Int
     public var totalRows: Int
-    /// Earlier messages that had attachments; only their names and paths travel.
+    /// Earlier messages with attachments; only names and paths travel.
     public var attachmentCount: Int
     public var trimmed: Bool { keptRows < totalRows }
   }
 
-  /// What the user is told before switching and on the row that marks it.
+  /// Shown before switching and on the row that marks it.
   public static let limitations = [
     "The new agent starts a fresh session. Your next message carries a text record of this chat, fitted to a size budget: the first request, your later messages and the newest activity come first, and long output is trimmed.",
     "Attachments and images aren’t re-sent. Only their names and paths are listed.",
@@ -55,8 +55,8 @@ public enum AgentHandoff {
     "Model, mode and effort start at the new agent’s defaults.",
   ]
 
-  /// Nil when there is nothing worth handing over (an empty or notice-only transcript).
-  /// `items` is what came before the switch; rows never sent to an agent are left out.
+  /// Nil when there is nothing worth handing over. `items` is what came before the switch; rows
+  /// never sent to an agent are left out.
   public static func context(
     items: [ChatItem], thread: ThreadInfo, from: String, to: String, budget: Int = defaultBudget
   ) -> Context? {
@@ -72,24 +72,22 @@ public enum AgentHandoff {
     return Context(text: text, keptRows: packed.kept, totalRows: packed.total, attachmentCount: attachments)
   }
 
-  /// A prompt as an agent replays it (`session/load`, or echoed live) has the handoff block
-  /// in front of what the user typed. The transcript shows only what the user typed, so the
-  /// block is dropped wherever it comes back. Rows inside it are defused, so the first close
-  /// tag is the block's own.
+  /// An agent replays a prompt (`session/load`, or echoed live) with the handoff block in front;
+  /// the transcript shows only what the user typed. Rows inside the block are defused, so the first
+  /// close tag is its own.
   public static func strip(_ text: String) -> String {
     guard text.hasPrefix(open), let end = text.range(of: close) else { return text }
     let rest = text[end.upperBound...]
     return String(rest.drop { $0 == "\n" || $0 == "\r" })
   }
 
-  /// The transcript row's text, for builds that don't draw `agentSwitch` (and for copy).
+  /// For builds that don't draw `agentSwitch` (and for copy).
   public static func noticeText(_ note: AgentSwitchNote) -> String {
     "Switched from \(note.fromName) to \(note.toName). \(note.toName) starts a new session; "
       + "your next message carries a text handoff of this chat. Attachments, tool state and "
       + "\(note.fromName)’s private reasoning aren’t transferred."
   }
 
-  /// One line on what the handoff carried, once it was sent.
   public static func deliverySummary(_ note: AgentSwitchNote) -> String {
     if note.superseded == true { return "Replaced by a later switch before any message was sent." }
     if note.empty == true { return "Nothing earlier to hand over: \(note.toName) started from your message." }
@@ -102,8 +100,7 @@ public enum AgentHandoff {
 
   // MARK: - Building
 
-  /// Notices of earlier switches read as one line where they happened, and prompts that
-  /// never reached an agent are left out (they are not part of the conversation).
+  /// Earlier switch notices become one line, and prompts that never reached an agent are left out.
   static func prepared(_ items: [ChatItem]) -> [ChatItem] {
     items.compactMap { item -> ChatItem? in
       if item.kind == .user, item.unsent == true || item.awaitingSend == true { return nil }

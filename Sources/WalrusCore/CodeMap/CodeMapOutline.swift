@@ -53,8 +53,7 @@ package struct CodeMapOutline: Sendable {
 
   package init() {}
 
-  /// `text` is asked for the source of each file that needs arranging. Reads files, so call it
-  /// off the main thread.
+  /// Run off the main thread because text reads source files.
   package init(_ map: CodeMap, text: (String) -> String?) {
     for f in map.files.indices where map.boxed(in: f).count > CodeMapScope.mostTogether {
       var builder = Builder(map: map, marks: text(map.files[f].path).map(Self.marks) ?? [])
@@ -109,8 +108,7 @@ package struct CodeMapOutline: Sendable {
     return find(whole)
   }
 
-  /// The boxes to show for a part. One that fits on a screen shows its functions, like a small
-  /// file; a bigger one its parts.
+  /// Show symbols when they fit, otherwise show subparts.
   func boxes(in part: Part, of file: Int) -> [Content] {
     if let boxes = crowds[file]?[part.path] { return boxes }
     guard part.symbols.count > CodeMapScope.mostTogether else { return part.symbols.map { .symbol($0) } }
@@ -208,8 +206,7 @@ package struct CodeMapOutline: Sendable {
       return adds.isEmpty ? s.name : "\(s.name): \(adds)"
     }
 
-    /// Too many functions with nothing to tell them apart: those that only one here uses go
-    /// in with it, and with them what only they use.
+    /// Group single-caller functions recursively with their caller.
     private func clustered(_ all: [Content], path: [String], _ unique: (String) -> String) -> [Content] {
       guard all.count > CodeMapScope.mostTogether else { return all }
       let alone = all.compactMap { if case .symbol(let n) = $0, map.symbols[n].kind == .function { n } else { nil } }
@@ -250,8 +247,7 @@ package struct CodeMapOutline: Sendable {
 }
 
 extension CodeMap {
-  /// What gets a box in a file. A property is part of its type's; there are too many, and they
-  /// connect to little.
+  /// Keep properties with their type to avoid many sparsely connected boxes.
   func boxed(in file: Int) -> [Int] {
     files[file].symbols.filter { n in
       switch symbols[n].kind {

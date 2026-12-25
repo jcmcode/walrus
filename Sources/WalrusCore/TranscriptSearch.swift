@@ -1,10 +1,6 @@
 import Foundation
 
-/// Find in transcript: searches the model, never the views.
-///
-/// Offscreen history is placeholders (`TranscriptLayout`), so a search that needed mounted
-/// rows would have to lay the whole conversation out. Matches come back as row ids and
-/// the view mounts only the page of the match it is showing.
+/// Search model rows by ID so only the selected match's page needs mounting.
 package enum TranscriptSearch {
   package struct Match: Equatable, Sendable {
     /// `ChatItem.id`, which is also the transcript row's id.
@@ -16,13 +12,11 @@ package enum TranscriptSearch {
     /// How far into the message the first occurrence starts, 0...1. A long reply is
     /// several screens tall; this is what lets the view aim near the occurrence.
     package let fraction: Double
-    /// Occurrences in this row.
     package let count: Int
   }
 
-  /// Case- and diacritic-insensitive. Searches prompts, replies, errors, plans and each
-  /// tool's title and output. Thoughts are skipped: they are collapsed and never exported.
-  /// `shouldStop` is polled between rows so a superseded search of a long transcript ends.
+  /// Ignore case and diacritics. Include prompts, replies, errors, plans and tool titles and output.
+  /// Skip collapsed thoughts and check cancellation between rows.
   package static func matches(
     items: [ChatItem], query: String, shouldStop: () -> Bool = { false }
   ) -> [Match] {

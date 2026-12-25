@@ -1,10 +1,9 @@
 import Foundation
 import WalrusCore
 
-/// Rambles: the user rambles, a hidden read-only planner session turns it into proposed
-/// agent tasks, and each approved task starts right away as an ordinary thread in its own
-/// worktree. Tasks never wait on each other (ordered work is one task with steps). Once
-/// every task has started, the ramble deletes itself; its sessions keep its title as a label.
+/// Rambles: a hidden read-only planner turns what the user rambled into proposed tasks, and each
+/// approved one starts as an ordinary thread in its own worktree. Tasks never wait on each other
+/// (ordered work is one task with steps). Once all have started the ramble deletes itself.
 extension AppModel {
   // MARK: - Queries
 
@@ -20,14 +19,12 @@ extension AppModel {
 
   var openRamble: Ramble? { ramble(openRambleID) }
 
-  /// The planner's session if it is already live. Cheap and safe for a view's `body`, unlike
-  /// `plannerSession(for:)`, which reads the planner's transcript from disk on first use.
+  /// Safe for a view's `body`: `plannerSession(for:)` reads the transcript from disk.
   func livePlannerSession(for ramble: Ramble) -> ThreadSession? {
     ramble.plannerThreadID.flatMap { existingSession($0) }
   }
 
-  /// Bring the planner's session up with its transcript read off the main thread
-  /// (`loadSession`); a view calls it from `.task` and then sees `livePlannerSession`.
+  /// Off the main thread; a view calls it from `.task` and then sees `livePlannerSession`.
   func loadPlannerSession(for ramble: Ramble) async {
     guard let id = ramble.plannerThreadID, existingSession(id) == nil,
       let thread = threadInfo(for: id) else { return }
@@ -39,18 +36,15 @@ extension AppModel {
     return existingSession(id) ?? session(for: t)
   }
 
-  /// Agents that can run tasks, with whatever models/efforts their sessions advertised.
-  /// The session host, when there is one, knows more (`fetchOffers`).
+  /// With the models/efforts their sessions advertised. The host knows more (`fetchOffers`).
   var localAgentOffers: [AgentOffer] {
     availableAgents.map { subagentCoordinator.offer(for: $0) }
   }
 
-  /// For pickers: the host's offers fetched in the background (`refreshStatusOffers`, which
-  /// the view calls on appear), else the local catalog. Never blocks on the session host.
+  /// The host's offers when fetched, else the local catalog. Never blocks on the session host.
   var cachedAgentOffers: [AgentOffer] { statusOffers ?? localAgentOffers }
 
-  /// The planner agent: the configured one when enabled, else the default agent, else
-  /// any installed one.
+  /// The configured planner agent when enabled, else the default agent, else any installed one.
   var plannerAgentSpec: AgentSpec? {
     let available = availableAgents
     return config.agents.first { $0.id == config.planner.agent && $0.enabled }
@@ -77,9 +71,7 @@ extension AppModel {
     return d
   }
 
-  /// Header picker: aim an untouched ramble at another project (see `Ramble.canRetarget`).
-  /// Retargets in place (same id, so an unsent draft survives). The ramble lives in its project's
-  /// workspace, so the view follows it there, keeping each layout to its own project's panes.
+  /// In place, so an unsent draft survives (see `Ramble.canRetarget`). The view follows it.
   func retargetRamble(_ id: UUID, to projectID: UUID) {
     guard var d = ramble(id), d.projectID != projectID, localProjects.contains(where: { $0.id == projectID }),
       d.retarget(to: projectID)
@@ -100,7 +92,7 @@ extension AppModel {
 
   func closeRamble() { openRambleID = nil }
 
-  /// Top-bar button: close the open ramble, else reopen this project's latest one, else start one.
+  /// Closes the open ramble, else reopens this project's latest one, else starts one.
   func toggleRamble() {
     if openRambleID != nil { return closeRamble() }
     guard let p = rambleTarget else { return }
@@ -111,8 +103,8 @@ extension AppModel {
     guard let i = rambles.firstIndex(where: { $0.id == id }) else { return }
     var d = rambles[i]
     change(&d)
-    // Compare before stamping the date: a fresh `updated` always differs, which made every
-    // no-op call rewrite `rambles` (re-rendering the board) and persist.
+    // Compare before stamping the date: a fresh `updated` always differs, so every no-op call would
+    // rewrite `rambles` (re-rendering the board) and persist.
     guard d != rambles[i] else { return }
     discardRambleReceipts(in: rambles[i], keeping: d)
     d.updated = Date()
@@ -135,8 +127,7 @@ extension AppModel {
     }
   }
 
-  /// Delete the ramble and its planner. Sessions it launched stay as normal threads
-  /// (they keep `rambleTitle`).
+  /// Sessions it launched stay as normal threads.
   func deleteRamble(_ id: UUID) {
     guard let d = ramble(id) else { return }
     if let pid = d.plannerThreadID, let t = threadInfo(for: pid) { deleteThread(t) }
@@ -157,8 +148,7 @@ extension AppModel {
 
   // MARK: - Planner
 
-  /// Send new ramble text to the planner (starting it on the first submission).
-  /// False when nothing was sent, so the composer keeps the text.
+  /// Starts the planner on the first submission. False: nothing sent, the composer keeps the text.
   @discardableResult
   func submitRamble(_ id: UUID, text raw: String) -> Bool {
     let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -184,8 +174,7 @@ extension AppModel {
         rambleNotices[id] = "Enable an agent in Settings to organize rambles."
         return false
       }
-      // Walrus's own folder, not the project: planner sessions stay out of the project's
-      // agent history and don't load its AGENTS.md. The brief says where the project is.
+      // Not the project's folder: planners stay out of its agent history and AGENTS.md.
       try? FileManager.default.createDirectory(at: Paths.rambleDir, withIntermediateDirectories: true)
       var t = ThreadInfo(
         projectID: project.id, agent: spec.id, title: "Planner: \(d.title)", cwd: Paths.rambleDir.path)
@@ -199,7 +188,7 @@ extension AppModel {
       d.plannerThreadID = t.id
       let session = session(for: t, cachedItems: [])
       updateRamble(id) { $0 = d }
-      // Everything rambled so far, so a restarted planner starts with the full picture.
+      // Everything so far, so a restarted planner starts with the full picture.
       let all = d.entries.map(\.text).joined(separator: "\n\n")
       let host = sessionHost
       let localAgents = localAgentOffers
@@ -208,7 +197,6 @@ extension AppModel {
       let plannerID = t.id
       ramblePreparing.insert(id)
       Task {
-        // Asked in the background, without blocking the submit.
         let agents = (try? await host?.fetchOffers()) ?? localAgents
         let brief = await Task.detached(priority: .userInitiated) {
           let files = FileIndex.list(cwd: path, limit: 20000)
@@ -230,8 +218,7 @@ extension AppModel {
     return true
   }
 
-  /// Stop button: cancel the planner's turn, or abandon a planner still being prepared
-  /// (the next submission starts a fresh one with every entry).
+  /// Cancels the turn, or abandons a planner in preparation (the next submission starts afresh).
   func stopPlanner(_ id: UUID) {
     if ramblePreparing.remove(id) != nil {
       resetPlanner(id)
@@ -241,8 +228,7 @@ extension AppModel {
     updateRamble(id) { $0.pendingRevision = false }
   }
 
-  /// Forget the planner session (e.g. to switch it to another agent). The next submission
-  /// starts a fresh planner with every entry so far.
+  /// The next submission starts a fresh planner with every entry so far.
   func resetPlanner(_ id: UUID) {
     guard let d = ramble(id), let pid = d.plannerThreadID else { return }
     if let t = threadInfo(for: pid) { deleteThread(t) }
@@ -263,7 +249,7 @@ extension AppModel {
     }
   }
 
-  /// Fold the planner's latest reply into the board.
+  /// Folds the planner's latest reply into the board.
   private func applyPlannerReply(_ id: UUID, stopReason: String?, reply: String?) {
     guard let d = ramble(id), let s = plannerSession(for: d) else { return }
     guard stopReason != "cancelled" else {
@@ -290,8 +276,7 @@ extension AppModel {
     reconcileRamble(id)  // a revision that drops the last proposal finishes the ramble
   }
 
-  /// A ramble is a means to an end: once every task it kept has started (and the planner
-  /// isn't mid-revision), delete it and show one of its sessions.
+  /// Once every kept task has started: deletes the ramble and shows one of its sessions.
   func finishRambleIfDone(_ id: UUID) {
     guard let d = ramble(id), RambleScheduler.isFinished(d), !ramblePreparing.contains(id) else { return }
     if let pid = d.plannerThreadID, let s = existingSession(pid), s.isBusy || !s.queued.isEmpty { return }
@@ -321,7 +306,6 @@ extension AppModel {
     updateTask(key, in: id) { if $0.status == .dismissed { $0.status = .proposed } }
   }
 
-  /// Start a proposed task now, in its own worktree.
   func approveTask(_ key: String, in id: UUID) {
     guard let d = ramble(id), let task = d.task(key), task.status == .proposed, let project = project(d.projectID)
     else { return }
@@ -378,7 +362,7 @@ extension AppModel {
         if case .success(let wt) = created { await discardCheckout(wt) }
         return
       }
-      // Disabled while git ran: don't start it on an inert agent; hand the card back.
+      // Disabled while git ran: hand the card back rather than start on an inert agent.
       if case .success(let wt) = created, config.agent(task.agent)?.enabled != true {
         await discardCheckout(wt)
         return handBack("\(agentName(task.agent)) was disabled. Pick another agent.", keepingBranch: false)
@@ -393,8 +377,8 @@ extension AppModel {
         t.rambleID = id
         t.rambleTaskKey = key
         t.rambleTitle = self.ramble(id)?.title
-        // Consume the claim before releasing the launch ID. Setup carries this identity
-        // through the copy and command, even if the checkout moves after the claim.
+        // Consume the claim before releasing the launch ID. Setup carries this identity through the
+        // copy and command, even if the checkout moves after the claim.
         let folder = FreshWorktrees.claimedFolder(wt.freshToken, at: wt.path)
         threads.append(t)
         updateTask(key, in: id) {
@@ -412,8 +396,7 @@ extension AppModel {
     }
   }
 
-  /// Note sessions that took their first prompt, then delete the ramble if it's done.
-  /// Run after board transitions and on each activity tick.
+  /// Then deletes the ramble if it's done. Run after board transitions and on activity ticks.
   func reconcileRamble(_ id: UUID) {
     if let d = ramble(id) {
       let sent = d.tasks.filter { t in
@@ -432,8 +415,7 @@ extension AppModel {
     finishRambleIfDone(id)
   }
 
-  /// Send a started task's first prompt again (it never went out: the app quit or the
-  /// agent failed to start).
+  /// For a first prompt that never went out (the app quit or the agent failed to start).
   func resendTaskPrompt(_ key: String, in id: UUID) {
     guard let t = ramble(id)?.task(key), t.status == .started, !t.dispatched,
       let tid = t.threadID, let info = threadInfo(for: tid)
@@ -443,7 +425,6 @@ extension AppModel {
     s.send(RambleScheduler.launchPlan(for: t).prompt)
   }
 
-  /// Status of a started task's thread, for the board.
   func taskThread(_ task: RambleTask) -> ThreadInfo? {
     task.threadID.flatMap { threadInfo(for: $0) }
   }

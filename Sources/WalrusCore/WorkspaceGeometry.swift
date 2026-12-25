@@ -1,8 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// Frames are calculated from the split tree, but rendered as siblings keyed by
-/// thread ID. Moving a pane therefore preserves its composer and terminal surface.
+/// Render sibling panes by thread ID so moves preserve composers and terminal surfaces.
 public struct WorkspaceGeometry {
   public struct Pane: Identifiable {
     public let id: UUID
@@ -28,8 +27,7 @@ public struct WorkspaceGeometry {
   public let size: CGSize
   /// Gap between panes; the divider's hit area extends a few points past it.
   public static let dividerWidth: CGFloat = 5
-  /// Smallest usable pane: a compact header, a few transcript lines and the composer.
-  /// Sized so four columns or four rows fit a typical 1440pt-wide window.
+  /// Allow four rows or columns at 1440 pt while retaining header, messages and composer.
   public static let minimumPane = CGSize(width: 300, height: 200)
 
   public init(root: WorkspaceNode, viewport: CGSize, minimum: (UUID) -> CGSize) {

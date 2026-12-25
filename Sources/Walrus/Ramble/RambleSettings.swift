@@ -1,8 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// Settings › Ramble: which agent, model and effort the planner runs on.
-/// A cheap, fast model is the default: the planner only reads and writes prompts.
+/// Settings › Ramble. A cheap, fast model by default: the planner only reads and writes prompts.
 struct RambleSettings: View {
   @Environment(AppModel.self) private var model
 
@@ -16,7 +15,7 @@ struct RambleSettings: View {
       SettingsSection(
         "Planner", note: "Changes apply to new rambles. To switch an open one, use Restart Planner in it."
       ) {
-        // Cleared here rather than in `onChange`, which would also wipe what Reset just set.
+        // Not in `onChange`, which would also wipe what Reset just set.
         Picker(
           selection: Binding(
             get: { model.config.planner.agent },

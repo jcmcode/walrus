@@ -19,8 +19,7 @@ public struct BrowserActivity: Identifiable, Equatable, Sendable {
   }
 }
 
-/// The agent's latest actions in one browser. In memory only, and it ends with the page: it is
-/// for following along, not a record.
+/// Keep actions in memory only for the page's lifetime.
 public struct BrowserActivityLog: Equatable, Sendable {
   public static let limit = 50
   /// Oldest first.

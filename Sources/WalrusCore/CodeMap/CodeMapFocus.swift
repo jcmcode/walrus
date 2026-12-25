@@ -1,8 +1,6 @@
 import Foundation
 
-/// One function, type or constant with everything that touches it. Left and right mean what they
-/// do on the map. For a type that is its data flow: where values of it come from, and where
-/// they go.
+/// For types, left and right show where values come from and go.
 package struct CodeMapFocus: Sendable {
   package struct Entry: Sendable, Identifiable {
     /// The link, unique within a group.

@@ -1,6 +1,6 @@
 import Foundation
 
-/// A disposable ACP session writes one brief. It has no history, bridge, or store callbacks.
+/// A disposable ACP session that writes one brief, with no history, bridge, or store callbacks.
 @MainActor
 package enum HandoffSummary {
   package struct Failure: LocalizedError {
@@ -44,8 +44,8 @@ package enum HandoffSummary {
       session.onTurnEnd = nil
       session.onError = nil
       session.onNeedsInput = nil
-      // Quit may follow a completion immediately. Reap the helper while the GUI
-      // can still escalate a SIGTERM ignored by the adapter.
+      // Quit may follow immediately: reap the helper while the GUI can still escalate a SIGTERM the
+      // adapter ignored.
       session.terminateNow(grace: 0.1)
     }
     session.send(prompt)

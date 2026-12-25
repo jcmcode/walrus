@@ -1,9 +1,7 @@
 import Foundation
 
-/// Which of a project's threads are unified chats. A unified chat can run on any agent (the
-/// model menu switches it in place) and shows Walrus as its identity; every other thread is an
-/// agent session, as before. The choice belongs to the thread, so both kinds live side by side,
-/// and `WalrusConfig.unifiedByDefault` only decides which kind New Thread makes.
+/// Store chat kind per thread so changing unifiedByDefault affects only new threads. Unified chats
+/// keep Walrus identity across agent switches.
 extension Project {
   public func isUnified(_ id: UUID) -> Bool { unifiedThreads?.contains(id) == true }
 

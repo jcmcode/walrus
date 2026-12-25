@@ -34,7 +34,6 @@ struct DevicePlacement: Equatable {
     baselineSHA = thread.worktreeBaselineSHA
   }
 
-  /// The worktree in `copy` that was made for the thread, if one was.
   func worktree(in copy: RemoteCopy) -> RemoteGit.Worktree? {
     guard let path, let branch, let baseSHA, let baselineSHA else { return nil }
     return RemoteGit.Worktree(copy: copy, path: path, branch: branch, baseSHA: baseSHA, baselineSHA: baselineSHA)
@@ -49,9 +48,8 @@ struct DevicePlacement: Equatable {
   }
 }
 
-/// One project on two machines. Its checkout here and its copies on devices never share a
-/// working folder: each chat there gets a worktree and branch of its own, cut from a commit
-/// sent from this Mac, and its commits are fetched back when the user asks.
+/// One project on two machines. Checkouts never share a working folder: each device chat gets its
+/// own worktree and branch, cut from a commit sent from here and fetched back when the user asks.
 extension AppModel {
   /// The copies new chats of `project` can run in. None while the feature is off.
   func copies(of project: Project) -> [DeviceCopy] {
@@ -62,13 +60,11 @@ extension AppModel {
     }
   }
 
-  /// Whether "Copies on Devices…" makes sense for `project`.
   func offersCopies(of project: Project) -> Bool { config.remoteDevicesEnabled && !project.isRemote }
 
   // MARK: - Managing copies
 
-  /// Links the project to its repository on a device, setting it up there first when `folder`
-  /// is empty or missing. Returns why it couldn't, or nil.
+  /// Sets the repository up first when `folder` is empty or missing. Returns why not, or nil.
   func addCopy(of project: Project, on device: RemoteDevice, folder: String) async -> RemoteError? {
     let path = project.path
     let result = await Task.detached(priority: .userInitiated) {
@@ -81,9 +77,8 @@ extension AppModel {
       if current.copies?.contains(where: { $0.location == copy.location }) == true {
         return RemoteError(message: "That folder is already a copy of \(current.name).")
       }
-      // Chats of a copy that was unlinked name it by its anchor. The same folder gets the
-      // same one again, so they come back: archived ones and subagents too, which the
-      // sidebar's list leaves out.
+      // Chats of an unlinked copy name it by its anchor. The same folder gets the same anchor
+      // again, so they all come back, including archived ones and subagents.
       if let old = Set(threads.filter { $0.projectID == current.id }.map(\.cwd)).first(where: { copyNote($0) == copy.location }),
         let id = UUID(uuidString: (old as NSString).lastPathComponent) {
         copy.id = id
@@ -103,8 +98,7 @@ extension AppModel {
     return try? JSONDecoder().decode(RemoteLocation.self, from: data)
   }
 
-  /// Forgets the link. Nothing on the device changes, and linking the folder again brings its
-  /// chats back.
+  /// Nothing on the device changes, and linking the folder again restores its chats.
   func removeCopy(_ copy: RemoteCopy, from project: Project) {
     editSidebar(in: project.id) { $0.setCopies(($0.copies ?? []).filter { $0.id != copy.id }) }
   }
@@ -116,15 +110,14 @@ extension AppModel {
 
   // MARK: - Starting there
 
-  /// Branches a new device chat of `project` can't use: this repository's, and those of its
-  /// other device chats. Two devices would otherwise both make the same name from the same
-  /// message, and only one of them could be brought back here.
+  /// Branches a new device chat can't use: two devices could otherwise pick the same name, and only
+  /// one could be brought back here.
   func deviceBranches(of project: Project) -> [String] {
     threads.filter { $0.projectID == project.id && $0.isRemote }.compactMap(\.branch)
   }
 
-  /// A worktree on the device for a new thread, on `branch` (settled against this Mac's
-  /// branches by the caller; `spare` is tried once if the device already has that one).
+  /// A worktree on the device for a new thread, on `branch` (settled against this Mac's branches by
+  /// the caller; `spare` is tried once if the device already has it).
   func placeOnDevice(_ target: DeviceCopy, project: Project, branch: String, spare: String, includingEdits: Bool)
     async -> Result<DevicePlacement, RemoteError> {
     let repo = project.path, support = stateDir, skills = projectSkills.store
@@ -170,9 +163,8 @@ extension AppModel {
     config.remoteDevicesEnabled && !thread.isSubagent && deviceWorktree(of: thread) != nil && !bringingBranch.contains(thread.id)
   }
 
-  /// Whether anything but `leaving` works in `wt`: a project open on it (its own, or one that has
-  /// it as a copy), or a thread, archived ones and subagents included. By device and path, since
-  /// the same folder has another anchor in each project.
+  /// Whether any open project or thread (archived ones and subagents included) but `leaving` works
+  /// in `wt`. By device and path, since the same folder has another anchor in each project.
   private func isUsed(_ wt: RemoteGit.Worktree, on device: RemoteDevice, besides leaving: Set<UUID>) -> Bool {
     func inside(_ place: RemoteLocation?, _ path: String?) -> Bool {
       // Two entries in Settings can be one machine.
@@ -187,7 +179,7 @@ extension AppModel {
 
   typealias DeviceWorktree = (thread: ThreadInfo, worktree: RemoteGit.Worktree, device: RemoteDevice)
 
-  /// Device worktrees that go with `leaving`: only ones nothing that stays still works in.
+  /// Device worktrees that go with `leaving`: only those nothing that stays still works in.
   func deviceWorktrees(leavingWith leaving: [ThreadInfo]) -> [DeviceWorktree] {
     let ids = Set(leaving.map(\.id))
     var seen: Set<String> = []
@@ -211,10 +203,10 @@ extension AppModel {
     return " It also removes \(what) on \(names). Branches are kept there, and uncommitted work is saved to a walrus-wt-delete branch."
   }
 
-  /// The device itself makes sure that the `deleted` threads' agents are gone. The branch stays
-  /// there, and so do uncommitted edits, on a branch of their own. The threads are gone by now,
-  /// so the notification is the only word of anything left behind. With Remote Devices off
-  /// nothing may connect: the worktrees stay, said once for the whole batch.
+  /// The device makes sure the `deleted` threads' agents are gone. The branch stays there, and
+  /// uncommitted edits go on a branch of their own. The threads are gone, so the notification is
+  /// the only word of anything left behind. With Remote Devices off nothing may connect: worktrees
+  /// stay.
   func removeDeviceWorktrees(_ targets: [DeviceWorktree], of deleted: [UUID] = [], after stopped: [Task<Void, Never>]) {
     guard !targets.isEmpty else { return }
     guard config.remoteDevicesEnabled else { return noteLeft(targets) }
@@ -222,7 +214,7 @@ extension AppModel {
     Task {
       for task in stopped { await task.value }
       for (n, (thread, wt, device)) in targets.enumerated() {
-        // The agents took a while to stop, and each removal takes a while too.
+        // Stopping the agents and each removal take a while: check again.
         guard config.remoteDevicesEnabled else { return noteLeft(Array(targets[n...])) }
         guard config.devices.contains(where: { $0.id == device.id && $0.destination == device.destination && $0.port == device.port }),
           !isUsed(wt, on: device, besides: [])
@@ -256,8 +248,7 @@ extension AppModel {
 
   // MARK: - Turns that kept going
 
-  /// Turns the agent went on with while Walrus was closed. Connecting shows one that is still
-  /// running, and finishes (and notifies about) one that has ended.
+  /// Device turns that went on while Walrus was closed: connecting shows, or finishes, each one.
   func reconnectDeviceTurns() {
     guard !Snapshots.isIsolatedRun, !DemoData.isEnabled else { return }
     for thread in threads where thread.remoteTurn == true && !thread.archived && !thread.isHidden

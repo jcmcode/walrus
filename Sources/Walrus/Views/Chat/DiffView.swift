@@ -15,7 +15,7 @@ enum LineDiff {
     let old: String?
     let new: String
 
-    /// Bound both the string work and the LCS matrix for a cold, visible history row.
+    /// Bounds the string work and the LCS matrix for a cold, visible history row.
     var isCompact: Bool {
       [old ?? "", new].allSatisfy { text in
         text.utf8.count <= 4096
@@ -31,7 +31,6 @@ enum LineDiff {
     var dels = 0
   }
 
-  /// Unified-style diff with three lines around changes.
   @concurrent static func compute(_ source: Source) async throws -> Result {
     try render(source)
   }
@@ -41,7 +40,6 @@ enum LineDiff {
     try Task.checkCancellation()
     let a = source.old.map { $0.isEmpty ? [] : $0.components(separatedBy: "\n") } ?? []
     let b = source.new.isEmpty ? [] : source.new.components(separatedBy: "\n")
-    // trim common prefix/suffix
     var p = 0
     while p < a.count, p < b.count, a[p] == b[p] { p += 1 }
     var s = 0
@@ -49,7 +47,7 @@ enum LineDiff {
     let ma = Array(a[p..<(a.count - s)])
     let mb = Array(b[p..<(b.count - s)])
 
-    // Keep one extra line for the gap marker on each side of the visible context.
+    // One extra line for the gap marker on each side of the visible context.
     let start = max(0, p - context - 1)
     var ops: [(EditDiffLine.Kind, String)] = a[start..<p].map { (.context, $0) }
     ops += try middle(ma, mb)
@@ -139,8 +137,8 @@ struct DiffView: View {
     init(_ result: LineDiff.Result) { self.result = result }
   }
 
-  /// Remounting a history row should restore its final height on the first pass. Tool ids
-  /// can repeat across threads or edits, so verify the source before reusing a result.
+  /// A remounted history row should have its final height on the first pass. Tool ids can repeat
+  /// across threads or edits, so verify the source before reusing a result.
   private static let cache: NSCache<NSString, Cached> = {
     let cache = NSCache<NSString, Cached>()
     cache.countLimit = 120
@@ -179,8 +177,8 @@ struct DiffView: View {
       Hairline()
 
       let rowCount = lines.count
-      // Large history diffs reserve their scroll viewport on the very first pass, even
-      // after cache eviction. Finishing a background diff cannot move the lazy boundary.
+      // Large history diffs reserve their scroll viewport on the first pass, even after cache
+      // eviction, so finishing a background diff cannot move the lazy boundary.
       let contentHeight = (history && !compactHistory) || rowCount >= 18
         ? maxHeight : max(CGFloat(rowCount) * 19 + 8, 28)
       GeometryReader { geo in
@@ -213,8 +211,7 @@ struct DiffView: View {
     }
   }
 
-  /// The file name and counts. Its own view so hovering the name redraws only this bar,
-  /// not the diff below, whose text `block` builds afresh on every pass.
+  /// Its own view so hovering the name doesn't rebuild the diff text below.
   private struct DiffHeader: View {
     let path: String
     let cwd: String?
@@ -255,18 +252,15 @@ struct DiffView: View {
     }
   }
 
-  /// Diffs up to this many lines render as one block (see `block`); longer ones keep a
-  /// lazy stack of per-line rows so a huge Write doesn't lay out every line at once.
+  /// Diffs up to this many lines render as one block (see `block`); longer ones keep a lazy stack
+  /// of per-line rows so a huge Write doesn't lay out every line at once.
   static let blockLimit = 200
 
   /// Extra space between lines, matching the per-line rows' 1.5pt top and bottom padding.
   private static let lineGap: CGFloat = 3
 
-  /// The whole diff as two multi-line `Text`s (gutter and code) over a canvas of line
-  /// backgrounds. Edit cards are the costliest rows to mount when switching threads: as
-  /// one selectable `Text` per line, a 20-line edit built about 200 views and ~20
-  /// separate text selections. The code is now one selection, so several lines can be
-  /// copied at once, and still without the line numbers.
+  /// The whole diff as two multi-line `Text`s (gutter and code) over a canvas of line backgrounds.
+  /// One selectable `Text` per line built about 200 views for a 20-line edit.
   private func block(_ diff: LineDiff.Result?, _ lines: [EditDiffLine], minWidth: CGFloat) -> some View {
     let text = blockText(diff, lines)
     let kinds = lines.map(\.kind)
@@ -300,9 +294,8 @@ struct DiffView: View {
     }
   }
 
-  /// The two attributed strings of `block`. Building them walks every line, so they are kept
-  /// beside the diff result and rebuilt only for another source or another theme (their
-  /// colors are resolved when built).
+  /// The two attributed strings of `block`. Building them walks every line, so they are kept beside
+  /// the diff result and rebuilt only for another source or theme (colors are resolved when built).
   private final class BlockText {
     let source: LineDiff.Source?
     let themeKey: String
@@ -348,10 +341,9 @@ struct DiffView: View {
   /// Characters text layout treats as line breaks even inside one diff line.
   private static let lineBreaks: Set<Unicode.Scalar> = ["\n", "\r", "\u{0B}", "\u{0C}", "\u{85}", "\u{2028}", "\u{2029}"]
 
-  /// One diff line as exactly one visual line. `block` lays every line out in one `Text`
-  /// and sizes the gutter and stripes as `height / lineCount`, so a CR (from a CRLF file
-  /// or a bare one) or a Unicode separator would otherwise push every later line out of
-  /// step with its numbers and background. A trailing CR is dropped; others show as a symbol.
+  /// One diff line as exactly one visual line. `block` sizes the gutter and stripes as `height /
+  /// lineCount`, so a CR or a Unicode separator would push every later line out of step with its
+  /// number and background. A trailing CR is dropped; others show as a symbol.
   static func singleLine(_ text: String) -> String {
     var scalars = Substring(text).unicodeScalars
     if scalars.last == "\r" { scalars.removeLast() }
@@ -392,9 +384,7 @@ struct DiffView: View {
     }
   }
 
-  /// Both line numbers and the +/− sign as one monospaced `Text`. Edit cards are the
-  /// costliest rows to mount when switching threads, and three separately framed
-  /// columns per line tripled the views each card built.
+  /// One monospaced `Text`: separate columns tripled the views each edit card built.
   private static func gutter(_ l: EditDiffLine, digits: Int, end: String = "") -> AttributedString {
     var numbers = AttributedString(number(l.oldNo, digits: digits) + number(l.newNo, digits: digits))
     numbers.foregroundColor = Theme.textFaint
@@ -403,7 +393,7 @@ struct DiffView: View {
     return numbers + sign
   }
 
-  /// A line number right-aligned in `digits` columns (blank for none), with a trailing space.
+  /// Right-aligned in `digits` columns (blank for none), with a trailing space.
   private static func number(_ n: Int?, digits: Int) -> String {
     let s = n.map(String.init) ?? ""
     return String(repeating: " ", count: max(0, digits - s.count)) + s + " "

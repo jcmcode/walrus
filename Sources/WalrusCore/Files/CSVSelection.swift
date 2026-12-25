@@ -1,7 +1,7 @@
 import Foundation
 
-/// Coordinates refer to the original records, including the first one, so an agent and
-/// the grid can refer to the same cells even when the file has no header.
+/// Coordinates refer to the original records, including the first one, so an agent and the grid
+/// mean the same cells even without a header.
 package struct CSVSelection: Hashable, Sendable {
   package let rowRange: ClosedRange<Int>
   package let columnRange: ClosedRange<Int>
@@ -41,9 +41,8 @@ extension CSVTable {
       && selection.columnRange.lowerBound >= 0 && selection.columnRange.upperBound < columnCount
   }
 
-  /// Tab-separated clipboard data keeps quoted newlines and tabs in their original cell.
-  /// A short record stays short. An explicitly empty field is quoted to distinguish it
-  /// from a record with no fields inside the selection.
+  /// Tab-separated; quoted newlines and tabs stay in their cell. A short record stays short, and an
+  /// explicitly empty field is quoted to tell it from a missing one.
   package func copyText(for selection: CSVSelection) -> String {
     guard contains(selection) else { return "" }
     let columns = selection.columnRange.lowerBound..<(selection.columnRange.upperBound + 1)
@@ -61,8 +60,8 @@ extension CSVTable {
     }.joined(separator: "\n")
   }
 
-  /// The draft names the whole range, but quotes a bounded rectangle from its top left.
-  /// Each row has a cell address, since a CSV record can span several physical lines.
+  /// Names the whole range but quotes a bounded rectangle from its top left. Rows have a cell
+  /// address, since a CSV record can span several physical lines.
   package func prompt(
     for selection: CSVSelection, path: String, intent: CSVSelectionIntent, usingFirstRowAsLabels: Bool = false
   ) -> String {

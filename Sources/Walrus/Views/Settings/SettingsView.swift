@@ -1,11 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// Settings window (⌘,): named pages in a sidebar, with a search that finds a single setting
-/// or docs entry.
-/// It is drawn like the main window (one frame around a content sheet) in the active theme, so
-/// a theme or color change shows here as you make it. Every change is saved to config.json
-/// immediately.
+/// Settings window (⌘,). Drawn in the active theme so live changes preview here; saves config immediately.
 struct SettingsView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -92,7 +88,6 @@ struct SettingsView: View {
   }
 }
 
-/// Something the search found: a setting, or an entry in the docs.
 private enum SearchHit: Hashable {
   case setting(SettingID)
   case doc(DocEntry)
@@ -108,14 +103,11 @@ private enum SearchHit: Hashable {
   var title: String { setting?.title ?? doc?.title ?? "" }
 }
 
-/// The pages by name, or what the search found. ↑ and ↓ in the search field move through
-/// whichever is showing, so the window works without the pointer.
 private struct SettingsSidebar: View {
   @Environment(AppModel.self) private var model
   let tab: SettingsTab
   @Binding var query: String
   let open: (SettingsTab, SearchHit?) -> Void
-  /// The result Return opens, and the one that is open.
   @State private var picked = 0
   @State private var opened: SearchHit?
   @FocusState private var searching: Bool

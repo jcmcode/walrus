@@ -1,7 +1,6 @@
 import Foundation
 
-/// Tokens as they are billed. The four input kinds never overlap, whatever the agent's own
-/// log counts together.
+/// Keep billed input categories disjoint even when logs combine them.
 public struct TokenCounts: Equatable, Sendable {
   public var input = 0
   public var cached = 0
@@ -32,7 +31,6 @@ public struct TokenCounts: Equatable, Sendable {
   }
 }
 
-/// One model request read from an agent's log.
 public struct TokenEvent: Equatable, Sendable {
   /// Names the request across files and re-reads, so it is only ever counted once.
   public var key: String
@@ -94,7 +92,6 @@ public enum TokenUsageGrouping: String, CaseIterable, Sendable {
   case model, agent, project
 }
 
-/// What the usage page shows for one period.
 public struct TokenUsageReport: Sendable {
   public struct Group: Identifiable, Equatable, Sendable {
     public var id: String
@@ -194,7 +191,6 @@ public struct TokenUsageReport: Sendable {
 }
 
 public enum TokenUsageText {
-  /// "950", "12.3K", "4.5M", "51.2B".
   public static func tokens(_ n: Int) -> String {
     for (size, unit) in [(1e9, "B"), (1e6, "M"), (1e3, "K")] where Double(n) >= size * 0.9995 {
       let v = Double(n) / size

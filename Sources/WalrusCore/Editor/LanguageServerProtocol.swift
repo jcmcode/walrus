@@ -1,10 +1,8 @@
 import Foundation
 
-/// Splits a language server's stdout into messages: `Content-Length: n`, a blank line, then
-/// n bytes. Anything else before a header (a log line printed to stdout) is skipped.
+/// Skip stdout noise before Content-Length, a blank line and the declared byte count.
 package struct HeaderBuffer: Sendable {
   private var buffer = Data()
-  /// The body length once its header is complete.
   private var expected: Int?
   /// A length past this is a broken stream, not a message to hold in memory.
   static let maxBody = 256 * 1024 * 1024
@@ -39,8 +37,7 @@ package struct HeaderBuffer: Sendable {
   }
 }
 
-/// A language server Walrus knows how to start. It uses only what is installed, never
-/// installs one itself, and never runs a copy found inside the repository.
+/// Use installed servers only. Never install or launch a repository copy.
 package struct LanguageServerSpec: Equatable, Sendable {
   package var id: String
   package var name: String
@@ -50,9 +47,8 @@ package struct LanguageServerSpec: Equatable, Sendable {
   package var markers: [String]
   /// What to run to get it, shown when it is missing.
   package var install: String
-  /// rustup picks the toolchain by folder. The others are told their root in the protocol and
-  /// run from "/", so that a server never counts as something still working in a worktree that
-  /// is being removed (`CheckoutProcesses`).
+  /// rustup selects toolchains by folder. Run other servers from / with protocol roots so
+  /// CheckoutProcesses won't block worktree removal.
   package var runsInRoot = false
 
   package static func spec(for language: Language) -> LanguageServerSpec? {
@@ -86,9 +82,8 @@ package struct LanguageServerSpec: Equatable, Sendable {
     }
   }
 
-  /// The project `file` belongs to: the nearest folder above it with a marker, else its
-  /// repository. Nil for a file in neither, and for one inside a dependency or build folder:
-  /// a server started there would index somebody else's package.
+  /// Prefer the nearest project marker, then the repository. Exclude dependency and build folders to
+  /// avoid indexing unrelated packages.
   package func root(for file: URL) -> URL? {
     let skipped: Set<String> = ["node_modules", ".build", "DerivedData", ".cargo", "site-packages", "Pods", "vendor"]
     guard skipped.isDisjoint(with: file.pathComponents) else { return nil }
@@ -112,7 +107,6 @@ package struct LanguageServerSpec: Equatable, Sendable {
 }
 
 extension Language {
-  /// The protocol's name for a file's language.
   package func languageServerID(path: String) -> String {
     let ext = (path as NSString).pathExtension.lowercased()
     switch self {
@@ -162,9 +156,8 @@ extension LineIndex {
     return LSPPosition(line: line - 1, character: clamped - starts[line - 1])
   }
 
-  /// Clamped to the text: a server can answer about a version that has since shrunk. A column
-  /// past the line means its end, before the line ending: formatters name a whole line that
-  /// way, and taking the ending too would join it to the next.
+  /// Clamp stale positions to current text. Formatters use oversized columns for line ends, so stop
+  /// before the newline to avoid joining lines.
   package func offset(of p: LSPPosition) -> Int {
     guard p.line < count else { return length }
     return starts[p.line] + min(p.character, ends[p.line] - starts[p.line])
@@ -231,8 +224,7 @@ package struct LSPTextEdit: Equatable, Sendable {
     self.init(range: range, newText: text)
   }
 
-  /// `text` with all `edits` made. They all refer to the original text. Nil when two overlap,
-  /// which the protocol forbids: a guess would scramble the file.
+  /// All edits reference the original. Reject overlaps to avoid corrupting text.
   package static func apply(_ edits: [LSPTextEdit], to text: String) -> String? {
     let index = LineIndex(text), ns = NSMutableString(string: text)
     // Two inserts at one place go in the order given, so equal starts keep their order.
@@ -248,7 +240,6 @@ package struct LSPCompletion: Equatable, Sendable, Identifiable {
   package var id: Int
   package var label: String
   package var detail: String
-  /// What is typed to find it.
   package var filter: String
   package var sort: String
   package var insert: String
@@ -273,8 +264,7 @@ package struct LSPCompletion: Equatable, Sendable, Identifiable {
   static func parse(_ json: JSON) -> (items: [LSPCompletion], incomplete: Bool) {
     let list = json["items"]?.array ?? json.array ?? []
     let items = list.enumerated().compactMap { i, item -> LSPCompletion? in
-      // Snippet placeholders weren't asked for (`snippetSupport: false`); one sent anyway
-      // would be typed out as `${1:name}`.
+      // Reject snippets despite snippetSupport being false to avoid inserting literal placeholders.
       guard let label = item["label"]?.string, item["insertTextFormat"]?.int != 2 else { return nil }
       let edit = item["textEdit"]
       return LSPCompletion(
@@ -285,9 +275,8 @@ package struct LSPCompletion: Equatable, Sendable, Identifiable {
     return (items, json["isIncomplete"]?.bool ?? false)
   }
 
-  /// The best matches for `word`, the start of a name being typed. Prefix matches only: a
-  /// looser match would put something unrelated under Return.
-  /// `items` are in the server's order (`ordered`): this runs on every key.
+  /// Keep server order to avoid sorting per keystroke. Require prefixes so Return can't insert
+  /// unrelated matches.
   package static func matching(_ word: String, in items: [LSPCompletion], limit: Int = 60) -> [LSPCompletion] {
     guard !word.isEmpty else { return Array(items.prefix(limit)) }
     let lower = word.lowercased()
@@ -311,8 +300,7 @@ package struct LSPCompletion: Equatable, Sendable, Identifiable {
 }
 
 package enum LSPHover {
-  /// The hover's markdown. Servers send a string, `{kind, value}`, `{language, value}`, or a
-  /// list of those.
+  /// Hover accepts strings, kind/value or language/value objects and lists of these.
   static func parse(_ json: JSON) -> String? {
     func text(_ c: JSON) -> String {
       if let s = c.string { return s }

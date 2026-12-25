@@ -2,9 +2,6 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Sidebar header for project spaces: the active project (accent rule, name, path) with a
-/// chevron that opens the list of all projects. Background projects that need you show a
-/// badge here so you notice them without opening the list.
 struct ProjectSwitcher: View {
   @Environment(AppModel.self) private var model
   @State private var open = false
@@ -55,7 +52,6 @@ struct ProjectSwitcher: View {
     .padding(.horizontal, 8).padding(.top, 4)
   }
 
-  /// Everything happening outside the active project, summed.
   private var backgroundActivity: ProjectActivity {
     model.projectActivity.reduce(into: ProjectActivity()) { sum, entry in
       guard entry.key != model.activeProjectID else { return }
@@ -66,8 +62,6 @@ struct ProjectSwitcher: View {
   }
 }
 
-/// The switcher's list: every project with its live activity and ⌃N shortcut, then
-/// Add Project and the All Projects toggle. Clicking a row switches to that project.
 struct ProjectSwitcherList: View {
   @Environment(AppModel.self) private var model
   @AppStorage("sidebarAllProjects") private var allProjects = false
@@ -157,7 +151,6 @@ private struct ProjectSwitcherRow: View {
   }
 }
 
-/// Hover-highlighted full-width row button used in the switcher list.
 private struct SwitcherButtonRow<Label: View>: View {
   var selected = false
   let action: () -> Void
@@ -178,7 +171,6 @@ private struct SwitcherButtonRow<Label: View>: View {
   }
 }
 
-/// Running count, needs-input marker and unread notifications for a project.
 struct ProjectActivityBadges: View {
   let activity: ProjectActivity
   /// Dots only (the sidebar header has little room).
@@ -209,7 +201,7 @@ struct ProjectActivityBadges: View {
   }
 }
 
-/// Context menu shared by the switcher, its rows and the grouped sidebar's project headers.
+/// Shared by the switcher, its rows, and grouped sidebar project headers.
 struct ProjectContextMenu: View {
   @Environment(AppModel.self) private var model
   let project: Project

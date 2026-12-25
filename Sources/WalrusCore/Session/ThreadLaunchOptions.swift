@@ -1,14 +1,13 @@
 import Foundation
 
-/// Model / mode / effort picked in the New Thread sheet before the session exists; nil means
-/// "Default". They are written onto the new `ThreadInfo` as its saved preferences, which
-/// `ThreadSession` validates and re-applies on connect, before the first prompt is sent.
+/// Picks from the New Thread sheet; nil means "Default". Written onto the new `ThreadInfo` as saved
+/// preferences, which `ThreadSession` validates and applies before the first prompt.
 public struct ThreadLaunchOptions: Codable, Hashable, Sendable {
   public var model: String?
   public var mode: String?
   public var effort: String?
-  /// The agent's other settings by option id (Claude's `ultracode`, `fast`, …), only the ones
-  /// picked. Optional so launches remembered by older builds still decode.
+  /// The agent's other settings by option id (Claude's `ultracode`, `fast`, …), only those picked.
+  /// Optional so launches remembered by older builds still decode.
   public var settings: [String: String]?
 
   public init(
@@ -24,20 +23,19 @@ public struct ThreadLaunchOptions: Codable, Hashable, Sendable {
     model == nil && mode == nil && effort == nil && (settings ?? [:]).isEmpty
   }
 
-  /// Pick `value` for the setting `id`; nil goes back to the agent's default.
+  /// Nil goes back to the agent's default.
   public mutating func setSetting(_ id: String, _ value: String?) {
     var all = settings ?? [:]
     all[id] = value
     settings = all.isEmpty ? nil : all
   }
 
-  /// Drop picks the agent doesn't offer (after switching agent or model). With nothing
-  /// known about the agent, everything resets to Default.
+  /// Drop picks the agent doesn't offer. With nothing known about the agent, everything resets.
   public func normalized(for offer: AgentOffer?) -> ThreadLaunchOptions {
     guard let offer else { return ThreadLaunchOptions() }
     var o = self
     if let m = o.model, !offer.models.contains(where: { $0.id == m }) {
-      // A pick remembered from before Cursor's settings left the model id.
+      // A pick remembered from when Cursor's settings were part of the model id.
       let bare = ThreadSession.modelWithoutParameters(m)
       o.model = offer.models.first { $0.id == bare }?.id
       if o.model != nil {
@@ -57,7 +55,7 @@ public struct ThreadLaunchOptions: Codable, Hashable, Sendable {
     return o
   }
 
-  /// Save the picks as the thread's preferences. Untouched fields stay as they are.
+  /// Untouched fields stay as they are.
   public func apply(to thread: inout ThreadInfo) {
     if let model { thread.model = model }
     if let mode { thread.mode = mode }

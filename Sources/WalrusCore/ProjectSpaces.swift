@@ -1,9 +1,7 @@
 import Foundation
 
-/// "Project spaces": one workspace layout per project. Only the active project's layout is
-/// on screen; the others keep their arrangement (and their sessions keep running) until the
-/// user switches back. Invariant: a project's layout only holds threads of that project
-/// (plus non-thread panes such as terminals and notes that belong to it).
+/// Background layouts and sessions persist. Each layout may contain only its project's threads and
+/// non-thread panes.
 public struct ProjectSpaces: Equatable, Sendable {
   public private(set) var active: UUID?
   public private(set) var layouts: [UUID: WorkspaceLayout]
@@ -21,8 +19,7 @@ public struct ProjectSpaces: Equatable, Sendable {
 
   public func layout(for project: UUID) -> WorkspaceLayout { layouts[project] ?? WorkspaceLayout() }
 
-  /// Every pane any layout can still show: visible ones plus companions stashed with an
-  /// off-screen owner. A terminal outside this set is unreachable from the workspace.
+  /// Include stashed companions when deciding which terminals remain reachable.
   public var allPaneIDs: Set<UUID> { Set(layouts.values.flatMap { $0.threadIDs + $0.stashedIDs }) }
 
   /// Make `project` active. An empty layout opens `fallback` (e.g. its most recent thread).
@@ -39,15 +36,12 @@ public struct ProjectSpaces: Equatable, Sendable {
     layouts[project, default: WorkspaceLayout()].open(thread)
   }
 
-  /// `open`, replacing `target`'s group when it is on screen in that project (see
-  /// `WorkspaceLayout.open(_:replacing:)`).
   public mutating func open(_ thread: UUID, in project: UUID, replacing target: UUID?) {
     active = project
     layouts[project, default: WorkspaceLayout()].open(thread, replacing: target)
   }
 
-  /// Split or swap within the active project. A thread of another project is refused.
-  /// `ownerRelated` as in `WorkspaceLayout.place`.
+  /// Refuse cross-project splits and swaps.
   @discardableResult
   public mutating func place(
     _ thread: UUID, of project: UUID, beside target: UUID, edge: PaneEdge?,
@@ -57,8 +51,7 @@ public struct ProjectSpaces: Equatable, Sendable {
     return layouts[project]?.place(thread, beside: target, edge: edge, ownerRelated: ownerRelated) ?? false
   }
 
-  /// Dock `thread` along a whole side of the active project's workspace (see
-  /// `WorkspaceLayout.placeAtEdge`). Threads of another project are refused.
+  /// Refuse cross-project docking.
   public mutating func placeAtEdge(
     _ thread: UUID, of project: UUID, edge: PaneEdge,
     ownerRelated: (_ pane: UUID, _ owner: UUID) -> Bool = { _, _ in false }
@@ -67,17 +60,15 @@ public struct ProjectSpaces: Equatable, Sendable {
     return layouts[project]?.placeAtEdge(thread, edge: edge, ownerRelated: ownerRelated) ?? false
   }
 
-  /// Show a pane the app opened by itself (an agent's browser) in `project`'s own layout,
-  /// beside `target` when that pane is there. Neither the active project nor its focus moves.
-  /// With an `owner`, the pane becomes that thread's companion (stashed with it while hidden).
+  /// Dock automatic panes without changing project or focus. Owned companions hide with their
+  /// thread.
   public mutating func dock(
     _ pane: UUID, in project: UUID, beside target: UUID?, edge: PaneEdge = .trailing, owner: UUID? = nil
   ) {
     layouts[project, default: WorkspaceLayout()].dock(pane, beside: target, edge: edge, owner: owner)
   }
 
-  /// Make `pane` (a new terminal or note) a companion of `owner` in `project`'s layout: docked
-  /// beside the owner when it is shown, else remembered until the owner is opened.
+  /// Stash companions until their owner is visible.
   @discardableResult
   public mutating func attach(
     _ pane: UUID, to owner: UUID, in project: UUID, edge: PaneEdge = .trailing, focus: Bool = true
@@ -85,8 +76,7 @@ public struct ProjectSpaces: Equatable, Sendable {
     layouts[project, default: WorkspaceLayout()].attach(pane, to: owner, edge: edge, focus: focus)
   }
 
-  /// Queue an off-screen `pane` with `owner` without touching what's on screen (see
-  /// `WorkspaceLayout.stashCompanion`).
+  /// Queue hidden companions without disturbing visible panes.
   @discardableResult
   public mutating func stashCompanion(_ pane: UUID, for owner: UUID, in project: UUID) -> Bool {
     layouts[project, default: WorkspaceLayout()].stashCompanion(pane, for: owner)
@@ -107,8 +97,7 @@ public struct ProjectSpaces: Equatable, Sendable {
     layouts.values.lazy.compactMap { $0.owner(of: pane) }.first
   }
 
-  /// Forget a discarded pane or deleted thread everywhere. Returns the stashed companions it
-  /// owned, which nothing can show any more, so the app can discard them too.
+  /// Return orphaned stashed companions for disposal.
   @discardableResult
   public mutating func forget(_ pane: UUID) -> [UUID] {
     var orphaned: [UUID] = []
@@ -119,8 +108,7 @@ public struct ProjectSpaces: Equatable, Sendable {
     return orphaned
   }
 
-  /// Drop a thread from whichever layout shows it. A layout that still remembers stashed
-  /// companions is kept even when nothing is on screen.
+  /// Retain empty layouts that still own stashed companions.
   public mutating func remove(thread: UUID) {
     for (pid, var layout) in layouts where layout.threadIDs.contains(thread) {
       layout.remove(thread)
@@ -128,9 +116,8 @@ public struct ProjectSpaces: Equatable, Sendable {
     }
   }
 
-  /// Removing a visible thread can refill its active project. Background helpers may finish, and
-  /// threads that aren't on screen be archived, while the user has an empty workspace, which
-  /// must stay empty.
+  /// Refill only after visible removal. Background archival or helper completion must preserve empty
+  /// workspaces.
   public mutating func remove(thread: ThreadInfo, fallback: () -> UUID?) {
     let shown = current.threadIDs.contains(thread.id)
     remove(thread: thread.id)
@@ -138,8 +125,7 @@ public struct ProjectSpaces: Equatable, Sendable {
     activate(thread.projectID, fallback: next)
   }
 
-  /// Forget a removed project's layout. When it was active, its neighbor in `order` (the
-  /// project list before removal) becomes active: the next one, else the previous one.
+  /// Choose the next surviving neighbor in pre-removal order, falling back to the previous one.
   public mutating func removeProject(_ id: UUID, order: [UUID]) {
     layouts[id] = nil
     guard active == id else { return }
@@ -163,13 +149,9 @@ public struct ProjectSpaces: Equatable, Sendable {
 
   // MARK: Persistence
 
-  /// Rebuild the spaces from saved state, migrating the single pre-spaces `workspace`:
-  /// its panes are split by their thread's project (arrangement and sizes survive) and the
-  /// project of its active pane becomes active. Every layout is then repaired so it only
-  /// holds live threads of its own project; empty projects open their most recent thread.
-  /// `extra` lists other panes (terminals, notes) each project may keep, by project id.
-  /// `leftEmpty` lists projects whose last chat the user closed: with nothing saved on screen
-  /// they stay that way.
+  /// Split legacy workspace by project, preserving sizes, arrangement and active pane's project.
+  /// Keep only live project threads and approved extra panes. Reopen the most recent thread in empty
+  /// layouts unless leftEmpty records deliberate closure.
   public static func restore(
     from state: AppState, extra: [UUID: Set<UUID>] = [:], leftEmpty: Set<UUID> = []
   ) -> ProjectSpaces {
@@ -203,8 +185,7 @@ public struct ProjectSpaces: Equatable, Sendable {
     return spaces
   }
 
-  /// Write the spaces into `state`. The active layout also goes to the legacy `workspace`
-  /// key so an older build still opens something sensible.
+  /// Mirror the active layout to workspace for older builds.
   public func save(into state: inout AppState) {
     state.workspaces = Dictionary(uniqueKeysWithValues: layouts.map { ($0.key.uuidString, $0.value) })
     state.activeProject = active
@@ -212,7 +193,6 @@ public struct ProjectSpaces: Equatable, Sendable {
   }
 }
 
-/// Live per-project activity for the project switcher.
 public struct ProjectActivity: Equatable, Sendable {
   public var running = 0
   public var needsInput = 0
@@ -226,8 +206,7 @@ public struct ProjectActivity: Equatable, Sendable {
 
   public var isQuiet: Bool { running == 0 && needsInput == 0 && unread == 0 }
 
-  /// Group thread activity and unread thread notifications by project. `state` reports a
-  /// thread's live session (nil when it has none).
+  /// Nil state means no live session.
   public static func summarize(
     threads: [ThreadInfo], state: (UUID) -> (busy: Bool, status: ThreadStatus)?,
     notifications: NotificationFeed
@@ -275,9 +254,8 @@ public enum ProjectColors {
 }
 
 extension Project {
-  /// Agent a new thread here starts with: the project's default, else (when `rememberLast` is
-  /// enabled) the agent last used here or globally, else an explicit global default. An installed
-  /// agent can replace the factory fallback once availability is known.
+  /// Project defaults precede optional local and global recall, then explicit global defaults.
+  /// Installed agents may replace the factory fallback.
   public func preferredAgent(
     enabled: [String],
     globalLast: String?,

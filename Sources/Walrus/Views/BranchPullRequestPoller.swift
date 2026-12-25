@@ -1,8 +1,7 @@
 import Foundation
 import WalrusCore
 
-/// The chrome and inspector often show the same branch. Share their pending lookup
-/// and its result so switching away and back doesn't keep spawning new gh processes.
+/// Shares pending `gh` lookups and results across chrome and inspector to avoid spawning duplicate processes.
 @MainActor
 final class BranchPullRequestPoller {
   private struct Branch: Hashable {
@@ -66,8 +65,7 @@ final class BranchPullRequestPoller {
     }
     let task = Task {
       var pr: PullRequest?
-      // A push or pull finishing during gh's request invalidates its result.
-      // Everyone waiting on this branch shares the post-mutation lookup too.
+      // Re-query if a push/pull landed mid-request; all waiters share the refreshed lookup.
       repeat {
         refreshAfterLookup.remove(key)
         pr = await Task.detached(priority: .utility) {

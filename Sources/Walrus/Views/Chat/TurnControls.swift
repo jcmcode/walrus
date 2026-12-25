@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// A layer-backed clock so a tick never invalidates the surrounding transcript.
+/// Layer-backed so a tick never invalidates the surrounding transcript.
 struct TurnElapsedLabel: NSViewRepresentable {
   let started: Date
   var font: NSFont = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
@@ -54,7 +54,7 @@ struct TurnElapsedLabel: NSViewRepresentable {
       if changed { tick(force: true) }
     }
 
-    /// Only a view in a window ticks: a transcript that is closed stops its timer.
+    /// Only a view in a window ticks.
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
       timer?.invalidate()
@@ -101,8 +101,7 @@ struct TurnElapsedLabel: NSViewRepresentable {
   }
 }
 
-/// Shown under the error that ended a turn, while it is the last thing in the transcript.
-/// The label says what it does: the agent starts the prompt over, it does not resume.
+/// Only while the error is last in the transcript. The agent starts the prompt over, not resumes.
 struct RetryPromptBar: View {
   let action: () -> Void
 
@@ -128,7 +127,6 @@ struct RetryPromptBar: View {
   }
 }
 
-/// Send now, edit and remove for one waiting follow-up in the composer's queued bar.
 struct QueuedRowControls: View {
   /// Nil when the agent can't take a follow-up mid-turn (or one is already on its way).
   let steer: (() -> Void)?

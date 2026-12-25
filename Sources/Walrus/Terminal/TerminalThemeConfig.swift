@@ -2,11 +2,9 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Builds the libghostty config for embedded terminals from the active Walrus theme, so
-/// terminals match the app without needing Ghostty.app or a Ghostty config file. Users can
-/// override anything in `~/.config/walrus/terminal.conf` (Ghostty config syntax), included last.
+/// From the active Walrus theme, so no Ghostty.app is needed. Users can override anything in
+/// `~/.config/walrus/terminal.conf` (Ghostty config syntax), included last.
 enum TerminalThemeConfig {
-  /// Optional user overrides, loaded after the generated settings.
   static var overridesPath: String {
     Paths.configDir.appendingPathComponent("terminal.conf").path
   }
@@ -27,8 +25,7 @@ enum TerminalThemeConfig {
     let acc = solid(accent, over: solidBG)
 
     let normals = [p.red, p.green, p.amber, p.blue, p.purple, p.cyan].map { solid($0, over: solidBG) }
-    // Brights: lifted toward white on dark themes, deepened toward the text color on light ones,
-    // so both stay readable against the background.
+    // Brights: toward white on dark themes, toward the text color on light ones, to stay readable.
     let brights = normals.map { light ? $0.mix(fg, 0.25) : $0.mix(RGB(1, 1, 1), 0.28) }
 
     var ansi = [RGB](repeating: fg, count: 16)
@@ -82,18 +79,17 @@ enum TerminalThemeConfig {
     return lines.joined(separator: "\n") + "\n"
   }
 
-  /// Ghostty's default keybinds for tabs, splits, windows, search and quitting. A focused
-  /// terminal runs a bound key before the menu bar sees it, and the embedded runtime has none of
-  /// those, so ⌘W ended the surface and ⌘Q did nothing. Unbound, they reach the app's own
-  /// commands as they do from a chat. ⌘K (clear screen), copy, paste, select all and font size
-  /// stay bound.
+  /// Ghostty's default keybinds for tabs, splits, windows, search and quitting. A focused terminal
+  /// runs a bound key before the menu bar sees it, and the embedded runtime implements none of
+  /// those (⌘W ends the surface, ⌘Q does nothing). Unbound, they reach the app's own commands. ⌘K
+  /// (clear screen), copy, paste, select all and font size stay bound.
   ///
   /// Ghostty binds ⌘1…⌘8 both by character and by physical key, so each digit is unbound in both
   /// spellings; `,`, `[` and `]` match only by character. `WALRUS_SNAPSHOT_ONLY=ThreadNav` loads
   /// this config into libghostty and fails if one of the app's chords is still bound.
   ///
-  /// They come after a loaded Ghostty config, written for Ghostty.app's own tabs. Ghostty loads
-  /// `config-file` includes last, so `terminal.conf` can still bind any of these on purpose.
+  /// They come after a loaded Ghostty config. Ghostty loads `config-file` includes last, so
+  /// `terminal.conf` can still bind any of these on purpose.
   static let appShortcutUnbinds = (
     [
       "super+w", "super+t", "super+alt+arrow_left", "super+alt+arrow_right", "super+shift+enter",
@@ -124,7 +120,7 @@ enum TerminalThemeConfig {
     func mix(_ o: RGB, _ t: Double) -> RGB {
       RGB(r + (o.r - r) * t, g + (o.g - g) * t, b + (o.b - b) * t)
     }
-    /// This color at `alpha` composited over `base`.
+    /// This color at `alpha` over `base`.
     func over(_ base: RGB, alpha: Double) -> RGB { base.mix(self, alpha) }
     var hex: String {
       func c(_ v: Double) -> Int { Int((min(max(v, 0), 1) * 255).rounded()) }

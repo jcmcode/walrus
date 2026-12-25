@@ -22,8 +22,7 @@ extension AppModel {
   }
 }
 
-/// The file tree and search of a thread's working directory. Files open in the editor
-/// in Code (`MarkdownPanel`) and in `FileReader` in Agents, pictures and PDFs included.
+/// Files open in the editor in Code (`MarkdownPanel`) and in `FileReader` in Agents.
 struct FilesPanel: View {
   let cwd: String
   var threadID: UUID? = nil
@@ -36,7 +35,6 @@ struct FilesPanel: View {
   @State private var state: FilePanelState
   @State private var searchResults = FileSearch.Results()
   @State private var contentResults: ContentSearch.Results
-  /// The content match last opened, marked in the list.
   @State private var opened: (path: String, line: Int)?
   @FocusState private var searchFocused: Bool
   @State private var prompt: FilePrompt?
@@ -303,7 +301,7 @@ struct FilesPanel: View {
   }
 
   @ViewBuilder private func fileMenu(_ path: String) -> some View {
-    // In Agents a file is read beside the chats, and opening one never changes the view.
+    // In Agents a file is read beside the chats; opening one never changes the view.
     if model.showingCode {
       Menu("Open in Split") {
         Button("Split Right") { open(path, beside: .trailing) }
@@ -348,8 +346,7 @@ struct FilesPanel: View {
 
   // MARK: - Path Safety
 
-  /// Resolve `rawPath` (relative to `cwd`, or absolute within `cwd`) and guarantee
-  /// it stays strictly inside `cwd` after normalizing `..` and symlinks.
+  /// Guarantees the path stays strictly inside `cwd` after normalizing `..` and symlinks.
   private func safeFileURL(_ rawPath: String) -> URL? {
     let base = URL(fileURLWithPath: cwd).standardizedFileURL.resolvingSymlinksInPath()
     let candidate = (rawPath.hasPrefix("/") ? URL(fileURLWithPath: rawPath) : base.appendingPathComponent(rawPath))
@@ -399,7 +396,7 @@ struct FilesPanel: View {
     }
   }
 
-  /// The thread's checkout is missing, or being removed or recreated: nothing is written there.
+  /// The checkout is missing, or being removed or recreated: nothing is written there.
   private var worktreeLocked: Bool { model.checkoutLocked(cwd, thread: threadID) }
 
   private func mention(_ relPath: String) {
@@ -454,7 +451,7 @@ struct FilesPanel: View {
   }
 }
 
-/// The chrome already watches the active chat's branch. Never show its last sample for another checkout.
+/// The chrome watches the active chat's branch. Never show its last sample for another checkout.
 private struct CheckoutLabel: View {
   @Environment(AppModel.self) private var model
   @Environment(ChromeGitMonitor.self) private var git: ChromeGitMonitor?

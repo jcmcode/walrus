@@ -1,9 +1,7 @@
 import Foundation
 
-/// Tolerant decoding for `state.json`. One wrongly typed value used to fail the whole file, and
-/// `Store.load()` then started empty. These helpers drop only the smallest piece that can't be
-/// read (a field, or one element of a collection), say so on stderr, and count it so the store
-/// can keep a backup copy of the original file for recovery.
+/// Drop only unreadable fields or elements. Log to stderr and count losses so Store can back up the
+/// original state.json.
 package enum DecodeLosses {
   /// Set in `JSONDecoder.userInfo` to learn whether a decode dropped anything.
   package static let collectorKey = CodingUserInfoKey(rawValue: "walrus.decodeLosses")!
@@ -25,22 +23,19 @@ package enum DecodeLosses {
   }
 }
 
-/// Decodes to nothing for any value, which is what advances an unkeyed container past an
-/// element that failed to decode (a failed `decode` leaves the index where it was).
+/// A failed decode leaves the index unchanged. Consume any value to advance past it.
 struct SkippedElement: Decodable {
   init(from decoder: Decoder) throws {}
 }
 
-/// Decodes an element or dictionary value to nil instead of failing its container, quietly
-/// (for caches, user defaults and optional layout maps that repair themselves).
+/// Silently drop malformed entries only in self-repairing caches, defaults and layout maps.
 struct LenientValue<Value: Decodable>: Decodable {
   let value: Value?
   init(from decoder: Decoder) throws { value = try? Value(from: decoder) }
 }
 
 extension KeyedDecodingContainer {
-  /// A non-essential field: a missing key is nil, and so is a value of the wrong type, which
-  /// is logged instead of failing the enclosing record.
+  /// Missing values yield nil. Log type errors without losing the enclosing record.
   func lenient<Value: Decodable>(
     _ type: Value.Type, forKey key: Key, in owner: String, decoder: Decoder
   ) -> Value? {
@@ -51,9 +46,8 @@ extension KeyedDecodingContainer {
     }
   }
 
-  /// An array decoded element by element, so one unreadable element is dropped (and logged)
-  /// instead of failing the whole collection. A missing key gives nil; a value that is not
-  /// an array at all is dropped as one field.
+  /// Log and skip malformed elements individually. Missing arrays yield nil and nonarrays count as
+  /// one dropped field.
   func lossyArray<Element: Decodable>(
     _ type: Element.Type, forKey key: Key, in owner: String, decoder: Decoder
   ) -> [Element]? {

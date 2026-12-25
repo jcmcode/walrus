@@ -5,8 +5,8 @@ import WalrusCore
 
 extension UTType {
   static let walrusEditorTab = UTType(exportedAs: "dev.jcmcode.walrus.editor-tab", conformingTo: .data)
-  /// Rides along with the file URL of a row dragged from Walrus's own lists, to tell it from a
-  /// file of another app: `EditorFileDrag.source` is about this drag and not an earlier one.
+  /// Rides along with the file URL of a row dragged from Walrus's own lists: it tells that
+  /// `EditorFileDrag.source` is about this drag, not an earlier one or another app's file.
   static let walrusFile = UTType(exportedAs: "dev.jcmcode.walrus.file", conformingTo: .data)
 }
 
@@ -47,20 +47,18 @@ struct EditorFileDrag {
   @MainActor static var source: EditorFileDrag?
 }
 
-/// Where a drag over the editor lands, and the landing: a tab, a file from the Files list or
-/// another app, or a chat. One for the whole editor, so nothing in it is a dead spot. AppKit hands
-/// a drag only to the frontmost view that takes its type; a text view takes files, to type their
-/// path, so the editor's text views pass them on here (`ScratchTextView.fileDrop`).
+/// Where a drag over the editor lands: a tab, a file, or a chat. One for the whole editor. AppKit
+/// hands a drag only to the frontmost view that takes its type, and text views take files, so the
+/// editor's pass them on here (`ScratchTextView.fileDrop`).
 @MainActor final class EditorDropTarget {
   enum Dragged {
     case tab(EditorTabDrag)
     case file(EditorFileDrag)
-    /// From another app: what it is can only be read once it is dropped.
+    /// From another app: what it is can only be read once dropped.
     case outside
     case chat(UUID)
   }
 
-  /// What the preview shows.
   enum Shown: Equatable {
     case area(frame: CGRect, title: String, symbol: String)
     case line(frame: CGRect)
@@ -75,10 +73,9 @@ struct EditorFileDrag {
   weak var model: AppModel?
   weak var dock: MarkdownDock?
   var size = CGSize.zero
-  /// Spans the editor, to turn a place in the window into one here.
+  /// Spans the editor, to convert places in the window.
   weak var anchor: NSView?
-  /// Tab frames and tab scroll bounds in `space`, kept outside observation so scrolling and
-  /// dragging never trigger view re-renders.
+  /// Not observed, so scrolling and dragging never trigger view re-renders.
   private var tabFrames: [UUID: [UUID: CGRect]] = [:]
   private var barFrames: [UUID: CGRect] = [:]
   private let id = UUID()
@@ -91,8 +88,8 @@ struct EditorFileDrag {
     barFrames[pane] = frame
   }
 
-  /// The part in sight of each of `pane`'s tabs: one scrolled away is no place to drop, though
-  /// it lies under the bar's buttons. A closed tab's frame can linger, so only `pane`'s own count.
+  /// The part in sight of each of `pane`'s tabs: one scrolled away is no place to drop, though it
+  /// lies under the bar's buttons. A closed tab's frame can linger, so only `pane`'s own count.
   private func visibleTabs(in pane: UUID) -> [UUID: CGRect] {
     guard let tabs = dock?.panes.pane(pane)?.tabs, let stored = tabFrames[pane] else { return [:] }
     let live = stored.filter { tabs.contains($0.key) }
@@ -259,7 +256,7 @@ struct EditorDrop: DropDelegate {
   }
 }
 
-/// Its own view, so only it is drawn again as the drag moves. It slides from place to place.
+/// Its own view, so only it is drawn again as the drag moves.
 struct EditorDropPreview: View {
   let preview: DragPreview<EditorDropTarget.Shown>
   @Environment(\.accessibilityReduceMotion) private var reduceMotion

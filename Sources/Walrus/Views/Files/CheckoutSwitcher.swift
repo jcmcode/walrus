@@ -1,14 +1,13 @@
 import SwiftUI
 import WalrusCore
 
-/// One picker for the tree header and both branch labels. Ref enumeration doesn't wait
-/// for the potentially much slower status of every linked checkout.
+/// For the tree header and both branch labels. Ref enumeration doesn't wait for the potentially
+/// much slower status of every linked checkout.
 struct CheckoutSwitcher: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
   let cwd: String
-  /// The branch graph goes to a folder itself, instead of opening Code there, and has every
-  /// change reviewed in its own sheet.
+  /// The branch graph goes to a folder itself, and has every change reviewed in its own sheet.
   struct Graph {
     let go: (String) -> Void
     let review: (GitOperation) -> Void
@@ -260,8 +259,8 @@ struct CheckoutSwitcher: View {
     else { return }
     dismiss()
     if let graph { return graph.go(tree.path) }
-    // Keep the project's and chats' spelling of a path (for example /tmp vs /private/tmp)
-    // so this checkout retains its tree, draft commit message and comment recipient.
+    // Keep the project's and chats' spelling of a path (/tmp vs /private/tmp) so this checkout
+    // retains its tree, draft commit message and comment recipient.
     let chat = users[tree.path]?.first {
       !$0.archived && !$0.isSubagent && $0.projectID == model.activeProjectID && Git.canonicalPath($0.cwd) == tree.path
     }

@@ -2,9 +2,8 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Share one insertion preview across the destinations in a sidebar or workspace. SwiftUI does not reliably send
-/// `dropExited` (cancelled drags, drops elsewhere, the pane moving under the cursor),
-/// so the preview is also cleared as soon as the mouse button is no longer held.
+/// Shared drop preview state. SwiftUI drops `dropExited` on cancelled drags or shifting panes,
+/// so a watchdog also clears it on mouse-up.
 @MainActor @Observable
 final class DragPreview<Zone: Equatable> {
   struct Target: Equatable {
@@ -13,13 +12,11 @@ final class DragPreview<Zone: Equatable> {
   }
 
   private(set) var target: Target?
-  /// Which destination showed `target`, when several share it (a pane and the chat inside it,
-  /// see `PaneDropTarget`). Only that one's exit clears it, so a late exit from the destination
-  /// the pointer just left can't wipe what the new one showed.
+  /// Source that set `target`; only its exit clears it, preventing a late exit from wiping a newer target.
   @ObservationIgnored private var shownBy: AnyHashable?
-  /// True from drag start until the drag ends, so views can do drag-only work (like measuring rows) only then.
+  /// True during an active drag so views defer drag-only work (e.g. row measurement).
   private(set) var active = false
-  /// The drag is a whole group, not a chat. Set with `active`, which views observe.
+  /// True when dragging a whole group; updated alongside observed `active`.
   @ObservationIgnored private(set) var movesGroup = false
   @ObservationIgnored private var watchdog: Timer?
 
@@ -47,8 +44,6 @@ final class DragPreview<Zone: Equatable> {
     watchdog = timer
   }
 
-  /// Clears the preview if it is on `id` and was shown by `source` (the same one that passed to
-  /// `show`). A cancelled drag whose exit never comes is still cleared by the watchdog.
   func exit(_ id: UUID, by source: AnyHashable? = nil) {
     if target?.id == id, shownBy == source { target = nil }
   }
@@ -70,8 +65,7 @@ extension View {
     if thread.archived || !enabled {
       self
     } else {
-      // The payload is built when the drag starts; remember the source so a pane
-      // doesn't offer itself as a drop target.
+      // Record source at drag start so a pane doesn't offer itself as a drop target.
       draggable({
         SessionDrag.source = thread.id
         onStart()
@@ -98,10 +92,7 @@ struct SessionSplitMenu: View {
   }
 }
 
-/// A pane header's "Split Right" / "Split Below" menus: the deliberate way to put another
-/// thread of this project beside `target`, without dragging. Its own view so only an open
-/// menu reads the thread list (a pane header re-rendering on every thread update would be
-/// wasted work).
+/// Isolated view so only an open split menu observes `model.threads`, avoiding pane header re-renders.
 struct PaneSplitMenu: View {
   @Environment(AppModel.self) private var model
   let target: UUID
@@ -127,17 +118,14 @@ struct PaneSplitMenu: View {
   }
 }
 
-/// The drop preview over a pane: the area the dragged thread will take, labeled with what
-/// releasing does ("Split Right", "Open Here", "Swap Panes"…), so a split is never a surprise.
-/// A center drop that replaces a whole group (a chat and its terminals) highlights every pane
-/// of it; only the pane under the pointer carries the label (`showsLabel`).
+/// Drop preview overlay; when replacing a multi-pane group, only the hovered pane sets `showsLabel`.
 struct PaneDropPreview: View {
   let zone: PaneDropZone
   let moving: Bool
   let size: CGSize
-  /// For an `outer` zone, the part of the workspace (`size`) the docked pane takes.
+  /// Workspace fraction for an `outer` drop zone.
   var share: CGFloat = 0.5
-  /// Replaces the zone's own title (e.g. "Replace ‘Fix login’ and its terminal").
+  /// Overrides the zone's default title.
   var title: String? = nil
   var showsLabel = true
 
@@ -148,7 +136,6 @@ struct PaneDropPreview: View {
   }
 }
 
-/// The area a drop will take, in the coordinates of the view it is laid over.
 struct DropHighlight: View {
   let frame: CGRect
   let title: String?
@@ -179,9 +166,7 @@ struct DropHighlight: View {
   }
 }
 
-/// Context menu of a terminal, note or browser bar: split another thread beside it, zoom, pop
-/// out, detach from its chat, close. Its own view so the model is read only when the menu is
-/// built, not on every bar render.
+/// Isolated view so the model is only read when the context menu opens, not on every bar render.
 struct PaneBarMenu: View {
   @Environment(AppModel.self) private var model
   let id: UUID

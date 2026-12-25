@@ -26,7 +26,6 @@ import Foundation
 public struct BankedReset: Equatable, Sendable, Identifiable {
   /// The agent's opaque credit id.
   public var id: String
-  /// Display title from the agent ("Full reset").
   public var title: String?
   public var detail: String?
   public var grantedAt: Date?
@@ -42,11 +41,9 @@ public struct BankedReset: Equatable, Sendable, Identifiable {
   }
 }
 
-/// One agent's banked resets, as last read.
 public struct BankedResets: Equatable, Sendable {
   public var agent: String
-  /// How many resets the account holds. Can exceed `credits.count`: the agent may cap
-  /// the detail rows or skip them.
+  /// Agents can cap or omit details, so the total can exceed credits.count.
   public var available: Int
   /// Available credits with details, soonest-expiring first.
   public var credits: [BankedReset]
@@ -94,7 +91,6 @@ public struct BankedResets: Equatable, Sendable {
     return e.timeIntervalSince(now) < window
   }
 
-  /// Coarse countdown for expiries: "5d", "18h", "40m".
   public static func expiresIn(_ date: Date, now: Date = Date()) -> String {
     let s = max(0, date.timeIntervalSince(now))
     if s >= 86400 { return "\(Int(s / 86400))d" }
@@ -105,8 +101,7 @@ public struct BankedResets: Equatable, Sendable {
   /// Within an hour of each other counts as "the same" expiry for the summary.
   private static func sameExpiry(_ a: Date, _ b: Date) -> Bool { abs(a.timeIntervalSince(b)) < 3600 }
 
-  /// What the user approves before a reset is spent, or nil when there is nothing to spend.
-  /// `usage` (the agent's current gauges) lets the message say how much is being refilled.
+  /// Include current gauges so the user can judge the refill before approving.
   public func confirmation(agentName: String, usage current: UsageSnapshot? = nil, now: Date = Date())
     -> BankedResetConfirmation?
   {
@@ -140,8 +135,7 @@ public struct BankedResets: Equatable, Sendable {
   }
 }
 
-/// The user-facing description of one reset about to be spent. Its `id` doubles as the
-/// idempotency key, so retrying the same confirmation can never spend two resets.
+/// Reuse the confirmation ID as the idempotency key to prevent double spending on retry.
 public struct BankedResetConfirmation: Equatable, Sendable, Identifiable {
   public let id: UUID
   public let agent: String
@@ -160,7 +154,6 @@ public struct BankedResetConfirmation: Equatable, Sendable, Identifiable {
   }
 }
 
-/// What the agent said after a consume request.
 public enum BankedResetOutcome: Equatable, Sendable {
   case reset, nothingToReset, noCredit, alreadyRedeemed
   case other(String)
@@ -175,7 +168,6 @@ public enum BankedResetOutcome: Equatable, Sendable {
     }
   }
 
-  /// Did this spend a reset?
   public var spent: Bool { self == .reset }
 
   public var message: String {
@@ -189,9 +181,7 @@ public enum BankedResetOutcome: Equatable, Sendable {
   }
 }
 
-/// How far Walrus can go with an agent's resets.
 public enum BankedResetSupport: Equatable, Sendable {
-  /// List and spend resets.
   case apply
   /// Not readable; `reason` explains (shown as a tooltip).
   case unsupported(reason: String)
@@ -224,14 +214,12 @@ public enum BankedResetError: Error, Equatable, Sendable, CustomStringConvertibl
   }
 }
 
-/// Reads and spends one agent's banked resets. Implementations block; call them off the
-/// main thread (the store does).
+/// Implementations block. Call off the main thread.
 public protocol BankedResetProvider: Sendable {
   var agent: String { get }
   var support: BankedResetSupport { get }
   func read() throws -> BankedResets
-  /// Spends a reset. Only `BankedResetStore.apply` calls this, with a confirmation the
-  /// user accepted.
+  /// Only BankedResetStore.apply may spend a user-approved reset.
   func consume(creditID: String?, idempotencyKey: String) throws -> BankedResetOutcome
 }
 

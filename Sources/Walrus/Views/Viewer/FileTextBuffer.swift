@@ -1,6 +1,6 @@
-/// Swift String equality treats different Unicode spellings of a character as equal.
-/// CSV values can be identifiers, so editing, saving and reloading them tracks their
-/// original UTF-8. Views use the revision and cached dirty state without walking the file.
+/// Swift String equality treats different Unicode spellings of a character as equal. CSV values can
+/// be identifiers, so editing, saving and reloading them tracks their original UTF-8. Views use the
+/// revision and cached dirty state without walking the file.
 struct FileTextBuffer {
   private(set) var text: String
   private(set) var savedText: String
@@ -13,7 +13,7 @@ struct FileTextBuffer {
   }
 
   static func matches(_ lhs: String, _ rhs: String, csv: Bool) -> Bool {
-    // The counts are stored for native strings, so most unequal texts are told apart at once.
+    // Native strings store the counts, so most unequal texts are told apart at once.
     csv ? lhs.utf8.count == rhs.utf8.count && lhs.utf8.elementsEqual(rhs.utf8) : lhs == rhs
   }
 
@@ -32,7 +32,7 @@ struct FileTextBuffer {
     isDirty = !Self.matches(text, snapshot, csv: csv)
   }
 
-  /// Returns whether a source editor needs to install new text and drop its old undo history.
+  /// Returns whether a source editor must install new text and drop its undo history.
   @discardableResult
   mutating func load(_ disk: String, csv: Bool) -> Bool {
     let changed = !Self.matches(text, disk, csv: csv)

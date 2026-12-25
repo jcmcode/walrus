@@ -1,8 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-/// A Ramble in the detail area: what you rambled and the planner's read on the left,
-/// the proposed agent sessions as cards on the right. Shown while `model.openRambleID` is set.
+/// A Ramble in the detail area: what you rambled and the planner's read on the left, the proposed
+/// agent sessions on the right. Shown while `model.openRambleID` is set.
 struct RambleView: View {
   @Environment(AppModel.self) private var model
   let ramble: Ramble
@@ -21,7 +21,7 @@ struct RambleView: View {
   }
 
   private var planner: ThreadSession? { itemsOverride == nil ? model.livePlannerSession(for: ramble) : nil }
-  /// The planner has a saved transcript still being read off the main thread.
+  /// The planner's saved transcript is still being read off the main thread.
   private var loadingPlanner: Bool { itemsOverride == nil && ramble.plannerThreadID != nil && planner == nil }
   private var busy: Bool {
     busyOverride ?? (loadingPlanner || model.ramblePreparing.contains(ramble.id) || planner?.isBusy == true || planner?.queued.isEmpty == false)
@@ -35,7 +35,7 @@ struct RambleView: View {
         let compact = proxy.size.width < 640
         let showConversation = !compact || selectedPane == .conversation
         let showBoard = !compact || selectedPane == .sessions
-        // Keep both scroll positions, disclosures and the draft alive across a resize or tab switch.
+        // Keep scroll positions, disclosures and the draft across a resize or tab switch.
         let panes = compact ? AnyLayout(ZStackLayout()) : AnyLayout(HStackLayout(spacing: 0))
         VStack(spacing: 0) {
           if compact {
@@ -66,8 +66,7 @@ struct RambleView: View {
       }
     }
     .themedSurface(.content)
-    // The planner's transcript is read from disk off the main thread; `planner` fills in
-    // when its session is published.
+    // Read off the main thread; `planner` fills in when its session is published.
     .task(id: ramble.plannerThreadID) {
       if itemsOverride == nil { await model.loadPlannerSession(for: ramble) }
     }
@@ -134,7 +133,7 @@ private struct RambleHeader: View {
     }
   }
 
-  /// Choose the project this ramble targets; locked (plain subtitle) once planning starts.
+  /// Locked (plain subtitle) once planning starts.
   private var projectPicker: some View {
     let name = model.project(ramble.projectID)?.name ?? "Project"
     return Menu {
@@ -167,7 +166,7 @@ private struct RambleHeader: View {
     return "\(project) · \(n) task\(n == 1 ? "" : "s") · \(ramble.startedCount) started"
   }
 
-  /// The agent the planner runs on (this ramble's, or the default for a new planner).
+  /// This ramble's planner agent, or the default for a new planner.
   private var plannerChip: some View {
     let agent = planner?.thread.agent ?? model.plannerAgentSpec?.id ?? model.config.planner.agent
     let modelName = planner?.currentModel ?? model.config.planner.model
@@ -203,7 +202,7 @@ private struct RambleColumn: View {
   let ramble: Ramble
   let itemsOverride: [ChatItem]?
   let busy: Bool
-  /// The planner's transcript is still loading: show neither the intro nor a partial timeline.
+  /// Still loading: show neither the intro nor a partial timeline.
   var loading = false
   let planner: ThreadSession?
   let onComposerFocus: () -> Void
@@ -211,10 +210,9 @@ private struct RambleColumn: View {
   @FocusState private var focused: Bool
 
   private var isFirst: Bool { ramble.plannerThreadID == nil && ramble.entries.isEmpty }
-  /// The planner's rows, not its `items`: `rows` changes only when a row is added, and each
-  /// row invalidates only its own view as it streams. Reading `items` here (or in
-  /// `RambleView`) re-rendered the whole ramble, board included, and re-parsed every
-  /// message on each ~24 ms streaming flush.
+  /// The planner's rows, not its `items`: `rows` changes only when a row is added, and each row
+  /// invalidates only its own view as it streams. Reading `items` here (or in `RambleView`)
+  /// re-renders the whole ramble and re-parses every message on each ~24 ms streaming flush.
   private var rows: [TranscriptRow] { itemsOverride.map(TranscriptRow.rows(for:)) ?? planner?.rows ?? [] }
   private var canSend: Bool { !busy && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -285,13 +283,11 @@ private struct RambleColumn: View {
     .foregroundStyle(Theme.textMuted)
   }
 
-  /// Your rambles and the planner's replies (its plan block hidden: that's the board).
+  /// The planner's plan block is hidden: that's the board.
   private var timeline: some View {
     ScrollViewReader { proxy in
       ScrollView {
-        // Eager on purpose: a ramble is a few dozen variable-height markdown rows, the same
-        // shape as the sidebar and subagent drawer, where LazyVStack's item-phase updates
-        // looped forever and pinned the main thread (603b094, and the drawer after it).
+        // Eager on purpose: LazyVStack looped forever on variable-height markdown rows (603b094).
         VStack(alignment: .leading, spacing: 12) {
           let list = rows
           if list.isEmpty {
@@ -392,8 +388,8 @@ private struct RambleBubble: View {
   }
 }
 
-/// Planner permission requests are answered automatically (reads allowed, anything else
-/// refused), so one only lingers for a moment. Offer Stop, never an allow button.
+/// Planner permission requests are answered automatically (reads allowed, anything else refused),
+/// so one only lingers for a moment. Offer Stop, never an allow button.
 private struct PlannerPermissionNotice: View {
   let session: ThreadSession
 
@@ -413,8 +409,7 @@ private struct PlannerPermissionNotice: View {
   }
 }
 
-/// One planner row. Its own view so a streaming reply re-renders (and re-runs `prose`
-/// over) only this row.
+/// Its own view so a streaming reply re-renders (and re-runs `prose` over) only this row.
 private struct RambleItemRow: View {
   let row: TranscriptRow
   let agent: String
@@ -444,7 +439,7 @@ private struct RambleItemRow: View {
   }
 }
 
-/// What the planner is doing. Observes only the newest row, which is the one streaming.
+/// Observes only the newest row, which is the one streaming.
 private struct RambleActivityLine: View {
   let last: TranscriptRow?
   let count: Int
@@ -459,7 +454,6 @@ private struct RambleActivityLine: View {
   }
 
   private var activity: String {
-    // The newest row is a tool call: show what it's doing.
     if let item = last?.item, item.kind == .tool, let tool = item.tool { return tool.title }
     return isFirst || count <= 2 ? "Untangling your ramble…" : "Revising the plan…"
   }

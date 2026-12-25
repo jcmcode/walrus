@@ -1,8 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-/// File search runs only when the query or its index changes. Keeping the request
-/// with its results prevents a late match from opening a path in a different checkout.
+/// Runs only when the query or its index changes. Keeping the request with its results prevents a
+/// late match from opening a path in a different checkout.
 struct FileSearch: Equatable, Sendable {
   let cwd: String
   let paths: [String]

@@ -1,8 +1,8 @@
 import Foundation
 
-/// Watches one file for changes (writes, atomic replaces, deletes+recreates) and calls
-/// `onChange` on the main queue, debounced. Lightweight DispatchSource; it only polls (every 0.15s,
-/// then every 2s) while the file can't be opened, to catch it coming back.
+/// Watches one file for changes (writes, atomic replaces, deletes+recreates) and calls `onChange`
+/// on the main queue, debounced. It polls (every 0.15s, then every 2s) only while the file can't be
+/// opened, to catch it coming back.
 final class FileWatcher: @unchecked Sendable {
   private let path: String
   @MainActor private var onChange: (@MainActor @Sendable () -> Void)?
@@ -10,8 +10,8 @@ final class FileWatcher: @unchecked Sendable {
   private var source: DispatchSourceFileSystemObject?
   private var pending: DispatchWorkItem?
   private var cancelled = false
-  /// Nobody watched the file for a while (it was being replaced, or couldn't be opened), so a
-  /// write may have gone unseen: the next successful attach tells the viewer to read it again.
+  /// Nobody watched the file for a while, so a write may have gone unseen: the next successful
+  /// attach tells the viewer to read it again.
   private var unwatched = false
 
   @MainActor init(path: String, onChange: @escaping @MainActor @Sendable () -> Void) {
@@ -20,16 +20,16 @@ final class FileWatcher: @unchecked Sendable {
     queue.async { self.attach(retries: 20) }
   }
 
-  // Nothing else references self here (queued work retains it), so tear down directly:
-  // `cancel()` would capture self in a block that outlives deinit and crash.
+  // Nothing else references self here (queued work retains it), so tear down directly: `cancel()`
+  // would capture self in a block that outlives deinit and crash.
   deinit {
     pending?.cancel()
     source?.cancel()
   }
 
   @MainActor func cancel() {
-    // A notification can already be waiting behind this pane's dismissal on the
-    // main queue. Invalidate delivery here before scheduling descriptor cleanup.
+    // A notification can already be waiting behind this pane's dismissal on the main queue.
+    // Invalidate delivery here before scheduling descriptor cleanup.
     onChange = nil
     queue.async {
       self.cancelled = true
@@ -44,8 +44,8 @@ final class FileWatcher: @unchecked Sendable {
     let fd = open(path, O_EVTONLY)
     guard fd >= 0 else {
       unwatched = true
-      // File may be mid-replace (atomic write); try again shortly, then slowly so a file that
-      // reappears much later is still picked up. The retry stops with `cancel()`.
+      // May be mid-replace (atomic write): try again shortly, then slowly so a file that reappears
+      // much later is still picked up. The retry stops with `cancel()`.
       if retries == 0 { NSLog("walrus: file watcher can't open %@; retrying every 2s", path) }
       let delay = retries > 0 ? 0.15 : 2.0
       queue.asyncAfter(deadline: .now() + delay) { [weak self] in self?.attach(retries: max(retries - 1, -1)) }
@@ -58,7 +58,7 @@ final class FileWatcher: @unchecked Sendable {
       let ev = src.data
       self.fire()
       if !ev.isDisjoint(with: [.delete, .rename, .revoke]) {
-        // The inode we watch is gone (editor/agent replaced the file): re-attach to the new one.
+        // The inode we watch is gone (the file was replaced): re-attach to the new one.
         self.reattach(src)
       }
     }

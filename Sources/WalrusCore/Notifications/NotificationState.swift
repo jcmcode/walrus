@@ -1,7 +1,7 @@
 import Foundation
 
-/// Which usage windows have already raised a "nearly used up" alert. It is persisted, so
-/// relaunching at 93% does not alert again for a window the user has already been told about.
+/// Usage windows that already raised a "nearly used up" alert. Persisted, so a relaunch at 93% does
+/// not alert again.
 package struct UsageAlerts: Codable, Equatable, Sendable {
   package static let alertAt = 90.0
   package static let rearmBelow = 75.0
@@ -13,12 +13,11 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
     package var resetsAt: Date?
   }
 
-  /// "agent/label" → when that window resets (0 when unknown), as seconds since 1970.
+  /// "agent/label" → when that window resets (0 when unknown), in seconds since 1970.
   private var alerted: [String: Double] = [:]
-  /// "agent/label" → when the newest sample processed for that window was taken
-  /// (`UsageSnapshot.updated`), as seconds since 1970, whether or not it changed anything. Two
-  /// Walrus processes share this state and each checks its own copy of the samples, so an older
-  /// sample than this is ignored. Missing in files from older builds, which then order nothing.
+  /// "agent/label" → when the newest sample processed was taken (`UsageSnapshot.updated`), in
+  /// seconds since 1970. Two Walrus processes share this state and check their own samples, so an
+  /// older one is ignored. Missing in older files, which then order nothing.
   private var observed: [String: Double] = [:]
 
   package init() {}
@@ -39,14 +38,14 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
 
   package var isEmpty: Bool { alerted.isEmpty }
 
-  /// Windows that just crossed `alertAt`. A window alerts once, then re-arms when it drops below
-  /// `rearmBelow` or when the reset it was alerted for has passed (perhaps while the app was
-  /// closed). An agent missing from `snapshots` (a failed probe) keeps its state.
+  /// Windows that just crossed `alertAt`. Each alerts once, then re-arms below `rearmBelow` or when
+  /// the reset it was alerted for has passed. An agent missing from `snapshots` (a failed probe)
+  /// keeps its state.
   ///
-  /// Two kinds of sample neither alert nor re-arm: one whose own reset time has passed (it
-  /// describes a window that is over, and can stay around for hours while probes pause in the
-  /// background), and one older than the newest already processed for its window (`observed`). A
-  /// sample with no time only counts for a window no dated sample has reached yet.
+  /// Two kinds of sample neither alert nor re-arm: one whose own reset time has passed (its window
+  /// is over, but it can stay around for hours while probes pause), and one older than the newest
+  /// already processed (`observed`). An undated sample only counts until a dated one reached that
+  /// window.
   package mutating func check(_ snapshots: [UsageSnapshot], now: Date = Date()) -> [Alert] {
     let now = now.timeIntervalSince1970
     var out: [Alert] = []
@@ -61,9 +60,8 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
         }
         if let taken { observed[key] = taken }
         if let alertedFor = alerted[key], alertedFor > 0, alertedFor <= now { alerted[key] = nil }
-        // Alerted before the reset time was known: note it as soon as any sample of this
-        // window carries it (not only one still above the threshold), or the window's end
-        // would never re-arm the alert.
+        // Alerted before the reset time was known: note it from any sample that carries it, even
+        // below the threshold, or the window's end would never re-arm the alert.
         if alerted[key] == 0, let reset { alerted[key] = reset }
         if g.percent >= Self.alertAt {
           guard alerted[key] == nil else { continue }
@@ -78,17 +76,15 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
   }
 }
 
-/// Notification state the GUI keeps for itself, beside `state.json`: muted threads and the
-/// usage alerts already raised. Mutes live here and not on `ThreadInfo` because threads
-/// round-trip through the session host, and a host from an older build would drop the field.
+/// The GUI's own state, beside `state.json`. Mutes are not on `ThreadInfo` because threads
+/// round-trip through the session host, and an older host would drop the field.
 package struct NotificationState: Codable, Equatable, Sendable {
   package private(set) var muted: Set<UUID> = []
   package var usage = UsageAlerts()
 
   package init() {}
 
-  /// Every field is optional and a garbled one reads as empty: losing a mute is better than
-  /// losing the file.
+  /// A garbled field reads as empty: losing a mute is better than losing the file.
   package init(from decoder: Decoder) throws {
     let c = try? decoder.container(keyedBy: CodingKeys.self)
     let ids = (try? c?.decodeIfPresent([String].self, forKey: .muted)) ?? []
@@ -106,7 +102,7 @@ package struct NotificationState: Codable, Equatable, Sendable {
 
   package func isMuted(_ thread: UUID) -> Bool { muted.contains(thread) }
 
-  /// Returns whether anything changed, so callers only write the file when it did.
+  /// Returns whether anything changed, so callers only write then.
   @discardableResult
   package mutating func setMuted(_ on: Bool, thread: UUID) -> Bool {
     on ? muted.insert(thread).inserted : muted.remove(thread) != nil
@@ -131,15 +127,14 @@ package struct NotificationState: Codable, Equatable, Sendable {
   }
 }
 
-/// Cross-process store for `notification-state.json`: each change runs a locked
-/// read-modify-write against the latest file on disk (sibling `.lock` file via `flock`)
-/// off the main thread and replaces the file atomically, so two Walrus processes sharing
-/// one store don't overwrite each other's mutes or usage alerts.
+/// Cross-process store for `notification-state.json`: each change is a read-modify-write of the
+/// latest file under a `flock`ed sibling `.lock`, replaced atomically, so two Walrus processes
+/// don't overwrite each other's mutes or alerts.
 package final class NotificationStateStore: @unchecked Sendable {
   package enum ModifyOutcome<T: Sendable>: Sendable {
-    /// The locked read-modify-write succeeded; `state` is what is now on disk.
+    /// `state` is what is now on disk.
     case saved(state: NotificationState, value: T)
-    /// Taking the lock or writing the updated file failed; `onDisk` is what is still on disk.
+    /// Locking or writing failed; `onDisk` is what is still on disk.
     case failed(onDisk: NotificationState)
   }
 
@@ -153,22 +148,19 @@ package final class NotificationStateStore: @unchecked Sendable {
     self.queue = DispatchQueue(label: "walrus.notification-state")
   }
 
-  /// Read the current file. Safe without the lock because writes replace the file atomically.
+  /// Safe without the lock because writes replace the file atomically.
   package func load() -> NotificationState {
     NotificationState.load(from: url)
   }
 
-  /// Read the latest file off the caller's thread.
   package func loadAsync(_ completion: @escaping @Sendable (NotificationState) -> Void) {
     queue.async { [self] in
       completion(load())
     }
   }
 
-  /// Synchronous locked read-modify-write. Call off the main thread.
-  /// `change` returns `(changed, value)`: the file is rewritten atomically only when
-  /// `changed` is true, and the latest state (including other processes' changes) is returned.
-  /// Returns nil when the lock cannot be taken or writing the updated file fails.
+  /// Call off the main thread. The file is rewritten only when `change` returns `changed` true.
+  /// Returns nil when locking or writing fails.
   @discardableResult
   package func modify<T>(
     _ change: (inout NotificationState) -> (changed: Bool, value: T)
@@ -186,9 +178,7 @@ package final class NotificationStateStore: @unchecked Sendable {
     modify { state in (change(&state), ()) }?.state
   }
 
-  /// Run `change` as a locked read-modify-write on this store's background queue, then call
-  /// `completion` with either the persisted state and return value or the state still on disk
-  /// when locking or writing fails.
+  /// `modify` on this store's background queue.
   package func modifyAsync<T: Sendable>(
     _ change: @escaping @Sendable (inout NotificationState) -> (changed: Bool, value: T),
     completion: (@Sendable (ModifyOutcome<T>) -> Void)? = nil
@@ -202,7 +192,6 @@ package final class NotificationStateStore: @unchecked Sendable {
     }
   }
 
-  /// Wait for queued async operations on this store to finish.
   package func flush() {
     queue.sync {}
   }

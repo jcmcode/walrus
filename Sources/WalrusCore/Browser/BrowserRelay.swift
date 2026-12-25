@@ -11,19 +11,14 @@ public struct BrowserEnvelope: Codable, Equatable, Sendable {
   }
 }
 
-/// The session host's browser driver. In bundled builds the bridge and coordinator run in
-/// `walrus-mcp --session-host`, but the pages must live in the GUI so the user can watch them.
-/// The host can't call the GUI (it is the GUI's server), so the GUI long-polls for requests
-/// (`host/browserNext`) and posts each reply back (`host/browserReply`).
-///
-/// Auth stays where it was: the coordinator has already resolved the caller's token and refused
-/// Ramble planners before a request gets here. The GUI only sees requests the host forwards.
+/// Pages live in the GUI, but the bundled host serves the bridge and can't call back. The GUI
+/// long-polls host/browserNext and posts host/browserReply. The coordinator authenticates tokens and
+/// rejects Ramble planners before forwarding.
 @MainActor
 public final class BrowserRelay: BrowserDriver {
   private var queue: [BrowserEnvelope] = []
   private var waiting: [UUID: CheckedContinuation<BrowserReply, Never>] = [:]
-  /// Each call's timeout timer, cancelled once the call ends so a finished call doesn't leave a
-  /// task asleep for up to a minute.
+  /// Cancel completed calls' timers to avoid sleeping tasks for up to a minute.
   private var timers: [UUID: Task<Void, Never>] = [:]
   private var poller: (id: UUID, continuation: CheckedContinuation<BrowserEnvelope?, Never>)?
   private var lastPoll: Date?
@@ -34,8 +29,7 @@ public final class BrowserRelay: BrowserDriver {
   /// Overrides each command's own reply timeout (tests).
   public var replyTimeoutOverride: TimeInterval?
 
-  /// Whether the attached window knows `BrowserCommand.isPageTool` commands, as it said when it
-  /// attached. An older one drops a request it can't decode, and the agent would wait for nothing.
+  /// Older windows silently drop undecodable requests. Check advertised support before forwarding.
   public var supportsPageTools = true
 
   public init() {}
@@ -73,8 +67,7 @@ public final class BrowserRelay: BrowserDriver {
     }
   }
 
-  /// `host/browserNext`: the next request, or nil after `wait` seconds so the GUI polls again.
-  /// A newer poll replaces an older one (a reattached GUI supersedes the previous connection).
+  /// Return nil after wait seconds. A reattached GUI's poll supersedes the previous one.
   public func next(wait: TimeInterval) async -> BrowserEnvelope? {
     lastPoll = Date()
     let started = generation

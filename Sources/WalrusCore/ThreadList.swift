@@ -2,8 +2,8 @@ import Foundation
 
 /// Every project's open threads as one list: the sidebar's Threads tab.
 public enum ThreadList {
-  /// Open threads, the most recently active first whichever project they are in. Archived,
-  /// hidden (planner, Status) and subagent threads are left out, as in a project's own list.
+  /// Across projects use most recent activity first and exclude archived, helper and subagent
+  /// threads.
   public static func recent(
     _ threads: [ThreadInfo], projects: [Project], matching filter: String = ""
   ) -> [ThreadInfo] {

@@ -1,7 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// "Copies on Devices…": where else a local project's repository is, so its chats can run there.
+/// Manages remote device copies where a local project's chats can run.
 struct CopiesSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -11,10 +11,9 @@ struct CopiesSheet: View {
   @State private var working = false
   @State private var error: String?
   @State private var removing: RemoteCopy?
-  /// A device this Mac hasn't connected to: the key to confirm before trying again.
+  /// Unseen host key awaiting confirmation before retrying.
   @State private var hostKey: RemoteHostKey?
 
-  /// Snapshots pass a state to show.
   init(project: Project, previewWorking: Bool = false, previewError: String? = nil, previewHostKey: RemoteHostKey? = nil) {
     self.project = project
     _folder = State(initialValue: "~/" + (project.path as NSString).lastPathComponent)
@@ -83,7 +82,7 @@ struct CopiesSheet: View {
     .padding(18)
     .frame(width: 460)
     .background(Theme.sidebar)
-    // Setting up a new copy sends the repository's history; closing would hide how it went.
+    // Keep open while pushing history so setup status isn't hidden.
     .interactiveDismissDisabled(working)
     .confirmationDialog(
       "Remove this copy from Walrus?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),

@@ -2,21 +2,18 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// What a project on another machine offers. Its files and Git are there, so everything that
-/// reads a checkout on this Mac is refused here, in the model, where a shortcut, the palette
-/// or restored state can't get around it. Views ask the same questions to hide the control.
+/// What a project on another machine offers. Anything that reads a local checkout is refused here
+/// in the model, where a shortcut, the palette or restored state can't get around it.
 extension AppModel {
-  /// `thread` belongs to a remote project, or runs on a device itself. Wider than
-  /// `ThreadInfo.isRemote`: a damaged record can't bring local Git to a remote project.
+  /// Wider than `ThreadInfo.isRemote`: a damaged record can't bring local Git to a remote project.
   func isRemote(_ thread: ThreadInfo) -> Bool { thread.isRemote || project(for: thread)?.isRemote == true }
 
-  /// Guards an action that needs files on this Mac. Beeps, like the other refused shortcuts.
+  /// Guards an action that needs files on this Mac.
   func refusesRemote(_ remote: Bool) -> Bool {
     if remote, !Snapshots.isIsolatedRun { NSSound.beep() }
     return remote
   }
 
-  /// Projects whose files are on this Mac.
   var localProjects: [Project] { projects.filter { !$0.isRemote } }
 
   /// Every project is on a device, so what this Mac has installed doesn't matter.
@@ -24,8 +21,7 @@ extension AppModel {
 
   // MARK: - Agents
 
-  /// Agents to offer in `project`. This Mac's say nothing about a device's: there it is those
-  /// the last check found, or every one turned on until there has been a check.
+  /// On a device: the agents the last check found, or every enabled one before any check.
   func availableAgents(in project: Project?) -> [AgentSpec] {
     guard let project, project.isRemote else { return availableAgents }
     return availableAgents(on: config.remoteDevicesEnabled ? device(for: project) : nil)
@@ -37,7 +33,7 @@ extension AppModel {
     return config.availableAgents { device.agents?.contains($0.id) ?? true }
   }
 
-  /// Agents on the machine `thread` runs on, whichever its project is on.
+  /// Agents on the machine `thread` runs on.
   func availableAgents(for thread: ThreadInfo) -> [AgentSpec] {
     isRemote(thread) ? availableAgents(on: config.remoteDevicesEnabled ? device(for: thread) : nil) : availableAgents
   }
@@ -60,8 +56,8 @@ extension AppModel {
 
   // MARK: - Panels
 
-  /// The thread the Changes inspector is open on. A file being read takes its place. Whether it
-  /// is open is one saved setting for every thread, so a remote one just doesn't show it.
+  /// The thread the Changes inspector is open on. A file being read takes its place. Being open is
+  /// one saved setting for every thread, so a remote one just doesn't show it.
   var inspectorPlace: (cwd: String, thread: UUID?)? { showDiff && reader == nil && offersInspector ? workPlace : nil }
 
   var offersInspector: Bool { chromeThread.map(isRemote) != true }
@@ -69,11 +65,10 @@ extension AppModel {
   /// Code view edits files of the active project's checkout.
   var offersCode: Bool { newThreadTarget?.isRemote != true }
 
-  /// Whether a shell can start in the thread's folder. One in an anchor would look like the
-  /// project and be an empty folder on the wrong machine.
+  /// A shell in an anchor would look like the project and be an empty folder on the wrong machine.
   func canOpenTerminal(in thread: ThreadInfo) -> Bool { !worktreeUnavailable(thread.id) && !isRemote(thread) }
 
-  /// The project a new Ramble is for. Its planner reads the checkout, and its tasks get worktrees.
+  /// The project a new Ramble is for: its planner reads the checkout, and its tasks get worktrees.
   var rambleTarget: Project? { newThreadTarget.flatMap { $0.isRemote ? nil : $0 } }
 
   // MARK: - Where it is
@@ -82,17 +77,15 @@ extension AppModel {
 
   func deviceName(_ thread: ThreadInfo) -> String { device(for: thread)?.displayName ?? "a removed device" }
 
-  /// The machine a thread runs on, for whatever shows the thread. Nil on this Mac, which is
-  /// never named: a chat that says nothing is here.
+  /// The machine a thread runs on. Nil on this Mac, which is never named.
   func deviceLabel(_ thread: ThreadInfo) -> String? { isRemote(thread) ? deviceName(thread) : nil }
 
-  /// `displayPath`, naming the device too: "/srv/app on Build box".
+  /// `displayPath` plus the device: "/srv/app on Build box".
   func displayPlace(_ project: Project) -> String {
     project.isRemote ? "\(displayPath(project)) on \(deviceName(project))" : displayPath(project)
   }
 
-  /// A project's name where several are listed: a checkout here and one on a server are often
-  /// called the same.
+  /// A project's name in lists: a checkout here and one on a server often share a name.
   func menuName(_ project: Project) -> String {
     project.isRemote ? "\(project.name) on \(deviceName(project))" : project.name
   }
@@ -108,8 +101,7 @@ extension AppModel {
   }
 }
 
-/// The machine a thread runs on, on a line of text: the glyph and the name. Nothing for a
-/// thread on this Mac. `DeviceBadge` is the same as a chip, where the row has chips.
+/// The machine a thread runs on, inline; nothing on this Mac. `DeviceBadge` is the chip form.
 struct DeviceMark: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
@@ -158,13 +150,11 @@ struct DevicesSettingsButton: View {
   }
 }
 
-/// Names the device a project or a thread is on; nothing for one on this Mac.
 struct DeviceBadge: View {
   static let symbol = "server.rack"
   @Environment(AppModel.self) private var model
   var project: Project?
   var thread: ThreadInfo?
-  /// Longest name shown whole.
   var limit = 22
 
   /// The name, and the whole place for the tooltip.

@@ -1,12 +1,10 @@
 import SwiftUI
 import WalrusCore
 
-/// Text first, then the active theme's colors, then the themes themselves: the short controls
-/// people come back to stay above the long grid.
+/// Short controls stay above the long theme grid.
 struct AppearanceSettings: View {
   @Environment(AppModel.self) private var model
 
-  /// The active theme's own accent first, then the presets (minus any duplicate of it).
   private var swatches: [(name: String, hex: String)] {
     let theme = ThemePalette.resolve(model.config.appearance)
     let own = (name: "\(theme.name) default", hex: theme.accentHex)

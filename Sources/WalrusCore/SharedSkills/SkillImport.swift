@@ -174,8 +174,8 @@ package struct SkillImport: Sendable {
     return (fields, body, Array(map))
   }
 
-  /// Rewrite complete fields, including folded lines, without dropping any
-  /// optional settings, scripts or references from the reviewed download.
+  /// Rewrites complete fields, including folded lines, without dropping optional settings, scripts
+  /// or references from the reviewed download.
   package func completed(name: String, summary: String) throws -> Self {
     guard incomplete, let entry = contents.entries["SKILL.md"] else { return self }
     let (_, body, pairs) = try frontmatter()

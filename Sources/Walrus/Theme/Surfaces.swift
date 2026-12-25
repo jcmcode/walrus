@@ -1,12 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// Content shares a single contrast backing with the window. The material only changes
-/// how much desktop shows through and how the floating chrome catches light.
 enum SurfaceRole: Sendable {
   case content, bar, sidebar, floating, panel, popover, controls, field
 
-  /// Flat fill for the role (nil means "draw nothing").
   var flatColor: Color? {
     switch self {
     case .content, .field: Theme.bg
@@ -19,21 +16,18 @@ enum SurfaceRole: Sendable {
 }
 
 extension Theme {
-  /// Drop shadow under floating cards. Glass draws its own depth, so it gets a lighter one.
+  /// Lighter on glass themes since glass provides its own depth.
   static func floatShadow(_ flatOpacity: Double) -> Color {
     guard isGlass else { return shadow(flatOpacity) }
     return .black.opacity(isLight ? flatOpacity * 0.3 : flatOpacity * 0.6)
   }
 
-  /// Scrim behind modal overlays (command palette).
   static var scrim: Color {
     guard isGlass else { return .black.opacity(0.45) }
     return .black.opacity(isLight ? 0.12 : 0.32)
   }
 
-  /// Corner radius for floating glass cards (inset sidebar, rail).
   static var floatingRadius: CGFloat { 10 * palette.radiusScale }
-  /// Gap between floating glass cards and the window edge.
   static let floatingInset: CGFloat = 6
 }
 
@@ -54,8 +48,7 @@ extension SurfaceRole {
     }
   }
 
-  /// Native glass can change brightness as the window moves. Draw the palette layer
-  /// above the effect so controls retain a predictable foreground and background.
+  /// Palette fill drawn over native glass so control contrast doesn't shift with desktop brightness.
   func chromeFill(in palette: ThemePalette) -> Color {
     switch self {
     case .floating: palette.sidebar
@@ -74,7 +67,7 @@ extension SurfaceRole {
   }
 }
 
-/// Bitmap rendering cannot capture native glass or sample the desktop behind the window.
+/// Controls glass rendering in snapshots (bitmap can't capture native glass or desktop).
 enum SurfacePreview {
   case live, bitmap, reducedTransparency
 }
@@ -91,24 +84,16 @@ extension EnvironmentValues {
 }
 
 extension View {
-  /// Background for a surface role in a rectangle. Flat themes: identical to
-  /// `.background(color)` with the role's palette color.
   func themedSurface(_ role: SurfaceRole) -> some View {
     themedSurface(role, in: Rectangle())
   }
 
-  /// Background for a surface role clipped to `shape`. Flat themes: identical to
-  /// `.background(color, in: shape)`. Glass themes: Liquid Glass for chrome roles.
-  /// `interactive` makes glass react to pointer/press (use for clickable controls).
-  ///
-  /// The view tree has the same shape for every theme (no branches around `self`), so a
-  /// theme switch never resets the state of the views inside.
+  /// Keeps the view tree identical across themes (no branches around `self`) so switching themes preserves child state.
   func themedSurface<S: Shape>(_ role: SurfaceRole, in shape: S, interactive: Bool = false) -> some View {
     background(role.fill, in: shape)
       .background { GlassLayer(role: role, shape: shape, interactive: interactive) }
   }
 
-  /// A rounded fill with a 1pt outline of the same radius: the chip, card and field look.
   @MainActor func outlined(
     _ fill: Color, stroke: Color = Theme.border, radius: CGFloat = Theme.radiusSmall
   ) -> some View {
@@ -116,21 +101,17 @@ extension View {
       .overlay(RoundedRectangle(cornerRadius: radius).stroke(stroke, lineWidth: 1))
   }
 
-  /// Keeps a view mounted but unseen: no clicks, and nothing for VoiceOver.
+  /// Hides a view while keeping it mounted (disables hit-testing and accessibility).
   func shown(_ shown: Bool) -> some View {
     opacity(shown ? 1 : 0).allowsHitTesting(shown).accessibilityHidden(!shown)
   }
 
-  /// Just the glass half of `themedSurface` (draws nothing for flat themes or non-glass
-  /// roles). Use with `.background(role.fill, in: shape)` when the glass must sit outside a
-  /// clip or overlay.
+  /// Glass-only half of `themedSurface`, for when glass must sit outside a clip or overlay.
   func surfaceGlass<S: Shape>(_ role: SurfaceRole, in shape: S, interactive: Bool = false) -> some View {
     background { GlassLayer(role: role, shape: shape, interactive: interactive) }
   }
 }
 
-/// The glass half of `themedSurface`: draws nothing unless a glass theme is active and the
-/// role is a glass role.
 private struct GlassLayer<S: Shape>: View {
   let role: SurfaceRole
   let shape: S
@@ -167,8 +148,7 @@ private struct GlassLayer<S: Shape>: View {
   }
 }
 
-/// The main window and the detached island can both sit directly over a bright desktop.
-/// Give them the same contrast backing and honor Reduce Transparency in either window.
+/// Shared contrast backing for the main window and detached island, honoring Reduce Transparency.
 struct WindowSurface: View {
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @Environment(\.surfacePreview) private var preview

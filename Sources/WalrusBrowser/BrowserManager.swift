@@ -2,22 +2,19 @@ import Foundation
 import Observation
 import WalrusCore
 
-/// The pages, one per agent thread, and the `BrowserDriver` that runs `browser_*` calls on
-/// them. The app owns one (its panes show the pages); `acp-smoke` owns a headless one.
+/// One page per thread, shared with the app's panes or headless in acp-smoke.
 @MainActor
 @Observable
 public final class BrowserManager: BrowserDriver {
   public private(set) var pages: [BrowserPage] = []
-  /// Only creation offers the page to the workspace. A hidden or replaced pane stays hidden
-  /// through later calls, including navigation, until shown explicitly or closed and reopened.
+  /// Only creation may dock a page. Later calls must respect a hidden or replaced pane.
   @ObservationIgnored public var onOpen: ((BrowserPage) -> Void)?
   /// A page closed (agent, user or thread removal): the app removes its pane.
   @ObservationIgnored public var onClose: ((BrowserPage) -> Void)?
-  /// The app's own view of the calling thread's lineage: nil to proceed, or why not (archived,
-  /// deleted). It may wait briefly for a subagent the session host made a moment ago.
+  /// Check ancestry for archived or deleted threads. A new host subagent may take time to appear.
   @ObservationIgnored public var admit: ((ThreadInfo) async -> BrowserAdmission)?
-  /// The app's own setting, which wins over what a request carries and reaches open pages at
-  /// once. Nil (acp-smoke) uses each request's value.
+  /// App settings override requests immediately on all pages. Nil lets acp-smoke use request
+  /// settings.
   public var allowExternal: Bool? {
     didSet {
       guard let allowExternal, allowExternal != oldValue else { return }
@@ -25,8 +22,7 @@ public final class BrowserManager: BrowserDriver {
     }
   }
 
-  /// Threads archived or deleted in the app. A call the host admitted just before that can
-  /// still arrive; it mustn't bring a pane back.
+  /// Reject calls admitted by the host before archival or deletion so they can't reopen a pane.
   private var retired: Set<UUID> = []
 
   static let takenOverMessage =
@@ -87,14 +83,12 @@ public final class BrowserManager: BrowserDriver {
     onClose?(page)
   }
 
-  /// The thread is gone (deleted or archived): its browser goes with it, and later calls
-  /// for it are refused until `reinstate`.
+  /// Close the page and refuse calls until reinstate.
   public func retire(thread id: UUID) {
     retired.insert(id)
     if let page = page(thread: id) { close(page) }
   }
 
-  /// The thread was unarchived.
   public func reinstate(thread id: UUID) {
     retired.remove(id)
   }

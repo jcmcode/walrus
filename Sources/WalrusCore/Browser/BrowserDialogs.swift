@@ -1,15 +1,8 @@
 import Foundation
 
-/// How a browser action answers the JavaScript dialogs (`alert`, `confirm`, `prompt`) the page
-/// raises while it runs. Nobody is there to click a headless page's dialog, so Walrus answers
-/// it at once and tells the agent in the action's reply.
-///
-/// The default is to dismiss, as Playwright does. Accepting a `confirm` unasked would let an
-/// agent that clicked "Delete project" destroy it without ever learning a dialog appeared;
-/// dismissing is the outcome that changes nothing. A flow that needs the dialog accepted
-/// fails visibly instead, and the reply names the dialog and how to retry
-/// (`dialog: "accept"`), so the agent decides with the dialog's text in front of it.
-/// An `alert` has only OK, so it is closed either way.
+/// Headless dialogs need immediate answers. Dismiss by default (as Playwright does) to prevent
+/// unintended destructive confirmations. Report the text and how to retry with explicit acceptance.
+/// Alerts only have OK.
 public struct BrowserDialogPolicy: Codable, Equatable, Sendable {
   public enum Response: String, Codable, Sendable { case accept, dismiss }
 
@@ -27,8 +20,7 @@ public struct BrowserDialogPolicy: Codable, Equatable, Sendable {
     BrowserTools.click, BrowserTools.type, BrowserTools.pressKey, BrowserTools.navigate, BrowserTools.evaluate,
   ]
 
-  /// The `dialog` / `prompt_text` arguments of a `browser_*` call; nil when neither is given.
-  /// `prompt_text` alone means accept, since text only matters to an accepted prompt.
+  /// prompt_text alone implies acceptance.
   public static func parse(tool: String, arguments args: JSON) throws -> BrowserDialogPolicy? {
     // Not `flatMap { $0.isNull ? nil : $0 }`: JSON is nil-literal expressible, so that `nil` is `.null`.
     func present(_ key: String) -> JSON? {
@@ -60,8 +52,6 @@ public enum BrowserDialogKind: String, Sendable {
   case alert, confirm, prompt
 }
 
-/// How Walrus answered one dialog: what WebKit gets back, and the line the console and the
-/// action's reply show.
 public struct BrowserDialogOutcome: Equatable, Sendable {
   public var accepted: Bool
   /// A prompt's answer; nil when it was dismissed (the page sees `null`).
@@ -93,9 +83,7 @@ public struct BrowserDialogOutcome: Equatable, Sendable {
   }
 }
 
-/// What an action's reply adds after the page summary: what happened that the agent didn't
-/// ask for and couldn't otherwise see (dialogs, a popup loaded into this page, an ignored
-/// download), then console errors and failed requests. Only entries logged since the action started count.
+/// Append unexpected events, then console errors and failed requests since the action began.
 public enum BrowserEvents {
   public static let maxEvents = 5
   public static let maxErrors = 3

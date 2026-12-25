@@ -15,13 +15,11 @@ struct TokenLogState: Codable, Equatable {
   var fileID: Int?
 }
 
-/// Turns each agent's own session log into token events. Everything is read only. Cursor is
-/// missing because neither its local files nor its ACP replies carry token counts.
+/// Read only. Cursor reports no token counts in local logs or ACP replies.
 package enum TokenLogs {
   // MARK: Claude
 
-  /// A line of `~/.claude/projects/**/*.jsonl`. Keyed by message id: one answer spans several
-  /// lines, and resumed sessions start with a copy of the old ones.
+  /// Key ~/.claude/projects/**/*.jsonl by message ID across repeated blocks and resumed sessions.
   static func claude(_ line: UnsafeRawBufferPointer, _ state: inout TokenLogState) -> TokenEvent? {
     guard contains(line, "\"usage\""), contains(line, "\"assistant\""), let o = object(line),
       o["type"] as? String == "assistant", let message = o["message"] as? [String: Any],
@@ -45,13 +43,9 @@ package enum TokenLogs {
     "\"token_usage_record\"", "\"token_count\"", "\"turn_context\"", "\"session_meta\"", "\"thread_settings_applied\"",
   ]
 
-  /// A line of a Codex rollout. Newer versions write a `token_usage_record` per response;
-  /// older ones only repeat a `token_count` with the session's running total. Both are keyed by
-  /// that total, so a log that has both counts each response once.
-  ///
-  /// A session that continues another opens by repeating that one's last `token_count`, which
-  /// must not count again. Its total gives it away, or else the first record does by adding to
-  /// it; by then it may be saved, so its key goes in `retracted`.
+  /// Key per-response token_usage_record and legacy repeated token_count by running total to
+  /// deduplicate mixed logs. Continued sessions repeat the parent's last count. If the first record
+  /// reveals that duplicate after saving, retract its key.
   static func codex(
     _ line: UnsafeRawBufferPointer, session: String, _ state: inout TokenLogState, retracted: inout Set<String>
   ) -> TokenEvent? {
@@ -108,9 +102,8 @@ package enum TokenLogs {
 
   // MARK: Antigravity
 
-  /// Every request in one `~/.gemini/antigravity-cli/conversations/*.db`. Its rows are
-  /// protobuf without a published schema; the field numbers were worked out from real
-  /// conversations (agy 1.5, Dec 2026), and rows that don't fit are skipped.
+  /// Infer unpublished protobuf fields from agy 1.5 conversations (Dec 2026) in
+  /// ~/.gemini/antigravity-cli/conversations/*.db. Skip incompatible rows.
   static func antigravity(_ path: String) throws -> [TokenEvent] {
     let db = try SQLiteFile(path, readOnly: true)
     try db.run("BEGIN")  // one view of a conversation that may be running
@@ -146,8 +139,7 @@ package enum TokenLogs {
 
   private static let effortSuffixes: Set<Substring> = ["minimal", "low", "medium", "high", "xhigh", "max"]
 
-  /// The name prices are listed under: no release date, and for Antigravity no effort level
-  /// ("claude-opus-5-5-high").
+  /// Strip release dates and Antigravity effort suffixes for price lookup.
   package static func canonical(_ model: String, dropEffort: Bool = false) -> String {
     var parts = model.split(separator: "-")
     if parts.count > 1, let last = parts.last, last.count == 8, last.allSatisfy(\.isNumber) { parts.removeLast() }

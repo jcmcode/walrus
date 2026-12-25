@@ -1,8 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// Assign an issue/PR to an agent: pick the agent, (optionally) a fresh worktree, and edit the
-/// prefilled first message. Sibling of NewThreadSheet, and laid out like it.
 struct AssignGitHubItemSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -146,7 +144,6 @@ struct AssignGitHubItemSheet: View {
     }
   }
 
-  /// What the choice above does to the checkout, when the branch field doesn't already say it.
   private var workspaceNote: String? {
     guard newWorktree else { return "Works in the project's own checkout, as it is now." }
     guard item.kind == .pullRequest else { return nil }
@@ -157,7 +154,6 @@ struct AssignGitHubItemSheet: View {
   }
 
   private func create() {
-    // Capture everything at submit time.
     let p = project
     let it = item
     let ag = agent
@@ -169,8 +165,7 @@ struct AssignGitHubItemSheet: View {
     error = nil
     let m = model
     m.preparingThreadWorkspaces += 1
-    // A fork's code must not be set up (local files copied in, a command run) unasked.
-    // One whose origin isn't known (an old cached item) is treated the same.
+    // Never run worktree setup (file copies/commands) unasked on fork or unknown-origin PRs.
     let fork = wt && it.mayBeFromFork
     Task {
       defer { m.preparingThreadWorkspaces -= 1 }
@@ -178,9 +173,8 @@ struct AssignGitHubItemSheet: View {
         GitHubAssign.prepareWorkspace(repo: p.path, item: it, branch: b, worktree: wt, root: root, deferUpdate: fork)
       }.value
       if case .success(let ws) = result, fork {
-        // An existing checkout of this pull request may already be another thread's. Every
-        // thread working there gets the fork mark before the fork's commits arrive, so none
-        // of them can cut a subagent worktree that is then set up on that code.
+        // Mark all threads sharing this checkout before fast-forwarding fork commits so none
+        // can spawn a subagent worktree that runs setup on untrusted code.
         let here = Git.canonicalPath(ws.cwd)
         for owner in m.threads
         where owner.isWorktree && Git.canonicalPath(owner.effectiveWorktreePath) == here

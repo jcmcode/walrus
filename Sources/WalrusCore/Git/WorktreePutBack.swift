@@ -3,32 +3,29 @@ import Foundation
 
 /// Puts the files saved at a removal back into a checkout Git has just made.
 ///
-/// Every file is first written in full to a folder beside the checkout and compared with its
-/// saved ID. Only then does it take its place, by a rename, so a full disk or a Git that gives
-/// up leaves the old file and never half of a new one. Every path stands for itself: one that
-/// can't be put back is named, and the rest still are. Only paths that had changes are
-/// written, and only over what was there at the start: someone may already be working here.
+/// Each file is written in full beside the checkout, compared with its saved ID, and only then
+/// renamed into place, so a full disk or a failing Git never leaves half a file. A path that can't
+/// be put back is named and the rest still are. Only changed paths are written, and only over what
+/// was there at the start: someone may already be working here.
 struct WorktreePutBack {
   let path: String
   let main: String
   let head: String
   let work: String
-  /// The saved blobs are the bytes that were on disk. Notes from an older build have what Git
-  /// would commit, so there its filters have the last word, except for `raw`.
+  /// The saved blobs are the bytes that were on disk. Older notes have what Git would commit, so
+  /// there its filters have the last word, except for `raw`.
   let exact: Bool
   let raw: Set<String>
-  /// Where files are prepared. On the checkout's disk, and named in the marker, so a later
-  /// Walrus can clear what a crash leaves.
+  /// Where files are prepared: on the checkout's disk, and named in the marker so a later Walrus
+  /// can clear what a crash leaves.
   let stage: String
-  /// Git in the checkout, optionally with standard input from a file, another index, and
-  /// standard output to a file.
+  /// Optionally with stdin from a file, another index, and stdout to a file.
   let git: (_ args: [String], _ input: URL?, _ index: String?, _ output: String?) -> Shell.Result
 
-  /// Paths that aren't as they were saved.
   private(set) var failed = [String]()
-  /// The disk was full. Freeing space is all it takes to try again.
+  /// Freeing space is all it takes to try again.
   private(set) var outOfSpace = false
-  /// The preparing folder, if a file someone else wrote is in it.
+  /// The preparing folder, if someone else's file is in it.
   private(set) var leftover: String?
 
   private struct Change {
@@ -65,9 +62,8 @@ struct WorktreePutBack {
     failed += missing
     Git.recreateCheckpoint?(.prepared)
 
-    // What goes comes before what is new. A folder has to be empty before a file can take its
-    // name, and a name in another case can be the same file. If the new one isn't ready, the
-    // old ones stay.
+    // Removals come first: a folder has to be empty before a file can take its name, and a name in
+    // another case can be the same file. If the new one isn't ready, the old ones stay.
     let kept = keptSpellings(changes)
     let waiting = Set(missing.map { Git.checkoutKey($0, ignoringCase: true) })
     func isWaited(_ name: String) -> Bool {
@@ -106,7 +102,7 @@ struct WorktreePutBack {
       let info = String(decoding: fields[i], as: UTF8.self).dropFirst().split(separator: " ")
       guard info.count == 5 else { return nil }
       let name = String(decoding: fields[i + 1], as: UTF8.self)
-      // Not a name this disk can hold, or one that must never be written.
+      // A name this disk can't hold, or one that must never be written.
       guard Data(name.utf8) == Data(fields[i + 1]), !name.split(separator: "/", omittingEmptySubsequences: false)
         .contains(where: { $0.isEmpty || $0 == "." || $0 == ".." || $0.lowercased() == ".git" }) else {
         failed.append(name)
@@ -117,10 +113,10 @@ struct WorktreePutBack {
     return changes
   }
 
-  /// Files with the committed content, but not with the bytes Git just wrote for it: someone had
-  /// changed only the line endings, or the attributes. One that isn't as Git wrote it is left
-  /// alone. Git is asked last: an edit before that shows up there, and a later one changes what
-  /// `before` noted, which `install` compares.
+  /// Files with the committed content but not the bytes Git just wrote: only the line endings or
+  /// attributes had changed. One that isn't as Git wrote it is left alone. Git is asked last: an
+  /// earlier edit shows up there, and a later one changes what `before` noted, which `install`
+  /// compares.
   private mutating func convertedByGit(_ changes: [Change]) -> [Change]? {
     guard exact || !raw.isEmpty else { return [] }
     let tree = Shell.runBytes(["git", "-C", main, "ls-tree", "-r", "-z", work], timeout: 60, env: Shell.gitEnvironment())
@@ -145,9 +141,9 @@ struct WorktreePutBack {
     return different.filter { !edited.contains($0.name) }
   }
 
-  /// Already as it was saved. With filters, Git calls files changed that nobody touched.
+  /// With filters, Git calls files changed that nobody touched.
   private func unchangedOnDisk(_ changes: [Change]) -> Set<String> {
-    // Not under a name that only differs in case from one that has to go.
+    // Not under a name that differs only in case from one that has to go.
     let gone = Git.volumeIgnoresCase(path) ? Set(changes.filter(\.isGone).map { Git.checkoutKey($0.name, ignoringCase: true) }) : []
     return Set(changes.filter { change in
       guard !change.isGone, !change.isSubmodule, let found = info(change.name), isRight(found, change),
@@ -156,8 +152,8 @@ struct WorktreePutBack {
     }.map(\.name))
   }
 
-  /// Where case doesn't count, two names in a tree can be one file. Don't delete it under one
-  /// name when the saved work has it under the other.
+  /// Where case doesn't count, two names in a tree can be one file: don't delete it under one when
+  /// the saved work has it under the other.
   private func keptSpellings(_ changes: [Change]) -> Set<String> {
     let gone = changes.filter(\.isGone)
     guard !gone.isEmpty, Git.volumeIgnoresCase(path) else { return [] }
@@ -169,7 +165,7 @@ struct WorktreePutBack {
     return Set(gone.map(\.name).filter { staying.contains(Git.checkoutKey($0, ignoringCase: true)) })
   }
 
-  /// The ID Git gives these bytes. Nil when they can't all be read.
+  /// Nil when the bytes can't all be read.
   static func blobID(_ file: String, like id: String) -> String? {
     var found = stat()
     guard lstat(file, &found) == 0 else { return nil }
@@ -203,7 +199,6 @@ struct WorktreePutBack {
 
   // MARK: - Preparing
 
-  /// The verified file for each name that could be prepared.
   private mutating func prepare(_ files: [Change]) -> [String: String] {
     guard !files.isEmpty else { return [:] }
     for folder in [stage, stage + "/new"] where mkdir(folder, 0o700) != 0 {
@@ -215,11 +210,11 @@ struct WorktreePutBack {
     if git(["read-tree", work], nil, index, nil).ok { checkOut(files, index: index, into: tree) }
     for (i, change) in files.enumerated() {
       let file = stage + "/new/\(i)", made = tree + "/" + change.name, part = stage + "/part"
-      // What Git wrote, if it is all there and no filter changed it. Otherwise the bytes themselves.
+      // What Git wrote, if whole and unchanged by filters. Otherwise the bytes themselves.
       if isSaved(made, change), rename(made, file) == 0 { ready[change.name] = file }
       else {
         _ = unlink(made)
-        // Only whole files get a name in `new`, so what a crash leaves half done is known.
+        // Only whole files get a name in `new`, so a crash's half-done ones are known.
         if writeBlob(change, to: part), isSaved(part, change), rename(part, file) == 0 { ready[change.name] = file }
         else {
           // Before the half that was written makes room again, and after it.
@@ -236,13 +231,12 @@ struct WorktreePutBack {
     return ready
   }
 
-  /// Git can give up on all files because of one, so those that are missing afterwards are
-  /// tried again in halves.
+  /// Git can give up on all files because of one, so missing ones are tried again in halves.
   private func checkOut(_ files: [Change], index: String, into tree: String) {
     let list = stage + "/list"
     guard (try? Data(files.map { $0.name + "\0" }.joined().utf8).write(to: URL(fileURLWithPath: list))) != nil else { return }
     let args = ["checkout-index", "-q", "-z", "--stdin", "--prefix=" + tree + "/"]
-    // The saved attributes, not those that are in the checkout so far. Older Gits can't.
+    // The saved attributes, not the checkout's. Older Gits can't.
     var result = git(["--attr-source=" + work] + args, URL(fileURLWithPath: list), index, nil)
     if result.status == 129 { result = git(args, URL(fileURLWithPath: list), index, nil) }
     if result.ok { return }
@@ -254,7 +248,7 @@ struct WorktreePutBack {
     checkOut(Array(missing.dropFirst(missing.count / 2)), index: index, into: tree)
   }
 
-  /// With a little to spare for the disk's own bookkeeping.
+  /// With a little to spare for the disk's bookkeeping.
   static func hasRoom(for size: Int64, at path: String) -> Bool {
     var disk = statfs()
     guard statfs(path, &disk) == 0 else { return true }
@@ -275,7 +269,6 @@ struct WorktreePutBack {
     return chmod(file, (change.new == "100755" ? 0o777 : 0o666) & ~mask) == 0
   }
 
-  /// All bytes are there, and have reached the disk's own bookkeeping.
   private mutating func isSaved(_ file: String, _ change: Change) -> Bool {
     var found = stat()
     guard lstat(file, &found) == 0, isRight(found, change) else { return false }
@@ -290,7 +283,7 @@ struct WorktreePutBack {
     }
     if Self.blobID(file, like: change.id) == change.id { return true }
     guard !exact, !change.isLink, !raw.contains(change.name) else { return false }
-    // Written by Git's filters. It is right if they would turn it into what was saved.
+    // Written by Git's filters: right if they would turn it into what was saved.
     return git(["hash-object", "--path=" + change.name, "--", file], nil, nil, nil).stdout.trimmingCharacters(in: .newlines) == change.id
   }
 
@@ -328,7 +321,7 @@ struct WorktreePutBack {
       && found.st_mtimespec.tv_sec == start.st_mtimespec.tv_sec && found.st_mtimespec.tv_nsec == start.st_mtimespec.tv_nsec
   }
 
-  /// Takes the old file away, and folders that were only there for it. True when it is gone.
+  /// Also removes folders that were only there for it. True when it is gone.
   private func remove(_ change: Change) -> Bool {
     let fd = open(change.folder)
     guard fd >= 0 else { return true }  // its folder isn't there either
@@ -366,8 +359,8 @@ struct WorktreePutBack {
     return true
   }
 
-  /// One rename, or one exchange with the old file. If that turns out not to be the file from
-  /// the start, someone has just saved another there. It goes back, and the path is named.
+  /// One rename, or one exchange with the old file. If that isn't the file from the start, someone
+  /// just saved another: it goes back, and the path is named.
   private mutating func install(_ file: String, _ change: Change) -> Bool {
     var isOurs = true
     defer { if isOurs { _ = unlink(file) } }
@@ -377,7 +370,7 @@ struct WorktreePutBack {
     defer { close(fd) }
     if let found = Self.info(change.leaf, in: fd) {
       if found.st_mode & S_IFMT == S_IFDIR {
-        // Only an empty folder gives way. Whatever is in it isn't in the saved work.
+        // Only an empty folder gives way: whatever is in it isn't in the saved work.
         guard Self.removeEmpty(change.leaf, in: fd) else { return false }
       } else {
         guard isUntouched(found, change.name) else { return false }
@@ -398,7 +391,7 @@ struct WorktreePutBack {
     return false
   }
 
-  /// A folder with nothing but folders in it.
+  /// Holding nothing but folders.
   private static func removeEmpty(_ name: String, in parent: Int32) -> Bool {
     if unlinkat(parent, name, AT_REMOVEDIR) == 0 { return true }
     let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -412,9 +405,8 @@ struct WorktreePutBack {
     return names.allSatisfy { removeEmpty($0, in: fd) } && unlinkat(parent, name, AT_REMOVEDIR) == 0
   }
 
-  /// Clear a folder a crash left. A file there is a saved one, or an old one that was just
-  /// exchanged for it. Any other can be someone's, exchanged at the wrong moment, and stays.
-  /// True when nothing is left.
+  /// Clears a folder a crash left. A saved file, or an old one just exchanged for it, goes; any
+  /// other can be someone's and stays. True when nothing is left.
   static func clear(_ stage: String, versions: [String], main: String) -> Bool {
     guard Git.entryExists(stage) else { return true }
     for name in ["tree", "part", "index", "index.lock", "list"] { try? FileManager.default.removeItem(atPath: stage + "/" + name) }

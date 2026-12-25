@@ -1,8 +1,6 @@
 import Foundation
 
-/// A repository's files, the functions and types in them, and which uses which.
-/// Read from the source as it is on disk, without a compiler, a language server or running
-/// anything in it, so it opens in any checkout. A link it can't be sure of is marked so.
+/// Read source without compiling or running checkout code. Flag uncertain links.
 package struct CodeMap: Sendable {
   package struct File: Sendable {
     package var path: String
@@ -45,7 +43,6 @@ package struct CodeMap: Sendable {
   package var skipped = 0
   /// Set when the files couldn't be listed.
   package var error: String?
-  /// Links by symbol.
   package private(set) var outgoing: [[Int]] = []
   package private(set) var incoming: [[Int]] = []
   /// The first screen's boxes, without and with the tests: every level asks for them.
@@ -65,7 +62,6 @@ package struct CodeMap: Sendable {
     testAreas = findAreas(tests: true)
   }
 
-  /// `ThreadSession.send`: a member with its type.
   package func title(_ symbol: Int) -> String {
     let s = symbols[symbol]
     guard let parent = s.parent, symbols[parent].kind != .file else { return s.name }
@@ -98,8 +94,7 @@ package struct CodeMap: Sendable {
     return readableExtensions.contains(ext) && !path.hasSuffix(".d.ts") && !path.hasSuffix(".min.js")
   }
 
-  /// A file of the checkout, unless it is too big, not a plain file, or a link to somewhere
-  /// outside: the map shows a project, not what a link in it happens to point at.
+  /// Reject oversized files, nonregular files and links outside the checkout.
   package static func contents(_ path: String, in cwd: String) -> Data? {
     let root = URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path
     return contents(path, cwd: cwd, rootPrefix: root == "/" ? root : root + "/")
@@ -114,8 +109,7 @@ package struct CodeMap: Sendable {
     return FileManager.default.contents(atPath: file.path)
   }
 
-  /// Reads the checkout at `cwd`. Synchronous and uses every core: call off the main thread.
-  /// Nil when `cancelled` said so before it was done.
+  /// Synchronous and CPU-intensive. Run off the main thread. Cancellation returns nil.
   package static func read(cwd: String, cancelled: @Sendable () -> Bool = { false }) -> CodeMap? {
     let listing = FileIndex.listing(cwd: cwd, limit: 100_000)
     var map = CodeMap()
@@ -159,7 +153,6 @@ package struct CodeMap: Sendable {
     return map
   }
 
-  /// From sources in memory, for tests and samples.
   package static func read(sources: [String: String]) -> CodeMap {
     var map = CodeMap()
     let scanned = sources.keys.filter(reads).sorted().map { path in

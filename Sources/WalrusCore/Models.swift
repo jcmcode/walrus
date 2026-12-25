@@ -1,7 +1,6 @@
 import Foundation
 
-// Shared data model. UI and the ACP layer both build on these types, so keep
-// changes additive.
+// Keep shared UI and ACP model changes additive.
 
 public struct Project: Codable, Identifiable, Hashable, Sendable {
   public var id: UUID
@@ -18,25 +17,21 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
   public var lastAgent: String?
   /// This project's Status settings override and last report. Older indexes omit it.
   public var status: ProjectStatus?
-  /// Threads kept in a block at the top of the sidebar, in block order. Stored here because
-  /// live sessions overwrite `ThreadInfo`. Older indexes omit it.
+  /// Keep pin order on the project because live sessions overwrite ThreadInfo. Optional in older
+  /// indexes.
   public internal(set) var pinnedThreads: [UUID]?
   /// Model, effort and mode last chosen in the New Thread sheet, per agent ID. Older indexes omit it.
   public internal(set) var lastLaunch: [String: ThreadLaunchOptions]?
-  /// Files to copy and a command to run in each worktree Walrus creates for this project.
-  /// Only ever set by the user in the app, never read from the repository. Older indexes omit it.
+  /// Only users may configure worktree copies and commands in-app. Never load them from the
+  /// repository. Legacy indexes omit this.
   public var worktreeSetup: WorktreeSetup?
-  /// Threads shown as unified chats (one chat, any agent underneath) rather than agent
-  /// sessions. Stored here, like `pinnedThreads`, because live sessions overwrite
-  /// `ThreadInfo`. Older indexes omit it.
+  /// Keep unified chat IDs outside session-overwritten ThreadInfo. Older indexes omit them.
   public internal(set) var unifiedThreads: [UUID]?
   /// Commands the user saved or last ran from the terminal panel's Run menu. Older indexes omit it.
   public var terminalCommands: TerminalCommands?
-  /// Where the project is when that isn't this Mac; `path` is then an empty `RemoteAnchor`.
-  /// Older indexes omit it.
+  /// Remote projects use an empty RemoteAnchor for path. Legacy indexes omit this field.
   public internal(set) var remote: RemoteLocation?
-  /// Copies of this local project's repository on devices, where its threads can also run.
-  /// Older indexes omit it.
+  /// Device copies where local project threads can run. Absent in older indexes.
   public internal(set) var copies: [RemoteCopy]?
 
   public init(id: UUID = UUID(), name: String, path: String) {
@@ -51,8 +46,8 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     id = try c.decode(UUID.self, forKey: .id)
     name = try c.decode(String.self, forKey: .name)
     path = try c.decode(String.self, forKey: .path)
-    // Only the identity above is essential. Everything else is a preference or cache, so a
-    // wrongly typed value loses that field (logged) and never the project, let alone the file.
+    // Only identity is required. Log and discard bad preferences or caches individually to preserve
+    // the project.
     func field<V: Decodable>(_ key: CodingKeys, _ type: V.Type) -> V? {
       c.lenient(type, forKey: key, in: "project", decoder: decoder)
     }
@@ -82,30 +77,24 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
   public var cwd: String
   public var branch: String?
   public var isWorktree: Bool
-  /// Root directory of the git worktree created for this thread when `cwd` may point to a
-  /// subdirectory inside it. Older indexes omit it (falling back to `cwd`).
+  /// cwd may be a subdirectory. Legacy indexes use it as the worktree root.
   public var worktreePath: String?
   /// Resolved commit SHA the worktree branch was created from. Older indexes omit it.
   public var worktreeBaseSHA: String?
-  /// Commit SHA marking the child's starting baseline after any carried-over parent changes
-  /// (equals `worktreeBaseSHA` when no changes were carried). Older indexes omit it.
+  /// Child baseline after inherited changes, otherwise worktreeBaseSHA. Absent in older indexes.
   public var worktreeBaselineSHA: String?
-  /// The worktree on its device this thread works in, made for it from the project's copy
-  /// there. `cwd` is then the copy's anchor, and `branch` the worktree's branch. Nil for a
-  /// thread in the copy itself. Older indexes omit it.
+  /// For device worktrees cwd anchors the project copy and branch names the worktree branch. Nil for
+  /// the copy itself or legacy indexes.
   public var remotePath: String?
-  /// A turn was running on the device when Walrus last saw it: the agent goes on without us,
-  /// so the next launch reconnects to it. Older indexes omit it.
+  /// Reconnect on launch because remote turns continue while disconnected. Absent in older indexes.
   public var remoteTurn: Bool?
   public var acpSessionID: String?  // set once the agent created/loaded a session
   /// True while the agent's terminal UI owns the conversation. Older indexes omit it.
   public var terminalHandoff: Bool?
   public var model: String?
   public var mode: String?
-  /// Chosen agent config-option values (e.g. reasoning effort), keyed by option id,
-  /// re-applied on every connect like `model` / `mode`. A requested subagent effort
-  /// is stored under `"effort"` until the agent's real option id is known.
-  /// Older indexes omit it.
+  /// Reapply by option ID on connect. Store subagent effort under "effort" until the real ID is
+  /// known. Absent in older indexes.
   public var settings: [String: String]?
   public var created: Date
   public var updated: Date
@@ -126,19 +115,15 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
   @HelperFlag public var isRamblePlanner: Bool? = nil
   /// A per-project Status run's hidden read-only session (see `StatusFeature`). Older indexes omit it.
   @HelperFlag public var isStatusAgent: Bool? = nil
-  /// Title of the ramble a task came from. Kept after the ramble deletes itself, so its
-  /// sessions still read as a group.
+  /// Keep sessions grouped after the originating ramble deletes itself.
   public var rambleTitle: String?
-  /// Set when the user switched this thread to another agent and the new one hasn't yet
-  /// been sent the conversation so far: the id of the transcript row that marks the switch
-  /// (`ChatItem.agentSwitch`). The next prompt carries the handoff (`AgentHandoff`) and
-  /// clears it. Older indexes omit it.
+  /// Pending switch row ID. Include AgentHandoff with the next prompt, then clear it. Legacy indexes
+  /// omit it.
   public var pendingAgentHandoff: String?
 
   public var isSubagent: Bool { parentThreadID != nil }
-  /// Hidden helper threads (ramble planners, status runs) stay out of the sidebar, palette,
-  /// layouts and notifications. They are read-only by design: they answer only read/search
-  /// permissions, get no Walrus MCP, and the subagent bridge refuses them.
+  /// Hide helpers from navigation, layouts and notifications. Allow read/search permissions only,
+  /// with no Walrus MCP or subagent bridge access.
   public var isHidden: Bool { isRamblePlanner == true || isStatusAgent == true }
 
   /// Root path of this thread's worktree (falls back to `cwd` for legacy threads).
@@ -169,12 +154,8 @@ public struct ThreadInfo: Codable, Identifiable, Hashable, Sendable {
   }
 }
 
-/// A hidden-helper flag on `ThreadInfo` (`isRamblePlanner`, `isStatusAgent`). The rest of
-/// `ThreadInfo` keeps its synthesized coding; only these flags decode defensively, because a
-/// wrong-typed value would otherwise fail the thread and make `Store.load()` fall back to an
-/// empty state. A value that isn't a recognisable boolean reads as `true`: a garbled helper is
-/// safer hidden (and never offered as a runnable thread in auto mode) than shown as a normal one.
-/// Encodes exactly like a plain `Bool?` (a nil flag writes no key).
+/// Decode helper flags independently to preserve the thread. Treat malformed flags as true so
+/// helpers stay hidden and can't run automatically. Preserve Bool? encoding.
 @propertyWrapper
 public struct HelperFlag: Codable, Hashable, Sendable {
   public var wrappedValue: Bool?
@@ -203,16 +184,14 @@ public struct HelperFlag: Codable, Hashable, Sendable {
 }
 
 extension KeyedDecodingContainer {
-  /// Synthesized `Decodable` calls this for `@HelperFlag` properties: a missing key is nil
-  /// (like a plain optional) instead of a "key not found" error.
+  /// Missing helper flags decode as nil under synthesized Decodable.
   public func decode(_ type: HelperFlag.Type, forKey key: Key) throws -> HelperFlag {
     try decodeIfPresent(type, forKey: key) ?? HelperFlag(wrappedValue: nil)
   }
 }
 
 extension KeyedEncodingContainer {
-  /// Synthesized `Encodable` calls this for `@HelperFlag` properties: nil writes no key, as
-  /// `encodeIfPresent` does for a plain optional, so the index is byte-for-byte unchanged.
+  /// Omit nil flags to preserve optional encoding.
   public mutating func encode(_ value: HelperFlag, forKey key: Key) throws {
     try encodeIfPresent(value.wrappedValue, forKey: key)
   }
@@ -241,30 +220,22 @@ public struct ChatItem: Identifiable, Codable, Hashable, Sendable {
   public var date: Date
   /// Files / images attached to a user message (additive; nil for older transcripts).
   public var attachments: [Attachment]?
-  /// Seconds the turn took, on the reply that ended it (additive; nil for older transcripts
-  /// and for rows from a session host that predates the turn timer).
+  /// Turn duration in seconds on the final reply. Nil for older transcripts and hosts.
   public var worked: TimeInterval?
-  /// On a user message: how many more times Retry sent it to an agent that already had it
-  /// (additive; nil for nearly every row). See `ThreadSession.replayTail`.
+  /// Extra deliveries to an agent that already received this message. See ThreadSession.replayTail.
   public var resent: Int?
-  /// On a user message: the agent never received it. It was put back in the transcript
-  /// because nothing could take it back to a composer (additive; nil otherwise). Such a row
-  /// is not a turn, so a `session/load` replay is not lined up against it.
+  /// Undelivered prompt retained because no composer could take it. Exclude from session/load turn
+  /// alignment.
   public var unsent: Bool?
-  /// On a user message: waiting in the queue of the process that runs the agent, not yet
-  /// written to it (additive; nil otherwise, and from builds before it). That process clears
-  /// it as it writes the prompt, so one found in a cached transcript outlived the queue that
-  /// held it (a crash): `ThreadSession.settleOrphanedQueue` shows it as never sent.
+  /// The agent process clears this queue marker on write. After a crash settleOrphanedQueue treats
+  /// surviving markers as unsent. Older builds omit it.
   public var awaitingSend: Bool?
-  /// On a user message still `awaitingSend` (or settled as `unsent` from it): it was being
-  /// handed to the agent when last saved, so the agent may have it. A `session/load`
-  /// replay decides (`ThreadSession.replayAlignment`). Additive; nil otherwise.
+  /// A write in progress at save time may have reached the agent. Resolve queued or orphaned rows
+  /// through session/load replayAlignment.
   public var dispatched: Bool?
-  /// Exact rendered forms of an outgoing attachment prompt. Keeping their hashes lets a
-  /// replay identify the turn even after an embedded file changes or its volume goes away.
+  /// Hash rendered attachment prompts so replay survives file changes and unavailable volumes.
   package var promptDigests: [Data]?
-  /// On an info row: the thread switched agents here (additive; nil otherwise). Older builds
-  /// show the row's text instead.
+  /// Marks an agent switch. Older builds display the info text.
   public var agentSwitch: AgentSwitchNote?
 
   public init(
@@ -283,7 +254,6 @@ public struct ChatItem: Identifiable, Codable, Hashable, Sendable {
   }
 }
 
-/// A file or image attached to a user message.
 public struct Attachment: Codable, Hashable, Sendable, Identifiable {
   public enum Kind: String, Codable, Sendable { case file, image }
   public var id: String
@@ -314,8 +284,8 @@ public struct ToolInfo: Codable, Hashable, Sendable {
   public var rawInput: String?  // pretty JSON, for the expanded view
   public var rawOutput: String?
 
-  /// Some adapters send only a terminal reference alongside streamed stdout. Keep the
-  /// expanded row and Find in agreement when the adapter also supplies formatted output.
+  /// Keep Find and expanded rows consistent when adapters mix terminal references, streamed stdout
+  /// and formatted output.
   package var displayedContent: [ToolContent] {
     guard let rawOutput else { return content }
     for entry in content {
@@ -330,8 +300,7 @@ public struct ToolInfo: Codable, Hashable, Sendable {
     return content + [.text(rawOutput)]
   }
 
-  /// Set when this tool call launched a subagent (claude Agent/Task, codex spawn);
-  /// holds the subagent's own events. Additive; nil for older transcripts.
+  /// Events from Claude Agent/Task or Codex spawn. Nil in older transcripts.
   public var subagent: SubagentInfo?
 
   public init(
@@ -384,9 +353,8 @@ public struct PermissionOption: Codable, Hashable, Sendable, Identifiable {
 }
 
 public struct PermissionPrompt: Codable, Hashable, Sendable, Identifiable {
-  /// Unique to this one prompt, minted by the session that owns it. Not the adapter's
-  /// JSON-RPC request id, which recurs after a reconnect: an answer kept from an earlier
-  /// prompt (a notification banner) must never match a later one.
+  /// Mint unique prompt IDs in the owning session. Adapter RPC IDs repeat after reconnect and could
+  /// let stale banners answer new prompts.
   public var id: String
   public var tool: ToolInfo?
   public var options: [PermissionOption]

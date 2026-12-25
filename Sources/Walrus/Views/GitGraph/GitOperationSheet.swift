@@ -1,11 +1,9 @@
 import SwiftUI
 import WalrusCore
 
-/// The one review every Git operation goes through: the history before and after, what changes
-/// and what doesn't, and why it can't run when it can't. Nothing runs until the button is
-/// pressed, and then only if the repository is still as shown.
+/// Review sheet for all Git mutations; nothing executes until confirmed and state still matches.
 struct GitOperationSheet: View {
-  /// A state for design snapshots, which must not run git.
+  /// Static snapshot state (no git calls).
   struct Preview {
     var plan: GitOperationPlan?
     var name = ""
@@ -15,14 +13,13 @@ struct GitOperationSheet: View {
     var surroundings = Surroundings()
   }
 
-  /// What Walrus knows about the plan's folder. Looking it up resolves every chat's folder on
-  /// disk, so it is read when a plan arrives and not in `body`.
+  /// App-side state for the target folder, computed on plan arrival (not in `body`) to avoid disk I/O.
   struct Surroundings {
     var chats: [ThreadInfo] = []
     var unsaved: [String] = []
     var blocker: String?
     var resolvers: [ThreadInfo] = []
-    /// What Walrus adds to Git's part: a new worktree gets a chat and the project's setup.
+    /// App-side side effects (e.g. new worktree chat/setup).
     var note: String?
   }
 
@@ -30,11 +27,9 @@ struct GitOperationSheet: View {
   @Environment(\.dismiss) private var dismiss
   let request: GitOperationRequest
   private let isPreview: Bool
-  /// What is being reviewed now: the name typed, the kind of merge and a blocker's suggestion
-  /// all change it.
   @State private var operation: GitOperation
   @State private var plan: GitOperationPlan?
-  /// The operation `plan` was read for. Until it matches, the plan on show is an old one.
+  /// Operation `plan` was computed for; mismatches mean `plan` is stale.
   @State private var planned: GitOperation?
   @State private var around: Surroundings
   @State private var name: String
@@ -102,11 +97,11 @@ struct GitOperationSheet: View {
     .interactiveDismissDisabled(running)
     .task(id: operation) { await load() }
     .onChange(of: name) { operation = operation.named(name.trimmingCharacters(in: .whitespaces)) }
-    // An agent that stops working in the folder lifts Walrus's own objection.
+    // Re-check blocker when agents in this folder become idle.
     .onChange(of: around.chats.map { model.existingSession($0.id)?.hasWorkForUpdate == true }) {
       if let plan, !isPreview { around.blocker = model.gitOperationBlocker(plan) }
     }
-    // Pushes, commits and the host lift theirs without telling. Look again while one stands.
+    // Poll every 1s while blocked since external git/host changes don't notify.
     .task(id: around.blocker) {
       while around.blocker != nil, !isPreview, !Task.isCancelled {
         try? await Task.sleep(for: .seconds(1))
@@ -117,7 +112,7 @@ struct GitOperationSheet: View {
     .onChange(of: operation.newName != nil, initial: true) { _, named in if named { nameFocused = true } }
   }
 
-  /// The heading and the buttons stay in view however long the plan is.
+  /// Caps scroll height so heading and footer stay visible.
   private var maxBodyHeight: CGFloat {
     max(240, (isPreview ? 900 : model.mainWindow?.frame.height ?? 800) - 230)
   }
@@ -190,7 +185,6 @@ struct GitOperationSheet: View {
         .help("\(target) has no commits of its own, so either gives the same files")
       }
       GitOperationPictures(plan: plan, stacked: stacked)
-      // What would happen only matters for something that can.
       if plan.canRun || needsName {
         GitConsequences(rows: rows(plan))
         ForEach(plan.warnings, id: \.self) { warning in
@@ -208,7 +202,6 @@ struct GitOperationSheet: View {
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
-  /// The plan's own lines, with what Walrus adds after the one about files.
   private func rows(_ plan: GitOperationPlan) -> [GitConsequences.Row] {
     var rows = plan.consequences.map {
       GitConsequences.Row(id: $0.id, label: $0.label, text: $0.text, important: $0.important)
@@ -244,7 +237,7 @@ struct GitOperationSheet: View {
         GitScreenButton(title: "Review Changes", symbol: "plusminus") {
           dismiss()
           model.closeGitGraph()
-          // The changes panel follows the folder being worked in, which may be another one.
+          // Switch checkout first so the Changes panel shows this folder.
           if model.workPlace?.cwd != path { model.chooseCheckout(path) }
           model.openChanges()
         }
@@ -293,7 +286,7 @@ struct GitOperationSheet: View {
 
   private func ask(_ chat: ThreadInfo, _ plan: GitOperationPlan) {
     dismiss()
-    // The composer the request goes into is behind the graph.
+    // Reveal the composer behind the graph.
     model.closeGitGraph()
     model.askAgentToResolve(plan, thread: chat.id)
   }
@@ -337,7 +330,6 @@ struct GitOperationSheet: View {
     }
   }
 
-  /// Names in `backticks` are set in the code font.
   private func words(_ text: String, _ color: Color, size: CGFloat = 12) -> some View {
     InlineCodeText(
       text, baseFont: Theme.ui(size), monoFont: Theme.mono(size - 0.5), baseColor: color, codeColor: color)
@@ -352,7 +344,7 @@ struct GitOperationSheet: View {
       if let failure {
         HStack(alignment: .firstTextBaseline, spacing: 7) {
           Image(systemName: "xmark.octagon.fill").font(.system(size: 11)).foregroundStyle(Theme.red)
-          // Git's own words can run long; the first lines say what is wrong.
+          // Cap verbose git errors to 6 lines; full text is in the tooltip.
           Text(failure).foregroundStyle(Theme.text).textSelection(.enabled).lineLimit(6).help(failure)
         }
         .accessibilityElement(children: .combine)
@@ -378,7 +370,7 @@ struct GitOperationSheet: View {
   private func load() async {
     guard !isPreview, planned != operation else { return }
     let wanted = operation
-    // Each letter of a name would start a round of git commands.
+    // Debounce branch-name edits to avoid re-planning on every keystroke.
     if plan != nil, wanted.newName?.isEmpty == false {
       try? await Task.sleep(for: .milliseconds(250))
       guard !Task.isCancelled else { return }
@@ -426,7 +418,6 @@ struct GitOperationSheet: View {
   }
 }
 
-/// What moves, what doesn't and how to go back: a short label and a sentence each.
 private struct GitConsequences: View {
   struct Row: Identifiable {
     let id: String
@@ -457,7 +448,6 @@ private struct GitConsequences: View {
   }
 }
 
-/// A quiet button inside a box of text, such as Copy beside a command.
 struct GitTextButton: View {
   let title: String
   var symbol: String?
@@ -481,7 +471,6 @@ struct GitTextButton: View {
 }
 
 extension GitOperation {
-  /// The name being chosen for a new branch, nil when the operation doesn't make one.
   var newName: String? {
     switch self {
     case .newBranch(let name, _): name
@@ -498,7 +487,7 @@ extension GitOperation {
     }
   }
 
-  /// Shown until the plan is read, so the sheet never opens without saying what it is.
+  /// Fallback title while the plan is loading.
   var placeholderTitle: String {
     switch self {
     case .switchBranch(let branch): "Switch to \(branch.name)"

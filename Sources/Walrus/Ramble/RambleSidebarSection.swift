@@ -1,8 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// The active project's rambles above its threads: each row opens the board and shows
-/// how far its sessions have got.
+/// The active project's rambles above its threads, with how far their sessions have got.
 struct RambleSidebarSection: View {
   @Environment(AppModel.self) private var model
   let project: Project
@@ -72,8 +71,7 @@ private struct RambleSidebarRow: View {
   }
 }
 
-/// Marks a thread started from a ramble. The label outlives the ramble (it deletes itself
-/// once every task has started); while it still exists, clicking opens it.
+/// The label outlives the ramble; while the ramble exists, clicking opens it.
 struct RambleThreadChip: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo

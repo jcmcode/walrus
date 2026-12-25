@@ -1,7 +1,6 @@
 import Foundation
 
-/// Read-only readers for locally persisted plan-usage info, plus walrus' own cache.
-/// Never writes outside `UsageCache.dir`; never touches credentials or the network.
+/// Write only inside UsageCache.dir. Never access credentials or the network.
 public enum UsageReaders {
   // MARK: Codex
 
@@ -163,8 +162,7 @@ public enum UsageReaders {
 
 /// walrus' own persisted snapshots: `Paths.supportDir/usage-v2/<agent>.json`.
 public enum UsageCache {
-  /// "usage-v2": snapshots under the old "usage" dir could carry windows that no longer
-  /// exist (and sample data from design snapshots), so they are not read.
+  /// Ignore legacy usage caches that may contain obsolete windows or snapshot data.
   public static var dir: URL { Paths.supportDir.appendingPathComponent("usage-v2") }
 
   /// Keep the evidence for each window so a relaunch makes the same merge decisions.
@@ -259,12 +257,9 @@ public enum UsageMerge {
     }
   }
 
-  /// `complete` sources (probe, file readers, cache) each list every window the agent
-  /// has, so the newest one replaces the others: a window it doesn't list is gone,
-  /// never carried over from an older source. Ties go to the later source in the array.
-  /// `live` gauges (one window per ACP event) then refresh windows that base already
-  /// has, when they are newer; they only stand alone when no complete source exists.
-  /// With `now`, windows whose reset time passed roll to 0%.
+  /// Newest complete snapshot wins, later source on ties. Never revive omitted windows. Newer live
+  /// gauges update existing windows only unless no complete snapshot exists. With now, expired
+  /// windows reset to 0%.
   public static func merge(
     complete: [UsageSnapshot], live: [Live] = [], now: Date? = nil
   ) -> UsageSnapshot? {
@@ -304,18 +299,15 @@ public enum UsageMerge {
     return UsageSnapshot(agent: agent, gauges: sorted(out), updated: updated)
   }
 
-  /// The gauge to show at a glance: the window closest to its limit (ties → the
-  /// shorter window, which resets sooner).
+  /// Break usage ties in favor of shorter windows.
   public static func headline(_ s: UsageSnapshot) -> UsageGauge? {
     s.gauges.enumerated().max { a, b in
       a.element.percent != b.element.percent ? a.element.percent < b.element.percent : a.offset > b.offset
     }?.element
   }
 
-  /// The window a compact chip shows. `preference` is a window token ("5h", "7d"); with
-  /// several scoped matches (agy: per model group) the most-used one wins. An unset,
-  /// "auto" or unavailable preference falls back to `headline`, so stale settings never
-  /// blank the chip.
+  /// Choose the busiest scoped match for the preferred window. Fall back to headline for auto,
+  /// missing or stale preferences.
   public static func compactGauge(_ s: UsageSnapshot, preference: String?) -> UsageGauge? {
     guard let pref = preference, !pref.isEmpty, pref != "auto" else { return headline(s) }
     let matches = s.gauges.filter { split($0.label).window == pref }
@@ -336,9 +328,8 @@ public enum UsageMerge {
     return seen
   }
 
-  /// Picker options for an agent's compact chip: `auto` first, then only the windows it
-  /// reports. The saved value is kept even when unreported so the picker never shows a
-  /// blank selection (and a stale choice stays visible rather than silently vanishing).
+  /// Preserve unreported saved choices alongside auto and current windows to avoid a blank
+  /// selection.
   public static func compactOptions(snapshot: UsageSnapshot?, saved: String?) -> [String] {
     var out = ["auto"]
     for w in snapshot.map(compactChoices) ?? [] where !out.contains(w) { out.append(w) }
@@ -358,7 +349,6 @@ public enum UsageMerge {
     return (String(label[..<sp]), String(label[label.index(after: sp)...]))
   }
 
-  /// "5h" → "5-hour", "7d" → "weekly".
   public static func windowName(_ window: String) -> String {
     switch window {
     case "5h": return "5-hour"

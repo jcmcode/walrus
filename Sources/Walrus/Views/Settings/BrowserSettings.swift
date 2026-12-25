@@ -2,7 +2,6 @@ import SwiftUI
 import WalrusBrowser
 import WalrusCore
 
-/// Settings › Browser: the built-in browser agents drive through the walrus MCP's `browser_*` tools.
 struct BrowserSettings: View {
   @Environment(AppModel.self) private var model
   @State private var applyStatus: String?

@@ -1,6 +1,6 @@
 import Foundation
 
-/// A projection of existing chat sessions. Looking at the island must never start an agent.
+/// A projection of existing sessions. Looking at the island must never start an agent.
 package struct IslandActivity: Equatable {
   package enum Phase: Equatable {
     case needsInput, starting, working, finished, ready, failed
@@ -36,8 +36,7 @@ package struct IslandActivity: Equatable {
 
   /// Keep recent finishes available in the open list after the compact announcement retracts.
   package static let peekDuration: TimeInterval = 8
-  /// Keep newly arrived permission banners dropped down long enough for a quick click,
-  /// then tuck back into the menu-bar wings so the banner never obscures app tabs forever.
+  /// Long enough for a quick click, then tucked away so the banner doesn't obscure app tabs.
   package static let permissionPeekDuration: TimeInterval = 12
   package static let recentDuration: TimeInterval = 5 * 60
 
@@ -45,7 +44,7 @@ package struct IslandActivity: Equatable {
   package let needsInput: Int
   package let running: Int
   package let activePeek: Peek?
-  /// Compatibility helper for completion-only callers and tests.
+  /// For completion-only callers and tests.
   package var peek: Row? {
     if case .completion(let row) = activePeek { return row }
     return nil
@@ -100,8 +99,8 @@ package struct IslandActivity: Equatable {
     needsInput = rows.filter { $0.phase == .needsInput }.count
     running = rows.filter { $0.phase == .starting || $0.phase == .working }.count
 
-    // While the pointer hovers a banner, keep that exact row pinned until the user
-    // moves away or the row resolves—never expire or swap another prompt under the cursor.
+    // A hovered banner stays pinned until the pointer leaves or its row resolves: never expire or
+    // swap another prompt under the cursor.
     if let pinnedPeekID, !dismissedPeeks.contains(pinnedPeekID),
       let pinned = rows.first(where: { $0.id == pinnedPeekID })
     {
@@ -113,8 +112,8 @@ package struct IslandActivity: Equatable {
         activePeek = nil
       }
     } else if suppressNewPeek {
-      // A hovered permission resolved elsewhere; wait until the pointer leaves before
-      // surfacing a different prompt's action buttons under the same coordinates.
+      // Resolved elsewhere: wait until the pointer leaves before putting another prompt's action
+      // buttons under it.
       activePeek = nil
     } else if showPermissionPeek,
       let permRow = rows.first(where: {
@@ -141,8 +140,8 @@ package struct IslandActivity: Equatable {
     expanded || showWhenIdle || running > 0 || needsInput > 0 || activePeek != nil
   }
 
-  /// Both chat and terminal panes own their root thread's subagent sheet.
-  /// Archiving a root also retires its descendants.
+  /// Chat and terminal panes own their root thread's subagent sheet. Archiving a root retires its
+  /// descendants.
   package static func owner(of thread: ThreadInfo, in threads: [ThreadInfo]) -> UUID? {
     guard !thread.isHidden, !thread.archived, thread.terminalHandoff != true else { return nil }
     var owner = thread
@@ -156,9 +155,9 @@ package struct IslandActivity: Equatable {
     return owner.id
   }
 
-  /// Pick unambiguous one-time allow / deny actions for compact one-click buttons.
-  /// Persistent (`allow_always` / `reject_always`) or multi-variant choices are never
-  /// hidden behind a generic "Allow" or "Deny" button; the UI routes those to Review.
+  /// Only unambiguous one-time actions. Persistent (`allow_always` / `reject_always`) or
+  /// multi-variant choices are never hidden behind a generic "Allow" or "Deny"; the UI routes those
+  /// to Review.
   package static func quickActions(for prompt: PermissionPrompt) -> (allow: PermissionOption?, deny: PermissionOption?) {
     let allowOnce = prompt.options.filter { $0.kind == "allow_once" }
     let rejectOnce = prompt.options.filter { $0.kind == "reject_once" }
@@ -168,14 +167,12 @@ package struct IslandActivity: Equatable {
     )
   }
 
-  /// Split permission options into distinct inline buttons (up to `maxInline`) plus any
-  /// overflow options for an explicit "More" menu preserving the agent's full labels.
+  /// Up to `maxInline` buttons, the rest for a "More" menu with the agent's full labels.
   package static func partitionOptions(
     _ options: [PermissionOption],
     maxInline: Int = 3
   ) -> (inline: [(option: PermissionOption, label: String)], overflow: [PermissionOption]) {
-    // When more than `maxInline` options exist, prioritize the primary allow and primary
-    // reject so neither decision is silently hidden off-card.
+    // Prioritize the primary allow and reject so neither decision is hidden off-card.
     var chosen = options
     if options.count > maxInline {
       func primary(_ kind: String) -> PermissionOption? {
@@ -188,7 +185,7 @@ package struct IslandActivity: Equatable {
     }
     let chosenIDs = Set(chosen.map(\.id))
 
-    // Only shorten labels if they stay unambiguous across the inline buttons.
+    // Shorten labels only if they stay unambiguous.
     let rawShort = chosen.map { shortLabel(for: $0) }
     let hasCollision = Set(rawShort.map { $0.lowercased() }).count != rawShort.count
     var inline: [(PermissionOption, String)] = []
@@ -218,12 +215,12 @@ package struct IslandActivity: Equatable {
     }
   }
 
-  /// Concise one-line live context for a permission prompt (reads only the prompt, never `items`).
+  /// Reads only the prompt, never `items`.
   package static func permissionSummary(_ permission: PermissionPrompt?) -> String {
     nonEmptyLine(permission?.tool?.title) ?? "Approval required"
   }
 
-  /// Concise one-line live context for a row without scanning full transcripts.
+  /// Doesn't scan full transcripts.
   package static func liveSummary(items: [ChatItem], permission: PermissionPrompt?, phase: Phase) -> String? {
     switch phase {
     case .needsInput:
@@ -231,7 +228,6 @@ package struct IslandActivity: Equatable {
     case .starting:
       return "Starting session…"
     case .working:
-      // Bound the backwards scan to the current turn (at most 16 recent items).
       let tail = currentTurnTail(items, limit: 16)
       let runningTool = tail.last(where: {
         $0.kind == .tool && ($0.tool?.status == "in_progress" || $0.tool?.status == "pending")
@@ -254,7 +250,6 @@ package struct IslandActivity: Equatable {
     }
   }
 
-  /// `singleLine`, or nil when nothing printable is left.
   private static func nonEmptyLine(_ text: String?) -> String? {
     guard let text else { return nil }
     let line = singleLine(text)
@@ -266,8 +261,7 @@ package struct IslandActivity: Equatable {
     return tail.lastIndex { $0.kind == .user }.map { tail[($0 + 1)...] } ?? tail
   }
 
-  /// Single-pass bounded preview extractor: stops reading as soon as `maxLength` display
-  /// characters are collected OR `maxScan` input characters are inspected, so whitespace-heavy
+  /// Stops after `maxLength` display characters or `maxScan` input characters, so whitespace-heavy
   /// streaming replies stay O(1) on the main thread.
   package static func singleLine(_ text: String, maxLength: Int = 80, maxScan: Int = 512) -> String {
     var i = text.startIndex
@@ -282,11 +276,10 @@ package struct IslandActivity: Equatable {
       return ch
     }
 
-    // Skip blank leading lines and leading whitespace within the scan budget.
     while i < end && scanned < maxScan && text[i].isWhitespace { _ = advance() }
     guard i < end && scanned < maxScan else { return "" }
 
-    // Skip leading markdown heading/quote/bullet markers in one forward pass (no copies).
+    // Leading markdown heading/quote/bullet markers.
     while i < end && scanned < maxScan {
       let ch = text[i]
       if ch == "#" || ch == ">" || ch == "*" || ch == "-" {

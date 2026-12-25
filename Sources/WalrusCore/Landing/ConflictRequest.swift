@@ -6,7 +6,7 @@ package struct ConflictRequest: Equatable, Sendable {
   package let branch: String
   package let text: String
 
-  /// Nil when the plan has no conflicts, or no local branch where they could be resolved.
+  /// Nil without conflicts, or without a local branch where they could be resolved.
   package init?(_ plan: GitOperationPlan) {
     guard let conflicts = plan.conflicts else { return nil }
     let files = Self.files(conflicts.paths)
@@ -17,8 +17,8 @@ package struct ConflictRequest: Equatable, Sendable {
     }
     switch plan.operation {
     case .merge(let source, let target, _) where target == plan.mainBranch:
-      // Resolved on the branch, where its chat knows the work, so main only ever gets a merge
-      // that is already clean.
+      // Resolved on the branch, where its chat knows the work, so main only ever gets a clean
+      // merge.
       guard !source.remote else { return nil }
       branch = source.name
       text = merge(target, into: source.name)
@@ -43,8 +43,8 @@ package struct ConflictRequest: Equatable, Sendable {
     return paths.count > limit ? shown + " and \(paths.count - limit) more" : shown
   }
 
-  /// Names come from the repository: one with a line break or backtick must not end its own
-  /// quoting and read as part of the request.
+  /// Repository names are untrusted: a line break or backtick must not end its own quoting and read
+  /// as part of the request.
   private static func code(_ name: String) -> String {
     let plain = String(name.map { $0 == "`" ? "'" : $0.isNewline ? " " : $0 })
     return "`\(plain)`"

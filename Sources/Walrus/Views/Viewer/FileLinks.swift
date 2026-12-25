@@ -2,28 +2,26 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Where file references in a piece of markdown resolve from, and what clicking one does.
+/// Where file references in markdown resolve from, and what clicking one does.
 ///
-/// Equatable by `baseDir` and `owner`, not by the closure: a transcript rebuilds the
-/// context on every pass, and a value that never compares equal invalidated every
-/// markdown row's resolver each time. Two contexts with the same owner must open files
-/// the same way.
+/// Equatable by `baseDir` and `owner`, not by the closure: a transcript rebuilds the context on
+/// every pass, and a value that never compares equal would invalidate every markdown row's
+/// resolver. Two contexts with the same owner must open files the same way.
 struct FileLinkContext: Equatable {
-  /// Relative paths resolve against this directory (thread cwd, or the document's folder).
+  /// The thread's cwd, or the document's folder.
   var baseDir: String
   /// Identifies what `open` does (a thread id, or the document path).
   var owner: String
-  /// `open` also takes `path:line` and shows that line. Off by default: an opener that
-  /// reads the path's extension must not be handed a suffix.
+  /// `open` also takes `path:line`. Off by default: some openers read the path's extension.
   var acceptsLine = false
   /// Called with an absolute path of an existing file.
   var open: (String) -> Void
 
-  /// The text is about files on another device. A path in it may also exist here, as some
-  /// other file, so nothing in it is looked up or opened.
+  /// The text is about files on another device. A path in it may also exist here, as some other
+  /// file, so nothing in it is looked up or opened.
   var isRemote: Bool { RemoteAnchor.isAnchor(baseDir) }
 
-  /// Whether `url` names a file here, directly or through an editor (`vscode://file/…`).
+  /// Directly or through an editor (`vscode://file/…`).
   static func opensLocalFile(_ url: URL) -> Bool {
     url.isFileURL || url.scheme == FileLinkRewriter.scheme || url.host == "file"
   }
@@ -46,7 +44,7 @@ extension EnvironmentValues {
     get { self[FileLinkContextKey.self] }
     set { self[FileLinkContextKey.self] = newValue }
   }
-  /// raw reference text -> absolute path, for references verified to exist.
+  /// Raw reference text -> absolute path, for references verified to exist.
   var fileLinkMap: [String: String] {
     get { self[FileLinkMapKey.self] }
     set { self[FileLinkMapKey.self] = newValue }
@@ -81,8 +79,8 @@ enum FileLinkRewriter {
   }
 
   /// The map of a remote chat (`FileLinkContext.isRemote`): file links lose their link, since a
-  /// click could only do nothing. Sent as the map because every place that draws a link, and
-  /// the cache of built prose, already depends on it.
+  /// click could do nothing. Sent as the map because every place that draws a link, and the cache
+  /// of built prose, already depends on it.
   static let plain = ["\u{0}plain": ""]
 
   /// `a` with the links that name files as text; web links stay.
@@ -97,7 +95,7 @@ enum FileLinkRewriter {
     return out
   }
 
-  /// Link verified paths while preserving any explicit markdown link around an image name.
+  /// Links verified paths while preserving any explicit markdown link around an image name.
   static func apply(_ a: AttributedString, map: [String: String]) -> AttributedString {
     guard !map.isEmpty else { return a }
     if map == plain { return withoutFileLinks(a) }
@@ -146,8 +144,7 @@ enum FileLinkRewriter {
   }
 }
 
-/// Opens file references: ⌘-click goes to the editor (the default app unless one is set in
-/// Settings), plain click to the in-app viewer.
+/// ⌘-click goes to the editor or default app, plain click to the in-app viewer.
 enum FileActions {
   /// A file the user attached, in its default app.
   @MainActor
@@ -167,7 +164,6 @@ enum FileActions {
 }
 
 extension View {
-  /// Context menu for a file path: open in default app, reveal in Finder, copy path.
   func fileContextMenu(path: String, cwd: String?) -> some View {
     func absolutePath() -> String {
       FileReference.resolve(path, cwd: cwd ?? "/")?.absolutePath ?? path
@@ -182,7 +178,7 @@ extension View {
     }
   }
 
-  /// Underline + pointing-hand cursor while hovered (for path chips).
+  /// For path chips.
   func fileHoverStyle(_ hover: Binding<Bool>) -> some View {
     self
       .underline(hover.wrappedValue, color: Theme.textDim)
@@ -192,8 +188,8 @@ extension View {
       }
   }
 
-  /// Verifies (off the main thread) which file references in `text` exist and publishes the
-  /// result as `fileLinkMap` plus an `openURL` handler. No-op without a `fileLinks` context.
+  /// Verifies off the main thread which file references in `text` exist and publishes them as
+  /// `fileLinkMap` plus an `openURL` handler. No-op without a `fileLinks` context.
   func resolvingFileLinks(in text: String) -> some View {
     modifier(FileLinkResolverModifier(text: text))
   }
@@ -202,9 +198,9 @@ extension View {
 private struct FileLinkResolverModifier: ViewModifier {
   let text: String
   @Environment(\.fileLinks) private var ctx
-  /// Nil until this view resolves anything itself; until then a remount shows the last
-  /// result for the same text, so its links are there on the first layout pass. Kept with
-  /// the base it was resolved against, so a changed base never shows the old base's links.
+  /// Nil until this view resolves anything; until then a remount shows the last result for the same
+  /// text, so its links are there on the first layout pass. Kept with its base, so a changed base
+  /// never shows the old one's links.
   @State private var resolved: Resolved?
   @State private var history = History()
 
@@ -215,17 +211,16 @@ private struct FileLinkResolverModifier: ViewModifier {
 
   /// Not state: only the resolve task reads it, and changing it shouldn't redraw.
   private final class History {
-    /// The base of the last resolve, so only a changed text (not a changed base) debounces.
+    /// So only a changed text (not a changed base) debounces.
     var base: String?
-    /// The last result, kept for a streaming message whose new text isn't cached yet.
+    /// Kept for a streaming message whose new text isn't cached yet.
     var last: [String: String]?
   }
 
-  /// Streaming restarts the task on every token; wait this long for the text to settle
-  /// before rescanning it.
+  /// Streaming restarts the task on every token; wait for the text to settle before rescanning.
   private static let debounce: Duration = .milliseconds(250)
 
-  /// Where to look paths up; nil without a context, or for text from another device.
+  /// Nil without a context, or for text from another device.
   private var base: String? { ctx.flatMap { $0.isRemote ? nil : $0.baseDir } }
 
   private var shown: [String: String] {
@@ -261,13 +256,13 @@ private struct FileLinkResolverModifier: ViewModifier {
           if resolved != nil { resolved = nil }
           return
         }
-        // A first resolve (or one for a new base) runs at once; a changed text (a streaming
-        // message) waits a beat so a fast stream doesn't rescan the whole message per token.
+        // A first resolve (or one for a new base) runs at once; a changed text waits, so a fast
+        // stream doesn't rescan the whole message per token.
         if history.base == base {
           do { try await Task.sleep(for: Self.debounce) } catch { return }
         }
-        // Captured before the await: `resolve` caches its result, so `shown` read afterwards
-        // would already equal `found` and the first resolve would never redraw.
+        // Before the await: `resolve` caches its result, so `shown` read afterwards would already
+        // equal `found` and the first resolve would never redraw.
         let displayed = shown
         let found = await FileLinkCache.resolve(in: text, base: base)
         guard !Task.isCancelled else { return }
@@ -285,8 +280,8 @@ private struct FileLinkResolverModifier: ViewModifier {
   }
 }
 
-/// Existence checks are cheap `stat`s, but still run off the main thread and are cached briefly
-/// so streaming messages don't re-stat the same names on every token.
+/// Existence checks run off the main thread and are cached briefly, so streaming messages don't
+/// re-stat the same names on every token.
 enum FileLinkCache {
   private final class Entry {
     let abs: String?
@@ -298,8 +293,8 @@ enum FileLinkCache {
   }
   nonisolated(unsafe) private static let cache = NSCache<NSString, Entry>()
 
-  /// The last map resolved for a whole text, so a remounted message can show its links on
-  /// the first layout pass. The resolve that follows the mount still checks it.
+  /// The last map resolved for a whole text, so a remounted message can show its links on the first
+  /// layout pass. The resolve that follows still checks it.
   private final class Result {
     let text: String
     let map: [String: String]
@@ -319,7 +314,7 @@ enum FileLinkCache {
     "\(base)\u{0}\(text.hashValue)\u{0}\(text.utf8.count)" as NSString
   }
 
-  /// The last resolved map for `text`, if any. Cheap enough for a view body.
+  /// Cheap enough for a view body.
   static func cachedResult(in text: String, base: String) -> [String: String]? {
     guard let hit = results.object(forKey: resultKey(text, base)), hit.text == text else { return nil }
     return hit.map

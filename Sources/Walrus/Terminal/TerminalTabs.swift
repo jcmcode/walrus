@@ -4,7 +4,6 @@ import WalrusCore
 
 typealias TerminalTabItem = TerminalDrawer.Tab
 
-/// What the terminal panel shows: an owner's tabs, and the folder their shells start in.
 struct TerminalPlace: Hashable, Identifiable {
   let owner: TerminalOwner
   let cwd: String
@@ -16,8 +15,7 @@ extension TerminalPlace {
   init(_ thread: ThreadInfo) { self.init(owner: .thread(thread.id), cwd: thread.cwd) }
 }
 
-/// A panel can follow a different chat while tmux is answering. Only the
-/// current lookup for that owner may mount panes or replace its saved tabs.
+/// The panel can follow another chat while tmux answers: only the current lookup may mount panes.
 @MainActor
 @Observable
 final class TerminalTabStore {
@@ -107,7 +105,6 @@ final class TerminalTabStore {
   func tabs(for place: TerminalPlace) -> [TerminalTabItem] { drawers[place.owner]?.tabs ?? [] }
 
   /// Output requests can address the setup shell before the panel has ever opened.
-  /// The panel itself only attaches to restored tabs.
   func activeTab(for place: TerminalPlace) -> TerminalTabItem {
     let drawer = drawers[place.owner] ?? TerminalDrawer(owner: place.owner)
     return drawer.tabs.first { $0.id == drawer.active } ?? drawer.tabs[0]
@@ -126,7 +123,7 @@ final class TerminalTabStore {
     return tab
   }
 
-  /// The last tab stays. Closing it hides the panel instead.
+  /// The last tab stays: closing it hides the panel instead.
   func closeTab(_ tab: TerminalTabItem, for place: TerminalPlace) {
     guard var drawer = drawers[place.owner], drawer.tabs.count > 1,
       let index = drawer.tabs.firstIndex(where: { $0.id == tab.id }) else { return }
@@ -152,7 +149,6 @@ final class TerminalTabStore {
     drawers[place.owner]?.tabs[i].command = command
   }
 
-  /// Keep `place` mounted (`mounted`).
   func mount(_ place: TerminalPlace) {
     guard mounted.first != place else { return }
     mounted.removeAll { $0.owner == place.owner }
@@ -160,13 +156,13 @@ final class TerminalTabStore {
     if mounted.count > Self.mountedLimit { mounted.removeLast(mounted.count - Self.mountedLimit) }
   }
 
-  /// The tmux sessions of an owner's stored tabs, leaving them stored (a worktree's removal
-  /// stops them first and forgets the tabs only once it has succeeded).
+  /// The tmux sessions of an owner's stored tabs, leaving them stored: a worktree's removal stops
+  /// them first and forgets the tabs only once it has succeeded.
   func sessionNames(for owner: TerminalOwner) -> [String] {
     drawers[owner]?.tabs.map(\.sessionName) ?? []
   }
 
-  /// Forget an owner's tabs. Returns their sessions, which the caller ends.
+  /// Forgets an owner's tabs. Returns their sessions, which the caller ends.
   @discardableResult
   func removeAll(for owner: TerminalOwner) -> [String] {
     cancelRestore(owner)
@@ -178,8 +174,7 @@ final class TerminalTabStore {
     return names
   }
 
-  /// Forget the tabs of folders at or under `root`, a checkout that is gone. Their sessions
-  /// were ended before it was removed (`Tmux.folderSessions`).
+  /// `root` is a checkout that is gone; its sessions were ended before (`Tmux.folderSessions`).
   func forgetFolders(in root: String) {
     let owners = Set(drawers.keys).union(mounted.map(\.owner)).union(restores.pending.keys)
       .union(restores.failed).union([.folder(root)])
@@ -190,7 +185,6 @@ final class TerminalTabStore {
   }
 }
 
-/// The terminals of one place, one on top of the other, the active tab on show.
 struct TerminalTabPanes: View {
   let place: TerminalPlace
   let visible: Bool

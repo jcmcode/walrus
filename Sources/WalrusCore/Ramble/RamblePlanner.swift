@@ -5,20 +5,19 @@ public struct AgentOffer: Codable, Hashable, Sendable {
   public var id: String
   public var name: String
   public var models: [SessionChoice]
-  /// Effort levels per model id (only models a session has used are known).
+  /// Per model id; only models a session has used are known.
   public var effortsByModel: [String: [String]]
   /// Some agents advertise an effort setting without offering any model choices.
   public var effortsWithoutModel: [String]?
-  /// Modes the agent advertised (every one; subagent filtering happens elsewhere).
+  /// Every one; subagent filtering happens elsewhere.
   public var modes: [SessionChoice]
-  /// The agent's other settings (Claude's fast mode and ultracode, …) per model id, without
-  /// effort. A model seen with none has an empty list; an unseen model is absent. `current`
-  /// is what a new session starts with, nil when that isn't known.
+  /// The agent's other settings per model id, without effort. A model seen with none has an empty
+  /// list; an unseen one is absent. `current` is what a new session starts with, nil when unknown.
   public var settingsByModel: [String: [SessionSetting]]
-  /// The same, for an agent that offers no model choices.
+  /// For an agent that offers no model choices.
   public var settingsWithoutModel: [SessionSetting]?
-  /// The model a session starts on when none is picked, as last seen. Not always the one
-  /// called "default": the user can pin a model in the agent's own settings.
+  /// The model a session starts on when none is picked. Not always "default": the user can pin one
+  /// in the agent's own settings.
   public var startModel: String?
 
   public init(
@@ -46,7 +45,7 @@ public struct AgentOffer: Codable, Hashable, Sendable {
     models = try c.decode([SessionChoice].self, forKey: .models)
     effortsByModel = try c.decode([String: [String]].self, forKey: .effortsByModel)
     effortsWithoutModel = try c.decodeIfPresent([String].self, forKey: .effortsWithoutModel)
-    // A malformed list must not make the whole offer undecodable (older/newer hosts).
+    // A malformed list must not make the whole offer undecodable.
     modes = (try? c.decodeIfPresent([SessionChoice].self, forKey: .modes)) ?? []
     settingsByModel =
       (try? c.decodeIfPresent([String: [SessionSetting]].self, forKey: .settingsByModel)) ?? [:]
@@ -54,18 +53,18 @@ public struct AgentOffer: Codable, Hashable, Sendable {
     startModel = try? c.decodeIfPresent(String.self, forKey: .startModel)
   }
 
-  /// Whether any session has said which settings this agent has (possibly none). Not one that
-  /// still had them in its model ids (Cursor, before Walrus asked for them apart).
+  /// Some session has said which settings this agent has (possibly none). Not one that still had
+  /// them in its model ids (Cursor).
   public var knowsSettings: Bool {
     (!settingsByModel.isEmpty || settingsWithoutModel != nil)
       && !models.contains { ThreadSession.modelWithoutParameters($0.id) != nil }
   }
 
-  /// Whether that is known for every model offered, not only the ones used so far.
+  /// For every model offered, not only the ones used so far.
   public var knowsEveryModel: Bool { knowsSettings && models.allSatisfy { settingsByModel[$0.id] != nil } }
 
-  /// Efforts for `model` (nil: the one a session starts on), falling back to every level seen
-  /// on any model while this one hasn't been used. A model known to have none has none.
+  /// Efforts for `model` (nil: the one a session starts on), falling back to every level seen on
+  /// any model while this one hasn't been used.
   public func efforts(for model: String?) -> [String] {
     if models.isEmpty, let effortsWithoutModel { return effortsWithoutModel }
     if let id = model ?? startModel {
@@ -75,7 +74,6 @@ public struct AgentOffer: Codable, Hashable, Sendable {
     return allEfforts
   }
 
-  /// Every level seen on any model.
   public var allEfforts: [String] {
     if models.isEmpty, let effortsWithoutModel { return effortsWithoutModel }
     var seen: [String] = []
@@ -85,20 +83,19 @@ public struct AgentOffer: Codable, Hashable, Sendable {
     return seen
   }
 
-  /// Settings for `model` (nil: the one a session starts on), falling back to every setting seen
-  /// on any model while this one hasn't been used. One it turns out not to have is dropped
-  /// when the session connects.
+  /// Settings for `model` (nil: the one a session starts on), falling back to every setting seen on
+  /// any model while this one hasn't been used. One it lacks is dropped when the session connects.
   public func settings(for model: String?) -> [SessionSetting] {
     if models.isEmpty, let settingsWithoutModel { return settingsWithoutModel }
     if let id = model ?? startModel, let known = settingsByModel[id] { return known }
     var seen: [SessionSetting] = []
-    // Sorted by model id too, so the order can't change between redraws.
+    // By model id too, so the order can't change between redraws.
     let lists = settingsByModel.sorted { ($1.value.count, $0.key) < ($0.value.count, $1.key) }
     for s in lists.flatMap(\.value) where !seen.contains(where: { $0.id == s.id }) { seen.append(s) }
     return seen
   }
 
-  /// The settings a chat started with `launch` would have, with its picks as the current values.
+  /// With `launch`'s picks as the current values.
   public func settings(for launch: ThreadLaunchOptions) -> [SessionSetting] {
     settings(for: launch.model).map { s in
       var s = s
@@ -108,13 +105,13 @@ public struct AgentOffer: Codable, Hashable, Sendable {
   }
 }
 
-/// What the planner is told about the project it plans for (it doesn't run inside it).
+/// The planner doesn't run inside the project it plans for.
 public struct RambleProjectBrief: Equatable, Sendable {
   public var name: String
   public var path: String
-  /// A compact directory summary built from the project's tracked files.
+  /// From the project's tracked files.
   public var layout: String
-  /// Agent instruction files at the project root (AGENTS.md, CLAUDE.md, …).
+  /// AGENTS.md, CLAUDE.md, … at the project root.
   public var instructionFiles: [String]
 
   public init(name: String, path: String, files: [String], instructionFiles: [String] = []) {
@@ -132,8 +129,7 @@ public struct RambleProjectBrief: Equatable, Sendable {
       + "Read it for the real build and test commands instead of guessing them in acceptance criteria."
   }
 
-  /// Directories (two levels deep) with file counts, plus root files. Bounded so a huge repo
-  /// still fits in a prompt.
+  /// Directories (two levels deep) with file counts, plus root files. Bounded to fit in a prompt.
   static func layout(_ files: [String], maxLines: Int = 60) -> String {
     guard !files.isEmpty else { return "(no files listed)" }
     var dirCounts: [String: Int] = [:]
@@ -157,7 +153,7 @@ public struct RambleProjectBrief: Equatable, Sendable {
   }
 }
 
-/// The planner's structured answer, parsed from its `walrus-plan` block.
+/// Parsed from the planner's `walrus-plan` block.
 public struct RambleProposal: Equatable, Sendable {
   public var title: String?
   public var summary: String?
@@ -170,9 +166,8 @@ public struct RambleProposal: Equatable, Sendable {
   }
 }
 
-/// Prompts, parsing and merging for the Ramble planner. The planner is a normal
-/// read-only ACP session; it ends every reply with a fenced `walrus-plan` JSON block,
-/// which works with any agent and needs no extra tool plumbing.
+/// The planner is a normal read-only ACP session that ends every reply with a fenced `walrus-plan`
+/// JSON block, which works with any agent and needs no tool plumbing.
 public enum RamblePlanner {
   public static let fence = "walrus-plan"
   static let dumpOpen = "<user_ramble>"
@@ -180,9 +175,9 @@ public enum RamblePlanner {
 
   // MARK: - Prompts
 
-  /// The first message: the planner's whole job description plus the first ramble.
-  /// The planner runs in Walrus's own folder (not the project), so session history and
-  /// the project's agent instructions don't steer it; `project` tells it where to look.
+  /// The planner's job description plus the first ramble. It runs in Walrus's own folder, so
+  /// session history and the project's agent instructions don't steer it; `project` tells it where
+  /// to look.
   public static func initialMessage(
     ramble text: String, project: RambleProjectBrief, agents: [AgentOffer], defaultAgent: String
   ) -> String {
@@ -261,7 +256,7 @@ public enum RamblePlanner {
     """
   }
 
-  /// A follow-up: new thoughts or instructions, plus the board as the user left it.
+  /// New thoughts or instructions, plus the board as the user left it.
   public static func followUpMessage(ramble text: String, board: Ramble) -> String {
     """
     \(dumpOpen)
@@ -326,11 +321,11 @@ public enum RamblePlanner {
 
   // MARK: - Parsing
 
-  /// Most tasks read from one reply; a plan this long is already past what a person can review.
+  /// Already past what a person can review.
   package static let maxTasks = 100
 
-  /// The proposal in the last complete `walrus-plan` block (falling back to a ```json block
-  /// with a `tasks` array). Nil while the block is still streaming or unparseable.
+  /// From the last complete `walrus-plan` block (or a ```json block with a `tasks` array). Nil
+  /// while it is still streaming or unparseable.
   public static func parse(_ reply: String) -> RambleProposal? {
     guard let body = planBlock(in: reply)?.body,
       let data = body.data(using: .utf8),
@@ -356,10 +351,9 @@ public enum RamblePlanner {
     return RambleProposal(title: string(root, "title"), summary: string(root, "summary"), tasks: tasks)
   }
 
-  /// `reply` without its plan block, for display.
   public static func prose(_ reply: String) -> String {
     guard let block = planBlock(in: reply) else {
-      // Hide a block that is still streaming in.
+      // A block that is still streaming in.
       if let open = reply.range(of: "```\(fence)", options: .backwards) {
         return String(reply[..<open.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
       }
@@ -370,7 +364,6 @@ public enum RamblePlanner {
     return s.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  /// The user's own words from a message built by `initialMessage` / `followUpMessage`.
   public static func rambleText(inMessage message: String) -> String? {
     guard let open = message.range(of: dumpOpen),
       let close = message.range(of: dumpClose, range: open.upperBound..<message.endIndex)
@@ -382,8 +375,7 @@ public enum RamblePlanner {
     FencedBlock.last(in: reply, tags: [fence, "json"]) { tag, body in tag != "json" || body.contains("\"tasks\"") }
   }
 
-  /// A trimmed, non-empty string field; agents sometimes write numbers bare. `StatusParser`
-  /// reads its block the same way.
+  /// Agents sometimes write numbers bare.
   static func string(_ o: [String: Any], _ key: String) -> String? {
     let v = o[key] as? String ?? (o[key] as? NSNumber)?.stringValue
     let t = v?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -392,10 +384,9 @@ public enum RamblePlanner {
 
   // MARK: - Merging
 
-  /// Fold a proposal into the board. Locked tasks never change; proposed tasks are replaced
-  /// by the planner's versions (it was shown the user's edits); proposed tasks it dropped are
-  /// removed; dismissed ones stay dismissed unless it proposes them again.
-  /// Unknown agents fall back to `defaultAgent`.
+  /// Fold a proposal into the board. Locked tasks never change; proposed ones are replaced by the
+  /// planner's versions (it was shown the user's edits) or removed if dropped; dismissed ones stay
+  /// so unless proposed again. Unknown agents fall back to `defaultAgent`.
   public static func apply(
     _ proposal: RambleProposal, to ramble: inout Ramble, agents: [String], defaultAgent: String
   ) {
@@ -406,7 +397,7 @@ public enum RamblePlanner {
     var incoming: [RambleTask] = []
     for var t in proposal.tasks where !lockedKeys.contains(t.key) {
       if !agents.contains(t.agent) { t.agent = agents.contains(defaultAgent) ? defaultAgent : (agents.first ?? defaultAgent) }
-      // Only the user sets a proposed task's branch; it isn't the planner's to drop.
+      // Only the user sets a proposed task's branch.
       if let old = ramble.task(t.key), let b = old.branch {
         t.branch = b
         t.worktreeLaunchID = old.worktreeLaunchID
@@ -422,7 +413,7 @@ public enum RamblePlanner {
 
 // MARK: - Launching
 
-/// How a task starts: its worktree branch (from the project's HEAD) and first prompt.
+/// The worktree branch (from the project's HEAD) and first prompt.
 public struct RambleLaunchPlan: Equatable, Sendable {
   public var branch: String
   public var prompt: String
@@ -437,8 +428,8 @@ public enum RambleScheduler {
     return RambleLaunchPlan(branch: branch, prompt: task.prompt.trimmingCharacters(in: .whitespacesAndNewlines))
   }
 
-  /// Every kept task has started and taken its first prompt, and no revision is pending:
-  /// the ramble has done its job. An all-dismissed board stays for revising.
+  /// Every kept task has taken its first prompt and no revision is pending. An all-dismissed board
+  /// stays for revising.
   public static func isFinished(_ ramble: Ramble) -> Bool {
     let kept = ramble.tasks.filter { $0.status != .dismissed }
     return !ramble.pendingRevision && !kept.isEmpty && kept.allSatisfy { $0.status == .started && $0.dispatched }
@@ -455,8 +446,7 @@ public enum RambleScheduler {
 
 @MainActor
 extension ThreadSession {
-  /// The planner is read-only: let it read the project (outside its own folder), refuse
-  /// anything else, including leaving plan mode.
+  /// The planner may read the project; refuse anything else, including leaving plan mode.
   public func answerPlannerPermission() {
     guard let p = permission else { return }
     let readOnly = ["read", "search"].contains(p.tool?.kind ?? "")
@@ -467,11 +457,11 @@ extension ThreadSession {
     if let pick {
       respond(promptID: p.id, optionID: pick.id)
     } else {
-      cancel()  // nothing safe to choose: stop the turn rather than leave it waiting
+      cancel()  // nothing safe to choose: don't leave the turn waiting
     }
   }
 
-  /// The assistant text after the last user message (a reply may be split by tool calls).
+  /// After the last user message (tool calls may split a reply).
   public var latestAssistantReply: String {
     SubagentCoordinator.itemsSinceLastUser(items).filter { $0.kind == .assistant }.map(\.text)
       .joined(separator: "\n\n")

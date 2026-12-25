@@ -1,8 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-/// A selection belongs to the exact text on screen. An agent's rewrite, a source edit or a
-/// file switch drops the old grid before the replacement finishes parsing.
+/// A selection belongs to the exact text on screen: an agent's rewrite, a source edit or a file
+/// switch drops the old grid before the replacement finishes parsing.
 struct CSVDocumentPreview: View {
   let text: String
   let revision: Int
@@ -110,7 +110,7 @@ struct CSVDocumentPreview: View {
 
   private func discuss(_ prompt: String) {
     let prompt = hasUnsavedEdits ? "This selection includes unsaved edits in the CSV preview.\n\n" + prompt : prompt
-    // Looked at again: it may have been archived, or its worktree be gone, since.
+    // It may have been archived, or its worktree be gone, since.
     let target = document != nil ? documentThread : thread
     if document != nil { found = target }
     if let thread = target {
@@ -125,8 +125,8 @@ struct CSVDocumentPreview: View {
 }
 
 extension AppModel {
-  /// A file from a linked checkout may exist only there. Inherit that checkout and its
-  /// cleanup and setup rules when the file is inside it; unrelated files use the project.
+  /// A file from a linked checkout may exist only there. Inherit that checkout and its cleanup and
+  /// setup rules when the file is inside it; unrelated files use the project.
   func startCSVChat(
     _ prompt: String, path: String, in project: Project, agent: String, from threadID: UUID?
   ) async throws -> ThreadInfo {
@@ -184,7 +184,7 @@ extension AppModel {
     return chat
   }
 
-  /// The chat is brought beside the editor, so the draft is in view (`revealPanes`).
+  /// The chat is brought beside the editor, so the draft is in view.
   func insertCSVSelection(_ prompt: String, in thread: UUID) {
     if selection != thread { selection = thread }
     insertIntoComposer(prompt, thread: thread)

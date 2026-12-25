@@ -1,6 +1,5 @@
 import Foundation
 
-/// `gh issue list` / `gh pr list` fetching and parsing.
 public enum GitHubFeedFetcher {
   static let issueFields = [
     "number", "title", "body", "url", "state", "author", "labels", "assignees",
@@ -12,8 +11,8 @@ public enum GitHubFeedFetcher {
       "isCrossRepository",
     ]
 
-  /// `gh issue list` / `gh pr list` have no comment-count field, only `comments`, which downloads
-  /// every comment body. This asks for the totals alone, in the order gh lists items.
+  /// `gh issue list` / `gh pr list` only offer `comments`, which downloads every comment body. This
+  /// asks for the totals alone, in the order gh lists items.
   private static let commentCountQuery = """
     query($owner: String!, $name: String!, $n: Int!) {
       repository(owner: $owner, name: $name) {
@@ -27,9 +26,9 @@ public enum GitHubFeedFetcher {
     }
     """
 
-  /// The `gh` call for the comment counts of the repository `items` came from, or nil without
-  /// a usable item. The repository is read from an item's URL, so gh's own choice for the lists
-  /// (`gh repo set-default`, forks, GitHub Enterprise hosts) holds here too.
+  /// The `gh` call for comment counts, or nil without a usable item. The repository is read from an
+  /// item's URL, so gh's own choice for the lists (`gh repo set-default`, forks, GitHub Enterprise
+  /// hosts) holds here too.
   package static func commentCountCall(for items: [GitHubItem], limit: Int) -> [String]? {
     for item in items {
       guard let url = URL(string: item.url), let host = url.host else { continue }
@@ -44,8 +43,8 @@ public enum GitHubFeedFetcher {
     return nil
   }
 
-  /// `items` with the counts from a `commentCountCall` response. Issues and pull requests share
-  /// one number sequence. An item the response lacks keeps its count.
+  /// Issues and pull requests share one number sequence. An item the response lacks keeps its
+  /// count.
   package static func addingCommentCounts(_ json: String, to items: [GitHubItem]) -> [GitHubItem] {
     let root = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
     guard let repository = (root?["data"] as? [String: Any])?["repository"] as? [String: Any] else { return items }
@@ -63,7 +62,7 @@ public enum GitHubFeedFetcher {
     }
   }
 
-  /// Open issues and PRs for the repo at `repo` (a local path). Blocking; call off the main thread.
+  /// `repo` is a local path. Blocking; call off the main thread.
   public static func fetch(repo: String, limit: Int = 100) -> Result<[GitHubItem], GitHubError> {
     guard Shell.which("gh") != nil else { return .failure(GitHubErrors.ghMissing) }
     let n = String(max(1, limit))
@@ -71,7 +70,7 @@ public enum GitHubFeedFetcher {
       ["gh", "issue", "list", "--state", "open", "--limit", n, "--json", issueFields.joined(separator: ",")],
       ["gh", "pr", "list", "--state", "open", "--limit", n, "--json", prFields.joined(separator: ",")],
     ]
-    // Run both concurrently; each writes its own slot.
+    // Each call writes its own slot.
     let lock = NSLock()
     var results = [Shell.Result?](repeating: nil, count: calls.count)
     let group = DispatchGroup()
@@ -86,13 +85,13 @@ public enum GitHubFeedFetcher {
     guard case .success(let items) = combined, let call = commentCountCall(for: items, limit: limit) else {
       return combined
     }
-    // Counts are a detail: without them (offline by now, rate limited) the list still shows.
+    // Counts are a detail: without them the list still shows.
     return .success(addingCommentCounts(Shell.run(call, cwd: repo, timeout: 15).stdout, to: items))
   }
 
-  /// Merge the two `gh` results. Issues disabled on the repo → no issues (not an error).
-  /// Errors that would hit both calls anyway (gh missing, auth, network, not a GitHub repo,
-  /// timeout) fail the whole fetch; any other one-sided failure keeps the half that worked.
+  /// Issues disabled on the repo means no issues, not an error. Errors that would hit both calls
+  /// (gh missing, auth, network, not a GitHub repo, timeout) fail the whole fetch; any other
+  /// one-sided failure keeps the half that worked.
   package static func combine(issues: Shell.Result?, prs: Shell.Result?) -> Result<[GitHubItem], GitHubError> {
     func half(_ r: Shell.Result?, _ kind: GitHubItem.Kind) -> Result<[GitHubItem], GitHubError> {
       guard let r else { return .failure(GitHubError("GitHub request failed")) }
@@ -122,12 +121,12 @@ public enum GitHubFeedFetcher {
 
   // MARK: Parsing
 
-  /// Parse `gh issue list --json <issueFields>` output.
+  /// `gh issue list --json <issueFields>`.
   public static func parseIssues(_ json: String) -> [GitHubItem] {
     parse(json, kind: .issue)
   }
 
-  /// Parse `gh pr list --json <prFields>` output.
+  /// `gh pr list --json <prFields>`.
   public static func parsePullRequests(_ json: String) -> [GitHubItem] {
     parse(json, kind: .pullRequest)
   }
@@ -188,7 +187,7 @@ public enum GitHubFeedFetcher {
     return plainDate.date(from: s) ?? fractionalDate.date(from: s)
   }
 
-  // ISO8601DateFormatter is thread-safe; fetches parse on background queues.
+  // Thread-safe; fetches parse on background queues.
   private static let plainDate: ISO8601DateFormatter = {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime]
@@ -201,7 +200,6 @@ public enum GitHubFeedFetcher {
   }()
 }
 
-/// Friendly error messages for gh / git failures.
 package enum GitHubErrors {
   static let ghMissing = GitHubError(
     "GitHub CLI (gh) isn't installed. Install it with `brew install gh`, then run `gh auth login`.", kind: .ghMissing)

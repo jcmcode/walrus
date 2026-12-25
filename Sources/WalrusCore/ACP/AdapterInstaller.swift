@@ -1,17 +1,15 @@
 import Foundation
 
-/// Installs npm-distributed ACP adapters (claude-agent-acp, codex-acp) into the
-/// managed adapters dir on demand.
+/// Installs npm-distributed ACP adapters into the managed adapters dir on demand.
 public enum AdapterInstaller {
-  /// Minimum Node.js major version required by the bundled npm ACP adapters
-  /// (`@agentclientprotocol/claude-agent-acp` declares `engines.node >= 22`).
+  /// `@agentclientprotocol/claude-agent-acp` declares `engines.node >= 22`.
   public static let minimumNodeMajor = 22
 
   public struct InstallError: Error, CustomStringConvertible {
     public var description: String
   }
 
-  /// Parse the major version from `node -v` output (e.g. `"v22.14.0"` → `22`).
+  /// `"v22.14.0"` → `22`.
   package static func parseNodeMajor(_ raw: String) -> Int? {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     let pattern = #"\A[vV]?([0-9]+)\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z"#
@@ -43,8 +41,6 @@ public enum AdapterInstaller {
     return v.major >= minimumNodeMajor
   }
 
-  /// Validate that `node` (>= `minimumNodeMajor`) — and `npm` when `requireNpm` is true —
-  /// are available before installing or running an npm-distributed adapter.
   package static func validateNodeRuntime(
     for spec: AgentSpec,
     requireNpm: Bool = false,
@@ -73,16 +69,15 @@ public enum AdapterInstaller {
     }
   }
 
-  /// Whether `spec` needs installing before it can be launched.
-  /// An install already running for its package counts: npm links the binary
-  /// before it finishes (or rolls back), so it isn't safe to launch yet.
+  /// An install already running for its package counts: npm links the binary before it finishes (or
+  /// rolls back), so it isn't safe to launch yet.
   public static func needsInstall(_ spec: AgentSpec, dir: URL = Paths.adaptersDir) -> Bool {
     guard let pkg = spec.npmPackage else { return false }
     let key = InstallKey(dir: dir, package: pkg)
     return lock.withLock { inFlight[key] != nil } || ACPAgent.resolve(spec) == nil
   }
 
-  /// Run `npm i --save-exact <pkg>` in the adapters dir. Blocking; call off the main thread.
+  /// Blocking; call off the main thread.
   public static func install(_ spec: AgentSpec, dir: URL = Paths.adaptersDir) throws {
     guard let pkg = spec.npmPackage else { return }
     if let reason = refusal { throw InstallError(description: reason) }
@@ -112,17 +107,16 @@ public enum AdapterInstaller {
   private static var inFlight: [InstallKey: Task<Void, Error>] = [:]
   nonisolated(unsafe) private static var refusalReason: String?
 
-  /// Set in isolated runs (snapshots, the Status E2E harness): installs fail with `reason`
-  /// instead of running npm in the user's real adapters folder.
+  /// Set in isolated runs: installs fail with `reason` instead of running npm in the user's real
+  /// folder.
   public static func refuseInstalls(_ reason: String?) { lock.withLock { refusalReason = reason } }
   static var refusal: String? { lock.withLock { refusalReason } }
 
-  /// One npm run at a time (concurrent installs into one dir race on package.json),
-  /// off the Swift cooperative pool since `npm` blocks for up to minutes.
+  /// One npm run at a time (concurrent installs into one dir race on package.json), off the Swift
+  /// cooperative pool since `npm` blocks for up to minutes.
   private static let npmQueue = DispatchQueue(label: "walrus.adapter-installer", qos: .utility)
 
-  /// Install `spec`'s adapter if it's missing. Callers asking for a package
-  /// that's already installing join that install.
+  /// Callers asking for a package that's already installing join that install.
   public static func ensure(_ spec: AgentSpec, dir: URL = Paths.adaptersDir) async throws {
     guard let pkg = spec.npmPackage else { return }
     let key = InstallKey(dir: dir, package: pkg)
@@ -152,10 +146,8 @@ public enum AdapterInstaller {
     }
   }
 
-  /// Install missing adapters for `specs` in the background so a new thread
-  /// connects straight away. Failures are left for the session to report.
+  /// Installs in the background so a new thread connects at once. The session reports failures.
   public static func prewarm(_ specs: [AgentSpec], replacing previous: [AgentSpec] = []) {
-    // Only prewarm new agents, newly enabled agents, or a changed package.
     let missing = specs.filter { spec in
       guard spec.enabled, spec.npmPackage != nil else { return false }
       guard let old = previous.first(where: { $0.id == spec.id }) else { return true }

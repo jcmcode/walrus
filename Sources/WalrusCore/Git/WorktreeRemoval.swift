@@ -1,8 +1,8 @@
 import Foundation
 
 extension Git {
-  /// Both the app and its host set this once, before accepting work. Standalone
-  /// tools and isolated renders must never discover the user's pending removals.
+  /// The app and its host set this once, before accepting work. Standalone tools and isolated
+  /// renders must never discover the user's pending removals.
   static var removalDirectory = FileManager.default.temporaryDirectory
     .appendingPathComponent("walrus-removals-\(UUID())")
   public static func configureRemovalRecovery(beside state: URL) {
@@ -11,8 +11,8 @@ extension Git {
     removalSkills = SkillStore(directory: support)
   }
 
-  /// Set with the journal's folder, so no removal in the app or the session host can skip
-  /// the skill check by forgetting to pass a store.
+  /// Set with the journal's folder, so no removal can skip the skill check by forgetting to pass a
+  /// store.
   static var removalSkills: SkillStore?
 
   static func holdSkills(_ path: String, common: String, _ store: SkillStore? = nil) throws(GitError) -> SkillRemoval? {
@@ -28,7 +28,7 @@ extension Git {
   package enum RemovalStep: String, CaseIterable {
     case prepared, skills, branch, notes, locked, moved, verified, unregistered, committed, deleting, deleted, finished
   }
-  /// Tests kill an isolated helper exactly between durable steps.
+  /// Tests kill an isolated helper between durable steps.
   package static var removalCheckpoint: ((RemovalStep) -> Void)?
 
   static func journalURL(_ path: String) -> URL {
@@ -40,16 +40,16 @@ extension Git {
       || entryExists(recreateURL(path).path)
   }
 
-  /// An unfinished removal gave up this path, but its checkout can still come back (`separateRecord`).
-  /// A dismissed one doesn't count: its record stays for good.
+  /// An unfinished removal gave up this path, but its checkout can still come back
+  /// (`separateRecord`). A dismissed one doesn't count.
   static func removalSetAside(_ path: String) -> Bool {
     let name = journalURL(path).lastPathComponent + "."
     return ((try? FileManager.default.contentsOfDirectory(atPath: removalDirectory.path)) ?? [])
       .contains { $0.hasPrefix(name) && $0.hasSuffix(".json") }
   }
 
-  /// O_EXLOCK is released by the kernel on a crash. Never unlink a lock file
-  /// another process might already have opened. Recreate takes this same lock.
+  /// The kernel releases O_EXLOCK on a crash. Never unlink a lock file another process might have
+  /// opened. Recreate takes this same lock.
   static func removalLock(_ path: String) throws(GitError) -> Int32 {
     guard !Git.path(removalDirectory.path, isInside: path) else {
       throw GitError("Move Walrus’s state folder outside \(path) before removing this worktree.")
@@ -81,8 +81,8 @@ extension Git {
     GitError("\(message). \(String(cString: strerror(code))).")
   }
 
-  /// Device numbers are local to a mount. A reopened folder also has to match
-  /// the saved volume, file number and creation timestamp, including nanoseconds.
+  /// Device numbers are local to a mount, so a reopened folder also has to match the volume, file
+  /// number and creation time in nanoseconds.
   struct DirectoryID: Codable, Equatable {
     let device: dev_t
     let inode: ino_t
@@ -111,9 +111,8 @@ extension Git {
         birth == opened.st_birthtimespec.tv_sec && nanos == opened.st_birthtimespec.tv_nsec
     }
 
-    /// True only when this folder can't be at `path` any more: the nearest folder that exists
-    /// is on the same disk, and it isn't this one. With the disk disconnected that folder is on
-    /// another one, and anything unreadable proves nothing.
+    /// True only when this folder can't be at `path` any more: the nearest existing folder is on
+    /// the same disk and isn't this one. A disconnected disk or anything unreadable proves nothing.
     func vanished(from path: String) -> Bool {
       guard let volume, path.hasPrefix("/"), !matches(path) else { return false }
       var nearest = path
@@ -126,8 +125,8 @@ extension Git {
     }
   }
 
-  /// Only a record in Walrus's private state can authorize recovery. Never infer a
-  /// deletion from an oddly named folder, Git config, or a file in a repository.
+  /// Only a record in Walrus's private state can authorize recovery. Never infer a deletion from an
+  /// oddly named folder, Git config, or a file in a repository.
   struct RemovalJournal: Codable {
     let id: UUID
     let path, admin, main, recordName: String
@@ -138,8 +137,8 @@ extension Git {
     var discardNotes: Bool?
     var cleanupFailed: Bool?
 
-    /// After a rollback only an identical save from this same checkout can
-    /// reuse a branch. Never reset one a user has advanced.
+    /// After a rollback only an identical save from this same checkout can reuse a branch. Never
+    /// reset one a user has advanced.
     struct Receipt: Codable {
       let branch, tip, head, index, working: String
       let extras: WorktreeExtras
@@ -157,13 +156,13 @@ extension Git {
       return prior
     }
 
-    /// A branch Walrus made, to delete with its checkout. A leftover branch does no harm and a
-    /// deleted one can, so it only goes when nothing has happened to it since (`log`).
+    /// A branch Walrus made, to delete with its checkout. Only when nothing has happened to it
+    /// since (`log`): a leftover branch does no harm and a deleted one can.
     struct DoomedBranch: Codable {
       let name, tip: String
-      /// Walrus made it for a checkout nobody used. Otherwise only a merged branch may go.
+      /// Made for a checkout nobody used. Otherwise only a merged branch may go.
       let unused: Bool
-      /// Its reflog, with times. A branch that was deleted and made again has another one.
+      /// With times: a branch that was deleted and made again has another one.
       let log: String?
 
       init?(_ name: String, in repo: String, unused: Bool) {
@@ -205,8 +204,8 @@ extension Git {
     var branch: String?
     var wroteNotes = false
     var committed = false
-    /// False until the checkout is about to be renamed. Until then a missing folder was
-    /// removed by someone else. Later it may be ours under another name.
+    /// False until the checkout is about to be renamed: until then a missing folder was removed by
+    /// someone else; later it may be ours under another name.
     var moved: Bool? = false
 
     var parked: String { (path as NSString).deletingLastPathComponent + "/.walrus-removing-" + id.uuidString }
@@ -254,8 +253,8 @@ extension Git {
       catch { throw GitError("Cannot record worktree recovery state for \(path). \(error.localizedDescription)") }
     }
 
-    /// Keep Git from pruning a temporarily absent directory or changing its index
-    /// or HEAD. Hard links let rollback recognize only the locks this job acquired.
+    /// Keeps Git from pruning a temporarily absent directory or changing its index or HEAD. Hard
+    /// links let rollback recognize only the locks this job acquired.
     func lockRegistration() throws(GitError) {
       guard adminID.matches(admin) else { throw GitError("Registration changed.") }
       do { try Data("Walrus removal \(id)\n".utf8).write(to: URL(fileURLWithPath: token), options: .withoutOverwriting) }
@@ -290,13 +289,13 @@ extension Git {
       }
     }
 
-    /// What `unregister` does, for a removal that was given up on. Reversible in the same way.
+    /// `unregister` for a removal that was given up on. Reversible in the same way.
     func parkRegistration() throws(GitError) {
       guard adminID.matches(admin), !entryExists(path) else { throw GitError("Cannot identify the registration at \(admin).") }
       guard renamex_np(admin, registration, UInt32(RENAME_EXCL)) == 0 else { throw removalError("Cannot move the registration at \(admin)") }
     }
 
-    /// Each folder is either there, or its disk is and the folder isn't.
+    /// Each folder is there, or its disk is and the folder isn't.
     func checkParents() throws(GitError) {
       guard parentID.volume != nil, commonID.volume != nil else {
         throw GitError("This older record lacks disk identifiers. Walrus cannot safely move or delete these folders. Inspect them in Finder.")
@@ -307,8 +306,8 @@ extension Git {
       }
     }
 
-    /// Notes belong to whoever removed a checkout at the path last. Recovery branch numbers
-    /// are never reused, and a clean checkout at the same commit has nothing else to tell apart.
+    /// Notes belong to whoever last removed a checkout at the path. Recovery branch numbers are
+    /// never reused, and a clean checkout at the same commit has nothing else to tell apart.
     private func notes() -> (exist: Bool, ours: Bool) {
       for base in removedWorktreeRefBases(path) {
         guard let head = commitID(main, base + "/head") else { continue }
@@ -328,7 +327,7 @@ extension Git {
       guard let dir = output(g(main, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
         commonID.matches(dir), forgetRemovedWorktree(repo: main, refBases: removedWorktreeRefBases(path))
       else {
-        // A Git that was stopped can leave these. It could also still be running, so only say so.
+        // A stopped Git can leave these, but it could still be running, so only say so.
         let locks = [common + "/packed-refs.lock"]
           + removedWorktreeRefBases(path).flatMap { base in removedWorktreeNotes.map { "\(common)/\(base)/\($0).lock" } }
         throw GitError("Cannot clear the saved checkout notes in \(main). "
@@ -338,8 +337,8 @@ extension Git {
       try record()
     }
 
-    /// A replacement must not inherit this job's notes or its reservation of
-    /// the path. Retain the original lock key even after separating the record.
+    /// A replacement must not inherit this job's notes or its reservation of the path. Retain the
+    /// original lock key even after separating the record.
     mutating func separateRecord() throws(GitError) {
       if separate == true { return }
       let old = recordURL
@@ -358,8 +357,8 @@ extension Git {
       guard unlink(token) == 0 else { throw removalError("Cannot release \(token)") }
     }
 
-    /// An explicit unlock followed by prune can destroy Git's entire registration.
-    /// Rebuild only from the saved branch and staged tree, never from the on-disk edits.
+    /// An explicit unlock and prune can destroy Git's registration. Rebuild only from the saved
+    /// branch and staged tree, never from the on-disk edits.
     private mutating func rebuildRegistration() throws(GitError) {
       guard rootID.matches(path) || (rootID.matches(parked) && !entryExists(path)), let savedHead, let savedIndex,
         let backlink, !entryExists(admin), !entryExists(registration) else { throw GitError("Cannot verify the missing Git registration.") }
@@ -402,8 +401,8 @@ extension Git {
       }
     }
 
-    /// Git lets go of the branch when its registration moves, and `update-ref` never asks. The
-    /// old index over new commits would read as edits that undo them.
+    /// Git lets go of the branch when its registration moves, and `update-ref` never asks. The old
+    /// index over new commits would read as edits that undo them.
     private mutating func checkBranch() throws(GitError) {
       let place = rootID.matches(path) ? path : parked
       guard let savedHead else { throw GitError("This older record doesn’t say which commit was checked out. The checkout stays at \(place).") }
@@ -416,8 +415,8 @@ extension Git {
         throw GitError("The branch \(savedBranch) is checked out at \(other.path). Switch that folder to another branch to restore this checkout. Its files stay at \(place).")
       }
       guard commitID(main, "refs/heads/" + savedBranch) == savedHead else {
-        // It may never fit again. Free the path and the branch, so its chat can get a checkout
-        // of the new commits.
+        // It may never fit again. Free the path and branch, so its chat can get a checkout of the
+        // new commits.
         if adminID.matches(admin) { try unregister() }
         try separateRecord()
         throw GitError("The branch \(savedBranch) has changed since. The old checkout stays at \(place)."
@@ -425,8 +424,8 @@ extension Git {
       }
     }
 
-    /// The path has another checkout. Mark it before its notes go: without them it could
-    /// pass for an old subagent's, and be deleted with that chat.
+    /// The path has another checkout. Mark it before its notes go: without them it could pass for
+    /// an old subagent's, and be deleted with that chat.
     private mutating func yieldPath() throws(GitError) {
       try markReplacement(path, repo: main, bases: removedWorktreeRefBases(path))
       try dropNotes()
@@ -446,21 +445,21 @@ extension Git {
       return rootID.matches(realPath(file.deletingLastPathComponent().path))
     }
 
-    /// Nothing Walrus could still put back or delete is where the record says. Dismissing
-    /// then loses nothing, and the record returns if the folder does (`dismissRemoval`). A disk
-    /// that isn't connected says nothing about the folders on it.
+    /// Nothing Walrus could put back or delete is where the record says, so dismissing loses
+    /// nothing, and the record returns if the folder does. A disconnected disk says nothing about
+    /// its folders.
     var canDismiss: Bool {
       (try? checkParents()) != nil && !rootID.matches(parked) && (!rootID.matches(path) || commonID.vanished(from: common))
     }
 
-    /// The disk these folders were on isn't here. Only the user can know that it never will be.
+    /// Only the user can know that the disk never will be back.
     var diskMissing: Bool {
       guard parentID.volume != nil, commonID.volume != nil, !rootID.matches(parked), !rootID.matches(path) else { return false }
       return !(parentID.matches(parent) || parentID.vanished(from: parent)) || !(commonID.matches(common) || commonID.vanished(from: common))
     }
 
-    /// Set the record aside. No checkout is touched. Git's registration is let go too, unless
-    /// the checkout may still exist on a disk that isn't here.
+    /// Sets the record aside, touching no checkout. Git's registration goes too, unless the
+    /// checkout may still exist on a missing disk.
     func dismiss() throws(GitError) {
       if !diskMissing { try unlock() }
       guard renamex_np(recordURL.path, dismissedURL.path, UInt32(RENAME_EXCL)) == 0 else {
@@ -471,8 +470,8 @@ extension Git {
     /// Named as a record that has already given up the path.
     var dismissedURL: URL { removalDirectory.appendingPathComponent(recordName + ".\(id).json.dismissed") }
 
-    /// Before commit both renames are reversible. Never replace something which
-    /// appeared at either original name while the checkout was out of the way.
+    /// Before commit both renames are reversible. Never replace something which appeared at either
+    /// original name meanwhile.
     @discardableResult mutating func rollback() throws(GitError) -> Bool {
       try checkParents()
       let atPath = rootID.matches(path), waiting = rootID.matches(parked)
@@ -533,8 +532,8 @@ extension Git {
       return true
     }
 
-    /// No git worktree remove here. It would recursively delete whatever appeared
-    /// at the old name, or time out part-way. Only dispose of these two identities.
+    /// No git worktree remove here: it would recursively delete whatever appeared at the old name,
+    /// or time out part-way. Only dispose of these two identities.
     mutating func finish() throws(GitError) {
       guard committed else { throw GitError("Removal was not committed.") }
       try checkParents()
@@ -545,7 +544,7 @@ extension Git {
         }
         try dropBranch()
       } else if entryExists(parked) {
-        // Its recovery branch went with the project. What is left here may be the only copy.
+        // Its recovery branch went with the project: what is left here may be the only copy.
         throw GitError("The project’s Git folder is gone. Move anything you need out of \(parked), then delete it.")
       }
       var first = true

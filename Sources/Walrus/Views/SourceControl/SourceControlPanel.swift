@@ -2,15 +2,13 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Code view's Source Control tool: everything Git for the checkout being worked in.
 struct SourceControlPanel: View {
   let cwd: String
-  /// The chat the checkout belongs to, if one is in front.
   let threadID: UUID?
   @Environment(AppModel.self) private var appModel
 
   var body: some View {
-    // A new checkout is a new panel: nothing typed into a popover or sheet carries over.
+    // Reset popover/sheet state when switching checkouts.
     SourceControlContent(model: appModel.changes(in: cwd), threadID: threadID).id(cwd)
   }
 }
@@ -28,15 +26,14 @@ private struct SourceControlContent: View {
 
   private var cwd: String { model.cwd }
 
-  /// Where this checkout stands for the buttons, worked out once per pass.
   @MainActor private struct Standing {
     var summary: GitSyncSummary
-    /// The window's poll is on this checkout, so its push, pull and fetch act here.
+    /// Non-nil when the window's git monitor targets this checkout.
     var monitor: ChromeGitMonitor?
     var actions: [GitBranchAction]
     var main: String?
     var pr: PullRequest?
-    /// The chat in front works on another machine, so nothing here is what it works on.
+    /// True when the active chat runs on a remote machine.
     var elsewhere: Bool
     var locked: Bool
     var project: Project?
@@ -75,7 +72,7 @@ private struct SourceControlContent: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(Theme.sidebar)
     .diffModelHost(model, threadID: threadID)
-    // A push or fetch moves ahead and behind without touching a file.
+    // Refresh after push/fetch since ahead/behind counts change without file edits.
     .onChange(of: git?.busy) { _, busy in
       if busy == nil, !model.isStaticPreview { Task { await model.refresh(force: true) } }
     }
@@ -131,7 +128,7 @@ private struct SourceControlContent: View {
         .disabled(s.syncOff || s.elsewhere || !s.summary.canPush)
       Divider()
       if s.actions.isEmpty {
-        // Listed even where they can't run, so they can be found.
+        // Keep disabled placeholders visible for discoverability.
         Button("Merge into \(s.main ?? "main")…") {}.disabled(true)
         Button("Update from \(s.main ?? "main")…") {}.disabled(true)
         Button("Rebase onto \(s.main ?? "main")…") {}.disabled(true)
@@ -201,7 +198,7 @@ private struct SourceControlContent: View {
   }
 
   private func syncButtons(_ s: Standing) -> some View {
-    // At the narrower widths the icons go, so the three names stay whole.
+    // Drop icons at narrow widths so labels don't truncate.
     ViewThatFits(in: .horizontal) {
       syncRow(s, icons: true)
       syncRow(s, icons: false)
@@ -239,7 +236,7 @@ private struct SourceControlContent: View {
       }
       .disabled(s.reviewOff)
     } else if !s.actions.isEmpty {
-      // One to a row: two side by side cut "Rebase onto main…" short in a narrow column.
+      // Stacked so longer titles like "Rebase onto main…" aren't truncated.
       ForEach(s.actions) { a in
         PanelButton(
           title: a.shortTitle,
@@ -401,13 +398,12 @@ private struct SourceControlContent: View {
   }
 }
 
-/// A full-width button with its name on it, so no Git operation hides behind an icon.
 private struct PanelButton: View {
   let title: String
   let symbol: String?
   var prominent = false
   var busy = false
-  /// Never shortened, so a row of these can tell that it doesn't fit.
+  /// Prevents label truncation so `ViewThatFits` can detect overflow.
   var whole = false
   let help: String
   let action: () -> Void

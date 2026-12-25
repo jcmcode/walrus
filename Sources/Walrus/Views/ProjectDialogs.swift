@@ -1,8 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// The project prompts, the "Remove Worktree…" confirmation, and the inspector's saved state,
-/// attached once at the window root.
+/// Window-root modifier for project/worktree dialogs and inspector state persistence.
 struct ProjectDialogs: ViewModifier {
   @Environment(AppModel.self) private var model
 
@@ -25,8 +24,7 @@ struct ProjectDialogs: ViewModifier {
     }
   }
 
-  /// The project prompt first: it is asked from the project switcher, which is in front.
-  /// A worktree request only while its removal is still possible.
+  /// Project removal takes precedence (triggered from the frontmost switcher); worktree removal requires valid state.
   private var confirmation: Confirmation? {
     if let project = model.projectPrompts.removal { return .projectRemoval(project) }
     guard let id = model.worktreeRemovalRequest, let thread = model.threadInfo(for: id),
@@ -107,8 +105,7 @@ struct ProjectDialogs: ViewModifier {
           model.postNotification(AppNotification(kind: .error, title: "Cannot remove “\(thread.title)”", body: error.message))
         }
       }
-      // A thread deleted, or whose worktree went or started going, while the request waited:
-      // drop it rather than ask about a removal that can't happen.
+      // Drop stale requests if the thread or worktree disappeared while waiting.
       .onChange(of: staleWorktreeRequest) { _, stale in
         if stale { model.worktreeRemovalRequest = nil }
       }

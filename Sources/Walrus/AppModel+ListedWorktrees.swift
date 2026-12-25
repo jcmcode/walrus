@@ -2,8 +2,7 @@ import AppKit
 import WalrusCore
 
 extension AppModel {
-  /// The single-chat path already has its own confirmation and terminal shutdown. These
-  /// two actions instead leave running terminals alone and refuse an uncertain checkout.
+  /// Unlike single-chat removal, leaves running terminals alone and refuses an uncertain checkout.
   func removeChatlessWorktree(_ row: WorktreeSummary, project: Project) {
     guard !Snapshots.isIsolatedRun, row.owner == nil else { return }
     Task {
@@ -87,7 +86,7 @@ extension AppModel {
       skipped.isEmpty ? "Chats and branches kept." : "Skipped or incomplete\n" + skipped.joined(separator: "\n"))
   }
 
-  /// A few dozen branches plus skip reasons can push the confirmation off a laptop screen.
+  /// Dozens of branches with skip reasons can push the confirmation off a laptop screen.
   private func showWorktreeNames(_ text: String, in alert: NSAlert) {
     if text.count < 350 && text.split(separator: "\n").count < 10 {
       alert.informativeText += (alert.informativeText.isEmpty ? "" : "\n\n") + text
@@ -110,7 +109,7 @@ extension AppModel {
     return await alert.beginSheetModal(for: mainWindow) == .alertSecondButtonReturn
   }
 
-  /// Include sessions even when their shell has changed directories or has no mounted view.
+  /// Includes sessions whose shell changed directories or has no mounted view.
   func terminalNames(in row: WorktreeSummary) -> Set<String> {
     var names: Set<String> = [Tmux.folderSessionName(row.id)]
     for thread in row.users.compactMap(threadInfo(for:)) { names.formUnion(terminalSessionNames(of: thread)) }
@@ -141,8 +140,8 @@ extension AppModel {
     return nil
   }
 
-  /// Revalidate each confirmed name separately. The host may know about an agent this
-  /// window has never loaded. Unlike single removal, no terminal is killed to make room.
+  /// Revalidates each confirmed worktree separately: the host may know agents this window never
+  /// loaded. No terminal is killed to make room.
   func removeListed(_ item: ListedWorktreeRemoval, project: Project) async -> String? {
     let row = item.row
     if let reason = listedRefusal(item, project: project) { return reason }

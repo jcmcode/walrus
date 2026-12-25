@@ -1,7 +1,6 @@
 import Foundation
 
-/// Builds the `session/prompt` content blocks for a message + attachments, honoring
-/// what the agent advertised in `agentCapabilities.promptCapabilities`.
+/// Builds `session/prompt` content blocks, honoring the agent's advertised `promptCapabilities`.
 public struct PromptCapabilities: Sendable, Equatable {
   public var image: Bool
   public var embeddedContext: Bool
@@ -17,11 +16,11 @@ public struct PromptCapabilities: Sendable, Equatable {
 }
 
 public enum PromptBuilder {
-  /// Embedded text cap per file.
+  /// Per file.
   public static let maxEmbeddedBytes = 200_000
 
-  /// `elsewhere`: the agent is on another device. It gets a file's name, not where it is on
-  /// this Mac, which is private and which it could mistake for a path of its own.
+  /// `elsewhere`: the agent is on another device, so it gets a file's name, not its path on this
+  /// Mac, which is private and could be mistaken for one of its own.
   public static func blocks(
     text: String, attachments: [Attachment], caps: PromptCapabilities, elsewhere: Bool = false
   ) -> [JSON] {
@@ -31,7 +30,7 @@ public enum PromptBuilder {
       let url = URL(fileURLWithPath: a.path)
       switch a.kind {
       case .image:
-        // Regular files only, like `readText`: an `@foo.png` naming a FIFO must not block.
+        // Regular files only: an `@foo.png` naming a FIFO must not block.
         if caps.image,
           let h = try? ClientFS.openRegularFile(a.path, followLinks: true),
           let data = try? h.readToEnd()
@@ -57,7 +56,7 @@ public enum PromptBuilder {
         }
       }
     }
-    // Text goes first so the agent reads the question before the context.
+    // The agent reads the question before the context.
     let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
     var first: [JSON] = []
     if !body.isEmpty { first.append(["type": "text", "text": .string(body)]) }
@@ -67,8 +66,7 @@ public enum PromptBuilder {
     return first + out
   }
 
-  /// The attachments that `blocks` could only send as a link to the file. An agent on
-  /// another device can't follow one.
+  /// The attachments sent only as a link, which an agent on another device can't follow.
   static func linkedNames(_ blocks: [JSON]) -> [String] {
     blocks.filter { $0["type"]?.string == "resource_link" }.compactMap { $0["name"]?.string }
   }
@@ -78,9 +76,9 @@ public enum PromptBuilder {
       "name": .string(a.name)]
   }
 
-  /// UTF-8 text of a file, truncated to `maxEmbeddedBytes`. nil for binary/unreadable files.
+  /// Truncated to `maxEmbeddedBytes`. nil for binary/unreadable files.
   package static func readText(_ url: URL) -> String? {
-    // Regular files only: a FIFO attached as a file would block in open(2) forever.
+    // A FIFO attached as a file would block in open(2) forever.
     guard let h = try? ClientFS.openRegularFile(url.path, followLinks: true) else { return nil }
     defer { try? h.close() }
     guard let data = try? h.read(upToCount: maxEmbeddedBytes + 1) else { return nil }
@@ -119,7 +117,6 @@ public enum PromptBuilder {
     imageExtensions.contains((path as NSString).pathExtension.lowercased())
   }
 
-  /// Attachment for a path on disk (image or file).
   public static func attachment(path: String, name: String? = nil) -> Attachment {
     isImage(path: path)
       ? Attachment(kind: .image, path: path, name: name, mimeType: mime(for: path))
@@ -129,8 +126,8 @@ public enum PromptBuilder {
 
 /// `@path` mentions in composer text.
 public enum Mentions {
-  /// The mention being typed at `cursor` (UTF-16 offset): `@` at a word start with no
-  /// whitespace between it and the cursor. `range` covers `@query`.
+  /// The mention being typed at `cursor` (UTF-16 offset): `@` at a word start with no whitespace
+  /// before the cursor. `range` covers `@query`.
   public static func active(in text: String, cursor: Int) -> (range: NSRange, query: String)? {
     let ns = text as NSString
     guard cursor >= 0, cursor <= ns.length else { return nil }
@@ -150,8 +147,7 @@ public enum Mentions {
     return nil
   }
 
-  /// Keep the rest of a mid-message draft intact. Reuse an existing space
-  /// after the token so typing can continue immediately after the completion.
+  /// Reuses an existing space after the token, so typing can continue after the completion.
   package static func replacing(in text: String, cursor: Int, with path: String?) -> (text: String, cursor: Int)? {
     guard let token = active(in: text, cursor: cursor), let range = Range(token.range, in: text) else { return nil }
     let hasSpace = text[range.upperBound...].first == " "

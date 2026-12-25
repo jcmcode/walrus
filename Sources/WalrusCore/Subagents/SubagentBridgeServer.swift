@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Authenticated caller identity resolved from `WALRUS_BRIDGE_TOKEN`.
+/// Resolved from `WALRUS_BRIDGE_TOKEN`.
 public struct SubagentCaller: Hashable, Sendable {
   public let threadID: UUID
   public let depth: Int
@@ -13,8 +13,8 @@ public struct SubagentCaller: Hashable, Sendable {
   }
 }
 
-/// The descriptor stays owned by this connection until its last I/O operation returns.
-/// Shutdown wakes a blocked reader or writer. Only deinit closes the descriptor.
+/// The connection owns the descriptor until its last I/O returns: shutdown wakes a blocked reader
+/// or writer, and only deinit closes.
 private final class BridgeConnection: @unchecked Sendable {
   private let fd: Int32
   private let writeLock = NSLock()
@@ -65,9 +65,8 @@ private final class BridgeConnection: @unchecked Sendable {
   }
 }
 
-/// Run a blocking loop on its own thread. A connection's `read()` parks for the connection's whole
-/// life; on the shared global pool, ~90 of them starve it (no new bridge clients, other global
-/// work stalls). A thread per connection is bounded by the connection count and leaves the pool free.
+/// A connection's `read()` parks for its whole life; on the shared global pool, ~90 of them starve
+/// it. So one thread per connection.
 private func runBlocking(_ name: String, _ body: @escaping @Sendable () -> Void) {
   let thread = Thread(block: body)
   thread.name = name
@@ -75,7 +74,7 @@ private func runBlocking(_ name: String, _ body: @escaping @Sendable () -> Void)
   thread.start()
 }
 
-/// `sockaddr_un` for `path`, or nil when it doesn't fit (`sun_path` must keep its NUL).
+/// Nil when `path` doesn't fit (`sun_path` must keep its NUL).
 private func unixAddress(_ path: String) -> sockaddr_un? {
   var addr = sockaddr_un()
   addr.sun_family = sa_family_t(AF_UNIX)
@@ -88,7 +87,6 @@ private func unixAddress(_ path: String) -> sockaddr_un? {
   return addr
 }
 
-/// Runs `bind` or `connect` with `addr` passed as the generic `sockaddr` they take.
 private func withSockaddr(_ addr: sockaddr_un, _ body: (UnsafePointer<sockaddr>, socklen_t) -> Int32) -> Int32 {
   var addr = addr
   return withUnsafePointer(to: &addr) { ptr in
@@ -98,12 +96,12 @@ private func withSockaddr(_ addr: sockaddr_un, _ body: (UnsafePointer<sockaddr>,
   }
 }
 
-/// Local Unix-domain JSON-RPC server hosted by Walrus so the `walrus-mcp` stdio
-/// shim (spawned by ACP sessions and Terminal UI sessions) can invoke `SubagentCoordinator`.
+/// Local Unix-domain JSON-RPC server through which the `walrus-mcp` stdio shim invokes
+/// `SubagentCoordinator`.
 ///
-/// Uses a stable per-user socket path (`/tmp/walrus-<uid>.sock`) and deterministic
-/// HMAC-SHA256 per-thread tokens derived from a `0600` key in `bridge.key` so live
-/// Terminal UI (tmux) sessions automatically reconnect across Walrus app restarts.
+/// The stable per-user socket path (`/tmp/walrus-<uid>.sock`) and deterministic HMAC-SHA256
+/// per-thread tokens, from a `0600` key in `bridge.key`, let live Terminal UI (tmux) sessions
+/// reconnect across Walrus restarts.
 public final class SubagentBridgeServer: @unchecked Sendable {
   public enum BridgeError: Error, CustomStringConvertible {
     case pathTooLong(String)
@@ -112,7 +110,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     case listenFailed(String)
     case connectFailed(String)
     case closed
-    /// A request got no answer in time. The caller decides whether the connection is lost.
+    /// No answer in time. The caller decides whether the connection is lost.
     case timedOut(String)
 
     public var description: String {
@@ -145,9 +143,9 @@ public final class SubagentBridgeServer: @unchecked Sendable {
   private var tokensBySecret: [String: SubagentCaller] = [:]
   private var secretByThread: [UUID: String] = [:]
 
-  /// `socketPath: nil` uses `Paths.defaultBridgeSocketPath` with PID fallback when busy.
-  /// Both `socketPath` and a key source are required so callers can't accidentally bind the
-  /// user's real socket or create/read `Paths.bridgeKeyFile`.
+  /// `socketPath: nil` uses `Paths.defaultBridgeSocketPath`, with a PID fallback when busy. No
+  /// defaults, so callers can't accidentally bind the user's real socket or read
+  /// `Paths.bridgeKeyFile`.
   public init(socketPath: String?, secretKey: Data) {
     preferredSocketPath = socketPath ?? Paths.defaultBridgeSocketPath
     boundPath = preferredSocketPath
@@ -159,7 +157,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     self.init(socketPath: socketPath, secretKey: Self.loadOrCreateKey(at: keyFileURL))
   }
 
-  /// Fresh 256-bit key for isolated runs that must not read or create `bridge.key`.
+  /// For isolated runs that must not read or create `bridge.key`.
   public static func randomKey() -> Data {
     var rng = SystemRandomNumberGenerator()
     return Data((0..<32).map { _ in UInt8.random(in: 0...255, using: &rng) })
@@ -169,14 +167,13 @@ public final class SubagentBridgeServer: @unchecked Sendable {
 
   public var isRunning: Bool { lock.withLock { listener != nil } }
 
-  /// Deterministic per-thread token derived from `secretKey`. Survives app restarts.
+  /// Per-thread token derived from `secretKey`, so it survives a restart only with the same key.
   public func token(for threadID: UUID) -> String {
     let mac = HMAC<SHA256>.authenticationCode(
       for: Data(threadID.uuidString.lowercased().utf8), using: SymmetricKey(data: secretKey))
     return mac.map { String(format: "%02x", $0) }.joined()
   }
 
-  /// Register (or update) a thread's session token for MCP bridge auth.
   @discardableResult
   public func register(threadID: UUID, depth: Int) -> String {
     lock.withLock {
@@ -193,7 +190,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     }
   }
 
-  /// Build the ACP `McpServerStdio` entry passed in `session/new` / `session/load`.
+  /// The ACP `McpServerStdio` entry for `session/new` / `session/load`.
   public func mcpServerConfig(for threadID: UUID, depth: Int, helperExecutable: String) -> JSON {
     let tok = register(threadID: threadID, depth: depth)
     return [
@@ -223,7 +220,7 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     unlink(targetPath)
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { throw BridgeError.socketFailed(Self.errnoString()) }
-    // The reason is read before `close` can change errno.
+    // Read the reason before `close` can change errno.
     func failed(_ error: BridgeError) -> BridgeError {
       Darwin.close(fd)
       return error
@@ -232,17 +229,17 @@ public final class SubagentBridgeServer: @unchecked Sendable {
     guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { throw failed(.socketFailed(Self.errnoString())) }
     guard withSockaddr(addr, { Darwin.bind(fd, $0, $1) }) == 0 else { throw failed(.bindFailed(Self.errnoString())) }
     chmod(targetPath, 0o600)
-    // The system maximum, not 32: a Unix socket refuses `connect` once the backlog is full,
-    // and every walrus-mcp reconnects at once when a session host starts. On a slow runner
-    // the accept loop (a reader thread per client) fell 32 behind `subagents.bridge.connections`.
+    // The system maximum: a Unix socket refuses `connect` once the backlog is full, and every
+    // walrus-mcp reconnects at once when a session host starts. 32 was too few on a slow runner
+    // (`subagents.bridge.connections`).
     guard Darwin.listen(fd, SOMAXCONN) == 0 else {
       let error = failed(.listenFailed(Self.errnoString()))
       unlink(targetPath)
       throw error
     }
 
-    // A cancelled source finishes its accept callback before closing this listener.
-    // Its fd therefore identifies this run even during a stop followed immediately by start.
+    // A cancelled source finishes its accept callback before closing this listener, so the fd
+    // identifies this run even across an immediate stop and start.
     let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .userInitiated))
     source.setEventHandler { [weak self] in self?.acceptClients(on: fd) }
     source.setCancelHandler { Darwin.close(fd) }
@@ -268,7 +265,8 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       if accepted < 0 && errno == EINTR { continue }
       guard accepted >= 0 else { return }
       let client = BridgeConnection(accepted)
-      // Darwin can inherit O_NONBLOCK from the listening socket. Each client has a blocking reader.
+      // Darwin can inherit O_NONBLOCK from the listening socket, but each client has a blocking
+      // reader.
       guard fcntl(accepted, F_SETFL, 0) == 0 else { continue }
       let registered = lock.withLock {
         guard listener?.handle == UInt(fd) else { return false }
@@ -346,8 +344,8 @@ public final class SubagentBridgeServer: @unchecked Sendable {
   fileprivate static func errnoString() -> String { String(cString: strerror(errno)) }
 }
 
-/// Short private temp directory (`0700`) holding an isolated bridge socket and staged session files.
-/// Lives under `/tmp` so the Unix socket path stays well below `sun_path`'s 104-byte limit.
+/// Private (`0700`) temp directory for an isolated bridge socket and staged files. Under `/tmp` so
+/// the socket path stays below `sun_path`'s 104-byte limit.
 public struct IsolatedBridgeDir: Sendable {
   public let directory: URL
   public var socketPath: String { directory.appendingPathComponent("bridge.sock").path }
@@ -366,14 +364,13 @@ public struct IsolatedBridgeDir: Sendable {
   }
 }
 
-/// Thread-safe Unix-domain JSON-RPC client used by `walrus-mcp` (and tests) to talk
-/// to `SubagentBridgeServer`. Supports concurrent in-flight requests on one socket and
-/// transparent reconnection if Walrus restarts while a tmux TUI is still open.
+/// Thread-safe client of `SubagentBridgeServer`, for `walrus-mcp` and tests. Supports concurrent
+/// requests on one socket and reconnects if Walrus restarts while a tmux TUI is open.
 public final class SubagentBridgeClient: @unchecked Sendable {
   private let socketPath: String
   private let token: String
   private let lock = NSLock()
-  /// A single caller dials. Closing a connection never needs to wait for the dial lock.
+  /// A single caller dials. Closing a connection never waits for the dial lock.
   private let connectLock = NSLock()
   private var connection: BridgeConnection?
   private var nextID: Int = 1
@@ -455,17 +452,15 @@ public final class SubagentBridgeClient: @unchecked Sendable {
     if let client { dropConnection(client) }
   }
 
-  /// Drop the current connection without closing the client: every pending request (a
-  /// long poll included) fails with `.closed`, and the next request dials again. Used when
-  /// a peer stops answering, so callers waiting on it learn the link is gone.
+  /// Every pending request (long polls included) fails with `.closed`, and the next one dials
+  /// again. For a peer that stopped answering, so its waiters learn the link is gone.
   public func dropCurrentConnection() {
     if let client = lock.withLock({ connection }) { dropConnection(client) }
   }
 
-  /// Synchronous JSON-RPC request; safe to invoke concurrently from multiple threads.
-  /// Automatically reconnects if the socket dropped before writing (e.g. after Walrus restarted).
-  /// `timeout` bounds the wait for the reply (nil waits as long as the connection lasts).
-  /// A request that times out is forgotten, so a late reply is dropped; the connection stays.
+  /// Safe to call concurrently. Reconnects if the socket dropped before writing. `timeout` bounds
+  /// the wait for the reply (nil: as long as the connection lasts); a timed-out request is
+  /// forgotten and its late reply dropped, but the connection stays.
   public func requestSync(
     _ method: String, params: [String: JSON] = [:], retryOnDrop: Bool = false,
     timeout: TimeInterval? = nil
@@ -500,7 +495,7 @@ public final class SubagentBridgeClient: @unchecked Sendable {
 
       if let timeout {
         if sem.wait(timeout: .now() + timeout) == .timedOut {
-          // Unless the reply raced in, nobody will signal now: forget the request.
+          // Unless the reply raced in, nobody will signal now.
           let forgotten = lock.withLock { pending.removeValue(forKey: id) != nil }
           if forgotten { throw SubagentBridgeServer.BridgeError.timedOut(method) }
           sem.wait()

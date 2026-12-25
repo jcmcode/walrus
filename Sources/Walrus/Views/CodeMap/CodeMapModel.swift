@@ -3,44 +3,37 @@ import Observation
 import SwiftUI
 import WalrusCore
 
-/// The open code map: what was read, and where in it the user is. Kept by `AppModel` after the
-/// screen closes, so a look at a file in the editor doesn't lose the place.
+/// State for the code map; retained by `AppModel` across close so jumping to the editor preserves position.
 @MainActor
 @Observable
 final class CodeMapModel {
   let cwd: String
   private(set) var map: CodeMap?
-  /// The parts of its biggest files, read with it.
   private(set) var outline = CodeMapOutline()
-  /// When that was: a file written since isn't the one on the map.
+  /// Timestamp of the last read, used to detect stale files.
   @ObservationIgnored private var readAt = Date.distantFuture
   private(set) var loading = false
   private(set) var place = CodeMapPlace.root
-  /// What the screen shows. Replaced as a whole, so its parts always belong together.
+  /// Atomic screen snapshot so scope, layout, and trail always match.
   private(set) var shown = Shown()
-  /// Counts the times `shown` was replaced: box numbers from before mean nothing after.
+  /// Incremented on every `shown` replacement to invalidate stale node IDs.
   private(set) var revision = 0
-  /// Counts the user's own moves, which take the keyboard. A refresh must not.
+  /// Incremented on user navigation to reclaim focus (refreshes don't).
   private(set) var moves = 0
-  /// Where Back goes.
   private(set) var history: [CodeMapPlace] = []
-  /// The box whose connections stay lit.
   var selected: Int?
-  /// Counts the times the keyboard, or coming out of a box, chose one: the map scrolls to it. A
-  /// click must not, so choosing with the pointer only sets `selected`.
+  /// Incremented on keyboard/up navigation to trigger scroll-to-node (pointer clicks only set `selected`).
   private(set) var reveals = 0
-  /// The box to scroll to, while it is still the chosen one.
   private(set) var revealed: Int?
-  /// The box under the pointer.
   var hovered: Int?
   var tests = false { didSet { if tests != oldValue { arrange() } } }
   private(set) var showsAll = false
   var query = "" { didSet { if query != oldValue { search() } } }
   private(set) var matches: [CodeMap.Match] = []
   var match = 0
-  /// Nil until the screen has been measured, then what fits.
+  /// User zoom override; nil fits the viewport.
   var zoom: CGFloat?
-  /// The zoom that fits the window, which the canvas works out and the footer shows.
+  /// Fit-to-viewport scale computed by the canvas.
   var fit: CGFloat = 1
 
   var scope: CodeMapScope { shown.scope }
@@ -51,16 +44,14 @@ final class CodeMapModel {
   @ObservationIgnored private var arranging: Task<Void, Never>?
   @ObservationIgnored private var searching: Task<Void, Never>?
 
-  /// Everything worked out for one place.
   struct Shown: Sendable {
     var scope = CodeMapScope()
     var layout = CodeMapLayout(CodeMapScope())
     var focus: CodeMapFocus?
     var trail: [CodeMapPlace] = [.root]
     var summary = CodeMap.Summary()
-    /// The lines of the function or type in focus.
     var source: [String] = []
-    /// Its file was written after the map was read, so its lines may be others now.
+    /// True if the file was modified after `readAt`.
     var isStale = false
 
     init() {}
@@ -91,7 +82,7 @@ final class CodeMapModel {
   }
 
   nonisolated static let mostSource = 400
-  /// Past this many links, working out a screen can take long enough to feel.
+  /// Link count threshold above which layout runs off the main thread.
   var mostAtOnce = 200_000
 
   init(cwd: String) { self.cwd = cwd }
@@ -109,7 +100,7 @@ final class CodeMapModel {
     CodeMapOutline(map) { path in CodeMap.contents(path, in: cwd).map { String(decoding: $0, as: UTF8.self) } }
   }
 
-  /// Set from the main actor, asked from every core while a checkout is read.
+  /// Cross-thread cancellation flag polled during parallel checkout reads.
   private final class Stop: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
@@ -117,7 +108,6 @@ final class CodeMapModel {
     func set() { lock.withLock { stopped = true } }
   }
 
-  /// Reads the checkout again and stays where the user is, if that still exists.
   func refresh() {
     reading?.cancel()
     loading = true
@@ -141,14 +131,13 @@ final class CodeMapModel {
       readAt = begun
       history.removeAll { !map.has($0, outline) }
       if !query.isEmpty { search() }
-      // The user went on while it was read: that place, from the new map.
+      // Re-arrange if the user navigated or toggled filters while reading.
       if moved { return arrange() }
       self.place = target
       show(shown)
     }
   }
 
-  /// The screen closed, or its checkout is going: stop reading.
   func cancel() {
     reading?.cancel()
     searching?.cancel()
@@ -166,10 +155,10 @@ final class CodeMapModel {
     move(to: last, selecting: place)
   }
 
-  /// Out one level, with the box just left selected, so going in and out keeps its bearings.
+  /// Navigates up one level, selecting the exited node.
   func up() {
     guard let map, place != .root else { return }
-    // Not from `trail`, which is the last screen's while a big map's next one is worked out.
+    // Recompute trail if `shown` is still from the previous place during an async arrange.
     let from = place, trail = trail.last == place ? trail : map.trail(to: place, outline, tests: tests)
     history.append(from)
     move(to: trail.count > 1 ? trail[trail.count - 2] : .root, selecting: from)
@@ -204,8 +193,7 @@ final class CodeMapModel {
     }
   }
 
-  /// Shows where the user went. Code an agent has since rewritten is read again first: at the
-  /// old lines there may be another function now.
+  /// Displays `new`, clearing source and triggering a refresh if the file changed on disk.
   private func arrived(_ new: Shown, selecting: CodeMapPlace?) {
     var new = new
     if new.isStale {
@@ -216,7 +204,7 @@ final class CodeMapModel {
   }
 
   private func show(_ new: Shown, selecting: CodeMapPlace? = nil) {
-    // The same box, under whatever number it has now.
+    // Preserve selection across re-indexed node IDs.
     let kept = selectedNode
     shown = new
     revision += 1
@@ -229,7 +217,6 @@ final class CodeMapModel {
     }
   }
 
-  /// The selected box, if there is one on this screen.
   var selectedNode: CodeMapScope.Node? { selected.flatMap { scope.nodes.indices.contains($0) ? scope.nodes[$0] : nil } }
 
   private func search() {
@@ -261,7 +248,6 @@ final class CodeMapModel {
 
   // MARK: The map
 
-  /// The box, what uses it and what it uses.
   func neighbors(of node: Int) -> Set<Int> {
     var out: Set<Int> = [node]
     for edge in scope.edges {
@@ -276,7 +262,6 @@ final class CodeMapModel {
     reveals += 1
   }
 
-  /// The arrow keys, by where the boxes are.
   func move(_ direction: MoveCommandDirection) {
     defer { reveal() }
     let spots = layout.spots
@@ -299,8 +284,7 @@ final class CodeMapModel {
 }
 
 extension AppModel {
-  /// Show how a project's code connects, for the checkout being worked in (`workPlace`). The branch graph
-  /// and this are two views of the same screen, so whatever closes one closes the other.
+  /// Shares the branch graph screen (`graphShowsCode`), so closing either closes both.
   func openCodeMap(_ project: Project, cwd: String? = nil) {
     if refusesRemote(project.isRemote) { return }
     openGitGraph(project, cwd: cwd)

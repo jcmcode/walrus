@@ -4,11 +4,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WalrusCore
 
-// Terminals and editors that aren't threads. They open as panes ("tabs") in the active
-// project's workspace, are listed in the sidebar, and can pop out into their own window
-// and dock back.
+// Non-thread terminals and editors: workspace panes that can pop out into windows and dock back.
 
-/// What a scratch pane shows. Also the value of its window when popped out.
 enum ScratchItem: Codable, Hashable {
   case terminal(id: UUID, cwd: String)
   /// `path == nil` is a note kept in Walrus's notes folder.
@@ -30,17 +27,13 @@ struct ScratchEntry: Codable, Identifiable, Equatable {
   /// The project whose workspace shows it (nil only when there were no projects).
   var projectID: UUID?
   var title: String
-  /// Popped out into its own window instead of a workspace pane.
   var windowed: Bool
-  /// The chat this terminal was opened beside (⌘T). The layout's `owners` decides where it is
-  /// shown; this copy travels with the entry so the sidebar can leave it out and so a terminal
-  /// whose chat is gone (deleted, or archived across a relaunch) can be found and ended.
-  /// Cleared when it pops out into a window. Absent in older files.
+  /// Companion chat (⌘T); layout `owners` controls placement, while this copy lets the sidebar
+  /// hide it and `reapCompanions` clean up orphans. Cleared on pop-out; absent in older files.
   var ownerThread: UUID? = nil
   var id: UUID { item.id }
 }
 
-/// Open terminals and editors, persisted so panes and windows come back after relaunch.
 @MainActor
 @Observable
 final class ScratchStore {
@@ -48,7 +41,7 @@ final class ScratchStore {
     fileURL: Snapshots.isIsolatedRun ? nil : Paths.supportDir.appendingPathComponent("scratch.json"))
 
   private(set) var entries: [ScratchEntry] = []
-  /// Live terminal titles from tmux ("npm · walrus"); not persisted.
+  /// Live tmux titles; not persisted.
   private var liveTitles: [UUID: String] = [:]
 
   /// Isolated runs keep scratch entries in memory, including during workspace restoration.
@@ -133,7 +126,6 @@ enum ScratchWindows {
   /// Captured from the main window so model code can open windows.
   static var openWindowAction: OpenWindowAction?
 
-  /// Popped-out windows by entry id.
   private static var windows: [UUID: WeakWindow] = [:]
   private struct WeakWindow { weak var window: NSWindow? }
   /// The window the next terminal window joins as a tab (⌘T from a terminal window).
@@ -141,7 +133,6 @@ enum ScratchWindows {
 
   static func window(for id: UUID) -> NSWindow? { windows[id]?.window }
 
-  /// The popped-out terminal that's key, if any (⌘T then opens a tab in its window).
   static var keyTerminal: ScratchEntry? {
     guard let key = NSApp.keyWindow else { return nil }
     return ScratchStore.shared.entries.first { $0.item.isTerminal && $0.windowed && window(for: $0.id) === key }
@@ -169,21 +160,17 @@ enum ScratchWindows {
     tabParent = nil
   }
 
-  /// Opaque window fill for the current theme (glass palettes have translucent colors,
-  /// and these windows stay opaque).
+  /// Forces opaque window fill even for translucent glass palettes.
   fileprivate static func windowBackground(terminal: Bool) -> NSColor {
     let c = NSColor(terminal ? Theme.bg : Theme.sidebar)
     return (c.usingColorSpace(.sRGB) ?? c).withAlphaComponent(1)
   }
 
-  /// The user closed a popped-out window: that ends the terminal or closes the note.
   fileprivate static func windowClosed(_ id: UUID) {
     guard !terminating, let entry = ScratchStore.shared.entry(id), entry.windowed else { return }
     AppModel.shared.discardScratch(entry)
   }
 
-  /// Drop tabs of deleted projects, end chat terminals whose chat is gone, and kill scratch
-  /// shells nothing refers to any more.
   static func reapOrphans() {
     let model = AppModel.shared
     let projects = Set(model.projects.map(\.id))
@@ -203,13 +190,9 @@ enum ScratchWindows {
     }
   }
 
-  /// A chat's terminal lives on screen beside the chat or stashed with it, and only ends when the
-  /// chat is deleted. Saved layouts drop what they hold for a chat that isn't offered on
-  /// relaunch (an archived one), so an archived chat's terminals stay in the scratch store with
-  /// `ownerThread` set and `unarchiveThread` puts them back. One whose chat is still around but
-  /// which no layout knows (an older build's state) is queued with that chat, never docked on
-  /// screen. One left on screen without its (unarchived) chat becomes a project terminal, listed
-  /// in the sidebar again. Only a terminal whose chat no longer exists is ended.
+  /// Reconciles companion terminals: ends only those whose chat was deleted. Archived chats'
+  /// terminals stay stashed for `unarchiveThread`; unowned on-screen ones become project
+  /// terminals; unreachable ones with a live chat are re-queued onto it.
   static func reapCompanions(_ model: AppModel) {
     let reachable = model.spaces.allPaneIDs
     var requeued = false
@@ -250,11 +233,6 @@ enum ScratchWindows {
 // MARK: - Model actions
 
 extension AppModel {
-  /// ⌘T and the top bar's terminal button. With a chat in focus (or one of its companion panes)
-  /// the new shell opens beside that chat, in its directory, and belongs to it: it leaves and
-  /// comes back with the chat, in Chat and Terminal UI mode alike. Each press adds another.
-  /// Without a chat it is a project terminal split beside the active pane, and from a
-  /// popped-out terminal window it is a tab of that window.
   func newTerminal() {
     if let key = ScratchWindows.keyTerminal, let window = ScratchWindows.window(for: key.id) {
       let item = ScratchItem.terminal(id: UUID(), cwd: Paths.home)
@@ -262,8 +240,7 @@ extension AppModel {
       ScratchWindows.openWindow(for: item, tabbingInto: window)
       return
     }
-    // Settings or a note window in front: ⌘T still means a terminal in the workspace, so bring
-    // the main window forward (not past a sheet, which is waiting on the user).
+    // Bring the main window forward unless a sheet is waiting on the user.
     if !isMainWindowKey {
       guard mainWindow?.attachedSheet == nil else { return }
       showMainWindow()
@@ -280,11 +257,9 @@ extension AppModel {
     }
   }
 
-  /// A terminal that belongs to `thread`, split beside its chat (opening the chat if needed).
   func openTerminal(beside thread: ThreadInfo) {
-    // No shell in a folder that isn't there (tmux would start it in the home folder), or in
-    // one on its way out: like the terminal panel (`openTerminalPanel`).
-    // Nor in a remote thread's: `companionOwner` offers none, this holds for any caller.
+    // Refuse remote threads and missing/deleting worktrees (tmux would silently fall back to
+    // home); matches `openTerminalPanel`.
     if refusesRemote(isRemote(thread)) { return }
     guard !worktreeUnavailable(thread.id) else { return NSSound.beep() }
     openTerminal(beside: thread, cwd: thread.cwd)
@@ -300,8 +275,6 @@ extension AppModel {
     return item.id
   }
 
-  /// A new terminal in `cwd`: beside the chat in front when it works in that folder, else a
-  /// terminal of the project (a window when there is none).
   func openTerminal(in cwd: String) -> UUID {
     if let thread = companionOwner, !worktreeUnavailable(thread.id), Git.path(thread.cwd, isInside: cwd) {
       return openTerminal(beside: thread, cwd: cwd)
@@ -312,9 +285,7 @@ extension AppModel {
     return item.id
   }
 
-  /// A terminal of the project rather than of a chat (sidebar's Terminals & Notes section): it
-  /// stays on screen when the chat beside it changes. A general-purpose shell, so it starts in
-  /// the home directory rather than following whichever chat or terminal happens to be focused.
+  /// General-purpose project terminal; starts in home rather than the focused chat's directory.
   func newProjectTerminal() {
     openScratch(.terminal(id: UUID(), cwd: Paths.home), title: "Terminal")
   }
@@ -331,7 +302,6 @@ extension AppModel {
     for url in ScratchWindows.chooseFiles(in: ScratchWindows.notesDir) { openInEditor(url) }
   }
 
-  /// Open a file (or a saved note) in an editor tab, or show the one already editing it.
   func openInEditor(_ url: URL) {
     let target = url.standardizedFileURL
     let store = ScratchStore.shared
@@ -362,9 +332,7 @@ extension AppModel {
     }
   }
 
-  /// Add a scratch pane to the active project's workspace (a window when there's no project).
-  /// A terminal splits beside the active pane so the chat you were in stays on screen; a note or
-  /// file takes the active pane's place like opening a thread.
+  /// Terminals split beside the active pane to keep the chat visible; notes/files replace it.
   func openScratch(_ item: ScratchItem, title: String) {
     let project = activeProjectID
     ScratchStore.shared.add(ScratchEntry(item: item, projectID: project, title: title, windowed: project == nil))
@@ -372,8 +340,6 @@ extension AppModel {
     else { ScratchWindows.openWindow(for: item) }
   }
 
-  /// Bring a terminal or note forward: its window, else its pane (switching project, and
-  /// bringing a chat's own terminal back together with that chat).
   func showScratch(_ id: UUID) {
     guard let entry = ScratchStore.shared.entry(id) else { return }
     if entry.windowed {
@@ -384,7 +350,6 @@ extension AppModel {
     }
   }
 
-  /// Close for good: end the shell, or close the editor (its text is already saved).
   func closeScratch(_ id: UUID) {
     guard let entry = ScratchStore.shared.entry(id) else { return }
     if entry.windowed, let window = ScratchWindows.window(for: id) {
@@ -394,11 +359,8 @@ extension AppModel {
     }
   }
 
-  /// The ✕ on a terminal pane (and ⌘W): ask before ending a terminal that is running
-  /// something other than its shell (a dev server, an editor, an agent). The tmux query runs off
-  /// the main thread with a short timeout; when tmux can't say, the terminal just closes.
-  /// A repeat while one is in flight (a double click, ⌘W held) is ignored, and a terminal that
-  /// went away during the query gets no alert.
+  /// Confirms before closing a terminal with a non-shell foreground process. Queries tmux off
+  /// the main thread with a 0.5s timeout (closes without prompting if unknown) and deduplicates repeats.
   func requestCloseScratch(_ id: UUID) {
     guard let entry = ScratchStore.shared.entry(id), entry.item.isTerminal else { return closeScratch(id) }
     guard pendingScratchCloses.insert(id).inserted else { return }
@@ -426,8 +388,7 @@ extension AppModel {
     }
   }
 
-  /// Move a pane into its own window. A chat's terminal stops belonging to the chat: it is a
-  /// window of its own now, and docks back as a project terminal.
+  /// Detaches a pane into its own window, clearing `ownerThread` so it docks back as a project terminal.
   func popOutScratch(_ id: UUID) {
     guard let entry = ScratchStore.shared.entry(id), !entry.windowed else { return }
     ScratchStore.shared.update(id) {
@@ -439,7 +400,6 @@ extension AppModel {
     DispatchQueue.main.async { ScratchWindows.openWindow(for: entry.item) }
   }
 
-  /// Move a popped-out window back into the workspace as a pane.
   func dockScratch(_ id: UUID) {
     // A window outlives its project: one whose project was removed docks into the active one.
     let known = Set(projects.map(\.id))
@@ -452,11 +412,10 @@ extension AppModel {
     }
     ScratchWindows.window(for: id)?.close()  // no longer windowed: closing keeps it
     DispatchQueue.main.async {
-      // Discarded meanwhile (its project was removed and reaped, say): nothing to show.
+      // Entry may have been discarded before this async block ran.
       guard ScratchStore.shared.entry(id) != nil else { return }
-      // The window is already gone, so a project removed in the meantime mustn't leave the
-      // terminal nowhere: it docks into the active project instead, or, with none, gets its
-      // window back.
+      // Window is already closed: if its project vanished meanwhile, fall back to the active
+      // project or reopen the window so the terminal isn't orphaned.
       let known = Set(self.projects.map(\.id))
       guard let project = known.contains(project) ? project : self.activeProjectID.flatMap({ known.contains($0) ? $0 : nil })
       else {
@@ -465,13 +424,12 @@ extension AppModel {
         return
       }
       ScratchStore.shared.update(id) { $0.projectID = project }
-      // A terminal splits beside what's on screen, like a new one; a note takes the pane.
       self.placeScratch(id, terminal: entry.item.isTerminal, in: project)
     }
   }
 }
 
-/// Opening the palette loads titles off the main thread. Only its 50 newest notes need a read.
+/// Loads up to 50 newest note titles off the main thread for the palette.
 enum ScratchNotes {
   struct Note: Sendable {
     let url: URL
@@ -502,7 +460,6 @@ enum ScratchNotes {
 
 // MARK: - Hosts
 
-/// Where a scratch view is shown, which decides its chrome.
 enum ScratchContext: Equatable {
   case pane(active: Bool, multiple: Bool, zoomed: Bool)
   case window
@@ -515,7 +472,6 @@ enum ScratchContext: Equatable {
   }
 }
 
-/// A terminal or editor inside a workspace pane.
 struct ScratchPaneView: View {
   let id: UUID
   let context: ScratchContext
@@ -527,7 +483,6 @@ struct ScratchPaneView: View {
   }
 }
 
-/// Root of a popped-out window.
 struct ScratchWindowView: View {
   @Binding var item: ScratchItem?
   @Environment(AppModel.self) private var model
@@ -550,7 +505,7 @@ struct ScratchWindowView: View {
         // Restored after it was docked or closed elsewhere: this window is stale.
         if !entry.windowed { dismiss() }
       } else {
-        // A window from before scratch panes existed: adopt it.
+        // Adopt a restored window missing from the store.
         store.add(ScratchEntry(item: item, projectID: model.activeProjectID, title: "", windowed: true))
       }
     }
@@ -574,15 +529,12 @@ private struct ScratchContent: View {
 
 // MARK: - Chrome
 
-/// One of a pane bar's own trailing buttons.
 struct PaneBarAction {
   let symbol: String
   let help: String
   let run: () -> Void
 }
 
-/// The bar on top of a scratch or browser pane (or editor window): icon, title, status, actions.
-/// In a pane it doubles as the drag handle for splitting, like a thread's pane header.
 struct ScratchBar<Status: View, Controls: View>: View {
   @Environment(AppModel.self) private var model
   let id: UUID
@@ -590,13 +542,12 @@ struct ScratchBar<Status: View, Controls: View>: View {
   let title: String
   var detail: String? = nil
   let context: ScratchContext
-  /// The buttons after zoom. Nil means a scratch pane's own: pop out and close, or dock back.
+  /// Trailing buttons after zoom; nil uses default pop-out/close or dock actions.
   var actions: [PaneBarAction]? = nil
   @ViewBuilder var status: Status
   @ViewBuilder var controls: Controls
   @State private var hovered = false
 
-  /// The active pane, or a window (always active).
   private var active: Bool { context.takesShortcuts }
 
   var body: some View {
@@ -676,8 +627,6 @@ struct ScratchBar<Status: View, Controls: View>: View {
   }
 }
 
-/// "🔗 Chat title" in a chat terminal's bar: which chat it leaves and returns with. Clicking it
-/// focuses that chat.
 private struct CompanionOwnerChip: View {
   @Environment(AppModel.self) private var model
   let owner: ThreadInfo
@@ -702,9 +651,7 @@ private struct CompanionOwnerChip: View {
   }
 }
 
-/// The blank rest of a terminal, note or browser bar. In a split (or zoomed) it drags the pane
-/// like the title, and double-click zooms. Alone in the main window, or in a window of its own,
-/// there is nowhere to drop it, so it moves the window instead.
+/// Drags/zooms the pane when split or zoomed; moves the window when alone or windowed.
 struct PaneBarDragFill: View {
   let id: UUID
   let title: String
@@ -723,7 +670,6 @@ struct PaneBarDragFill: View {
   }
 }
 
-/// Moves the window when dragged (a pane bar with no pane drag to start).
 private struct WindowDragArea: NSViewRepresentable {
   final class DragView: NSView {
     override var mouseDownCanMoveWindow: Bool { true }
@@ -734,8 +680,6 @@ private struct WindowDragArea: NSViewRepresentable {
   func updateNSView(_ view: DragView, context: Context) {}
 }
 
-/// Drag a pane by its bar's title to move or swap it, double-click to zoom, like thread pane
-/// headers. Shared with the browser pane. The blank rest of the bar is `PaneBarDragFill`.
 struct PaneDragAndZoom: ViewModifier {
   @Environment(AppModel.self) private var model
   let id: UUID
@@ -767,8 +711,7 @@ private struct ScratchTerminalView: View {
     return t.isEmpty ? (cwd as NSString).lastPathComponent : t
   }
 
-  /// The chat this terminal belongs to. Read from the entry, not the layout, so the pane
-  /// doesn't re-render on every navigation (the two agree: see `ScratchEntry.ownerThread`).
+  /// Read from the entry, not the layout, so navigation doesn't re-render the pane.
   private var owner: ThreadInfo? {
     ScratchStore.shared.entry(id)?.ownerThread.flatMap { model.threadInfo(for: $0) }
   }
@@ -784,7 +727,6 @@ private struct ScratchTerminalView: View {
         ) {
           if let owner { CompanionOwnerChip(owner: owner) }
         } controls: {
-          // Like the terminal panel's bar: hand what the shell printed to the chat it belongs to.
           if owner != nil {
             Button { model.sendTerminalOutput(ofPane: id) } label: {
               paneBarIcon("text.insert", size: 10)
@@ -836,7 +778,6 @@ private struct ShellTitleFeed: ViewModifier {
   }
 }
 
-/// Window-only setup: title, proxy icon, a dock button for terminals, close handling.
 private struct ScratchWindowChrome: ViewModifier {
   @Environment(AppModel.self) private var model
   let id: UUID
@@ -867,7 +808,6 @@ private struct ScratchWindowChrome: ViewModifier {
   }
 }
 
-/// Title-bar proxy icon (⌘-click for the path, drag the file) for real files and folders.
 private struct DocumentProxy: ViewModifier {
   let url: URL?
   func body(content: Content) -> some View {
@@ -875,7 +815,6 @@ private struct DocumentProxy: ViewModifier {
   }
 }
 
-/// Registers the hosting window and reports when the user closes it (not on quit).
 private struct WindowHook: NSViewRepresentable {
   let id: UUID
   let terminal: Bool
@@ -893,7 +832,6 @@ private struct WindowHook: NSViewRepresentable {
     private var token: NSObjectProtocol?
     private var closeGuard: CloseGuard?
     private weak var guardedWindow: NSWindow?
-    /// Set when the window posts willClose; cleared if this view lands in another window.
     private var windowClosing = false
 
     init(id: UUID, terminal: Bool) {
@@ -924,14 +862,10 @@ private struct WindowHook: NSViewRepresentable {
       }
     }
 
-    /// A terminal window's close button, its tab's ✕ and File › Close (all `performClose`, which
-    /// asks the delegate) go through the same "end the running process?" question as ⌘W and the
-    /// pane's ✕. SwiftUI owns the window's delegate, so ours stands in front of it and forwards
-    /// everything else. Quitting, docking and `closeScratch` call `close()`, which doesn't ask,
-    /// so they stay unprompted.
+    /// Wraps SwiftUI's window delegate so user closes (`performClose`) prompt via `requestCloseScratch`,
+    /// while programmatic `close()` (quit, dock, `closeScratch`) bypasses `windowShouldClose`.
     func installCloseGuard() {
-      // Never onto a window that is closing or closed: the guard holds SwiftUI's delegate, which
-      // holds the window, so a guard left on it would keep it alive.
+      // Don't install on a closing window: the guard retains SwiftUI's delegate, which retains the window.
       guard terminal, !windowClosing, let window else { return }
       if let closeGuard, window.delegate === closeGuard { return }
       let guardian = CloseGuard(id: id, original: window.delegate)
@@ -940,8 +874,7 @@ private struct WindowHook: NSViewRepresentable {
       window.delegate = guardian
     }
 
-    /// Hand the window back to SwiftUI's delegate (it is closing, or this view left it), which
-    /// also lets go of that delegate so neither outlives the window.
+    /// Restores SwiftUI's delegate and breaks the retain cycle on close or detach.
     private func removeCloseGuard() {
       if let closeGuard, let window = guardedWindow, window.delegate === closeGuard {
         window.delegate = closeGuard.original
@@ -957,7 +890,6 @@ private struct WindowHook: NSViewRepresentable {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
   }
 
-  /// A forwarding window delegate that turns a user's close into `requestCloseScratch`.
   final class CloseGuard: NSObject, NSWindowDelegate {
     let id: UUID
     /// SwiftUI's own delegate. Strong: with ours installed nothing else may be holding it.
@@ -969,14 +901,12 @@ private struct WindowHook: NSViewRepresentable {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-      // Ours first: SwiftUI's delegate is only asked about a close that will really happen now,
-      // so it never does close bookkeeping for one we then veto.
+      // Check ours first so SwiftUI's delegate never runs close bookkeeping for a vetoed close.
       if ScratchStore.shared.entry(id)?.item.isTerminal == true {
         // It closes itself (`close()`, no second ask) if the user agrees or nothing is running.
         AppModel.shared.requestCloseScratch(id)
         return false
       }
-      // A window whose terminal is already gone (or not one) closes as SwiftUI decides.
       return original?.windowShouldClose?(sender) ?? true
     }
 
@@ -993,10 +923,7 @@ private struct WindowHook: NSViewRepresentable {
 
 // MARK: - Sidebar
 
-/// Sidebar section listing the active project's terminals and notes. A chat's own terminals
-/// (⌘T beside a chat) aren't listed: they belong to that chat and come and go with it, so
-/// listing every chat's shells here would only be clutter. The section's own "New terminal"
-/// makes a project terminal that stays put while chats change.
+/// Lists the active project's standalone terminals and notes (omits chat-owned `ownerThread` terminals).
 struct ScratchSidebarSection: View {
   @Environment(AppModel.self) private var model
   @State private var hover = SidebarHighlight()
@@ -1165,7 +1092,6 @@ private struct ScratchRowMenu: View {
   }
 }
 
-/// Docked rows drag into the workspace to split, like thread rows.
 private struct RowDrag: ViewModifier {
   let entry: ScratchEntry
   let title: String
@@ -1179,7 +1105,6 @@ private struct RowDrag: ViewModifier {
 }
 
 extension View {
-  /// Drags a pane or row into the workspace to split, previewed as its title.
   fileprivate func sessionDraggable(id: UUID, title: String) -> some View {
     draggable({
       SessionDrag.source = id
@@ -1206,9 +1131,7 @@ final class ScratchDocument {
   var textRevision: Int { buffer.revision }
   var isCSV: Bool { CSVTable.isCSV(url.path) }
   @ObservationIgnored private var savedTarget: URL?
-  /// The file couldn't be read; the editor isn't shown.
   private(set) var loadError: String?
-  /// The last save failed.
   private(set) var error: String?
   private(set) var loaded = false
   /// Bumped when the text is replaced from disk (the editor drops its undo history).
@@ -1221,14 +1144,11 @@ final class ScratchDocument {
   /// Orders write completions: a slow autosave mustn't mark older text as saved.
   @ObservationIgnored private var writeSequence = 0
   @ObservationIgnored private var finishedWrite = 0
-  /// The text of the newest write still queued or running, nil once it has finished.
-  /// `savedText` only moves when a write completes, so an edit undone back to it before
-  /// then isn't dirty, yet the queued write is about to replace it on disk.
+  /// Text of the newest in-flight write (nil when idle); needed when an edit is undone back
+  /// to `savedText` before the queued write finishes overwriting disk.
   @ObservationIgnored private var queuedText: String?
-  /// Disk reads and writes run off the main thread; one serial queue keeps writes in order,
-  /// so a synchronous save at quit or close lands after any autosave still queued.
+  /// Serial queue so synchronous quit/close saves land after any queued autosave.
   private static let writes = DispatchQueue(label: "walrus.scratch-writes", qos: .userInitiated)
-  /// Larger files aren't opened in the editor (like the Files panel's inline preview cap).
   nonisolated static let maxBytes = ScratchFile.maxDocumentBytes
   @ObservationIgnored private var saveTask: Task<Void, Never>?
   @ObservationIgnored private var watcher: FileWatcher?
@@ -1245,8 +1165,7 @@ final class ScratchDocument {
   }
 
   deinit {
-    // Switching projects or moving the editor can release its view while the
-    // scratch entry remains open. Block observers stay registered until removed.
+    // Block observers stay registered until explicitly removed.
     if let quitToken { NotificationCenter.default.removeObserver(quitToken) }
   }
 
@@ -1259,9 +1178,7 @@ final class ScratchDocument {
   var isMarkdown: Bool { isNote || FileReference.isMarkdown(url.path) }
   var title: String { isNote ? Self.noteTitle(text) : url.lastPathComponent }
 
-  /// A note's first non-empty line, without heading marks.
-  /// Walks line by line and stops at the title: the editor's bar, window title and store all
-  /// read it on every keystroke, and `split` would copy out every line of the note each time.
+  /// First non-empty line without heading marks; scanned lazily since it runs on every keystroke.
   nonisolated static func noteTitle(_ text: String) -> String {
     let marks = CharacterSet(charactersIn: "#>-*").union(.whitespaces)
     var rest = Substring(text)
@@ -1274,8 +1191,7 @@ final class ScratchDocument {
     return "Untitled Note"
   }
 
-  /// Reads the file off the main thread; the editor appears once `loaded` is set. Snapshot
-  /// runs read inline so the first rendered frame already shows the text.
+  /// Reads off the main thread (inline in snapshots so the first frame has text).
   func load() {
     guard !loadStarted else { return }
     loadStarted = true
@@ -1349,8 +1265,7 @@ final class ScratchDocument {
     watcher = FileWatcher(path: url.path) { [weak self] in self?.externalChange() }
   }
 
-  /// Another program changed the file: take its version unless there are unsaved edits.
-  /// The read runs off the main thread, so the checks are repeated once it returns.
+  /// Reloads external disk changes if clean; re-checks guards after the off-thread read.
   private func externalChange() {
     // Our own queued writes fire the watcher too; never take their text over the editor's.
     guard !retired, !isDirty, queuedText == nil, !needsWrite else { return }
@@ -1369,7 +1284,6 @@ final class ScratchDocument {
     }
   }
 
-  /// Autosave shortly after typing stops.
   private func scheduleSave() {
     saveTask?.cancel()
     guard canSave, needsWrite else { return }
@@ -1380,8 +1294,7 @@ final class ScratchDocument {
     }
   }
 
-  /// Writes the text off the main thread. `wait` blocks until it is on disk (quit, close,
-  /// Save As), behind any autosave still queued.
+  /// Writes off the main thread; `wait: true` blocks behind queued autosaves (quit, close, Save As).
   func save(wait: Bool = false) {
     saveTask?.cancel()
     guard needsWrite, canSave else { return }
@@ -1432,8 +1345,7 @@ final class ScratchDocument {
     }
   }
 
-  /// Write to a new location. A note moves there (leaving the notes folder); a file keeps
-  /// its old copy as last saved. This instance stops writing either way.
+  /// Moves notes out of the notes folder or copies files to `dest`, then retires this instance.
   func saveAs(_ dest: URL) -> Bool {
     guard canSave else { return false }
     // A note moves from `url`: no queued autosave may recreate it afterwards.
@@ -1448,7 +1360,6 @@ final class ScratchDocument {
     return true
   }
 
-  /// Closed for good. Notes left empty are deleted.
   func closed() {
     save(wait: true)
     if isNote && canSave && !isDirty && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1650,7 +1561,6 @@ struct ScratchEditorView: View {
     }
   }
 
-  /// A local link clicked in the preview: text files open in an editor tab.
   private func openFromPreview(_ path: String) {
     let url = URL(fileURLWithPath: path)
     if CSVTable.isCSV(path) {
@@ -1673,7 +1583,6 @@ struct ScratchEditorView: View {
       : doc.url.deletingLastPathComponent()
     panel.canCreateDirectories = true
     guard panel.runModal() == .OK, let dest = panel.url, doc.saveAs(dest) else { return }
-    // Remounts the editor on the new file.
     ScratchStore.shared.update(id) {
       $0.item = .editor(id: id, path: dest.path)
       $0.title = dest.lastPathComponent
@@ -1681,8 +1590,7 @@ struct ScratchEditorView: View {
   }
 }
 
-/// Marks the scratch editor's text view (⌘F goes to its find bar). `CodeTextView` adds the
-/// code editor's keys and gutter.
+/// Text view for scratch/code editors (targeted by ⌘F); subclassed by `CodeTextView`.
 class ScratchTextView: NSTextView {
   /// The note or file pane it edits, so pane navigation can hand it the keyboard.
   var paneID: UUID?
@@ -1695,13 +1603,12 @@ class ScratchTextView: NSTextView {
       needsDisplay = true
     }
   }
-  /// ⌘+, ⌘- and ⌘0 (nil), where the text's size is the editor's (not a note's).
+  /// Zoom callback for ⌘+/⌘- and ⌘0 (nil to reset).
   var onZoom: ((Double?) -> Void)?
 
   // MARK: Drop
 
-  /// In the editor, where a file dropped on the text is opened. Left to itself the text view
-  /// types the file's path into the code.
+  /// Intercepts file drops to open them instead of NSTextView inserting their path.
   weak var fileDrop: EditorDropTarget?
   /// The drag over the text goes to `fileDrop`. Decided on entry, so AppKit's calls stay paired.
   private var passesDrag = false
@@ -1755,11 +1662,9 @@ class ScratchTextView: NSTextView {
     return super.performKeyEquivalent(with: event)
   }
 
-  /// The marked line's range, kept until the characters change (`textRevision`), so a
-  /// redraw doesn't walk the text from its start.
+  /// Caches the highlighted line's range until `textRevision` changes, avoiding O(n) scans per redraw.
   private var lineCache = MarkdownLineCache()
-  /// Bumped on every change to the characters (typing, undo, a replacement from disk);
-  /// restyling only changes attributes and keeps it.
+  /// Bumped on character edits only; attribute-only restyling preserves the line cache.
   private var textRevision = 0
   nonisolated(unsafe) private var editObserver: NSObjectProtocol?
 
@@ -1841,7 +1746,6 @@ class ScratchTextView: NSTextView {
     return true
   }
 
-  /// Shared plain-text flags for both the note editor and `CodeEditorHost`.
   func configurePlainTextFlags() {
     minSize = .zero
     maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
@@ -1859,7 +1763,6 @@ class ScratchTextView: NSTextView {
     isAutomaticLinkDetectionEnabled = false
   }
 
-  /// Colors shared by both editors; returns the active text color.
   @discardableResult
   func applyPlainTheme(in scroll: NSScrollView) -> NSColor {
     let text = NSColor(Theme.text), bg = NSColor(Theme.bg), accent = NSColor(Theme.accent)
@@ -1875,8 +1778,7 @@ class ScratchTextView: NSTextView {
     undoManager?.removeAllActions(withTarget: self)
   }
 
-  /// Make the editor of pane `id` in `window` first responder (⌥⌘←/→, a click on its bar).
-  /// A one-off walk of the window's views, so no registry has to track editors coming and going.
+  /// Focuses pane `id`'s editor by walking the view tree, avoiding a separate editor registry.
   @MainActor static func focus(_ id: UUID, in window: NSWindow?) {
     guard let window, let root = window.contentView else { return }
     var stack = [root]
@@ -1890,23 +1792,17 @@ class ScratchTextView: NSTextView {
   }
 }
 
-/// Plain-text editor: monospaced, undo, find bar, no smart quotes/dashes or autocorrect.
-/// Shared with the markdown panel's Code view, which turns on markdown styling.
 struct PlainTextEditor: NSViewRepresentable {
-  /// The scratch pane it edits, so pane navigation can focus it (nil outside a pane).
   var paneID: UUID? = nil
   @Binding var text: String
-  /// Changes when the document was replaced from disk.
   let reloads: Int
-  /// Take keyboard focus when shown.
   let focus: Bool
   /// A normalization-only CSV edit changes bytes even when AppKit's string compares equal.
   var csvRevision: Int? = nil
-  /// Color headings, code, links and list markers (`MarkdownSourceStyler`).
   var markdownStyling = false
   /// Line to scroll to and mark (a new `id` for the same line scrolls again).
   var lineJump: MarkdownLineJump? = nil
-  /// False in a pane that shows the file beside the one the line was asked for in.
+  /// False for companion panes showing another file so jumps don't scroll them.
   var followsJumps = true
   /// Take the keyboard again, while `focus` is on, whenever this changes.
   var focusRequests = 0
@@ -2021,7 +1917,7 @@ struct PlainTextEditor: NSViewRepresentable {
     return (CodeEditorHost.font(settings), paragraph)
   }
 
-  /// A new size or font on the text that is there, staying on the lines on screen.
+  /// Re-applies font/line-height while preserving the top visible line.
   private func relook(_ scroll: NSScrollView, _ tv: ScratchTextView, _ coordinator: Coordinator) {
     guard let storage = tv.textStorage, let layout = tv.layoutManager, let container = tv.textContainer else { return }
     let clip = scroll.contentView, look = look
@@ -2045,12 +1941,10 @@ struct PlainTextEditor: NSViewRepresentable {
     (scroll.documentView as? ScratchTextView)?.clearUndo()
   }
 
-  /// Changes whenever the colors styled text uses change.
   private static var themeKey: String { "\(Theme.palette.id)|\(NSColor(Theme.accent))|\(NSColor(Theme.text))" }
 
-  /// (Re)apply theme colors; AppKit copies them, so a theme switch needs another pass.
-  /// Compares against the color last applied, not `tv.textColor` (the first character's,
-  /// which in styled markdown is a heading's accent).
+  /// Re-applies theme colors (AppKit copies them). Compares `appliedText`, not `tv.textColor`
+  /// (which returns the first character's color, e.g. a styled heading accent).
   private static func applyTheme(_ scroll: NSScrollView, _ tv: ScratchTextView, _ coordinator: Coordinator) {
     let text = tv.applyPlainTheme(in: scroll)
     guard coordinator.appliedText != text else { return }
@@ -2069,8 +1963,7 @@ struct PlainTextEditor: NSViewRepresentable {
     var reloads = 0
     var csvRevision: Int?
     let styling: Bool
-    /// The editor's own font. Not `tv.font`, which is the first character's (bold after a
-    /// leading heading is styled).
+    /// Editor's base font (`tv.font` returns the first character's font, e.g. a bold heading).
     var baseFont: NSFont?
     var themeKey = ""
     var settings: EditorSettings?
@@ -2078,7 +1971,6 @@ struct PlainTextEditor: NSViewRepresentable {
     var focus = false
     var focusRequests = 0
     var appliedText: NSColor?
-    /// The last line jump scrolled to (a new `id` for the same line scrolls again).
     var lastJumpID: UUID?
     init(text: Binding<String>, styling: Bool) {
       self.text = text

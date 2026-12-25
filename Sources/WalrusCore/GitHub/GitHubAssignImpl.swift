@@ -1,18 +1,17 @@
 import Foundation
 
-/// Branch naming, first-message prompts and worktree setup for GitHub items.
 public enum GitHubAssign {
   static let maxSlug = 40
   static let maxBody = 8000
 
   // MARK: Branch names
 
-  /// Suggested branch for working on an item: a same-repo PR's head branch, "pr-<n>" for a fork
-  /// PR (or one with no usable head name), or "issue-<n>-<slug>".
+  /// A same-repo PR's head branch, "pr-<n>" for a fork PR (or one with no usable head name), or
+  /// "issue-<n>-<slug>".
   public static func branchName(for item: GitHubItem) -> String {
     switch item.kind {
     case .pullRequest:
-      // A fork's head name ("main", "develop", "fix") says nothing about this repo's branches.
+      // A fork's head name ("main", "fix") says nothing about this repo's branches.
       if !item.isCrossRepository, let h = item.headBranch?.trimmingCharacters(in: .whitespaces),
         !h.isEmpty
       {
@@ -25,8 +24,8 @@ public enum GitHubAssign {
     }
   }
 
-  /// Lowercase ASCII alphanumeric words joined by "-", at most `max` characters.
-  /// Diacritics are folded ("Café" → "cafe"); other non-ASCII characters act as separators.
+  /// Lowercase ASCII words joined by "-", at most `max` characters. Diacritics are folded ("Café" →
+  /// "cafe"); other non-ASCII characters act as separators.
   package static func slug(_ title: String, max: Int = maxSlug) -> String {
     let folded = title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
       .lowercased()
@@ -38,7 +37,7 @@ public enum GitHubAssign {
       if next.count <= max {
         out = next
       } else {
-        // First word alone is too long: hard-truncate it; otherwise stop at a word boundary.
+        // The first word alone is too long; otherwise stop at a word boundary.
         if out.isEmpty { out = String(w.prefix(max)) }
         break
       }
@@ -48,7 +47,6 @@ public enum GitHubAssign {
 
   // MARK: Prompts
 
-  /// Default first message sent to the agent for this item.
   public static func prompt(for item: GitHubItem) -> String {
     let action = item.kind == .issue ? "Work on GitHub issue" : "Review/continue GitHub PR"
     var lines = ["\(action) #\(item.number): \(item.title)"]
@@ -98,25 +96,24 @@ public enum GitHubAssign {
 
   // MARK: Workspaces
 
-  /// Where the agent works: the folder, the branch in use, the receipt when the checkout was
-  /// just made, and a commit the caller still has to fast-forward an existing worktree to.
+  /// `freshWorktree` is set when the checkout was just made; `pendingUpdate` is a commit the caller
+  /// still has to fast-forward an existing worktree to.
   public typealias Workspace = (cwd: String, branch: String?, freshWorktree: FreshWorktrees.Token?, pendingUpdate: String?)
 
-  /// Prepare a working directory for the item. With `worktree == false` returns the repo path.
-  /// Issues: new worktree on `branch` (created from the default branch).
-  /// PRs: worktree checked out on the PR's current head (works for fork PRs too). An existing
-  /// local branch is only ever fast-forwarded; if it has diverged (local commits, or the PR was
-  /// force-pushed) a suffixed branch ("<branch>-2") is created instead.
-  /// Never returns the main checkout when `worktree` is true.
-  /// Returns the cwd and the branch name in use. Blocking; call off the main thread.
-  /// With `deferUpdate`, an existing worktree that is behind the PR is returned as it is,
-  /// with the commit to fast-forward it to in `pendingUpdate`: the caller marks the threads
-  /// that already work there first (a fork's code is about to arrive), then calls
-  /// `fastForward`.
+  /// Prepare a working directory for the item. Blocking; call off the main thread. Without
+  /// `worktree` returns the repo path; with it, never the main checkout.
+  ///
+  /// Issues get a new worktree on `branch`, from the default branch. PRs (forks too) get one on the
+  /// PR's current head. An existing local branch is only ever fast-forwarded; if it has diverged a
+  /// suffixed branch ("<branch>-2") is created instead.
+  ///
+  /// With `deferUpdate`, an existing worktree that is behind the PR is returned as it is, with the
+  /// commit in `pendingUpdate`: the caller first marks the threads that work there (a fork's code
+  /// is about to arrive), then calls `fastForward`.
   public static func prepareWorkspace(
     repo: String, item: GitHubItem, branch: String, worktree: Bool, root: String, deferUpdate: Bool = false
   ) -> Result<Workspace, GitHubError> {
-    // Without a worktree we never touch the user's checkout (no branch switch, no fetch).
+    // Without a worktree the user's checkout is never touched (no branch switch, no fetch).
     guard worktree else { return .success((repo, nil, nil, nil)) }
     guard Git.isRepo(repo) else { return .failure(GitHubError("\(repo) isn't a git repository.")) }
     var branch = branch.trimmingCharacters(in: .whitespaces)
@@ -136,8 +133,8 @@ public enum GitHubAssign {
       return addWorktree(repo: repo, branch: branch, root: root)
 
     case .pullRequest:
-      // Never fetch into / reuse the default branch, and never reuse a fork's head name (it can
-      // collide with an unrelated local branch of the same name).
+      // Never fetch into or reuse the default branch, nor reuse a fork's head name, which can
+      // collide with an unrelated local branch.
       let head = item.headBranch?.trimmingCharacters(in: .whitespaces)
       if branch == defaultBranchName(repo) || branch == "HEAD"
         || (item.isCrossRepository && branch == head)
@@ -148,22 +145,21 @@ public enum GitHubAssign {
     }
   }
 
-  /// The update `prepareWorkspace(deferUpdate: true)` left for the caller: a fast-forward
-  /// only, refused rather than overwrite a local file, with no hooks run
-  /// (`Git.fastForwardWithoutHooks`). Blocking; call off the main thread.
+  /// For `prepareWorkspace(deferUpdate: true)`: a fast-forward only, refused rather than overwrite
+  /// a local file, with no hooks run. Blocking; call off the main thread.
   public static func fastForward(_ worktree: String, to commit: String) -> Result<Void, GitHubError> {
     Git.fastForwardWithoutHooks(worktree, to: commit).mapError { GitHubError($0.message) }
   }
 
-  /// Scratch ref the PR head is fetched into (force-updated; never a branch).
+  /// The PR head is fetched here (force-updated; never a branch).
   package static func scratchRef(_ number: Int) -> String { "refs/walrus/pr/\(number)" }
 
   /// Fetch the PR's current head into `scratchRef`, then put a worktree on a local branch at it:
   /// - branch missing → created at the head;
-  /// - branch already has a (non-main) worktree → that worktree, fast-forwarded when possible;
+  /// - branch already has a (non-main) worktree → that one, fast-forwarded when possible;
   /// - branch is an ancestor of the head → fast-forwarded (compare-and-swap) and checked out;
-  /// - branch diverged (local commits / force-pushed PR) or is checked out in the main
-  ///   checkout → left alone; the next free "<branch>-<k>" is used instead.
+  /// - branch diverged, or checked out in the main checkout → left alone; the next free
+  ///   "<branch>-<k>" is used.
   /// Branches are never force-moved.
   private static func preparePR(repo: String, item: GitHubItem, branch: String, root: String, deferUpdate: Bool)
     -> Result<Workspace, GitHubError>
@@ -171,10 +167,10 @@ public enum GitHubAssign {
     let n = item.number
     let remote = remoteFor(repo, url: item.url)
     let scratch = scratchRef(n)
-    // Never prompts (`Git.remote`): the sheet that asked can't answer a credential prompt.
+    // Never prompts: the sheet can't answer one.
     let f = Git.remote(repo, ["fetch", "--quiet", "--no-tags", remote, "+refs/pull/\(n)/head:\(scratch)"], timeout: 120)
     guard f.ok else {
-      // An existing worktree for this PR is the agent's own workspace; still usable offline.
+      // The PR's existing worktree is still usable offline.
       if let wt = existingWorktree(repo, branch, root: root) { return .success((wt, branch, nil, nil)) }
       if f.status == 124 { return .failure(GitHubErrors.timedOut) }
       if f.stderr.lowercased().contains("couldn't find remote ref") {
@@ -188,8 +184,7 @@ public enum GitHubAssign {
     guard let head = sha(repo, scratch) else {
       return .failure(GitHubError("Couldn't read the fetched head of PR #\(n)."))
     }
-    // Nothing in the loop changes the worktree list before it returns, so list once rather
-    // than twice per candidate (up to 50).
+    // The loop doesn't change the worktree list before returning, so list once.
     let wts = Git.worktrees(repo)
     for k in 1...50 {
       let cand = k == 1 ? branch : "\(branch)-\(k)"
@@ -201,8 +196,8 @@ public enum GitHubAssign {
       if isCheckedOutInMain(repo, cand, in: wts) { continue }
       let ffable = tip == head || git(repo, ["merge-base", "--is-ancestor", tip, head]).ok
       if let wt = existingWorktree(repo, cand, root: root, in: wts) {
-        // Bring a stale worktree up to date only when that can't lose anything, and when
-        // the caller asked, only once it has marked who works there.
+        // Only when that can't lose anything and, with `deferUpdate`, once the caller has marked
+        // who works there.
         if ffable && tip != head {
           if deferUpdate { return .success((wt, cand, nil, head)) }
           if case .failure(let e) = Git.fastForwardWithoutHooks(wt, to: head) {
@@ -228,8 +223,7 @@ public enum GitHubAssign {
         + "name, or switch that checkout to another branch.")
   }
 
-  /// `Git.addWorktreeWithReceipt` mapped to GitHubError; on failure, if the target directory
-  /// is already a worktree on `branch`, reuse it without a fresh-worktree token.
+  /// If the target directory is already a worktree on `branch`, reuse it without a token.
   private static func addWorktree(repo: String, branch: String, root: String) -> Result<Workspace, GitHubError> {
     switch Git.addWorktreeWithReceipt(repo: repo, branch: branch, root: root) {
     case .success(let made): return .success((made.path, branch, made.freshToken, nil))
@@ -239,9 +233,9 @@ public enum GitHubAssign {
     }
   }
 
-  /// Path of a linked worktree that has `branch` checked out. Never the user's own checkout
-  /// (the main worktree, or `repo` itself). Spelled like `Git.addWorktree` when it's the same
-  /// directory (git reports realpaths, e.g. /private/var/... for /var/...).
+  /// A linked worktree with `branch` checked out, never the user's own checkout (the main worktree,
+  /// or `repo`). Spelled like `Git.addWorktree` when it's the same directory (git reports
+  /// realpaths, e.g. /private/var/... for /var/...).
   package static func existingWorktree(
     _ repo: String, _ branch: String, root: String = "sibling", in listed: [GitWorktree]? = nil
   ) -> String? {
@@ -257,14 +251,13 @@ public enum GitHubAssign {
     return Git.realPath(conventional) == Git.realPath(found) ? conventional : found
   }
 
-  /// Whether `branch` is checked out in the user's own checkout.
   package static func isCheckedOutInMain(_ repo: String, _ branch: String, in listed: [GitWorktree]? = nil) -> Bool {
     let wts = listed ?? Git.worktrees(repo)
     let mains = mainCheckouts(repo, wts)
     return wts.contains { $0.branch == branch && mains.contains(Git.realPath($0.path)) }
   }
 
-  /// Canonical paths of the user's own checkout: the main worktree (listed first) and `repo`.
+  /// The main worktree (listed first) and `repo`.
   private static func mainCheckouts(_ repo: String, _ wts: [GitWorktree]) -> Set<String> {
     var s: Set<String> = [Git.realPath(repo)]
     if let first = wts.first { s.insert(Git.realPath(first.path)) }
@@ -296,8 +289,7 @@ public enum GitHubAssign {
     git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(b)"]).ok
   }
 
-  /// The remote's default branch name ("main"), from refs/remotes/<remote>/HEAD, else a local
-  /// main/master.
+  /// From refs/remotes/<remote>/HEAD, else a local main/master.
   static func defaultBranchName(_ repo: String) -> String? {
     for remote in ["origin", "upstream"] {
       let r = git(repo, ["symbolic-ref", "--quiet", "--short", "refs/remotes/\(remote)/HEAD"])
@@ -307,8 +299,7 @@ public enum GitHubAssign {
     return ["main", "master"].first { branchExists(repo, $0) }
   }
 
-  /// Start point for a new issue branch: the local default branch, else the remote one.
-  /// nil → let `git worktree add -b` branch from HEAD.
+  /// The local default branch, else the remote one. nil: `git worktree add -b` branches from HEAD.
   static func defaultStartPoint(_ repo: String) -> String? {
     guard let name = defaultBranchName(repo) else { return nil }
     if branchExists(repo, name) { return name }
@@ -319,7 +310,7 @@ public enum GitHubAssign {
     return nil
   }
 
-  /// The remote pointing at the PR's repository (from its URL), else upstream/origin/first.
+  /// The remote matching the PR's URL, else upstream/origin/first.
   static func remoteFor(_ repo: String, url: String) -> String {
     let r = git(repo, ["remote", "-v"])
     var names: [String] = []

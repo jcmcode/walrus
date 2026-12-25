@@ -5,7 +5,6 @@ import WalrusCore
 struct SidebarView: View {
   @Environment(AppModel.self) private var model
   @State private var filter = ""
-  /// The filter field is open (it also shows while it holds text).
   @State private var filterShown = false
   @State private var focusNewFilter = false
   private var showsFilter: Bool { filterShown || filtering }
@@ -14,15 +13,13 @@ struct SidebarView: View {
   /// One dialog serves both deletions: of two chained on a view, SwiftUI presents only one.
   private enum DeleteRequest {
     case thread(ThreadInfo)
-    /// IDs, not records: the list is read again when the dialog draws and when it deletes.
+    /// IDs, not records: re-read on draw and delete.
     case archived([UUID])
   }
   @State private var pendingDelete: DeleteRequest?
-  /// Subagent work the pending deletion would leave behind, read before the dialog opens: an
-  /// open one doesn't redraw its message. Nil when that couldn't be checked.
+  /// Pre-fetched before opening (an open dialog won't redraw its message); nil if the check failed.
   @State private var unmergedWork: [UnmergedSubagentWork]? = []
   @State private var deleteCheck: Task<Void, Never>?
-  /// Projects whose archive is open. Per project, so opening one doesn't open them all.
   @State private var openArchives: Set<UUID> = []
   @State private var hover = SidebarHighlight()
   @State private var press = SidebarHighlight()
@@ -66,7 +63,7 @@ struct SidebarView: View {
         // Source Control needs the height for its changes and graph.
         if model.columnTool != .sourceControl {
           Hairline()
-          // A design snapshot may include the whole sidebar. Keep account usage out of the PNG.
+          // Keep account usage out of sidebar snapshots.
           UsagePanel(overrideSnapshots: Snapshots.requested == nil ? nil : [])
         }
       }
@@ -121,8 +118,6 @@ struct SidebarView: View {
     }
   }
 
-  /// The open project's chats, or every project's open threads (`threadList`), with the
-  /// terminals and notes below.
   private var chats: some View {
     VStack(spacing: 0) {
       if !model.projects.isEmpty && !threadList { ProjectSwitcher() }
@@ -130,9 +125,8 @@ struct SidebarView: View {
       sectionHeader
       if showsFilter { filterBar }
       ScrollView {
-        // Eager on purpose: the sidebar holds tens of rows, and a LazyVStack here kept
-        // re-enqueuing its own item-phase updates (each one re-laying out the whole window),
-        // pinning the main thread at 100% while sessions worked.
+        // Eager on purpose: LazyVStack re-enqueues item-phase updates that re-lay out the
+        // window, pinning the main thread while sessions work.
         VStack(alignment: .leading, spacing: 2) {
           if model.projects.isEmpty {
             emptyProjectsView
@@ -171,7 +165,6 @@ struct SidebarView: View {
 
       if !model.projects.isEmpty {
         Hairline()
-        // Terminals and notes stay in view below the (scrolling) thread list.
         ScrollView {
           ScratchSidebarSection()
             .padding(.horizontal, 8).padding(.vertical, 4)
@@ -197,7 +190,6 @@ struct SidebarView: View {
     }
   }
 
-  /// Look for unmerged subagent work, then ask. The latest request wins.
   private func requestDelete(_ request: DeleteRequest) {
     let ids = switch request {
     case .thread(let thread): [thread.id]
@@ -223,8 +215,7 @@ struct SidebarView: View {
   }
 
   private func threadDeleteMessage(_ t: ThreadInfo) -> String {
-    // Same selection the deletion uses: the thread's own worktree plus its subagents'.
-    // A worktree already removed (the thread stayed) has nothing left to remove.
+    // Must match AppModel.deleteThreads; skip worktrees already removed from disk.
     let deletion = ThreadDeletion(deletingThread: t.id, from: model.threads, projects: model.projects)
     let all = deletion.worktrees().filter { !model.isRemote($0) }
     let targets = all.filter { !model.missingWorktrees.contains($0.id) }
@@ -233,8 +224,6 @@ struct SidebarView: View {
       return "This removes the transcript and its terminal sessions."
         + (all.contains(where: \.isSubagent) ? " " + ThreadDeletion.subagentBranchNote : "") + there
     }
-    // Matches AppModel.deleteThreads: a user thread's worktree is saved and its branch
-    // kept; a subagent's branch goes too unless it holds commits found nowhere else.
     let own = targets.first { $0.id == t.id }
     let subagentCount = targets.filter(\.isSubagent).count
     let ownText =
@@ -263,7 +252,6 @@ struct SidebarView: View {
     return "Delete \(noun)?"
   }
 
-  /// The Threads tab: one flat list, so each row names its project.
   @ViewBuilder private var recentThreads: some View {
     let threads = ThreadList.recent(model.threads, projects: model.projects, matching: filter)
     ForEach(threads) { thread in
@@ -276,7 +264,6 @@ struct SidebarView: View {
     }
   }
 
-  /// Default view: only the active project's threads (the switcher above is the header).
   @ViewBuilder private func activeProjectThreads(_ project: Project) -> some View {
     let threads = model.threads(in: project)
     RambleSidebarSection(project: project)
@@ -289,13 +276,11 @@ struct SidebarView: View {
     projectArchive(project, archived: archivedThreads(in: project))
   }
 
-  /// A project's archived threads, newest first; while filtering, only those the filter finds.
   private func archivedThreads(in project: Project) -> [ThreadInfo] {
     let own = model.archivedThreads.filter { $0.projectID == project.id }
     return filtering ? ArchivedThreads.matching(own, filter: filter, projects: [project]) : own
   }
 
-  /// The archive at the foot of a project's list. A filter opens it on its matches.
   @ViewBuilder private func projectArchive(_ project: Project, archived: [ThreadInfo]) -> some View {
     if !filtering, !project.isRemote { WorktreeSection(project: project, preview: worktreePreview).id(project.id) }
     if !archived.isEmpty {
@@ -305,7 +290,6 @@ struct SidebarView: View {
     if !filtering, !project.isRemote { SkillSection(project: project).id("skills-\(project.id)") }
   }
 
-  /// "All projects": every project with its threads, grouped (the pre-spaces sidebar).
   @ViewBuilder private var groupedProjects: some View {
     ForEach(model.projects) { project in
       let expanded = filtering || !model.collapsedProjects.contains(project.id)
@@ -404,7 +388,6 @@ struct SidebarView: View {
     }
   }
 
-  /// Starting work is what the sidebar is for, so it gets a button with a name.
   private var newChatButton: some View {
     let unified = model.config.unifiedByDefault
     return NewChatRow(title: unified ? "New Chat" : "New Agent Session", key: "⌘N") {
@@ -447,14 +430,12 @@ struct SidebarView: View {
         .stroke(filterFocused ? Theme.accent.opacity(0.7) : Theme.border, lineWidth: 1)
     )
     .padding(.horizontal, 8).padding(.bottom, 4)
-    // The field takes the keyboard as it appears: it can't be focused before it exists.
-    // Only when just opened: a sidebar shown again must not take it from a chat.
+    // Focus on first open only; re-showing the sidebar must not steal focus from a chat.
     .onAppear {
       guard focusNewFilter else { return }
       focusNewFilter = false
       if Snapshots.requested == nil { filterFocused = true }
     }
-    // Left empty, it gives its row back to the list.
     .onChange(of: filterFocused) { was, now in
       if was && !now && !filtering { filterShown = false }
     }
@@ -476,7 +457,6 @@ struct SidebarView: View {
       SectionLabel(threadList ? "Open threads" : allProjects ? "All projects" : "Chats")
       Spacer(minLength: 0)
       if drag.active && !drag.movesGroup && !threadList {
-        // Only a drag needs a target here; the menu makes a group otherwise.
         Text("New Group")
           .fixedSize()
           .font(Theme.ui(11, .medium))
@@ -597,7 +577,7 @@ struct SidebarView: View {
       .buttonStyle(.plain)
       .disabled(filtering)
       .help(open ? "Hide archived threads in \(project.name)" : "Show archived threads in \(project.name)")
-      // While filtering the list is a subset, and "all" would not mean what it says.
+      // Hide "Delete All" while filtering since the list is a subset.
       .overlay(alignment: .trailing) {
         if open && !filtering {
           ChromeIconButton(symbol: "trash", help: "Delete All Archived in \(project.name)…", size: 20, iconSize: 10) {
@@ -634,7 +614,6 @@ struct SidebarView: View {
     }
   }
 
-  /// Highlights the row and warms its session while the pointer rests on it.
   private func rowHover(_ thread: ThreadInfo) -> (Bool) -> Void {
     { inside in
       hover.enter(thread.id, inside: inside)
@@ -642,8 +621,7 @@ struct SidebarView: View {
     }
   }
 
-  /// The title editor is the thread's own row, so the row has to be listed: drop a filter
-  /// that hides it and open its group.
+  /// Ensure the row is mounted before inline rename by clearing the filter and expanding its container.
   private func revealForRename(_ thread: ThreadInfo) {
     filter = ""
     guard !threadList else { return }
@@ -667,9 +645,8 @@ struct SidebarView: View {
   }
 }
 
-/// A thread row's context menu. Its own view, so only an open menu evaluates it: built inline,
-/// the sidebar ran all of it for every row on every pass, and wording the Archive button alone
-/// resolves every thread's folder on disk (300 ms of main thread per pass with 512 threads).
+/// Separate view so SwiftUI only evaluates the menu when opened; inline, wording the Archive
+/// button resolved every thread's folder on disk (~300 ms/pass at 512 threads).
 private struct ThreadRowMenu: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
@@ -681,7 +658,7 @@ private struct ThreadRowMenu: View {
     Button("Rename…", action: rename)
     if let project = model.project(for: thread) {
       let pinned = project.isPinned(thread.id)
-      // An archived thread keeps its pin for a restore, but has no place in the block to change.
+      // Archived threads keep their pin for restore, so don't toggle it here.
       if !thread.archived {
         Button(pinned ? "Unpin" : "Pin") {
           withAnimation(Theme.snappy) { model.setPinned(thread, !pinned) }
@@ -759,7 +736,6 @@ private struct ThreadRowMenu: View {
   }
 }
 
-/// The sidebar's Files tool: the files of the checkout being worked in.
 struct CheckoutFilesList: View {
   @Environment(AppModel.self) private var model
 
@@ -782,7 +758,6 @@ struct CheckoutFilesList: View {
   }
 }
 
-/// The sidebar's Source Control tool, for the checkout being worked in.
 private struct SourceControlTool: View {
   @Environment(AppModel.self) private var model
 
@@ -927,7 +902,6 @@ struct ProjectHeader: View {
   }
 }
 
-/// The sidebar's full-width button for a new chat.
 private struct NewChatRow: View {
   let title: String
   let key: String
@@ -976,9 +950,8 @@ private struct NewChatRow: View {
   }
 }
 
-/// Observes hardware left-mouse press/release over a sidebar list without intercepting
-/// events (so `.draggable`, `.dropDestination`, and `.contextMenu` stay untouched).
-/// Gives immediate frame-0 press feedback even when `.draggable` is attached to rows.
+/// Observes mouse press/release without intercepting events so `.draggable`, `.dropDestination`,
+/// and `.contextMenu` stay intact while giving immediate press feedback.
 struct SidebarPointerObserver: NSViewRepresentable {
   var onPressStart: () -> Void
   var onPressEnd: () -> Void
@@ -1017,9 +990,6 @@ struct SidebarPointerObserver: NSViewRepresentable {
   }
 }
 
-/// Shared surface layers for sidebar rows:
-/// - Selected row uses a single matched-geometry card that glides smoothly between rows.
-/// - Hover and mouse-down press are instant (0ms) with no trailing fade or text scaling.
 struct SidebarRowBackground: View {
   let selected: Bool
   let hovered: Bool
@@ -1061,7 +1031,6 @@ struct SidebarRowBackground: View {
     .animation(.spring(duration: 0.17, bounce: 0), value: selected)
   }
 
-  /// The selected or pressed card: accent border and a glowing leading indicator.
   private func accentCard(stroke: Double) -> some View {
     let shape = RoundedRectangle(cornerRadius: Theme.radius)
     return ZStack {
@@ -1081,8 +1050,6 @@ struct SidebarRowBackground: View {
   }
 }
 
-/// An archived thread in its project's archive: what it was (agent, model, last activity; the
-/// branch in its tooltip) and the two things to do with it.
 private struct ArchivedThreadRow: View {
   @Environment(AppModel.self) private var model
   let thread: ThreadInfo
@@ -1148,8 +1115,7 @@ private struct ArchivedThreadRow: View {
     .zIndex(selected ? 0 : 1)
   }
 
-  /// Agent, model and when it was last active, on one line. The branch is too long to share the
-  /// line with the buttons, so it is in the tooltip.
+  /// Branch is omitted here (too long beside the action buttons) and shown in the tooltip instead.
   private var details: String {
     var parts = [model.agentName(thread.agent) + (model.deviceLabel(thread).map { " on \($0)" } ?? "")]
     if let m = thread.model, !m.isEmpty, m != "default" { parts.append(m) }
@@ -1175,7 +1141,6 @@ struct ThreadRow: View {
   let selectionNS: Namespace.ID
   /// Passed in by the list: the row itself observes nothing about its project.
   var pinned = false
-  /// Named on the row where the list mixes projects.
   var project: Project?
   var isRenaming = false
   @Binding var text: String
@@ -1197,7 +1162,6 @@ struct ThreadRow: View {
       if isRenaming {
         rowContent(compact: compact, selected: selected, emphasized: emphasized)
       } else {
-        // A second click on the selected row enters rename mode.
         Button(action: handleClick) {
           rowContent(compact: compact, selected: selected, emphasized: emphasized)
             .contentShape(Rectangle())
@@ -1278,7 +1242,6 @@ struct ThreadRow: View {
           if project?.isRemote != true, model.showsThreadList || model.project(for: thread)?.isRemote == false {
             DeviceMark(thread: thread, size: 10.5, color: emphasized ? Theme.textDim : Theme.textMuted, limit: 12)
           }
-          // Its own terminals are waiting off screen; opening the chat brings them back.
           if model[hasStashedTerminal: thread.id] {
             Image(systemName: "terminal")
               .font(.system(size: 8.5))
@@ -1355,16 +1318,12 @@ private struct ThreadTitleEditor: View {
 
 struct StatusDot: View {
   let status: ThreadStatus
-  /// Shrinks the whole dot (an agent tile's corner badge). Applied to the sizes rather than
-  /// with `scaleEffect`, so the AppKit halo below is sized by layout like everything else.
+  /// Multiplied into frame sizes rather than `scaleEffect` so the AppKit halo is sized by layout.
   var scale: CGFloat = 1
 
   private var isAnimated: Bool { status == .working || status == .needsInput }
 
-  /// The halo pulses in a Core Animation layer (`StatusHalo`), so the render server runs it
-  /// and the main thread does nothing between frames. It used to be a SwiftUI `repeatForever`
-  /// animation, which re-evaluated the hosting view on every display frame for as long as a
-  /// thread worked: the sidebar row, the top bar and every split's pane header (see `Shimmer`).
+  /// Pulses in Core Animation (`StatusHalo`) so the main thread stays idle (unlike SwiftUI `repeatForever`).
   var body: some View {
     ZStack {
       if isAnimated {
@@ -1394,14 +1353,10 @@ struct StatusDot: View {
   }
 }
 
-/// `StatusDot`'s halo: a circle layer that swings between a small, stronger ring (9pt at 35%)
-/// and a wide, faint one (14pt at 8%). Working dots pulse until the turn ends; needs-input
-/// dots pulse a few times and then hold the wide halo, since a row can wait on the user for
-/// hours. In the background (and in snapshots) the halo holds still.
+/// Working dots pulse continuously; needs-input pulses briefly then holds, since a row can wait for hours.
 private struct StatusHalo: NSViewRepresentable {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  /// Passed in rather than read in `updateNSView`, so a theme switch changes this value and
-  /// SwiftUI updates the view, without relying on Observation tracking the update.
+  /// Passed as a parameter so theme switches trigger `updateNSView` without relying on Observation.
   let color: Color
   let repeats: Bool
   let foreground: Bool
@@ -1448,8 +1403,7 @@ private struct StatusHalo: NSViewRepresentable {
       restart()
     }
 
-    /// A layer drops its animations when it leaves the window, so each arrival starts one
-    /// (as the SwiftUI version restarted on appear).
+    /// Layers drop animations on window removal, so restart on re-attachment.
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
       restart()

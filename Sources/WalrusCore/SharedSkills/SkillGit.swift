@@ -8,9 +8,9 @@ struct SkillShown: LocalizedError {
   }
 }
 
-/// Git's exclude file belongs to the repository, including all its linked trees.
-/// Change only complete, recognized lines in our block and preserve the user's
-/// bytes on either side (even non-UTF8 text and a missing final newline).
+/// Git's exclude file is shared by all of a repository's linked trees. Change only complete,
+/// recognized lines in our block and preserve the user's bytes on either side (even non-UTF8 text
+/// and a missing final newline).
 final class SkillGit {
   let path: String
   let common: String
@@ -18,7 +18,7 @@ final class SkillGit {
   let metadata: SkillFolder
 
   private var trackedFiles: [String]?
-  /// Untracked files Git doesn't ignore, read along with the tracked ones. Nil when unknown.
+  /// Untracked files Git doesn't ignore. Nil when unknown.
   private var visibleFiles: [String]?
   required init(path: String, common: String, prefix: String, metadata: SkillFolder) {
     self.path = path
@@ -62,7 +62,7 @@ final class SkillGit {
     return Self(path: path, common: common, prefix: prefix, metadata: try SkillFolder(common))
   }
 
-  /// Include skills in nested projects and retired copies under .agents.
+  /// Includes nested projects and retired copies under .agents.
   static let pathspecs = ["--", ":(top,icase,glob)**/.agents/**", ":(top,icase,glob)**/.claude/skills/**"]
 
   /// In `ls-files -t -z` only "? " marks a file Git would newly add.
@@ -79,9 +79,9 @@ final class SkillGit {
     prefix.isEmpty ? tree.path : tree.path + "/" + prefix.dropLast()
   }
 
-  /// Check the index (including sparse entries) and HEAD once per checkout.
-  /// An unborn branch has no tree to overlay on the index. The same command lists what Git
-  /// would add, so an installed copy's ignore rules are checked without another process.
+  /// Checks the index (sparse entries included) and HEAD once per checkout; an unborn branch has no
+  /// tree to overlay. The same command lists what Git would add, so an installed copy's ignore
+  /// rules need no other process.
   func tracked(_ name: String, shared: Bool = false, refresh: Bool = false, removing: Bool = false) throws -> Bool {
     if trackedFiles == nil || refresh {
       let args = ["ls-files", "-z", "-t", "--cached"], others = ["--others", "--exclude-standard"]
@@ -112,8 +112,8 @@ final class SkillGit {
     return false
   }
 
-  /// Whether Git would add anything at these paths. A branch's own .gitignore beats the shared
-  /// exclude file, so a copy that was hidden can show up after a switch. Nil when unknown.
+  /// Whether Git would add anything at these paths: a branch's own .gitignore beats the shared
+  /// exclude file, so a hidden copy can show up after a switch. Nil when unknown.
   func shows(_ paths: [String]) -> Bool? {
     guard let visibleFiles else { return nil }
     return paths.contains { path in
@@ -136,8 +136,8 @@ final class SkillGit {
 
   static func targets(_ name: String) -> [String] { [".agents/skills/" + name, ".claude/skills/" + name] }
 
-  /// A higher-priority .gitignore may re-include a file extension inside
-  /// otherwise ignored directories. Probe every file before publishing.
+  /// A higher-priority .gitignore may re-include a file extension inside ignored directories: probe
+  /// every file before publishing.
   func checkIgnored(_ name: String, files: SkillFiles, shared: Bool) throws {
     let paths = files.entries.compactMap { entry -> String? in
       entry.value.data == nil ? nil : ".agents/skills/" + name + "/" + entry.key
@@ -146,7 +146,7 @@ final class SkillGit {
     let result = Shell.runWithInput("/usr/bin/env",
       ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "check-ignore", "--no-index", "-z", "--stdin"],
       input: input, cwd: path, timeout: 6, env: Shell.gitEnvironment())
-    // 1 means none of them are ignored. Anything else is Git failing, not an answer.
+    // 1 means none are ignored. Anything else is Git failing, not an answer.
     guard [0, 1].contains(result.status), result.stderr.isEmpty else {
       throw SkillProblem("Couldn’t check whether Git ignores \(name).")
     }

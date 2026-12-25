@@ -8,12 +8,11 @@ public enum StatusCategory: String, Codable, CaseIterable, Sendable {
   /// 0 is the most urgent.
   var rank: Int { Self.allCases.firstIndex(of: self)! }
 
-  /// Explicit labels meaning "nothing left". Matched whole, never as substrings, so
-  /// "incomplete", "unfinished" or "not_done" are kept as outstanding work.
+  /// Labels meaning "nothing left". Matched whole, never as substrings, so "incomplete" or
+  /// "not_done" stay outstanding.
   static let finishedLabels: Set<String> = ["done", "complete", "completed", "finished", "probably_done", "resolved"]
 
-  /// A category meaning "nothing left": Status doesn't report finished threads, so an item an
-  /// agent files this way is dropped. A known category always wins.
+  /// Items filed as finished are dropped. A known category always wins.
   package static func isFinished(_ raw: String?) -> Bool {
     guard let s = normalize(raw), StatusCategory(rawValue: s) == nil else { return false }
     return finishedLabels.contains(s)
@@ -41,8 +40,8 @@ public enum StatusCategory: String, Codable, CaseIterable, Sendable {
     return nil
   }
 
-  /// Saved reports may come from another build with categories this one doesn't know: they
-  /// read as needs-work rather than failing the report (and the project holding it).
+  /// A category from another build reads as needs-work rather than failing the report (and its
+  /// project).
   public init(from decoder: Decoder) throws {
     let raw = try? decoder.singleValueContainer().decode(String.self)
     self = Self.parse(raw) ?? .needsWork
@@ -52,9 +51,9 @@ public enum StatusCategory: String, Codable, CaseIterable, Sendable {
 public struct StatusItem: Codable, Hashable, Identifiable, Sendable {
   public var id: UUID
   public var category: StatusCategory
-  /// The thread it is about; nil when the agent named none that we could match.
+  /// Nil when the agent named none that we could match.
   public var threadID: UUID?
-  /// The thread's title as the agent (or the digest) gave it, for display if the thread is gone.
+  /// For display if the thread is gone.
   public var threadTitle: String?
   public var title: String
   public var detail: String?
@@ -71,8 +70,8 @@ public struct StatusItem: Codable, Hashable, Identifiable, Sendable {
     self.detail = detail
   }
 
-  /// Keep an item's readable description even if its metadata is damaged. An item without
-  /// any description throws so the report can count it and avoid displaying a blank row.
+  /// Keeps a readable description even if the metadata is damaged. An item without one throws, so
+  /// the report counts it instead of showing a blank row.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     id = (try? c.decodeIfPresent(UUID.self, forKey: .id)) ?? UUID()
@@ -91,34 +90,33 @@ public struct StatusItem: Codable, Hashable, Identifiable, Sendable {
   }
 }
 
-/// The result of one run: structured items, or just text when the reply couldn't be parsed.
+/// Structured items, or just text when the reply couldn't be parsed.
 public struct StatusReport: Codable, Hashable, Sendable {
   public var generated: Date
   public var summary: String?
   public var items: [StatusItem]
-  /// The agent's plain-text reply or a note explaining why the list is incomplete.
+  /// The agent's plain-text reply, or why the list is incomplete.
   public var fallbackText: String?
-  /// How many open threads the run looked at (listed in its digest).
+  /// Listed in the run's digest.
   public var threadCount: Int
-  /// Open threads that could have been reviewed; more than `threadCount` when the run's
-  /// thread limit or digest size left some out. Nil in reports from earlier builds.
+  /// Open threads that could have been reviewed; the thread limit or digest size can leave some
+  /// out. Nil in older reports.
   public var eligibleCount: Int?
   /// Entries in the list that couldn't be read.
   public var skippedItems: Int?
   /// "Claude · sonnet", for the footer.
   public var source: String?
-  /// When the run read the transcripts (before the agent wrote the report): activity after
-  /// this may not be reflected. Nil in reports from earlier builds (use `generated`).
+  /// When the run read the transcripts: later activity may not be reflected. Nil in older reports
+  /// (use `generated`).
   public var readAt: Date?
 
-  /// Shown instead of a saved report whose list can't be read, so it never looks like an
-  /// all-clear.
+  /// Shown instead of an unreadable saved report, so it never looks like an all-clear.
   public static let unreadableNote = "This saved report couldn't be read. Run \(StatusFeature.name) again to refresh it."
-  /// The UI displays this even when the scanned entries were all marked done.
+  /// Shown even when the scanned entries were all marked done.
   public static let partialNote = "Only part of the agent's list was reviewed. More outstanding items may follow."
 
-  /// Counts read from state.json are for display. Bound them before combining them with
-  /// newly skipped entries so even the largest representable saved integer is safe to load.
+  /// Counts from state.json are bounded before adding to them, so even the largest saved integer is
+  /// safe.
   private static let maxSavedCount = 1_000_000
 
   public init(
@@ -137,10 +135,9 @@ public struct StatusReport: Codable, Hashable, Sendable {
     self.readAt = readAt
   }
 
-  /// Forgiving: a saved report from another build (or a hand-edited state.json) keeps what it
-  /// can instead of failing the project it belongs to. Unreadable items are skipped, and a
-  /// report left with nothing to show because its list was unreadable says so (rather than
-  /// reading as "Nothing outstanding").
+  /// A report from another build (or a hand-edited state.json) keeps what it can instead of failing
+  /// its project. One left empty because its list was unreadable says so, rather than reading as
+  /// "Nothing outstanding".
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     generated = (try? c.decodeIfPresent(Date.self, forKey: .generated)) ?? .distantPast
@@ -194,11 +191,11 @@ public struct StatusReport: Codable, Hashable, Sendable {
     return threadCount > 0 ? "\(threadCount) thread\(threadCount == 1 ? "" : "s")" : nil
   }
 
-  /// Threads with something outstanding (an item the agent didn't tie to a thread counts alone).
+  /// An item not tied to a thread counts alone.
   public var openCount: Int { threads.count }
 
-  /// One entry per thread, most urgent first (decision, then work, then blocked; the agent's
-  /// order within each). Items it couldn't tie to a thread come last, one each.
+  /// One entry per thread, most urgent first (the agent's order within each). Items not tied to a
+  /// thread come last, one each.
   public var threads: [StatusThreadEntry] {
     var entries: [StatusThreadEntry] = []
     var indexByThread: [UUID: Int] = [:]
@@ -218,30 +215,26 @@ public struct StatusReport: Codable, Hashable, Sendable {
   }
 }
 
-/// A thread and what is outstanding in it, for one row of the report.
 public struct StatusThreadEntry: Hashable, Identifiable, Sendable {
   public var threadID: UUID?
   public var title: String?
   public var items: [StatusItem]
   public var id: String { threadID?.uuidString ?? items.first?.id.uuidString ?? "none" }
-  /// The most urgent category among its items.
+  /// The most urgent among its items.
   public var category: StatusCategory { items.map(\.category).min { $0.rank < $1.rank } ?? .needsWork }
 }
 
 public enum StatusParser {
-  /// Most items kept from one reply, so a runaway answer can't flood the view.
+  /// So a runaway reply can't flood the view.
   public static let maxItems = 60
-  /// Field caps (characters): an agent that ignores "one short line" can't blow up the view
-  /// or state.json.
+  /// In characters: an agent that ignores "one short line" can't blow up the view or state.json.
   public static let maxTitle = 200
   public static let maxDetail = 600
   public static let maxSummary = 300
-  /// Plain-text fallback cap.
   public static let maxFallback = 4000
 
-  /// Keep the reply or an explanatory note when the list couldn't be read, so only a
-  /// fully reviewed list can produce an all-clear.
-  /// - Parameter refs: digest thread refs ("T1") → thread, for linking items back.
+  /// Keeps the reply or a note when the list couldn't be read, so only a fully reviewed list can
+  /// produce an all-clear. `refs`: digest refs ("T1") → thread.
   public static func parse(
     _ reply: String, refs: [String: StatusDigest.ThreadRef], now: Date = Date(), threadCount: Int = 0,
     eligibleCount: Int? = nil, source: String? = nil
@@ -256,21 +249,21 @@ public enum StatusParser {
       report.fallbackText = fallback(reply) ?? "The agent returned an empty reply."
       return report
     }
-    // The summary field, else the one sentence the agent wrote before its block.
+    // Else the one sentence the agent wrote before its block.
     let summary = (string(root, "summary") ?? prose(reply, without: block.range)).map { clip($0, maxSummary) }
-    // `items` must be a list: a missing or mistyped one is not "nothing outstanding".
+    // A missing or mistyped `items` is not "nothing outstanding".
     guard let rawItems = root["items"] as? [Any] else {
       report.fallbackText = unreadable(summary: summary, reply: reply)
       return report
     }
     var unreadable = 0
-    // The cap counts kept items, so a run of "done" entries can't push a real one out. The
-    // raw scan is bounded too, against a reply that is one enormous list.
+    // The cap counts kept items, so "done" entries can't push a real one out. The raw scan is
+    // bounded too.
     var scanned = 0
     for entry in rawItems.prefix(maxScanned) {
       guard report.items.count < maxItems else { break }
       scanned += 1
-      // A bare string is the agent's one-line item without the object around it.
+      // A bare string is a one-line item without the object around it.
       let o: [String: Any]
       if let line = entry as? String {
         o = ["title": line]
@@ -308,7 +301,6 @@ public enum StatusParser {
   /// Raw entries looked at, at most (`maxItems` caps the ones kept).
   package static let maxScanned = 10_000
 
-  /// The reply's prose outside the block, when there is any.
   private static func prose(_ reply: String, without range: Range<String.Index>) -> String? {
     var s = reply
     s.removeSubrange(range)
@@ -316,14 +308,13 @@ public enum StatusParser {
     return t.isEmpty ? nil : t
   }
 
-  /// Fallback for a block that parsed as JSON but not as a report: keep its summary visible.
+  /// A block that parsed as JSON but not as a report: keep its summary visible.
   private static func unreadable(summary: String?, reply: String) -> String? {
     let parts = [summary, fallback(reply)].compactMap { $0 }
     return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
   }
 
-  /// The reply without its block, trimmed and bounded. A reply that is nothing but a
-  /// (malformed) block keeps the raw text, so the user still sees what came back.
+  /// The reply without its block. A reply that is nothing but a malformed block keeps the raw text.
   static func fallback(_ reply: String) -> String? {
     var s = reply
     if let block = FencedBlock.last(in: reply, tags: [StatusFeature.fence, "json"]) { s.removeSubrange(block.range) }
@@ -333,13 +324,12 @@ public enum StatusParser {
     return clip(s, maxFallback)
   }
 
-  /// Cut to `limit` characters, marking the cut with an ellipsis.
   static func clip(_ s: String, _ limit: Int) -> String {
     s.count > limit ? String(s.prefix(max(0, limit - 1))) + "…" : s
   }
 
-  /// "T3", "t3", "[T3]", or a title that matches exactly one thread. A title shared by two
-  /// threads is ambiguous and links to neither.
+  /// "T3", "t3", "[T3]", or a title that matches exactly one thread; an ambiguous title links to
+  /// none.
   private static func resolve(_ ref: String?, refs: [String: StatusDigest.ThreadRef]) -> StatusDigest.ThreadRef? {
     guard let ref else { return nil }
     if let hit = refs[refKey(ref)] { return hit }
@@ -352,8 +342,8 @@ public enum StatusParser {
     ref.trimmingCharacters(in: CharacterSet(charactersIn: "[] \n\t")).uppercased()
   }
 
-  /// What to show for an item the agent named a thread for but we couldn't link: its words,
-  /// unless they were just an unknown ref like "T9".
+  /// For an item whose thread couldn't be linked: the agent's words, unless just an unknown ref
+  /// like "T9".
   private static func unlinkedTitle(_ ref: String?) -> String? {
     guard let ref else { return nil }
     let key = refKey(ref)
@@ -367,19 +357,16 @@ public enum StatusParser {
 // MARK: - Display labels
 
 extension StatusReport {
-  /// Why a report carries text besides (or instead of) its rows. `fallbackText` holds three
-  /// different things, and each needs its own heading so a truncated list never reads as a
-  /// reply with no list, and a damaged save never reads as the agent's words.
+  /// What `fallbackText` holds. Each needs its own heading, so a truncated list never reads as a
+  /// reply with no list, nor a damaged save as the agent's words.
   public enum Note: Hashable, Sendable {
-    /// The scan stopped at the entry limit (`partialNote`): rows may be shown, more may exist.
+    /// The scan stopped at the entry limit (`partialNote`): more may exist.
     case partial
-    /// A saved report whose list couldn't be decoded (`unreadableNote`), or whose only
-    /// surviving evidence is a skip count.
+    /// The saved list couldn't be decoded (`unreadableNote`), or only a skip count survives.
     case unreadable
-    /// The agent's reply (or what survived of it) as written, because it had no readable list.
+    /// The agent's reply as written, because it had no readable list.
     case prose(String)
 
-    /// The popover's heading above the note's text.
     public var heading: String {
       switch self {
       case .partial: "Partial list"
@@ -388,7 +375,6 @@ extension StatusReport {
       }
     }
 
-    /// The text under the heading.
     public var text: String {
       switch self {
       case .partial: StatusReport.partialNote
@@ -398,7 +384,6 @@ extension StatusReport {
     }
   }
 
-  /// Derived from `fallbackText`, `items` and `skippedItems` without changing what they mean.
   public var note: Note? {
     switch fallbackText {
     case StatusReport.partialNote?: return .partial
@@ -408,16 +393,14 @@ extension StatusReport {
     }
   }
 
-  /// A report with no rows and no note: the agent's all-clear, or a run with nothing to read.
-  /// Only these may say "Nothing outstanding" (a partial list never does).
+  /// The agent's all-clear, or a run with nothing to read. Only these may say "Nothing
+  /// outstanding".
   public var isAllClear: Bool { items.isEmpty && note == nil }
 
-  /// The all-clear for a run that reviewed no threads ("No open threads with activity yet."),
-  /// which mustn't claim nothing is outstanding.
+  /// A run that reviewed no threads mustn't claim nothing is outstanding.
   public var reviewedNothing: Bool { isAllClear && threadCount == 0 }
 
-  /// "3 open", "3 open · partial list", "partial list", "report unreadable", …: the outcome
-  /// in Settings › Status's project row.
+  /// "3 open · partial list", "report unreadable", …, for Settings › Status's project row.
   public var outcomeLabel: String {
     let partial = note == .partial
     if !items.isEmpty { return "\(openCount) open" + (partial ? " · partial list" : "") }
@@ -429,7 +412,7 @@ extension StatusReport {
     }
   }
 
-  /// Unreadable entries, whatever note the report carries ("more" only when rows are shown).
+  /// Whatever note the report carries ("more" only when rows are shown).
   public var skippedLabel: String? {
     guard let n = skippedItems, n > 0 else { return nil }
     return "\(n)\(items.isEmpty ? "" : " more") entr\(n == 1 ? "y" : "ies") in the agent's reply couldn't be read."

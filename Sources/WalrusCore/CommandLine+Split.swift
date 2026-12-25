@@ -1,7 +1,6 @@
 import Foundation
 
-/// Shell-like split/join for editable command lines (Settings → Agents).
-/// `split(join(args)) == args` for any args.
+/// Editable commands must round-trip through split(join(args)).
 extension CommandLine {
   /// Split a command line into args. Supports 'single quotes' (literal),
   /// "double quotes" (backslash escapes \" and \\) and backslash escapes outside quotes.
@@ -50,8 +49,7 @@ extension CommandLine {
     return args
   }
 
-  /// Where the first word of a command line ends, by `split`'s quoting rules, so options can
-  /// be inserted after an executable whose quoted path has spaces.
+  /// Respect quoting when inserting options after executable paths with spaces.
   static func firstWordEnd(_ s: String) -> String.Index {
     var quote: Character?
     var escape = false
@@ -72,7 +70,6 @@ extension CommandLine {
     return s.endIndex
   }
 
-  /// `command` with `options` right after its executable.
   package static func inserting(_ options: String, afterFirstWordOf command: String) -> String {
     let end = firstWordEnd(command)
     return "\(command[..<end]) \(options)\(command[end...])"

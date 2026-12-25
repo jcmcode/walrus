@@ -1,7 +1,6 @@
 import Foundation
 
-/// Which file `import … from "@/lib/db"` means: relative paths, `tsconfig.json` paths, and the
-/// packages of a monorepo by name. Anything else is a dependency, and not on the map.
+/// Follow relative imports, tsconfig paths and monorepo packages. Omit external dependencies.
 struct ScriptModules {
   private struct Config {
     var folder: String

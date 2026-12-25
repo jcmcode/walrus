@@ -15,10 +15,8 @@ func formatEnv(_ env: [String: String]) -> String {
   env.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "\n")
 }
 
-/// Every agent in one list: its switch, whether it is installed, and its commands when opened.
 struct AgentsSettings: View {
   @Environment(AppModel.self) private var model
-  /// The agent whose commands are showing.
   @State var expanded: String?
   @State private var confirmReset = false
 
@@ -60,8 +58,7 @@ struct AgentsSettings: View {
     }
   }
 
-  /// Found by id on every use: a field that still holds the keyboard may write once more after
-  /// its agent is removed, when an index would name another agent or none.
+  /// Look up by id so a focused field writing after removal can't hit another agent.
   private func binding(_ agent: AgentSpec) -> Binding<AgentSpec> {
     Binding(
       get: { model.config.agents.first { $0.id == agent.id } ?? agent },
@@ -181,9 +178,8 @@ private struct AgentEditor: View {
       command = CommandLine.join(spec.command)
       env = formatEnv(spec.env)
     }
-    // Reset keeps the same agent open, so this editor (keyed by id) stays mounted while
-    // its spec is replaced. Show the new values, or the next keystroke would write the old
-    // text back over the reset. A user's own edit already matches and is left as typed.
+    // Reset replaces the spec while this id-keyed editor stays mounted; sync so the next
+    // keystroke doesn't overwrite the reset, leaving matching user edits untouched.
     .onChange(of: spec.command) { _, new in
       if CommandLine.split(command) != new { command = CommandLine.join(new) }
     }
@@ -207,8 +203,7 @@ private struct AgentEditor: View {
     .help(help)
   }
 
-  /// Built-ins are on by default but only offered where installed, so a fresh setup
-  /// lists exactly the agents the user has.
+  /// Built-ins default on but stay hidden until installed, so fresh setups list only what's present.
   private var statusText: String {
     let exe = CommandLine.split(spec.tuiCommand ?? "").first ?? spec.command.first ?? spec.id
     switch (spec.enabled, installed) {
@@ -249,7 +244,6 @@ private struct AgentEditor: View {
       set: { b.wrappedValue = $0.isEmpty ? nil : $0 })
   }
 
-  /// Spawn the command, give it 2s, then kill it. Still running = OK.
   private func runTest() {
     testing = true
     result = nil
@@ -278,8 +272,7 @@ private struct AgentEditor: View {
     p.standardError = err
     p.standardOutput = FileHandle.nullDevice
     p.standardInput = Pipe()  // open but silent: agents wait for input
-    // Drained while the agent runs: a chatty one would otherwise fill the pipe and block
-    // before it exits, which read as a healthy "stayed up".
+    // Drain while running so chatty stderr doesn't fill the pipe and block, faking a healthy stay-up.
     let captured = StderrCapture()
     err.fileHandleForReading.readabilityHandler = { handle in captured.append(handle.availableData) }
     do { try p.run() } catch {

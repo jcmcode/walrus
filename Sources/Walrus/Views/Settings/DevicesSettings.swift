@@ -2,8 +2,7 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Connection-check state for `DeviceEditor`. Exposed internally so snapshots can render each
-/// state without starting `ssh`.
+/// Internal so snapshots can render each check state without running `ssh`.
 enum DeviceCheckState: Equatable {
   case idle
   case checking
@@ -13,7 +12,7 @@ enum DeviceCheckState: Equatable {
   case failed(RemoteError)
 }
 
-/// Identifies the SSH connection target of a `RemoteDevice` (ignoring display name and check metadata).
+/// SSH connection target only, ignoring display name and check metadata.
 struct RemoteDeviceEndpoint: Equatable {
   let id: UUID
   let destination: String
@@ -32,10 +31,7 @@ struct RemoteDeviceEndpoint: Equatable {
   }
 }
 
-/// User-facing Terminal commands and host-key fallback copy shared by `DeviceEditor` and
-/// `AddRemoteProjectSheet`.
 enum RemoteSSHCommands {
-  /// Builds `[-p port] [-i key] user@host` for copyable Terminal commands.
   static func target(for device: RemoteDevice) -> String {
     var parts: [String] = []
     if let port = device.port { parts += ["-p", "\(port)"] }
@@ -52,7 +48,6 @@ enum RemoteSSHCommands {
       + "to inspect and save it, then \(retryAction)."
   }
 
-  /// Interactive CLI sign-in command for an already-installed agent.
   private static func loginCommand(for id: String, agents: [AgentSpec]) -> String? {
     switch id {
     case "claude": return "claude"
@@ -63,7 +58,6 @@ enum RemoteSSHCommands {
     }
   }
 
-  /// Short hint naming the CLI sign-in commands when more than one agent was found.
   static func signInPrompt(for foundAgentIDs: [String], agents: [AgentSpec]) -> String {
     guard foundAgentIDs.count > 1 else { return "Sign in there once if you haven’t:" }
     let commands = foundAgentIDs.compactMap { loginCommand(for: $0, agents: agents) }
@@ -71,7 +65,6 @@ enum RemoteSSHCommands {
     return "Sign in there once if you haven’t (then run \(commands.joined(separator: " or "))):"
   }
 
-  /// Copyable Terminal command to sign in on `device` for already-installed agents.
   static func signInCommand(for foundAgentIDs: [String], agents: [AgentSpec], device: RemoteDevice) -> String {
     let login = target(for: device)
     guard foundAgentIDs.count == 1, let id = foundAgentIDs.first,
@@ -80,7 +73,6 @@ enum RemoteSSHCommands {
     return "ssh -t \(login) \(cmd.contains(where: \.isWhitespace) ? RemoteCommand.quote(cmd) : cmd)"
   }
 
-  /// Copyable Terminal command to install and sign in to a supported CLI on a fresh server.
   static func installCommand(for agentID: String, device: RemoteDevice) -> String? {
     let login = target(for: device)
     switch agentID {
@@ -94,8 +86,7 @@ enum RemoteSSHCommands {
     }
   }
 
-  /// Leaves plain paths like `~/.ssh/id_ed25519` unquoted, while preserving tilde expansion
-  /// and quoting spaces or shell metacharacters.
+  /// Preserves leading `~/` expansion while quoting spaces and shell metacharacters.
   private static func shellPath(_ path: String) -> String {
     let safe = path.unicodeScalars.allSatisfy { s in
       s.isASCII
@@ -110,8 +101,6 @@ enum RemoteSSHCommands {
   }
 }
 
-/// Host-key confirmation card reused in `DeviceEditor` and `AddRemoteProjectSheet` so
-/// trusting a new SSH host looks and behaves identically everywhere.
 struct HostKeyConfirmationCard: View {
   let destination: String
   let key: RemoteHostKey
@@ -153,8 +142,7 @@ struct HostKeyConfirmationCard: View {
     .outlined(Theme.raised, stroke: Theme.amber.opacity(0.45), radius: Theme.radius)
   }
 
-  /// Strips SSH's interactive yes/no question and avoids repeating the SHA256 fingerprint
-  /// already shown in the monospaced box below.
+  /// Strips SSH's yes/no prompt and the fingerprint already shown below.
   private func hostKeyDetail(from key: RemoteHostKey) -> String? {
     let lines = key.prompt
       .components(separatedBy: .newlines)
@@ -176,8 +164,7 @@ struct HostKeyConfirmationCard: View {
   }
 }
 
-/// SSH hosts where Walrus can run remote project agents. Each device is edited as a local
-/// draft so `SettingsView`'s live config save never writes half-typed hosts.
+/// Edits each device as a local draft so `SettingsView`'s live save never writes half-typed hosts.
 struct DevicesSettings: View {
   private struct PendingAddressSave {
     let device: RemoteDevice
@@ -186,11 +173,9 @@ struct DevicesSettings: View {
   }
 
   @Environment(AppModel.self) private var model
-  /// The saved device whose editor is open.
   @State var expanded: UUID?
-  /// True while the inline "Add Device" editor is open.
   @State var adding = false
-  /// Snapshots can seed the open editor's check result without touching the network.
+  /// Seeds check state for snapshots without touching the network.
   var previewCheckState: DeviceCheckState?
   @State private var confirmRemoval: RemoteDevice?
   @State private var confirmDisableRunning: Int?
@@ -242,8 +227,7 @@ struct DevicesSettings: View {
           }
         }
 
-        // Kept always mounted while enabled so search and the Settings catalog check find
-        // `.deviceList` even when no devices have been added yet.
+        // Always mounted while enabled so search and catalog checks find `.deviceList` when empty.
         SettingsSection(
           note: (model.config.devices.isEmpty ? "" : "Next: right-click a project and choose Copies on Devices… to run its chats there, or use Add Remote Project… for a folder that is already on a server. ")
             + "Walrus uses this Mac’s SSH setup (~/.ssh/config, ssh-agent) and stores no passwords. "
@@ -384,7 +368,6 @@ struct DevicesSettings: View {
     model.saveConfig()
   }
 
-  /// Remote projects on `device`, plus local projects that have a remote copy there.
   private func affectedProjects(on device: RemoteDevice) -> [Project] {
     model.projects.filter {
       $0.remote?.deviceID == device.id
@@ -459,7 +442,6 @@ private struct DeviceRow: View {
     .accessibilityValue(expanded ? "Expanded" : "Collapsed")
   }
 
-  /// Shown beneath the display name when the device has a custom name or a non-default port.
   private var addressLine: String? {
     let address = device.port.map { "\(device.destination):\($0)" } ?? device.destination
     return address == device.displayName ? nil : address
@@ -492,8 +474,6 @@ private struct DeviceRow: View {
   }
 }
 
-/// Inline editor for adding or changing a `RemoteDevice`. Reused in `DevicesSettings` and
-/// `AddRemoteProjectSheet` so connection checks and host-key confirmation behave identically.
 struct DeviceEditor: View {
   @Environment(AppModel.self) private var model
   let existing: RemoteDevice?
@@ -517,8 +497,7 @@ struct DeviceEditor: View {
   /// into equivalent fields doesn't discard its check result.
   @State private var checkedEndpoint: RemoteDeviceEndpoint?
   @State private var checkState: DeviceCheckState
-  /// User override for expanding/collapsing the install guide; nil defaults to expanded only
-  /// when no agents were found.
+  /// User override; nil expands only when no agents were found.
   @State private var installGuideExpanded: Bool?
   @State private var isUnpacking = false
   /// Incremented on every connection-field edit or new check so stale background replies drop.
@@ -562,9 +541,7 @@ struct DeviceEditor: View {
     return false
   }
 
-  /// Resolves the current draft fields (including a typed `ssh …` command) into a device or
-  /// a human-readable validation problem. Explicit Port and Identity file fields always take
-  /// precedence over `-p` / `-i` embedded in `hostInput`.
+  /// Explicit Port and Identity fields override `-p` / `-i` embedded in `hostInput`.
   private var resolved: (device: RemoteDevice?, problem: String?) {
     let trimmedHost = hostInput.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -643,7 +620,6 @@ struct DeviceEditor: View {
           .padding(.leading, Self.labelWidth + 10)
       }
 
-      // Connection check trigger and status output.
       VStack(alignment: .leading, spacing: 8) {
         HStack(spacing: 8) {
           Button(isBusy ? "Checking…" : "Check Connection") { startCheck() }
@@ -674,8 +650,7 @@ struct DeviceEditor: View {
           .keyboardShortcut(.cancelAction)
         }
         Button(saveTitle) {
-          // Save `resolved.device` directly without re-unpacking `hostInput`, so explicit Port
-          // or Identity file edits always keep precedence over `-p`/`-i` in a typed ssh command.
+          // Don't re-unpack `hostInput`, so explicit Port/Identity edits keep precedence over `-p`/`-i`.
           guard let device = resolved.device else { return }
           cancelInFlightCheck()
           onSave(device)
@@ -690,7 +665,7 @@ struct DeviceEditor: View {
     .autocorrectionDisabled()
     .onChange(of: hostInput) { old, new in
       if old != new {
-        // Unpack a pasted `ssh -p … -i … user@host` immediately without fighting character typing.
+        // Unpack pastes immediately without fighting character-by-character typing.
         if !isUnpacking, new.count - old.count > 2 {
           unpackHostInputIfNeeded()
         }
@@ -915,8 +890,7 @@ struct DeviceEditor: View {
     return "Agents found: \(names.joined(separator: ", "))"
   }
 
-  /// Moves `-p` and `-i` out of a pasted `ssh …` command into the dedicated fields without
-  /// overwriting a Port or Identity file the user already entered.
+  /// Extracts `-p` and `-i` from `hostInput` without overwriting filled Port or Identity fields.
   private func unpackHostInputIfNeeded() {
     let trimmed = hostInput.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let parsed = RemoteDevice.parse(trimmed) else { return }
@@ -934,8 +908,7 @@ struct DeviceEditor: View {
     addressChanged()
   }
 
-  /// Editing any connection field invalidates previous check state and any in-flight check,
-  /// unless the resolved endpoint still matches what was just checked.
+  /// Invalidates check state unless the resolved endpoint still matches `checkedEndpoint`.
   private func addressChanged() {
     guard !isUnpacking else { return }
     if let candidate = resolved.device, let checkedEndpoint,
@@ -1032,8 +1005,7 @@ struct DeviceEditor: View {
     checkedEndpoint = RemoteDeviceEndpoint(candidate)
     installGuideExpanded = nil
     checkState = .succeeded(check)
-    // Persist the check result on the saved device right away when its saved address matches
-    // what was just checked; unsaved address edits wait for Save.
+    // Persist check metadata immediately only if the saved endpoint matches; edits wait for Save.
     if let index = model.config.devices.firstIndex(where: { $0.id == candidate.id }),
       RemoteDeviceEndpoint(model.config.devices[index]).sameTarget(as: RemoteDeviceEndpoint(candidate))
     {
@@ -1061,7 +1033,6 @@ struct DeviceEditor: View {
   }
 }
 
-/// Compact monospaced command row with a one-click copy button.
 private struct CommandCopyChip: View {
   let command: String
   @State private var copied = false

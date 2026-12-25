@@ -20,8 +20,7 @@ final class IslandPanel: NSPanel {
   private var lastFrameTime: CFTimeInterval = 0
   private(set) var isApplyingFrame = false
 
-  // Asymmetric springs: opening blooms smoothly out of the bezel with a gentle cushion;
-  // collapsing tucks vertically first and glides horizontally back in without snapping.
+  // Asymmetric springs: opening blooms with cushion; closing tucks vertically first.
   private let horizontalOpen = Spring(duration: 0.46, bounce: 0.10)
   private let verticalOpen = Spring(duration: 0.54, bounce: 0.08)
   private let horizontalClose = Spring(duration: 0.46, bounce: 0.02)
@@ -68,8 +67,7 @@ final class IslandPanel: NSPanel {
     acceptsFocus = visible && expanded
     ignoresMouseEvents = !visible
     desiredShadow = visible && (!layout.hasNotch || expanded || peeking)
-    // Show shadow immediately when opening, but hold it until settle() on animated collapse
-    // so it never pops off on frame 0 while the panel is still shrinking.
+    // Enable shadow immediately on open; defer disabling until settle() so collapse doesn't pop.
     if desiredShadow && !hasShadow { hasShadow = true }
 
     let frame = layout.frame
@@ -130,8 +128,7 @@ final class IslandPanel: NSPanel {
     // never swaps to the stiffer closing spring mid-overshoot.
     expandingWidth = target.width >= size.width
     expandingHeight = target.height >= size.height
-    // A click, hover exit, or newer activity can reverse a spring in flight. Keep its
-    // current size and velocity; only the destination changes.
+    // Reversing mid-flight keeps current size and velocity; only `destination` changes.
     if link == nil {
       lastFrameTime = 0
       let clock = displayLink(target: self, selector: #selector(tick(_:)))
@@ -140,7 +137,6 @@ final class IslandPanel: NSPanel {
     }
   }
 
-  /// Re-pin immediately if macOS shifted the window outside our own frame updates.
   func reanchorIfDrifted() {
     guard isVisible, !isApplyingFrame, link == nil, !destination.isEmpty else { return }
     if !IslandPanelAction.framesMatch(frame, destination) {

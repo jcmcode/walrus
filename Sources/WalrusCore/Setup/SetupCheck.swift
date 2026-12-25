@@ -1,19 +1,18 @@
 import Foundation
 
-/// What Walrus needs on this Mac that the app bundle doesn't carry: a coding agent, Node.js
-/// for the Claude and Codex adapters, git and tmux. The one-line installer puts these in
-/// place, but a disk image install skips it, so the app checks for itself and says what is
-/// missing instead of failing later with "node was not found on PATH".
+/// What Walrus needs that the app bundle doesn't carry: a coding agent, Node.js for the Claude and
+/// Codex adapters, git and tmux. A disk image install skips the one-line installer, so the app
+/// checks for itself instead of failing later with "node was not found on PATH".
 public struct SetupReport: Equatable, Sendable {
   public enum Tool: String, Sendable, CaseIterable {
     case agent, node, git, tmux, gh
   }
 
   public enum State: Equatable, Sendable {
-    /// Found. The detail is a version or the agents' names, when there is one to show.
+    /// The detail is a version or the agents' names, when there is one to show.
     case ready(String?)
     case missing
-    /// Found, but too old to use; the associated value is the version found.
+    /// The version found is too old.
     case outdated(String)
   }
 
@@ -47,7 +46,7 @@ public struct SetupReport: Equatable, Sendable {
       }
     }
 
-    /// One line under the title: what was found, or what its absence costs.
+    /// What was found, or what its absence costs.
     public var detail: String {
       switch (tool, state) {
       case (_, .ready(let detail)): detail ?? "Installed"
@@ -62,7 +61,7 @@ public struct SetupReport: Equatable, Sendable {
       }
     }
 
-    /// A command that fixes it from Terminal, for people who would rather not run the installer.
+    /// For people who would rather not run the installer.
     public var fixCommand: String? {
       guard !isReady else { return nil }
       switch tool {
@@ -79,17 +78,14 @@ public struct SetupReport: Equatable, Sendable {
 
   public var items: [Item]
 
-  /// Not ready, optional ones included.
   public var problems: [Item] { items.filter { !$0.isReady } }
 
-  /// Worth interrupting for: something required or recommended isn't ready.
   public var needsAttention: [Item] { problems.filter { $0.need != .optional } }
 
-  /// Chats can't start at all.
   public var isBlocked: Bool { items.contains { $0.need == .required && !$0.isReady } }
 
-  /// "Walrus needs a coding agent, Node.js 22+ and git", or nil when nothing needs attention.
-  /// While something required is missing it names only that: tmux can wait.
+  /// "Walrus needs a coding agent, Node.js 22+ and git", or nil when nothing needs attention. While
+  /// something required is missing it names only that.
   public var headline: String? {
     let attention = needsAttention
     let required = attention.filter { $0.need == .required }
@@ -104,13 +100,13 @@ public struct SetupReport: Equatable, Sendable {
 }
 
 public enum SetupCheck {
-  /// What the check reads from the machine, injectable so tests can describe any Mac.
+  /// Injectable so tests can describe any Mac.
   public struct Probe: Sendable {
     /// Resolve a program on the login PATH.
     public var which: @Sendable (String) -> String?
     /// Whether Apple's Command Line Tools (or Xcode) are installed.
     public var hasDeveloperTools: @Sendable () -> Bool
-    /// `node --version` output, nil when node isn't there or doesn't run.
+    /// Nil when node isn't there or doesn't run.
     public var nodeVersion: @Sendable () -> String?
 
     public init(
@@ -131,8 +127,8 @@ public enum SetupCheck {
       nodeVersion: { try? AdapterInstaller.nodeVersion(path: nil).raw })
   }
 
-  /// Runs programs; call off the main thread. `installedAgents` are the enabled agents
-  /// found on this Mac (`WalrusConfig.availableAgents`).
+  /// Runs programs; call off the main thread. `installedAgents` are the enabled ones found
+  /// (`WalrusConfig.availableAgents`).
   public static func run(installedAgents: [AgentSpec], probe: Probe = .live) -> SetupReport {
     let names = installedAgents.map(\.name)
     // With no agent yet, the likely first one needs an npm adapter.
@@ -149,12 +145,12 @@ public enum SetupCheck {
   private static func nodeState(_ probe: Probe) -> SetupReport.State {
     guard let raw = probe.nodeVersion(), let major = AdapterInstaller.parseNodeMajor(raw) else { return .missing }
     guard major >= AdapterInstaller.minimumNodeMajor else { return .outdated(raw) }
-    // The adapters are installed with npm, so Node alone isn't enough.
+    // The adapters are installed with npm.
     return probe.which("npm") != nil ? .ready(raw) : .missing
   }
 
-  /// `/usr/bin/git` is always there, but on a Mac without the Command Line Tools it is a
-  /// stub that only puts up Apple's install dialog, so its presence says nothing.
+  /// Without the Command Line Tools `/usr/bin/git` is a stub that only puts up Apple's install
+  /// dialog, so its presence says nothing.
   private static func gitReady(_ probe: Probe) -> Bool {
     guard let path = probe.which("git") else { return false }
     return path != "/usr/bin/git" || probe.hasDeveloperTools()

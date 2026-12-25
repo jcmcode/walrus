@@ -1,17 +1,16 @@
 import Foundation
 
-/// A machine Walrus reaches with the system `ssh`. Only what is needed to connect is kept:
-/// keys, passphrases and jump hosts stay in the user's own SSH setup (`~/.ssh/config`, the
-/// SSH agent), and no secret is ever stored here.
+/// A machine Walrus reaches with the system `ssh`. No secret is ever stored: keys, passphrases and
+/// jump hosts stay in the user's own SSH setup.
 public struct RemoteDevice: Codable, Hashable, Identifiable, Sendable {
   public var id: UUID
   public var name: String
   /// `user@host`, a bare host, or an alias from `~/.ssh/config`.
   public var destination: String
   public var port: Int?
-  /// A private key file on this Mac; `~` is allowed. Nil leaves the choice to SSH.
+  /// On this Mac; `~` is allowed. Nil leaves the choice to SSH.
   public var identityFile: String?
-  /// Agent ids whose CLI the last successful check found there. Nil before the first check.
+  /// Whose CLI the last successful check found there. Nil before the first check.
   public var agents: [String]?
   public var lastChecked: Date?
 
@@ -25,8 +24,8 @@ public struct RemoteDevice: Codable, Hashable, Identifiable, Sendable {
     self.identityFile = identityFile
   }
 
-  /// Everything that decides where `ssh` connects must be readable, or a damaged port would
-  /// quietly become the default one. The rest is dropped alone when mistyped.
+  /// Everything that decides where `ssh` connects must be readable, or a damaged port would quietly
+  /// become the default. The rest is dropped alone when mistyped.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     id = try c.decode(UUID.self, forKey: .id)
@@ -38,7 +37,6 @@ public struct RemoteDevice: Codable, Hashable, Identifiable, Sendable {
     lastChecked = (try? c.decodeIfPresent(Date.self, forKey: .lastChecked)) ?? nil
   }
 
-  /// The same place to SSH, though it was added twice.
   public func isSameMachine(as other: RemoteDevice) -> Bool {
     id == other.id
       || (destination.lowercased() == other.destination.lowercased() && (port ?? 22) == (other.port ?? 22))
@@ -49,8 +47,8 @@ public struct RemoteDevice: Codable, Hashable, Identifiable, Sendable {
     return n.isEmpty ? destination : n
   }
 
-  /// Why this can't be connected to as written, or nil. The destination is handed to `ssh`
-  /// as an argument, so one that reads as an option (`-oProxyCommand=…`) is refused.
+  /// Why this can't be connected to as written. The destination is an `ssh` argument, so one that
+  /// reads as an option (`-oProxyCommand=…`) is refused.
   public var problem: String? {
     if destination.isEmpty { return "Enter a host, like user@host or an alias from ~/.ssh/config." }
     let bad = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
@@ -68,9 +66,9 @@ public struct RemoteDevice: Codable, Hashable, Identifiable, Sendable {
     return nil
   }
 
-  /// Reads what people paste: `user@host`, an alias, or a whole `ssh -p 2222 -i key user@host`
-  /// command as cloud consoles show it. Nil when there is no host, or when it has an option
-  /// Walrus wouldn't carry over: dropping one silently would connect differently.
+  /// Reads `user@host`, an alias, or a whole `ssh -p 2222 -i key user@host` command. Nil without a
+  /// host, or with an option Walrus wouldn't carry over: dropping one silently would connect
+  /// differently.
   public static func parse(_ text: String) -> RemoteDevice? {
     var words = CommandLine.split(text.trimmingCharacters(in: .whitespacesAndNewlines))
     if words.first == "$" { words.removeFirst() }  // copied with its prompt
@@ -120,10 +118,10 @@ public struct RemoteDevice: Codable, Hashable, Identifiable, Sendable {
   }
 }
 
-/// Where a remote project really is. `Project.path` is then its `RemoteAnchor`, not this.
+/// `Project.path` is then its `RemoteAnchor`, not this.
 public struct RemoteLocation: Codable, Hashable, Sendable {
   public var deviceID: UUID
-  /// Absolute folder on the device.
+  /// Absolute, on the device.
   public var path: String
 
   public init(deviceID: UUID, path: String) {
@@ -132,8 +130,8 @@ public struct RemoteLocation: Codable, Hashable, Sendable {
   }
 }
 
-/// A local project's repository on a device. Threads of the project that run there have this
-/// copy's `RemoteAnchor` as their folder; Git carries commits between the two (`RemoteGit`).
+/// A local project's repository on a device. Threads that run there have this copy's `RemoteAnchor`
+/// as their folder; Git carries commits between the two (`RemoteGit`).
 public struct RemoteCopy: Codable, Hashable, Identifiable, Sendable {
   public var id: UUID
   public var location: RemoteLocation
@@ -146,12 +144,10 @@ public struct RemoteCopy: Codable, Hashable, Identifiable, Sendable {
 
 /// The empty folder on this Mac that stands in for a remote project's folder.
 ///
-/// Much of Walrus takes `Project.path` or `ThreadInfo.cwd` as a folder here: Git, file search,
-/// editors, terminals, worktree cleanup. A remote path in those fields could name an unrelated
-/// checkout on this Mac, to be read, changed or sent to the server. An anchor always exists and
-/// holds nothing, so code that doesn't know about devices finds an empty folder. An anchor
-/// is also recognised by its path alone, so a thread whose device is unknown refuses to start
-/// instead of running here.
+/// Much of Walrus takes `Project.path` or `ThreadInfo.cwd` as a local folder, where a remote path
+/// could name an unrelated checkout, to be read, changed or sent to the server. An anchor always
+/// exists and holds nothing. It is recognised by its path alone, so a thread whose device is
+/// unknown refuses to start instead of running here.
 public enum RemoteAnchor {
   static let directoryName = "walrus-remote-projects"
 
@@ -160,32 +156,31 @@ public enum RemoteAnchor {
   }
 
   public static func isAnchor(_ path: String) -> Bool {
-    // Text only: views ask this of every local project and thread as they draw, and a file URL
-    // made from a path looks at the disk, which may be a stalled network volume.
+    // Text only: views ask this as they draw, and a file URL made from a path looks at the disk,
+    // which may be a stalled network volume.
     let parts = path.split(separator: "/").suffix(2)
     return parts.count == 2 && parts.first! == directoryName && UUID(uuidString: String(parts.last!)) != nil
   }
 
-  /// The project or copy an anchor stands for.
   static func id(of path: String) -> UUID? {
     isAnchor(path) ? UUID(uuidString: (path as NSString).lastPathComponent) : nil
   }
 
-  /// A copy's anchor, created if needed.
+  /// Created if needed.
   public static func prepare(_ copy: RemoteCopy, in supportDir: URL = Paths.supportDir) throws -> String {
     let path = path(for: copy.id, in: supportDir)
     try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
     return path
   }
 
-  /// The anchor made for this very project, which Walrus may write beside and remove. A
-  /// project the user added could happen to have a path that looks like one.
+  /// This very project's anchor, which Walrus may write beside and remove. A project the user added
+  /// could have a path that looks like one.
   private static func owns(_ project: Project) -> Bool {
     isAnchor(project.path) && (project.path as NSString).lastPathComponent == project.id.uuidString
   }
 
-  /// Creates the anchor, and beside it a note of what it stands for. A build from before
-  /// devices drops `Project.remote` when it saves the index; `recover` reads it back.
+  /// Creates the anchor and beside it a note of what it stands for: a build from before devices
+  /// drops `Project.remote` when it saves the index, and `recover` reads it back.
   public static func prepare(_ project: Project) throws {
     guard let remote = project.remote, owns(project) else { return }
     try FileManager.default.createDirectory(atPath: project.path, withIntermediateDirectories: true)
@@ -194,7 +189,7 @@ public enum RemoteAnchor {
     try JSONEncoder().encode(remote).write(to: note, options: .atomic)
   }
 
-  /// `project` with the location an older build dropped, if its note is still there.
+  /// Restores the location an older build dropped, if its note is still there.
   public static func recover(_ project: Project) -> Project {
     guard project.remote == nil, owns(project),
       let data = try? Data(contentsOf: URL(fileURLWithPath: project.path + ".json")),
@@ -205,7 +200,7 @@ public enum RemoteAnchor {
     return project
   }
 
-  /// Forget a removed project's anchor. `rmdir`, so a folder something was saved in stays.
+  /// `rmdir`, so a folder something was saved in stays.
   public static func remove(_ project: Project) {
     guard owns(project) else { return }
     rmdir(project.path)
@@ -214,11 +209,11 @@ public enum RemoteAnchor {
 }
 
 extension Project {
-  /// Whether the project's files are on another machine. True as well for one whose
-  /// location was lost: its folder here is still only an anchor.
+  /// The files are on another machine. Also true when the location was lost: the folder here is
+  /// still only an anchor.
   public var isRemote: Bool { remote != nil || RemoteAnchor.isAnchor(path) }
 
-  /// A project for `folder` (absolute) on `device`.
+  /// `folder` is absolute.
   public static func remote(on device: RemoteDevice, folder: String, in supportDir: URL = Paths.supportDir) -> Project {
     let id = UUID()
     let name = (folder as NSString).lastPathComponent
@@ -238,7 +233,7 @@ extension Project {
   /// An empty list is saved as none.
   public mutating func setCopies(_ list: [RemoteCopy]) { copies = list.isEmpty ? nil : list }
 
-  /// Where the thread working in `anchor` really is: the project itself, or a copy of it.
+  /// The project itself, or a copy of it.
   public func location(ofAnchor anchor: String) -> RemoteLocation? {
     if anchor == path { return remote }
     guard let id = RemoteAnchor.id(of: anchor) else { return nil }
@@ -246,23 +241,22 @@ extension Project {
   }
 }
 
-/// Where a session's agent runs.
 public enum SessionRoute: Hashable, Sendable {
   case local
   case remote(RemoteDevice, path: String)
-  /// A remote thread that can't be placed: it must not start anywhere, least of all here.
+  /// It can't be placed, so it must not start anywhere, least of all here.
   case unavailable(String)
 
-  /// Whether an agent connected for this route is still the right one: a device renamed or
-  /// checked again is the same place.
+  /// An agent connected for this route is still the right one: a device renamed or checked again is
+  /// the same place.
   package func sameEndpoint(as other: SessionRoute) -> Bool {
     guard case .remote(let a, let from) = self, case .remote(let b, let to) = other else { return self == other }
     return from == to && a.destination == b.destination && a.port == b.port
       && (a.identityFile ?? "") == (b.identityFile ?? "")
   }
 
-  /// Only a remote project's hidden helpers, which run in Walrus's own folder, are local. Any
-  /// other thread of one belongs in its anchor, and is refused when it isn't there.
+  /// Only a remote project's hidden helpers, which run in Walrus's own folder, are local. Any other
+  /// thread belongs in its anchor, and is refused when it isn't there.
   public static func resolve(_ thread: ThreadInfo, project: Project?, config: WalrusConfig) -> SessionRoute {
     guard RemoteAnchor.isAnchor(thread.cwd) else {
       return project?.isRemote == true && !thread.isHidden
@@ -279,7 +273,7 @@ public enum SessionRoute: Hashable, Sendable {
       return .unavailable("This chat’s device was removed, so it can only be read. To start new chats there, add the device in Settings › Devices and \(again).")
     }
     if let problem = device.problem { return .unavailable("Check \(device.displayName) in Settings › Devices. \(problem)") }
-    // Its folder was lost with an older build's save. The copy itself is someone else's checkout.
+    // Its folder was lost in an older build's save. The copy itself is someone else's checkout.
     if thread.branch != nil, thread.remotePath == nil {
       return .unavailable("Walrus no longer knows this chat’s folder on \(device.displayName). Its branch “\(thread.branch!)” is still there.")
     }

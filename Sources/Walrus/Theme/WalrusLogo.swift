@@ -1,8 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The Walrus vector mark from `Resources/walrus.svg` (transparent glyph without the app-icon
-/// squircle), rendered as a template `NSImage` for the macOS menu bar.
+/// Vector mark from `Resources/walrus.svg` (1024-unit space, without the app-icon squircle).
 enum WalrusLogo {
   private static let leftEar = SVGPath.parse(
     "M 382 344 C 330 324, 330 264, 376 260 C 398 258, 410 274, 412 290"
@@ -23,18 +22,13 @@ enum WalrusLogo {
     "M 512 456 C 444 456, 404 492, 404 540 C 404 582, 440 598, 476 584 C 492 578, 503 566, 512 558 C 521 566, 532 578, 548 584 C 584 598, 620 582, 620 540 C 620 492, 580 456, 512 456 Z"
   ).cgPath
 
-  /// How the glyph is drawn: the app icon's line art, or a filled silhouette with the eyes and
-  /// muzzle cut out.
   enum GlyphStyle: Sendable { case outline, solid }
 
-  /// Render the Walrus glyph as a vector-backed template `NSImage`, crisp at any display scale
-  /// and right in light and dark menu bars.
   static func templateImage(size: NSSize, style: GlyphStyle) -> NSImage {
     let image = NSImage(size: size, flipped: true) { rect in
       guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
 
-      // Optical weight tuning: the 1024px app icon uses a 24px stroke, which becomes hairline
-      // at 18pt. Boost slightly at menu bar sizes so the silhouette matches macOS status icons.
+      // Boost stroke weight at menu-bar sizes (<= 32pt) so the 24-unit stroke doesn't go hairline.
       let smallFactor = min(1, max(0, (32 - rect.height) / 14))
       let strokeWidth: CGFloat = 24 + 13 * smallFactor
       // The solid glyph's eyes are holes, which read smaller than dots of the same size.
@@ -64,10 +58,8 @@ enum WalrusLogo {
     return image
   }
 
-  /// Draw the glyph in `Resources/walrus.svg`'s 1024-unit space (the caller sets the transform)
-  /// inside its own transparency layer. Overlapping parts are separated with `.clear` fills
-  /// (head over ears, tusks over neck, muzzle over tusks), so whatever is behind the layer, a
-  /// menu bar or an icon's background, shows through the glyph's interior and cut-outs.
+  /// Draws in 1024-unit SVG space (caller sets transform) inside a transparency layer so `.clear`
+  /// fills knock out overlapping parts without erasing the background behind the layer.
   static func drawGlyph(
     in ctx: CGContext, style: GlyphStyle, ink: CGColor, strokeWidth: CGFloat, eyeRadius: CGFloat
   ) {
@@ -103,7 +95,6 @@ enum WalrusLogo {
       }
     }
 
-    // Ears behind the head.
     stroke(leftEar)
     stroke(rightEar)
     switch style {
@@ -117,7 +108,6 @@ enum WalrusLogo {
       fillAndStroke(head)
       fillAndStroke(leftTusk)
       fillAndStroke(rightTusk)
-      // The muzzle is a line cut through the silhouette; the eyes are holes.
       ctx.setBlendMode(.clear)
       ctx.addPath(muzzle)
       ctx.strokePath()

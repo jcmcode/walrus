@@ -1,38 +1,33 @@
 import Foundation
 
-/// Names for the per-project status agent, in one place so renaming it is a one-line change.
+/// In one place so renaming the status agent is a one-line change.
 public enum StatusFeature {
   public static let name = "Status"
-  /// SF Symbol for the top-bar button, palette item and settings tab.
   public static let symbol = "checklist"
   /// Fence tag the agent ends its reply with.
   public static let fence = "walrus-status"
 }
 
-/// How a Status run goes: how often, which agent/model/effort, how much it reads and how long
-/// it may take. `WalrusConfig.status.defaults` holds the default; a project may override it
-/// (`ProjectStatus.settings`). On/off lives outside (`StatusConfig.enabled`,
-/// `ProjectStatus.enabled`) so turning a project off doesn't need a copy of every setting.
+/// How a Status run goes. `WalrusConfig.status.defaults` holds the default; a project may override
+/// it (`ProjectStatus.settings`). On/off lives outside, so turning a project off doesn't need a
+/// copy of every setting.
 public struct StatusSettings: Codable, Hashable, Sendable {
   /// Minutes between automatic runs; nil = manual only.
   public var intervalMinutes: Int?
-  /// Skip an automatic run when no thread has had activity since the last one. Saves tokens.
+  /// Skip an automatic run without thread activity since the last one. Saves tokens.
   public var onlyWhenActive: Bool
   public var agent: String
   public var model: String?
   public var effort: String?
-  /// Most threads one run reviews (`StatusDigest.Limits.maxThreads`). Threads waiting on a
-  /// permission are picked first, then the most recent.
+  /// Threads waiting on a permission are picked first, then the most recent.
   public var maxThreads: Int
-  /// How long a run may take before it is cancelled and reported as failed.
   public var timeoutMinutes: Int
 
   public static let defaultMaxThreads = 40
   public static let defaultTimeoutMinutes = 8
 
-  /// Cheap and fast by default: the agent only reads a prepared digest and writes a short list.
-  /// Sonnet, not Haiku: Claude Code runs Haiku as Sonnet in plan mode, which Status needs
-  /// (`StatusAgentCheck.readOnlySubstitutes`), so "Haiku" would only be a label.
+  /// Cheap and fast by default. Sonnet, not Haiku: Claude Code runs Haiku as Sonnet in plan mode,
+  /// which Status needs (`StatusAgentCheck.readOnlySubstitutes`), so "Haiku" would only be a label.
   public init(
     intervalMinutes: Int? = nil, onlyWhenActive: Bool = true,
     agent: String = "claude", model: String? = "sonnet", effort: String? = "low",
@@ -47,7 +42,6 @@ public struct StatusSettings: Codable, Hashable, Sendable {
     self.timeoutMinutes = timeoutMinutes
   }
 
-  /// Agent, model and effort back to the defaults, everything else kept ("Reset Agent to Default").
   public func resettingAgent() -> StatusSettings {
     var s = self
     let d = StatusSettings()
@@ -59,17 +53,17 @@ public struct StatusSettings: Codable, Hashable, Sendable {
     case intervalMinutes, onlyWhenActive, agent, model, effort, maxThreads, timeoutMinutes
   }
 
-  /// A mistyped field keeps its default so the rest of the config or project still loads.
-  /// Numeric limits are clamped so hand edits just outside the range keep their intent.
+  /// A mistyped field keeps its default so the rest still loads. Numeric limits are clamped, so
+  /// hand edits just outside the range keep their intent.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     let d = StatusSettings()
-    // A zero or negative interval would mean "run constantly": treat it as manual.
+    // Zero or negative would mean "run constantly": treat it as manual.
     intervalMinutes = (try? c.decodeIfPresent(Int.self, forKey: .intervalMinutes)).flatMap { $0 > 0 ? $0 : nil }
     onlyWhenActive = (try? c.decodeIfPresent(Bool.self, forKey: .onlyWhenActive)) ?? d.onlyWhenActive
     let agent = (try? c.decodeIfPresent(String.self, forKey: .agent))?.trimmingCharacters(in: .whitespaces)
     self.agent = agent.flatMap { $0.isEmpty ? nil : $0 } ?? d.agent
-    // The cheap default model is a Claude alias: another agent with no saved model uses its own.
+    // The default model is a Claude alias: another agent uses its own.
     let fallbackModel = self.agent == d.agent ? d.model : nil
     model = StatusAgentCheck.effectiveModel(Self.optionalString(c, .model, default: fallbackModel), agent: self.agent)
     effort = Self.optionalString(c, .effort, default: d.effort)
@@ -77,7 +71,7 @@ public struct StatusSettings: Codable, Hashable, Sendable {
     timeoutMinutes = Self.bounded(c, .timeoutMinutes, Self.timeoutRange) ?? d.timeoutMinutes
   }
 
-  /// Valid limits include hand-edited values between the UI presets.
+  /// Allows hand-edited values between the UI presets.
   public static let maxThreadsRange = 1...200
   public static let timeoutRange = 1...120
 
@@ -85,8 +79,7 @@ public struct StatusSettings: Codable, Hashable, Sendable {
     (try? c.decodeIfPresent(Int.self, forKey: key)).map { min(range.upperBound, max(range.lowerBound, $0)) }
   }
 
-  /// An absent key keeps the cheap default; an explicit `null` means "the agent's own default"
-  /// (what the encoder writes for nil, so a saved choice round-trips).
+  /// An absent key keeps the cheap default; an explicit `null` means the agent's own default.
   private static func optionalString(
     _ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys, default d: String?
   ) -> String? {
@@ -95,8 +88,8 @@ public struct StatusSettings: Codable, Hashable, Sendable {
     return (try? c.decode(String.self, forKey: key)) ?? d
   }
 
-  /// Nil-valued optionals are written as explicit `null`, so "agent default" survives a
-  /// round trip instead of turning back into the sonnet/low default on the next load.
+  /// Nil is written as explicit `null`, so "agent default" doesn't turn back into sonnet/low on the
+  /// next load.
   public func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: CodingKeys.self)
     try c.encodeIfPresent(intervalMinutes, forKey: .intervalMinutes)
@@ -108,7 +101,7 @@ public struct StatusSettings: Codable, Hashable, Sendable {
     try c.encode(timeoutMinutes, forKey: .timeoutMinutes)
   }
 
-  /// Interval choices offered in the UI (minutes; nil = manual).
+  /// Minutes; nil = manual.
   public static let intervalChoices: [Int?] = [nil, 15, 30, 60, 120, 240]
   public static let maxThreadsChoices = [10, 20, 40]
   public static let timeoutChoices = [2, 5, 8, 15]
@@ -121,24 +114,21 @@ public struct StatusSettings: Codable, Hashable, Sendable {
 
   public var timeout: TimeInterval { TimeInterval(timeoutMinutes) * 60 }
 
-  /// "Claude · sonnet · low", for the reset button, from the real defaults.
+  /// "Claude · sonnet · low".
   public static var defaultAgentLabel: String {
     let d = StatusSettings()
     return (["Claude", d.model, d.effort] as [String?]).compactMap { $0 }.joined(separator: " · ")
   }
 }
 
-/// `WalrusConfig.status`: the master switch, the top-bar options, and the default run settings.
-/// Stored flat (one JSON object) so a config written while the defaults were the whole value
-/// (with `enabled` meaning "on for every project") still reads the same.
+/// `WalrusConfig.status`. Stored flat, so a config from when the defaults were the whole value
+/// still reads the same.
 public struct StatusConfig: Codable, Hashable, Sendable {
   /// Master switch. Off: no top-bar button, palette item, schedule or runs; saved reports stay.
   public var enabled: Bool
-  /// The top-bar checklist button (⌘K and Settings still reach Status when it is hidden).
+  /// ⌘K and Settings still reach Status when it is hidden.
   public var showButton: Bool
-  /// The open-item count on that button.
   public var showBadge: Bool
-  /// What every project uses unless it has its own settings.
   public var defaults: StatusSettings
 
   public init(enabled: Bool = true, showButton: Bool = true, showBadge: Bool = true, defaults: StatusSettings = StatusSettings()) {
@@ -150,7 +140,7 @@ public struct StatusConfig: Codable, Hashable, Sendable {
 
   private enum CodingKeys: String, CodingKey { case enabled, showButton, showBadge }
 
-  /// Each field on its own: a wrong-typed one gets its default, the rest are kept.
+  /// A wrong-typed field gets its default, the rest are kept.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     let d = StatusConfig()
@@ -169,19 +159,17 @@ public struct StatusConfig: Codable, Hashable, Sendable {
   }
 }
 
-/// A project's status state: on/off, an optional settings override and the last result.
 public struct ProjectStatus: Codable, Hashable, Sendable {
-  /// False turns Status off for this project; nil (the default) means on.
+  /// Nil (the default) means on.
   public var enabled: Bool?
-  /// Replaces the global settings for this project when set.
   public var settings: StatusSettings?
   public var report: StatusReport?
-  /// When the last run started (finished or not), so a failing run isn't retried every tick.
+  /// When the last run started, so a failing run isn't retried every tick.
   public var lastRun: Date?
-  /// The newest thread activity the last successful run had seen.
+  /// The newest activity the last successful run had seen.
   public var coveredActivity: Date?
-  /// state.json's ISO-8601 dates lose fractions of a second. Keep the exact watermark
-  /// so a later reply within the same second can trigger another scheduled run.
+  /// state.json's ISO-8601 dates lose fractions of a second; the exact watermark lets a later reply
+  /// within the same second trigger a run.
   public var coveredActivityPrecise: Double?
   package var activityWatermark: Date? {
     get { coveredActivityPrecise.map(Date.init(timeIntervalSince1970:)) ?? coveredActivity }
@@ -190,7 +178,6 @@ public struct ProjectStatus: Codable, Hashable, Sendable {
       coveredActivityPrecise = newValue?.timeIntervalSince1970
     }
   }
-  /// Why the last run produced nothing (shown instead of a stale report's freshness).
   public var lastError: String?
 
   public init(
@@ -210,8 +197,8 @@ public struct ProjectStatus: Codable, Hashable, Sendable {
   /// Earlier builds kept a project's on/off inside its settings override.
   private struct LegacyEnabled: Decodable { var enabled: Bool? }
 
-  /// Never throws for a keyed object: each field that can't be read is dropped on its own, so a
-  /// status written by another build can't take the project (and `Store.load()`) down with it.
+  /// Each field that can't be read is dropped on its own, so a status from another build can't take
+  /// the project (and `Store.load()`) down with it.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     settings = try? c.decodeIfPresent(StatusSettings.self, forKey: .settings)
@@ -227,42 +214,35 @@ public struct ProjectStatus: Codable, Hashable, Sendable {
   }
 }
 
-/// When an automatic run is due, and how to say so.
 public enum StatusSchedule {
-  /// The interval has passed since the last run (or there never was one). Cheap: the scheduler
-  /// checks this before it looks at any thread's activity.
+  /// Cheap: checked before looking at any thread's activity.
   public static func intervalElapsed(_ settings: StatusSettings, lastRun: Date?, now: Date) -> Bool {
     guard let minutes = settings.intervalMinutes, minutes > 0 else { return false }
     guard let lastRun else { return true }
     return now.timeIntervalSince(lastRun) >= Double(minutes) * 60
   }
 
-  /// Whether to start a run. Callers check the master and project switches first.
-  /// - Parameters:
-  ///   - lastRun: when the previous run started (nil = never).
-  ///   - latestActivity: newest activity across the project's open threads (nil = no threads).
-  ///   - coveredActivity: the newest activity the last successful run saw.
+  /// Callers check the master and project switches first. `lastRun`: when the previous run started
+  /// (nil = never). `latestActivity`: nil = no open threads. `coveredActivity`: the newest the last
+  /// successful run saw.
   public static func isDue(
     _ settings: StatusSettings, lastRun: Date?, latestActivity: Date?, coveredActivity: Date?, now: Date
   ) -> Bool {
     guard intervalElapsed(settings, lastRun: lastRun, now: now),
-      let latestActivity  // no open threads: nothing to report on
+      let latestActivity  // nothing to report on
     else { return false }
     if settings.onlyWhenActive, let coveredActivity, latestActivity <= coveredActivity { return false }
     return true
   }
 
-  /// "Runs every 30 minutes while threads are changing." (no project context: Settings defaults).
+  /// Without project context, for the Settings defaults.
   public static func summary(_ settings: StatusSettings) -> String {
     cadence(settings) + "."
   }
 
-  /// The same with when the next run is expected, for one project.
-  /// - Parameters:
-  ///   - waitingForActivity: nothing changed since the last report, so an "only when active"
-  ///     schedule is holding off.
-  ///   - hasOpenThreads: every automatic run needs an open thread, even on a fixed schedule.
-  ///   - time: formats the next run's clock time (injected so tests don't depend on the locale).
+  /// With when the next run is expected, for one project. `waitingForActivity`: an "only when
+  /// active" schedule is holding off. `hasOpenThreads`: every automatic run needs one. `time` is
+  /// injected so tests don't depend on the locale.
   public static func summary(
     _ settings: StatusSettings, lastRun: Date?, waitingForActivity: Bool, hasOpenThreads: Bool = true, now: Date,
     time: (Date) -> String = { $0.formatted(date: .omitted, time: .shortened) }
@@ -290,27 +270,23 @@ public enum StatusSchedule {
   }
 }
 
-/// Whether an agent can run Status, for the inline warning in Settings. A run needs a plan or
-/// read-only mode (`ThreadSession.preferredReadOnlyModeID`); without one the session fails
-/// before sending anything (`failReadOnly`).
+/// Whether an agent can run Status. A run needs a plan or read-only mode; without one the session
+/// fails before sending anything (`failReadOnly`).
 public enum StatusAgentCheck {
-  /// Agents known to offer no read-only mode, for when they haven't advertised modes yet.
+  /// For when they haven't advertised modes yet.
   static let knownWithoutReadOnly: Set<String> = ["agy"]
 
-  /// Model aliases an agent runs as another model in its read-only mode. Claude Code upgrades the
-  /// `haiku` alias to Sonnet in plan mode (seen with claude-agent-acp 0.113), which Status can't
-  /// run outside, so offering it would mislabel cost. A pinned id ("claude-haiku-4-5-…") does
-  /// run as Haiku.
+  /// Aliases an agent runs as another model in its read-only mode. Claude Code upgrades `haiku` to
+  /// Sonnet in plan mode (seen with claude-agent-acp 0.113), so offering it would mislabel cost. A
+  /// pinned id ("claude-haiku-4-5-…") does run as Haiku.
   public static let readOnlySubstitutes: [String: [String: String]] = ["claude": ["haiku": "sonnet"]]
 
-  /// The model a read-only session really runs for this choice; saved Claude/Haiku settings
-  /// (the old default) load as Sonnet, which is what those runs used.
+  /// The model a read-only session really runs. Saved Claude/Haiku settings load as Sonnet.
   public static func effectiveModel(_ model: String?, agent: String) -> String? {
     guard let model else { return nil }
     return substitute(for: model, agent: agent) ?? model
   }
 
-  /// Whether a model can't be used as itself in the agent's read-only mode.
   public static func isSubstituted(_ model: String, agent: String) -> Bool {
     substitute(for: model, agent: agent) != nil
   }
@@ -319,9 +295,8 @@ public enum StatusAgentCheck {
     readOnlySubstitutes[agent]?[model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
   }
 
-  /// - Parameters:
-  ///   - fallback: the agent a run would actually use (`AppModel.statusAgentSpec`).
-  ///   - knownModes: modes an agent has advertised (nil when no session has reported them).
+  /// `fallback`: the agent a run would use (`AppModel.statusAgentSpec`). `knownModes`: nil when no
+  /// session has reported them.
   public static func warning(
     agent: String, agents: [AgentSpec], fallback: AgentSpec?, knownModes: (String) -> [SessionChoice]?
   ) -> String? {

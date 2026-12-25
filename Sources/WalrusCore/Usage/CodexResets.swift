@@ -1,8 +1,7 @@
 import Foundation
 
-/// Codex banked resets through `codex app-server`, the JSON-RPC (one object per line)
-/// server behind Codex's own clients. It handles the ChatGPT login itself, so Walrus
-/// never touches Codex credentials. Each read or consume is one short-lived server.
+/// Start one codex app-server per read or consume. It handles login without exposing credentials to
+/// Walrus and uses newline-delimited JSON-RPC.
 public struct CodexResetProvider: BankedResetProvider {
   public let agent = "codex"
   public var support: BankedResetSupport { .apply }
@@ -55,9 +54,8 @@ public struct CodexResetProvider: BankedResetProvider {
   }
 }
 
-/// Pure parsing of `codex app-server` replies. The types are GetAccountRateLimitsResponse,
-/// RateLimitResetCredit and ConsumeAccountRateLimitResetCreditResponse in the protocol
-/// that `codex app-server generate-ts --out <dir>` prints.
+/// Verify GetAccountRateLimitsResponse, RateLimitResetCredit and
+/// ConsumeAccountRateLimitResetCreditResponse with codex app-server generate-ts --out <dir>.
 public enum CodexResets {
   public static func parseRead(_ result: Any, now: Date) throws -> BankedResets {
     guard let obj = result as? [String: Any] else { throw BankedResetError.malformed("rate limits") }
@@ -84,8 +82,7 @@ public enum CodexResets {
       usage: parseUsage(obj["rateLimits"], now: now), updated: now)
   }
 
-  /// The `rateLimits` snapshot in the same reply: fresher than the rollout logs, which
-  /// only update when Codex runs a turn (so a spent reset shows right away).
+  /// Prefer this snapshot after spending because rollout logs refresh only on turns.
   static func parseUsage(_ value: Any?, now: Date) -> UsageSnapshot? {
     guard let rl = value as? [String: Any] else { return nil }
     var gauges: [UsageGauge] = []
@@ -121,8 +118,8 @@ public enum CodexResets {
   }
 }
 
-/// A child process spoken to with newline-delimited JSON-RPC: requests by id, server
-/// notifications ignored. Blocking, with one deadline per request.
+/// Match newline-delimited JSON-RPC by ID, ignoring notifications. Block with one deadline per
+/// request.
 package final class StdioRPC: @unchecked Sendable {
   private let process = Process()
   private let stdin = Pipe()
@@ -188,7 +185,6 @@ package final class StdioRPC: @unchecked Sendable {
     try? write(["method": method])
   }
 
-  /// Send a request and wait for its reply's `result`.
   package func request(_ method: String, _ params: Any, deadline: Date) throws -> Any {
     // Never send a request (a consume above all) whose reply we wouldn't wait for.
     guard deadline.timeIntervalSinceNow > 0 else { throw BankedResetError.timeout(stage: method) }

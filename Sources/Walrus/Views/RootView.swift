@@ -8,12 +8,6 @@ import WalrusCore
 ///   │ Sidebar │ detail (workspace ⟷ inspector | GitHub | empty)  │ Rail │
 ///   │         │ terminal panel (⌘J)                                 │      │
 ///   └ StatusBar ──────────────────────────────────────────────────────┘
-///
-/// The left column is where things are found. In Agents it lists chats. In Code view it has an
-/// icon strip of tools (`SideTool`: files, Source Control, chats) beside the one picked, and the
-/// detail is the editor with a chat on its right. A window too small for them all shows the
-/// column as its icon strip and opens it over the code (`LeftColumnGeometry`); a maximized editor
-/// (`MarkdownDock.maximized`) has everything between the two bars.
 struct RootView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openWindow) private var openWindow
@@ -36,9 +30,7 @@ struct RootView: View {
     @Bindable var model = model
     let glass = Theme.isGlass
     let reduceTransparency = systemReduceTransparency || preview == .reducedTransparency
-    // Glass: the sidebar floats as an inset glass card that also runs under the top bar's
-    // leading segment (traffic lights + sidebar buttons), like macOS 26 apps. Hairlines that
-    // would cut across the card start after it.
+    // Glass: inset floating sidebar card extends under the top bar's leading segment; hairlines start after it.
     let maximized = model.editorMaximized
     let column = LeftColumnGeometry.place(wanted: model.sidebarVisible, fits: model.columnFits, maximized: maximized)
     let docked = column == .docked
@@ -100,10 +92,9 @@ struct RootView: View {
     .background { ChromeGitWatch(git: git) }
     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { model.windowWidth = $0 }
     .onChange(of: sidebarWidth, initial: true) { _, width in model.columnWidth = width }
-    // Back beside the content, it isn't also over it.
+    // Close peek overlay once the column docks.
     .onChange(of: docked) { _, docked in if docked, model.peek == .column { model.peek = nil } }
-    // The chat list consumes these requests once mounted, even from another tool, the strip or a
-    // maximized editor.
+    // Reveal the chat list so it mounts and consumes these requests.
     .onChange(of: model.sidebarFilterRequested || model.threadRenameRequest != nil, initial: true) { _, requested in
       guard requested else { return }
       model.showChats()
@@ -122,21 +113,18 @@ struct RootView: View {
         }
       }
     }
-    // Once per launch, when the first check of this Mac comes back: a Mac that can't run
-    // a chat yet gets the setup checklist, and the subagent flow waits for a later launch
-    // (it configures agents, and there are none).
+    // Once per launch after the first setup check: show setup if blocked, else subagent setup (which needs agents).
     .onChange(of: model.setupReport == nil, initial: true) { _, pending in
       guard !pending, !firstRunSheetOffered, Snapshots.requested == nil else { return }
       firstRunSheetOffered = true
-      // Someone who works on their servers needs no agent on this Mac.
+      // Remote-only users don't need local agents.
       if model.setupReport?.isBlocked == true, !model.worksOnlyOnDevices {
         model.showSetup = true
       } else if !model.config.subagentsSetupComplete {
         model.showSubagentSetup = true
       }
     }
-    // "Remove Worktree…" is confirmed in `ProjectDialogs`, not the sidebar: the request also
-    // comes from a subagent's menu and the palette, and the sidebar may be hidden.
+    // Confirmed at window root because requests also come from subagent menus/palette when the sidebar is hidden.
     .sheet(item: $model.newThreadProject) { project in
       NewThreadSheet(project: project)
     }
@@ -215,10 +203,9 @@ struct RootView: View {
 // The children below are the only parts of the window that read the selection or the
 // workspace layout, so switching threads doesn't re-evaluate RootView's whole body.
 
-/// The workspace with its inspector, the unified new chat, or the empty state.
 private struct WorkspaceDetail: View {
   @Environment(AppModel.self) private var model
-  /// The width the user dragged the inspector to, 0 until they have.
+  /// User-dragged inspector width; 0 means default.
   @AppStorage("inspectorWidth") private var inspectorWidth: Double = 0
   /// Held here until the drag ends, so the defaults aren't written on every frame.
   @State private var liveInspectorWidth: CGFloat?
@@ -262,9 +249,7 @@ private struct WorkspaceDetail: View {
     } else if let project = model.project(model.newChatProject)
       ?? (model.config.unifiedByDefault ? model.newThreadTarget : nil)
     {
-      // When new sessions are unified chats, a project with nothing open is a new chat.
-      // Keeping explicit `newChatProject` in this same branch avoids remounting NewChatView
-      // (and losing its picks) when ⌘N is pressed on an already-empty workspace.
+      // Keep explicit `newChatProject` in this branch so ⌘N on an empty workspace doesn't remount NewChatView.
       MarkdownDockHost(root: nil) { NewChatView(project: project).id(project.id) }
     } else {
       MarkdownDockHost(root: nil) { EmptyStateView() }
@@ -272,8 +257,7 @@ private struct WorkspaceDetail: View {
   }
 }
 
-/// The left column over the content, for a window too small to have it beside (and over a
-/// maximized editor). A click outside it, Esc or picking something puts it away.
+/// Overlay presentation of the left column when too narrow to dock or over a maximized editor.
 private struct SidePeek<Content: View>: View {
   @Environment(AppModel.self) private var model
   let width: CGFloat
@@ -288,7 +272,6 @@ private struct SidePeek<Content: View>: View {
       content
         .frame(width: width)
         .background(Theme.sidebar)
-        // Spans it: it tells what is in it.
         .background { PeekKeyboard(tool: model.columnTool) { model.peek = nil } }
         .overlay(alignment: .trailing) { Rectangle().fill(Theme.borderStrong).frame(width: 1) }
         .compositingGroup()
@@ -299,9 +282,7 @@ private struct SidePeek<Content: View>: View {
   }
 }
 
-/// Holds the keyboard for what lies over the code, so keys don't go on into a
-/// file or message behind it, and gives it back to where it was. The Files search field takes it
-/// from here (`FilesPanel`).
+/// Captures first responder while the peek overlay is open (so keys don't leak behind it) and restores it on close.
 private struct PeekKeyboard: NSViewRepresentable {
   let tool: SideTool
   let close: () -> Void
@@ -311,7 +292,7 @@ private struct PeekKeyboard: NSViewRepresentable {
     view.close = close
     guard view.tool != tool else { return }
     view.tool = tool
-    // Another tool picked: what had the keyboard went with the last one, and Esc must still work.
+    // Reclaim first responder after switching tools so Esc still closes the peek.
     DispatchQueue.main.async { [weak view] in
       if let view, let window = view.window, window.firstResponder === window { window.makeFirstResponder(view) }
     }
@@ -345,7 +326,7 @@ private struct PeekKeyboard: NSViewRepresentable {
     override func viewWillMove(toWindow newWindow: NSWindow?) {
       super.viewWillMove(toWindow: newWindow)
       guard newWindow == nil, let window else { return }
-      // Unless what was picked in the column has taken it already.
+      // Only restore focus if nothing opened by the column already claimed it.
       guard window.firstResponder === window || window.firstResponder === self
         || FocusedRect.of(window).map({ FocusedRect.contains(self, $0) }) == true
       else { return }
@@ -355,14 +336,12 @@ private struct PeekKeyboard: NSViewRepresentable {
   }
 }
 
-/// The activity rail of the thread the chrome is about (`chromeThread`).
 private struct SelectedActivityRail: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
 
   var body: some View {
-    // Everything on the rail is about a repository on this Mac. A device chat of a project
-    // that is here keeps the project's part of it.
+    // Rail items apply to local repos; device copies of local projects still keep the rail.
     if let thread = model.chromeThread, model.project(for: thread)?.isRemote != true {
       ActivityRail(git: git, thread: thread)
     } else if model.showingCode {
@@ -380,7 +359,6 @@ private struct SelectedActivityRail: View {
   }
 }
 
-/// Keeps the chrome's git poll on the selected thread's directory.
 private struct ChromeGitWatch: View {
   @Environment(AppModel.self) private var model
   let git: ChromeGitMonitor
@@ -397,11 +375,9 @@ private struct ChromeGitWatch: View {
   }
 }
 
-/// The gap between the content and the sidebar, drawn only under the pointer, with a wider invisible drag handle; double-click resets the width.
 private struct SideResizer: View {
   @Binding var width: Double
-  /// The widest that keeps everything beside the editor in Code view. Wider, it would give way
-  /// and take this handle with it in the middle of the drag.
+  /// Max width that keeps the column docked in Code view; exceeding it would collapse this handle mid-drag.
   let widest: CGFloat
   @State private var start: Double?
   @State private var hover = false
@@ -495,8 +471,6 @@ struct EmptyStateView: View {
         ) { model.newThreadProject = project }
 
         if let project {
-          // The empty state shows only when agent sessions are the default; the other kind
-          // is right here too.
           secondaryButton("New chat: pick and switch agents as you go", symbol: "square.and.pencil", spacing: 6) {
             model.openNewChat(in: project)
           }
@@ -519,7 +493,6 @@ struct EmptyStateView: View {
     .themedSurface(.content)
   }
 
-  /// The empty state's default action (Return).
   private func primaryButton(_ title: String, icon: some View, action: @escaping () -> Void) -> some View {
     Button(action: action) {
       HStack(spacing: 6) {

@@ -1,13 +1,8 @@
 import Foundation
 import Observation
 
-/// Banked resets per agent for the usage panel. Reads happen only when the panel asks
-/// (an agent's row is on screen), never in the background loop, because each Codex
-/// read starts a short-lived `codex app-server`.
-///
-/// Spending is a two-step flow the store enforces: `requestConfirmation` issues a
-/// `BankedResetConfirmation` describing exactly what will be spent, and `apply` accepts
-/// only that pending confirmation. Nothing else here spends a reset.
+/// Read only visible rows on demand because each Codex read launches app-server. Spending requires
+/// the exact pending confirmation issued for user approval.
 @MainActor
 @Observable
 public final class BankedResetStore {
@@ -147,9 +142,8 @@ public final class BankedResetStore {
     }
   }
 
-  /// Step two: spend the reset the user just approved. Refuses anything but the pending
-  /// confirmation. When the outcome is unknown (timeout, crash, unexpected reply), the
-  /// confirmation stays pending so a retry reuses its idempotency key.
+  /// Accept only the pending approval. Preserve its idempotency key for retries after ambiguous
+  /// outcomes.
   @discardableResult
   public func apply(_ confirmation: BankedResetConfirmation) async -> Result? {
     let agent = confirmation.agent
@@ -194,7 +188,6 @@ public final class BankedResetStore {
     return false
   }
 
-  /// Fixed state for design snapshots and tests.
   package func seed(
     _ agent: String, state: State, pending: BankedResetConfirmation? = nil, result: Result? = nil,
     applying: Bool = false

@@ -2,8 +2,6 @@ import AppKit
 import SwiftUI
 import WalrusCore
 
-/// Square icon button used across the top bar, activity rail and status bar:
-/// flat, 4pt radius, hover fill, accent tint when active, optional count badge.
 struct ChromeIconButton: View {
   let symbol: String
   let help: String
@@ -55,7 +53,6 @@ struct ChromeIconButton: View {
   }
 }
 
-/// Tiny count badge (mono, square-ish, no capsule).
 struct ChromeBadge: View {
   let text: String
   let color: Color
@@ -70,7 +67,6 @@ struct ChromeBadge: View {
   }
 }
 
-/// Flat metadata chip: symbol, mono or UI text, hairline border.
 struct ChromeChip: View {
   let text: String
   let symbol: String
@@ -90,7 +86,6 @@ struct ChromeChip: View {
   }
 }
 
-/// A menu item label that shows a checkmark when selected.
 struct CheckMenuLabel: View {
   let title: String
   let checked: Bool
@@ -105,8 +100,7 @@ struct CheckMenuLabel: View {
   }
 }
 
-/// A rounded content sheet set into a flat window's frame (main window and Settings).
-/// Glass themes leave the background open because their chrome floats instead.
+/// Rounded content frame for flat themes; disabled on glass themes where chrome floats.
 struct ContentSheet: ViewModifier {
   let enabled: Bool
 
@@ -120,7 +114,6 @@ struct ContentSheet: ViewModifier {
 }
 
 extension NSPasteboard {
-  /// Replaces the general pasteboard with plain text, for the panels' copy buttons and menus.
   @MainActor static func copyText(_ s: String) {
     general.clearContents()
     general.setString(s, forType: .string)
@@ -143,12 +136,9 @@ struct ChromeDragArea: NSViewRepresentable {
   func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-/// Configures the hosting NSWindow: hidden transparent title bar with full-size content,
-/// no system toolbar, the theme's window background, and the traffic lights vertically
-/// centered in our top bar. Reports full-screen state so the bar can drop the traffic-light
-/// inset. Flat themes get an opaque `Theme.bg` window; glass themes a non-opaque, clear one
-/// so `WindowBackdrop`'s behind-window blur shows the desktop. Pass the theme values in from
-/// a view body so a theme switch re-runs `updateNSView`.
+/// Configures the hosting `NSWindow` for our custom top bar, centered traffic lights, and theme
+/// opacity (clear/non-opaque on glass so `WindowBackdrop` shows the desktop). Pass theme values
+/// from a view body so theme switches re-run `updateNSView`.
 struct WindowChrome: NSViewRepresentable {
   @Binding var fullScreen: Bool
   let glass: Bool
@@ -173,10 +163,8 @@ struct WindowChrome: NSViewRepresentable {
     var glass = false
     var background = Theme.bg
     private var observers: [NSObjectProtocol] = []
-    /// Notices a full-screen exit that never finishes and cleans up after it.
     private var exitGuard: FullScreenExitGuard?
 
-    /// Opaque palette color for flat themes; clear + non-opaque for glass.
     func applyBackground() {
       guard let w = window else { return }
       let wasOpaque = w.isOpaque

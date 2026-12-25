@@ -1,16 +1,15 @@
 import Foundation
 
-/// What the unified chat's model picker lists: every available agent with the models it is known
-/// to offer, so one menu picks the harness and the model together.
+/// What the unified chat's model picker lists: every available agent with its known models, so one
+/// menu picks both.
 ///
-/// A live session's own list is the freshest for its agent; every other agent shows what it
-/// advertised on an earlier session (`AgentOffer`), or a single entry that starts it on its own
-/// default model when it never ran one.
+/// A live session's own list is the freshest; other agents show what an earlier session advertised
+/// (`AgentOffer`), or a single default entry when they never ran.
 public enum UnifiedModelCatalog {
   public struct Entry: Hashable, Sendable, Identifiable {
     public var agent: String
     public var agentName: String
-    /// Nil starts the agent on whatever model it defaults to.
+    /// Nil starts the agent on its own default.
     public var model: String?
     public var name: String
     public var detail: String?
@@ -39,17 +38,15 @@ public enum UnifiedModelCatalog {
     }
   }
 
-  /// A running thread's live model state. An empty `models` list falls back to cached
-  /// `AgentOffer`s only until the session is connected; after that it is authoritative.
+  /// A running thread's live model state. An empty `models` falls back to cached `AgentOffer`s only
+  /// until the session is connected.
   public struct LiveSession: Hashable, Sendable {
     public var agent: String
-    /// Display name used when `agent` is not in `agents` (defaults to `agent`).
+    /// Shown when `agent` is not in `agents` (defaults to `agent`).
     public var agentName: String?
     public var models: [SessionChoice]
-    /// False only while the session has not connected yet and may fall back to cached offers.
     public var isConnected: Bool
-    /// The thread's active model id; included as an entry when the session's list omits it
-    /// so the menu still shows a checked row for what the thread is running.
+    /// Included as an entry even when the session's list omits it, so the menu has a checked row.
     public var currentModel: String?
 
     public init(
@@ -67,21 +64,18 @@ public enum UnifiedModelCatalog {
     }
   }
 
-  /// The name an agent's own default model shows under when its models aren't known yet or
-  /// it does not advertise its own default entry.
+  /// Shown when an agent's models are unknown or it advertises no default entry.
   public static let defaultModelName = "Default model"
 
-  /// The model id some agents (such as Claude Code) advertise for their own default model.
+  /// The id some agents (such as Claude Code) advertise for their default model.
   public static let defaultModelID = "default"
 
-  /// One group per distinct agent in `agents` order (first entry wins on duplicate ids).
+  /// One group per distinct agent in `agents` order (first wins on duplicate ids).
   ///
-  /// - `liveSession` replaces the cached offer for its agent (see `LiveSession`). Its agent gets a
-  ///   group even when absent from `agents` (one that was later turned off), and its
-  ///   `currentModel` an entry even when not listed, so the menu can show a checked row.
-  /// - `includeDefault` prepends a `model: nil` default entry to every agent's section (for the
-  ///   new-chat picker). A model the agent advertises as `"default"` becomes that entry, so two
-  ///   defaults are never shown.
+  /// - `liveSession` replaces its agent's cached offer, and gets a group even when absent from
+  ///   `agents` (one that was later turned off).
+  /// - `includeDefault` prepends a `model: nil` entry to every agent (new-chat picker). A model
+  ///   advertised as `"default"` becomes that entry, so two defaults are never shown.
   public static func groups(
     agents: [(id: String, name: String)],
     offers: [AgentOffer],
@@ -147,8 +141,7 @@ public enum UnifiedModelCatalog {
     }
   }
 
-  /// Whether `entry` represents the currently active `(agent, model)` choice. Treats `nil`
-  /// and `"default"` as the same default choice because a group never contains both.
+  /// Treats `nil` and `"default"` as the same choice: a group never contains both.
   public static func isSelected(_ entry: Entry, agent: String, model: String?) -> Bool {
     guard entry.agent == agent else { return false }
     return (entry.model ?? defaultModelID) == (nonEmpty(model) ?? defaultModelID)
@@ -156,9 +149,8 @@ public enum UnifiedModelCatalog {
 
   private static func nonEmpty(_ s: String?) -> String? { s?.isEmpty == false ? s : nil }
 
-  /// The model's display name, or the default label when it is unknown or unset. Resolves
-  /// `nil` and `"default"` against whichever default entry the agent's group contains so the
-  /// button label always agrees with the checked menu row.
+  /// Resolves `nil` and `"default"` against the agent's own default entry, so the button label
+  /// always agrees with the checked row.
   public static func modelName(_ model: String?, agent: String, in groups: [Group]) -> String {
     let entries = groups.first { $0.agent == agent }?.entries ?? []
     guard let model, !model.isEmpty else {
@@ -173,10 +165,9 @@ public enum UnifiedModelCatalog {
     return model
   }
 
-  /// What choosing `entry` does in a thread that already runs `threadAgent`. A model of
-  /// another agent continues the same thread on that agent (`ThreadSession.switchAgent`:
-  /// a fresh session that gets a text record of the chat), then picks that model; nil keeps
-  /// the new agent's default.
+  /// What choosing `entry` does in a thread that already runs `threadAgent`. Another agent's model
+  /// continues the thread there (`ThreadSession.switchAgent`), then picks the model; nil keeps that
+  /// agent's default.
   public enum Action: Equatable, Sendable {
     case none
     case setModel(String)
@@ -190,12 +181,12 @@ public enum UnifiedModelCatalog {
     return .setModel(model)
   }
 
-  /// The launch picks after switching the new-chat composer to `entry`: the model is the entry's,
-  /// and any mode or effort the target doesn't offer falls back to the default.
+  /// The launch picks after switching the composer to `entry`; a mode or effort the target doesn't
+  /// offer falls back to the default.
   ///
-  /// Pass `fromAgent` (the agent `current` belongs to) whenever it might be a different one: its
-  /// mode and effort are then dropped first, so they can't leak onto another agent that happens
-  /// to share an id (such as `"auto"` or `"high"`).
+  /// Pass `fromAgent` (the agent `current` belongs to) whenever it might differ: its mode and
+  /// effort are dropped first, so they can't leak onto an agent that shares an id (`"auto"`,
+  /// `"high"`).
   public static func launch(
     choosing entry: Entry,
     from current: ThreadLaunchOptions,

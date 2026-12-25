@@ -1,7 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// The optional Dynamic Island, which display hosts it, and when it stays up.
 struct IslandSettings: View {
   @Environment(AppModel.self) private var model
 

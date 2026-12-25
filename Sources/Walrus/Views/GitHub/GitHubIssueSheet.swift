@@ -1,9 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-/// Write a new issue, or edit one: title, description, labels and assignees. Names the
-/// repository it writes to, and nothing is sent until Create or Save. Text is kept as a draft
-/// while it is typed, so closing the sheet loses nothing. Sibling of AssignGitHubItemSheet.
+/// Create/edit sheet for a GitHub issue. Unsent edits are kept as a draft while typing, so closing
+/// loses nothing.
 struct GitHubIssueSheet: View {
   @Environment(AppModel.self) private var model
   @Environment(\.dismiss) private var dismiss
@@ -15,7 +14,6 @@ struct GitHubIssueSheet: View {
   @State private var error: String?
   /// The issue as GitHub last returned it.
   @State private var theirs: GitHubIssueDraft?
-  /// The text is an unsent draft from earlier.
   @State private var restored = false
   @State private var started = false
   @FocusState private var titleFocused: Bool
@@ -30,8 +28,7 @@ struct GitHubIssueSheet: View {
     return merged.absorb(theirs)
   }
 
-  /// What a save sends. Labels and people picked when this account could set them stay in the
-  /// draft but aren't sent: GitHub would drop them without a word.
+  /// Strips label/assignee edits when `!canTriage` (kept in draft, but GitHub silently drops them).
   private var outgoing: GitHubIssueEdit {
     var out = edit
     if form?.canTriage == false {
@@ -112,8 +109,7 @@ struct GitHubIssueSheet: View {
     let colors = Dictionary(
       form.labels.compactMap { l in l.color.map { (l.name, $0) } }, uniquingKeysWith: { a, _ in a }
     ).merging(form.latest?.labelColors ?? [:]) { a, _ in a }
-    // What is on the issue or picked is always offered, even if the lists didn't load. Each
-    // name once: the pages of a list can overlap.
+    // Always include current/selected values even if fetch failed; deduplicate overlapping pages.
     func offered(_ listed: [String], _ current: [String]) -> [String] {
       var seen: Set<String> = []
       return (listed + current).filter { seen.insert($0).inserted }
@@ -209,8 +205,7 @@ struct GitHubIssueSheet: View {
     load()
   }
 
-  /// The list can be minutes old, so an issue is read again before it is edited. Typing
-  /// doesn't wait for that; sending does.
+  /// Re-fetches the issue so stale feed data isn't overwritten; typing is non-blocking, saving waits.
   private func load() {
     if let preview = request.preview { return show(preview) }
     guard !Snapshots.isIsolatedRun, !loading else { return }
@@ -263,7 +258,7 @@ struct GitHubIssueSheet: View {
         m.issueSaved(item, in: p, isNew: number == nil)
         dismiss()
       case .conflict(_, let latest):
-        // Nothing was written. Saving again, now that the sheet says so, replaces GitHub's text.
+        // Nothing was written; saving again after the warning overwrites GitHub's version.
         compare(with: latest)
       case .failed(let e): error = e.message
       }
@@ -271,7 +266,6 @@ struct GitHubIssueSheet: View {
   }
 }
 
-/// "Labels  ● bug  ● ui  [Edit]", with the choices in a popover.
 private struct GitHubChoiceRow<Chip: View>: View {
   let title: String
   let noun: String
@@ -298,7 +292,7 @@ private struct GitHubChoiceRow<Chip: View>: View {
   }
 }
 
-/// Filter and tick names. Rows have one height, so the list can be lazy.
+/// Fixed-height rows so `LazyVStack` is safe.
 struct GitHubChoiceList: View {
   let noun: String
   let choices: [(name: String, color: String?)]
@@ -310,7 +304,6 @@ struct GitHubChoiceList: View {
     let shown = q.isEmpty ? choices : choices.filter { $0.name.localizedCaseInsensitiveContains(q) }
     VStack(spacing: 0) {
       GitFilterField(placeholder: "Filter \(noun)", text: $query, onMove: { _ in }) {
-        // Return ticks the only match.
         if shown.count == 1 { toggle(shown[0].name) }
       }
       .padding(8)

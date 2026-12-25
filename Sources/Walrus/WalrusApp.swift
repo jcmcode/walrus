@@ -8,8 +8,7 @@ struct WalrusApp: App {
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
   @State private var model = WalrusApp.bootModel()
 
-  /// Runs before `AppModel.shared` and everything else that could spawn a process, so the
-  /// agents and terminals Walrus starts never inherit a hook's `GIT_DIR`.
+  /// Before anything spawns a process, so none inherits a hook's `GIT_DIR`.
   private static func bootModel() -> AppModel {
     Shell.dropInheritedRepositoryVariables()
     if !Snapshots.isIsolatedRun { Git.configureRemovalRecovery(beside: Paths.stateFile) }
@@ -17,17 +16,15 @@ struct WalrusApp: App {
   }
 
   init() {
-    // Isolated runs (snapshots, Status E2E) must not reopen the windows a previous session
-    // left (scratch terminals and editors). The registration domain is in-memory only, so
-    // nothing is written to the user's defaults.
+    // Isolated runs must not reopen windows a previous session left. The registration domain is
+    // in-memory only, so nothing is written to the user's defaults.
     if Snapshots.isIsolatedRun { UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true]) }
   }
 
   var body: some Scene {
     Window("Walrus", id: "main") {
       if StatusE2E.requested != nil {
-        // The E2E harness drives the model directly; a live window would auto-select and connect
-        // a demo thread, which is exactly what it asserts never happens.
+        // The E2E harness asserts that no thread connects; a live window would auto-select one.
         Color.clear.frame(width: 1, height: 1)
       } else {
         RootView()
@@ -35,8 +32,7 @@ struct WalrusApp: App {
           .frame(minWidth: 880, minHeight: 560)
       }
     }
-    // Hidden title bar: RootView draws one unified TopBar and WindowChrome centers the
-    // traffic lights in it.
+    // RootView draws one unified TopBar, and WindowChrome centers the traffic lights in it.
     .windowStyle(.hiddenTitleBar)
     .commands { WalrusCommands(model: model) }
 
@@ -76,17 +72,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
   }
 
   func applicationDidFinishLaunching(_ notification: Notification) {
-    // Isolated runs (snapshots, soaks, Status E2E) are headless checks that agents launch while
-    // the user works elsewhere, so they get no Dock icon, no main window and never take focus
-    // (activating would also switch the user to the window's Space). They render into their own
-    // offscreen or translucent windows.
+    // Isolated runs are headless checks launched while the user works elsewhere: no Dock icon, no
+    // main window, and never focus (activating would also switch the user's Space).
     if Snapshots.isIsolatedRun {
       NSApp.setActivationPolicy(.accessory)
       NSApp.windows.forEach { $0.orderOut(nil) }
     } else {
       NSApp.setActivationPolicy(.regular)
-      // Only a bare binary that a person started in a terminal brings itself forward; see
-      // LaunchActivation for why agent launches stay in the background.
+      // Only a bare binary a person started in a terminal comes forward; see LaunchActivation.
       if LaunchActivation.shouldActivate(
         env: ProcessInfo.processInfo.environment, bundled: Bundle.main.bundleIdentifier != nil,
         ancestors: LaunchActivation.ancestorCommands())
@@ -104,8 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     model.startNotificationHooks()  // no-op in isolated runs
     // Resolve the login-shell environment (spawns a shell) before anything needs it.
     Shell.warmEnvironment()
-    // Isolated runs (snapshots, Status E2E) skip all maintenance: it would act on the user's real
-    // usage, GitHub, updater and scratch state against a synthetic project list.
+    // It would act on the user's real state with a synthetic project list.
     guard !Snapshots.isIsolatedRun else { return }
     AppIconApplier.apply(model.config.appIcon, accentHex: model.config.accentHex)
     model.syncUsageAgents()  // before the first probe, so switched-off agents never run
@@ -127,7 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
   }
 
-  /// Pick up agent CLIs installed or removed while Walrus was in the background.
+  /// Picks up agent CLIs installed or removed while Walrus was in the background.
   func applicationDidBecomeActive(_ notification: Notification) {
     guard !Snapshots.isIsolatedRun else { return }
     AppModel.shared.refreshReadyAgents(throttled: true)
@@ -147,10 +139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     ScratchWindows.terminating = true
     let updater = AppUpdater.shared
     let request = updater.takeRelaunchRequest()
-    // A plain Quit is already waiting on its handoff. A relaunch arriving now must not be lost
-    // with the request just taken, so replace that wait with one that ends as a relaunch. AppKit
-    // still holds the one outstanding `.terminateLater`, which the new wait answers. A wait that
-    // is already a relaunch (`statusUpdatePending`) is kept: the second request is redundant.
+    // A relaunch arriving while a plain Quit waits on its handoff must not be lost: replace that
+    // wait with one that ends as a relaunch. AppKit still holds the one outstanding
+    // `.terminateLater`, which the new wait answers. A wait that is already a relaunch
+    // (`statusUpdatePending`) is kept.
     var upgradingWait = false
     if let wait = terminationWait {
       guard request != nil, !model.statusUpdatePending else { return .terminateLater }
@@ -166,8 +158,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
       }
     }
 
-    // During worktree creation the branch may exist before its new thread is indexed.
-    // An ordinary Quit must let the handoff finish before deciding which agents to keep.
+    // During worktree creation the branch may exist before its new thread is indexed. An ordinary
+    // Quit must let the handoff finish before deciding which agents to keep.
     func needsPreparation() -> Bool {
       // A new chat's first message may be cutting its worktree: let it land as a thread.
       request == nil
@@ -207,7 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     return .terminateLater
   }
 
-  /// Agents on devices aren't part of the question: whatever is answered, they go on.
+  /// Agents on devices go on whatever is answered.
   private static func awayNote(_ count: Int) -> String {
     guard count > 0 else { return "" }
     return "\n\n" + (count == 1 ? "An agent working on another device keeps" : "\(count) agents working on other devices keep")
@@ -221,7 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
     let busy = model.quitBusyCount
     guard busy > 0 else { return .terminateNow }
-    // The session host can keep them going for a while, and the next launch (or update) reattaches.
+    // The host keeps them going for a while, and the next launch reattaches.
     let keeps = model.canKeepAgentsAfterQuit
     let minutes = Int(SessionHostClient.agentGrace / 60)
     let outcome = keeps
@@ -245,8 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     return .terminateNow
   }
 
-  /// AppKit needs one negative reply if we previously deferred termination. Sparkle
-  /// can also abort before there is a wait or after its task has already finished.
+  /// One negative reply if termination was deferred. Sparkle can abort before or after the wait.
   private func abortTermination(_ model: AppModel, sender: NSApplication) {
     AppUpdater.shared.onSparkleRelaunchAborted = nil
     model.statusUpdatePending = false
@@ -273,7 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     AppModel.shared.shutdownAll()
   }
 
-  // Show banners even while the app is frontmost (AppModel.notify already filters).
+  // Show banners even while the app is frontmost: AppModel.notify already filters.
   nonisolated func userNotificationCenter(
     _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
@@ -286,8 +277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
-    // The banner body, or Allow Once / Deny (which run in the background and must not
-    // bring the app forward). Dismissing a banner is not an answer.
+    // Allow Once / Deny must not bring the app forward. Dismissing a banner is not an answer.
     let action = response.actionIdentifier
     guard action != UNNotificationDismissActionIdentifier else { return completionHandler() }
     // Only strings travel in the payload; copy them out before leaving this thread.
@@ -295,8 +285,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     for (key, value) in response.notification.request.content.userInfo {
       if let key = key as? String, let value = value as? String { info[key] = value }
     }
-    // The system may suspend the app once this is called, so only when the click has been
-    // dealt with: for Allow Once / Deny, when the session has taken the answer.
+    // The system may suspend the app once this is called, so only when the click has been dealt
+    // with: for Allow Once / Deny, when the session has taken the answer.
     nonisolated(unsafe) let done = completionHandler
     Task { @MainActor in
       AppModel.shared.handleBanner(
@@ -330,7 +320,7 @@ struct WalrusCommands: Commands {
   var body: some Commands {
     CommandGroup(after: .appInfo) { CheckForUpdatesButton() }
     CommandGroup(replacing: .newItem) {
-      // ⌘N makes the kind Settings picks; ⇧⌘N the other, so both are always a chord away.
+      // ⌘N makes the kind Settings picks; ⇧⌘N the other.
       let unifiedFirst = model.config.unifiedByDefault
       newSessionButton(unified: unifiedFirst, modifiers: .command)
       newSessionButton(unified: !unifiedFirst, modifiers: [.command, .shift])
@@ -344,8 +334,7 @@ struct WalrusCommands: Commands {
         .keyboardShortcut("o")
       if model.config.remoteDevicesEnabled { addRemoteProjectButton }
       Divider()
-      // ⌘T: a terminal that belongs to the focused chat, split beside it (a project terminal
-      // without one; a tab in a popped-out terminal window).
+      // ⌘T: a terminal beside the focused chat, else a project one; a tab in a terminal window.
       Button(
         model.companionOwner != nil
           ? "New Terminal Beside Chat" : model.activeProjectID != nil ? "New Project Terminal" : "New Terminal"
@@ -374,8 +363,7 @@ struct WalrusCommands: Commands {
         model.choosePanelDocuments(contentTypes: [.commaSeparatedText])
       }
     }
-    // ⌘W closes the active pane of a split workspace (or hides the terminal panel while typing in it), else the
-    // key window as usual (a single pane, Settings, a popped-out terminal window or tab).
+    // ⌘W closes the active pane of a split (or hides the terminal panel), else the key window.
     CommandGroup(replacing: .saveItem) {
       Button("Close") { model.performCloseCommand() }
       .keyboardShortcut("w")
@@ -458,27 +446,23 @@ struct WalrusCommands: Commands {
         }
         .disabled(!model.showingWorkspace || model.selectedThread.map { model.canSwitchAgent($0) } != true)
       }
-      // Each thread keeps its own kind; this turns an agent session into a unified chat
-      // (and back) without touching its history or agent.
+      // Switches between agent session and unified chat without touching history or agent.
       Toggle(
         "Unified Chat",
         isOn: Binding(
           get: { model.selectedThread.map { model.isUnified($0) } ?? false },
           set: { on in if let thread = model.selectedThread { model.setUnified(thread, on) } })
       )
-      // Not while a new chat or a board covers the workspace: it would change a thread the
-      // user can't see.
+      // Not under a new chat or a board: it would change a thread the user can't see.
       .disabled(!model.showingWorkspace || (model.selectedThread.map { $0.isSubagent || $0.isHidden } ?? true))
-      // Opens it, moves the keyboard into it, then hides it (`toggleTerminalPanel`).
       Button("Toggle Terminal Panel") { model.toggleTerminalPanel() }
         .keyboardShortcut("j")
-        // Hiding always works; opening needs the folder to be there.
+        // Hiding always works; opening needs the folder to exist.
         .disabled(model.showPalette || !model.showTerminal && model.terminalPlace.map { model.terminalUnavailable($0) != nil } ?? true)
       let inTUI = model.selectedThread.flatMap { model.existingSession($0.id) }?.handedOff == true
       Button(inTUI ? "Switch to Chat" : "Switch to Terminal UI") { OpenInTerminal.toggleSelected(model: model) }
         .keyboardShortcut("t", modifiers: [.command, .shift])
-        // Going back to chat always works; a TUI can't start for an archived thread or one
-        // whose agent can't (its worktree missing or being removed, among others).
+        // Going back to chat always works; a TUI needs a thread whose agent can start.
         .disabled(model.selectedThread.map { t in
           !inTUI && (t.archived || model.isRemote(t) || model.unavailableAgentMessage(for: t) != nil)
         } ?? true)
@@ -534,8 +518,7 @@ struct WalrusCommands: Commands {
         }
       }
       .keyboardShortcut("g", modifiers: [.command, .shift])
-      // Stay enabled while a standalone note/editor window exists with no projects so ⇧⌘G
-      // still reaches `stepBackIfFinding` for the note's find bar.
+      // Enabled for a lone note window too, so ⇧⌘G reaches `stepBackIfFinding` for its find bar.
       .disabled(model.projects.isEmpty && ScratchStore.shared.entries.allSatisfy(\.item.isTerminal))
       Button("Git Branch Graph") {
         if model.branchGraphShown {
@@ -594,7 +577,6 @@ struct WalrusCommands: Commands {
     }
   }
 
-  /// Checkmark state for a Theme menu item; choosing it switches theme (see `selectTheme`).
   private func themeBinding(_ id: String) -> Binding<Bool> {
     Binding(get: { model.config.appearance == id }, set: { _ in model.selectTheme(id) })
   }

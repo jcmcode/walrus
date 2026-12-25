@@ -1,8 +1,7 @@
 import Darwin
 import Foundation
 
-/// New File and Rename in the Files panel. Both look at the disk again as they act and
-/// refuse rather than replace anything: an agent may have made the file a moment ago.
+/// Recheck disk at creation and rename. Never overwrite a file an agent may just have created.
 package enum CheckoutFiles {
   package struct Failure: Error, Equatable {
     package let message: String
@@ -21,8 +20,7 @@ package enum CheckoutFiles {
     let base = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
     let start = folder.isEmpty ? base : base.appendingPathComponent(folder)
     let url = start.appendingPathComponent(name).standardizedFileURL
-    // Judged where it really lands: a linked folder can lead out of the checkout. The parts
-    // that don't exist yet can't be links, so the nearest folder that does decides.
+    // Resolve the nearest existing ancestor because a symlink can escape the checkout.
     var existing = url.deletingLastPathComponent()
     while !FileManager.default.fileExists(atPath: existing.path), existing.path != "/" {
       existing.deleteLastPathComponent()
@@ -48,8 +46,7 @@ package enum CheckoutFiles {
     close(fd)
   }
 
-  /// Moves a file without replacing one. `renamex_np` with RENAME_EXCL refuses in the same
-  /// step as it renames; a change of case alone is the same file, so it is allowed.
+  /// renamex_np with RENAME_EXCL prevents replacement atomically while allowing case-only renames.
   package static func rename(_ from: URL, to dest: URL) throws(Failure) {
     // Compared where they really are: one can come through a linked folder and the other not.
     func real(_ url: URL) -> String {

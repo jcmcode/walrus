@@ -1,6 +1,6 @@
 import Foundation
 
-/// Regex-based syntax tokenizer (good enough for highlighting, not a parser).
+/// Regex-based: good enough for highlighting, not a parser.
 public enum SyntaxKind: Sendable { case keyword, string, comment, number, type, function, key }
 
 public struct SyntaxToken: Equatable, Sendable {
@@ -43,7 +43,7 @@ public enum Language: String, Sendable, CaseIterable {
     }
   }
 
-  /// Indent width (spaces) for the Tab key.
+  /// In spaces, for the Tab key.
   public var indentWidth: Int {
     switch self {
     case .go, .python, .rust, .swift, .c, .java, .kotlin, .csharp, .php: 4
@@ -52,7 +52,7 @@ public enum Language: String, Sendable, CaseIterable {
   }
   public var usesHardTabs: Bool { self == .go }
 
-  /// What ⌘/ puts around a line. `close` is empty for a comment that runs to the line's end.
+  /// For ⌘/. `close` is empty for a comment that runs to the line's end.
   package var commentMarks: (open: String, close: String)? {
     switch self {
     case .swift, .typescript, .javascript, .rust, .go, .c, .java, .kotlin, .csharp, .php: ("//", "")
@@ -64,7 +64,6 @@ public enum Language: String, Sendable, CaseIterable {
     }
   }
 
-  /// Shown in the editor's status bar.
   package var title: String {
     switch self {
     case .typescript: "TypeScript"
@@ -203,8 +202,8 @@ public enum Syntax {
       .plain: [],
     ]
 
-    // Many languages share the same patterns. Keep only the compiled expressions
-    // and compile comments and strings together to match the leftmost token.
+    // Many languages share patterns, so share the compiled expressions. Comments and strings
+    // compile together to match the leftmost token.
     var shared: [String: NSRegularExpression] = [:]
     func rx(_ pattern: String, _ options: NSRegularExpression.Options = []) -> NSRegularExpression {
       if options.isEmpty, let re = shared[pattern] { return re }
@@ -227,8 +226,8 @@ public enum Syntax {
     return res
   }()
 
-  /// Tokenize `text`, only reporting tokens inside `range` (full text when nil).
-  /// Comments/strings are lexed left to right; other rules fill the gaps. Sorted by location.
+  /// Only reports tokens inside `range` (full text when nil), sorted by location. Comments and
+  /// strings are lexed left to right; other rules fill the gaps.
   public static func tokenize(_ text: String, language: Language, range: NSRange? = nil) -> [SyntaxToken] {
     guard let c = compiled[language] else { return [] }
     let ns = text as NSString

@@ -10,7 +10,7 @@ struct TerminalPanelHost<Content: View>: View {
   @AppStorage("terminalDrawerHeight") private var stored: Double = Double(TerminalPanelGeometry.defaultHeight)
   /// Held here until the drag ends, so the defaults aren't written on every frame.
   @State private var live: CGFloat?
-  /// Mounted the first time it opens, and kept, so ⌘J is instant after that.
+  /// Kept once first opened, so ⌘J is instant after that.
   @State private var mounted = false
 
   var body: some View {
@@ -49,7 +49,6 @@ struct TerminalPanelHost<Content: View>: View {
   }
 }
 
-/// The panel: its edge, a bar and the terminals of the checkout being worked in.
 private struct TerminalPanel: View {
   @Environment(AppModel.self) private var model
   let open: Bool
@@ -72,7 +71,7 @@ private struct TerminalPanel: View {
       ZStack {
         Theme.bg
         if TerminalCache.startsShells {
-          // The place on show may not be in the store's list yet; it is added below.
+          // The place on show may not be in the store's list yet.
           let current = open && unavailable == nil ? place : nil
           let places = (current.map { [$0] } ?? []) + store.mounted.filter { $0.owner != current?.owner }
           ForEach(places) { item in
@@ -107,8 +106,7 @@ private struct TerminalPanel: View {
       store.prepare(place, model: model)
       model.refreshProjectCommands()
     }
-    // The chat in front changed under a terminal that had the keyboard. The new one doesn't
-    // take it (nobody asked), so it goes where the user is now.
+    // The new chat's terminal doesn't take the keyboard (nobody asked): it goes where the user is.
     .onChange(of: unavailable == nil ? place?.owner : nil) { left, _ in
       if let left { TerminalCache.shared.forgetFocus(of: left) }
       if open, let window = TerminalPanelMarker.window { model.returnKeyboardFromTerminal(to: window) }
@@ -116,7 +114,6 @@ private struct TerminalPanel: View {
   }
 }
 
-/// Whose terminals these are, their tabs, and what can be done with them.
 private struct TerminalPanelBar: View {
   @Environment(AppModel.self) private var model
   let place: TerminalPlace
@@ -184,7 +181,6 @@ private struct TerminalPanelBar: View {
   }
 }
 
-/// The chat or folder the terminals belong to.
 private struct TerminalPlaceLabel: View {
   @Environment(AppModel.self) private var model
   let place: TerminalPlace
@@ -215,8 +211,7 @@ private struct TerminalPlaceLabel: View {
   }
 }
 
-/// Commands to run here: what the project offers, everyday Git, the user's own and the last few.
-/// Every item reads exactly as the line that will run.
+/// The project's commands, everyday Git, saved and recent ones. Items read as the line that runs.
 private struct TerminalRunMenu: View {
   @Environment(AppModel.self) private var model
   let place: TerminalPlace
@@ -244,7 +239,7 @@ private struct TerminalRunMenu: View {
 private struct TerminalRunItems: View {
   @Environment(AppModel.self) private var model
   let commands: [ProjectCommand]
-  /// How many of the project's are listed before the rest go into a menu of their own.
+  /// The project's commands listed before the rest go into a submenu.
   private let shown = 12
 
   var body: some View {
@@ -281,9 +276,9 @@ private struct TerminalRunItems: View {
   }
 }
 
-/// An invisible view behind the panel, for what has to be asked by place: is the keyboard in it,
-/// is a click on it. SwiftUI doesn't nest the AppKit views under one another, so both are
-/// answered by frame. Hidden, the panel stays mounted at no height, so it counts only while open.
+/// An invisible view behind the panel, to tell whether the keyboard is in it or a click is on it.
+/// SwiftUI doesn't nest the AppKit views under one another, so both are answered by frame. The
+/// hidden panel stays mounted at no height, so it counts only while open.
 struct TerminalPanelMarker: NSViewRepresentable {
   @Environment(AppModel.self) private var model
   let open: Bool
@@ -325,7 +320,7 @@ struct TerminalPanelMarker: NSViewRepresentable {
 
   @MainActor fileprivate static weak var current: MarkerView?
 
-  /// The filled panel lies over `view`, which must not take the keyboard: it couldn't be seen.
+  /// The filled panel lies over `view`, which must not take the keyboard unseen.
   @MainActor static func covers(_ view: NSView) -> Bool {
     guard let current, current.window === view.window else { return false }
     return current.model?.terminalFillsContent == true
@@ -336,7 +331,7 @@ struct TerminalPanelMarker: NSViewRepresentable {
   /// The click landed on the panel, which may lie over the content.
   @MainActor static func contains(_ event: NSEvent) -> Bool { current?.contains(event) ?? false }
 
-  /// The keyboard is in the open panel: a terminal, or a tab's name being edited.
+  /// In a terminal, or a tab's name being edited.
   @MainActor static var hasKeyboard: Bool {
     guard let current, current.open, let window = current.window, current.bounds.height > 1,
       let focused = FocusedRect.of(window)

@@ -1,9 +1,9 @@
 import Darwin
 import Foundation
 
-/// Packaged `walrus-subagents` skill, MCP instructions, and per-session TUI plugin staging.
-/// All staged files live under `Paths.bridgeSessionsDir/<threadID>/` (`0700` / `0600`) so
-/// Walrus never modifies the user's global `~/.claude`, `~/.codex`, or `~/.gemini` configs.
+/// The packaged `walrus-subagents` skill, MCP instructions, and per-session TUI plugin staging.
+/// Everything staged lives under `Paths.bridgeSessionsDir/<threadID>/` (`0700` / `0600`), so the
+/// user's global `~/.claude`, `~/.codex` and `~/.gemini` configs are never modified.
 public enum SubagentSkill {
   public static let skillName = "walrus-subagents"
 
@@ -83,8 +83,8 @@ public enum SubagentSkill {
     """
   }
 
-  /// The browser section of the skill. Also what agents read when only the browser is on.
-  /// Every statement here is a promise about the code: change it with the tool it describes.
+  /// Also what agents read when only the browser is on. Every statement here is a promise about the
+  /// code: change it with the tool it describes.
   public static let browserMarkdown: String = """
     ## Walrus Browser (`browser_*` tools)
 
@@ -132,7 +132,7 @@ public enum SubagentSkill {
     - The profile is private and starts empty: no cookies or logins from the user's browsers. Sign in through the app's own UI if a test needs it.
     """
 
-  /// The MCP `initialize` instructions for the tool families this caller gets, per `bridge/meta`.
+  /// For the tool families this caller gets, per `bridge/meta`.
   public static func instructions(
     enabledAgentsSummary: String, subagents: Bool = true, browser: Bool = false,
     meta: JSON? = nil
@@ -150,8 +150,8 @@ public enum SubagentSkill {
     return parts.isEmpty ? "You are running inside Walrus (`walrus` MCP)." : parts.joined(separator: "\n\n")
   }
 
-  /// The packaged skill describes the whole app. A prompt served to a running
-  /// agent must only describe the browser tools its host and window can run.
+  /// The packaged skill describes the whole app; a prompt served to a running agent must describe
+  /// only what its host and window can run.
   public static func prompt(_ meta: JSON?) -> (description: String, text: String)? {
     let grants = BridgeFeatures.grants(meta)
     let browser = grants.browser ? browserGuide(meta, detailed: true) : nil
@@ -172,8 +172,8 @@ public enum SubagentSkill {
     return detailed ? browserMarkdown : browserInstructions
   }
 
-  /// Only for a caller whose project has a copy on a device. The skill itself never mentions
-  /// devices: it is installed once for every project, most of which have none.
+  /// Only for a caller whose project has a copy on a device. The skill never mentions devices: it
+  /// is installed once for every project.
   public static let deviceInstructions = """
     This project also has a copy on another machine. Pass `device` (an id or name from \
     `list_agents`) to `spawn_agent` for extra compute or for tools installed there, with one of \
@@ -198,11 +198,11 @@ public enum SubagentSkill {
     checks, and `browser_close` when done. Only local addresses open unless the user allowed others.
     """
 
-  /// What `bridge/meta` says about nesting below the caller. An agent told it can hand work to
-  /// an orchestrator that gets no `spawn_agent` would plan around help that never comes.
+  /// An agent told it can hand work to an orchestrator that gets no `spawn_agent` would plan around
+  /// help that never comes.
   public static func nestingSummary(_ meta: JSON?) -> String {
     let agents = meta?["enabledAgents"]?.array ?? []
-    // Hosts from before the flag say nothing per agent; the depth still rules it out for all.
+    // Older hosts say nothing per agent; the depth still rules it out for all.
     let flags = agents.map { $0["canSpawnSubagents"]?.bool }
     let atLimit = meta?["depth"]?.int.flatMap { d in meta?["maxDepth"]?.int.map { d + 1 >= $0 } } ?? false
     if atLimit || (!flags.isEmpty && flags.allSatisfy { $0 == false }) {
@@ -249,8 +249,7 @@ public enum SubagentSkill {
 
   // MARK: - Per-session TUI staging
 
-  /// Stage a Claude Code plugin dir (`--plugin-dir <url>`) containing `.claude-plugin/plugin.json`,
-  /// `.mcp.json`, and `skills/walrus-subagents/SKILL.md`.
+  /// A Claude Code plugin dir (`--plugin-dir <url>`).
   public static func stageClaudePlugin(
     threadID: UUID, socketPath: String, token: String?, helperExecutable: String,
     baseDir: URL, entries: [String: JSON] = [:]
@@ -263,8 +262,7 @@ public enum SubagentSkill {
     return pluginDir
   }
 
-  /// Stage an Antigravity (`agy --add-dir <url>`) workspace overlay containing
-  /// `.agents/plugins/walrus/{plugin.json, mcp_config.json, skills/walrus-subagents/SKILL.md}`.
+  /// An Antigravity workspace overlay (`agy --add-dir <url>`), under `.agents/plugins/walrus`.
   public static func stageAgyPlugin(
     threadID: UUID, socketPath: String, token: String?, helperExecutable: String,
     baseDir: URL, entries: [String: JSON] = [:]
@@ -284,7 +282,7 @@ public enum SubagentSkill {
   }
 
   /// The skill goes only to a thread with the walrus tools (`token`). The MCP file carries that
-  /// token, so it's written `0600`.
+  /// token, hence `0600`.
   private static func writePlugin(
     _ manifest: JSON, to pluginDir: URL, manifestFile: String, mcpFile: String,
     socketPath: String, token: String?, helperExecutable: String, entries: [String: JSON]
@@ -313,8 +311,8 @@ public enum SubagentSkill {
     }
   }
 
-  /// Codex exposes every -c override in ps. Give it only paths and IDs,
-  /// including for Walrus's own per-thread bridge credential.
+  /// Codex exposes every -c override in ps: give it only paths and IDs, also for Walrus's own
+  /// per-thread credential.
   package static func codexConfigFlags(
     threadID: UUID, socketPath: String, token: String?, helperExecutable: String,
     baseDir: URL, servers: [SharedMCPServer], store: SharedMCPStore? = nil
@@ -341,7 +339,7 @@ public enum SubagentSkill {
 
   // MARK: - Global skill install (~/.agents/skills/walrus-subagents)
 
-  /// The GUI and the installer helper both run from the installed app's Contents/MacOS directory.
+  /// The GUI and the installer helper both run from the installed app's Contents/MacOS.
   public static var bundledSkillFile: URL? {
     guard let bin = Bundle.main.executableURL?.deletingLastPathComponent(),
       bin.lastPathComponent == "MacOS" else { return nil }
@@ -358,8 +356,8 @@ public enum SubagentSkill {
   }
 
   private static func roots(_ root: URL) -> [URL] {
-    // Claude only discovers its own home directory. Derive both paths from the
-    // injected root so tests and nonstandard roots never leak into the real home.
+    // Derive both paths from the injected root, so tests and nonstandard roots never touch the real
+    // home.
     let parent = root.deletingLastPathComponent()
     guard parent.lastPathComponent == ".agents", root.lastPathComponent == "skills" else { return [root] }
     return [root, parent.deletingLastPathComponent().appendingPathComponent(".claude/skills")]
@@ -395,8 +393,8 @@ public enum SubagentSkill {
   ) throws {
     let fm = FileManager.default
     let bases = roots(root)
-    // Preflight both locations before changing either. A personal skill at
-    // one path must not be shadowed by a different version at the other.
+    // Preflight both locations before changing either: a personal skill at one path must not be
+    // shadowed by a different version at the other.
     func replaceable(_ dir: URL) throws -> Bool {
       if let target = link(dir) { return bundled(target) }
       var directory: ObjCBool = false
@@ -418,8 +416,8 @@ public enum SubagentSkill {
         continue
       }
       if previous == bundledFile.deletingLastPathComponent().path { continue }
-      // Keep any accompanying files outside discovery, even if they appeared
-      // during the swap. The staged path is already the permanent backup.
+      // Keep any accompanying files outside discovery, even ones that appeared during the swap. The
+      // staged path is already the permanent backup.
       let backups = base.deletingLastPathComponent().appendingPathComponent("walrus-skill-backups")
       try fm.createDirectory(at: backups, withIntermediateDirectories: true)
       let staged = backups.appendingPathComponent(UUID().uuidString)
@@ -437,7 +435,7 @@ public enum SubagentSkill {
     }
   }
 
-  /// Older versions only recorded the setup choice through the presence of the installed file.
+  /// Older versions recorded the setup choice only by the installed file's presence.
   public static func syncGlobalSkill(
     config: WalrusConfig, bundledFile: URL, root: URL = defaultGlobalSkillsRoot
   ) throws {

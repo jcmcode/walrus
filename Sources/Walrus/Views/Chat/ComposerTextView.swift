@@ -3,13 +3,12 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WalrusCore
 
-/// Keys the composer intercepts (popups, send, history). Everything else edits text.
+/// Everything else edits text.
 enum ComposerKey { case enter, tab, backtab, escape, up, down, deleteBackward }
 
-/// What the `NSTextView` actually holds, for a composer whose draft can be rewritten from
-/// outside (`AppModel.draftRestores`). The view installs a new `text` only on its next
-/// update, and never over an IME composition, so for a while its edits are made to an
-/// older revision of the draft than the model has.
+/// What the `NSTextView` actually holds. It installs a new `text` only on its next update, and
+/// never over an IME composition, so for a while its edits are made to an older revision than the
+/// model has (`AppModel.draftRestores`).
 @MainActor
 final class ComposerEditorSync {
   /// The draft revision whose text the view last installed (or already showed).
@@ -29,23 +28,20 @@ final class ComposerEditorSync {
   var buffer = ""
   /// The view's contents just before the edit being reported to the binding.
   var editedFrom = ""
-  /// Reloads this composer from the model's draft after another composer of the same
-  /// thread edited it (`ComposerPeers`).
+  /// Reloads after another composer of the same thread edited the draft (`ComposerPeers`).
   var adopt: (() -> Void)?
 }
 
-/// The composer's editor: a plain-text `NSTextView` that grows from one line to
-/// `maxLines` and then scrolls.
+/// A plain-text `NSTextView` that grows from one line to `maxLines` and then scrolls.
 ///
-/// It replaces a SwiftUI `TextField` because the field editor behind one swallows
-/// file and image drops (typing the file's path into your message) and ignores
-/// pasted images. Here a pasted screenshot, a Finder copy or a drop of files or
-/// images goes to `onAttach` as attachments, and the text you're writing stays as it was.
+/// Not a SwiftUI `TextField`: its field editor swallows file and image drops (typing the path into
+/// the message) and ignores pasted images. Here those go to `onAttach`, and the text being written
+/// stays as it was.
 struct ComposerTextView: NSViewRepresentable {
   @Binding var text: String
   /// Mirrors whether the editor is first responder. Setting it true asks for focus.
   @Binding var focused: Bool
-  /// Height the text needs, clamped to 1…`maxLines` lines. Drives the SwiftUI frame.
+  /// Height the text needs, clamped to 1…`maxLines` lines.
   @Binding var height: CGFloat
   /// True while an attachable drag hovers the editor (the pane shows its drop overlay).
   @Binding var dropTargeted: Bool
@@ -53,7 +49,7 @@ struct ComposerTextView: NSViewRepresentable {
   var revision = 0
   var sync: ComposerEditorSync?
   private static let maxLines: CGFloat = 12
-  /// Gets the key and its modifiers (only ⇧⌃⌥⌘); returns true if it consumed the key.
+  /// Modifiers are only ⇧⌃⌥⌘. Returns true if it consumed the key.
   var onKey: (ComposerKey, NSEvent.ModifierFlags) -> Bool
   var onAttach: (DroppedContent) -> Void
 
@@ -132,16 +128,15 @@ struct ComposerTextView: NSViewRepresentable {
     }
     if needsLayout { coordinator.recomputeHeight(tv) }
     if !isEnabled || coordinator.covered {
-      // Archived / handed off while focused, or behind the editor: don't keep taking keys. Any
-      // composer may be put there, so it is seen to here and not left to each owner.
+      // Archived, handed off, or behind the editor while focused: don't keep taking keys. Any
+      // composer may be put there, so it is handled here, not by each owner.
       if let window = tv.window, window.firstResponder === tv {
         DispatchQueue.main.async {
           if !coordinator.parent.isEnabled || coordinator.covered, window.firstResponder === tv { window.makeFirstResponder(nil) }
         }
       }
     } else if focused, tv.window?.firstResponder !== tv {
-      // Only ever *take* focus here; losing it happens when something else becomes first
-      // responder (see `Coordinator.syncFocus`).
+      // Only ever *take* focus here; losing it is `Coordinator.syncFocus`'s job.
       coordinator.requestFocus(tv)
     }
   }
@@ -162,10 +157,9 @@ struct ComposerTextView: NSViewRepresentable {
 
   final class Coordinator: NSObject, NSTextViewDelegate {
     var parent: ComposerTextView
-    /// `workspaceCovered`, for requests that land later.
+    /// For requests that land later.
     var covered = false
-    /// Per-editor undo. The window's shared manager would let ⌘Z in one split pane
-    /// walk back into (and wipe) another pane's draft.
+    /// Per editor: with the window's shared manager, ⌘Z could wipe another pane's draft.
     let undo = UndoManager()
     private var style: (design: Font.Design, text: Color, accent: Color)?
     private var pendingHeight: CGFloat?
@@ -174,8 +168,7 @@ struct ComposerTextView: NSViewRepresentable {
 
     func undoManager(for view: NSTextView) -> UndoManager? { undo }
 
-    /// AppKit keeps these attributes between updates. Reapplying them while typing
-    /// can invalidate text layout even when only the surrounding transcript changed.
+    /// AppKit keeps these; reapplying them while typing can invalidate text layout for nothing.
     @MainActor @discardableResult
     func applyStyleIfNeeded(_ tv: NSTextView) -> Bool {
       let next = (design: Theme.palette.uiDesign, text: Theme.text, accent: Theme.accent)
@@ -196,8 +189,7 @@ struct ComposerTextView: NSViewRepresentable {
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
-      // During an edit textDidChange records the new selection with the text.
-      // An install from SwiftUI also sets the selection before updating buffer.
+      // Edits are recorded in textDidChange; an install sets the selection before updating buffer.
       guard let tv = notification.object as? NSTextView, let sync = parent.sync,
         tv.string == sync.buffer, sync.selection != tv.selectedRange() else { return }
       let previous = sync.cursor(in: sync.buffer)
@@ -225,8 +217,7 @@ struct ComposerTextView: NSViewRepresentable {
     }
 
     func recomputeHeight(_ tv: NSTextView) {
-      // Before the first layout pass the view has no width, and wrapping against zero
-      // would report every character on its own line.
+      // Before the first layout there is no width, and every character would wrap to its own line.
       guard tv.bounds.width >= 1, let lm = tv.layoutManager, let tc = tv.textContainer else { return }
       lm.ensureLayout(for: tc)
       let line = lm.defaultLineHeight(for: tv.font ?? ComposerTextView.nsFont()) + 2
@@ -245,8 +236,7 @@ struct ComposerTextView: NSViewRepresentable {
       }
     }
 
-    /// Make `tv` first responder once it's in a window, unless the request went stale
-    /// (focus moved elsewhere, or the composer was disabled) by the time this runs.
+    /// Once it's in a window, unless focus moved or the composer was disabled by then.
     func requestFocus(_ tv: NSTextView) {
       DispatchQueue.main.async { [weak tv] in
         guard let tv, self.parent.focused, !self.covered, tv.isEditable, let window = tv.window,
@@ -256,9 +246,8 @@ struct ComposerTextView: NSViewRepresentable {
       }
     }
 
-    /// Sets `focused` from AppKit's actual first responder. Deferred because a responder
-    /// change can happen inside a SwiftUI update (a pane being torn down), and read at
-    /// run time so a burst of changes settles on the truth.
+    /// From the actual first responder. Deferred because a responder change can happen inside a
+    /// SwiftUI update; read at run time so a burst of changes settles on the truth.
     func syncFocus(_ tv: NSTextView) {
       DispatchQueue.main.async { [weak tv] in
         let isFirst = tv.map { $0.window?.firstResponder === $0 } ?? false
@@ -271,7 +260,7 @@ struct ComposerTextView: NSViewRepresentable {
       parent.dropTargeted = t
     }
 
-    /// Stage off the main thread (file copies, HEIC/TIFF → PNG), then hand to the composer.
+    /// Staged off the main thread (file copies, HEIC/TIFF → PNG).
     func attach(_ payload: AttachmentPayload) {
       Task { @MainActor in
         self.parent.onAttach(await payload.resolve())
@@ -280,16 +269,14 @@ struct ComposerTextView: NSViewRepresentable {
   }
 }
 
-/// What a paste or drop adds to a message: files and images for the tray, and folders, which
-/// go into the text as paths (`AttachmentStaging.folderMentions`).
+/// Files and images go to the tray, folders into the text (`AttachmentStaging.folderMentions`).
 struct DroppedContent: Sendable {
   var attachments: [Attachment] = []
   var folders: [URL] = []
   var isEmpty: Bool { attachments.isEmpty && folders.isEmpty }
 }
 
-/// What a paste or drop carried, read synchronously while the pasteboard is still valid
-/// and resolved into attachments later, off the main thread.
+/// Read while the pasteboard is still valid; resolved into attachments off the main thread.
 enum AttachmentPayload: Sendable {
   case files([URL])
   case image(Data, typeIdentifier: String)
@@ -309,7 +296,7 @@ enum AttachmentPayload: Sendable {
     }.value
   }
 
-  /// Image types worth attaching, formats agents take as-is first.
+  /// Formats agents take as-is first.
   static let imageTypes: [NSPasteboard.PasteboardType] = [
     .png, .init(UTType.jpeg.identifier), .init(UTType.gif.identifier), .init(UTType.webP.identifier),
     .init(UTType.heic.identifier), .tiff,
@@ -325,10 +312,9 @@ enum AttachmentPayload: Sendable {
     return urls.filter { AttachmentStaging.isAttachableFile($0) || AttachmentStaging.isFolder($0) }
   }
 
-  /// The attachable content of a pasteboard: files and folders first, else image data.
-  /// With `preferText`, a pasteboard that also carries real text is left to the text
-  /// path: Office and friends put a picture of copied text beside the text. A lone URL
-  /// doesn't count as text, since browsers' "Copy Image" puts the image's address there.
+  /// Files and folders first, else image data. With `preferText`, a pasteboard that also carries
+  /// real text is left to the text path: Office puts a picture of copied text beside the text. A
+  /// lone URL doesn't count as text, since browsers' "Copy Image" puts the image's address there.
   static func read(_ pb: NSPasteboard, preferText: Bool) -> AttachmentPayload? {
     let urls = fileURLs(in: pb)
     if !urls.isEmpty { return .files(urls) }
@@ -348,21 +334,18 @@ enum AttachmentPayload: Sendable {
   }
 }
 
-/// Routes keys to the composer and turns pastes/drops of files or images into attachments.
 final class ComposerNSTextView: NSTextView {
   weak var coordinator: ComposerTextView.Coordinator?
-  /// The current drag is one we turn into attachments (so super never sees any of it).
+  /// The current drag is one we turn into attachments, so super never sees any of it.
   private var interceptingDrag = false
 
-  /// Files and images become attachments; plain text still drags in as text. Overridden
-  /// rather than just registered: NSTextView re-registers this list whenever it becomes
-  /// editable again, and its default would bring back RTF, HTML, PDF and friends.
+  /// Overridden rather than registered: NSTextView re-registers this list whenever it becomes
+  /// editable, and its default would bring back RTF, HTML, PDF and friends.
   override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
     [.fileURL] + AttachmentPayload.imageTypes + [.string]
   }
 
-  /// A click that brings the window forward also puts the caret here, like a click on a
-  /// terminal (`WalrusTerminalView`): otherwise the keyboard stayed wherever it was before.
+  /// A click that brings the window forward also puts the caret here (as `WalrusTerminalView`).
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { isEditable }
 
   override func mouseDown(with event: NSEvent) {
@@ -384,7 +367,7 @@ final class ComposerNSTextView: NSTextView {
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
-    // A focus request made before the view had a window (first appearance) lands now.
+    // A focus request made before the view had a window lands now.
     if window != nil, let c = coordinator, c.parent.focused { c.requestFocus(self) }
   }
 
@@ -418,7 +401,7 @@ final class ComposerNSTextView: NSTextView {
     nextResponder?.tryToPerform(#selector(cancelOperation(_:)), with: sender)
   }
 
-  /// Tab moves focus, as it did in the text field, rather than typing a tab character.
+  /// Tab moves focus rather than typing a tab character.
   override func insertTab(_ sender: Any?) { window?.selectNextKeyView(sender) }
   override func insertBacktab(_ sender: Any?) { window?.selectPreviousKeyView(sender) }
 
@@ -460,7 +443,7 @@ final class ComposerNSTextView: NSTextView {
   // (text), decided once on entry so the AppKit callbacks stay paired.
 
   override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    // Under a file being read, AppKit still offers it the drag.
+    // AppKit still offers it the drag under a file being read.
     guard coordinator?.covered != true else { return [] }
     interceptingDrag = isEditable && AttachmentPayload.canAttach(from: sender.draggingPasteboard)
     guard interceptingDrag else { return isEditable ? super.draggingEntered(sender) : [] }

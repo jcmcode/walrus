@@ -1,21 +1,17 @@
 import Foundation
 
-/// The few transcript facts that cards, headers and the island show. `ThreadSession.summary`
-/// keeps them current incrementally and publishes them only when one changes, so a view that
-/// reads it doesn't re-run (and rescan the transcript) on every ~24 ms streaming flush.
+/// The few transcript facts that cards, headers and the island show. Published only when one
+/// changes, so their readers don't re-run on every ~24 ms streaming flush.
 public struct TranscriptSummary: Equatable, Sendable {
   public private(set) var toolCount = 0
   public private(set) var userTurnCount = 0
-  /// Title of the newest tool call.
   public private(set) var lastToolTitle: String?
-  /// Full text of the newest user message.
   public private(set) var lastUserPrompt: String?
-  /// First non-blank line (at most `replyLineLimit` characters) of the reply since the
-  /// newest user message: the first line of `SubagentCoordinator.latestAssistantOutput`.
+  /// First non-blank line (at most `replyLineLimit` characters) of the reply since the newest user
+  /// message.
   public private(set) var replyLine: String?
-  /// `IslandActivity.liveSummary` for the phases that read the transcript. Each is bounded
-  /// (the current turn's last 16 items, 512 scanned characters), so refreshing them per flush
-  /// is cheap, and they settle once a streaming line passes the preview length.
+  /// `IslandActivity.liveSummary` for the phases that read the transcript. Each is bounded (the
+  /// current turn's last 16 items, 512 characters), so a refresh per flush is cheap.
   private var islandWorking: String?
   private var islandFinished: String?
   private var islandFailed: String?
@@ -31,8 +27,7 @@ public struct TranscriptSummary: Equatable, Sendable {
       lastToolIndex: items.lastIndex { $0.kind == .tool } ?? -1)
   }
 
-  /// The island's one-line detail for a row in `phase`, as `IslandActivity.liveSummary`
-  /// computes it over the full transcript (without a permission prompt).
+  /// `IslandActivity.liveSummary` for `phase` (without a permission prompt).
   package func islandDetail(phase: IslandActivity.Phase) -> String? {
     switch phase {
     case .working: return islandWorking
@@ -56,8 +51,7 @@ public struct TranscriptSummary: Equatable, Sendable {
     }
   }
 
-  /// Everything except the counts. Reads only the indexed rows and the current turn, so it
-  /// stays O(turn) rather than O(transcript).
+  /// Everything except the counts. Stays O(turn) rather than O(transcript).
   mutating func refreshTail(_ items: [ChatItem], lastUserIndex: Int, lastToolIndex: Int) {
     lastToolTitle = items.indices.contains(lastToolIndex) ? items[lastToolIndex].tool?.title : nil
     lastUserPrompt = items.indices.contains(lastUserIndex) ? items[lastUserIndex].text : nil
@@ -73,8 +67,8 @@ public struct TranscriptSummary: Equatable, Sendable {
     islandFailed = IslandActivity.liveSummary(items: items, permission: nil, phase: .failed)
   }
 
-  /// The first line with any non-whitespace, trimmed and cut at `limit` characters, without
-  /// splitting (or even reading) the rest of a long streaming message.
+  /// The first non-blank line, trimmed and cut at `limit`, without reading the rest of a long
+  /// message.
   package static func firstLine(_ text: String, limit: Int) -> String? {
     var line = ""
     var length = 0

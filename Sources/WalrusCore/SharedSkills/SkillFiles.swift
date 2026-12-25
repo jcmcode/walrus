@@ -11,14 +11,14 @@ func skillIO(_ path: String) -> SkillProblem {
   SkillProblem("\(path) — \(String(cString: strerror(errno)))")
 }
 
-/// Pin each directory. Never traverse a checkout link, even if an ancestor was
-/// exchanged after validation. Directory reads must fail closed on invalid names.
+/// Pins each directory. Never traverse a checkout link, even if an ancestor was exchanged after
+/// validation. Directory reads must fail closed on invalid names.
 final class SkillFolder {
   let fd: Int32
   deinit { close(fd) }
 
-  /// Foundation shortens these macOS system paths. Normalize just the system
-  /// prefix, without resolving any link controlled by an import or checkout.
+  /// Foundation shortens these macOS system paths. Normalize just the system prefix, without
+  /// resolving any link controlled by an import or checkout.
   static func absolute(_ path: String) -> String {
     for root in ["/tmp", "/var", "/etc"] where path == root || path.hasPrefix(root + "/") {
       return "/private" + path
@@ -78,8 +78,8 @@ final class SkillFolder {
     return data
   }
 
-  /// mkdirat and unlinkat follow intermediate links. Pass those calls a
-  /// single component, relative to a freshly opened, no-follow descriptor.
+  /// mkdirat and unlinkat follow intermediate links: pass them a single component, relative to a
+  /// freshly opened, no-follow descriptor.
   func parent(of path: String) throws -> (SkillFolder, String) {
     guard let slash = path.lastIndex(of: "/") else { return (self, path) }
     return (try SkillFolder(String(path[..<slash]), in: fd), String(path[path.index(after: slash)...]))
@@ -110,7 +110,7 @@ struct SkillFiles {
     [".git", ".ds_store", "__macosx"].contains(name.lowercased())
   }
 
-  /// Reject ambiguous trees before writing, including aliases on default APFS.
+  /// Rejects ambiguous trees before writing, including aliases on default APFS.
   mutating func add(_ name: String, data: Data?, mode: Int, importing: Bool = true) throws {
     let parts = name.components(separatedBy: "/")
     guard parts.count <= 32, name.utf8.count <= 900, !name.contains("\\"), !name.contains(":"),
@@ -134,8 +134,8 @@ struct SkillFiles {
     }
   }
 
-  /// Resolve links only against the bounded, in-memory tree. Archive entries
-  /// never become filesystem links, and a wrapper cannot refer to its siblings.
+  /// Resolve links only against the bounded, in-memory tree. Archive entries never become
+  /// filesystem links, and a wrapper cannot refer to its siblings.
   func expanded() throws -> Self {
     guard !links.isEmpty else { return self }
     let unsafe = SkillProblem("A shortcut points outside this skill, is broken or leads back to itself.")
@@ -190,8 +190,8 @@ struct SkillFiles {
           guard count > 0 else { throw skillIO(name) }
           var data = Data(bytes.prefix(count))
           if data.first == 47 {
-            // An absolute folder shortcut can be rebased only if it points
-            // back inside the pinned import root. ZIP targets stay relative.
+            // An absolute folder shortcut can be rebased only if it points back inside the pinned
+            // import root. ZIP targets stay relative.
             var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
             guard fcntl(folder.fd, F_GETPATH, &buffer) == 0,
               let target = String(data: data, encoding: .utf8) else { throw skillIO(path) }

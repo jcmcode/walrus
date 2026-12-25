@@ -1,10 +1,8 @@
 import AppKit
 import Observation
 
-/// Whether at least one regular Walrus window is partly on screen. Not whether the app is
-/// active: people keep Walrus beside their editor and expect its git badges to follow their
-/// edits. Background pollers gate on this, so an app left buried for hours spawns nothing, and
-/// catch up the moment it shows.
+/// Whether a regular Walrus window is partly on screen, not whether the app is active: people keep
+/// it beside their editor and expect its git badges to follow. Background pollers gate on this.
 @MainActor
 @Observable
 final class AppActivity {
@@ -34,8 +32,7 @@ final class AppActivity {
     }
   }
 
-  /// Panels (the island, popovers) stay on screen while the main windows are buried,
-  /// so only regular windows count as "visible".
+  /// Panels (island, popovers) stay on screen while the main windows are buried: don't count them.
   private static func measure() -> Bool {
     let app = NSApplication.shared
     guard !app.isHidden else { return false }
@@ -60,11 +57,9 @@ final class AppActivity {
     for handler in handlers { handler(now) }
   }
 
-  /// Called with the new state on every foreground/background transition.
   func onChange(_ handler: @escaping (Bool) -> Void) { handlers.append(handler) }
 
-  /// Waits `interval` between polls. In the background it waits until the app comes back, and
-  /// then returns at once. Returns early on cancellation.
+  /// Waits `interval` between polls; in the background, until the app comes back or is cancelled.
   func pause(_ interval: Duration) async {
     let id = UUID()
     await withTaskCancellationHandler {

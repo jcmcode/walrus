@@ -1,8 +1,7 @@
 import SwiftUI
 import WalrusCore
 
-/// Message box + agent pickers, `/` slash commands, `@file` fuzzy autocomplete,
-/// follow-up queuing, and prompt history. Enter sends, Shift-Enter inserts a newline.
+/// Enter sends, Shift-Enter inserts a newline.
 struct ComposerView: View {
   @Environment(AppModel.self) private var model
   @Environment(\.workspaceCovered) private var covered
@@ -11,39 +10,34 @@ struct ComposerView: View {
   @State private var history = PromptHistory()
   @State private var focused = false
   @State private var editorHeight: CGFloat = 18
-  /// `model.draftRestores` for this thread as of the last time `text` was loaded from the
-  /// model. Behind it, the draft was rewritten from outside and the editor hasn't caught up.
+  /// `model.draftRestores` as of the last time `text` was loaded from the model. Behind it, the
+  /// draft was rewritten from outside and the editor hasn't caught up.
   @State private var restoresSeen = 0
-  /// What the text view itself holds, which can lag `text` (see `ComposerEditorSync`).
   @State private var editor = ComposerEditorSync()
   /// Bound to the thread's pane so its drop overlay also shows over the editor.
   var dropTargeted: Binding<Bool> = .constant(false)
-  /// The unified chat's layout: one agent-and-model menu at the bottom right (which can
-  /// also hand the chat to another agent), an attach button, and quieter chrome.
+  /// The unified chat's layout: one agent-and-model menu at the bottom right (which can hand the
+  /// chat to another agent), an attach button, and quieter chrome.
   var unified = false
 
-  /// Anything but whitespace. Asked by every option-bar density in each pass (several
-  /// times per keystroke), so it stops at the first such character instead of trimming
-  /// a copy of the whole draft.
+  /// Asked by every option-bar density several times per keystroke, so it stops at the first
+  /// non-whitespace character instead of trimming a copy of the draft.
   private var hasText: Bool {
     !text.unicodeScalars.allSatisfy(CharacterSet.whitespacesAndNewlines.contains)
   }
-  /// The draft revision this composer should show: rewrites from outside
-  /// (`model.draftRestores`) and edits made in another composer of the same thread
-  /// (`ComposerPeers`), such as a subagent open both in a pane and in its parent's sheet.
+  /// The draft revision this composer should show: rewrites from outside (`model.draftRestores`)
+  /// and edits made in another composer of the same thread (`ComposerPeers`).
   private var currentRevision: Int {
     model.composerRevision(session.thread.id)
   }
-  /// The draft is changing under this composer: a queued prompt's edit is on its way back,
-  /// or a newer revision hasn't reached the editor. Keys that act on the empty composer
-  /// (answering a permission prompt) wait for it.
+  /// The draft is changing under this composer: a queued prompt is on its way back, or a newer
+  /// revision hasn't reached the editor. Keys that act on an empty composer wait for it.
   private var draftInFlight: Bool {
     session.returningEdit || restoresSeen != currentRevision || editor.installed != currentRevision
   }
   private var attachments: [Attachment] { model.draftAttachments[session.thread.id] ?? [] }
-  /// Something to send: text, attachments, or both.
   private var canSend: Bool { hasText || !attachments.isEmpty }
-  /// A turn is in progress (stop button visible). Messages can still be queued!
+  /// A turn is in progress (stop button visible). Messages can still be queued.
   private var turnRunning: Bool { session.status == .working || session.status == .needsInput }
 
   private var suggestions: ComposerSuggestions {
@@ -116,8 +110,7 @@ struct ComposerView: View {
     .frame(maxWidth: .infinity)
     .themedSurface(.content)
     .task(id: unified) {
-      // The model menu lists every agent's models; fetch what they advertised when unified
-      // chat is on, including if it is turned on mid-session.
+      // Also when unified chat is turned on mid-session.
       guard unified, model.statusOffers == nil, !Snapshots.isIsolatedRun else { return }
       model.refreshStatusOffers()
     }
@@ -125,10 +118,10 @@ struct ComposerView: View {
       reloadDraft()
       focused = !covered && model.selection == session.thread.id && model.quietPane != session.thread.id
       if model.quietPane == session.thread.id { model.quietPane = nil }
-      // Another composer of this thread edited the draft: show it. Not this one's own edits.
+      // Another composer of this thread edited the draft; not this one's own edits.
       editor.adopt = { [self] in reloadDraft() }
       model.composerPeers.join(session.thread.id, editor)
-      // A message being opened here: Return belongs to the find bar, not to the draft.
+      // A message being opened here: Return belongs to the find bar, not the draft.
       if TranscriptCommands.shared.claimsKeyboard(session.thread.id) { focused = false }
     }
     .onDisappear {
@@ -136,8 +129,8 @@ struct ComposerView: View {
     }
     .onChange(of: focused) { _, isFocused in
       if isFocused { model.warmPromptRecall(for: session.thread) }
-      // Only a chat that isn't in front yet: selecting the one that is brings it out from behind
-      // the editor, and a focus landing just after the user maximized it must not.
+      // Only a chat that isn't in front yet: selecting the front one brings it out from behind the
+      // editor, which a focus landing just after the user maximized it must not.
       if isFocused, model.selection != session.thread.id, model.workspace.threadIDs.contains(session.thread.id) {
         model.selection = session.thread.id
       }
@@ -153,7 +146,7 @@ struct ComposerView: View {
       if request?.thread == session.thread.id, !covered { focused = true }
     }
     .onChange(of: model.draftRestores[session.thread.id]) { _, _ in
-      // A send, return or insertion supersedes any recalled prompt this editor was showing.
+      // A send, return or insertion supersedes any recalled prompt being shown.
       history.reset()
       reloadDraft()
     }
@@ -170,35 +163,30 @@ struct ComposerView: View {
       : "Message \(session.spec.name)…  \(hint)"
   }
 
-  /// An attachment is a file of this Mac wherever the agent runs; only the Files panel that
-  /// shows pictures isn't there for a remote chat.
+  /// A file of this Mac wherever the agent runs; a remote chat only lacks the Files panel.
   private func openAttachment(_ path: String) {
     if session.thread.isRemote { FileActions.openAttachment(path) } else { model.openFile(path, in: session.thread.id) }
   }
 
-  /// Show the model's draft as it is now, and count its revision as seen.
+  /// Shows the model's draft and counts its revision as seen.
   private func reloadDraft() {
     text = model.drafts[session.thread.id] ?? ""
     restoresSeen = currentRevision
   }
 
-  /// A focus request made just before the pane was covered lands after it. Read when it does,
-  /// so a composer that can't be seen never takes the keyboard.
+  /// Checked when focus lands, so a composer covered meanwhile never takes the keyboard.
   private var editorFocus: Binding<Bool> {
     Binding(get: { focused && !covered }, set: { focused = $0 })
   }
 
-  /// The editor writes through here, so the model's draft changes in the same step as the
-  /// text. Copied over later (in an `onChange`), a returned prompt merged in between would
-  /// be overwritten by the older keystroke, or the keystroke by the merge.
+  /// Changes the model's draft in the same step as the text. Copied later (in an `onChange`), a
+  /// returned prompt merged in between and the keystroke would overwrite each other.
   private var editorText: Binding<String> {
     Binding(get: { text }, set: { nativeEdit($0) })
   }
 
-  /// An edit made in the text view. Until the view has installed the newest revision of
-  /// the draft, it edits an older one: every such edit (not only the first, since an IME
-  /// composition keeps the view from installing for a while) is made to the model's draft
-  /// instead, from what the view held just before it.
+  /// Until the text view has installed the newest revision (an IME composition can delay it), every
+  /// edit is made to the model's draft instead, from what the view held just before it.
   private func nativeEdit(_ value: String) {
     let id = session.thread.id
     let current = currentRevision
@@ -209,14 +197,14 @@ struct ComposerView: View {
     setText(placed)
   }
 
-  /// Every edit made here goes through this; text loaded from the model (`onAppear`, a
-  /// restore) is assigned directly. A prompt recalled with ⌘↑ is not the draft: what was
-  /// typed before stays saved, so leaving the thread or quitting mid-recall can't lose it.
+  /// Every edit made here goes through this; text loaded from the model is assigned directly. A
+  /// prompt recalled with ⌘↑ is not the draft: what was typed before stays saved, so leaving the
+  /// thread or quitting mid-recall can't lose it.
   ///
-  /// An edit that lands after the draft was rewritten from outside but before the editor
-  /// loaded the result is made to the rewritten draft instead, so neither overwrites the
-  /// other (`ReturnedPrompt.rebase`). If it can't be placed, the rewrite wins: a returned
-  /// prompt may be the only copy of what the user wrote, and a keystroke is easy to redo.
+  /// An edit that lands after the draft was rewritten from outside but before the editor loaded the
+  /// result is made to the rewritten draft, so neither overwrites the other
+  /// (`ReturnedPrompt.rebase`). If it can't be placed, the rewrite wins: a returned prompt may be
+  /// the only copy of what the user wrote, and a keystroke is easy to redo.
   private func setText(_ value: String) {
     let id = session.thread.id
     var value = value
@@ -262,7 +250,7 @@ struct ComposerView: View {
               .font(Theme.mono(10))
               .foregroundStyle(Theme.textFaint)
           }
-          // No ids from a session host that predates queue editing: the rows are display-only.
+          // A session host that predates queue editing sends no ids: the rows are display-only.
           if let ids = session.queuedIDs, ids.indices.contains(idx) {
             QueuedRowControls(
               steer: session.steerableIDs.contains(ids[idx]) ? { session.steerQueued(ids[idx]) } : nil,
@@ -389,13 +377,12 @@ struct ComposerView: View {
     }
   }
 
-  /// The harness and model this chat runs on, and every other agent's models: picking one of
-  /// those continues this chat on that agent (`AppModel.applyUnifiedPick`).
+  /// Picking another agent's model continues this chat there (`AppModel.applyUnifiedPick`).
   private func unifiedPicker(groups: [UnifiedModelCatalog.Group], showsAgentName: Bool) -> some View {
     let thread = session.thread
     let blocker = model.agentSwitchBlocker(thread)
-    // Off only when the menu offers nothing: no model of this agent to pick (cached offers
-    // count, so a session still connecting can be set up) and no other agent to switch to.
+    // Off only when the menu offers nothing: no model of this agent (cached offers count, so a
+    // session still connecting can be set up) and no other agent to switch to.
     let ownModels = groups.first { $0.agent == thread.agent }?.entries.contains { $0.model != nil } ?? false
     let otherAgents = blocker == nil && groups.contains { $0.agent != thread.agent }
     return UnifiedModelPicker(
@@ -461,7 +448,7 @@ struct ComposerView: View {
     } label: {
       Image(systemName: "ellipsis")
         .font(.system(size: 10, weight: .bold))
-        // Tinted while a toggle inside is on, as in a new chat.
+        // Tinted while a toggle inside is on.
         .foregroundStyle(items.contains(where: \.isOn) ? Theme.accent : Theme.textMuted)
     }
     .menuStyle(.borderlessButton)
@@ -537,7 +524,7 @@ struct ComposerView: View {
     .help((detail.map { $0 + "\n" } ?? "") + (iconOnly ? "\(title): \(value)" : title))
   }
 
-  /// Use the short effort label for thought-level options, and the setting name for the rest.
+  /// The short effort label for thought-level options, and the setting name for the rest.
   private static func settingPrefix(_ s: SessionSetting) -> String {
     if s.category == "thought_level" {
       let n = s.name.lowercased()
@@ -575,17 +562,14 @@ struct ComposerView: View {
 
   // MARK: Behaviour
 
-  /// Returns true when the composer consumed the key; otherwise the editor handles it.
-  /// Modifiers are matched exactly: ⇧⌘↑ must stay "select to start" rather than load
-  /// history over the draft, and ⇧-/⌥-/⌃-Return insert a line break.
+  /// True when the composer consumed the key. Modifiers are matched exactly: ⇧⌘↑ must stay "select
+  /// to start" and not load history, and ⇧-/⌥-/⌃-Return insert a line break.
   private func handleKey(_ key: ComposerKey, _ modifiers: NSEvent.ModifierFlags) -> Bool {
     let plain = modifiers.isEmpty
-    // ⇧Tab steps the permission mode, like the agents' own CLIs. With nowhere to step,
-    // it moves focus as before.
+    // ⇧Tab steps the permission mode, like the agents' CLIs, or else moves focus.
     if key == .backtab { return modifiers == .shift && cycleMode() }
-    // ⌥⌘⏎ answers a pending permission with "always allow". Only this explicit chord
-    // does: plain ⏎ keeps answering with the agent's first allow option. Not ⌘⏎, which
-    // the diff panel shows for Commit: a slip there must not grant a standing permission.
+    // Only this chord answers a permission with "always allow"; plain ⏎ picks the first allow
+    // option. Not ⌘⏎, the diff panel's Commit: a slip must not grant a standing permission.
     if key == .enter, modifiers == [.command, .option] { return allowAlways() }
     if key != .up && key != .down && !plain { return false }
     if plain, suggestions.handle(key) { return true }
@@ -624,7 +608,7 @@ struct ComposerView: View {
     case .backtab:
       return false
     case .deleteBackward:
-      // Backspace in an empty box takes back the last attachment, like a chip field.
+      // Backspace in an empty box takes back the last attachment.
       if text.isEmpty, let last = attachments.last {
         model.removeAttachments([last], from: session.thread.id)
         return true
@@ -639,14 +623,14 @@ struct ComposerView: View {
     if let next { setText(next) }
   }
 
-  /// False when there is no other mode to step to (the key then moves focus).
+  /// False when there is no other mode (the key then moves focus).
   private func cycleMode() -> Bool {
     guard let next = ModeCycle.nextMode(after: session.currentMode, in: session.modes) else { return false }
     session.setMode(next)
     return true
   }
 
-  /// Only with an empty box, like ⏎ and ⎋: with something to send the chord is left alone.
+  /// Only with an empty box, like ⏎ and ⎋.
   private func allowAlways() -> Bool {
     if draftInFlight, session.permission != nil { return true }
     guard !canSend, let p = session.permission,
@@ -658,9 +642,8 @@ struct ComposerView: View {
 
   private func submit() {
     guard canSend else { return }
-    // Text and tray are sent as one revision. Prompts that just came back put their files
-    // in the tray at once but reach the editor's text only on its next update: show them
-    // first, and leave sending to the next press.
+    // Text and tray are sent as one revision. Returned prompts reach the tray before the editor's
+    // text: show them first, and leave sending to the next press.
     let current = currentRevision
     if restoresSeen != current || editor.installed != current {
       if restoresSeen != current { reloadDraft() }
@@ -670,7 +653,7 @@ struct ComposerView: View {
   }
 }
 
-/// The option pills' outline; the unified chat draws them as plain text.
+/// The option pills' outline; the unified chat draws plain text.
 private struct PillChrome: ViewModifier {
   let quiet: Bool
   func body(content: Content) -> some View {
@@ -721,10 +704,9 @@ struct ContextRing: View {
   }
 }
 
-/// The composers mounted for each thread. A thread can show two at once (a subagent in a
-/// pane and in its parent's detail sheet); an edit in one is adopted by the others, which
-/// would otherwise overwrite it with their next keystroke. Not model state: an edit
-/// invalidates only the other composers of that thread, and only when there are any.
+/// The composers mounted for each thread. A thread can show two at once (a subagent in a pane and
+/// in its parent's sheet); an edit in one is adopted by the others, which would otherwise overwrite
+/// it with their next keystroke. Not model state, so an edit invalidates only those composers.
 @MainActor
 final class ComposerPeers {
   private final class Weak {
@@ -734,7 +716,7 @@ final class ComposerPeers {
   private var editors: [UUID: [Weak]] = [:]
   private var revisions: [UUID: Int] = [:]
 
-  /// Bumped by every edit another composer of the thread must adopt.
+  /// Bumped by every edit another composer must adopt.
   func revision(_ thread: UUID) -> Int { revisions[thread] ?? 0 }
 
   func join(_ thread: UUID, _ sync: ComposerEditorSync) {
@@ -748,8 +730,7 @@ final class ComposerPeers {
     editors[thread] = list.isEmpty ? nil : list
   }
 
-  /// `sync`'s composer changed the draft. True when another composer was told (and the
-  /// revision moved); false, at no cost, when it is the only one.
+  /// True when another composer was told (and the revision moved).
   func edited(_ thread: UUID, by sync: ComposerEditorSync) -> Bool {
     let others = (editors[thread] ?? []).compactMap(\.sync).filter { $0 !== sync }
     guard !others.isEmpty else { return false }
@@ -759,8 +740,7 @@ final class ComposerPeers {
   }
 }
 
-/// An on/off agent setting (Claude's fast mode, ultracode) as a chip, in a running chat's
-/// composer and in a new chat's.
+/// An on/off agent setting (Claude's fast mode, ultracode) as a chip.
 struct SettingToggleChip: View {
   let setting: SessionSetting
   let action: () -> Void

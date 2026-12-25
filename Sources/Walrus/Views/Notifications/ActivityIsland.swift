@@ -56,8 +56,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     refresh()
   }
 
-  /// Session observation drives content changes. The clock expires announcements, tracks
-  /// pointer display changes in active-display mode, and guards against frame drift.
+  /// Expires peeks/completions, tracks active display changes, and guards against frame drift.
   func tick(now: Date = Date()) {
     // Never retract a peek banner while the pointer is hovering over it.
     guard !(hovered && !expanded && hoveredPeek != nil) else { return updatePanel() }
@@ -85,7 +84,6 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
       completions.removeAll()
     }
 
-    // Track newly arrived permission prompts across both direct and hosted sessions.
     var livePromptIDs: [UUID: String] = [:]
     func snapshot(_ status: (UUID) -> ThreadStatus?) -> IslandActivity {
       IslandActivity(
@@ -132,14 +130,11 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
       }
     }
 
-    // Prune permission tracking for threads that are no longer waiting on input.
     seenPermissions = livePromptIDs
     permissionArrivals = permissionArrivals.filter { livePromptIDs[$0.key] != nil }
-    // Prune dismissed IDs once neither a pending permission nor a recent completion exists.
     dismissedPeeks = dismissedPeeks.filter { livePromptIDs[$0] != nil || completions[$0] != nil }
 
-    // If the pointer is hovering over a permission banner whose prompt resolved or changed
-    // elsewhere, immediately release the pin and avoid swapping another prompt under the cursor.
+    // Release pin and suppress new peeks if the hovered prompt changed, avoiding accidental clicks.
     var hoverStateChanged = false
     if let pinned = hoveredPeek {
       if let expectedPromptID = pinned.promptID {
@@ -160,8 +155,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     }
 
     for row in next.rows where row.phase != .finished { completions[row.id] = nil }
-    // If a peek appeared while the pointer was already resting on the compact island,
-    // immediately pin its thread + prompt ID so it cannot expire or swap under the cursor.
+    // Pin a peek that appears under a resting pointer so it can't expire or swap mid-click.
     if hovered && !expanded && hoveredPeek == nil && !suppressPeekUntilHoverExit,
       let appeared = next.activePeek
     {
@@ -218,8 +212,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     guard let id = activity.activePeek?.id else { return }
     dismissedPeeks.insert(id)
     hoveredPeek = nil
-    // Keep suppression until hover exit so dismissing a hovered banner cannot immediately
-    // slide another prompt's Allow button underneath the same cursor coordinates.
+    // Suppress new peeks until hover exit so another Allow button can't slide under the cursor.
     suppressPeekUntilHoverExit = hovered && !expanded
     refresh()
   }
@@ -353,8 +346,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     ]
   }
 
-  /// Snap immediately on Space/display changes, then re-verify once macOS finishes
-  /// settling Space transitions so the island never stays displaced.
+  /// Snap immediately on Space/display changes, then re-verify after 160ms once macOS settles.
   private func repositionAfterEnvironmentChange() {
     guard !stopped else { return }
     updatePanel(forceSnap: true)
@@ -380,8 +372,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
       var left = screen.auxiliaryTopLeftArea
       var right = screen.auxiliaryTopRightArea
 
-      // Remember valid notch coordinates per display so a transient nil auxiliary area
-      // during a macOS Space transition never detaches the island from the camera bezel.
+      // Cache valid notch bounds per display; Space transitions transiently report nil auxiliary areas.
       if safeTop > 0, let l = left, let r = right, !l.isEmpty, !r.isEmpty, r.minX > l.maxX {
         cachedNotches[id] = (frame: frame, safeTop: safeTop, left: l, right: r)
       } else if safeTop > 0, let cached = cachedNotches[id], cached.frame == frame, cached.safeTop == safeTop {
@@ -403,8 +394,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
       )
     }
 
-    // While the user is hovering or interacting with the expanded island, keep it pinned
-    // to its current display so moving the pointer near an edge doesn't yank it away.
+    // Pin to the current display while hovered or expanded so edge pointer moves don't yank it.
     if (expanded || hovered), let pinnedID = lastDisplayID,
       let pinned = candidates.first(where: { $0.id == pinnedID })
     {

@@ -1,7 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// The graph's side panel: what a commit did, or the commands that act on it.
 enum GitGraphInspectorTab: CaseIterable {
   case commit, commands
   var title: String { self == .commit ? "Commit" : "Git commands" }
@@ -17,10 +16,10 @@ struct GitCommitInspector: View {
   let copiedHash: Bool
   let onCopyHash: () -> Void
   let onJumpToCommit: (String) -> Void
-  /// For a commit no branch points at. A branch's own actions are in `GitBranchSection`.
+  /// Commit-only actions; branch tip actions live in `GitBranchSection`.
   let actions: [GitGraphAction]
   let perform: (GitGraphAction) -> Void
-  /// Starts over for each commit (the view is keyed by its hash).
+  /// Reset per commit via `.id(node.commit.hash)` in the parent.
   @State private var showsAllFiles = false
   @State private var showsAllBranches = false
   private static let filePreview = 12
@@ -82,8 +81,6 @@ struct GitCommitInspector: View {
     .accessibilityLabel(copiedHash ? "Copied" : "Copy commit hash \(c.shortHash)")
   }
 
-  /// Where the commit sits: its branch, what that grew from and went into, and the commits
-  /// around it. Each one is a click away.
   private var connections: some View {
     let c = node.commit
     let links = graph.connections(of: node)
@@ -107,7 +104,7 @@ struct GitCommitInspector: View {
       ForEach(Array(c.parents.enumerated()), id: \.offset) { index, parent in
         let label = index == 0 ? (c.isMerge ? "Merged onto" : "Parent") : "Merged in"
         if let found = graph.node(parent) {
-          // The first commit of a branch already said where it started from.
+          // Avoid duplicating the parent already shown as "Started from".
           if index > 0 || found.id != links.startedFrom?.id { commitLink(label, found, showsBranch: c.isMerge) }
         } else {
           connection(label) {
@@ -116,7 +113,6 @@ struct GitCommitInspector: View {
           }
         }
       }
-      // The same branch first, then the ones that leave here.
       let others = links.children.filter { $0.id != links.mergedBy?.id }
       let next = others.filter { $0.colorIndex == node.colorIndex }
         + others.filter { $0.colorIndex != node.colorIndex }
@@ -148,7 +144,7 @@ struct GitCommitInspector: View {
       connection(label) {
         Circle().fill(GitGraphStyle.laneColor(target.colorIndex)).frame(width: 7, height: 7)
         if showsBranch, let name = target.lineName {
-          // Not fixed: a long name shares the row with the subject instead of pushing it out.
+          // Unfixed so a long branch name shares width with the subject.
           Text(name.middleTruncated(to: 24)).font(Theme.mono(11)).foregroundStyle(Theme.textDim)
             .lineLimit(1).truncationMode(.middle)
         }
@@ -289,8 +285,7 @@ private struct CommitFileRow: View {
 
 // MARK: - Commands
 
-/// Commands for the selected commit, to copy or to have typed in a terminal. Walrus never runs
-/// them: what it runs goes through the review sheet.
+/// Copy/terminal suggestions for the selected commit; Walrus never runs them directly.
 struct GitCommandsInspector: View {
   let node: GitGraphNode
   let graph: GitGraphData
@@ -356,7 +351,6 @@ struct GitCommandsInspector: View {
   }
 }
 
-/// What a command does, the command, and buttons that copy it or type it in a terminal.
 struct GitCommandRow: View {
   let suggestion: GitCommandSuggestion
   let copied: Bool
@@ -407,7 +401,6 @@ struct GitCommandRow: View {
 
 // MARK: - Key
 
-/// What the drawing means, for whoever asks. It isn't worth a permanent row.
 struct GitGraphKey: View {
   let graph: GitGraphData
 
@@ -485,15 +478,13 @@ enum GitGraphWording {
     }
   }
 
-  /// Branches that hold the commit. While HEAD is detached `git branch --contains` also lists
-  /// "(HEAD detached at …)", which is not a branch and must not end up in a command.
+  /// Filters out `git branch --contains`'s "(HEAD detached at …)" entry so it never enters a command.
   static func containingBranches(_ node: GitGraphNode, detail: GitCommitDetail?) -> [String] {
     let loaded = (detail?.containingBranches ?? []).filter { !$0.hasPrefix("(") }
     return loaded.isEmpty ? node.reachableFromBranches : loaded
   }
 
-  /// The main branch, when git has confirmed that it doesn't hold the commit. Nothing is said
-  /// until then, or when main exists only on the remote: the check covers local branches.
+  /// Returns `main` only after local `git branch --contains` confirms the commit is absent from it.
   static func unmergedInto(_ node: GitGraphNode, graph: GitGraphData, detail: GitCommitDetail?) -> String? {
     guard let detail, let main = graph.mainBranch, !node.isOnMainSpine,
       graph.branches.contains(where: { $0.name == main && !$0.isRemote }),
@@ -503,7 +494,6 @@ enum GitGraphWording {
     return main
   }
 
-  /// "2 commits that main doesn't have. main has 1 newer commit."
   static func distance(_ branch: GitBranchSummary, main: String?) -> String? {
     guard let main, !branch.isMain, let ahead = branch.aheadOfMain, let behind = branch.behindMain else { return nil }
     let count = { (n: Int) in n == 1 ? "1 commit" : "\(n) commits" }
@@ -515,7 +505,7 @@ enum GitGraphWording {
     }
   }
 
-  /// Put in a chat's composer for the user to read and send.
+  /// Staged in the composer for the user to send.
   static func finishRequest(_ operation: GitUnfinishedOperation) -> String {
     var text = "A \(operation.name) is unfinished in this folder"
     if let branch = operation.branch { text += " on `\(branch)`" }

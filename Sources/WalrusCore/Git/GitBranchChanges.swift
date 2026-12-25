@@ -4,9 +4,9 @@ import Foundation
 
 /// Where a branch left its base, for reviewing everything an agent did since then.
 package struct BranchBase: Equatable, Sendable {
-  /// Full commit SHA the diff starts from.
+  /// Full SHA the diff starts from.
   package var sha: String
-  /// What to call it in the UI: the base branch's name, or a short SHA for a recorded base.
+  /// The base branch's name, or a short SHA for a recorded base.
   package var label: String
 
   package init(sha: String, label: String) {
@@ -15,11 +15,10 @@ package struct BranchBase: Equatable, Sendable {
   }
 }
 
-/// Every file that differs between a base commit and the working tree.
 package struct BranchChanges: Equatable, Sendable {
-  /// Tracked changes use `.unstaged` (there is no staging in this view); untracked files follow.
+  /// Tracked changes use `.unstaged` (this view has no staging); untracked files follow.
   package var files: [GitFileChange] = []
-  /// `GitFileChange.id` -> [added, removed], the same keys the working tree list uses.
+  /// `GitFileChange.id` -> [added, removed], as in the working tree list.
   package var stats: [String: [Int]] = [:]
 }
 
@@ -28,21 +27,18 @@ extension Git {
     git(cwd, ["merge-base", "--is-ancestor", a, b]).ok
   }
 
-  /// The commit a branch Walrus is about to cut from `repo`'s HEAD will start at, to record as
-  /// `ThreadInfo.worktreeBaseSHA`. Without it a thread cut from another feature branch is
-  /// reviewed against the base branch, and the parent's commits show up as its own. Nil when
-  /// `branch` already exists: that checkout carries on older work, and all of it is the review.
+  /// Where a branch about to be cut from `repo`'s HEAD will start (`ThreadInfo.worktreeBaseSHA`).
+  /// Without it a thread cut from another feature branch shows the parent's commits as its own. Nil
+  /// when `branch` already exists: all of that older work is the review.
   package static func newBranchStart(repo: String, branch: String) -> String? {
     guard !git(repo, ["rev-parse", "--verify", "--quiet", "refs/heads/\(branch)"]).ok else { return nil }
     return resolveCommit(repo)
   }
 
-  /// `addWorktree(repo:branch:root:)` for a new thread, with the commit to record as its
-  /// `worktreeBaseSHA`. A new branch is created AT the commit that is recorded: sampling
-  /// HEAD and then letting `git worktree add -b` read HEAD again lets a commit that lands
-  /// in between show up as the thread's own work. `start` is nil for a branch that already
-  /// existed and was checked out as it is. A name taken in the meantime fails (`-b`)
-  /// instead of checking out someone else's branch.
+  /// `addWorktree(repo:branch:root:)` with the commit to record as `worktreeBaseSHA`. A new branch
+  /// is created AT the recorded commit: letting `git worktree add -b` read HEAD again could show a
+  /// commit that landed in between as the thread's own. `start` is nil for a branch that already
+  /// existed. A name taken meanwhile fails (`-b`) instead of checking out someone else's branch.
   package static func addWorktreeRecordingStart(repo: String, branch: String, root: String)
     -> Result<(path: String, start: String?, freshToken: FreshWorktrees.Token?), GitError>
   {
@@ -59,14 +55,12 @@ extension Git {
   }
 
   /// The commit a branch review starts from, or nil when there is nothing to review: no base
-  /// branch, the checkout is on the base branch, or nothing was committed since the base.
+  /// branch, on the base branch, or nothing committed since.
   ///
-  /// `pinned` is the commit a Walrus worktree was created from (`ThreadInfo.worktreeBaseSHA`).
-  /// It wins while it is still an ancestor of HEAD, because a worktree cut from a feature
-  /// branch should not show that branch's own history. After a rebase it no longer is, and
-  /// the merge-base with the base branch takes over. The local and the `origin/` copy of the
-  /// base branch are both tried and the later merge-base is used, so a stale local `main`
-  /// does not drag other people's commits into the review.
+  /// `pinned` (`ThreadInfo.worktreeBaseSHA`) wins while it is an ancestor of HEAD, because a
+  /// worktree cut from a feature branch should not show that branch's history. After a rebase the
+  /// merge-base with the base branch takes over: the later of the local and `origin/` copies', so a
+  /// stale local `main` does not drag in other people's commits.
   package static func branchBase(_ cwd: String, pinned: String? = nil) -> BranchBase? {
     guard let head = resolveCommit(cwd) else { return nil }
     if let pinned, pinned.allSatisfy(\.isHexDigit), let sha = resolveCommit(cwd, ref: pinned),
@@ -85,12 +79,11 @@ extension Git {
     return BranchBase(sha: best, label: name)
   }
 
-  /// Files changed from `base` through to the working tree: commits, staged and unstaged
-  /// edits together, plus untracked files (which `git diff` leaves out, though a new file an
-  /// agent has not added yet is part of its work). Nil when Git can't diff against `base`.
+  /// Everything from `base` to the working tree: commits, staged and unstaged edits, and untracked
+  /// files, which `git diff` leaves out. Nil when Git can't diff against `base`.
   package static func branchChanges(cwd: String, base: String) -> BranchChanges? {
     guard !base.hasPrefix("-"), let root = topLevel(cwd) else { return nil }
-    // One diff gives both lists: `--raw` entries first, then `--numstat` rows (with `-z`).
+    // With `-z`, `--raw` entries come first, then `--numstat` rows.
     let diff = git(root, ["diff", "--raw", "--numstat", "-z", "-M", base, "--"])
     guard diff.ok else { return nil }
     var out = BranchChanges()
@@ -110,7 +103,6 @@ extension Git {
     return out
   }
 
-  /// One file's diff from `base` to the working tree (see `branchChanges`).
   package static func fileDiff(_ cwd: String, change: GitFileChange, base: String) -> String {
     guard !base.hasPrefix("-"), let root = topLevel(cwd) else { return "" }
     if change.area == .untracked { return untrackedDiff(root, path: change.path) }
@@ -118,12 +110,10 @@ extension Git {
     return git(root, ["diff", "--no-color", "--no-ext-diff", "-M", base, "--"] + paths).stdout
   }
 
-  /// Parse `git diff --raw --numstat -z -M`: `:mode mode sha sha STATUS\0path\0` entries (a
-  /// rename or copy has `old\0new`), then `added\t removed\t path\0` rows (a rename's path is
-  /// empty and followed by `old\0new\0`). Tokens are consumed by position, so a file whose name
-  /// starts with `:` is not mistaken for an entry. Renames and copies keep just the
-  /// status letter, dropping the similarity score. Same results as `parseNameStatusZ` plus
-  /// `parseNumstat` on the two separate diffs.
+  /// Parse `git diff --raw --numstat -z -M`: `:mode mode sha sha STATUS\0path\0` entries (a rename
+  /// or copy has `old\0new`), then `added\t removed\t path\0` rows (a rename's path is empty and
+  /// followed by `old\0new\0`). Tokens are consumed by position, so a file name starting with `:`
+  /// is not mistaken for an entry. Renames and copies drop the similarity score.
   package static func parseRawNumstatZ(_ raw: String, includesRaw: Bool = true)
     -> (files: [WorktreeChangedFile], stats: [String: [Int]])
   {

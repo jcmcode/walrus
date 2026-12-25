@@ -1,7 +1,5 @@
 import Foundation
 
-/// Keyboard thread navigation, kept pure so the ordering rules are tested without a window:
-/// stepping through the sidebar order, and picking the next thread that wants the user.
 package enum ThreadNavigation {
   /// Why a thread wants attention, most urgent first.
   package enum Attention: Int, Comparable, Sendable {
@@ -19,9 +17,8 @@ package enum ThreadNavigation {
     package var id: UUID
     package var status: ThreadStatus
     package var unread: Bool
-    /// One of its subagents is blocked on a permission. The subagent has no sidebar row of
-    /// its own, so its owner stands in for it: the agent tree can't continue without the
-    /// user, whatever the owner's own status says and whether or not it was read.
+    /// Blocked subagents lack sidebar rows. Surface permissions through the owner regardless of its
+    /// status or read state.
     package var subagentWaiting: Bool
 
     package init(id: UUID, status: ThreadStatus, unread: Bool = false, subagentWaiting: Bool = false) {
@@ -41,9 +38,8 @@ package enum ThreadNavigation {
     }
   }
 
-  /// The thread `offset` rows from `current` in `order`, wrapping at both ends. A selection
-  /// that isn't a listed thread (a terminal pane, nothing at all) enters at the first row
-  /// going forward and the last going back. Nil when there is nowhere else to go.
+  /// Wrap in sidebar order. Unlisted selections enter from the first or last row by direction. Nil
+  /// means no alternative.
   package static func step(from current: UUID?, in order: [UUID], by offset: Int) -> UUID? {
     guard offset != 0 else { return nil }
     let next = ProjectSpaces.cycle(from: current, order: order, by: offset)
@@ -56,22 +52,12 @@ package enum ThreadNavigation {
       .sorted { $0.1 != $1.1 ? $0.1 < $1.1 : $0.0 < $1.0 }
   }
 
-  /// Threads that want attention: permissions first, then errors, then unread, each in
-  /// sidebar order.
+  /// Preserve sidebar order within permission, error and unread tiers.
   package static func attentionQueue(_ order: [Candidate]) -> [UUID] { ranked(order).map(\.id) }
 
-  /// The next thread wanting attention after `current`. From a thread that is itself in the
-  /// queue this walks on (and wraps), so repeated presses visit every waiting thread rather
-  /// than bouncing between the first two. From anywhere else it starts at the most urgent.
-  ///
-  /// Opening an unread thread marks it read, which takes it out of the queue. `arrivedAs`
-  /// is the reason the last jump landed on `current`: the walk then carries on from where
-  /// that thread stood instead of starting over, or a second unread thread would only be
-  /// reached after going round every permission and error again.
-  ///
-  /// `currentHasMore`: the current thread still has something to show that isn't on screen
-  /// (a subagent waiting on a permission, not yet opened). When it is the only thread in
-  /// the queue it is then its own destination, instead of there being nowhere to go.
+  /// Cycle from the current queue position or start at highest urgency. Reading removes unread
+  /// entries, so retain arrivedAs to resume at the same rank. Allow a sole thread to target itself
+  /// when currentHasMore indicates a hidden subagent prompt.
   package static func nextAttention(
     from current: UUID?, in order: [Candidate], arrivedAs: Attention? = nil, currentHasMore: Bool = false
   ) -> UUID? {
@@ -90,10 +76,7 @@ package enum ThreadNavigation {
   }
 }
 
-/// When a thread navigation action may run. The menu items, the key monitor and the
-/// command palette all ask this one question, so a shortcut can't act where its menu item
-/// is disabled, or the other way round. (Pane commands, ⌥⌘←/→ and ⌘W, have their own rules
-/// in `AppModel.cyclePane` and `performCloseCommand`.)
+/// Share eligibility across menus, shortcuts and palette. Pane commands have separate rules.
 package enum NavigationGate {
   package enum Source: Sendable {
     /// A key chord or its menu item: acts on whatever window has the keyboard.
@@ -108,7 +91,6 @@ package enum NavigationGate {
     case attention
   }
 
-  /// What has the keyboard inside the main window.
   package enum Focus: Sendable {
     /// A thread's composer. ⌃Tab switching threads from here is the main use of the key.
     case composer
@@ -118,7 +100,6 @@ package enum NavigationGate {
     case other
   }
 
-  /// What the window is doing right now.
   package struct State: Equatable, Sendable {
     package var mainWindowKey: Bool
     package var sheetAttached: Bool
@@ -135,15 +116,9 @@ package enum NavigationGate {
     }
   }
 
-  /// `possible` is whether the action would do anything (another thread to step to, one
-  /// waiting): a key that would do nothing is left for whatever has focus. A shortcut also
-  /// needs the main window to hold the keyboard with nothing over it: not a sheet, not the
-  /// palette, not another window. And ⌃Tab is left to an editable text field that has the
-  /// keyboard, except the composer.
-  ///
-  /// `possible` is worked out only when the window state would allow the action at all: it
-  /// walks every thread, and a menu item asks on each validation pass, usually while another
-  /// window has the keyboard and the answer is no.
+  /// Leave ineffective keys to the focused control and ⌃Tab to editable fields outside composers.
+  /// Shortcuts require an unobstructed key main window. Check that first because possible scans all
+  /// threads on menu validation.
   package static func allows(
     _ action: Action, from source: Source, state: State, possible: () -> Bool
   ) -> Bool {

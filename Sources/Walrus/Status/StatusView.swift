@@ -1,9 +1,8 @@
 import SwiftUI
 import WalrusCore
 
-/// The Status popover: what needs a decision, what work is outstanding and what is blocked,
-/// with each item linking to its thread. Opened from the top bar or ⌘K. Its gear shows the
-/// same per-project controls as Settings › Status.
+/// The Status popover: what needs a decision, what is outstanding and what is blocked, each linking
+/// to its thread. Its gear shows the same per-project controls as Settings › Status.
 struct StatusView: View {
   @Environment(AppModel.self) private var model
   let project: Project
@@ -16,7 +15,7 @@ struct StatusView: View {
   /// Threads whose transcript cache is newer than the report, stat-ed off the main thread.
   @State private var changedTranscripts: Set<UUID> = []
 
-  /// The live project (its status changes as runs finish); the snapshot's copy as a fallback.
+  /// The live project; the snapshot's copy as a fallback.
   private var current: Project { model.project(project.id) ?? project }
   private var state: ProjectStatus? { current.status }
   private var report: StatusReport? { state?.report }
@@ -33,8 +32,7 @@ struct StatusView: View {
         Hairline()
       }
       if showSettings {
-        // The settings replace the report rather than share the height with it, so a grouped
-        // Form row is never sliced in half; the Form scrolls on its own.
+        // In place of the report, so a grouped Form row is never sliced in half.
         Form { StatusProjectControls(project: current, showSwitch: true) }
           .settingsForm()
           .frame(maxHeight: .infinity)
@@ -46,8 +44,7 @@ struct StatusView: View {
     .background(Theme.panel)
     .onAppear { showSettings = showSettingsInitially }
     .task(id: changeKey) {
-      // A plain reply only rewrites the transcript cache, which nothing observes, so the
-      // files are stat-ed again every 30 s while the popover is up.
+      // A reply only rewrites the transcript cache, which nothing observes: stat it every 30 s.
       while !Task.isCancelled {
         guard let report else { return changedTranscripts = [] }
         let ids = report.threads.compactMap(\.threadID)
@@ -59,7 +56,6 @@ struct StatusView: View {
     }
   }
 
-  /// Restart the polling when the report is replaced.
   private var changeKey: Double {
     report.map { ($0.readAt ?? $0.generated).timeIntervalSince1970 } ?? 0
   }
@@ -76,7 +72,7 @@ struct StatusView: View {
           .font(Theme.ui(13, .semibold))
           .foregroundStyle(Theme.text)
           .lineLimit(1)
-        // Ticks so "Updated 4m ago" and a run's elapsed time stay true while the popover is open.
+        // Ticks so "Updated 4m ago" and a run's elapsed time stay true.
         TimelineView(.periodic(from: .now, by: running ? 1 : 30)) { context in
           Text(subtitle(now: context.date))
             .font(Theme.ui(10.5))
@@ -108,7 +104,6 @@ struct StatusView: View {
     .padding(.horizontal, 14).padding(.vertical, 9)
   }
 
-  /// The last run failed and nothing newer is running: the body shows why, with a way out.
   private var showsFailure: Bool { isOn && !running && state?.lastError != nil }
 
   private func subtitle(now: Date) -> String {
@@ -135,10 +130,9 @@ struct StatusView: View {
     } else if let report {
       ScrollView {
         VStack(alignment: .leading, spacing: 8) {
-          // The last run failed but an older report is still worth reading: say so on top.
+          // An older report is still worth reading.
           if showsFailure, let e = state?.lastError { failureBanner(e) }
-          // Only a report with no rows and no note may read as an all-clear; a partial or
-          // unreadable list never does.
+          // No rows and no note: a partial or unreadable list never reads as an all-clear.
           if report.isAllClear { allClear(report) }
           ForEach(report.threads) { entry in threadRow(entry) }
           if let note = report.note { noteBox(note) }
@@ -185,7 +179,7 @@ struct StatusView: View {
     .padding(16)
   }
 
-  /// Why the last run failed, with the two ways out: try again, or change what it runs on.
+  /// With the two ways out: try again, or change what it runs on.
   private func failureBanner(_ message: String) -> some View {
     HStack(alignment: .top, spacing: 8) {
       Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.red)
@@ -212,7 +206,7 @@ struct StatusView: View {
 
   @ViewBuilder private var emptyState: some View {
     if showsFailure, let e = state?.lastError {
-      // Scrolls so a long diagnostic can't push its buttons out of the fixed-height popover.
+      // A long diagnostic must not push its buttons out of the fixed-height popover.
       ScrollView {
         failureBanner(e).padding(14)
       }
@@ -249,9 +243,7 @@ struct StatusView: View {
     .padding(20)
   }
 
-  /// No rows: the summary is the only thing that says why. A run that reviewed no threads
-  /// ("No open threads with activity yet.") shows it instead of claiming nothing is outstanding;
-  /// the agent's all-clear keeps its own sentence under the check.
+  /// The summary says why there are no rows: a run may have had no threads to review.
   private func allClear(_ report: StatusReport) -> some View {
     let summary = report.summary.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap {
       $0.isEmpty ? nil : $0
@@ -291,7 +283,6 @@ struct StatusView: View {
 
   // MARK: Rows
 
-  /// One session: click anywhere on the row to jump to it. Its lines say what is needed.
   @ViewBuilder private func threadRow(_ entry: StatusThreadEntry) -> some View {
     let info = entry.threadID.flatMap { model.threadInfo(for: $0) }
     let target = info.flatMap { model.isAvailable($0.id) ? $0 : nil }
@@ -310,7 +301,7 @@ struct StatusView: View {
         ("Deleted", "Deleted thread", "This thread was deleted and can't be opened")
       }
     let displayTitle = knownTitle ?? unavailable?.title ?? "Untitled thread"
-    // Activity after the report means the item may already be dealt with (or have changed).
+    // Activity after the report means the item may already be dealt with.
     let changedSince = target.flatMap { t in report.map { model.statusThreadChanged(t, since: $0, changedTranscripts: changedTranscripts) } } ?? false
     let row = HStack(alignment: .top, spacing: 0) {
       Rectangle().fill(color).frame(width: 3)
@@ -402,7 +393,7 @@ struct StatusView: View {
     }
   }
 
-  /// "8s", "1m 05s": a run's elapsed time.
+  /// "8s", "1m 05s".
   static func elapsed(_ seconds: TimeInterval) -> String {
     let s = max(0, Int(seconds))
     return s < 60 ? "\(s)s" : String(format: "%dm %02ds", s / 60, s % 60)
@@ -419,9 +410,8 @@ struct StatusView: View {
 
 // MARK: - Setup and settings
 
-/// A project that has never run shows this instead of starting a run on its own: pick how often
-/// and run. It writes the same setting Settings › Status shows: the project's own when it has
-/// separate settings, else the defaults every other such project follows (and says which).
+/// A first run never starts on its own. Writes the same setting as Settings › Status: the project's
+/// own when it has separate settings, else the shared defaults.
 struct StatusFirstRunSetup: View {
   @Environment(AppModel.self) private var model
   let project: Project
@@ -468,8 +458,7 @@ struct StatusFirstRunSetup: View {
   }
 }
 
-/// One project's controls: its switch, "use separate settings" and those settings, and the
-/// schedule in words. Shown by the popover's gear and in Settings › Status's project list.
+/// One project's switch, "use separate settings" and those settings, and the schedule in words.
 struct StatusProjectControls: View {
   @Environment(AppModel.self) private var model
   @Environment(\.openSettings) private var openSettings
@@ -480,15 +469,13 @@ struct StatusProjectControls: View {
 
   private var status: ProjectStatus? { model.statusReport(for: project.id) }
   private var isOn: Bool { status?.isOn != false }
-  /// Filled in by `.task` (the transcripts are stat-ed off the main thread); the schedule
-  /// reads as "not waiting" until it lands.
+  /// Filled in by `.task`; the schedule reads as "not waiting" until it lands.
   @State private var waitingForActivity: Bool?
 
   var body: some View {
     content
       .task(id: activityKey) {
-        // Also re-checked every 30 s: a reply rewrites a transcript cache without any
-        // observable change.
+        // Every 30 s: a reply rewrites a transcript cache without any observable change.
         while !Task.isCancelled {
           let waiting = await model.statusWaitingForActivity(for: model.project(project.id) ?? project)
           guard !Task.isCancelled else { return }
@@ -561,7 +548,6 @@ struct StatusProjectControls: View {
   }
 }
 
-/// Settings › Status: the master switch, top-bar options, the defaults, and every project.
 struct StatusSettingsTab: View {
   @Environment(AppModel.self) private var model
   /// Snapshots open one project's row.
@@ -614,7 +600,6 @@ struct StatusSettingsTab: View {
   }
 }
 
-/// A project in Settings › Status: name, last run, switch; its controls and actions when opened.
 /// Only an opened row builds the settings fields, so the list stays light.
 struct StatusProjectRow: View {
   @Environment(AppModel.self) private var model
@@ -699,11 +684,10 @@ private struct StatusDefaultsAnchor: ViewModifier {
   }
 }
 
-/// The fields shared by the defaults and a project's own settings.
 struct StatusSettingsFields: View {
   @Environment(AppModel.self) private var model
   @Binding var settings: StatusSettings
-  /// The defaults are what search finds; a project's own copy of a field is not.
+  /// Search finds the defaults, not a project's own copy of a field.
   var isDefaults = false
 
   private var offer: AgentOffer? { model.statusOffers?.first { $0.id == settings.agent } }
@@ -719,8 +703,7 @@ struct StatusSettingsFields: View {
     Toggle(SettingID.statusOnlyActive.title, isOn: $settings.onlyWhenActive)
       .modifier(anchor(.statusOnlyActive))
       .disabled(settings.intervalMinutes == nil)
-    // Clear model/effort only when the user picks a different agent; using onChange would
-    // also fire after "Reset to Default" and wipe the defaults it just installed.
+    // Not `onChange`, which also fires after "Reset to Default" and would wipe those defaults.
     Picker(
       "Agent",
       selection: Binding(
@@ -787,8 +770,8 @@ struct StatusSettingsFields: View {
     return list
   }
 
-  /// Only an explicit model choice can invalidate the effort. A restored setting or a reset
-  /// must survive an incomplete catalog, including when the agent chooses its default model.
+  /// Only an explicit model choice can invalidate the effort. A restored setting or a reset must
+  /// survive an incomplete catalog, including when the agent chooses its default model.
   private func selectModel(_ modelID: String?) {
     var updated = settings
     guard updated.model != modelID else { return }

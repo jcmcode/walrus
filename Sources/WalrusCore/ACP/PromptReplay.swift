@@ -1,9 +1,8 @@
 import CryptoKit
 import Foundation
 
-/// A transcript keeps the user's attachment chips. An ACP replay may instead contain
-/// their inline text, images or links. Only complete renderings of the prepared request
-/// are evidence for a dispatch interrupted by a crash.
+/// A replay may contain attachments as inline text, images or links where the transcript has chips.
+/// Only complete renderings of the prepared request prove a dispatch interrupted by a crash.
 package enum PromptReplay {
   static func digest(_ text: String) -> Data {
     Data(SHA256.hash(data: Data(text.utf8)))
@@ -11,16 +10,16 @@ package enum PromptReplay {
 
   package static func digests(_ blocks: [JSON], agentName: String? = nil) -> [Data] {
     let parts = blocks.map { TranscriptReducer.text(of: $0) }
-    // Separate ACP chunks concatenate in the reducer. A flattened prompt can instead
-    // put newlines between its blocks. Whitespace inside each block is significant.
+    // The reducer concatenates separate ACP chunks, but a flattened prompt can have newlines
+    // between blocks. Whitespace inside a block is significant.
     let claude = agentName == "@agentclientprotocol/claude-agent-acp"
     guard claude || agentName == "@agentclientprotocol/codex-acp" else {
       let joined = digest(parts.joined())
       return parts.count > 1 ? [joined, digest(parts.joined(separator: "\n"))] : [joined]
     }
 
-    // Both adapters also replay file references as Markdown mentions. Claude appends all
-    // embedded contexts after the references, while Codex keeps each with its reference.
+    // Both adapters also replay file references as Markdown mentions. Claude appends all embedded
+    // contexts after the references; Codex keeps each with its reference.
     var body = "", contexts = ""
     for (block, part) in zip(blocks, parts) {
       if let uri = block["resource"]?["uri"]?.string ?? block["uri"]?.string {
@@ -38,13 +37,13 @@ package enum PromptReplay {
         body += part
       }
     }
-    // Known adapters preserve mentions in the text they replay. A bare resource,
-    // link or image placeholder can also be an unrelated prompt typed in the TUI.
+    // Known adapters preserve mentions in replayed text. A bare resource, link or image placeholder
+    // can also be an unrelated prompt typed in the TUI.
     return [digest(body + contexts)]
   }
 
-  /// Legacy transcripts have no fingerprint. Links and inline image placeholders can
-  /// still be reconstructed from metadata alone. Embedded file bytes cannot.
+  /// Legacy transcripts have no fingerprint. Links and inline image placeholders can be rebuilt
+  /// from metadata; embedded file bytes cannot.
   private static func legacyBlocks(_ turn: ChatItem, attachments: [Attachment]) -> [[JSON]] {
     let linked = PromptBuilder.blocks(text: turn.text, attachments: attachments, caps: PromptCapabilities())
     let inline: [JSON] = attachments.map { $0.kind == .image ? ["type": "image"] : PromptBuilder.link($0) }
@@ -56,15 +55,15 @@ package enum PromptReplay {
     legacyBlocks(turn, attachments: attachments).flatMap { digests($0) }
   }
 
-  /// Only for an already delivered legacy turn whose reply also matches at this position.
-  /// An embedded file erased its own name, but the blocks before it are still recognizable.
+  /// Only for a delivered legacy turn whose reply also matches at this position. An embedded file
+  /// erased its own name, but the blocks before it are recognizable.
   static func matchesLegacyEmbedded(_ turn: ChatItem, text: String) -> Bool {
     guard turn.promptDigests == nil, let files = turn.attachments,
       let firstFile = files.firstIndex(where: { $0.kind == .file }) else { return false }
     if firstFile == 0 {
-      // A caption followed by prose could be an unrelated TUI prompt. Require its
-      // own line or the adapter's mention and context for this file. Without a
-      // caption the matching reply at the expected position is all an old cache has.
+      // A caption followed by prose could be an unrelated TUI prompt: require its own line, or the
+      // adapter's mention and context for this file. Without a caption the matching reply is all an
+      // old cache has.
       if turn.text.isEmpty { return true }
       let uri = URL(fileURLWithPath: files[0].path).absoluteString
       return text.hasPrefix(turn.text + "\n") || (text.hasPrefix(turn.text + "[@")

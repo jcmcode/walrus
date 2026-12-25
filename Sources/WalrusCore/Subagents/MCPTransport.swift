@@ -2,13 +2,13 @@ import Darwin
 import Foundation
 
 extension SharedMCPServer {
-  /// No shell interpretation. Ignore relative PATH entries so opening a checkout
-  /// can't change which executable a bare name resolves to.
+  /// No shell interpretation. Relative PATH entries are ignored, so opening a checkout can't change
+  /// which executable a bare name resolves to.
   private func launch(inheriting inherited: [String: String]? = nil) throws -> (String, [String: String]) {
     var environment = inherited.map(Shell.repositoryNeutral) ?? Shell.environment
     environment.removeValue(forKey: "CLAUDECODE")
-    // Agents normally inherit the login PATH Walrus already resolved. Rebuild
-    // it only if an adapter passed the minimal Finder/system environment.
+    // Agents normally inherit the login PATH. Rebuild it only if an adapter passed the minimal
+    // Finder/system one.
     let system = ["/bin", "/usr/bin", "/sbin", "/usr/sbin"]
     let dirs = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
     if inherited != nil && !dirs.contains(where: { $0.hasPrefix("/") && !system.contains($0) }) {
@@ -23,8 +23,8 @@ extension SharedMCPServer {
     return (executable, environment)
   }
 
-  /// Replace the helper so the agent owns the real process and can stop it.
-  /// A server may print its environment to stderr. Keep it out of agent crash reports.
+  /// Replaces the helper, so the agent owns the real process and can stop it. A server may print
+  /// its environment to stderr: keep it out of agent crash reports.
   package func execute() throws -> Never {
     guard !isHTTP else { throw MCPProblem("Expected a command.") }
     let (exe, environment) = try launch(inheriting: ProcessInfo.processInfo.environment)
@@ -36,8 +36,8 @@ extension SharedMCPServer {
     exit(1)
   }
 
-  /// Both transports use the same handshake. Return only local diagnostics and
-  /// numeric error codes: a remote error may echo the authorization header.
+  /// Return only local diagnostics and numeric error codes: a remote error may echo the
+  /// authorization header.
   package func test(cwd: String, timeout: TimeInterval = 10) async throws -> Int {
     try validate()
     let deadline = Date().addingTimeInterval(timeout)
@@ -98,8 +98,8 @@ extension SharedMCPServer {
   }
 }
 
-/// A probe has just one outstanding request. Poll on a worker queue so even a
-/// wrapper whose descendants keep stdout open cannot delay cancel or timeout.
+/// One outstanding request. Polls on a worker queue, so a wrapper whose descendants keep stdout
+/// open can't delay cancel or timeout.
 private final class CommandProbe: @unchecked Sendable {
   private let input = Pipe()
   private let output: FileHandle

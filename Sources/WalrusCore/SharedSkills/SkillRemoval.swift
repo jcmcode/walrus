@@ -1,8 +1,8 @@
 import CryptoKit
 import Foundation
 
-/// What only this checkout has in the skill folders Walrus hides from Git. Recovery
-/// branches can't see it, so every removal asks here first (`Git.removeWorktreeSaving`).
+/// What only this checkout has in the skill folders Walrus hides from Git. Recovery branches can't
+/// see it, so every removal asks here first (`Git.removeWorktreeSaving`).
 struct SkillLeftover {
   let name: String
   let project: UUID
@@ -16,10 +16,9 @@ struct SkillLeftover {
   var files: [String] { paths.map { prefix + $0 } }
 }
 
-/// Holds the checkout's skill lock from the check until the folder is gone, so neither the
-/// app nor the session host can change a copy in between. Lock order: removal, Git
-/// operation, skill checkout, then the short settings lock. Nothing that holds a skill
-/// lock waits for the first two.
+/// Holds the checkout's skill lock from the check until the folder is gone, so no process can
+/// change a copy in between. Lock order: removal, Git operation, skill checkout, then the short
+/// settings lock. Nothing holding a skill lock waits for the first two.
 final class SkillRemoval {
   private let store: SkillStore
   private let path: String
@@ -28,11 +27,11 @@ final class SkillRemoval {
   private var locks = [Int32]()
   private let hidden: Set<String>
   private var made = [(leftover: SkillLeftover, record: SavedSkill, digest: String)]()
-  /// Unchanged copies and links, which can be placed again.
+  /// Unchanged, so they can be placed again.
   private(set) var placed = Set<String>()
   private(set) var leftovers = [SkillLeftover]()
-  /// Walrus's folders and links that this branch's own rules show to Git. They stay off the
-  /// recovery branch: unchanged ones can be placed again, and the rest are in `leftovers`.
+  /// Walrus's folders and links that this branch's rules show to Git. Kept off the recovery branch:
+  /// unchanged ones can be placed again, and the rest are in `leftovers`.
   private(set) var shown = [String]()
   private var tracked = Set<String>(), visible = Set<String>()
   private var inspected = Set<String>()
@@ -67,7 +66,7 @@ final class SkillRemoval {
         unreadable = false
       } catch { (state, unreadable) = (SkillState(), true) }
     }
-    /// A project can be a folder inside the worktree. Its receipts have their own lock.
+    /// A project can be a folder inside the worktree, whose receipts have their own lock.
     func recorded() -> Set<String> {
       Set((state.copies.map(\.path) + state.layouts.keys).filter { $0 == path || $0.hasPrefix(path + "/") })
     }
@@ -82,7 +81,7 @@ final class SkillRemoval {
       guard recorded().isSubset(of: bases) else { throw SkillProblem("Skills changed. Try again.") }
     } else if errno != ENOENT { throw skillIO("Skills") }
 
-    // What Git has or would add goes to the recovery branch, except for Walrus's own copies.
+    // What Git has or would add goes to the recovery branch, except Walrus's own copies.
     let listing = Git.g(path, ["ls-files", "-z", "-t", "--cached", "--others", "--exclude-standard", "--with-tree=HEAD"] + SkillGit.pathspecs)
     guard listing.ok, listing.stderr.isEmpty, !listing.stdout.contains("\u{fffd}") else { throw SkillProblem("Couldn’t check tracked skills.") }
     let files = SkillGit.listing(listing.stdout)
@@ -113,14 +112,14 @@ final class SkillRemoval {
       placed.formUnion(((try? store.placedPaths(in: base, filesOnly: true)) ?? []).map { prefix + $0 })
     }
     placed.subtract(leftovers.flatMap(\.files))
-    // Leaving a folder off the recovery branch is only safe once it was looked at here.
+    // Leaving a folder off the recovery branch is only safe once it was inspected here.
     if let missed = shown.first(where: { !inspected.contains($0) }) {
       throw SkillProblem("Couldn’t tell whether \(missed) has changes.")
     }
   }
 
-  /// The paths Walrus's block in info/exclude hides, in every checkout of the repository. A
-  /// personal skill or a copy whose receipt was lost can be behind them too.
+  /// What Walrus's block in info/exclude hides, in every checkout of the repository. A personal
+  /// skill or a copy whose receipt was lost can be behind it too.
   private static func hiddenPaths(_ common: String) throws -> Set<String> {
     // Walrus never writes through a link here (`SkillGit.exclude`), so one hides nothing of ours.
     let metadata = try SkillFolder(common)
@@ -136,15 +135,15 @@ final class SkillRemoval {
     return lines
   }
 
-  /// Call after Git has saved the checkout. A rule added since the check could have hidden
-  /// a folder from both.
+  /// Call after Git has saved the checkout: a rule added since the check could have hidden a folder
+  /// from both.
   func confirm() throws {
-    // Other worktrees add rules of their own meanwhile. Only a path that exists here matters.
+    // Other worktrees add their own rules meanwhile. Only a path that exists here matters.
     let added = try Self.hiddenPaths(common).subtracting(hidden)
     guard !added.contains(where: { Git.entryExists(path + "/" + $0) }) else { throw SkillProblem("Skills changed. Try again.") }
   }
 
-  /// Nil when nothing is there, or when a link leads out of a path Walrus could have hidden.
+  /// Nil when nothing is there, or a link leads out of a path Walrus could have hidden.
   private func folder(_ relative: String) throws -> SkillFolder? {
     var current = root
     for part in relative.split(separator: "/") {
@@ -165,8 +164,8 @@ final class SkillRemoval {
       throw SkillProblem("Walrus can’t read its skill records, so it can’t tell whether \(prefix + shown) has changes. Choose projects for the skill again, or move the folder.")
     }
     let receipts = state.copies.filter { $0.path == base }
-    /// Without a receipt here, use the project this repository's skills belong to. An unknown
-    /// one makes the Skills row show an edited copy in every project.
+    /// Without a receipt, the project this repository's skills belong to. With an unknown one, the
+    /// Skills row shows an edited copy in every project.
     let owner = receipts.first?.project ?? state.layouts[base]?.project
       ?? state.copies.first { $0.common == common }?.project ?? UUID()
 
@@ -176,7 +175,7 @@ final class SkillRemoval {
       leftovers.append(SkillLeftover(name: name, project: receipts.first { $0.name == name }?.project ?? owner,
         checkout: base, edited: edited, source: folder, prefix: prefix, paths: paths))
     }
-    /// The manifest of the copy Walrus put here, by identity first and then by content.
+    /// By identity first and then by content.
     func manifest(_ folder: SkillFolder, _ info: stat, _ stamps: [SkillStamp]) -> [String: String]? {
       for stamp in stamps.filter({ $0.owns(info) }) + stamps {
         guard stamp.files != nil || !stamp.hash.isEmpty else { continue }
@@ -200,8 +199,8 @@ final class SkillRemoval {
             // Git saves the skill itself. Our rule still hides files added beside it.
             keep(name, live, owned + "/", try SkillFiles.leftovers(live, placed: [:]).all, edited: false)
           } else {
-            // The user's own can hold the same files. Nothing would be saved or reported if it
-            // passed for a copy that can be placed again, so this takes proof.
+            // The user's own can hold the same files, and nothing would be saved if it passed for a
+            // copy that can be placed again, so this takes proof.
             let record = receipt?.owns(info) == true ? receipt
               : try folder(prefix).flatMap { root in state.copies.first { $0.moved(info, name: name, to: root) == .same } }
             let known = record.flatMap { manifest(live, info, [$0.copy, $0.pending].compactMap { $0 }) }
@@ -225,7 +224,7 @@ final class SkillRemoval {
       }
     }
 
-    // Replaced copies stay in the checkout for scripts that were still running in them.
+    // Replaced copies stay for scripts that were still running in them.
     for (history, folder) in old {
       inspected.insert(prefix + ".agents/" + history)
       for leaf in try folder.names() {
@@ -260,14 +259,13 @@ final class SkillRemoval {
     }
   }
 
-  /// Copy everything out and record it for the Skills row. The name comes from the contents,
-  /// so a retry after a crash finds the earlier copy instead of making another.
-  /// `removal` holds the files until this worktree is recreated. With `returning` false
-  /// nobody will, and they stay in the Skills row.
+  /// Copy everything out and record it for the Skills row. The name comes from the contents, so a
+  /// retry after a crash finds the earlier copy. `removal` holds the files until this worktree is
+  /// recreated; without `returning` they stay in the Skills row.
   func save(removal: UUID, returning: Bool) throws {
     self.removal = removal
     if access(store.directory.path, F_OK) == 0 {
-      // Without anything to save, records that can't be read don't matter.
+      // Without anything to save, unreadable records don't matter.
       do { try hold(returning) } catch { if !leftovers.isEmpty { throw error } }
     }
     guard !leftovers.isEmpty else { return }
@@ -282,7 +280,7 @@ final class SkillRemoval {
         let id = Array(key).withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
         name = "walrus-skill-" + id.uuidString
         guard try copies.info(name) != nil else { break }
-        // The user can have changed or emptied an earlier copy. Leave that one alone.
+        // The user can have changed or emptied an earlier copy: leave that one alone.
         if let earlier = try? SkillFolder(name, in: copies.fd), let files = try? SkillFiles.allFiles(earlier),
           (try? earlier.digest(files)) == digest { break }
         salt += 1
@@ -317,8 +315,8 @@ final class SkillRemoval {
     }
   }
 
-  /// Files saved here earlier, as when the skill was turned off, follow the same rule. Any
-  /// still held for a removal before this one belonged to a worktree that never came back.
+  /// Files saved here earlier follow the same rule. Any still held for a previous removal belonged
+  /// to a worktree that never came back.
   private func hold(_ returning: Bool) throws {
     try store.updateSaved(under: path) { saved in
       if saved.removal != nil || !returning { saved.left = true }
@@ -341,10 +339,10 @@ final class SkillRemoval {
     made = []
   }
 
-  /// A named removal saves the leftovers, so they aren't files the user is about to lose.
+  /// A named removal saves the leftovers, so the user isn't about to lose them.
   func exempt(bulk: Bool) -> Set<String> { bulk ? placed : placed.union(leftovers.flatMap(\.files)) }
 
-  /// Bulk removal and rollbacks never save anything. They keep the checkout and say why.
+  /// Bulk removal and rollbacks never save anything: they keep the checkout and say why.
   func refuseLeftovers() throws(GitError) {
     let files = leftovers.flatMap(\.files)
     guard let first = files.first else { return }
@@ -357,11 +355,10 @@ final class SkillRemoval {
 
 extension SkillStore {
   enum Settled {
-    /// Recreate Worktree brought it back: its output may return.
+    /// By Recreate Worktree: its output may return.
     case recreated
     /// The chat was deleted, or something else has the path now.
     case left
-    /// This removal was undone.
     case restored(UUID)
   }
 
@@ -388,8 +385,7 @@ extension SkillStore {
           $0.removal = $0.removal ?? UUID()
         }
       case .restored(let id):
-        // The files never left, so a copy that still matches them would only turn up later as
-        // an older version.
+        // The files never left, so a matching copy would only turn up later as an older version.
         let same = try self.locked { $0.saved }.filter { $0.removal == id && $0.removeIfLive() }
         try self.locked { state in
           state.saved.removeAll(where: same.contains)
@@ -409,8 +405,8 @@ private extension SavedSkill {
     return remove(ifStill: digest)
   }
 
-  /// The user can open saved files in Finder, so only files that are still the ones compared
-  /// go. False when any stay.
+  /// The user can open saved files in Finder, so only files still as compared go. False when any
+  /// stay.
   func remove(ifStill digest: String) -> Bool {
     guard (try? folder()) != nil, let files = UnchangedFiles(location), let saved = try? folder(),
       let names = try? SkillFiles.allFiles(saved), (try? saved.digest(names)) == digest else { return false }
@@ -419,15 +415,15 @@ private extension SavedSkill {
 }
 
 extension SkillFiles {
-  /// Finder and Python recreate these. Neither is a result anyone would look for.
+  /// Finder and Python recreate these.
   static func disposable(_ path: String) -> Bool {
     path.hasSuffix("/.DS_Store") || path == ".DS_Store" || (path.hasSuffix(".pyc") && ("/" + path).contains("/__pycache__/"))
   }
 
   static func allFiles(_ folder: SkillFolder) throws -> [String] { try leftovers(folder, placed: [:]).all }
 
-  /// `extra` has files that differ from `placed` or aren't in it. A file that shares its inode
-  /// with `live` is skipped, because the live copy has it.
+  /// `extra` has files that differ from `placed` or aren't in it. One that shares its inode with
+  /// `live` is skipped: the live copy has it.
   static func leftovers(_ folder: SkillFolder, placed: [String: String], live: SkillFolder? = nil) throws
     -> (all: [String], extra: [String], changed: Bool)
   {
@@ -482,7 +478,7 @@ extension SkillFolder {
     return file
   }
 
-  /// Script output has no size limit, so read it in pieces.
+  /// In pieces: script output has no size limit.
   func digest(_ paths: [String]) throws -> String {
     var hash = SHA256()
     for path in paths.sorted() {

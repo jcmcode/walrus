@@ -1,13 +1,11 @@
 import Foundation
 
-/// Persistent app state: projects + thread index in state.json, and a per-thread
-/// transcript cache in threads/<id>.json for instant display on reopen.
+/// Cache transcripts separately in threads/<id>.json for immediate display on reopen.
 public struct AppState: Codable, Sendable {
   public var projects: [Project] = []
   public var threads: [ThreadInfo] = []
   public var lastAgent: String?
-  /// Pre-spaces single layout. Still written (the active project's layout) for older builds;
-  /// read only to migrate when `workspaces` is missing.
+  /// Mirror the active layout for older builds. Migrate only when workspaces is missing.
   public var workspace: WorkspaceLayout?
   /// One layout per project, keyed by project id (see `ProjectSpaces`).
   public var workspaces: [String: WorkspaceLayout]?
@@ -21,10 +19,8 @@ public struct AppState: Codable, Sendable {
     case projects, threads, lastAgent, workspace, workspaces, activeProject, rambles
   }
 
-  /// One unreadable project, thread, ramble or layout is dropped (and logged) rather than
-  /// failing the file, which `Store.load()` would answer by starting empty. A project or
-  /// thread missing its identity fields is the only thing that can't be repaired. A layout
-  /// that can't be read comes back as a fresh empty one, since `ProjectSpaces` rebuilds it.
+  /// Log and isolate unreadable records. Only missing identity prevents project or thread recovery.
+  /// ProjectSpaces rebuilds unreadable layouts from empty ones.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     projects = c.lossyArray(Project.self, forKey: .projects, in: "state", decoder: decoder) ?? []
@@ -67,8 +63,7 @@ extension ThreadInfo {
   }
 }
 
-/// Take ownership decisions from the original index. Removing one duplicate during a sweep
-/// must never make its shared transcript or session appear to belong to the next record.
+/// Check ownership against the original index so removing duplicates can't imply sole ownership.
 package struct StatusHelperCleanup {
   package let sharedIDs: Set<UUID>
 
@@ -95,9 +90,7 @@ public final class Store: @unchecked Sendable {
   private let lock = NSCondition()
   private let writeTranscript: (Data, URL) throws -> Void
   private var pending: [URL: (id: UUID, write: () -> Void)] = [:]
-  /// Numbers each thread's transcript saves in the order they were asked for, and the
-  /// newest one written (with whether it reached the disk). A coalesced save writes the
-  /// newest version, which then stands for every older one.
+  /// Number requests per thread. A coalesced write's disk result covers all versions it supersedes.
   private var transcriptVersions: [UUID: Int] = [:]
   private var transcriptWritten: [UUID: (version: Int, ok: Bool)] = [:]
 
@@ -111,9 +104,8 @@ public final class Store: @unchecked Sendable {
     self.writeTranscript = writeTranscript
   }
 
-  /// What reading the index found. `readable` is false for a missing or undecodable file (then
-  /// `state` is empty); `lossy` is true when the file decoded but something unreadable was
-  /// dropped, so anything derived from `state` (a prune, a save) must treat it as incomplete.
+  /// Missing or undecodable indexes return empty unreadable state. Lossy reads are incomplete even
+  /// when readable. Account for this before pruning or saving.
   package struct Loaded {
     package var state: AppState
     package var readable: Bool
@@ -124,8 +116,7 @@ public final class Store: @unchecked Sendable {
 
   public func load() -> AppState { loadReportingLoss().state }
 
-  /// The one launch entry point. Keeps a `.bad-<stamp>` copy of the file once whenever it
-  /// couldn't be read in full, before anything can save over it.
+  /// Back up incomplete launch reads as .bad-<stamp> before any save.
   package func loadReportingLoss() -> Loaded {
     guard FileManager.default.fileExists(atPath: stateURL.path) else {
       return Loaded(state: AppState(), readable: false, lossy: false)
@@ -152,16 +143,13 @@ public final class Store: @unchecked Sendable {
     }
   }
 
-  /// The index only if it exists and decodes in full: what a lossy read dropped must not look
-  /// deleted to a caller that acts on what is missing.
+  /// Require a complete index so decoding losses can't be mistaken for deletions.
   package func loadIfReadable() -> AppState? {
     guard let (state, losses) = decodeState(), losses == 0 else { return nil }
     return state
   }
 
-  /// The index to merge into and save back, nil if it can't be read (`load()` would hand back
-  /// an empty one). A lossy read is returned too, after keeping a backup of the file, for a
-  /// merge that must still go ahead.
+  /// Never merge into empty state on read failure. Back up lossy input before allowing a merge.
   package func loadMergeable() -> AppState? {
     guard let (state, losses) = decodeState() else { return nil }
     if losses > 0 { keepAside(reason: "dropped \(losses) unreadable value(s) before a merge") }
@@ -223,8 +211,8 @@ public final class Store: @unchecked Sendable {
     (try? loadTranscriptIfPresent(thread)) ?? []
   }
 
-  /// A thread may have no cache yet. Status needs to distinguish that from a saved
-  /// conversation it couldn't read before it can mark the project's activity covered.
+  /// Status must distinguish unreadable conversations from absent caches before marking activity
+  /// covered.
   package func loadTranscriptIfPresent(_ thread: UUID) throws -> [ChatItem]? {
     do {
       let data = try Data(contentsOf: transcriptURL(thread))
@@ -262,10 +250,8 @@ public final class Store: @unchecked Sendable {
     lock.withLock { transcriptVersions[thread] ?? 0 }
   }
 
-  /// Blocks until a transcript save of `thread` at `version` or newer has run, and says
-  /// whether it reached the disk. A plain `flush()` can return while a newer save that
-  /// replaced the one a caller depends on still waits behind it. Wait off the main actor.
-  /// A single deadline covers both a stalled write and a succession of replacements.
+  /// Wait off-main for this version or newer to reach disk. flush can miss a replacement queued
+  /// behind it. One deadline covers stalls and repeated replacements.
   package func waitForTranscript(_ thread: UUID, version: Int, timeout: TimeInterval = 5) -> Bool {
     let deadline = Date(timeIntervalSinceNow: timeout)
     return lock.withLock {
@@ -277,9 +263,8 @@ public final class Store: @unchecked Sendable {
     }
   }
 
-  /// Whether the last transcript write for `thread` that ran reached the disk; nil when
-  /// none has run in this process. Call after `flush()`. Whatever a removed row's other
-  /// copy is (a returned prompt's receipt) is kept until this says the removal is saved.
+  /// Check after flush. Keep the other copy or receipt until removal is durable. Nil means no write
+  /// ran in this process.
   package func transcriptSaved(_ thread: UUID) -> Bool? {
     lock.withLock { transcriptWritten[thread]?.ok }
   }
@@ -306,8 +291,7 @@ public final class Store: @unchecked Sendable {
     enqueue(at: url) { feed.save(to: url) }
   }
 
-  /// Rapid navigation and streaming can supersede a snapshot before the disk queue
-  /// reaches it. Keep the most recent write for each file in submission order.
+  /// Coalesce per file in submission order as streaming and navigation supersede snapshots.
   private func enqueue(at url: URL, write: @escaping () -> Void) {
     lock.withLock { enqueueLocked(at: url, write: write) }
   }

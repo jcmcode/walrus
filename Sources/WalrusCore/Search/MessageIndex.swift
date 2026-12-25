@@ -1,17 +1,14 @@
 import Foundation
 import SQLite3
 
-/// The text of saved chats, kept apart from the transcripts because those are nearly all tool
-/// output: hundreds of megabytes to read for a few of conversation. Only a cache. Deleting
-/// the file, or damage to it, costs the next pass over the transcripts and nothing else.
+/// Cache conversation text separately to skip large tool outputs. Missing or damaged caches rebuild
+/// from transcripts.
 package final class MessageIndex: @unchecked Sendable {
-  /// Raise it when the tables or `MessageSearch.fold` change; an index of any other version
-  /// is made again.
+  /// Bump for schema or MessageSearch.fold changes to force a rebuild.
   private static let version = 3
 
   private let url: URL
-  /// Held for one query or one transcript's rows at a time, never while a transcript is read,
-  /// so a search doesn't wait for a pass.
+  /// Lock one query or chat update at a time. Never hold during transcript reads.
   private let lock = NSLock()
   private var open: (db: SQLiteFile, file: FileID)?
   /// The last use met damage, so the next opening looks closer.
@@ -65,9 +62,8 @@ package final class MessageIndex: @unchecked Sendable {
     }
   }
 
-  /// Read the transcripts of `chats` that changed since the last pass, one at a time, and drop
-  /// whatever isn't in `chats` or on disk any more. `skipping` are left as they are for now.
-  /// Returns how many chats changed.
+  /// Refresh changed transcripts individually and prune absent chats or files. Leave skipped chats
+  /// untouched.
   @discardableResult
   package func sync(
     _ dir: URL, chats: Set<UUID>, skipping: Set<UUID> = [], shouldStop: () -> Bool = { false }
@@ -122,8 +118,7 @@ package final class MessageIndex: @unchecked Sendable {
     return count
   }
 
-  /// A transcript row without its tool output, which is what makes transcripts large. One that
-  /// can't be read is only missing itself.
+  /// Skip large tool output and isolate decoding failures to individual rows.
   private struct SavedRow: Decodable {
     let message: MessageSearch.Message?
     private enum CodingKeys: String, CodingKey { case id, kind, text, date }
@@ -167,8 +162,7 @@ package final class MessageIndex: @unchecked Sendable {
     }
   }
 
-  /// Takes `chats` out at once, for searches. If they had any messages, traces of those stay in
-  /// the file until `clean`, and the file itself remembers that they do.
+  /// Hide deleted chats immediately and persist the need for clean until traces are gone.
   private func remove(_ chats: Set<UUID>) throws {
     try use { db in
       try db.transaction {
@@ -190,14 +184,9 @@ package final class MessageIndex: @unchecked Sendable {
     return count > 0
   }
 
-  /// Leaves nothing of deleted chats in the file. Deleting rows doesn't do that by itself: FTS5
-  /// only notes that they are gone and keeps their trigrams until it merges, and SQLite can
-  /// leave old copies in the unused parts of pages. So merge everything into one segment, which
-  /// drops them, then write the file again without its unused parts. FTS5's own `secure-delete`
-  /// option would cover the first half, but needs SQLite 3.42 and makes the table unreadable to
-  /// older ones. It rewrites the whole file, so deletions are better cleaned up together.
-  ///
-  /// False when another copy of the app is using the file: nothing is lost, try again later.
+  /// Merge FTS5 segments to purge deleted trigrams, then vacuum SQLite's unused space. FTS5
+  /// secure-delete requires SQLite 3.42 and breaks older readers. Batch deletions to amortize
+  /// rewrites. Retry later if another app instance holds the file.
   @discardableResult
   package func clean() throws -> Bool {
     do {
@@ -234,8 +223,7 @@ package final class MessageIndex: @unchecked Sendable {
   /// Every message with the query in it, by chat, newest first.
   func matches(_ query: String) -> [UUID: [(id: Int, date: Date)]] {
     let folded = MessageSearch.fold(query).replacingOccurrences(of: "\0", with: " ")
-    // A quoted phrase of trigrams is a plain substring: nothing in it is query syntax. They
-    // can't match under three characters, so that reads the text instead.
+    // Quote trigrams for literal matching. Scan text for queries shorter than three characters.
     let phrase = folded.unicodeScalars.count >= 3
     let value = phrase ? "\"" + folded.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : folded
     var found: [UUID: [(id: Int, date: Date)]] = [:]
@@ -307,8 +295,7 @@ package final class MessageIndex: @unchecked Sendable {
     error.code == SQLITE_BUSY || error.code == SQLITE_LOCKED
   }
 
-  /// Another copy of the app has the file: wait for it `waiting` seconds, but without the lock,
-  /// which would keep this copy's searches waiting as well. `body` can run more than once.
+  /// Release the search lock between retries for up to `waiting` seconds. The body may run again.
   private func use(waiting: TimeInterval = 3, _ body: (SQLiteFile) throws -> Void) throws {
     let deadline = ProcessInfo.processInfo.systemUptime + waiting
     while true {
@@ -359,8 +346,7 @@ package final class MessageIndex: @unchecked Sendable {
   private func connect() throws -> SQLiteFile {
     do {
       let db = try openFile()
-      // Both answers from one moment: another copy of the app may be making the tables, and
-      // "no version yet" then "not empty" would throw its new index away.
+      // Read both in one snapshot to avoid discarding an index another instance is creating.
       try db.run("BEGIN")
       let usable = try isUsable(db)
       let empty = try isEmpty(db)

@@ -1,14 +1,14 @@
 import Foundation
 
-/// Files the editor shows and never edits. Everything else it opens as text.
+/// Shown but never edited. Everything else opens as text.
 package enum FileViewer: Equatable, Sendable {
   case image
   case pdf
 
-  /// Pictures macOS can draw that agents don't take as attachments (`PromptBuilder.isImage`).
+  /// macOS can draw these, but agents don't take them as attachments (`PromptBuilder.isImage`).
   private static let otherImages: Set<String> = ["icns", "ico", "avif"]
 
-  /// Extensions of everything a viewer shows, for finding such names in prose.
+  /// For finding such names in prose.
   static var extensions: [String] { (PromptBuilder.imageExtensions.union(otherImages).union(["pdf"])).sorted() }
 
   package static func of(_ path: String) -> FileViewer? {

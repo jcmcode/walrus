@@ -1,8 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// Code view's icon strip, at the sidebar's left edge, one icon for each `SideTool`. It stays
-/// when the sidebar is put away or has no room, so the tools are a click away.
 struct SideToolStrip: View {
   @Environment(AppModel.self) private var model
   static let width: CGFloat = 42
@@ -18,7 +16,6 @@ struct SideToolStrip: View {
   }
 }
 
-/// The strip on its own, with the sidebar away.
 struct SideToolRail: View {
   var body: some View {
     SideToolStrip()
@@ -61,7 +58,6 @@ private struct SideToolButton: View {
     .accessibilityAddTraits(active ? .isSelected : [])
   }
 
-  /// Files waiting to be committed, and threads waiting for the user.
   private var badge: Int {
     switch tool {
     case .files: 0

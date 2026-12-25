@@ -1,6 +1,6 @@
 import Foundation
 
-/// One question and its answer. `text` is a single short paragraph with inline Markdown.
+/// `text` is a single short paragraph with inline Markdown.
 struct DocEntry: Identifiable, Hashable {
   let title: String
   let text: String
@@ -12,7 +12,6 @@ struct DocEntry: Identifiable, Hashable {
   }
 }
 
-/// A group of entries in Settings › Docs.
 struct DocTopic: Identifiable {
   let title: String
   let symbol: String
@@ -25,7 +24,6 @@ struct DocTopic: Identifiable {
     self.entries = entries
   }
 
-  /// Entries matching every word of `query`, best first.
   static func search(_ query: String) -> [DocEntry] {
     let wanted = SettingsSearch.words(query)
     guard !wanted.isEmpty else { return [] }
@@ -40,8 +38,7 @@ struct DocTopic: Identifiable {
     return SettingsSearch.ranked(hits)
   }
 
-  /// Everything the Docs page says. Name buttons and settings exactly as the app does, and keep
-  /// each answer to a few plain sentences.
+  /// Name buttons and settings exactly as the app does; keep each answer to a few plain sentences.
   static let all: [DocTopic] = [
     DocTopic("Getting started", symbol: "sparkles", entries: [
       DocEntry("What is Walrus?", "A Mac app that runs coding agents side by side. It uses agents installed on your Mac, such as Claude Code or Codex, with your own accounts."),

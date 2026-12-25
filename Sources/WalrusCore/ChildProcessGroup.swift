@@ -1,7 +1,6 @@
 import Foundation
 
-/// Search and MCP probes can both launch wrappers that leave descendants
-/// holding the output pipe open after the wrapper itself has exited.
+/// Wrapper descendants can keep output pipes open after search or MCP probes exit.
 enum ChildProcessGroup {
   static let terminationGrace: TimeInterval = 0.5
 
@@ -56,14 +55,9 @@ enum ChildProcessGroup {
     return (pid, readFD)
   }
 
-  /// End the process group `pid` and reap its leader within bounds: a group that finished on
-  /// its own gets a moment to drain, anything else SIGTERM, then SIGKILL. The leader is only
-  /// looked at (`waitid` with `WNOWAIT`), never reaped, until the last signal to the group
-  /// has been sent: an unreaped leader keeps its pid, and so the group id, from being handed
-  /// to another process, so `kill(-pid, …)` can only reach this group. Once the leader has
-  /// exited, a group answers ESRCH, or EPERM when only that zombie is left in it.
-  /// A leader still not gone after the SIGKILL wait is reaped in the background, never left
-  /// a zombie.
+  /// Allow natural completion to drain, otherwise escalate from SIGTERM to SIGKILL. Use waitid with
+  /// WNOWAIT until the last group signal so PID reuse can't redirect kill(-pid, …). After leader
+  /// exit expect ESRCH or EPERM for a lone zombie. Reap in background if the SIGKILL wait expires.
   static func stop(_ pid: pid_t, wasAsked: Bool, termElapsed: Bool) -> Int32? {
     func leaderExited() -> Bool {
       while true {
@@ -91,9 +85,8 @@ enum ChildProcessGroup {
       return groupGone()
     }
 
-    /// Every signal has been sent: now the leader may be reaped. Descendants that died with
-    /// it may still be zombies waiting for launchd; give that a moment, with signal 0 only,
-    /// which can't disturb whoever might get the group id next.
+    /// Reap only after all signals. While launchd reaps descendants, probe with signal 0 to avoid
+    /// disturbing a reused group ID.
     func reap() -> Int32? {
       var rawStatus: Int32 = 0
       while true {

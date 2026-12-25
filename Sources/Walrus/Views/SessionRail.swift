@@ -1,7 +1,6 @@
 import SwiftUI
 import WalrusCore
 
-/// The collapsed sidebar keeps every project's open threads within one click.
 struct SessionRail: View {
   @Environment(AppModel.self) private var model
   static let width: CGFloat = 48
