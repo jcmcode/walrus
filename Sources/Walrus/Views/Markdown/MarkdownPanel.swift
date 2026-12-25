@@ -154,6 +154,9 @@ struct MarkdownTabBar: View {
   @State private var tabsWidth: CGFloat = 0
 
   static let height: CGFloat = 29
+  /// The row under the tabs: a file's path or the branch of the changes. One height, so that
+  /// panes side by side line up.
+  static let headerHeight: CGFloat = 32
 
   var body: some View {
     let docs = pane.tabs.compactMap(dock.doc)
@@ -207,6 +210,10 @@ struct MarkdownTabBar: View {
         }
         openMenu
         if width >= 300 { splitMenu }
+        if dock.panes.count > 1 {
+          // In sight on every pane: an empty one has no tab to close.
+          barButton("xmark", help: "Close Pane, Keep Its Files") { dock.dissolvePane(pane.id) }
+        }
         if !alone, dock.panes.topTrailing != pane.id {
           Color.clear.frame(width: 1)
         } else if dock.maximized {
@@ -630,7 +637,7 @@ private struct MarkdownToolbar: View {
         moreMenu
       }
       .padding(.horizontal, 10)
-      .frame(height: doc.isCode && !doc.isSVG ? 28 : 32)
+      .frame(height: MarkdownTabBar.headerHeight)
       .background(Theme.bg)
       Hairline()
     }

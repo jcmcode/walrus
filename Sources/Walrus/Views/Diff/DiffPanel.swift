@@ -15,6 +15,8 @@ struct DiffPanel: View {
   /// Code share the commit message being written.
   let model: DiffModel
   var threadID: UUID? = nil
+  /// A tab of the editor rather than the panel in Agents.
+  var inEditor = false
   @Environment(AppModel.self) private var appModel
 
   private var cwd: String { model.cwd }
@@ -28,8 +30,7 @@ struct DiffPanel: View {
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           .background(Theme.sidebar)
       } else {
-        DiffHeader(model: model, explain: threadID.map { id in { appModel.explainChanges(model, in: id) } })
-        if let base = model.branchBase { DiffModeBar(model: model, base: base) }
+        header
         Hairline()
         if model.mode == .branch {
           if !model.branchLoaded {
@@ -57,6 +58,30 @@ struct DiffPanel: View {
     }
     .background(Theme.sidebar)
     .diffModelHost(model, threadID: threadID)
+  }
+
+  /// In an editor pane the switch shares the branch's row where there is room, so the header is
+  /// as tall as the one of the file beside it.
+  @ViewBuilder private var header: some View {
+    let explain: (() -> Void)? = threadID.map { id in { appModel.explainChanges(model, in: id) } }
+    let stacked = VStack(spacing: 0) {
+      DiffHeader(model: model, explain: explain)
+      if let base = model.branchBase { DiffModeBar(model: model, base: base) }
+    }
+    if inEditor {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 0) {
+          if let base = model.branchBase { DiffModeBar(model: model, base: base, inline: true).fixedSize() }
+          // Under this the branch name says too little.
+          DiffHeader(model: model, explain: explain).frame(minWidth: 240, idealWidth: 240)
+        }
+        .frame(height: MarkdownTabBar.headerHeight)
+        .background(Theme.sidebar)
+        stacked
+      }
+    } else {
+      stacked
+    }
   }
 
   private func placeholder(_ title: String, systemImage: String, detail: String?) -> some View {
@@ -773,6 +798,8 @@ private struct DiffHeader: View {
 private struct DiffModeBar: View {
   let model: DiffModel
   let base: BranchBase
+  /// In the branch's own row: the switch alone, its base in the tooltip.
+  var inline = false
 
   var body: some View {
     HStack(spacing: 8) {
@@ -783,16 +810,16 @@ private struct DiffModeBar: View {
           help: "Everything changed since this branch left \(base.label), uncommitted work included. Read-only.")
       }
       .outlined(Theme.raised, radius: Theme.radius)
-      if model.mode == .branch {
+      if model.mode == .branch, !inline {
         Text("since \(base.label)")
           .font(Theme.mono(10.5))
           .foregroundStyle(Theme.textMuted)
           .lineLimit(1).truncationMode(.middle)
           .help("Compared with \(String(base.sha.prefix(7)))")
       }
-      Spacer(minLength: 0)
+      if !inline { Spacer(minLength: 0) }
     }
-    .padding(.horizontal, 10).padding(.bottom, 7)
+    .padding(.leading, 10).padding(.trailing, inline ? 0 : 10).padding(.bottom, inline ? 0 : 7)
     .background(Theme.sidebar)
   }
 
