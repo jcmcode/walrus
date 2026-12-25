@@ -103,6 +103,13 @@ enum ChromeSnapshots: SnapshotArea {
     pr.shot("chrome-topbar-medium", CGSize(width: 1020, height: Theme.topBarHeight)) {
       TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarDefaultWidth)
     }
+    // Full screen, with no traffic lights: the view switch centres over the sidebar.
+    pr.shot("chrome-topbar-fullscreen", CGSize(width: 1280, height: Theme.topBarHeight)) {
+      TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarDefaultWidth, fullScreen: true)
+    }
+    pr.shot("chrome-topbar-wide-sidebar", CGSize(width: 1280, height: Theme.topBarHeight)) {
+      TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarWidthRange.upperBound)
+    }
     // The narrowest sidebar: the view switch above it drops to its symbols.
     pr.shot("chrome-topbar-narrow-sidebar", CGSize(width: 1020, height: Theme.topBarHeight)) {
       TopBar(git: git, sidebarVisible: true, sidebarWidth: Theme.sidebarWidthRange.lowerBound)
