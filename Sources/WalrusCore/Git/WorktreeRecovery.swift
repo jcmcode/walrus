@@ -198,9 +198,11 @@ extension Git {
           switch recreateWorktree(repo: job.main, path: job.path, branch: job.branch) {
           case .success(let again): result = again
           case .failure(let error):
-            message += "\(error.message) Choose Recreate Worktree to try again."
+            // While it is still pending, keep the row in Worktrees, whose Try Again comes back here.
+            let waiting = removalPending(job.path)
+            message += error.message + (waiting ? "" : " Choose Recreate Worktree to try again.")
             if !kept.isEmpty { message += " " + keptMessage(kept) }
-            notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: nil))
+            notices.append(RemovalNotice(project: job.main, path: job.path, message: message, reveal: waiting ? job.path : nil))
             continue
           }
         }

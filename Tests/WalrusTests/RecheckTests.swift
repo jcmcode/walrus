@@ -110,6 +110,7 @@ func recreateCrashTests(_ t: T) throws {
         }
         isBack(t, repo, path)
         t.expect(Git.recoverWorktreeRemovals().isEmpty, "\(step)")
+        t.eq(try FileManager.default.contentsOfDirectory(atPath: repo + ".worktrees"), ["topic"])
       }
     }
   }
@@ -833,5 +834,156 @@ func recoveryBranchLockTests(_ t: T) throws {
     t.expect(FileManager.default.fileExists(atPath: lock))
     t.eq(rev(repo, ["show", "walrus-wt-delete-2:readme"]), "edited")
     try FileManager.default.removeItem(atPath: lock)
+  }
+}
+
+/// Nothing counts as back until its bytes were compared with what was saved.
+func incompleteRestoreTests(_ t: T) throws {
+  let fm = FileManager.default
+  let big = String(repeating: "0123456789abcdef", count: 200_000)  // 3.2 MB
+  func withBig(_ body: (String, String) throws -> Void) throws {
+    try withRemoval { repo, path, _ in
+      Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+      defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      write(path, "readme", big)
+      write(path, "untracked", big + "u")
+      write(path, "small", "small")
+      write(path, "note.nb", "edited\n")
+      _ = try Git.removeWorktreeKeepingThreads(path: path).get()
+      try body(repo, path)
+    }
+  }
+  // Writes that stop half-way. A limit on the size of a file does what a full disk does.
+  try withBig { repo, path in
+    let nonce = UUID().uuidString
+    write(repo + "/.git", "removal-test", nonce)
+    let limited = Shell.run([CommandLine.arguments[0], "--removal-worker", repo, nonce, "recreate-limited"]).stdout
+    t.expect(limited.contains("restoredChanges: false") && limited.contains(#"unrestored: ["readme", "untracked"]"#), limited)
+    t.eq(text(path + "/readme"), "original\n")
+    t.expect(!fm.fileExists(atPath: path + "/untracked"))
+    t.eq(text(path + "/small"), "small")
+    t.eq(text(path + "/note.nb"), "edited\n")
+    t.eq(rev(repo, ["show", "walrus-wt-delete-1:readme"]).count, big.count)
+    t.expect(rev(repo, ["for-each-ref", "refs/walrus/removed"]).contains("/work"))
+    t.eq(try fm.contentsOfDirectory(atPath: repo + ".worktrees"), ["topic"])
+  }
+  // Git can't give the bytes at all.
+  for damage in ["missing", "damaged"] {
+    try removed { repo, path in
+      let id = rev(repo, ["rev-parse", "walrus-wt-delete-1:readme"]), object = repo + "/.git/objects/\(id.prefix(2))/\(id.dropFirst(2))"
+      chmod(object, 0o644)
+      if damage == "missing" { try fm.removeItem(atPath: object) } else { write((object as NSString).deletingLastPathComponent, (object as NSString).lastPathComponent, "") }
+      let done = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
+      t.expect(done.unrestored == ["readme"] && done.restoreFailed && done.recoveryBranch == "walrus-wt-delete-1", "\(done)")
+      t.eq(text(path + "/readme"), "original\n")
+      t.eq(text(path + "/new.txt"), "untracked")
+    }
+  }
+  // Someone saves a file while the saved ones are being prepared. Theirs stays, and is named.
+  try withRemoval { repo, path, _ in
+    Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+    defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+    write(path, "readme", "edited")
+    write(path, "new.txt", "untracked")
+    write(path, "small", "small")
+    try fm.removeItem(atPath: path + "/note.nb")
+    _ = try Git.removeWorktreeKeepingThreads(path: path).get()
+    Git.recreateCheckpoint = { step in
+      guard step == .prepared else { return }
+      write(path, "readme", "MINE")
+      write(path, "new.txt", "MINE")
+      write(path, "note.nb", "MINE")
+    }
+    defer { Git.recreateCheckpoint = nil }
+    let done = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
+    t.expect(done.unrestored.sorted() == ["new.txt", "note.nb", "readme"], "\(done)")
+    for name in ["readme", "new.txt", "note.nb"] { t.eq(text(path + "/" + name), "MINE") }
+    t.eq(text(path + "/small"), "small")
+    t.eq(try fm.contentsOfDirectory(atPath: repo + ".worktrees"), ["topic"])
+  }
+  // A file without saved changes, edited while Walrus looks for ones Git wrote differently.
+  for step in [Git.RecreateStep.compared, .prepared] {
+    try removed { repo, path in
+      Git.recreateCheckpoint = { if $0 == step { write(path, "dist/index.html", "MINE") } }
+      defer { Git.recreateCheckpoint = nil }
+      let done = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
+      t.eq(text(path + "/dist/index.html"), "MINE")
+      t.expect(done.unrestored == [] && done.restoredChanges && done.recoveryBranch == "walrus-wt-delete-1", "\(step): \(done)")
+      t.eq(text(path + "/readme"), "edited")
+    }
+  }
+  // Once a file is back, an edit to it is just an edit.
+  try removed { repo, path in
+    Git.recreateCheckpoint = { if $0 == .written { write(path, "readme", "MINE") } }
+    defer { Git.recreateCheckpoint = nil }
+    let done = try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get()
+    t.expect(done.unrestored == [] && done.restoredChanges && done.recoveryBranch == "walrus-wt-delete-1", "\(done)")
+    t.eq(text(path + "/readme"), "MINE")
+    t.eq(text(path + "/new.txt"), "untracked")
+  }
+}
+
+/// A real disk that runs full. WALRUS_REMOVAL_VOLUMES=1, because it mounts an image.
+func fullDiskTests(_ t: T) throws {
+  guard ProcessInfo.processInfo.environment["WALRUS_REMOVAL_VOLUMES"] == "1" else { return }
+  let fm = FileManager.default
+  let temp = URL(fileURLWithPath: Git.canonicalPath(fm.temporaryDirectory.path)).appendingPathComponent("walrus-full-\(UUID())")
+  try fm.createDirectory(at: temp, withIntermediateDirectories: true)
+  defer { try? fm.removeItem(at: temp) }
+  let volume = temp.path + "/disk", image = temp.path + "/disk.dmg"
+  func disk(_ args: [String]) throws {
+    let result = Shell.run(["/usr/bin/hdiutil"] + args, timeout: 90)
+    guard result.ok else { throw GitError(result.stderr) }
+  }
+  try fm.createDirectory(atPath: volume, withIntermediateDirectories: true)
+  try disk(["create", "-quiet", "-size", "64m", "-fs", "APFS", "-volname", "WalrusFull", image])
+  try disk(["attach", "-quiet", "-nobrowse", "-noautoopen", "-mountpoint", volume, image])
+  defer { _ = Shell.run(["/usr/bin/hdiutil", "detach", "-quiet", "-force", volume], timeout: 60) }
+  let big = String(repeating: "0123456789abcdef", count: 750_000)  // 12 MB
+  for kind in ["edited", "untracked", "line endings"] {
+    for next in ["recreate", "recover"] {
+      let repo = Git.canonicalPath(makeRepo())
+      defer { removeCheckout(repo) }
+      Git.configureRemovalRecovery(beside: URL(fileURLWithPath: repo + "/.git/test-state"))
+      defer { Git.configureRemovalRecovery(beside: fm.temporaryDirectory.appendingPathComponent("walrus-tests-\(UUID())/state")) }
+      if kind == "line endings" { write(repo, ".gitattributes", "big text eol=crlf\n") }
+      let lines = String(repeating: "0123456789abcde\n", count: 750_000)
+      write(repo, "big", kind == "line endings" ? lines : "small\n")
+      write(repo, "other", "other\n")
+      try git(repo, ["add", "."])
+      try git(repo, ["commit", "-qm", "base"])
+      let path = try Git.addWorktree(repo: repo, branch: "topic", root: volume + "/" + UUID().uuidString).get()
+      let name = kind == "untracked" ? "new" : "big"
+      let fresh = text(path + "/" + name)
+      write(path, name, kind == "line endings" ? lines : big)
+      write(path, "other", "edited\n")
+      let want = text(path + "/" + name)
+      _ = try Git.removeWorktreeKeepingThreads(path: path).get()
+
+      let hook = repo + "/.git/hooks/post-checkout", fill = volume + "/fill"
+      // Room for the checkout, then almost none.
+      try fm.createDirectory(atPath: repo + "/.git/hooks", withIntermediateDirectories: true)
+      try "#!/bin/sh\nfree=$(df -k '\(volume)' | awk 'NR==2 {print $4}')\n[ $free -gt 4096 ] && mkfile -n 0 '\(fill)' && dd if=/dev/zero of='\(fill)' bs=1024 count=$((free - 4096)) 2>/dev/null\nexit 0\n"
+        .write(toFile: hook, atomically: true, encoding: .utf8)
+      chmod(hook, 0o755)
+      for _ in 0..<2 {
+        let result = Git.recreateWorktree(repo: repo, path: path, branch: "topic")
+        guard case .failure(let error) = result else { return t.fail("\(kind): \(result)") }
+        t.expect(error.message.contains("disk is full") && error.message.contains("“\(name)”") && error.message.contains("walrus-wt-delete-1"), error.message)
+        t.expect(text(path + "/" + name) == fresh, "\(kind): the old file was touched")
+        t.eq(text(path + "/other"), "edited\n")
+        t.expect(Git.removalPending(path) && rev(repo, ["for-each-ref", "refs/walrus/removed"]).contains("/work"))
+        let waiting = Git.recoverWorktreeRemovals()
+        t.expect(waiting.count == 1 && waiting[0].contains("disk is full"), "\(waiting)")
+      }
+      try fm.removeItem(atPath: hook)
+      try fm.removeItem(atPath: fill)
+      if next == "recover" { t.expect(Git.recoverWorktreeRemovals().joined().contains("are back")) }
+      else { t.expect(try Git.recreateWorktree(repo: repo, path: path, branch: "topic").get().restoredChanges) }
+      t.expect(text(path + "/" + name) == want && text(path + "/other") == "edited\n", "\(kind), \(next)")
+      t.expect(!Git.removalPending(path) && rev(repo, ["for-each-ref", "refs/walrus/removed"]) == "")
+      t.eq(try fm.contentsOfDirectory(atPath: (path as NSString).deletingLastPathComponent), ["topic"])
+      try fm.removeItem(atPath: path)
+    }
   }
 }

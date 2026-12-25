@@ -362,6 +362,14 @@ func removalTestWorker(_ args: [String]) -> Never {
     print(Git.recoverWorktreeRemovals())
     exit(3)
   }
+  if args[2] == "recreate-limited" {
+    // Every write past this fails, in Git too.
+    signal(SIGXFSZ, SIG_IGN)
+    var limit = rlimit()
+    guard getrlimit(RLIMIT_FSIZE, &limit) == 0 else { exit(4) }
+    limit.rlim_cur = 1 << 20
+    guard setrlimit(RLIMIT_FSIZE, &limit) == 0 else { exit(4) }
+  }
   if args[2].hasPrefix("recreate-") {
     Git.recreateCheckpoint = { reached in
       if args[2] == "recreate-" + reached.rawValue { kill(getpid(), SIGKILL) }
