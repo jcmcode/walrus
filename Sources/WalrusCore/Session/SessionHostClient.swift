@@ -251,10 +251,11 @@ public final class SessionHostClient {
     }
   }
 
-  /// Queued behind every control issued so far.
-  package func startDrain(_ completion: ((Result<Void, Error>) -> Void)? = nil) {
+  /// Queued behind every control issued so far. `resync` asks for every row of those threads.
+  package func startDrain(resync: [UUID] = [], _ completion: ((Result<Void, Error>) -> Void)? = nil) {
     guard !closed else { completion?(.success(())); return }
-    channel.submitDelivery("host/drain", timeout: Self.controlTimeout) { [weak self] result in
+    let params = resync.isEmpty ? [:] : (try? ["resync": JSON.packet(resync)]) ?? [:]
+    channel.submitDelivery("host/drain", params: params, timeout: Self.controlTimeout) { [weak self] result in
       if case .success(let batch) = result { self?.apply(batch) }
       completion?(result.map { _ in () })
     }
@@ -516,9 +517,13 @@ public final class SessionHostClient {
     {
       try? writeHandoff()
     }
+    var incomplete: [UUID] = []
     for change in batch.changes {
-      (sessionForDelivery?(change.state.thread) as? HostedThreadSession)?.apply(change)
+      guard let mirror = sessionForDelivery?(change.state.thread) as? HostedThreadSession else { continue }
+      patchedRows += change.patches?.count ?? 0
+      if !mirror.apply(change, sequence: batch.sequence) { incomplete.append(change.state.thread.id) }
     }
+    if !incomplete.isEmpty { startDrain(resync: incomplete) }
     defer { if batch.installRequested == true { onInstallRequested?() } }
     takeBack(batch.returned ?? [])
     for event in batch.notices {
@@ -610,6 +615,9 @@ public final class SessionHostClient {
   /// A host killed outright never unlinks it, so such a test removes this exact path; a sweep by
   /// name would hit a running Walrus's host.
   package var hostSocketPath: String { endpoint.socket }
+
+  /// Subagent rows that arrived as patches. Tests only.
+  package private(set) var patchedRows = 0
 
   /// Drop the connection without telling the host, as a crash does. Tests only.
   package func abandon() { disconnect() }

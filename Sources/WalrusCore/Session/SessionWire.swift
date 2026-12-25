@@ -77,13 +77,33 @@ package enum SessionWire {
     try JSONEncoder().encode(try JSONDecoder().decode(LegacyDelivery.self, from: current))
   }
 
-  /// Replay a recorded presentation, possibly from an older build, against a mirror.
-  @MainActor package static func replay(_ data: Data, to mirror: ThreadSession) throws {
+  /// The host's end of a window that lists `subagentPatches`: numbered deliveries of `session`.
+  @MainActor package final class PatchingHost {
+    private var sent = DeliveredSubagents()
+    private var sequence = 0
+    package init() {}
+
+    package func delivery(_ session: ThreadSession, changedRows: IndexSet?) throws -> Data {
+      sequence += 1
+      var change = SessionChange(session, changedRows: changedRows)
+      sent.pack(&change, sequence: sequence)
+      return try JSONEncoder().encode(SessionDelivery(sequence: sequence, changes: [change], notices: []))
+    }
+  }
+
+  package static func patchedRows(_ data: Data) throws -> Int {
+    try JSONDecoder().decode(SessionDelivery.self, from: data).changes.reduce(0) { $0 + ($1.patches?.count ?? 0) }
+  }
+
+  /// Replay a recorded presentation, possibly from an older build, against a mirror. False when the
+  /// mirror needs every row again.
+  @discardableResult
+  @MainActor package static func replay(_ data: Data, to mirror: ThreadSession) throws -> Bool {
     let delivery = try JSONDecoder().decode(SessionDelivery.self, from: data)
     guard let mirror = mirror as? HostedThreadSession,
       let change = delivery.changes.first(where: { $0.state.thread.id == mirror.thread.id })
     else { throw RPCError.invalid("Missing mirror or session change") }
-    mirror.apply(change)
+    return mirror.apply(change, sequence: delivery.sequence)
   }
 
   package static func decode(_ data: Data) throws -> Decoded {

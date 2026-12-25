@@ -104,6 +104,9 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   /// Host: runs a remote project's agents on its device. One without it would start them on this
   /// Mac, in the project's empty anchor folder.
   case remoteDevices
+  /// Window: reads `SessionChange.patches`, and answers one that doesn't fit with `host/drain`'s
+  /// `resync`. Host: understands `resync`.
+  case subagentPatches
 
   package static let all = allCases.map(\.rawValue)
 }

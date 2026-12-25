@@ -53,6 +53,8 @@ final class SessionHost: SubagentHost {
   private var observed: Set<UUID> = []
   /// A missing entry means the next delivery includes the whole transcript.
   private var rowEdits: [UUID: IndexSet] = [:]
+  /// Subagent rows as the attached window was last sent them.
+  private var delivered: [UUID: DeliveredSubagents] = [:]
   private var notices: [SessionNotice] = [] {
     didSet { if !notices.isEmpty { wakeClient() } }
   }
@@ -359,20 +361,23 @@ final class SessionHost: SubagentHost {
     }
     if restoring {
       rowEdits.removeAll()
+      delivered.removeAll()
       dirty.formUnion(sessions.keys)
     }
     let back = takesPrompts ? returnsToSend(all: restoring) : []
     let setup = windowReads(.worktreeSetupNotices) && !setupNotices.isEmpty ? setupNotices : nil
     let removed = windowReads(.worktreeControl) && !worktreeRemovedNotices.isEmpty ? worktreeRemovedNotices : nil
+    sequence += 1
+    let patching = windowReads(.subagentPatches) && features.contains(SessionHostFeature.subagentPatches.rawValue)
     let changes = dirty.compactMap { id -> SessionChange? in
       guard let s = sessions[id] else { return nil }
-      let change = SessionChange(s, changedRows: rowEdits[id])
+      var change = SessionChange(s, changedRows: rowEdits[id])
+      if patching { delivered[id, default: DeliveredSubagents()].pack(&change, sequence: sequence) }
       rowEdits[id] = []
       watch(s)
       return change
     }.sorted { ($0.state.thread.subagentDepth ?? 0) < ($1.state.thread.subagentDepth ?? 0) }
     dirty.removeAll()
-    sequence += 1
     var batch = SessionDelivery(sequence: sequence, changes: changes, notices: notices,
       installRequested: installRequested && !restoring ? true : nil, hostBuild: restoring ? hostBuild : nil,
       features: restoring ? features : nil, returned: back.isEmpty ? nil : back, setupNotices: setup)
@@ -424,7 +429,12 @@ final class SessionHost: SubagentHost {
       releaseGeneration += 1  // cancels the release timer
       watchOwner(pid_t(pid))
       return .null
-    case "host/drain": return try .packet(delivery(after: ack, restoring: false))
+    case "host/drain":
+      for id in (try? p["resync"].required([UUID].self)) ?? [] where sessions[id] != nil {
+        rowEdits[id] = nil
+        dirty.insert(id)
+      }
+      return try .packet(delivery(after: ack, restoring: false))
     case "host/returned":
       // Saved in the window's draft: no longer the host's to keep.
       let ids = Set(p["ids"]?.array?.compactMap(\.string) ?? [])
@@ -585,6 +595,7 @@ final class SessionHost: SubagentHost {
       threads[id] = nil
       await coordinator.waitForWorktreeRemovals(for: [id])
       rowEdits[id] = nil
+      delivered[id] = nil
       observed.remove(id)
       dirty.remove(id)
       notices.removeAll { $0.threadID == id }

@@ -194,6 +194,7 @@ runSuites([
   ("sessions.dispatch-replay", dispatchReplayTests),
   ("sessions.in-use", sessionInUseTests),
   ("sessions.wire", sessionWireTests),
+  ("sessions.subagent-patches", subagentPatchTests),
   ("sessions.host-queue", sessionHostQueueTests),
   ("sessions.host-channel", hostControlChannelTests),
   ("terminal-ui", terminalUITests),

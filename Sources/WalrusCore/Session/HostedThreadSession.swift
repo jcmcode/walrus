@@ -68,6 +68,9 @@ struct SessionChange: Codable {
   var count: Int
   var edits: [Int: ChatItem]
   var full: Bool
+  /// Subagent rows sent without the children the window has. Only for a window that listed
+  /// `subagentPatches`; these rows are not in `edits`.
+  var patches: [Int: SubagentPatch]? = nil
 
   @MainActor init(_ s: ThreadSession, changedRows: IndexSet?) {
     state = SessionPresentation(s)
@@ -231,6 +234,7 @@ final class HostedThreadSession: ThreadSession {
   /// action may build the session there from the cached file, so each carries a fingerprint of the
   /// rows shown, which costs a whole-transcript encode.
   private var hostHasSession = false
+  private var delivered = DeliveredSubagents()
 
   init(thread: ThreadInfo, spec: AgentSpec, cached: [ChatItem], client: SessionHostClient) {
     self.client = client
@@ -245,6 +249,7 @@ final class HostedThreadSession: ThreadSession {
     if client !== host {
       hostStopCount = 0
       hostHasSession = false
+      delivered = DeliveredSubagents()  // sequences start again
       switchingAgent = false  // the retired host's reply never comes
       stopCount += 1  // a check begun against the retired host can't send to its replacement
     }
@@ -456,7 +461,10 @@ final class HostedThreadSession: ThreadSession {
     })
   }
 
-  func apply(_ change: SessionChange) {
+  /// False when a row is missing because its patch didn't fit: the host has to send them all.
+  func apply(_ change: SessionChange, sequence: Int) -> Bool {
+    var change = change
+    let complete = delivered.unpack(&change, sequence: sequence)
     let s = change.state
     hostHasSession = true
     if let count = s.hostStopCount, count > hostStopCount {
@@ -492,5 +500,6 @@ final class HostedThreadSession: ThreadSession {
     let retryID = client.supports(.retry) ? s.retryItemID : nil
     if retryItemID != retryID { retryItemID = retryID }
     if turnStarted != s.turnStarted { turnStarted = s.turnStarted }
+    return complete
   }
 }
