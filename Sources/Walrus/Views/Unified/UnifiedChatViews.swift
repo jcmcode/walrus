@@ -96,12 +96,9 @@ struct UnifiedModelPicker: View {
           ForEach(Array(group.entries.enumerated()), id: \.element.id) { idx, entry in
             Button { onPick(entry) } label: {
               // An advertised "default" model serves as the default choice too.
-              if UnifiedModelCatalog.isSelected(entry, agent: agent, model: model) {
-                Label { Text(entry.name); Text(entry.agentName) } icon: { Image(systemName: "checkmark") }
-              } else {
-                Text(entry.name)
-                Text(entry.agentName)
-              }
+              CheckMenuLabel(
+                entry.name, checked: UnifiedModelCatalog.isSelected(entry, agent: agent, model: model),
+                detail: entry.agentName)
             }
             .disabled(other && otherAgentsBlocked != nil)
             if showsDefaultChoice && idx == 0 && entry.model == nil && group.entries.count > 1 {
@@ -424,16 +421,7 @@ struct NewChatView: View {
             Text(project.isRemote || target != nil ? model.noAgentMessage(in: project, on: target?.device) : "No agent is enabled or installed.")
               .font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted)
               .fixedSize(horizontal: false, vertical: true)
-            if elsewhere {
-              DevicesSettingsButton()
-            } else {
-              SettingsLink {
-                Text("Settings…")
-                  .font(Theme.ui(11.5, .medium))
-                  .foregroundStyle(Theme.accent)
-              }
-              .buttonStyle(.plain)
-            }
+            AgentSettingsButton(devices: elsewhere)
             Spacer(minLength: 0)
           }
           .padding(.horizontal, 10)
@@ -559,11 +547,11 @@ struct NewChatView: View {
         overflowMenu(settings, settingsOnly: false)
           .disabled(working)
       } else {
-        modeMenu
+        modeMenu(offer?.modes ?? [], inOverflow: false)
           .disabled(working)
         let inline = density == .overflow ? [] : density == .toggles ? settings.filter(\.isToggle) : settings
         let collapsed = density == .overflow ? settings : density == .toggles ? settings.filter { !$0.isToggle } : []
-        ForEach(inline) { s in settingControl(s) }
+        ForEach(inline) { options.control($0) }
           .disabled(working)
         if !collapsed.isEmpty { overflowMenu(collapsed, settingsOnly: true).disabled(working) }
       }
@@ -606,33 +594,9 @@ struct NewChatView: View {
     }
   }
 
-  private func pick(_ s: SessionSetting, _ value: String) {
-    updateLaunch { $0.setSetting(s.id, value) }
-  }
-
-  private func toggle(_ s: SessionSetting) {
-    if let c = s.isOn ? s.offChoice : s.onChoice { pick(s, c.id) }
-  }
-
-  @ViewBuilder private func settingChoices(_ s: SessionSetting) -> some View {
-    ForEach(s.choices) { c in
-      Button { pick(s, c.id) } label: {
-        if c.id == s.current { Label(c.name, systemImage: "checkmark") } else { Text(c.name) }
-      }
-    }
-  }
-
-  private func settingTitle(_ s: SessionSetting) -> String {
-    "\(s.name): \(s.choices.first { $0.id == s.current }?.name ?? "Default")"
-  }
-
-  @ViewBuilder private func settingControl(_ s: SessionSetting) -> some View {
-    if s.isToggle {
-      SettingToggleChip(setting: s) { toggle(s) }
-    } else {
-      UnifiedQuietMenu(symbol: ComposerView.categoryIcon(s), title: settingTitle(s), help: s.detail ?? s.name) {
-        settingChoices(s)
-      }
+  private var options: ComposerOptions {
+    ComposerOptions(style: .draft) { id, value in
+      updateLaunch { $0.setSetting(id, value) }
     }
   }
 
@@ -642,17 +606,8 @@ struct NewChatView: View {
     if !modes.isEmpty || !efforts.isEmpty || !settings.isEmpty {
       let help = settingsOnly ? "More settings" : "Mode, effort and settings"
       let anyOn = settings.contains(where: \.isOn)
-      let auto = ThreadSession.preferredAutoModeID(in: modes)
-      let currentMode = launch.mode ?? auto
-      let modeName = modes.first { $0.id == currentMode }?.name ?? "Default mode"
       Menu {
-        if !modes.isEmpty {
-          Menu {
-            modeChoices(modes, auto: auto, current: currentMode)
-          } label: {
-            Label("Mode: \(modeName)", systemImage: ComposerView.modeIcon(currentMode ?? ""))
-          }
-        }
+        modeMenu(modes, inOverflow: true)
         if !efforts.isEmpty {
           Menu {
             effortChoices(efforts)
@@ -660,17 +615,7 @@ struct NewChatView: View {
             Label("Effort: \(launch.effort?.capitalized ?? "Default")", systemImage: "brain")
           }
         }
-        ForEach(settings) { s in
-          if s.isToggle {
-            Button { toggle(s) } label: {
-              Label(s.name, systemImage: s.isOn ? "checkmark.circle.fill" : "circle")
-            }
-          } else {
-            Menu { settingChoices(s) } label: {
-              Label(settingTitle(s), systemImage: ComposerView.categoryIcon(s))
-            }
-          }
-        }
+        options.overflow(settings)
       } label: {
         Image(systemName: "ellipsis")
           .font(.system(size: 11, weight: .semibold))
@@ -690,23 +635,19 @@ struct NewChatView: View {
     }
   }
 
-  @ViewBuilder private var modeMenu: some View {
-    if let offer, !offer.modes.isEmpty {
-      let auto = ThreadSession.preferredAutoModeID(in: offer.modes)
+  @ViewBuilder private func modeMenu(_ modes: [SessionChoice], inOverflow: Bool) -> some View {
+    if !modes.isEmpty {
+      let auto = ThreadSession.preferredAutoModeID(in: modes)
       let current = launch.mode ?? auto
-      let name = offer.modes.first { $0.id == current }?.name ?? "Default mode"
-      UnifiedQuietMenu(symbol: ComposerView.modeIcon(current ?? ""), title: name, help: "Permission mode") {
-        modeChoices(offer.modes, auto: auto, current: current)
+      let name = modes.first { $0.id == current }?.name ?? "Default mode"
+      let icon = ComposerView.modeIcon(current ?? "")
+      let choices = options.choices(modes, current) { id in
+        updateLaunch { $0.mode = id == auto ? nil : id }
       }
-    }
-  }
-
-  @ViewBuilder private func modeChoices(_ modes: [SessionChoice], auto: String?, current: String?) -> some View {
-    ForEach(modes) { mode in
-      Button {
-        updateLaunch { $0.mode = mode.id == auto ? nil : mode.id }
-      } label: {
-        if mode.id == current { Label(mode.name, systemImage: "checkmark") } else { Text(mode.name) }
+      if inOverflow {
+        Menu { choices } label: { Label("Mode: \(name)", systemImage: icon) }
+      } else {
+        UnifiedQuietMenu(symbol: icon, title: name, help: "Permission mode") { choices }
       }
     }
   }
@@ -722,12 +663,12 @@ struct NewChatView: View {
 
   @ViewBuilder private func effortChoices(_ efforts: [String]) -> some View {
     Button { updateLaunch { $0.effort = nil } } label: {
-      if launch.effort == nil { Label("Default", systemImage: "checkmark") } else { Text("Default") }
+      CheckMenuLabel("Default", checked: launch.effort == nil)
     }
     Divider()
     ForEach(efforts, id: \.self) { e in
       Button { updateLaunch { $0.effort = e } } label: {
-        if launch.effort == e { Label(e.capitalized, systemImage: "checkmark") } else { Text(e.capitalized) }
+        CheckMenuLabel(e.capitalized, checked: launch.effort == e)
       }
     }
   }
@@ -750,7 +691,7 @@ struct NewChatView: View {
           }
           model.openNewChat(in: p)
         } label: {
-          if p.id == project.id { Label(model.menuName(p), systemImage: "checkmark") } else { Text(model.menuName(p)) }
+          CheckMenuLabel(model.menuName(p), checked: p.id == project.id)
         }
         // Its first message is still starting; a failure there restores that draft.
         .disabled(p.id != project.id && model.newChatStarting.contains(p.id))
@@ -790,11 +731,11 @@ struct NewChatView: View {
         ?? (inWorktree ? "Work in a new git worktree" : "Work in \(model.displayPlace(project))")
     ) {
       Button { (newWorktree, copyID) = (false, nil) } label: {
-        if !inWorktree, target == nil { Label(here, systemImage: "checkmark") } else { Text(here) }
+        CheckMenuLabel(here, checked: !inWorktree && target == nil)
         Text("Work in the project's checkout")
       }
       Button { (newWorktree, copyID) = (true, nil) } label: {
-        if inWorktree { Label("New worktree", systemImage: "checkmark") } else { Text("New worktree") }
+        CheckMenuLabel("New worktree", checked: inWorktree)
         Text(repository ? "Isolate on a new branch named from your message" : "Not a git repository")
       }
       .disabled(!repository)
@@ -802,7 +743,7 @@ struct NewChatView: View {
         Divider()
         ForEach(copies) { c in
           Button { copyID = c.id } label: {
-            if c.id == target?.id { Label(c.device.displayName, systemImage: "checkmark") } else { Text(c.device.displayName) }
+            CheckMenuLabel(c.device.displayName, checked: c.id == target?.id)
             Text("New branch and worktree in \(c.copy.location.path)")
           }
         }

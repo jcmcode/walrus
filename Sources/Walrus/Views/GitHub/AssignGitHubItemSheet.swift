@@ -28,7 +28,7 @@ struct AssignGitHubItemSheet: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
+    SheetForm(width: 540, working: working) {
       HStack(alignment: .top, spacing: 8) {
         GitHubKindIcon(item: item).frame(height: 18)
         VStack(alignment: .leading, spacing: 3) {
@@ -38,26 +38,15 @@ struct AssignGitHubItemSheet: View {
         }
         Spacer(minLength: 0)
       }
-      .padding(.horizontal, 18).padding(.vertical, 13)
-      .background(Theme.sidebar)
-
-      Hairline()
-
+    } content: {
       VStack(alignment: .leading, spacing: 16) {
         VStack(alignment: .leading, spacing: 6) {
           SectionLabel("Agent")
-          HStack(spacing: 8) { ForEach(model.availableAgents) { agentCard($0) } }
+          AgentCards(agents: model.availableAgents, active: agent, selection: $selectedAgent, compact: true)
         }
         VStack(alignment: .leading, spacing: 6) {
           SectionLabel("First message")
-          TextEditor(text: $message)
-            .font(Theme.ui(13))
-            .foregroundStyle(Theme.text)
-            .scrollContentBackground(.hidden)
-            .padding(.horizontal, 5).padding(.vertical, 8)
-            .frame(minHeight: 140, maxHeight: 260)
-            .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
-            .accessibilityLabel("First message")
+          TextEditor(text: $message).githubEditor(height: 140...260, label: "First message")
         }
         workspace
         if let error {
@@ -69,10 +58,7 @@ struct AssignGitHubItemSheet: View {
           .foregroundStyle(Theme.red)
         }
       }
-      .padding(18)
-
-      Hairline()
-
+    } footer: {
       HStack(spacing: 8) {
         GitScreenButton(title: "Cancel") { dismiss() }
           .keyboardShortcut(.cancelAction)
@@ -84,40 +70,12 @@ struct AssignGitHubItemSheet: View {
           .keyboardShortcut(.defaultAction)
           .disabled(!canCreate)
       }
-      .padding(.horizontal, 18).padding(.vertical, 12)
-      .background(Theme.sidebar)
     }
-    .background(Theme.bg)
-    .frame(width: 540)
-    .disabled(working)
-    .interactiveDismissDisabled(working)
     .onAppear {
       branch = GitHubAssign.branchName(for: item)
       if branch.isEmpty, item.kind == .pullRequest { branch = item.headBranch ?? "" }
       message = GitHubAssign.prompt(for: item)
     }
-  }
-
-  private func agentCard(_ spec: AgentSpec) -> some View {
-    let active = agent == spec.id
-    let tint = Theme.agentColor(spec.id)
-    return Button { selectedAgent = spec.id } label: {
-      HStack(spacing: 7) {
-        AgentLogo(agent: spec.id, size: 13).opacity(active ? 1 : 0.55)
-        Text(spec.name)
-          .font(Theme.ui(12, active ? .semibold : .regular))
-          .foregroundStyle(active ? Theme.text : Theme.textDim)
-          .lineLimit(1)
-      }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 9)
-      .outlined(
-        active ? tint.opacity(0.14) : Theme.panel, stroke: active ? tint.opacity(0.65) : Theme.border,
-        radius: Theme.radius)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .accessibilityAddTraits(active ? .isSelected : [])
   }
 
   private var workspace: some View {
@@ -129,17 +87,11 @@ struct AssignGitHubItemSheet: View {
       .controlSize(.small)
       if newWorktree {
         TextField("Branch", text: $branch, prompt: Text("issue-12-fix-thing"))
-          .textFieldStyle(.plain)
-          .font(Theme.mono(12))
-          .foregroundStyle(Theme.text)
-          .padding(.horizontal, 10).padding(.vertical, 7)
-          .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
+          .branchFieldStyle()
       }
       if let note = workspaceNote {
-        InlineCodeText(
-          note, baseFont: Theme.ui(11), monoFont: Theme.mono(11), baseColor: Theme.textMuted, codeColor: Theme.textDim
-        )
-        .fixedSize(horizontal: false, vertical: true)
+        InlineCodeText(raw: note, baseFont: Theme.ui(11), monoFont: Theme.mono(11))
+          .fixedSize(horizontal: false, vertical: true)
       }
     }
   }

@@ -74,7 +74,7 @@ struct NewThreadSheet: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
+    SheetForm(width: 490, working: working) {
       HStack {
         Text("New Agent Session")
           .font(Theme.ui(14, .semibold))
@@ -100,11 +100,7 @@ struct NewThreadSheet: View {
         .buttonStyle(.plain)
         .disabled(working)
       }
-      .padding(.horizontal, 18).padding(.vertical, 13)
-      .background(Theme.sidebar)
-
-      Hairline()
-
+    } content: {
       VStack(alignment: .leading, spacing: 14) {
         VStack(alignment: .leading, spacing: 6) {
           SectionLabel("Agent")
@@ -116,7 +112,7 @@ struct NewThreadSheet: View {
                 .foregroundStyle(Theme.textMuted)
                 .fixedSize(horizontal: false, vertical: true)
               if elsewhere {
-                DevicesSettingsButton(title: "Open Settings…")
+                AgentSettingsButton(devices: true, title: "Open Settings…")
               } else {
                 Button {
                   dismiss()
@@ -128,28 +124,7 @@ struct NewThreadSheet: View {
               }
             }
           }
-          HStack(spacing: 8) {
-            ForEach(enabledAgents) { spec in
-              let active = agent == spec.id
-              let tint = Theme.agentColor(spec.id)
-              Button { selectedAgent = spec.id } label: {
-                HStack(spacing: 7) {
-                  AgentLogo(agent: spec.id, size: 13)
-                    .opacity(active ? 1 : 0.55)
-                  Text(spec.name)
-                    .font(Theme.ui(12.5, active ? .semibold : .regular))
-                    .foregroundStyle(active ? Theme.text : Theme.textDim)
-                    .lineLimit(1).minimumScaleFactor(0.8)  // five agents leave little room each
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
-                .outlined(
-                  active ? tint.opacity(0.14) : Theme.panel, stroke: active ? tint.opacity(0.65) : Theme.border,
-                  radius: Theme.radius)
-              }
-              .buttonStyle(.plain)
-            }
-          }
+          AgentCards(agents: enabledAgents, active: agent, selection: $selectedAgent)
         }
 
         if !terminalUI, !enabledAgents.isEmpty { optionsSection }
@@ -275,17 +250,10 @@ struct NewThreadSheet: View {
           }
         }
       }
-      .padding(18)
-
-      Hairline()
-
+    } footer: {
       HStack {
         Button("Cancel") { dismiss() }
-          .font(Theme.ui(12))
-          .foregroundStyle(Theme.textDim)
-          .padding(.horizontal, 12).padding(.vertical, 6)
-          .outlined(Theme.raised, radius: Theme.radius)
-          .buttonStyle(.plain)
+          .sheetSecondary(.regular)
           .keyboardShortcut(.cancelAction)
           .disabled(working)
 
@@ -309,13 +277,7 @@ struct NewThreadSheet: View {
         .keyboardShortcut(.return, modifiers: .command)
         .disabled(!canCreate)
       }
-      .padding(.horizontal, 18).padding(.vertical, 12)
-      .background(Theme.sidebar)
     }
-    .background(Theme.bg)
-    .frame(width: 490)
-    .disabled(working)
-    .interactiveDismissDisabled(working)
     .onAppear {
       messageFocused = true
       if let previewCopy { (copyID, hasEdits) = (previewCopy, true) }
@@ -361,11 +323,7 @@ struct NewThreadSheet: View {
 
   @ViewBuilder private var branchField: some View {
     TextField(derivedBranch ?? "Branch name (optional with a first message)", text: $branch)
-      .textFieldStyle(.plain)
-      .font(Theme.mono(12))
-      .foregroundStyle(Theme.text)
-      .padding(.horizontal, 10).padding(.vertical, 7)
-      .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
+      .branchFieldStyle()
 
     if let derivedBranch {
       Text("New branch “\(derivedBranch)”, named from the first message")
@@ -579,5 +537,48 @@ struct NewThreadSheet: View {
         error = e.message
       }
     }
+  }
+}
+
+struct AgentCards: View {
+  let agents: [AgentSpec]
+  let active: String
+  @Binding var selection: String?
+  var compact = false
+
+  var body: some View {
+    HStack(spacing: 8) {
+      ForEach(agents) { spec in
+        let selected = active == spec.id
+        let tint = Theme.agentColor(spec.id)
+        Button { selection = spec.id } label: {
+          let card = HStack(spacing: 7) {
+            AgentLogo(agent: spec.id, size: 13).opacity(selected ? 1 : 0.55)
+            Text(spec.name)
+              .font(Theme.ui(compact ? 12 : 12.5, selected ? .semibold : .regular))
+              .foregroundStyle(selected ? Theme.text : Theme.textDim)
+              .lineLimit(1).minimumScaleFactor(compact ? 1 : 0.8)
+          }
+          .frame(maxWidth: .infinity)
+          .padding(.vertical, 9)
+          .outlined(
+            selected ? tint.opacity(0.14) : Theme.panel, stroke: selected ? tint.opacity(0.65) : Theme.border,
+            radius: Theme.radius)
+          if compact { card.contentShape(Rectangle()) } else { card }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(compact && selected ? .isSelected : [])
+      }
+    }
+  }
+}
+
+extension View {
+  @MainActor func branchFieldStyle() -> some View {
+    textFieldStyle(.plain)
+      .font(Theme.mono(12))
+      .foregroundStyle(Theme.text)
+      .padding(.horizontal, 10).padding(.vertical, 7)
+      .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
   }
 }

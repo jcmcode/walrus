@@ -19,45 +19,27 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     [.docs],
   ]
 
-  var title: String {
-    switch self {
-    case .general: "General"
-    case .appearance: "Appearance"
-    case .appIcon: "App icon"
-    case .notifications: "Notifications"
-    case .island: "Island"
-    case .agents: "Agents"
-    case .devices: "Devices"
-    case .subagents: "Subagents"
-    case .ramble: "Ramble"
-    case .status: StatusFeature.name
-    case .editor: "Editor"
-    case .terminal: "Terminal"
-    case .browser: "Browser"
-    case .usage: "Usage"
-    case .github: "GitHub"
-    case .docs: "Docs"
-    }
-  }
+  var title: String { label.title }
+  var symbol: String { label.symbol }
 
-  var symbol: String {
+  private var label: (title: String, symbol: String) {
     switch self {
-    case .general: "gearshape"
-    case .appearance: "paintbrush"
-    case .appIcon: "app"
-    case .notifications: "bell"
-    case .island: "capsule"
-    case .agents: "person.2"
-    case .devices: "server.rack"
-    case .subagents: "point.3.connected.trianglepath.dotted"
-    case .ramble: "waveform"
-    case .status: StatusFeature.symbol
-    case .editor: "curlybraces"
-    case .terminal: "terminal"
-    case .browser: "globe"
-    case .usage: "gauge.with.dots.needle.50percent"
-    case .github: "tray.full"
-    case .docs: "book"
+    case .general: ("General", "gearshape")
+    case .appearance: ("Appearance", "paintbrush")
+    case .appIcon: ("App icon", "app")
+    case .notifications: ("Notifications", "bell")
+    case .island: ("Island", "capsule")
+    case .agents: ("Agents", "person.2")
+    case .devices: ("Devices", "server.rack")
+    case .subagents: ("Subagents", "point.3.connected.trianglepath.dotted")
+    case .ramble: ("Ramble", "waveform")
+    case .status: (StatusFeature.name, StatusFeature.symbol)
+    case .editor: ("Editor", "curlybraces")
+    case .terminal: ("Terminal", "terminal")
+    case .browser: ("Browser", "globe")
+    case .usage: ("Usage", "gauge.with.dots.needle.50percent")
+    case .github: ("GitHub", "tray.full")
+    case .docs: ("Docs", "book")
     }
   }
 }

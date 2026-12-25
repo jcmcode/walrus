@@ -411,35 +411,26 @@ private struct DeviceRow: View {
   let toggle: () -> Void
 
   var body: some View {
-    Button(action: toggle) {
-      HStack(spacing: 10) {
-        Image(systemName: "chevron.right")
-          .font(.system(size: 10, weight: .semibold))
-          .foregroundStyle(Theme.textMuted)
-          .rotationEffect(.degrees(expanded ? 90 : 0))
-        Image(systemName: "server.rack")
-          .font(.system(size: 13))
-          .foregroundStyle(expanded ? Theme.accent : Theme.textDim)
-          .frame(width: 18)
-        VStack(alignment: .leading, spacing: 1) {
-          Text(device.displayName)
-            .foregroundStyle(Theme.text)
+    settingDisclosure(expanded: expanded, toggle: toggle) {
+      Image(systemName: "server.rack")
+        .font(.system(size: 13))
+        .foregroundStyle(expanded ? Theme.accent : Theme.textDim)
+        .frame(width: 18)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(device.displayName)
+          .foregroundStyle(Theme.text)
+          .lineLimit(1)
+        if let address = addressLine {
+          Text(address)
+            .font(Theme.mono(11))
+            .foregroundStyle(Theme.textMuted)
             .lineLimit(1)
-          if let address = addressLine {
-            Text(address)
-              .font(Theme.mono(11))
-              .foregroundStyle(Theme.textMuted)
-              .lineLimit(1)
-          }
         }
-        Spacer(minLength: 8)
-        checkSummary
       }
-      .contentShape(Rectangle())
+      Spacer(minLength: 8)
+      checkSummary
     }
-    .buttonStyle(.plain)
     .help(expanded ? "Hide \(device.displayName)’s settings" : "Edit \(device.displayName)")
-    .accessibilityValue(expanded ? "Expanded" : "Collapsed")
   }
 
   private var addressLine: String? {
@@ -588,21 +579,21 @@ struct DeviceEditor: View {
   var body: some View {
     let current = resolved
     VStack(alignment: .leading, spacing: 9) {
-      field("Host", help: "user@host, an alias from ~/.ssh/config, or a pasted ssh command") {
+      editorField("Host", width: Self.labelWidth, help: "user@host, an alias from ~/.ssh/config, or a pasted ssh command") {
         placeholderField("Host", text: $hostInput, placeholder: "user@host, alias, or ssh command", mono: true)
           .settingsField()
           .onSubmit { unpackHostInputIfNeeded() }
       }
-      field("Name", help: "Optional label shown in Walrus") {
+      editorField("Name", width: Self.labelWidth, help: "Optional label shown in Walrus") {
         placeholderField("Name", text: $name, placeholder: current.device?.destination ?? "Optional", mono: false)
           .settingsField()
       }
-      field("Port", help: "Leave blank to use SSH’s default") {
+      editorField("Port", width: Self.labelWidth, help: "Leave blank to use SSH’s default") {
         placeholderField("Port", text: $portText, placeholder: "Default", mono: true)
           .frame(width: 96, alignment: .leading)
           .settingsField()
       }
-      field("Identity file", help: "Optional private key on this Mac") {
+      editorField("Identity file", width: Self.labelWidth, help: "Optional private key on this Mac") {
         HStack(spacing: 6) {
           placeholderField("Identity file", text: $identityFile, placeholder: "Default (SSH config / agent)", mono: true)
             .labelsHidden()
@@ -691,20 +682,6 @@ struct DeviceEditor: View {
       .font(font)
       .foregroundStyle(Theme.text)
       .placeholderOverlay(placeholder, shown: text.wrappedValue.isEmpty, font: font)
-  }
-
-  private func field<Control: View>(
-    _ title: String, help: String = "", @ViewBuilder control: () -> Control
-  ) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 10) {
-      Text(title)
-        .font(Theme.ui(12))
-        .foregroundStyle(Theme.textDim)
-        .frame(width: Self.labelWidth, alignment: .leading)
-        .accessibilityHidden(true)
-      control().labelsHidden()
-    }
-    .help(help)
   }
 
   @ViewBuilder
@@ -1045,21 +1022,11 @@ private struct CommandCopyChip: View {
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 4)
-      Button {
-        NSPasteboard.copyText(command)
-        copied = true
-        Task {
-          try? await Task.sleep(for: .seconds(1.5))
-          copied = false
-        }
-      } label: {
-        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-          .font(.system(size: 10, weight: .medium))
-          .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+      CopyTextButton(text: command, copied: $copied) { icon in
+        icon.font(.system(size: 10, weight: .medium))
           .frame(width: 20, height: 20)
           .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
       .help(copied ? "Copied" : "Copy command")
       .accessibilityLabel(copied ? "Copied" : "Copy command")
     }

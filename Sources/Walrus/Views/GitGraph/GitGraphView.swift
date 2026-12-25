@@ -202,15 +202,7 @@ final class GitGraphModel {
   }
 
   func moveSelection(by delta: Int) -> String? {
-    let list = visibleNodes
-    guard !list.isEmpty else { return nil }
-    let nextIndex: Int
-    if let curIndex = list.firstIndex(where: { $0.commit.hash == selectedHash }) {
-      nextIndex = min(max(curIndex + delta, 0), list.count - 1)
-    } else {
-      nextIndex = delta >= 0 ? 0 : list.count - 1
-    }
-    let target = list[nextIndex].commit.hash
+    guard let target = visibleNodes.steppedID(from: selectedHash, by: delta) else { return nil }
     select(target)
     return target
   }
@@ -519,11 +511,12 @@ struct GitGraphView: View {
       case .loaded:
         loadedBody(graph)
       case .notARepo:
-        emptyState(
+        GitScreenMessage(
           symbol: "questionmark.folder",
           title: "Not a Git repository",
-          message: "Create a repository here to start recording commits and branches.",
-          suggestions: [
+          message: "Create a repository here to start recording commits and branches."
+        ) {
+          commands([
             GitCommandSuggestion(
               category: .navigate,
               title: "Create a repository",
@@ -538,15 +531,16 @@ struct GitGraphView: View {
               explanation: "Shows whether this folder is inside a Git repository.",
               isReadOnly: true
             ),
-          ]
-        )
+          ])
+        }
       case .emptyRepo:
         let branch = graph.currentBranch ?? "main"
-        emptyState(
+        GitScreenMessage(
           symbol: "tray",
           title: "No commits yet",
-          message: "The graph starts with your first commit on `\(branch)`.",
-          suggestions: [
+          message: "The graph starts with your first commit on `\(branch)`."
+        ) {
+          commands([
             GitCommandSuggestion(
               category: .inspect,
               title: "See what would be committed",
@@ -561,16 +555,16 @@ struct GitGraphView: View {
               explanation: "Records every file here as the first commit on `\(branch)`.",
               isReadOnly: false
             ),
-          ]
-        )
+          ])
+        }
       case .error(let msg):
-        emptyState(
+        GitScreenMessage(
           symbol: "exclamationmark.triangle",
           title: "Couldn't read Git history",
-          message: msg,
-          suggestions: [],
-          showRetry: true
-        )
+          message: msg
+        ) {
+          GitScreenButton(title: "Try Again", symbol: "arrow.clockwise") { model.refresh() }
+        }
       }
     } else {
       GitScreenMessage(symbol: nil, title: "Loading commits…")
@@ -708,14 +702,8 @@ struct GitGraphView: View {
 
       ScrollView {
         if rows.isEmpty {
-          VStack(spacing: 12) {
-            Text("No commits match “\(model.query)”")
-              .font(Theme.ui(13, .medium)).foregroundStyle(Theme.textDim)
-              .multilineTextAlignment(.center)
-            GitScreenButton(title: "Clear Filter", action: clearFilter)
-          }
-          .frame(maxWidth: .infinity)
-          .padding(.horizontal, 20).padding(.top, 72)
+          noFilterMatches("No commits match “\(model.query)”", clear: clearFilter)
+            .padding(.top, 72)
         } else if filtering {
           VStack(spacing: 0) {
             ForEach(rows) { row($0, graph, selected: activeSelectedHash, railWidth: 28, inlineDot: true) }
@@ -856,29 +844,16 @@ struct GitGraphView: View {
 
   // MARK: Empty / Error State
 
-  private func emptyState(
-    symbol: String,
-    title: String,
-    message: String,
-    suggestions: [GitCommandSuggestion],
-    showRetry: Bool = false
-  ) -> some View {
-    GitScreenMessage(symbol: symbol, title: title, message: message) {
-      if showRetry {
-        GitScreenButton(title: "Try Again", symbol: "arrow.clockwise") { model.refresh() }
-      }
-      if !suggestions.isEmpty {
-        VStack(alignment: .leading, spacing: 14) {
-          ForEach(suggestions) { s in
-            GitCommandRow(suggestion: s, copied: model.copiedCommandID == s.id, onOpenTerminal: { openTerminal(s) }) {
-              model.copyCommand(s)
-            }
-          }
+  private func commands(_ suggestions: [GitCommandSuggestion]) -> some View {
+    VStack(alignment: .leading, spacing: 14) {
+      ForEach(suggestions) { s in
+        GitCommandRow(suggestion: s, copied: model.copiedCommandID == s.id, onOpenTerminal: { openTerminal(s) }) {
+          model.copyCommand(s)
         }
-        .frame(maxWidth: 420)
-        .padding(.top, 8)
       }
     }
+    .frame(maxWidth: 420)
+    .padding(.top, 8)
   }
 }
 

@@ -91,8 +91,7 @@ struct GitBranchSection: View {
   }
 
   private func line(_ text: String) -> some View {
-    InlineCodeText(
-      text, baseFont: Theme.ui(12), monoFont: Theme.mono(11.5), baseColor: Theme.textMuted, codeColor: Theme.textDim)
+    InlineCodeText(raw: text)
       .fixedSize(horizontal: false, vertical: true)
   }
 }

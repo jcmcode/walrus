@@ -115,6 +115,37 @@ private struct SettingAnchor: ViewModifier {
   }
 }
 
+@MainActor
+func settingDisclosure(
+  expanded: Bool, toggle: @escaping () -> Void, @ViewBuilder label: () -> some View
+) -> some View {
+  Button(action: toggle) {
+    HStack(spacing: 10) {
+      Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+        .foregroundStyle(Theme.textMuted)
+        .rotationEffect(.degrees(expanded ? 90 : 0))
+      label()
+    }
+    .contentShape(Rectangle())
+  }
+  .buttonStyle(.plain)
+  .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+}
+
+@MainActor
+func editorField(
+  _ title: String, width: CGFloat, help: String = "", alignment: VerticalAlignment = .firstTextBaseline,
+  @ViewBuilder control: () -> some View
+) -> some View {
+  HStack(alignment: alignment, spacing: 10) {
+    Text(title).font(Theme.ui(12)).foregroundStyle(Theme.textDim)
+      .frame(width: width, alignment: .leading)
+      .accessibilityHidden(true)
+    control().labelsHidden()
+  }
+  .help(help)
+}
+
 struct SettingLabel: View {
   let title: String
   var detail: String?

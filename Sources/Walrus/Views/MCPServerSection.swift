@@ -63,18 +63,31 @@ struct ProjectDisclosure<Content: View>: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 2) {
-      Button {
-        withAnimation(Theme.snappy) { open.toggle() }
-      } label: {
-        ViewThatFits(in: .horizontal) {
-          heading(compact: false)
-          heading(compact: true)
-        }
-        .lineLimit(1).foregroundStyle(Theme.textMuted)
-        .padding(.leading, 6).padding(.vertical, 4).contentShape(Rectangle())
-      }.buttonStyle(.plain)
+      ProjectDisclosureButton(title: title, symbol: symbol, count: count, warning: warning, open: $open)
       if open { content() }
     }.padding(.top, 10)
+  }
+}
+
+struct ProjectDisclosureButton: View {
+  let title: String
+  let symbol: String
+  let count: Int
+  var warning = false
+  var detail: String?
+  @Binding var open: Bool
+
+  var body: some View {
+    Button {
+      withAnimation(Theme.snappy) { open.toggle() }
+    } label: {
+      ViewThatFits(in: .horizontal) {
+        heading(compact: false)
+        heading(compact: true)
+      }
+      .lineLimit(1).foregroundStyle(Theme.textMuted)
+      .padding(.leading, 6).padding(.vertical, 4).contentShape(Rectangle())
+    }.buttonStyle(.plain)
   }
 
   private func heading(compact: Bool) -> some View {
@@ -88,6 +101,9 @@ struct ProjectDisclosure<Content: View>: View {
         Circle().fill(Theme.amber).frame(width: 6, height: 6).accessibilityLabel("Needs attention")
       }
       Spacer(minLength: 0)
+      if let detail {
+        Text(detail).font(Theme.ui(10)).foregroundStyle(Theme.textFaint).minimumScaleFactor(0.8)
+      }
     }
   }
 }

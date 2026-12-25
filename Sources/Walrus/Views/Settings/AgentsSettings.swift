@@ -100,22 +100,14 @@ private struct AgentRow: View {
   var body: some View {
     let ready = spec.enabled && installed != false
     HStack(spacing: 10) {
-      Button(action: toggle) {
-        HStack(spacing: 10) {
-          Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-            .rotationEffect(.degrees(expanded ? 90 : 0))
-          AgentLogo(agent: spec.id, size: 16).frame(width: 18).opacity(ready ? 1 : 0.5)
-          Text(spec.name).foregroundStyle(ready ? Theme.text : Theme.textMuted)
-          Spacer(minLength: 8)
-          Text(!spec.enabled ? "Off" : installed == false ? "Not installed" : "")
-            .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
-        }
-        .contentShape(Rectangle())
+      settingDisclosure(expanded: expanded, toggle: toggle) {
+        AgentLogo(agent: spec.id, size: 16).frame(width: 18).opacity(ready ? 1 : 0.5)
+        Text(spec.name).foregroundStyle(ready ? Theme.text : Theme.textMuted)
+        Spacer(minLength: 8)
+        Text(!spec.enabled ? "Off" : installed == false ? "Not installed" : "")
+          .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
       }
-      .buttonStyle(.plain)
       .help(expanded ? "Hide \(spec.name)'s commands" : "Show \(spec.name)'s commands")
-      .accessibilityValue(expanded ? "Expanded" : "Collapsed")
       Toggle(spec.name, isOn: $spec.enabled)
         .labelsHidden().toggleStyle(.switch).controlSize(.mini)
         .help(spec.enabled ? "Turn \(spec.name) off" : "Turn \(spec.name) on")
@@ -136,24 +128,27 @@ private struct AgentEditor: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 9) {
       Text(statusText).settingsNote()
-      field("Name") { TextField("Name", text: $spec.name) }
-      field("Chat command", help: "Starts the agent's Agent Client Protocol (ACP) server") {
-        TextField("Chat command", text: commandBinding, prompt: Text("agent acp")).font(Theme.mono(12))
+      editorField("Name", width: Self.labelWidth) {
+        TextField("Name", text: $spec.name).settingsField()
       }
-      field("Terminal UI command", help: "Starts the agent's own terminal interface") {
-        TextField("Terminal UI command", text: opt($spec.tuiCommand), prompt: Text("agent")).font(Theme.mono(12))
+      editorField("Chat command", width: Self.labelWidth, help: "Starts the agent's Agent Client Protocol (ACP) server") {
+        TextField("Chat command", text: commandBinding, prompt: Text("agent acp")).font(Theme.mono(12)).settingsField()
       }
-      field("Resume command", help: "Continues a chat in the agent's terminal interface; {id} is the session") {
+      editorField("Terminal UI command", width: Self.labelWidth, help: "Starts the agent's own terminal interface") {
+        TextField("Terminal UI command", text: opt($spec.tuiCommand), prompt: Text("agent")).font(Theme.mono(12)).settingsField()
+      }
+      editorField("Resume command", width: Self.labelWidth, help: "Continues a chat in the agent's terminal interface; {id} is the session") {
         TextField("Resume command", text: opt($spec.resumeCommand), prompt: Text("agent --resume {id}"))
-          .font(Theme.mono(12))
+          .font(Theme.mono(12)).settingsField()
       }
-      field("Environment", help: "One NAME=value per line", alignment: .top) {
+      editorField("Environment", width: Self.labelWidth, help: "One NAME=value per line", alignment: .top) {
         TextEditor(text: envBinding)
           .font(Theme.mono(12))
           .scrollContentBackground(.hidden)
           .padding(.vertical, 4).padding(.horizontal, -5)
           .frame(height: 50)
           .accessibilityLabel("Environment")
+          .settingsField()
       }
       HStack(spacing: 8) {
         Button(testing ? "Testing…" : "Test") { runTest() }
@@ -189,19 +184,6 @@ private struct AgentEditor: View {
   }
 
   private static let labelWidth: CGFloat = 130
-
-  private func field<Control: View>(
-    _ title: String, help: String = "", alignment: VerticalAlignment = .firstTextBaseline,
-    @ViewBuilder control: () -> Control
-  ) -> some View {
-    HStack(alignment: alignment, spacing: 10) {
-      Text(title).font(Theme.ui(12)).foregroundStyle(Theme.textDim)
-        .frame(width: Self.labelWidth, alignment: .leading)
-        .accessibilityHidden(true)
-      control().labelsHidden().settingsField()
-    }
-    .help(help)
-  }
 
   /// Built-ins default on but stay hidden until installed, so fresh setups list only what's present.
   private var statusText: String {

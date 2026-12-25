@@ -154,18 +154,11 @@ struct OutputText: View {
       }
       .frame(height: estimatedHeight)
 
-      Button {
-        NSPasteboard.copyText(text)
-        copied = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-      } label: {
-        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-          .font(.system(size: 10))
-          .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+      CopyTextButton(text: text, copied: $copied) { icon in
+        icon.font(.system(size: 10))
           .padding(5)
           .outlined(Theme.panel.opacity(0.9))
       }
-      .buttonStyle(.plain)
       .padding(6)
       .help("Copy output")
     }

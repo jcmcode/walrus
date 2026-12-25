@@ -14,31 +14,7 @@ struct SetupSheet: View {
     let problems = report?.problems ?? []
 
     VStack(spacing: 0) {
-      HStack(alignment: .top, spacing: 12) {
-        ZStack {
-          RoundedRectangle(cornerRadius: 9)
-            .fill(Theme.accent.opacity(0.14))
-            .frame(width: 38, height: 38)
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.accent.opacity(0.35), lineWidth: 1))
-          Image(systemName: "checklist")
-            .font(.system(size: 16, weight: .medium))
-            .foregroundStyle(Theme.accent)
-        }
-        VStack(alignment: .leading, spacing: 3) {
-          Text("Set Up Walrus")
-            .font(Theme.ui(15, .semibold))
-            .foregroundStyle(Theme.text)
-          Text(subtitle(report))
-            .font(Theme.ui(12))
-            .foregroundStyle(Theme.textMuted)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        Spacer(minLength: 4)
-      }
-      .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 14)
-      .background(Theme.sidebar)
-
-      Hairline()
+      SetupHeader(title: "Set Up Walrus", subtitle: subtitle(report), symbol: "checklist", tint: Theme.accent)
 
       VStack(spacing: 0) {
         if let report {
@@ -74,33 +50,16 @@ struct SetupSheet: View {
           .foregroundStyle(Theme.textDim)
         Spacer()
         Button(problems.isEmpty ? "Done" : "Not Now") { dismiss() }
-          .buttonStyle(.plain)
-          .font(Theme.ui(12, .medium))
-          .foregroundStyle(Theme.textDim)
-          .padding(.horizontal, 12).padding(.vertical, 6)
-          .outlined(Theme.raised, radius: Theme.radius)
+          .sheetSecondary()
           .keyboardShortcut(problems.isEmpty ? .defaultAction : .cancelAction)
         if !problems.isEmpty {
-          Button {
+          SetupAction(title: "Install Missing Tools…", symbol: "arrow.down.circle", icon: .system(size: 11, weight: .semibold)) {
             launched = SetupInstaller.runInTerminal()
-          } label: {
-            HStack(spacing: 5) {
-              Image(systemName: "arrow.down.circle")
-                .font(.system(size: 11, weight: .semibold))
-              Text("Install Missing Tools…")
-                .font(Theme.ui(12, .semibold))
-            }
-            .foregroundStyle(Theme.onAccent)
-            .padding(.horizontal, 14).padding(.vertical, 6)
-            .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radius))
           }
-          .buttonStyle(.plain)
-          .keyboardShortcut(.defaultAction)
           .help("Opens Terminal and runs Walrus's installer. It lists what it would install and asks before installing anything.")
         }
       }
-      .padding(.horizontal, 20).padding(.vertical, 12)
-      .background(Theme.sidebar)
+      .sheetBar(vertical: 12, horizontal: 20)
     }
     .frame(width: 540)
     .fixedSize(horizontal: false, vertical: true)
@@ -238,5 +197,61 @@ enum SetupInstaller {
       return false
     }
     return NSWorkspace.shared.open(file)
+  }
+}
+
+struct SetupHeader: View {
+  let title: String
+  let subtitle: String
+  let symbol: String
+  let tint: Color
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 12) {
+      ZStack {
+        RoundedRectangle(cornerRadius: 9)
+          .fill(tint.opacity(0.14))
+          .frame(width: 38, height: 38)
+          .overlay(RoundedRectangle(cornerRadius: 9).stroke(tint.opacity(0.35), lineWidth: 1))
+        Image(systemName: symbol)
+          .font(.system(size: 16, weight: .medium))
+          .foregroundStyle(tint)
+      }
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title)
+          .font(Theme.ui(15, .semibold))
+          .foregroundStyle(Theme.text)
+        Text(subtitle)
+          .font(Theme.ui(12))
+          .foregroundStyle(Theme.textMuted)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      Spacer(minLength: 4)
+    }
+    .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 14)
+    .background(Theme.sidebar)
+
+    Hairline()
+  }
+}
+
+struct SetupAction: View {
+  let title: String
+  let symbol: String
+  let icon: Font
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: 5) {
+        Image(systemName: symbol).font(icon)
+        Text(title).font(Theme.ui(12, .semibold))
+      }
+      .foregroundStyle(Theme.onAccent)
+      .padding(.horizontal, 14).padding(.vertical, 6)
+      .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radius))
+    }
+    .buttonStyle(.plain)
+    .keyboardShortcut(.defaultAction)
   }
 }

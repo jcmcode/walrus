@@ -43,9 +43,9 @@ struct GitHubIssueSheet: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
+    SheetForm(width: 560, working: working) {
       header
-      Hairline()
+    } content: {
       VStack(alignment: .leading, spacing: 16) {
         VStack(alignment: .leading, spacing: 6) {
           SectionLabel("Title")
@@ -59,26 +59,14 @@ struct GitHubIssueSheet: View {
         }
         VStack(alignment: .leading, spacing: 6) {
           SectionLabel("Description (Markdown)")
-          TextEditor(text: $edit.draft.body)
-            .font(Theme.ui(13))
-            .foregroundStyle(Theme.text)
-            .scrollContentBackground(.hidden)
-            .padding(.horizontal, 5).padding(.vertical, 8)
-            .frame(minHeight: 180, maxHeight: 300)
-            .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
-            .accessibilityLabel("Description")
+          TextEditor(text: $edit.draft.body).githubEditor(height: 180...300, label: "Description")
         }
         if let form, form.canTriage { choices(form) }
         notices
       }
-      .padding(18)
-      Hairline()
+    } footer: {
       footer
     }
-    .background(Theme.bg)
-    .frame(width: 560)
-    .disabled(working)
-    .interactiveDismissDisabled(working)
     .onAppear(perform: start)
     .onChange(of: edit) { _, now in
       if started { model.githubIssueDrafts.set(now, project.id, issue: item?.number) }
@@ -101,8 +89,6 @@ struct GitHubIssueSheet: View {
       Spacer(minLength: 0)
       if loading { ProgressView().controlSize(.small).accessibilityLabel("Loading from GitHub") }
     }
-    .padding(.horizontal, 18).padding(.vertical, 13)
-    .background(Theme.sidebar)
   }
 
   private func choices(_ form: GitHubIssueForm) -> some View {
@@ -163,11 +149,9 @@ struct GitHubIssueSheet: View {
   ) -> some View {
     HStack(spacing: 8) {
       Image(systemName: symbol).font(.system(size: 11)).foregroundStyle(color)
-      InlineCodeText(
-        text, baseFont: Theme.ui(12), monoFont: Theme.mono(11.5), baseColor: Theme.textDim, codeColor: Theme.text
-      )
-      .textSelection(.enabled)
-      .fixedSize(horizontal: false, vertical: true)
+      InlineCodeText(raw: text, baseColor: Theme.textDim, codeColor: Theme.text)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
       action()
     }
@@ -188,8 +172,6 @@ struct GitHubIssueSheet: View {
         .keyboardShortcut(.return, modifiers: .command)
         .disabled(!canSend)
     }
-    .padding(.horizontal, 18).padding(.vertical, 12)
-    .background(Theme.sidebar)
   }
 
   // MARK: Loading and sending
@@ -347,5 +329,17 @@ struct GitHubChoiceList: View {
 
   private func toggle(_ name: String) {
     if let i = selection.firstIndex(of: name) { selection.remove(at: i) } else { selection.append(name) }
+  }
+}
+
+extension TextEditor {
+  @MainActor func githubEditor(height: ClosedRange<CGFloat>, label: String) -> some View {
+    font(Theme.ui(13))
+      .foregroundStyle(Theme.text)
+      .scrollContentBackground(.hidden)
+      .padding(.horizontal, 5).padding(.vertical, 8)
+      .frame(minHeight: height.lowerBound, maxHeight: height.upperBound)
+      .outlined(Theme.panel, stroke: Theme.borderStrong, radius: Theme.radius)
+      .accessibilityLabel(label)
   }
 }

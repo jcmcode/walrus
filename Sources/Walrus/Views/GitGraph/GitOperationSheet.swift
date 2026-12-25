@@ -332,7 +332,7 @@ struct GitOperationSheet: View {
 
   private func words(_ text: String, _ color: Color, size: CGFloat = 12) -> some View {
     InlineCodeText(
-      text, baseFont: Theme.ui(size), monoFont: Theme.mono(size - 0.5), baseColor: color, codeColor: color)
+      raw: text, baseFont: Theme.ui(size), monoFont: Theme.mono(size - 0.5), baseColor: color, codeColor: color)
       .textSelection(.enabled)
       .fixedSize(horizontal: false, vertical: true)
   }
@@ -435,7 +435,7 @@ private struct GitConsequences: View {
             .foregroundStyle(row.important ? Theme.text : Theme.textMuted)
             .frame(minWidth: 72, alignment: .leading)
           InlineCodeText(
-            row.text, baseFont: Theme.ui(12, row.important ? .semibold : .regular),
+            raw: row.text, baseFont: Theme.ui(12, row.important ? .semibold : .regular),
             monoFont: Theme.mono(11.5, row.important ? .semibold : .regular),
             baseColor: row.important ? Theme.text : Theme.textDim,
             codeColor: row.important ? Theme.text : Theme.textDim)

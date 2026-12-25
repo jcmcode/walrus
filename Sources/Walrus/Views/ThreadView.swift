@@ -249,16 +249,7 @@ struct AgentUnavailableBanner: View {
       Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.amber)
       Text(message).font(Theme.ui(12)).foregroundStyle(Theme.text)
       Spacer()
-      if devices {
-        DevicesSettingsButton()
-      } else {
-        SettingsLink {
-          Text("Settings…")
-            .font(Theme.ui(11.5, .medium))
-            .foregroundStyle(Theme.accent)
-        }
-        .buttonStyle(.plain)
-      }
+      AgentSettingsButton(devices: devices)
     }
     .slimBanner(border: Theme.amber.opacity(0.35))
   }

@@ -88,15 +88,104 @@ struct ChromeChip: View {
 
 struct CheckMenuLabel: View {
   let title: String
-  let checked: Bool
+  let symbol: String?
+  let detail: String?
 
-  init(_ title: String, checked: Bool) {
+  init(_ title: String, checked: Bool, symbol: String? = nil, detail: String? = nil) {
     self.title = title
-    self.checked = checked
+    self.symbol = checked ? "checkmark" : symbol
+    self.detail = detail
   }
 
   var body: some View {
-    if checked { Label(title, systemImage: "checkmark") } else { Text(title) }
+    if let symbol {
+      Label { text } icon: { Image(systemName: symbol) }
+    } else {
+      text
+    }
+  }
+
+  @ViewBuilder private var text: some View {
+    Text(title)
+    if let detail { Text(detail) }
+  }
+}
+
+/// Focus and key handling stay on the caller's text field. The sidebar's close button
+/// dismisses the whole filter, so it remains visible even with an empty query.
+struct FilterBar<Field: View>: View {
+  enum Style { case sidebar, git, settings }
+  let style: Style
+  let focused: Bool
+  let clear: (() -> Void)?
+  @ViewBuilder let field: Field
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: Theme.radius)
+    let stroke = focused ? Theme.accent.opacity(0.7) : Theme.border
+    HStack(spacing: 6) {
+      Image(systemName: "magnifyingglass")
+        .font(.system(size: style == .sidebar ? 10.5 : 11))
+        .foregroundStyle(Theme.textMuted)
+      field
+        .textFieldStyle(.plain)
+        .font(Theme.ui(12))
+        .foregroundStyle(Theme.text)
+      if let clear {
+        Button(action: clear) {
+          Image(systemName: style == .settings ? "xmark.circle.fill" : "xmark")
+            .font(style == .settings ? .system(size: 11) : .system(size: 9, weight: .semibold))
+            .foregroundStyle(Theme.textMuted)
+            .frame(width: 16, height: 16)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(style == .settings ? "Clear search" : style == .git ? "Clear filter" : "Close filter")
+      }
+    }
+    .padding(.leading, 8).padding(.trailing, 5)
+    .frame(height: style == .git ? 26 : 28)
+    .themedSurface(.field, in: shape)
+    .overlay {
+      if style == .settings { shape.strokeBorder(stroke, lineWidth: 1) }
+      else { shape.stroke(stroke, lineWidth: 1) }
+    }
+  }
+}
+
+struct SheetForm<Header: View, Content: View, Footer: View>: View {
+  let width: CGFloat
+  let working: Bool
+  @ViewBuilder let header: Header
+  @ViewBuilder let content: Content
+  @ViewBuilder let footer: Footer
+
+  var body: some View {
+    VStack(spacing: 0) {
+      header.sheetBar(vertical: 13)
+      Hairline()
+      content.padding(18)
+      Hairline()
+      footer.sheetBar(vertical: 12)
+    }
+    .background(Theme.bg)
+    .frame(width: width)
+    .disabled(working)
+    .interactiveDismissDisabled(working)
+  }
+}
+
+extension View {
+  @MainActor func sheetBar(vertical: CGFloat, horizontal: CGFloat = 18) -> some View {
+    padding(.horizontal, horizontal).padding(.vertical, vertical).background(Theme.sidebar)
+  }
+
+  @MainActor func sheetSecondary(_ weight: Font.Weight = .medium) -> some View {
+    buttonStyle(.plain)
+      .font(Theme.ui(12, weight))
+      .foregroundStyle(Theme.textDim)
+      .padding(.horizontal, 12).padding(.vertical, 6)
+      .outlined(Theme.raised, radius: Theme.radius)
   }
 }
 
@@ -117,6 +206,26 @@ extension NSPasteboard {
   @MainActor static func copyText(_ s: String) {
     general.clearContents()
     general.setString(s, forType: .string)
+  }
+}
+
+/// The enclosing message keeps its actions visible while the checkmark is showing.
+struct CopyTextButton<Label: View>: View {
+  let text: String
+  @Binding var copied: Bool
+  var duration = 1.5
+  @ViewBuilder let label: (Image) -> Label
+
+  var body: some View {
+    Button {
+      NSPasteboard.copyText(text)
+      copied = true
+      DispatchQueue.main.asyncAfter(deadline: .now() + duration) { copied = false }
+    } label: {
+      label(Image(systemName: copied ? "checkmark" : "doc.on.doc"))
+        .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+    }
+    .buttonStyle(.plain)
   }
 }
 

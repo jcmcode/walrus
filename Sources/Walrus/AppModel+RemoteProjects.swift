@@ -134,19 +134,23 @@ struct DeviceMarkLabel: View {
   }
 }
 
-/// Opens Settings › Devices, whichever page was last open.
-struct DevicesSettingsButton: View {
+/// Remote projects need the Devices page even if Settings last opened elsewhere.
+struct AgentSettingsButton: View {
   @Environment(\.openSettings) private var openSettings
+  let devices: Bool
   var title = "Settings…"
 
   var body: some View {
-    Button {
-      UserDefaults.standard.set(SettingsTab.devices.rawValue, forKey: SettingsTab.selectionKey)
-      openSettings()
-    } label: {
-      Text(title).font(Theme.ui(11.5, .medium)).foregroundStyle(Theme.accent)
+    let label = Text(title).font(Theme.ui(11.5, .medium)).foregroundStyle(Theme.accent)
+    if devices {
+      Button {
+        UserDefaults.standard.set(SettingsTab.devices.rawValue, forKey: SettingsTab.selectionKey)
+        openSettings()
+      } label: { label }
+      .buttonStyle(.plain)
+    } else {
+      SettingsLink { label }.buttonStyle(.plain)
     }
-    .buttonStyle(.plain)
   }
 }
 

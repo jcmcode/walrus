@@ -361,7 +361,7 @@ struct GitCommandRow: View {
     VStack(alignment: .leading, spacing: 5) {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         InlineCodeText(
-          suggestion.title, baseFont: Theme.ui(12, .medium), monoFont: Theme.mono(11.5, .medium),
+          raw: suggestion.title, baseFont: Theme.ui(12, .medium), monoFont: Theme.mono(11.5, .medium),
           baseColor: Theme.text, codeColor: Theme.text
         )
         .lineLimit(2)
@@ -390,11 +390,8 @@ struct GitCommandRow: View {
       }
       .padding(.horizontal, 9).padding(.vertical, 7)
       .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
-      InlineCodeText(
-        suggestion.explanation, baseFont: Theme.ui(11), monoFont: Theme.mono(10.5),
-        baseColor: Theme.textMuted, codeColor: Theme.textDim
-      )
-      .fixedSize(horizontal: false, vertical: true)
+      InlineCodeText(raw: suggestion.explanation, baseFont: Theme.ui(11), monoFont: Theme.mono(10.5))
+        .fixedSize(horizontal: false, vertical: true)
     }
   }
 }

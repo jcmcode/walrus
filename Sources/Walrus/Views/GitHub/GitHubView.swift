@@ -220,20 +220,13 @@ struct GitHubView: View {
   }
 
   private func failure(_ error: String, kind: GitHubError.Kind?) -> some View {
-    let title =
-      switch kind {
-      case .notAuthed: "Sign in to GitHub"
-      case .ghMissing: "GitHub CLI isn't installed"
-      case .offline: "Can't reach GitHub"
-      case .timedOut: "GitHub took too long to answer"
-      default: "Couldn't load from GitHub"
-      }
-    let command: String? =
-      switch kind {
-      case .notAuthed: "gh auth login"
-      case .ghMissing: "brew install gh"
-      default: nil
-      }
+    let (title, command): (String, String?) = switch kind {
+    case .notAuthed: ("Sign in to GitHub", "gh auth login")
+    case .ghMissing: ("GitHub CLI isn't installed", "brew install gh")
+    case .offline: ("Can't reach GitHub", nil)
+    case .timedOut: ("GitHub took too long to answer", nil)
+    default: ("Couldn't load from GitHub", nil)
+    }
     return GitScreenMessage(symbol: "exclamationmark.triangle", title: title, message: error) {
       HStack(spacing: 8) {
         GitScreenButton(title: "Try Again", symbol: "arrow.clockwise") { model.refreshGitHub(project) }
@@ -269,17 +262,11 @@ struct GitHubView: View {
         }
         .padding(8)
         if items.isEmpty {
-          VStack(spacing: 12) {
-            Text("Nothing matches “\(query)”")
-              .font(Theme.ui(13, .medium)).foregroundStyle(Theme.textDim)
-              .multilineTextAlignment(.center)
-            GitScreenButton(title: "Clear Filter") {
-              query = ""
-              listFocused = true
-            }
+          noFilterMatches("Nothing matches “\(query)”") {
+            query = ""
+            listFocused = true
           }
-          .frame(maxWidth: .infinity)
-          .padding(.horizontal, 20).padding(.top, 56)
+          .padding(.top, 56)
         }
       }
       .focusable()
@@ -298,9 +285,8 @@ struct GitHubView: View {
 
   @discardableResult
   private func move(_ d: Int, _ items: [GitHubItem]) -> Bool {
-    guard !items.isEmpty else { return false }
-    let cur = items.firstIndex { $0.id == selectedItem?.id } ?? 0
-    selectedID = items[min(max(cur + d, 0), items.count - 1)].id
+    guard let id = items.steppedID(from: selectedItem?.id, by: d) else { return false }
+    selectedID = id
     return true
   }
 
@@ -805,11 +791,9 @@ struct GitHubErrorBanner: View {
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 8) {
       Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).foregroundStyle(Theme.amber)
-      InlineCodeText(
-        message, baseFont: Theme.ui(12), monoFont: Theme.mono(11.5), baseColor: Theme.textDim, codeColor: Theme.text
-      )
-      .textSelection(.enabled)
-      .fixedSize(horizontal: false, vertical: true)
+      InlineCodeText(raw: message, baseColor: Theme.textDim, codeColor: Theme.text)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 8)
       Button("Try Again", action: retry)
         .buttonStyle(.plain)

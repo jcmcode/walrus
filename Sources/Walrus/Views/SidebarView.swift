@@ -399,36 +399,14 @@ struct SidebarView: View {
   }
 
   private var filterBar: some View {
-    HStack(spacing: 6) {
-      Image(systemName: "magnifyingglass")
-        .font(.system(size: 10.5))
-        .foregroundStyle(Theme.textMuted)
+    FilterBar(style: .sidebar, focused: filterFocused, clear: closeFilter) {
       TextField("Filter chats", text: $filter)
-        .textFieldStyle(.plain)
-        .font(Theme.ui(12))
-        .foregroundStyle(Theme.text)
         .focused($filterFocused)
         .onKeyPress(.escape) {
           closeFilter()
           return .handled
         }
-      Button(action: closeFilter) {
-        Image(systemName: "xmark")
-          .font(.system(size: 9, weight: .semibold))
-          .foregroundStyle(Theme.textMuted)
-          .frame(width: 16, height: 16)
-          .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Close filter")
     }
-    .padding(.leading, 8).padding(.trailing, 5)
-    .frame(height: 28)
-    .themedSurface(.field, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay(
-      RoundedRectangle(cornerRadius: Theme.radius)
-        .stroke(filterFocused ? Theme.accent.opacity(0.7) : Theme.border, lineWidth: 1)
-    )
     .padding(.horizontal, 8).padding(.bottom, 4)
     // Focus on first open only; re-showing the sidebar must not steal focus from a chat.
     .onAppear {

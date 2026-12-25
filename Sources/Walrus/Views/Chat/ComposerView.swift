@@ -345,7 +345,7 @@ struct ComposerView: View {
       if unified {
         UnifiedAttachButton { model.attach($0, to: session.thread.id) }
       } else if !session.models.isEmpty {
-        pill("Model", "cpu", session.models, session.currentModel) {
+        options.pill("Model", "cpu", session.models, session.currentModel) {
           session.setModel($0)
         }
       }
@@ -353,7 +353,7 @@ struct ComposerView: View {
         modePill(iconOnly: d == .iconMode)
       }
       let (inline, extra) = settings(d)
-      ForEach(inline) { s in settingControl(s) }
+      ForEach(inline) { options.control($0) }
       let modeInOverflow = d == .tiny && !session.modes.isEmpty
       if !extra.isEmpty || modeInOverflow {
         overflowMenu(extra, includeMode: modeInOverflow)
@@ -394,34 +394,22 @@ struct ComposerView: View {
   }
 
   private func modePill(iconOnly: Bool) -> some View {
-    pill(
+    options.pill(
       "Mode", Self.modeIcon(session.currentMode ?? ""), session.modes, session.currentMode,
       detail: "⇧⇥ in the message box steps to the next mode",
-      choiceIcon: { Self.modeIcon($0.id) }, iconOnly: iconOnly
+      mode: true, iconOnly: iconOnly
     ) { session.setMode($0) }
   }
 
-  @ViewBuilder
-  private func settingControl(_ s: SessionSetting) -> some View {
-    if s.isToggle {
-      SettingToggleChip(setting: s) { toggle(s) }
-    } else {
-      pill(
-        s.name, Self.categoryIcon(s), s.choices, s.current,
-        prefix: Self.settingPrefix(s), detail: s.detail
-      ) { session.setSetting(s.id, value: $0) }
-    }
-  }
-
-  private func toggle(_ s: SessionSetting) {
-    if let c = s.isOn ? s.offChoice : s.onChoice { session.setSetting(s.id, value: c.id) }
+  private var options: ComposerOptions {
+    ComposerOptions(style: unified ? .unified : .agent, set: session.setSetting)
   }
 
   private func overflowMenu(_ items: [SessionSetting], includeMode: Bool) -> some View {
     Menu {
       if includeMode {
         Menu {
-          choiceButtons(session.modes, session.currentMode, icon: { Self.modeIcon($0.id) }) {
+          options.choices(session.modes, session.currentMode, mode: true) {
             session.setMode($0)
           }
         } label: {
@@ -429,120 +417,15 @@ struct ComposerView: View {
             systemImage: Self.modeIcon(session.currentMode ?? ""))
         }
       }
-      ForEach(items) { s in
-        if s.isToggle {
-          Button { toggle(s) } label: {
-            Label(s.name, systemImage: s.isOn ? "checkmark.circle.fill" : "circle")
-          }
-          .help(s.detail ?? "")
-        } else {
-          Menu {
-            choiceButtons(s.choices, s.current) { session.setSetting(s.id, value: $0) }
-          } label: {
-            Label(
-              "\(Self.settingPrefix(s)): \(s.choices.first { $0.id == s.current }?.name ?? "—")",
-              systemImage: Self.categoryIcon(s))
-          }
-        }
-      }
+      options.overflow(items)
     } label: {
       Image(systemName: "ellipsis")
         .font(.system(size: 10, weight: .bold))
         // Tinted while a toggle inside is on.
         .foregroundStyle(items.contains(where: \.isOn) ? Theme.accent : Theme.textMuted)
     }
-    .menuStyle(.borderlessButton)
-    .menuIndicator(.hidden)
-    .fixedSize()
-    .padding(.horizontal, 8).padding(.vertical, 3.5)
-    .modifier(PillChrome(quiet: unified))
+    .composerPill(quiet: unified, indicator: .hidden)
     .help((["More settings"] + items.filter(\.isOn).map { "On: " + $0.name }).joined(separator: "\n"))
-  }
-
-  @ViewBuilder
-  private func choiceButtons(
-    _ choices: [SessionChoice], _ current: String?, icon: ((SessionChoice) -> String)? = nil,
-    _ set: @escaping (String) -> Void
-  ) -> some View {
-    ForEach(choices) { c in
-      Button {
-        set(c.id)
-      } label: {
-        let sel = c.id == current
-        let sym = sel ? "checkmark" : (icon?(c) ?? "")
-        if let d = c.detail, !d.isEmpty {
-          if sym.isEmpty {
-            Text(c.name)
-            Text(d)
-          } else {
-            Label {
-              Text(c.name)
-              Text(d)
-            } icon: {
-              Image(systemName: sym)
-            }
-          }
-        } else if sym.isEmpty {
-          Text(c.name)
-        } else {
-          Label(c.name, systemImage: sym)
-        }
-      }
-      .help(c.detail ?? "")
-    }
-  }
-
-  private func pill(
-    _ title: String, _ icon: String, _ choices: [SessionChoice], _ current: String?,
-    prefix: String? = nil, detail: String? = nil,
-    choiceIcon: ((SessionChoice) -> String)? = nil, iconOnly: Bool = false,
-    _ set: @escaping (String) -> Void
-  ) -> some View {
-    let value = choices.first { $0.id == current }?.name ?? title
-    return Menu {
-      Section(title) {
-        choiceButtons(choices, current, icon: choiceIcon, set)
-      }
-    } label: {
-      HStack(spacing: 4) {
-        Image(systemName: icon)
-          .font(.system(size: 9.5))
-          .foregroundStyle(Theme.textMuted)
-        if !iconOnly {
-          Text(prefix.map { "\($0): \(value)" } ?? value)
-            .font(Theme.ui(11.5, .medium))
-            .foregroundStyle(Theme.textDim)
-            .lineLimit(1)
-        }
-      }
-    }
-    .menuStyle(.borderlessButton)
-    .menuIndicator(.visible)
-    .fixedSize()
-    .padding(.horizontal, 8).padding(.vertical, 3.5)
-    .modifier(PillChrome(quiet: unified))
-    .help((detail.map { $0 + "\n" } ?? "") + (iconOnly ? "\(title): \(value)" : title))
-  }
-
-  /// The short effort label for thought-level options, and the setting name for the rest.
-  private static func settingPrefix(_ s: SessionSetting) -> String {
-    if s.category == "thought_level" {
-      let n = s.name.lowercased()
-      return n.contains("effort") ? "Effort" : (n.contains("thought") ? "Thinking" : s.name)
-    }
-    return s.name
-  }
-
-  static func categoryIcon(_ s: SessionSetting) -> String {
-    let key = ((s.category ?? "") + " " + s.id + " " + s.name).lowercased()
-    if key.contains("thought") || key.contains("effort") || key.contains("reasoning") {
-      return "brain"
-    }
-    if key.contains("speed") || key.contains("fast") { return "bolt.fill" }
-    if key.contains("model_config") || key.contains("ultra") { return "sparkles" }
-    if key.contains("agent") { return "person.2" }
-    if key.contains("plan") || key.contains("collab") { return "list.bullet.clipboard" }
-    return "slider.horizontal.3"
   }
 
   static func modeIcon(_ id: String) -> String {
@@ -653,14 +536,6 @@ struct ComposerView: View {
   }
 }
 
-/// The option pills' outline; the unified chat draws plain text.
-private struct PillChrome: ViewModifier {
-  let quiet: Bool
-  func body(content: Content) -> some View {
-    if quiet { content } else { content.outlined(Theme.raised, radius: Theme.radius) }
-  }
-}
-
 struct ContextRing: View {
   let percent: Double
   let used: Int?
@@ -740,6 +615,129 @@ final class ComposerPeers {
   }
 }
 
+/// New chats store launch picks. Running chats apply the same choices to a live session,
+/// whose menus also show the agent's descriptions and mode icons.
+@MainActor
+struct ComposerOptions {
+  enum Style { case draft, unified, agent }
+  let style: Style
+  let set: (String, String) -> Void
+
+  private func toggle(_ s: SessionSetting) {
+    if let c = s.isOn ? s.offChoice : s.onChoice { set(s.id, c.id) }
+  }
+
+  private func title(_ s: SessionSetting) -> String {
+    let value = s.choices.first { $0.id == s.current }?.name ?? (style == .draft ? "Default" : "—")
+    return "\(settingPrefix(s)): \(value)"
+  }
+
+  @ViewBuilder func control(_ s: SessionSetting) -> some View {
+    if s.isToggle {
+      SettingToggleChip(setting: s) { toggle(s) }
+    } else if style == .draft {
+      UnifiedQuietMenu(symbol: Self.categoryIcon(s), title: title(s), help: s.detail ?? s.name) {
+        choices(s.choices, s.current) { set(s.id, $0) }
+      }
+    } else {
+      pill(s.name, Self.categoryIcon(s), s.choices, s.current, prefix: settingPrefix(s), detail: s.detail) {
+        set(s.id, $0)
+      }
+    }
+  }
+
+  func overflow(_ items: [SessionSetting]) -> some View {
+    ForEach(items) { s in
+      if s.isToggle {
+        let button = Button { toggle(s) } label: {
+          Label(s.name, systemImage: s.isOn ? "checkmark.circle.fill" : "circle")
+        }
+        if style == .draft { button } else { button.help(s.detail ?? "") }
+      } else {
+        Menu {
+          choices(s.choices, s.current) { set(s.id, $0) }
+        } label: {
+          Label(title(s), systemImage: Self.categoryIcon(s))
+        }
+      }
+    }
+  }
+
+  func choices(
+    _ choices: [SessionChoice], _ current: String?, mode: Bool = false, _ pick: @escaping (String) -> Void
+  ) -> some View {
+    ForEach(choices) { c in
+      let button = Button { pick(c.id) } label: {
+        CheckMenuLabel(
+          c.name, checked: c.id == current, symbol: mode ? ComposerView.modeIcon(c.id) : nil,
+          detail: style == .draft || c.detail?.isEmpty == true ? nil : c.detail)
+      }
+      if style == .draft { button } else { button.help(c.detail ?? "") }
+    }
+  }
+
+  func pill(
+    _ title: String, _ icon: String, _ choices: [SessionChoice], _ current: String?,
+    prefix: String? = nil, detail: String? = nil,
+    mode: Bool = false, iconOnly: Bool = false,
+    _ set: @escaping (String) -> Void
+  ) -> some View {
+    let value = choices.first { $0.id == current }?.name ?? title
+    return Menu {
+      Section(title) {
+        self.choices(choices, current, mode: mode, set)
+      }
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: icon)
+          .font(.system(size: 9.5))
+          .foregroundStyle(Theme.textMuted)
+        if !iconOnly {
+          Text(prefix.map { "\($0): \(value)" } ?? value)
+            .font(Theme.ui(11.5, .medium))
+            .foregroundStyle(Theme.textDim)
+            .lineLimit(1)
+        }
+      }
+    }
+    .composerPill(quiet: style == .unified, indicator: .visible)
+    .help((detail.map { $0 + "\n" } ?? "") + (iconOnly ? "\(title): \(value)" : title))
+  }
+
+  /// The short effort label for thought-level options, and the setting name for the rest.
+  private func settingPrefix(_ s: SessionSetting) -> String {
+    if style == .draft { return s.name }
+    if s.category == "thought_level" {
+      let n = s.name.lowercased()
+      return n.contains("effort") ? "Effort" : (n.contains("thought") ? "Thinking" : s.name)
+    }
+    return s.name
+  }
+
+  static func categoryIcon(_ s: SessionSetting) -> String {
+    let key = ((s.category ?? "") + " " + s.id + " " + s.name).lowercased()
+    if key.contains("thought") || key.contains("effort") || key.contains("reasoning") {
+      return "brain"
+    }
+    if key.contains("speed") || key.contains("fast") { return "bolt.fill" }
+    if key.contains("model_config") || key.contains("ultra") { return "sparkles" }
+    if key.contains("agent") { return "person.2" }
+    if key.contains("plan") || key.contains("collab") { return "list.bullet.clipboard" }
+    return "slider.horizontal.3"
+  }
+}
+
+private extension View {
+  /// Unified chat shows plain text in place of the usual pill outline.
+  @MainActor @ViewBuilder func composerPill(quiet: Bool, indicator: Visibility) -> some View {
+    let pill = menuStyle(.borderlessButton)
+      .menuIndicator(indicator)
+      .fixedSize()
+      .padding(.horizontal, 8).padding(.vertical, 3.5)
+    if quiet { pill } else { pill.outlined(Theme.raised, radius: Theme.radius) }
+  }
+}
+
 /// An on/off agent setting (Claude's fast mode, ultracode) as a chip.
 struct SettingToggleChip: View {
   let setting: SessionSetting
@@ -750,7 +748,7 @@ struct SettingToggleChip: View {
     let on = setting.isOn
     Button(action: action) {
       HStack(spacing: 4) {
-        Image(systemName: ComposerView.categoryIcon(setting))
+        Image(systemName: ComposerOptions.categoryIcon(setting))
           .font(.system(size: 9.5))
         Text(setting.name).font(Theme.ui(11.5, .medium)).lineLimit(1)
       }

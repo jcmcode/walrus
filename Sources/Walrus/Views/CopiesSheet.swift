@@ -52,7 +52,7 @@ struct CopiesSheet: View {
       if devices.isEmpty {
         HStack(spacing: 6) {
           Text("Add a device first.").foregroundStyle(Theme.textMuted)
-          DevicesSettingsButton()
+          AgentSettingsButton(devices: true)
         }
       } else {
         add

@@ -44,34 +44,25 @@ struct GitFilterField: View {
   @FocusState private var focused: Bool
 
   var body: some View {
-    let shape = RoundedRectangle(cornerRadius: Theme.radius)
-    HStack(spacing: 6) {
-      Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
+    FilterBar(style: .git, focused: focused, clear: text.isEmpty ? nil : { text = "" }) {
       TextField(placeholder, text: $text)
-        .textFieldStyle(.plain)
-        .font(Theme.ui(12))
-        .foregroundStyle(Theme.text)
         .focused($focused)
         .onKeyPress(.escape) { onEscape?() ?? .ignored }
         .onKeyPress(.downArrow) { onMove(1); return .handled }
         .onKeyPress(.upArrow) { onMove(-1); return .handled }
         .onSubmit(onSubmit)
-      if !text.isEmpty {
-        Button { text = "" } label: {
-          Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
-            .foregroundStyle(Theme.textMuted)
-            .frame(width: 16, height: 16)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Clear filter")
-      }
     }
-    .padding(.leading, 8).padding(.trailing, 5)
-    .frame(height: 26)
     .frame(minWidth: 110, maxWidth: maxWidth)
-    .themedSurface(.field, in: shape)
-    .overlay { shape.stroke(focused ? Theme.accent.opacity(0.7) : Theme.border, lineWidth: 1) }
+  }
+}
+
+extension Array where Element: Identifiable {
+  /// With no visible selection, Down starts at the top and Up at the bottom.
+  func steppedID(from current: Element.ID?, by delta: Int) -> Element.ID? {
+    guard let i = firstIndex(where: { $0.id == current }) else {
+      return delta >= 0 ? first?.id : last?.id
+    }
+    return self[Swift.min(Swift.max(i + delta, 0), count - 1)].id
   }
 }
 
@@ -180,14 +171,11 @@ struct GitScreenMessage<Actions: View>: View {
       VStack(spacing: 5) {
         Text(title).font(Theme.ui(14, .semibold)).foregroundStyle(Theme.text)
         if !message.isEmpty {
-          InlineCodeText(
-            message, baseFont: Theme.ui(12), monoFont: Theme.mono(11.5), baseColor: Theme.textMuted,
-            codeColor: Theme.textDim
-          )
-          .textSelection(.enabled)
-          .multilineTextAlignment(.center)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: 420)
+          InlineCodeText(raw: message)
+            .textSelection(.enabled)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 420)
         }
       }
       actions()
@@ -203,26 +191,26 @@ extension GitScreenMessage where Actions == EmptyView {
   }
 }
 
+@MainActor
+func noFilterMatches(_ title: LocalizedStringKey, clear: @escaping () -> Void) -> some View {
+  VStack(spacing: 12) {
+    Text(title)
+      .font(Theme.ui(13, .medium)).foregroundStyle(Theme.textDim)
+      .multilineTextAlignment(.center)
+    GitScreenButton(title: "Clear Filter", action: clear)
+  }
+  .frame(maxWidth: .infinity)
+  .padding(.horizontal, 20)
+}
+
 struct InlineCodeText: View {
   let raw: String
-  let baseFont: Font
-  let monoFont: Font
-  let baseColor: Color
-  let codeColor: Color
-
-  init(_ raw: String, baseFont: Font, monoFont: Font, baseColor: Color, codeColor: Color) {
-    self.raw = raw
-    self.baseFont = baseFont
-    self.monoFont = monoFont
-    self.baseColor = baseColor
-    self.codeColor = codeColor
-  }
+  var baseFont = Theme.ui(12)
+  var monoFont = Theme.mono(11.5)
+  var baseColor = Theme.textMuted
+  var codeColor = Theme.textDim
 
   var body: some View {
-    Text(attributed)
-  }
-
-  private var attributed: AttributedString {
     var result = AttributedString()
     let parts = raw.split(separator: "`", omittingEmptySubsequences: false)
     for (idx, part) in parts.enumerated() where !part.isEmpty {
@@ -232,7 +220,7 @@ struct InlineCodeText: View {
       chunk.foregroundColor = isCode ? codeColor : baseColor
       result.append(chunk)
     }
-    return result
+    return Text(result)
   }
 }
 

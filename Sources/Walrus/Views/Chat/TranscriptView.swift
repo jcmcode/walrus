@@ -685,16 +685,9 @@ private struct UserBubble: View {
             .font(Theme.mono(9.5))
             .foregroundStyle(Theme.textFaint)
           if !text.isEmpty {
-            Button {
-              NSPasteboard.copyText(text)
-              copied = true
-              DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { copied = false }
-            } label: {
-              Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 9.5))
-                .foregroundStyle(copied ? Theme.green : Theme.textMuted)
+            CopyTextButton(text: text, copied: $copied, duration: 1.2) { icon in
+              icon.font(.system(size: 9.5))
             }
-            .buttonStyle(.plain)
             .help("Copy prompt")
             if let onReuse {
               Button { onReuse(text) } label: {
@@ -723,18 +716,12 @@ struct MessageCopyButton: View {
   @Binding var copied: Bool
 
   var body: some View {
-    Button {
-      NSPasteboard.copyText(text)
-      copied = true
-      DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-    } label: {
+    CopyTextButton(text: text, copied: $copied) { icon in
       HStack(spacing: 4) {
-        Image(systemName: copied ? "checkmark" : "doc.on.doc").font(.system(size: iconSize))
+        icon.font(.system(size: iconSize))
         Text(copied ? "Copied" : "Copy").font(Theme.ui(iconSize + 1))
       }
-      .foregroundStyle(copied ? Theme.green : Theme.textMuted)
     }
-    .buttonStyle(.plain)
   }
 }
 

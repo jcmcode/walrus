@@ -152,9 +152,7 @@ struct AddRemoteProjectSheet: View {
       .help("Close")
       .accessibilityLabel("Close")
     }
-    .padding(.horizontal, 18)
-    .padding(.vertical, 13)
-    .background(Theme.sidebar)
+    .sheetBar(vertical: 13)
   }
 
   private var inlineDeviceEditor: some View {
@@ -403,12 +401,7 @@ struct AddRemoteProjectSheet: View {
         cancelBrowse()
         dismiss()
       }
-      .buttonStyle(.plain)
-      .font(Theme.ui(12, .medium))
-      .foregroundStyle(Theme.textDim)
-      .padding(.horizontal, 12)
-      .padding(.vertical, 6)
-      .outlined(Theme.raised, radius: Theme.radius)
+      .sheetSecondary()
       .keyboardShortcut(.cancelAction)
 
       Button {
@@ -430,9 +423,7 @@ struct AddRemoteProjectSheet: View {
       .buttonStyle(.plain)
       .disabled(!canSubmit)
     }
-    .padding(.horizontal, 18)
-    .padding(.vertical, 12)
-    .background(Theme.sidebar)
+    .sheetBar(vertical: 12)
   }
 
   private var deviceSelectionBinding: Binding<UUID?> {

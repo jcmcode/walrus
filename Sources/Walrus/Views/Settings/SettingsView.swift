@@ -155,12 +155,8 @@ private struct SettingsSidebar: View {
   }
 
   private func searchField(_ results: [SearchHit]) -> some View {
-    HStack(spacing: 6) {
-      Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
+    FilterBar(style: .settings, focused: searching, clear: query.isEmpty ? nil : { query = "" }) {
       TextField("Search settings and docs", text: $query, prompt: Text(verbatim: ""))
-        .textFieldStyle(.plain)
-        .font(Theme.ui(12))
-        .foregroundStyle(Theme.text)
         .placeholderOverlay("Search settings and docs", shown: query.isEmpty, font: Theme.ui(12))
         .focused($searching)
         .onSubmit { reveal(picked, results) }
@@ -171,21 +167,6 @@ private struct SettingsSidebar: View {
           query = ""
           return .handled
         }
-      if !query.isEmpty {
-        Button { query = "" } label: {
-          Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Theme.textMuted)
-            .frame(width: 16, height: 16).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Clear search")
-      }
-    }
-    .padding(.leading, 8).padding(.trailing, 5)
-    .frame(height: 28)
-    .themedSurface(.field, in: RoundedRectangle(cornerRadius: Theme.radius))
-    .overlay {
-      RoundedRectangle(cornerRadius: Theme.radius)
-        .strokeBorder(searching ? Theme.accent.opacity(0.7) : Theme.border, lineWidth: 1)
     }
     .padding(.horizontal, 10)
   }

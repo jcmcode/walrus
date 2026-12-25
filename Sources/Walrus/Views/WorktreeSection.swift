@@ -157,18 +157,9 @@ struct WorktreeSection: View {
 
   private var header: some View {
     HStack(spacing: 2) {
-      Button {
-        withAnimation(Theme.snappy) { open.toggle() }
-      } label: {
-        ViewThatFits(in: .horizontal) {
-          heading(compact: false)
-          heading(compact: true)
-        }
-        .lineLimit(1).foregroundStyle(Theme.textMuted)
-        .padding(.leading, 6).padding(.vertical, 4).contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .help("Worktrees in \(project.name). Approximate disk use includes build files. APFS clones may share space.")
+      ProjectDisclosureButton(
+        title: "Worktrees", symbol: "arrow.triangle.branch", count: count, detail: totalSize, open: $open)
+        .help("Worktrees in \(project.name). Approximate disk use includes build files. APFS clones may share space.")
       if open {
         ChromeIconButton(symbol: "trash", help: "Remove All Merged…", size: 20, iconSize: 10, action: clean)
           .accessibilityLabel("Remove All Merged…").disabled(!canClean)
@@ -179,19 +170,9 @@ struct WorktreeSection: View {
     }
   }
 
-  private func heading(compact: Bool) -> some View {
-    HStack(spacing: compact ? 3 : 5) {
-      Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold))
-        .foregroundStyle(Theme.textFaint).rotationEffect(.degrees(open ? 90 : 0)).frame(width: 10)
-      if !compact { Image(systemName: "arrow.triangle.branch").font(.system(size: 10)) }
-      Text("Worktrees").font(Theme.ui(11, .medium)).fixedSize()
-      Text("\(count)").font(Theme.mono(10)).foregroundStyle(Theme.textFaint).fixedSize()
-      Spacer(minLength: 0)
-      if count > 0, rows.count == count, measurements.isEmpty {
-        Text(WorktreeSummary.totalBytes(rows).map(WorktreeSummary.space) ?? "Unknown")
-          .font(Theme.ui(10)).foregroundStyle(Theme.textFaint).minimumScaleFactor(0.8)
-      }
-    }
+  private var totalSize: String? {
+    guard count > 0, rows.count == count, measurements.isEmpty else { return nil }
+    return WorktreeSummary.totalBytes(rows).map(WorktreeSummary.space) ?? "Unknown"
   }
 
   private var canClean: Bool { !checking && rows.contains(where: \.merged) }

@@ -63,7 +63,7 @@ struct GitBranchList: View {
     VStack(alignment: .leading, spacing: 8) {
       GitFilterField(
         placeholder: "Find a branch", text: $query,
-        onMove: { move($0, in: matches, from: active) },
+        onMove: { if let active { highlighted = matches.steppedID(from: active.id, by: $0) } },
         onSubmit: { if let active { onGo(active) } },
         maxWidth: .infinity)
         .frame(width: 356)
@@ -92,11 +92,6 @@ struct GitBranchList: View {
       }
     }
     .padding(10)
-  }
-
-  private func move(_ delta: Int, in matches: [GitBranchEntry], from active: GitBranchEntry?) {
-    guard let i = matches.firstIndex(where: { $0.id == active?.id }) else { return }
-    highlighted = matches[min(max(i + delta, 0), matches.count - 1)].id
   }
 }
 
