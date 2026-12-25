@@ -202,7 +202,7 @@ public enum GitHubIssues {
     }
     let r = run(view + ["--json", "url,hasIssuesEnabled,viewerPermission"], nil)
     guard r.ok else { return .failure(GitHubErrors.classify(r)) }
-    guard let o = object(r.stdout), let repo = GitHubRepository(url: o["url"] as? String ?? "") else {
+    guard let o = GitHubFeedFetcher.jsonObject(r.stdout), let repo = GitHubRepository(url: o["url"] as? String ?? "") else {
       return .failure(GitHubError("Couldn't read GitHub's answer about the repository."))
     }
     guard o["hasIssuesEnabled"] as? Bool != false else {
@@ -345,7 +345,7 @@ public enum GitHubIssues {
   }
 
   private static func api(_ repo: GitHubRepository, _ path: String) -> [String] {
-    ["gh", "api", "--hostname", repo.host, "repos/\(repo.slug)/\(path)"]
+    GitHub.apiArgs(host: repo.host, "repos/\(repo.slug)/\(path)")
   }
 
   /// `gh api` prints the reason on stderr as "gh: Not Found (HTTP 404)".
@@ -375,17 +375,13 @@ public enum GitHubIssues {
 
   /// In the REST API's shape.
   package static func parse(_ json: String) -> GitHubItem? {
-    guard var o = object(json), o["number"] != nil, let url = o["html_url"] as? String else { return nil }
+    guard var o = GitHubFeedFetcher.jsonObject(json), o["number"] != nil, let url = o["html_url"] as? String else { return nil }
     o["url"] = url
     o["author"] = o["user"]
     o["createdAt"] = o["created_at"]
     o["updatedAt"] = o["updated_at"]
     o["state"] = (o["state"] as? String)?.uppercased()
     return GitHubFeedFetcher.item(o, kind: .issue)
-  }
-
-  private static func object(_ json: String) -> [String: Any]? {
-    (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
   }
 
   // MARK: The list

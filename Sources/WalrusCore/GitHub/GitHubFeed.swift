@@ -123,22 +123,17 @@ public enum GitHubLabelColor {
 
   /// Text/border color on a dark background. Like GitHub's dark theme, colors perceived darker than
   /// 0.6 get their HSL lightness raised by the shortfall.
-  public static func darkForeground(_ c: RGB) -> RGB {
-    let threshold = 0.6
-    let p = perceivedLightness(c)
-    guard p < threshold else { return c }
-    let (h, s, l) = hsl(c)
-    return rgb(h: h, s: s, l: min(1, l + (threshold - p)))
-  }
+  public static func darkForeground(_ c: RGB) -> RGB { adjustLightness(c, threshold: 0.6, lighten: true) }
 
   /// On a light background, colors perceived lighter than 0.45 are darkened by the excess, so pale
   /// labels ("ededed", "fef2c0") stay legible.
-  public static func lightForeground(_ c: RGB) -> RGB {
-    let threshold = 0.45
+  public static func lightForeground(_ c: RGB) -> RGB { adjustLightness(c, threshold: 0.45, lighten: false) }
+
+  private static func adjustLightness(_ c: RGB, threshold: Double, lighten: Bool) -> RGB {
     let p = perceivedLightness(c)
-    guard p > threshold else { return c }
+    guard lighten ? p < threshold : p > threshold else { return c }
     let (h, s, l) = hsl(c)
-    return rgb(h: h, s: s, l: max(0, l - (p - threshold)))
+    return rgb(h: h, s: s, l: lighten ? min(1, l + (threshold - p)) : max(0, l - (p - threshold)))
   }
 
   package static func hsl(_ c: RGB) -> (h: Double, s: Double, l: Double) {

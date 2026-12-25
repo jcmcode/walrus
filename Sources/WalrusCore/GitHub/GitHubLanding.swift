@@ -31,27 +31,19 @@ extension GitHub {
   /// Failures specific to opening a PR; the rest go through `GitHubErrors.classify`.
   package static func createPRError(_ r: Shell.Result) -> GitHubError {
     let s = r.stderr.lowercased()
-    if s.contains("a pull request already exists") {
-      return GitHubError("A pull request for this branch is already open. Find it on GitHub.")
-    }
-    if s.contains("no commits between") {
-      return GitHubError("This branch has no commits that the base branch doesn't already have.")
-    }
-    if s.contains("must first push the current branch") || s.contains("head sha can't be blank")
-      || s.contains("head ref must be a branch")
-    {
-      return GitHubError("The branch isn't on GitHub yet. Push it, then try again.")
-    }
-    if s.contains("base ref must be a branch") || (s.contains("base") && s.contains("invalid")) {
+    if let match = GitHubErrors.firstMatch(s, in: [
+      (["a pull request already exists"], "A pull request for this branch is already open. Find it on GitHub."),
+      (["no commits between"], "This branch has no commits that the base branch doesn't already have."),
+      (["must first push the current branch", "head sha can't be blank", "head ref must be a branch"], "The branch isn't on GitHub yet. Push it, then try again."),
+      (["base ref must be a branch"], "GitHub doesn't have that base branch. Check the Base field."),
+    ]) { return GitHubError(match) }
+    if s.contains("base") && s.contains("invalid") {
       return GitHubError("GitHub doesn't have that base branch. Check the Base field.")
     }
-    if s.contains("resource not accessible") || s.contains("does not have the correct permissions")
-      || s.contains("must be a collaborator")
-    {
-      return GitHubError(
-        "Your GitHub account can't open a pull request on this repository. If it isn't yours, fork it (`gh repo fork --remote`) and push the branch to the fork."
-      )
-    }
+    if let match = GitHubErrors.firstMatch(s, in: [
+      (["resource not accessible", "does not have the correct permissions", "must be a collaborator"],
+       "Your GitHub account can't open a pull request on this repository. If it isn't yours, fork it (`gh repo fork --remote`) and push the branch to the fork."),
+    ]) { return GitHubError(match) }
     return GitHubErrors.classify(r)
   }
 
@@ -68,21 +60,17 @@ extension GitHub {
     }
     // Asked without a terminal or askpass, so these mean "needs something only the user can give",
     // not "wrong password".
-    if s.contains("host key verification failed") || s.contains("no matching host key")
-      || s.contains("remote host identification has changed")
-    {
-      return "SSH doesn't trust the remote's host key yet, and Walrus never accepts one for you, so nothing was pushed. Connect once from a terminal (for example `ssh -T git@github.com`), check the key it shows, then try again."
-    }
+    if let match = GitHubErrors.firstMatch(s, in: [
+      (["host key verification failed", "no matching host key", "remote host identification has changed"],
+       "SSH doesn't trust the remote's host key yet, and Walrus never accepts one for you, so nothing was pushed. Connect once from a terminal (for example `ssh -T git@github.com`), check the key it shows, then try again."),
+    ]) { return match }
     if GitRemoteFailure.refusedPrompt(s) {
       return "Git needs to sign in to the remote and Walrus can't ask you for a password or passphrase, so nothing was pushed. Run `gh auth login` and `gh auth setup-git` for HTTPS, or `ssh-add` to load your SSH key, then try again."
     }
-    if s.contains("walrus: timed out") {
-      return "The remote didn't answer in time, so nothing was pushed. Check your connection, or run `git ls-remote` on the remote in a terminal to see what it is waiting for."
-    }
-    if s.contains("[rejected]") || s.contains("non-fast-forward") || s.contains("fetch first") {
-      return "The remote's copy of the branch has commits this one doesn't, so nothing was pushed. Fetch and look at them, then try again."
-    }
-    return "Push failed: \(GitHubAssign.firstLine(message) ?? "unknown error")"
+    return GitHubErrors.firstMatch(s, in: [
+      (["walrus: timed out"], "The remote didn't answer in time, so nothing was pushed. Check your connection, or run `git ls-remote` on the remote in a terminal to see what it is waiting for."),
+      (["[rejected]", "non-fast-forward", "fetch first"], "The remote's copy of the branch has commits this one doesn't, so nothing was pushed. Fetch and look at them, then try again."),
+    ]) ?? "Push failed: \(GitHubAssign.firstLine(message) ?? "unknown error")"
   }
 
   /// Replaceable so the tests never run `gh`.
@@ -109,7 +97,7 @@ extension GitHub {
 
   /// Of `repoCheckArgs`. Nil when it doesn't name a repository.
   package static func parseRepository(_ json: String) -> PullRequestRepository? {
-    guard let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
+    guard let o = GitHubFeedFetcher.jsonObject(json),
       let name = o["nameWithOwner"] as? String, name.split(separator: "/").count == 2
     else { return nil }
     let branch = (o["defaultBranchRef"] as? [String: Any])?["name"] as? String
@@ -124,6 +112,14 @@ extension GitHub {
     (repository.host.map { "\($0)/" } ?? "") + repository.nameWithOwner
   }
 
+  static func apiArgs(host: String?, flags: [String] = [], _ path: String, tail: [String] = []) -> [String] {
+    ["gh", "api"] + flags + (host.map { ["--hostname", $0] } ?? []) + [path] + tail
+  }
+
+  private static func encodedBranch(_ branch: String) -> String {
+    branch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? branch
+  }
+
   /// What the repository a push address names is called now: GitHub follows a transfer or rename,
   /// so a stale address isn't taken for a fork. Also whether an organization owns it
   /// (`PullRequestDefaults.pushOwnerIsOrganization`).
@@ -133,15 +129,13 @@ extension GitHub {
 
   /// From `pushRepoCheckArgs`' answer.
   package static func parseIsInOrganization(_ json: String) -> Bool? {
-    let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
-    return o?["isInOrganization"] as? Bool
+    GitHubFeedFetcher.jsonObject(json)?["isInOrganization"] as? Bool
   }
 
   /// The root of a repository's fork network (itself when it isn't a fork). A pull request can only
   /// come from the same network.
   package static func networkArgs(host: String?, owner: String, name: String) -> [String] {
-    ["gh", "api"] + (host.map { ["--hostname", $0] } ?? [])
-      + ["repos/\(owner)/\(name)", "--jq", ".source.full_name // .full_name"]
+    apiArgs(host: host, "repos/\(owner)/\(name)", tail: ["--jq", ".source.full_name // .full_name"])
   }
 
   /// Opens a pull request from `head` (`owner:branch`) through the REST API, which accepts an
@@ -153,22 +147,18 @@ extension GitHub {
     repository: PullRequestRepository, title: String, body: String, base: String, head: String, headRepo: String?,
     draft: Bool
   ) -> [String] {
-    var args = ["gh", "api", "--method", "POST"] + (repository.host.map { ["--hostname", $0] } ?? [])
-    args += ["repos/\(repository.nameWithOwner)/pulls", "-f", "title=\(title)", "-f", "body=\(body)"]
-    args += ["-f", "base=\(base)", "-f", "head=\(head)"]
+    var tail = ["-f", "title=\(title)", "-f", "body=\(body)", "-f", "base=\(base)", "-f", "head=\(head)"]
     // Always named, so the owner in `head` can't resolve to another of their repositories. GitHub
     // takes the name alone.
     let parts = headRepo?.split(separator: "/").map(String.init) ?? []
-    if parts.count == 2 { args += ["-f", "head_repo=\(parts[1])"] }
-    args += ["-F", "draft=\(draft)", "--jq", ".html_url"]
-    return args
+    if parts.count == 2 { tail += ["-f", "head_repo=\(parts[1])"] }
+    tail += ["-F", "draft=\(draft)", "--jq", ".html_url"]
+    return apiArgs(host: repository.host, flags: ["--method", "POST"], "repos/\(repository.nameWithOwner)/pulls", tail: tail)
   }
 
   /// Answers 404 for a missing branch, which catches a mistyped Base before the push.
   package static func branchCheckArgs(_ repository: PullRequestRepository, branch: String) -> [String] {
-    let path = branch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? branch
-    return ["gh", "api", "--silent"] + (repository.host.map { ["--hostname", $0] } ?? [])
-      + ["repos/\(repository.nameWithOwner)/branches/\(path)"]
+    apiArgs(host: repository.host, flags: ["--silent"], "repos/\(repository.nameWithOwner)/branches/\(encodedBranch(branch))")
   }
 
   /// Before the sheet offers to push. Call off the main thread.
@@ -362,9 +352,7 @@ extension GitHub {
 
 extension GitHub {
   package static func headCheckArgs(host: String?, owner: String, name: String, branch: String) -> [String] {
-    let path = branch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? branch
-    return ["gh", "api"] + (host.map { ["--hostname", $0] } ?? [])
-      + ["repos/\(owner)/\(name)/git/ref/heads/\(path)", "--jq", ".object.sha"]
+    apiArgs(host: host, "repos/\(owner)/\(name)/git/ref/heads/\(encodedBranch(branch))", tail: ["--jq", ".object.sha"])
   }
 
   /// Nil when GitHub's `owner/name` has `branch` at `tip`; otherwise why no pull request is opened.

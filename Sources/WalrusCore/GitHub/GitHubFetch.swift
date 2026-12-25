@@ -46,8 +46,7 @@ public enum GitHubFeedFetcher {
   /// Issues and pull requests share one number sequence. An item the response lacks keeps its
   /// count.
   package static func addingCommentCounts(_ json: String, to items: [GitHubItem]) -> [GitHubItem] {
-    let root = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
-    guard let repository = (root?["data"] as? [String: Any])?["repository"] as? [String: Any] else { return items }
+    guard let repository = (jsonObject(json)?["data"] as? [String: Any])?["repository"] as? [String: Any] else { return items }
     var counts: [Int: Int] = [:]
     for list in ["issues", "pullRequests"] {
       for node in (repository[list] as? [String: Any])?["nodes"] as? [[String: Any]] ?? [] {
@@ -70,18 +69,11 @@ public enum GitHubFeedFetcher {
       ["gh", "issue", "list", "--state", "open", "--limit", n, "--json", issueFields.joined(separator: ",")],
       ["gh", "pr", "list", "--state", "open", "--limit", n, "--json", prFields.joined(separator: ",")],
     ]
-    // Each call writes its own slot.
-    let lock = NSLock()
-    var results = [Shell.Result?](repeating: nil, count: calls.count)
-    let group = DispatchGroup()
-    for (i, args) in calls.enumerated() {
-      DispatchQueue.global(qos: .utility).async(group: group) {
-        let r = Shell.run(args, cwd: repo, timeout: 30)
-        lock.withLock { results[i] = r }
-      }
+    let results = LockedSlots<Shell.Result?>(repeating: nil, count: calls.count)
+    DispatchQueue.concurrentPerform(iterations: calls.count) { i in
+      results.set(i, Shell.run(calls[i], cwd: repo, timeout: 30))
     }
-    group.wait()
-    let combined = combine(issues: results[0], prs: results[1])
+    let combined = combine(issues: results.all[0], prs: results.all[1])
     guard case .success(let items) = combined, let call = commentCountCall(for: items, limit: limit) else {
       return combined
     }
@@ -172,6 +164,10 @@ public enum GitHubFeedFetcher {
     return it
   }
 
+  static func jsonObject(_ json: String) -> [String: Any]? {
+    (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+  }
+
   private static func nonEmpty(_ s: String?) -> String? { s?.isEmpty == false ? s : nil }
 
   private static func int(_ v: Any?) -> Int? {
@@ -215,28 +211,16 @@ package enum GitHubErrors {
     return classify(stderr: r.stderr)
   }
 
+  static func firstMatch<T>(_ text: String, in rules: [([String], T)]) -> T? {
+    rules.first { needles, _ in needles.contains(where: text.contains) }?.1
+  }
+
   package static func classify(stderr: String) -> GitHubError {
-    let s = stderr.lowercased()
-    if s.contains("gh auth login") || s.contains("not logged in") || s.contains("authentication")
-      || s.contains("bad credentials") || s.contains("http 401")
-    {
-      return notAuthed
-    }
-    if s.contains("none of the git remotes") || s.contains("no git remotes")
-      || s.contains("not a git repository") || s.contains("could not determine base repo")
-      || s.contains("unable to determine")
-    {
-      return notGitHubRepo
-    }
-    if s.contains("could not resolve to a repository") {
-      return GitHubError("GitHub repository not found, or you don't have access to it.")
-    }
-    if s.contains("error connecting to") || s.contains("no such host")
-      || s.contains("network is unreachable") || s.contains("could not resolve host")
-      || s.contains("connection refused") || s.contains("i/o timeout")
-    {
-      return offline
-    }
-    return GitHubError(GitHubAssign.firstLine(stderr) ?? "GitHub request failed.")
+    firstMatch(stderr.lowercased(), in: [
+      (["gh auth login", "not logged in", "authentication", "bad credentials", "http 401"], notAuthed),
+      (["none of the git remotes", "no git remotes", "not a git repository", "could not determine base repo", "unable to determine"], notGitHubRepo),
+      (["could not resolve to a repository"], GitHubError("GitHub repository not found, or you don't have access to it.")),
+      (["error connecting to", "no such host", "network is unreachable", "could not resolve host", "connection refused", "i/o timeout"], offline),
+    ]) ?? GitHubError(GitHubAssign.firstLine(stderr) ?? "GitHub request failed.")
   }
 }
