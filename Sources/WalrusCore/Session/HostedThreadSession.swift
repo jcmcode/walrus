@@ -95,7 +95,7 @@ package struct TranscriptFingerprint: Codable, Equatable, Sendable {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     // An unencodable transcript gets no digest, which never matches.
-    digest = (try? encoder.encode(items)).map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() } ?? ""
+    digest = (try? TranscriptRows.encode(items, with: encoder)).map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() } ?? ""
   }
 
   /// An empty transcript has nothing to skip.

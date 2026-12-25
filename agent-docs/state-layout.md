@@ -2,7 +2,7 @@
 
 Read this before changing persisted state, `Project` fields, workspace layouts or companion panes.
 
-- `Store`: `~/Library/Application Support/walrus/state.json` holds projects, the thread index and layouts. `threads/<id>.json` caches each transcript for instant display on reopen.
+- `Store`: `~/Library/Application Support/walrus/state.json` holds projects, the thread index and layouts. `threads/<id>.json` caches each transcript for instant display on reopen. They reach tens of megabytes, so `TranscriptRows` codes ordinary rows in parallel and leaves anything else (deep nesting, damage) to one call for the whole array.
 - More files sit beside `state.json`: `drafts.json` (see Composer), `github-issue-drafts.json` (unsent issues, see [github.md](github.md)), `notification-state.json` (see Navigation, unread state and notifications) and the session host's `session-returns.json` (returned prompts awaiting a receipt, see Chat pipeline). Isolated runs keep the first three off the user's disk and start no host.
 - `message-index.sqlite` is only a cache of what was said in the saved chats, for the command palette (see Composer). It is private (0600), safe to delete, and made again when it is damaged or from another version. `MessageIndex.url` never gives an isolated run the user's.
 - `Project` also carries `pinnedThreads` (the pinned block has its own order, apart from `threadOrder`, so unpinning puts a thread back where it was), `lastLaunch` (the New Thread sheet's last picks per agent) and `worktreeSetup`. Each decodes tolerantly. Removing a project forgets its records and keeps its checkouts, saving edited copies before removing project skills (`ProjectRemovalSummary`).

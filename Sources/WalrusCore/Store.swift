@@ -216,7 +216,7 @@ public final class Store: @unchecked Sendable {
   package func loadTranscriptIfPresent(_ thread: UUID) throws -> [ChatItem]? {
     do {
       let data = try Data(contentsOf: transcriptURL(thread))
-      return try Self.decoder.decode([ChatItem].self, from: data)
+      return try TranscriptRows.decode(data, with: Self.decoder)
     } catch CocoaError.fileReadNoSuchFile {
       return nil
     }
@@ -232,7 +232,7 @@ public final class Store: @unchecked Sendable {
         var ok = false
         do {
           try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-          try writeTranscript(Self.encoder.encode(items), url)
+          try writeTranscript(TranscriptRows.encode(items, with: Self.encoder), url)
           ok = true
         } catch {
           NSLog("walrus: could not save transcript: %@", error.localizedDescription)
