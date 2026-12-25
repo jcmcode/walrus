@@ -29,12 +29,11 @@ struct CodeMapCrowd {
   func boxes(_ path: [String]) -> [CodeMapOutline.Content] {
     var names: [String: Int] = [:]
     func part(_ kind: CodeMapOutline.Part.Kind, _ name: String, _ inside: [CodeMapOutline.Content]) -> CodeMapOutline.Content {
-      names[name, default: 0] += 1
       let symbols = inside.flatMap(\.symbols).sorted()
       // The empty name keeps it apart from a section or type of the same name.
       return .part(
         .init(
-          kind: kind, name: name, path: path + ["", names[name]! == 1 ? name : "\(name) (\(names[name]!))"], symbols: symbols,
+          kind: kind, name: name, path: path + ["", CodeMapOutline.uniqueName(name, in: &names)], symbols: symbols,
           contents: symbols.map { .symbol($0) }))
     }
 

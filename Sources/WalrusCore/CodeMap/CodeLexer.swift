@@ -22,6 +22,9 @@ struct CodeToken: Sendable {
 
   func `is`(_ mark: String) -> Bool { kind == .mark && text == mark }
   func isWord(_ word: String) -> Bool { kind == .word && text == word }
+  var isOpen: Bool { kind == .mark && (text == "(" || text == "[" || text == "{") }
+  var isClose: Bool { kind == .mark && (text == ")" || text == "]" || text == "}") }
+  var isDot: Bool { kind == .mark && (text == "." || text == "?.") }
 }
 
 /// Track interpolation, templates, regexes and JSX because one misread brace shifts all later

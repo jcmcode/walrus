@@ -100,6 +100,11 @@ package struct CodeMap: Sendable {
     return contents(path, cwd: cwd, rootPrefix: root == "/" ? root : root + "/")
   }
 
+  private static func scan(_ text: String, path: String) -> ScannedFile {
+    let name = (path as NSString).lastPathComponent
+    return path.hasSuffix(".swift") ? SwiftCodeScanner.scan(text, name: name) : ScriptCodeScanner.scan(text, name: name)
+  }
+
   private static func contents(_ path: String, cwd: String, rootPrefix: String) -> Data? {
     let file = URL(fileURLWithPath: cwd).appendingPathComponent(path).resolvingSymlinksInPath()
     guard file.path.hasPrefix(rootPrefix),
@@ -137,8 +142,7 @@ package struct CodeMap: Sendable {
       guard !cancelled(), let data = contents(paths[n], cwd: cwd, rootPrefix: rootPrefix), let text = String(data: data, encoding: .utf8) else { return }
       // Minified: a few enormous lines.
       if data.count > 20_000, data.count / max(1, text.utf8.lazy.filter { $0 == 10 }.count) > 400 { return }
-      let name = (paths[n] as NSString).lastPathComponent
-      results.set(n, name.hasSuffix(".swift") ? SwiftCodeScanner.scan(text, name: name) : ScriptCodeScanner.scan(text, name: name))
+      results.set(n, scan(text, path: paths[n]))
     }
     if cancelled() { return nil }
     let scanned = zip(paths, results.all).compactMap { path, file in file.map { (path: path, file: $0) } }
@@ -147,22 +151,14 @@ package struct CodeMap: Sendable {
       file == nil && (try? FileManager.default.attributesOfItem(atPath: (cwd as NSString).appendingPathComponent(path))) == nil
     }.count
     map.skipped = code.count - scanned.count - gone
-    let modules = ScriptModules(paths: Set(own)) { contents($0, cwd: cwd, rootPrefix: rootPrefix) }
-    let builder = CodeMapBuilder(scanned, modules: modules)
-    builder.build(into: &map)
+    CodeMapBuilder(scanned, modules: ScriptModules(paths: Set(own)) { contents($0, cwd: cwd, rootPrefix: rootPrefix) }).build(into: &map)
     return map
   }
 
   package static func read(sources: [String: String]) -> CodeMap {
     var map = CodeMap()
-    let scanned = sources.keys.filter(reads).sorted().map { path in
-      let name = (path as NSString).lastPathComponent
-      let text = sources[path]!
-      return (path: path, file: path.hasSuffix(".swift") ? SwiftCodeScanner.scan(text, name: name) : ScriptCodeScanner.scan(text, name: name))
-    }
-    let modules = ScriptModules(paths: Set(sources.keys)) { sources[$0].map { Data($0.utf8) } }
-    let builder = CodeMapBuilder(scanned, modules: modules)
-    builder.build(into: &map)
+    let scanned = sources.keys.filter(reads).sorted().map { path in (path: path, file: scan(sources[path]!, path: path)) }
+    CodeMapBuilder(scanned, modules: ScriptModules(paths: Set(sources.keys)) { sources[$0].map { Data($0.utf8) } }).build(into: &map)
     return map
   }
 }

@@ -1,11 +1,8 @@
 import Foundation
 
 /// Follow only explicit types or those inferred from a single simple expression.
-struct SwiftCodeScanner {
-  private var s: ScanState
-  private var i = 0
-  /// Where the last call's `(` is, for a closure that follows it.
-  private var lastOpen = -1
+struct SwiftCodeScanner: CodeScanner {
+  var s: ScanState
   /// What the `switch` whose body comes next is on.
   private var subject: ScannedValue?
   private var switched = -1
@@ -29,16 +26,12 @@ struct SwiftCodeScanner {
   private var listed: (at: Int, symbol: Int) = (-1, 0)
   /// This file's own names for `Result`. `CodeMapBuilder` checks that it is Swift's.
   private var results: Set<String> = []
-  /// How deep in defaults inside defaults it is.
-  private var reading = 0
 
   static func scan(_ text: String, name: String) -> ScannedFile {
-    let lines = text.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
-    var scanner = SwiftCodeScanner(s: ScanState(CodeLexer.tokens(text, dialect: .swift), name: name, lines: lines))
+    var scanner = SwiftCodeScanner(s: ScanState(text: text, name: name, dialect: .swift))
     // Few files have one, and going over every token of the others costs more than all it is for.
     if text.withCString({ strstr($0, "typealias") != nil && strstr($0, "Result<") != nil }) { scanner.findResults() }
     scanner.run()
-    scanner.s.finish()
     return scanner.s.file
   }
 
@@ -102,11 +95,6 @@ struct SwiftCodeScanner {
   private static let letBefore: Set<String> = ["if", "case", "while", ",", "guard"]
   private static let text = ChainPart.typed(.named("String", outer: nil))
 
-  private mutating func run() {
-    while i < s.tokens.count { next() }
-    while let scope = s.scopes.popLast(), !s.scopes.isEmpty { end(scope, line: s.file.lines) }
-  }
-
   /// Whether the word at `p` is part of the language there.
   private func isKeyword(_ p: Int) -> Bool {
     let text = s.token(p).text
@@ -118,15 +106,17 @@ struct SwiftCodeScanner {
     return next.is("@") || (next.kind == .word && !next.isWord("else") && !next.isWord("in"))
   }
 
-  private mutating func end(_ scope: ScanState.Scope, line: Int) {
-    s.file.symbols[scope.symbol].endLine = max(s.file.symbols[scope.symbol].endLine, line)
+  /// Whether a token starting a line continues the expression from the previous line.
+  private func isContinued(_ p: Int) -> Bool {
+    let t = s.token(p), before = s.token(p - 1)
+    return (t.kind == .mark && Self.continues.contains(t.text))
+      || (before.kind == .mark && Self.binary.contains(before.text))
   }
 
-  private mutating func next() {
+  mutating func next() {
     let t = s.token(i)
     if let open = s.initializing, s.scopes.count == open.scopes, s.chains.count == open.chains {
-      let ends = t.is("}") || t.is(";")
-        || (t.startsLine && !(t.kind == .mark && Self.continues.contains(t.text)) && !(s.token(i - 1).kind == .mark && Self.binary.contains(s.token(i - 1).text)))
+      let ends = t.is("}") || t.is(";") || (t.startsLine && !isContinued(i))
       let another = t.is(",") && s.token(i + 1).kind == .word && (s.token(i + 2).is("=") || s.token(i + 2).is(":"))
       if ends || another {
         s.file.symbols[open.symbol].endLine = s.token(i - 1).line
@@ -135,11 +125,11 @@ struct SwiftCodeScanner {
       if another { listed = (i, open.symbol) }
     }
     if listed.at == i, t.is(",") { return another() }
-    if t.startsLine, !t.is("."), !t.is("?."), !t.is("{"), !(s.token(i - 1).is("}") && s.token(i + 1).is(":")) { s.chain = nil }
+    if t.startsLine, !t.isDot, !t.is("{"), !(s.token(i - 1).is("}") && s.token(i + 1).is(":")) { s.chain = nil }
     switch t.kind {
     case .mark: mark(t)
     case .word: word(t)
-    case .number where s.chain != nil && (s.token(i - 1).is(".") || s.token(i - 1).is("?.")):
+    case .number where s.chain != nil && s.token(i - 1).isDot:
       // `$0.1.isBusy`, and `pair.0.1`, whose numbers are read as one.
       for part in t.text.split(separator: ".") { s.chain = ScanState.extend(s.chain ?? [.unknown], ChainPart(name: String(part))) }
       i += 1
@@ -158,8 +148,8 @@ struct SwiftCodeScanner {
     case "}":
       guard s.scopes.count > 1, let scope = s.scopes.popLast() else { return }
       // A bracket left open inside a scope can't reach past it.
-      end(scope, line: t.line)
-      lastOpen = scope.call
+      s.end(scope, line: t.line)
+      s.lastOpen = scope.call
       guard let chain = scope.chain else {
         s.chain = [.unknown]
         return
@@ -173,12 +163,8 @@ struct SwiftCodeScanner {
       s.chains.append((s.chain, i, labels?.open == i ? labels?.names : nil))
       s.chain = nil
     case ")":
-      let call = s.chains.popLast()
-      lastOpen = call?.open ?? -1
-      if let chain = call?.chain {
-        s.chain = ScanState.called(chain, argument(of: chain, at: lastOpen), labels: call?.labels ?? arguments(lastOpen))
-      } else {
-        s.chain = call.flatMap { head($0.open) }.map { [$0.part] } ?? [.unknown]
+      closeChain(recordOpen: true) { scanner, chain, open, labels in
+        ScanState.called(chain, scanner.argument(of: chain, at: open), labels: labels ?? scanner.arguments(open))
       }
     case "[":
       if let chain = s.chain, !t.spaced {
@@ -187,21 +173,16 @@ struct SwiftCodeScanner {
         // What `[.a].count` is given to doesn't say what the list is.
         let after = s.token(s.closing(i))
         let depth = (s.chains.last.flatMap { lists[$0.open]?.depth } ?? 0) + 1
-        lists[i] = after.is(".") || after.is("?.") || depth > 4 ? nil : expected(at: i).map { ($0, depth) }
+        lists[i] = after.isDot || depth > 4 ? nil : expected(at: i).map { ($0, depth) }
         s.chain = nil
       }
       s.chains.append((s.chain, i, nil))
       s.chain = nil
     case "]":
-      let list = s.chains.popLast()
-      if let chain = list?.chain {
-        s.chain = ScanState.extend(chain, item(list?.open ?? i))
-      } else {
-        s.chain = list.flatMap { head($0.open) }.map { [$0.part] } ?? [.unknown]
-      }
+      closeChain { scanner, chain, open, _ in ScanState.extend(chain, scanner.item(open)) }
     case "\\":
       // `\.name`: asked of what the call it is given to hands on.
-      s.chain = s.token(i + 1).is(".") ? path(at: i).map { [ChainPart(name: "", value: .parameter($0))] } ?? [.unknown] : nil
+      s.chain = s.token(i + 1).is(".") ? path(at: i).map { [.value(.parameter($0))] } ?? [.unknown] : nil
     case ".", "?.": break  // The next word asks something of `chain`.
     case "?", "!":
       if t.spaced { s.chain = nil }
@@ -258,7 +239,7 @@ struct SwiftCodeScanner {
     let isAwaited = s.bodies.last == i
     let isBody = isAwaited || (before.kind == .word && Self.blocks.contains(before.text) && !s.token(i - 2).is("."))
     while let body = s.bodies.last, body <= i { s.bodies.removeLast() }
-    var scope = ScanState.Scope(symbol: s.owner, declares: false, chain: isBody ? nil : s.chain, open: i, call: lastOpen)
+    var scope = ScanState.Scope(symbol: s.owner, declares: false, chain: isBody ? nil : s.chain, open: i, call: s.lastOpen)
     if isBody {
       if isAwaited { (scope.subject, scope.isSwitch, subject) = (subject, switched == i, nil) }
     } else if Self.accessors.contains(s.token(i + 1).text), let open = s.initializing {
@@ -269,7 +250,7 @@ struct SwiftCodeScanner {
         given = ClosureParameter(callee: ScannedValue(chain: against, at: i), index: 0, count: 1, assigned: true)
       } else if given == nil, s.chain == nil, let whole = expected(at: i, depth: 1) {
         // One of a list or tuple written out: `[{ $0.name = "a" }, { $0.size = 1 }]`.
-        given = ClosureParameter(callee: ScannedValue(chain: [ChainPart(name: "", value: whole)], at: i), index: 0, count: 1, assigned: true)
+        given = ClosureParameter(callee: .value(whole, at: i), index: 0, count: 1, assigned: true)
       }
       let known = given ?? ClosureParameter(callee: ScannedValue(chain: [.unknown], at: i), index: 0, count: 1)
       let head = closureParameters(known)
@@ -279,8 +260,8 @@ struct SwiftCodeScanner {
       if head.result == nil { scope.expects = yielded(to: known) }
       if before.kind == .word, s.chain?.last?.name == before.text {
         scope.reference = s.file.references.count - 1
-      } else if before.is(")"), closureLabel == nil, s.token(lastOpen - 1).kind == .word {
-        scope.reference = ScannedReference.index(at: lastOpen - 1, in: s.file.references)
+      } else if before.is(")"), closureLabel == nil, s.token(s.lastOpen - 1).kind == .word {
+        scope.reference = ScannedReference.index(at: s.lastOpen - 1, in: s.file.references)
       }
     }
     s.scopes.append(scope)
@@ -293,14 +274,14 @@ struct SwiftCodeScanner {
     guard Self.maps.contains(last.name), !call.assigned else { return .yields(call) }
     guard call.callee.chain.count > 1, let first = call.callee.chain.first, first.at >= 0, let whole = expected(at: Int(first.at), depth: 1) else { return nil }
     return .mapped(
-      ScannedValue(chain: [ChainPart(name: "", value: whole)], at: Int(first.at)),
+      .value(whole, at: Int(first.at)),
       of: ScannedValue(chain: Array(call.callee.chain.dropLast()), at: call.callee.at), flat: last.name == "flatMap", direct: last.isDirect)
   }
 
   /// What the call around `at`, or before it, hands to a closure or key path there.
   private func given(before at: Int, inside: Bool = false) -> ClosureParameter? {
     let before = s.token(at - 1)
-    var callee = inside ? nil : s.chain, open = lastOpen, label = closureLabel, argument: Int?, labels: [String]?
+    var callee = inside ? nil : s.chain, open = s.lastOpen, label = closureLabel, argument: Int?, labels: [String]?
     if callee == nil {
       guard let call = around(at), let chain = call.chain, before.is("(") || before.is(",") || before.is(":") else { return nil }
       (callee, open) = (chain, call.open)
@@ -333,7 +314,7 @@ struct SwiftCodeScanner {
     // `loadTransferable(type: Foo.self)` gives a `Result` of one, and a preference key what it is of.
     let (type, end) = type(start, s.closing(open) - 1)
     guard let type, end > start, isMetatype(end) else { return nil }
-    if label == "for" { return (ScannedValue(chain: [.typed(.list(type))], at: open), label) }
+    if label == "for" { return (.typed(.list(type), at: open), label) }
     let chain = label == "type" ? [ChainPart.typed(.result(type, nil))] : [.typed(type), ChainPart(name: "defaultValue")]
     return (ScannedValue(chain: chain, at: open), label)
   }
@@ -351,8 +332,7 @@ struct SwiftCodeScanner {
     while p < end, out.count < 40 {
       let named = s.token(p).kind == .word && s.token(p + 1).is(":")
       out.append(named ? (s.token(p).text, p + 2) : ("_", p))
-      while p < end, !s.token(p).is(",") { p = s.closing(p) }
-      p += 1
+      p = s.nextComma(p, end) + 1
     }
     return out
   }
@@ -368,13 +348,13 @@ struct SwiftCodeScanner {
     }
     if before.is("=") { return against.map(set) }
     if before.isWord("return"), case .symbol = s.scopes.last(where: { $0.result != nil })?.result {
-      return set(to: [ChainPart(name: "", value: .returned)])
+      return set(to: [.value(.returned)])
     }
     guard s.chain == nil, let call = s.chains.last else { return nil }
     guard let chain = call.chain else {
       // `let columns: [KeyPath<Row, String>] = [\.name, \.size]`
       guard let whole = lists[call.open]?.whole, before.is("[") || before.is(",") else { return nil }
-      return set(to: [ChainPart(name: "", value: whole), .written])
+      return set(to: [.value(whole), .written])
     }
     // `row[keyPath: \.name]` asks the row itself.
     if s.token(call.open).is("[") {
@@ -437,7 +417,7 @@ struct SwiftCodeScanner {
     var path: [ChainPart] = []
     var p = start + 1
     while p < s.tokens.count, path.count < 12 {
-      if s.token(p).is(".") || s.token(p).is("?.") {
+      if s.token(p).isDot {
         if !s.token(p + 1).isWord("self") { path.append(ChainPart(name: s.token(p + 1).text)) }
         p += 2
       } else if s.token(p).is("?") || s.token(p).is("!") || p == start + 1 {
@@ -510,7 +490,7 @@ struct SwiftCodeScanner {
     for (n, (name, type)) in head.names.enumerated() {
       var one = given
       (one.index, one.count) = (n, head.names.count)
-      let part = type.map { ChainPart.typed($0) } ?? ChainPart(name: "", value: .parameter(one))
+      let part = type.map { ChainPart.typed($0) } ?? .value(.parameter(one))
       s.local(name, head.start..<|s.closing(i), ScannedValue(chain: [part], at: i))
     }
     return head
@@ -531,7 +511,7 @@ struct SwiftCodeScanner {
       for k in 0..<max(1, given.count) {
         var one = given
         (one.index, one.count) = (k, max(1, given.count))
-        s.local("$\(k)", (open + 1)..<|end, ScannedValue(chain: [ChainPart(name: "", value: .parameter(one))], at: open))
+        s.local("$\(k)", (open + 1)..<|end, .value(.parameter(one), at: open))
       }
     }
   }
@@ -541,8 +521,8 @@ struct SwiftCodeScanner {
     guard depth < 6 else { return nil }
     let end = s.closing(open) - 1
     let head = closureHead(open)
-    if let result = head.result { return ScannedValue(chain: [.typed(result)], at: open) }
-    var p = head.body
+    if let result = head.result { return .typed(result, at: open) }
+    let p = head.body
     if s.token(p).isWord("if"), let open = bodyOpen(p + 1), s.token(s.closing(open)).isWord("else") {
       // `{ if case .part(let part) = $0 { part } else { nil } }`
       let other = s.closing(open) + 1
@@ -551,9 +531,7 @@ struct SwiftCodeScanner {
     }
     if !s.token(p).isWord("return"), let found = value(p, depth: depth + 1, upTo: end) { return found }
     // Several statements: the first `return` that is the closure's own.
-    let limit = min(end, p + 600)
-    while p < limit, !s.token(p).isWord("return") { p = s.closing(p) }
-    return p < limit ? value(p + 1, depth: depth + 1) : nil
+    return s.firstReturn(from: p, to: end).flatMap { value($0, depth: depth + 1) }
   }
 
   /// `oldValue` and `newValue` are what the property is.
@@ -566,7 +544,7 @@ struct SwiftCodeScanner {
 
   private mutating func word(_ t: CodeToken) {
     let before = s.token(i - 1)
-    let member = before.kind == .mark && (before.text == "." || before.text == "?.")
+    let member = before.isDot
     // An argument's label or a case's: `name:`. A ternary has a space, and a dictionary's key is a value.
     if !member, s.token(i + 1).is(":"), !s.token(i + 1).spaced, before.is("(") || before.is(",") || before.is("["), !isEntry {
       if var callee = s.chains.last?.chain, callee.count < 5, callee.last?.name.isCapitalized == true || callee.last?.name == "init" {
@@ -663,14 +641,14 @@ struct SwiftCodeScanner {
         s.chain = nil
         i += 1
         return
-      case _ where Self.accessors.contains(t.text) && after(i).is("{"):
+      case _ where Self.accessors.contains(t.text) && s.token(i + 1).is("{"):
         s.bodies.append(i + 1)
         s.chain = nil
         i += 1
         return
       case "do" where s.token(i + 1).isWord("throws") && s.token(i + 2).is("("):
         let body = s.closing(i + 2)
-        if s.token(body).is("{") { thrown[s.closing(body)] = typeName((i + 3)..<|(body - 1)).map { ScannedValue(chain: [.typed($0)], at: i) } }
+        if s.token(body).is("{") { thrown[s.closing(body)] = typeName((i + 3)..<|(body - 1)).map { .typed($0, at: i) } }
         s.chain = nil
         i += 1
         return
@@ -691,7 +669,7 @@ struct SwiftCodeScanner {
       }
     }
     if member, s.chain == nil {  // `.leading`: a member of a type the code around it decides.
-      s.chain = [ChainPart(name: "", value: expected(at: i - 1) ?? .like(ScannedValue(chain: [.unknown], at: i)))]
+      s.chain = [.value(expected(at: i - 1) ?? .like(ScannedValue(chain: [.unknown], at: i)))]
     }
     var name = t.text
     if name.hasPrefix("$"), name.count > 1 {
@@ -724,7 +702,7 @@ struct SwiftCodeScanner {
   /// What a call is given at `start`: a closure by what it returns.
   private func given(_ start: Int) -> ScannedValue? {
     guard s.token(start).is("{") else { return value(start) }
-    return result(ofClosure: start).map { ScannedValue(chain: [ChainPart(name: "", value: .closure($0))], at: start) }
+    return result(ofClosure: start).map { .value(.closure($0), at: start) }
   }
 
   /// Keep later unlabeled arguments only for generic return inference.
@@ -742,7 +720,7 @@ struct SwiftCodeScanner {
       Self.maps.contains(name) || name == "forEach"
     else { return nil }
     let one = ClosureParameter(callee: ScannedValue(chain: chain, at: i), argument: 0, labels: ["_"], index: 0, count: 1)
-    return ScannedValue(chain: [ChainPart(name: "", value: .parameter(one))], at: i)
+    return .value(.parameter(one), at: i)
   }
 
   /// Whether a call is a statement of its own, so nobody asks what it returns.
@@ -776,7 +754,7 @@ struct SwiftCodeScanner {
     if let list = around(start), list.chain == nil, s.token(list.open).is("["), let whole = lists[list.open]?.whole {
       // One of a list written out, or a key or value of a dictionary: `[.font: font]`.
       func one(_ name: String?) -> ChainValue {
-        .like(ScannedValue(chain: [ChainPart(name: "", value: whole), name == nil ? .written : .pairing] + (name.map { [ChainPart(name: $0)] } ?? []), at: dot))
+        .like(ScannedValue(chain: [.value(whole), name == nil ? .written : .pairing] + (name.map { [ChainPart(name: $0)] } ?? []), at: dot))
       }
       if before.is(":") { return one("value") }
       if before.is("[") || before.is(",") { return one(isKey(dot) ? "key" : nil) }
@@ -787,12 +765,12 @@ struct SwiftCodeScanner {
     }
     if let tuple = around(start), tuple.chain == nil, s.token(tuple.open).is("("), before.is("(") || before.is(",") || before.is(":") {
       guard let n = starts(tuple.open).firstIndex(where: { $0.start == start }), let whole = expected(at: tuple.open, depth: depth + 1) else { return nil }
-      return .like(ScannedValue(chain: [ChainPart(name: "", value: whole), ChainPart(name: String(n))], at: dot))
+      return .like(ScannedValue(chain: [.value(whole), ChainPart(name: String(n))], at: dot))
     }
     if before.is("(") || before.is(",") || before.is(":") { return given(before: start, inside: true).map { .argument($0) } }
     if before.is("+"), before.spaced, added.at == start - 1 {
       // Of a list, whose sum is one like it: `.now() + .seconds(1)` adds something else.
-      return .like(ScannedValue(chain: [ChainPart(name: "", value: .sum(ScannedValue(chain: added.chain, at: dot), ScannedValue(chain: [.unknown], at: dot)))], at: dot))
+      return .like(.value(.sum(ScannedValue(chain: added.chain, at: dot), ScannedValue(chain: [.unknown], at: dot)), at: dot))
     }
     if depth > 0, before.is("=") || before.is("??") {
       return before.is("=") && assigned.at == start - 1 ? assigned.chain.map { .like(ScannedValue(chain: $0, at: dot)) } : nil
@@ -803,8 +781,8 @@ struct SwiftCodeScanner {
     let function = s.scopes.last { $0.result != nil }
     switch function?.result {
     case .symbol: return .returned
-    case .written(let type): return .like(ScannedValue(chain: [.typed(type)], at: dot))
-    case .nobody: return function?.expects.map { .like(ScannedValue(chain: [ChainPart(name: "", value: $0)], at: dot)) }
+    case .written(let type): return .like(.typed(type, at: dot))
+    case .nobody: return function?.expects.map { .like(.value($0, at: dot)) }
     default: return nil
     }
   }
@@ -841,7 +819,7 @@ struct SwiftCodeScanner {
     var p = mark - 1, level = 0
     while p >= 0, p > mark - 60 {
       let t = s.token(p)
-      if t.is(")") || t.is("]") || t.is("}") { level += 1 } else if t.is("(") || t.is("[") || t.is("{") { level -= 1 }
+      if t.isClose { level += 1 } else if t.isOpen { level -= 1 }
       if level < 0 || startsStatement(p) { return nil }
       if level == 0, t.is("?"), t.spaced {
         guard let (chain, end) = expression(p + 1), end == mark else { return nil }
@@ -855,8 +833,8 @@ struct SwiftCodeScanner {
   /// Whether the line that starts at `p` goes on with nothing from the one before.
   private func startsStatement(_ p: Int) -> Bool {
     let t = s.token(p), before = s.token(p - 1)
-    guard t.startsLine, !(t.kind == .mark && Self.continues.contains(t.text)) else { return false }
-    return before.kind == .mark ? !Self.binary.contains(before.text) && !Self.statementOpeners.contains(before.text) : !before.isWord("return")
+    guard t.startsLine, !isContinued(p) else { return false }
+    return before.kind == .mark ? !Self.statementOpeners.contains(before.text) : !before.isWord("return")
   }
 
   /// Whether what starts at `dot` in a list written out is followed by `:`.
@@ -866,8 +844,6 @@ struct SwiftCodeScanner {
     return s.token(p).is(":")
   }
 
-  private func after(_ p: Int) -> CodeToken { s.token(p + 1) }
-
   /// The first unbracketed brace opens the body because condition closures require brackets.
   private func bodyOpen(_ start: Int) -> Int? {
     var p = start
@@ -876,7 +852,7 @@ struct SwiftCodeScanner {
       if t.is("{") { return p }
       if t.is("(") || t.is("[") {
         p = s.closing(p)
-      } else if t.is("}") || t.is(")") || t.is("]") || t.is(";") || (p > start && (t.isWord("if") || t.isWord("while") || t.isWord("guard"))) {
+      } else if t.isClose || t.is(";") || (p > start && (t.isWord("if") || t.isWord("while") || t.isWord("guard"))) {
         return nil
       } else {
         p += 1
@@ -895,7 +871,7 @@ struct SwiftCodeScanner {
       guard out.count < 8, next.kind != .end else { return nil }
       if s.token(p).isWord("throw") {
         guard let one = value(p + 1) else { return nil }
-        out.append(ScannedValue(chain: [ChainPart(name: "", value: .of(one))], at: p))
+        out.append(.value(.of(one), at: p))
         continue
       }
       guard let (chain, end) = expression(p + 1), chain[0].value == nil || chain[0].call else { return nil }
@@ -907,7 +883,7 @@ struct SwiftCodeScanner {
       guard !(p + 1..<|end).contains(where: { s.token($0).is("{") }), calls == chain.filter(\.call).count else { return nil }
       out.append(ScannedValue(chain: chain, at: p + 1))
     }
-    return out.isEmpty ? nil : ScannedValue(chain: [ChainPart(name: "", value: .thrown(out))], at: body.lowerBound)
+    return out.isEmpty ? nil : .value(.thrown(out), at: body.lowerBound)
   }
 
   // MARK: Patterns
@@ -927,11 +903,11 @@ struct SwiftCodeScanner {
     let choice = s.token(start).isWord("case")
     var from = p + 1
     while from < body, !s.token(from).isWord("where") { from = s.token(from).is("(") || s.token(from).is("[") ? s.closing(from) : from + 1 }
-    var list = value(p + 1).map { ScannedValue(chain: ScanState.extend($0.chain, .each), at: $0.at) }
+    var list = value(p + 1)?.extended(.each)
     if !choice, s.token(start + 1).is(":"), let type = typeName((start + 2)..<|p) {
       // `for change: (Foo) -> Void in [{ $0.name = "a" }]`
       types((start + 2)..<|p, role: .uses, from: s.owner)
-      list = ScannedValue(chain: [.typed(type)], at: start)
+      list = .typed(type, at: start)
       against = [.typed(.list(type))]
       assigned = (p, against)
     }
@@ -1007,7 +983,6 @@ struct SwiftCodeScanner {
   ) {
     guard depth < 8, var p = range.first else { return }
     var binding = binding
-    func part(_ name: String) -> ScannedValue? { value.map { ScannedValue(chain: ScanState.extend($0.chain, ChainPart(name: name)), at: $0.at) } }
     if s.token(p).isWord("let") || s.token(p).isWord("var") {
       binding = true
       p += 1
@@ -1021,22 +996,20 @@ struct SwiftCodeScanner {
       if first == p, !s.token(open).is("(") {
         guard binding, !isKeyword(p), seen.insert(s.token(p).text).inserted else { return }
         if s.token(open).isWord("as"), let type = typeName((open + 1)..<|range.upperBound) {
-          inner = ScannedValue(chain: [.typed(type)], at: p)
+          inner = .typed(type, at: p)
         }
         s.local(s.token(p).text, visible, inner)
         return
       }
-      inner = part("." + s.token(p).text)
+      inner = value?.extended("." + s.token(p).text)
     }
     guard s.token(open).is("("), open < range.upperBound else { return }
     var from = open + 1, n = 0
     let end = min(s.closing(open) - 1, range.upperBound)
     while from < end {
-      var to = from
-      while to < end, !s.token(to).is(",") { to = s.closing(to) }
+      let to = s.nextComma(from, end)
       if s.token(from).kind == .word, s.token(from + 1).is(":") { from += 2 }
-      let one = inner.map { ScannedValue(chain: ScanState.extend($0.chain, ChainPart(name: String(n))), at: $0.at) }
-      bind(from..<|min(to, end), one, visible: visible, binding: binding, seen: &seen, depth: depth + 1)
+      bind(from..<|min(to, end), inner?.extended(String(n)), visible: visible, binding: binding, seen: &seen, depth: depth + 1)
       from = to + 1
       n += 1
     }
@@ -1068,9 +1041,7 @@ struct SwiftCodeScanner {
       } else if t.isWord("let") || t.isWord("var"), p > start, !Self.letBefore.contains(s.token(p - 1).text) {
         return p  // Half-written: another declaration.
       }
-      if t.startsLine, p > start, !(t.kind == .mark && Self.continues.contains(t.text)),
-        !(s.token(p - 1).kind == .mark && Self.binary.contains(s.token(p - 1).text)), !t.isWord("else")
-      { return p }
+      if t.startsLine, p > start, !isContinued(p), !t.isWord("else") { return p }
       p += 1
     }
     return p
@@ -1098,8 +1069,7 @@ struct SwiftCodeScanner {
       let label = s.token(p).kind == .word && s.token(p + 1).is(":") && !s.token(p + 1).spaced ? s.token(p).text : "_"
       if !out.isEmpty { rest.append((label, label == "_" ? p : p + 2)) }
       out.append(label)
-      while p < end, !s.token(p).is(",") { p = s.closing(p) }
-      p += 1
+      p = s.nextComma(p, end) + 1
     }
     p = s.closing(open)
     if s.token(open).is("("), s.token(p).is("{"), !s.token(p).startsLine, s.bodies.last != p { out += trailing(after: p) }
@@ -1233,7 +1203,7 @@ struct SwiftCodeScanner {
     if !nested { s.file.symbols[symbol].signature = s.text(start..<|i) }
     if nested {
       // Visible in the whole block, before it is declared too.
-      let added = s.local(name, (s.opened + 1)..<|s.blockEnd, result.map { ScannedValue(chain: [.typed($0)], at: start) }, isOptional: isOptional)
+      let added = s.local(name, (s.opened + 1)..<|s.blockEnd, result.map { .typed($0, at: start) }, isOptional: isOptional)
       if case .local(let owner, let name, let index) = added {
         s.file.symbols[owner].locals[name]?[index].parameters = given
         s.file.symbols[owner].locals[name]?[index].generics = generics
@@ -1241,7 +1211,7 @@ struct SwiftCodeScanner {
       }
     }
     if s.token(i).is("{") {
-      for one in given { s.local(one.name, i..<|s.closing(i), one.type.map { ScannedValue(chain: [.typed($0)], at: start) }, of: symbol, isOptional: one.isOptional) }
+      for one in given { s.local(one.name, i..<|s.closing(i), one.type.map { .typed($0, at: start) }, of: symbol, isOptional: one.isOptional) }
     }
     body(of: symbol, at: i, result: nested ? result.map { .written($0) } ?? .nobody : .symbol(symbol))
   }
@@ -1259,13 +1229,11 @@ struct SwiftCodeScanner {
     while p < range.upperBound {
       let first = p
       var equals = p
-      while equals < range.upperBound, !s.token(equals).is("="), !s.token(equals).is(",") {
-        equals = s.token(equals).is("(") || s.token(equals).is("[") || s.token(equals).is("{") ? s.closing(equals) : max(equals + 1, s.closingAngle(equals))
-      }
+      while equals < range.upperBound, !s.token(equals).is("="), !s.token(equals).is(",") { equals = s.stepType(equals) }
       types(p..<|min(equals, range.upperBound), role: .takes, from: symbol)
       p = equals + 1
       guard s.token(equals).is("="), equals < range.upperBound else { continue }
-      while p < range.upperBound, !s.token(p).is(",") { p = s.closing(p) }
+      p = s.nextComma(p, range.upperBound)
       // `= \.name`: of what the parameter takes.
       let colon = (first..<|equals).first { s.token($0).is(":") }
       against = colon.flatMap { typeName(($0 + 1)..<|equals) }.map { [.typed($0)] }
@@ -1274,17 +1242,6 @@ struct SwiftCodeScanner {
       against = nil
       p += 1
     }
-  }
-
-  /// Reads an expression out of turn, as part of a declaration.
-  private mutating func read(_ range: Range<Int>, as symbol: Int) {
-    guard !range.isEmpty, reading < 3 else { return }
-    let kept = (i, s.chain, s.scopes, s.chains, s.bodies, s.initializing, lastOpen)
-    reading += 1
-    (i, s.chain, s.scopes, s.chains, s.initializing) = (range.lowerBound, nil, [.init(symbol: symbol, declares: false)], [], nil)
-    while i < range.upperBound { next() }
-    reading -= 1
-    (i, s.chain, s.scopes, s.chains, s.bodies, s.initializing, lastOpen) = kept
   }
 
   private mutating func body(of symbol: Int, at start: Int, result: ScanState.Result) {
@@ -1340,7 +1297,7 @@ struct SwiftCodeScanner {
       if s.token(i).isWord("as") { type = typeName((i + 1)..<|typeEnd(i + 1)) } else { origin = thrown[start - 1] }
     }
     guard member else {
-      let known = type.map { ScannedValue(chain: [.typed($0)], at: start) } ?? origin
+      let known = type.map { .typed($0, at: start) } ?? origin
       if s.token(i).is("=") {
         against = type.map { [.typed($0)] }
         s.local(name, initializerEnd(i + 1)..<|conditionEnd(start), known, isOptional: isOptional)
@@ -1405,7 +1362,7 @@ struct SwiftCodeScanner {
       var known: ScannedValue?
       if s.token(p).is(":") {
         let end = typeEnd(p + 1)
-        known = typeName((p + 1)..<|end).map { ScannedValue(chain: [.typed($0)], at: p) }
+        known = typeName((p + 1)..<|end).map { .typed($0, at: p) }
         p = end
       }
       if s.token(p).is("=") {
@@ -1449,7 +1406,7 @@ struct SwiftCodeScanner {
       while p < end, !s.token(p).is(",") {
         if s.token(p).is(":"), colon == nil { colon = p }
         if s.token(p).is("="), equals == nil { equals = p }
-        p = s.token(p).is("(") || s.token(p).is("[") || s.token(p).is("{") ? s.closing(p) : max(p + 1, s.closingAngle(p))
+        p = s.stepType(p)
       }
       let to = min(equals ?? p, p)
       if let colon {
@@ -1521,9 +1478,7 @@ struct SwiftCodeScanner {
     return nil
   }
 
-  private func typeName(_ range: Range<Int>) -> TypeName? { type(range.lowerBound, range.upperBound).type }
-
-  private func type(_ start: Int, _ limit: Int, depth: Int = 0) -> (type: TypeName?, end: Int) {
+  func type(_ start: Int, _ limit: Int, depth: Int = 0) -> (type: TypeName?, end: Int) {
     guard depth < 8 else { return (nil, limit) }
     var p = start, isAutomatic = false
     while p < limit, s.token(p).is("@") || Self.typeModifiers.contains(s.token(p).text) {
@@ -1628,17 +1583,17 @@ struct SwiftCodeScanner {
       let type = s.token(p + 1).is("?") || s.token(p + 1).is("!") ? p + 2 : p + 1
       let found = self.type(type, min(typeEnd(type), end ?? .max))
       if let end, found.end < end { return nil }
-      return found.type.map { ScannedValue(chain: [.typed($0)], at: start) }
+      return found.type.map { .typed($0, at: start) }
     }
     if t.is("?"), t.spaced { return either(p, depth: depth, upTo: end) }
     if t.kind == .mark, Self.conditions.contains(t.text) { return chosen(after: p + 1, depth: depth, upTo: end) }
     if t.is("+"), t.spaced, let other = value(p + 1, depth: depth + 1, upTo: end) {
-      return ScannedValue(chain: [ChainPart(name: "", value: .sum(ScannedValue(chain: chain, at: start), other))], at: start)
+      return .value(.sum(ScannedValue(chain: chain, at: start), other), at: start)
     }
     if t.is("??") {
       let one = ScannedValue(chain: chain, at: start)
       guard let other = value(p + 1, depth: depth + 1, upTo: end) else { return one }
-      return ScannedValue(chain: [ChainPart(name: "", value: .either(one, other))], at: start)
+      return .value(.either(one, other), at: start)
     }
     if p == end { return ScannedValue(chain: chain, at: start) }
     guard end == nil else { return nil }
@@ -1677,7 +1632,7 @@ struct SwiftCodeScanner {
     return nil
   }
 
-  private func head(_ p: Int, depth: Int = 0) -> (part: ChainPart, end: Int)? {
+  func head(_ p: Int, depth: Int = 0) -> (part: ChainPart, end: Int)? {
     guard depth < 9 else { return nil }
     let t = s.token(p)
     if t.kind == .string { return (Self.text, p + 1 + Int(t.inside)) }
@@ -1694,15 +1649,15 @@ struct SwiftCodeScanner {
         return type(p, end).type.map { (.typed($0), end) }
       }
       if end > p + 2, let (key, colon) = expression(p + 1, depth: depth + 1), s.token(colon).is(":"), let one = value(colon + 1, depth: depth + 1) {
-        return (ChainPart(name: "", value: .pairs(ScannedValue(chain: key, at: p + 1), one)), end)
+        return (.value(.pairs(ScannedValue(chain: key, at: p + 1), one)), end)
       }
       // `[]` is a list of nobody knows what.
       guard let one = end == p + 2 ? ScannedValue(chain: [.unknown], at: p) : value(p + 1, depth: depth + 1) else { return nil }
-      return (ChainPart(name: "", value: .items(one)), end)
+      return (.value(.items(one)), end)
     }
     guard t.is("(") else { return nil }
     if ((p + 2)..<|min(end - 1, p + 20)).contains(where: { s.token($0).is("..<") || s.token($0).is("...") }) {
-      return (ChainPart(name: "", value: .items(ScannedValue(chain: [.typed(.named("Int", outer: nil))], at: p))), end)
+      return (.value(.items(.typed(.named("Int", outer: nil), at: p))), end)
     }
     var parts: [(name: String, value: ScannedValue)] = []
     var from = p + 1
@@ -1710,11 +1665,10 @@ struct SwiftCodeScanner {
       let label = s.token(from).kind == .word && s.token(from + 1).is(":")
       let one = value(label ? from + 2 : from, depth: depth + 1)
       parts.append((label ? s.token(from).text : "", one ?? ScannedValue(chain: [.unknown], at: from)))
-      while from < end - 1, !s.token(from).is(",") { from = s.closing(from) }
-      from += 1
+      from = s.nextComma(from, end - 1) + 1
     }
     guard let one = parts.first else { return nil }
-    return (ChainPart(name: "", value: parts.count == 1 ? .of(one.value) : .object(parts)), end)
+    return (.value(parts.count == 1 ? .of(one.value) : .object(parts)), end)
   }
 
   private func expression(_ start: Int, depth: Int = 0) -> (chain: [ChainPart], end: Int)? {
@@ -1729,7 +1683,7 @@ struct SwiftCodeScanner {
         if parts.count == 1, parts[0].name == "Array" || parts[0].name == "Set" {
           // A list whatever it is made of: `Array(text.utf8)`.
           let from = value(argumentStart(p), depth: depth + 1)
-          parts = [ChainPart(name: "", value: .items(ScannedValue(chain: from.map { ScanState.extend($0.chain, .each) } ?? [.unknown], at: from?.at ?? p)))]
+          parts = [.value(.items(from?.extended(.each) ?? ScannedValue(chain: [.unknown], at: p)))]
         } else {
           parts = ScanState.called(parts, argument(of: parts, at: p, depth: depth), labels: arguments(p))
         }
@@ -1747,7 +1701,7 @@ struct SwiftCodeScanner {
           if case .named = held {} else { parts = [.typed(held)] }
         }
         p = end
-      } else if t.is(".") || t.is("?."), s.token(p + 1).kind == .word || s.token(p + 1).kind == .number {
+      } else if t.isDot, s.token(p + 1).kind == .word || s.token(p + 1).kind == .number {
         if !s.token(p + 1).isWord("self") { parts.append(ChainPart(name: s.token(p + 1).text, isDirect: isDirect(s.token(p + 1).text, p), at: Int32(truncatingIfNeeded: p + 1))) }
         p += 2
       } else if t.is("{"), !t.startsLine, s.bodies.last != p, !parts[parts.count - 1].name.isEmpty {

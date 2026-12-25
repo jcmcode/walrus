@@ -75,6 +75,11 @@ struct ScannedParameter: Sendable {
 struct ScannedValue: Sendable {
   var chain: [ChainPart]
   var at: Int
+
+  static func typed(_ type: TypeName, at: Int) -> ScannedValue { ScannedValue(chain: [.typed(type)], at: at) }
+  static func value(_ value: ChainValue, at: Int) -> ScannedValue { ScannedValue(chain: [.value(value)], at: at) }
+  func extended(_ part: ChainPart) -> ScannedValue { ScannedValue(chain: ScanState.extend(chain, part), at: at) }
+  func extended(_ name: String) -> ScannedValue { extended(ChainPart(name: name)) }
 }
 
 struct ScannedLocal: Sendable {
@@ -140,6 +145,7 @@ struct ChainPart: Sendable {
   static let written = ChainPart(name: "[list]")
   static let pairing = ChainPart(name: "[map]")
   static func typed(_ type: TypeName) -> ChainPart { ChainPart(name: "", value: .type(type)) }
+  static func value(_ value: ChainValue) -> ChainPart { ChainPart(name: "", value: value) }
 }
 
 /// What is known of a step besides its name.
@@ -305,6 +311,9 @@ struct ScanState {
   let tokens: [CodeToken]
   /// Cache indices past matching brackets to avoid quadratic scans of deeply nested input.
   private let closings: [Int32]
+  var i = 0
+  /// Where the last call's `(` is, for a closure that follows it.
+  var lastOpen = -1
   var file: ScannedFile
   var scopes: [Scope]
   /// Saved at `(` and `[`, restored at the matching close.
@@ -313,8 +322,15 @@ struct ScanState {
   /// Where the bodies of the `if`s, `for`s and `switch`es being read open, the innermost last.
   var bodies: [Int] = []
   private var locals = 0
+  /// How deep in defaults inside defaults it is.
+  var reading = 0
   /// A value whose initializer is being read, and how many brackets were open at its start.
   var initializing: (symbol: Int, scopes: Int, chains: Int)?
+
+  init(text: String, name: String, dialect: CodeLexer.Dialect, jsx: Bool = false) {
+    let lines = text.utf8.reduce(1) { $1 == 10 ? $0 + 1 : $0 }
+    self.init(CodeLexer.tokens(text, dialect: dialect, jsx: jsx), name: name, lines: lines)
+  }
 
   init(_ tokens: [CodeToken], name: String, lines: Int) {
     self.tokens = tokens
@@ -350,6 +366,27 @@ struct ScanState {
 
   /// The index after the bracket matching the one at `i`.
   func closing(_ i: Int) -> Int { i >= 0 && i < closings.count ? Int(closings[i]) : max(i, tokens.count) }
+
+  mutating func end(_ scope: Scope, line: Int) {
+    file.symbols[scope.symbol].endLine = max(file.symbols[scope.symbol].endLine, line)
+  }
+
+  func nextComma(_ start: Int, _ end: Int) -> Int {
+    var p = start
+    while p < end, !token(p).is(",") { p = closing(p) }
+    return p
+  }
+
+  func stepType(_ p: Int) -> Int {
+    token(p).isOpen ? closing(p) : max(p + 1, closingAngle(p))
+  }
+
+  func firstReturn(from start: Int, to end: Int) -> Int? {
+    var p = start
+    let limit = min(end, start + 600)
+    while p < limit, !token(p).isWord("return") { p = closing(p) }
+    return p < limit ? p + 1 : nil
+  }
 
   /// Cap chains to avoid copying every prefix of a long builder.
   static func extend(_ chain: [ChainPart], _ part: ChainPart) -> [ChainPart] {
@@ -485,6 +522,52 @@ struct ScanState {
     }
     return out
   }
+}
+
+/// Shared loop, nested expression scan, and bracket-group recovery for both language scanners.
+protocol CodeScanner {
+  var s: ScanState { get set }
+  mutating func next()
+  func head(_ p: Int, depth: Int) -> (part: ChainPart, end: Int)?
+  func type(_ start: Int, _ limit: Int, depth: Int) -> (type: TypeName?, end: Int)
+}
+
+extension CodeScanner {
+  var i: Int {
+    get { s.i }
+    set { s.i = newValue }
+  }
+
+  mutating func run() {
+    while s.i < s.tokens.count { next() }
+    while let scope = s.scopes.popLast(), !s.scopes.isEmpty { s.end(scope, line: s.file.lines) }
+    s.finish()
+  }
+
+  /// Reads an expression out of turn, as part of a declaration.
+  mutating func read(_ range: Range<Int>, as symbol: Int) {
+    guard !range.isEmpty, s.reading < 3 else { return }
+    let kept = (s.i, s.chain, s.scopes, s.chains, s.bodies, s.initializing, s.lastOpen)
+    s.reading += 1
+    (s.i, s.chain, s.scopes, s.chains, s.initializing) = (range.lowerBound, nil, [.init(symbol: symbol, declares: false)], [], nil)
+    while s.i < range.upperBound { next() }
+    s.reading -= 1
+    (s.i, s.chain, s.scopes, s.chains, s.bodies, s.initializing, s.lastOpen) = kept
+  }
+
+  mutating func closeChain(
+    recordOpen: Bool = false, _ onChain: (Self, [ChainPart], Int, [String]?) -> [ChainPart]
+  ) {
+    let group = s.chains.popLast()
+    if recordOpen { s.lastOpen = group?.open ?? -1 }
+    if let group, let chain = group.chain {
+      s.chain = onChain(self, chain, group.open, group.labels)
+    } else {
+      s.chain = group.flatMap { head($0.open, depth: 0) }.map { [$0.part] } ?? [.unknown]
+    }
+  }
+
+  func typeName(_ range: Range<Int>) -> TypeName? { type(range.lowerBound, range.upperBound, depth: 0).type }
 }
 
 /// One slot per concurrent work item, each written once by its worker.
