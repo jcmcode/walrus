@@ -62,7 +62,7 @@ struct DocTopic: Identifiable {
       DocEntry("Switch projects", "Use the project switcher at the top of the sidebar, ⌃1 to ⌃9, or ⇧⌘] and ⇧⌘[. Agents in other projects keep running."),
       DocEntry("See all your threads", "**Project** shows one project’s chats. **Threads** lists open threads from every project, newest first. Press ⇧⌘K to switch between them."),
       DocEntry("Organize threads", "In **Project**, right-click a thread to **Pin** it or **Move to Group**. Drag a group’s header to move the group."),
-      DocEntry("Archive or delete?", "Right-click a thread. Archiving hides it and keeps the transcript, so you can restore it from **Archived**. Deleting removes the transcript for good. Either can also remove its worktree."),
+      DocEntry("Archive or delete?", "Right-click a thread. Archiving hides it and keeps the transcript, so you can restore it from **Archived**. It also stops the chat’s agent, except one in **Terminal UI** whose conversation Walrus couldn’t reopen. Deleting removes the transcript for good. Either can also remove its worktree."),
       DocEntry("Find an old thread", "Press ⇧⌘F to filter the sidebar. It searches archived threads too."),
     ]),
     DocTopic("Worktrees", symbol: "arrow.triangle.branch", entries: [

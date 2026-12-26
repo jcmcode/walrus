@@ -1637,6 +1637,7 @@ final class AppModel {
   }
 
   /// Unarchives without opening: a subagent is shown over its chat, not in a pane.
+    for member in subtree { OpenInTerminal.stopForArchive(member, model: self) }
   func restoreThread(_ thread: ThreadInfo) {
     for member in ThreadInfo.subtree(rootedAt: thread.id, in: threads) { browsers.reinstate(thread: member.id) }
     if let s = sessions[thread.id] {
