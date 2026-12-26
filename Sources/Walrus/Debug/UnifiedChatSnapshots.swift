@@ -67,6 +67,11 @@ enum UnifiedChatSnapshots: SnapshotArea {
     pr.shot("unified-new-chat", CGSize(width: 1100, height: 720), settle: 0.3) {
       NewChatView(project: project, previewOffers: offers, previewIsRepository: true)
     }
+    pr.shot("unified-new-chat-base-picker", CGSize(width: 1100, height: 520), settle: 0.3) {
+      NewChatView(
+        project: project, previewOffers: offers, previewIsRepository: true,
+        previewBaseBranches: ["main", "develop", "origin/main"], previewCurrentBranch: "main")
+    }
     pr.shot("unified-new-chat-draft", CGSize(width: 760, height: 560), settle: 0.3) {
       NewChatView(
         project: project, previewOffers: offers,

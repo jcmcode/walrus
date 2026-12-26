@@ -268,8 +268,10 @@ struct GitHubView: View {
             listFocused = true
           }
           .padding(.top, 56)
-        } else if kindItems.count >= GitHubFeedFetcher.defaultLimit {
-          Text("Showing the \(GitHubFeedFetcher.defaultLimit) most recently updated items")
+        } else if query.trimmingCharacters(in: .whitespaces).isEmpty,
+          kindItems.count >= GitHubFeedFetcher.defaultLimit
+        {
+          Text("Only the \(GitHubFeedFetcher.defaultLimit) newest are loaded")
             .font(Theme.ui(11))
             .foregroundStyle(Theme.textMuted)
             .padding(.bottom, 12)

@@ -179,7 +179,7 @@ struct NewThreadSheet: View {
                   Text("From")
                     .font(Theme.ui(11.5))
                     .foregroundStyle(Theme.textMuted)
-                  Picker("Base branch", selection: $startBranch) {
+                  Picker("Start from", selection: $startBranch) {
                     Text(currentHeadBranch.map { "Current HEAD (\($0))" } ?? "Current HEAD").tag(String?.none)
                     Divider()
                     ForEach(baseBranchOptions, id: \.self) { b in
@@ -563,14 +563,19 @@ struct NewThreadSheet: View {
         guard !b.isEmpty else { return (b, .failure(GitError("Enter a branch name."))) }
         return (b, Git.addWorktreeRecordingStart(repo: p.path, branch: b, root: root, startRef: chosenStart))
       }.value
-      working = false
       switch result {
       case .success(let made):
-        m.startThread(
-          in: p, agent: ag, cwd: made.path, branch: b, isWorktree: true, firstMessage: msg, terminalUI: tui, launch: opts,
-          worktreeBaseSHA: made.start, freshWorktree: made.freshToken)
+        let withheld = await m.shouldWithholdDerivedSetup(branch: b, source: p.path, startCommit: made.start)
+        let current = m.projects.first { $0.id == p.id } ?? p
+        let skipped = withheld ? m.claimWithheldWorktree(made.freshToken, at: made.path, in: current) : false
+        let thread = m.startThread(
+          in: current, agent: ag, cwd: made.path, branch: b, isWorktree: true, firstMessage: msg, terminalUI: tui,
+          launch: opts, worktreeBaseSHA: made.start, freshWorktree: withheld ? nil : made.freshToken)
+        if withheld { m.withholdWorktreeSetup(from: thread, skipped: skipped, why: .derived) }
+        working = false
         dismiss()
       case .failure(let e):
+        working = false
         error = e.message
       }
     }

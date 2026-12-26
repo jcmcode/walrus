@@ -41,6 +41,21 @@ extension GitGraphSnapshots {
     let login = chat("Fix the login redirect", project), docs = chat("Write the setup guide", project)
 
     shot("merge", height: 640, .init(plan: mergePlan(), surroundings: .init(chats: [login, docs], unsaved: ["Login.swift"])))
+    if theme == "dark" {
+      let wtChat = ThreadInfo(
+        projectID: project.id, agent: "claude", title: "Fix the login redirect",
+        cwd: project.path + ".worktrees/fix-login", branch: "fix-login", isWorktree: true)
+      let archiveReq = GitOperationRequest(
+        project: project.id, cwd: wtChat.cwd, operation: mergePlan().operation, sourceThreadID: wtChat.id)
+      s.model.windowWidth = 880
+      s.shot("git-op-merge-archive-\(theme)", CGSize(width: 880, height: 660), settle: 0.3) {
+        GitOperationSheet(
+          request: archiveReq,
+          preview: .init(
+            plan: mergePlan(),
+            surroundings: .init(chats: [wtChat], archivableThread: wtChat, archiveEffect: .own)))
+      }
+    }
     shot("rebase", height: 700, .init(plan: rebasePlan(), surroundings: .init(chats: [login])))
     shot("choice", height: 560, .init(plan: fastForwardPlan(false)))
     shot("choice-label", height: 560, .init(plan: fastForwardPlan(true)))

@@ -61,17 +61,22 @@ extension AppModel {
       project: project, cwd: cwd, operation: operation, sourceThreadID: sourceThreadID)
   }
 
-  /// Returns the thread eligible for opt-in archive after a successful merge, or nil if busy,
-  /// archived, not a user worktree chat, or no longer on the merged branch.
+  /// Returns the thread eligible for opt-in archive after a successful merge, or nil if any member
+  /// of its subtree (including Walrus subagents) is busy, removing its worktree, or no longer on
+  /// the merged branch.
   func archivableMergeThread(_ request: GitOperationRequest, plan: GitOperationPlan) -> ThreadInfo? {
     guard case .merge(let source, _, _) = plan.operation,
       let id = request.sourceThreadID,
       let thread = threadInfo(for: id),
       thread.isWorktree, !thread.archived, !thread.isSubagent, !thread.isHidden,
-      thread.branch == source.name,
-      !worktreeWork.contains(id),
-      existingSession(id)?.hasWorkForUpdate != true
+      thread.branch == source.name
     else { return nil }
+    let subtree = ThreadInfo.subtree(rootedAt: id, in: threads)
+    for member in subtree {
+      if worktreeWork.contains(member.id) || existingSession(member.id)?.hasWorkForUpdate == true {
+        return nil
+      }
+    }
     return thread
   }
 
@@ -237,14 +242,7 @@ extension AppModel {
     let agent = preferredAgent(for: project)
     var withheld = false
     if case .newWorktree(let branch, let start) = operation {
-      withheld = withholdsSetup(branch: branch, source: cwd)
-      let forks = threads.filter(isWorktreeSetupWithheld).compactMap(\.branch)
-      if !withheld, !forks.isEmpty {
-        let commit = start ?? GitBranchName(branch).fullRef
-        withheld = await Task.detached(priority: .userInitiated) {
-          Set(forks).contains { Git.sharesUnlandedWork(cwd, commit: commit, with: $0) }
-        }.value
-      }
+      withheld = await shouldWithholdDerivedSetup(branch: branch, source: cwd, startCommit: start)
     }
 
     var changed = plan.checkout
@@ -354,14 +352,6 @@ extension AppModel {
   }
 
   // MARK: - Worktrees
-
-  /// Someone else's code gets no setup in a folder made from it either.
-  private func withholdsSetup(branch: String, source: String) -> Bool {
-    shouldWithholdSetup(from: source, currentBranch: nil, targetBranch: branch) || threads.contains {
-      isWorktreeSetupWithheld($0)
-        && ($0.branch == branch || Git.path($0.cwd, isInside: source) || Git.path(source, isInside: $0.cwd))
-    }
-  }
 
   /// As `requestWorktree` makes it. Returns a warning when the folder couldn't be set up.
   private func adoptWorktree(

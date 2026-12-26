@@ -8,6 +8,8 @@ struct CreatePullRequestRequest: Identifiable {
   var threadTitle: String
   /// Thread whose agent may draft the title and description; nil uses the default agent.
   var threadID: UUID? = nil
+  /// Set by design snapshots to show the created page without calling `gh`.
+  var previewCreatedURL: String? = nil
   /// Sample prefills for design snapshots, which must not run git.
   var preview: PullRequestDefaults?
 }
@@ -108,7 +110,8 @@ struct CreatePullRequestSheet: View {
   /// `gh` is asked where the pull request goes. Create waits, so that shows before the press.
   @State private var resolving = false
   @State private var loadedDraft = false
-  @State private var hadSavedDraft = false
+  /// The branch the sheet loaded defaults for; drafts stay pinned to it even if `.changed` swaps branch.
+  @State private var loadedBranch: String?
   @State private var initialDraft = PullRequestDraft()
   /// Set after successful creation when GitHub returned a URL, so the user can open or copy it.
   @State private var createdURL: String?
@@ -137,8 +140,8 @@ struct CreatePullRequestSheet: View {
   }
 
   var body: some View {
-    if let createdURL {
-      createdView(createdURL)
+    if let url = createdURL ?? request.previewCreatedURL {
+      createdView(url)
     } else {
       formView
     }
@@ -248,9 +251,15 @@ struct CreatePullRequestSheet: View {
     .onChange(of: appModel.availableAgents.map(\.id)) { generator = resolveGenerator() }
     .onChange(of: appModel.config.defaultAgent) { generator = resolveGenerator() }
     .onChange(of: currentDraft) { _, now in
-      guard loadedDraft, request.preview == nil, let branch = defaults?.branch, !branch.isEmpty else { return }
-      if now != initialDraft || hadSavedDraft {
-        Self.draftStore.set(now, cwd: request.cwd, branch: branch)
+      guard loadedDraft, request.preview == nil, let branch = loadedBranch, !branch.isEmpty else { return }
+      // Persist only fields changed from defaults, and leave `base` empty unless edited so `gh`'s
+      // real default branch still wins on reopen.
+      if now == initialDraft {
+        Self.draftStore.set(nil, cwd: request.cwd, branch: branch)
+      } else {
+        var toSave = now
+        if toSave.base == initialDraft.base { toSave.base = "" }
+        Self.draftStore.set(toSave, cwd: request.cwd, branch: branch)
       }
     }
     .task { await load() }
@@ -303,7 +312,7 @@ struct CreatePullRequestSheet: View {
     } else if arrivedTitle != nil || arrivedBody != nil {
       HStack(spacing: 5) {
         Image(systemName: "sparkles").font(.system(size: 9.5)).foregroundStyle(Theme.accent)
-        Text("A draft arrived while you were typing.")
+        Text("A draft is ready.")
           .font(Theme.ui(10.5))
           .foregroundStyle(Theme.textMuted)
           .lineLimit(1)
@@ -339,25 +348,34 @@ struct CreatePullRequestSheet: View {
     guard !targetBase.isEmpty else { return }
     let beforeTitle = title
     let beforeBody = prBody
+    let defaultTitle = initialDraft.title
+    let defaultBody = initialDraft.body
+    let isFork = defaults?.headNeedsAPI == true
     drafting = true
     draftError = nil
     arrivedTitle = nil
     arrivedBody = nil
     Task {
       let res = await Task.detached(priority: .userInitiated) { () -> Result<(title: String, body: String), GitError> in
-        let diff = Git.diffForPullRequest(cwd, base: targetBase)
+        let diff = Git.diffForPullRequest(cwd, base: targetBase, preferLocalBase: isFork)
         guard !diff.isEmpty else { return .failure(GitError("No committed changes against '\(targetBase)' to describe.")) }
         return CommitMessageAI.generatePullRequestDraft(agent: agent, cwd: cwd, diff: diff)
       }.value
       drafting = false
       switch res {
       case .success(let drafted):
-        // The CLI takes seconds. Anything typed meanwhile stays until the user chooses "Use It".
+        // Never overwrite text the user already wrote or typed while drafting; offer it inline instead.
+        let canReplaceTitle =
+          title == beforeTitle
+          && (beforeTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || beforeTitle == defaultTitle)
+        let canReplaceBody =
+          prBody == beforeBody
+          && (beforeBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || beforeBody == defaultBody)
         if !drafted.title.isEmpty {
-          if title == beforeTitle { title = drafted.title } else { arrivedTitle = drafted.title }
+          if canReplaceTitle { title = drafted.title } else { arrivedTitle = drafted.title }
         }
         if !drafted.body.isEmpty {
-          if prBody == beforeBody { prBody = drafted.body } else { arrivedBody = drafted.body }
+          if canReplaceBody { prBody = drafted.body } else { arrivedBody = drafted.body }
         }
       case .failure(let e):
         draftError = e.message
@@ -378,9 +396,9 @@ struct CreatePullRequestSheet: View {
       }.value
     }
     let saved = request.preview == nil ? d.branch.flatMap { Self.draftStore.draft(cwd: cwd, branch: $0) } : nil
+    loadedBranch = d.branch
     initialDraft = PullRequestDraft(title: d.title, body: d.body, base: d.base, draft: false)
     if let saved {
-      hadSavedDraft = true
       if title.isEmpty { title = saved.title }
       if prBody.isEmpty { prBody = saved.body }
       if base.isEmpty { base = saved.base.isEmpty ? d.base : saved.base }
@@ -420,7 +438,7 @@ struct CreatePullRequestSheet: View {
       working = false
       switch result {
       case .created(let url):
-        if request.preview == nil, let branch = confirmed.branch {
+        if request.preview == nil, let branch = loadedBranch ?? confirmed.branch {
           Self.draftStore.set(nil, cwd: request.cwd, branch: branch)
         }
         if url.isEmpty {

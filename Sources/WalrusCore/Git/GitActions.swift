@@ -1513,14 +1513,20 @@ extension Git {
     return text
   }
   /// Commit list and diff between `base` and HEAD, capped at `maxBytes`, for drafting a PR.
-  public static func diffForPullRequest(_ cwd: String, base: String, maxBytes: Int = 60_000) -> String {
+  /// Pass `preferLocalBase: true` for fork pull requests where `origin` is the user's fork, so a
+  /// stale `origin/<base>` doesn't pull unrelated upstream commits into the prompt.
+  public static func diffForPullRequest(
+    _ cwd: String, base: String, preferLocalBase: Bool = false, maxBytes: Int = 60_000
+  ) -> String {
     guard maxBytes > 0, let root = topLevel(cwd) else { return "" }
     let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else { return "" }
     let remoteBase = "refs/remotes/origin/\(trimmed)"
     let localBase = "refs/heads/\(trimmed)"
     let from: String
-    if g(root, ["rev-parse", "--verify", "--quiet", remoteBase]).ok {
+    if preferLocalBase && g(root, ["rev-parse", "--verify", "--quiet", localBase]).ok {
+      from = localBase
+    } else if !preferLocalBase && g(root, ["rev-parse", "--verify", "--quiet", remoteBase]).ok {
       from = remoteBase
     } else if g(root, ["rev-parse", "--verify", "--quiet", localBase]).ok {
       from = localBase

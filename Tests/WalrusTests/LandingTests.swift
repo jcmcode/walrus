@@ -1077,13 +1077,20 @@ func landingPullRequestTests(_ t: T) throws {
   t.eq(dsReloaded.draft(cwd: dir, branch: "other"), nil)
   dsReloaded.set(PullRequestDraft(), cwd: dir, branch: "feat/pr")
   t.eq(dsReloaded.draft(cwd: dir, branch: "feat/pr"), nil)
+  // Stale drafts for removed folders are pruned on load.
+  let staleDir = dir + "-gone"
+  dsReloaded.set(sample, cwd: staleDir, branch: "old")
+  dsReloaded.flush()
+  let dsPruned = PullRequestDraftStore(url: draftURL)
+  t.eq(dsPruned.draft(cwd: staleDir, branch: "old"), nil)
 
-  // Single-commit PR body prefill and PR diff helper.
+  // Single-commit PR body prefill and PR diff helper (including preferLocalBase for forks).
   let prRepo = makeRepo()
   defer { try? FileManager.default.removeItem(atPath: prRepo) }
   write(prRepo, "main.txt", "base\n")
   sh(prRepo, ["add", "."])
   sh(prRepo, ["commit", "-qm", "init"])
+  let origMain = rev(prRepo, ["rev-parse", "HEAD"])
   sh(prRepo, ["checkout", "-q", "-b", "single"])
   write(prRepo, "main.txt", "updated\n")
   sh(prRepo, ["commit", "-qam", "feat: update main\n\nExplain why this changed."])
@@ -1091,6 +1098,12 @@ func landingPullRequestTests(_ t: T) throws {
   t.eq(singleDefaults.body, "Explain why this changed.")
   let prDiff = Git.diffForPullRequest(prRepo, base: "main")
   t.expect(prDiff.contains("feat: update main") && prDiff.contains("+updated"), "PR diff includes commit log and patch")
+  // Simulate stale origin/main pointing to a different branch commit; preferLocalBase uses local main.
+  sh(prRepo, ["update-ref", "refs/remotes/origin/main", rev(prRepo, ["rev-parse", "HEAD"])])
+  let forkDiff = Git.diffForPullRequest(prRepo, base: "main", preferLocalBase: true)
+  t.expect(forkDiff.contains("feat: update main") && forkDiff.contains("+updated"), "fork PR diff compares with local base")
+  t.eq(Git.diffForPullRequest(prRepo, base: "main", preferLocalBase: false), "")
+  t.expect(!origMain.isEmpty)
   t.eq(Git.diffForPullRequest(prRepo, base: "--bad"), "")
 
   var p = PullRequestDefaults(

@@ -148,6 +148,26 @@ extension AppModel {
     }
   }
 
+  /// Synchronous check for whether a branch or source folder carries withheld fork setup.
+  func withholdsSetup(branch: String, source: String) -> Bool {
+    shouldWithholdSetup(from: source, currentBranch: nil, targetBranch: branch) || threads.contains {
+      isWorktreeSetupWithheld($0)
+        && ($0.branch == branch || Git.path($0.cwd, isInside: source) || Git.path(source, isInside: $0.cwd))
+    }
+  }
+
+  /// True when a new worktree cut from `startCommit` (or `branch` in `source`) carries unlanded
+  /// work from any thread whose setup was withheld (e.g. a fork's pull request).
+  func shouldWithholdDerivedSetup(branch: String, source: String, startCommit: String?) async -> Bool {
+    if withholdsSetup(branch: branch, source: source) { return true }
+    let forkBranches = Set(threads.filter(isWorktreeSetupWithheld).compactMap(\.branch))
+    guard !forkBranches.isEmpty else { return false }
+    let commit = startCommit ?? "refs/heads/\(branch)"
+    return await Task.detached(priority: .userInitiated) {
+      forkBranches.contains { Git.sharesUnlandedWork(source, commit: commit, with: $0) }
+    }.value
+  }
+
   /// Records that `thread` runs someone else's code, so no worktree derived from it (a subagent's,
   /// a handoff's) is set up either, here or in the session host.
   func withholdWorktreeSetup(from thread: ThreadInfo, skipped: Bool, why: WorktreeSetupWithheld) {

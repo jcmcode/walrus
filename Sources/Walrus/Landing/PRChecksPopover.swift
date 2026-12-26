@@ -73,6 +73,13 @@ struct PRChecksPopover: View {
         }
         .frame(height: min(CGFloat(checks.count) * Self.rowHeight + 8, 300))
       }
+      if checks != nil, let error {
+        Text("Couldn't refresh: \(error)")
+          .font(Theme.ui(10.5)).foregroundStyle(Theme.amber)
+          .lineLimit(2)
+          .padding(.horizontal, 12).padding(.bottom, 6)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
     } else if let error {
       HStack(alignment: .firstTextBaseline, spacing: 8) {
         Text(error).font(Theme.ui(12)).foregroundStyle(Theme.red)
@@ -154,10 +161,7 @@ struct PRChecksPopover: View {
       return
     }
     guard Snapshots.requested == nil else { return }
-    if force {
-      checks = nil
-      error = nil
-    }
+    if force { error = nil }
     loading = true
     defer { loading = false }
     let repo = repo
@@ -165,8 +169,12 @@ struct PRChecksPopover: View {
     let result = await Task.detached(priority: .userInitiated) { GitHub.checks(repo: repo, number: number) }.value
     guard !Task.isCancelled else { return }
     switch result {
-    case .success(let list): checks = list
-    case .failure(let e): error = e.message
+    case .success(let list):
+      checks = list
+      error = nil
+    case .failure(let e):
+      // Keep previously loaded checks visible when a manual refresh fails.
+      error = e.message
     }
   }
 

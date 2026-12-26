@@ -818,14 +818,18 @@ struct GitGraphView: View {
                 actions: tips.isEmpty ? GitGraphActions.commit(node.commit, in: graph) : [],
                 perform: perform,
                 onOpenFile: { file in
+                  let root = graph.repoRoot ?? cwd
+                  let full = URL(fileURLWithPath: root).appendingPathComponent(file.path).path
+                  guard FileManager.default.fileExists(atPath: full) else { return }
                   appModel.closeGitGraph()
-                  appModel.openFile(file.path, in: cwd)
+                  appModel.openFile(full, in: root)
                 },
                 onRevealFile: { file in
-                  let url = URL(fileURLWithPath: cwd).appendingPathComponent(file.path)
+                  let root = graph.repoRoot ?? cwd
+                  let url = URL(fileURLWithPath: root).appendingPathComponent(file.path)
                   if FileManager.default.fileExists(atPath: url.path) {
                     NSWorkspace.shared.activateFileViewerSelecting([url])
-                  } else {
+                  } else if FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path) {
                     NSWorkspace.shared.open(url.deletingLastPathComponent())
                   }
                 },
@@ -833,7 +837,7 @@ struct GitGraphView: View {
                   guard let cmd = GitGraphCommands.showFileCommand(hash: node.commit.shortHash, path: file.path)
                   else { return }
                   appModel.closeGitGraph()
-                  appModel.openTerminal(in: cwd, typing: cmd)
+                  appModel.openTerminal(in: graph.repoRoot ?? cwd, typing: cmd)
                 }
               )
               .id(node.commit.hash)

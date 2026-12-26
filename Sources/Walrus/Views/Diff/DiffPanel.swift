@@ -382,8 +382,8 @@ final class DiffModel {
       // For a clean tree too: branch review rows are relative to the repository root, not `cwd`. A
       // forced refresh asks Git again: the folder can become a repository of its own meanwhile.
       let root = force ? Git.topLevel(cwd) ?? knownRoot : knownRoot ?? Git.topLevel(cwd)
-      // Porcelain has staged blob IDs; only unstaged files can change numstat without changing it.
-      let modified = st.files.filter { $0.area == .unstaged }
+      // Porcelain has staged blob IDs; unstaged and untracked files can change content without changing it.
+      let modified = st.files.filter { $0.area != .staged }
         .map { file -> Date? in
           let path = (root ?? cwd) + "/" + file.path
           return (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
@@ -482,12 +482,17 @@ final class DiffModel {
     guard mode == .branch, let base = branchBase else { return }
     let wanted = BranchToken(base: base.sha, token: token)
     guard force || wanted != branchToken else { return }
-    let changes = await Task.detached(priority: .utility) { Git.branchChanges(cwd: cwd, base: base.sha) }.value
+    var hashedPaths = Set(branchMarks.digests.keys)
+    if let sel = selected { hashedPaths.insert(sel.path) }
+    let changes = await Task.detached(priority: .utility) {
+      Git.branchChanges(cwd: cwd, base: base.sha, hashedPaths: hashedPaths)
+    }.value
     guard mode == .branch, branchBase == base, self.token == token, !Task.isCancelled else { return }
+    guard let changes else { return }
     branchToken = wanted
-    branchFiles = changes?.files ?? []
-    branchStats = changes?.stats ?? [:]
-    branchDigests = changes?.digests ?? [:]
+    branchFiles = changes.files
+    branchStats = changes.stats
+    branchDigests = changes.digests
     branchMarks.reconcile(files: branchFiles, current: branchDigests)
     branchLoaded = true
     if selected == nil {
@@ -636,11 +641,36 @@ final class DiffModel {
   }
 
   func toggleViewed(_ c: GitFileChange, advance: Bool = false) {
-    let marked = branchMarks.toggle(c, current: branchDigests)
-    if advance, marked, let next = branchMarks.nextUnviewed(after: c.id, in: branchFiles, current: branchDigests),
-      next.id != c.id
-    {
-      select(next)
+    if branchMarks.isViewed(c, current: branchDigests) {
+      _ = branchMarks.toggle(c, current: branchDigests)
+      return
+    }
+    if branchDigests[c.path] != nil {
+      let marked = branchMarks.toggle(c, current: branchDigests)
+      if advance, marked,
+        let next = branchMarks.nextUnviewed(after: c.id, in: branchFiles, current: branchDigests),
+        next.id != c.id
+      {
+        select(next)
+      }
+      return
+    }
+    // Working-tree/untracked rows aren't hashed during list polls: hash just this one off-main.
+    guard let base = branchBase?.sha, !isStaticPreview else { return }
+    let cwd = cwd, path = c.path, id = c.id
+    Task {
+      let fetched = await Task.detached(priority: .userInitiated) {
+        Git.branchDigests(cwd: cwd, base: base, paths: [path])
+      }.value
+      guard mode == .branch, branchBase?.sha == base, let digest = fetched[path] else { return }
+      branchDigests[path] = digest
+      branchMarks.setViewed(path, digest: digest)
+      if advance,
+        let next = branchMarks.nextUnviewed(after: id, in: branchFiles, current: branchDigests),
+        next.id != id
+      {
+        select(next)
+      }
     }
   }
 
@@ -1551,7 +1581,11 @@ private struct DiffRowView: View {
           }
           .onHover { hover = $0 }
           .contextMenu { rowContextMenu(threadID: threadID) }
-          .popover(item: $commentTarget, arrowEdge: .bottom) { target in
+          .popover(
+            item: $commentTarget,
+            attachmentAnchor: .rect(.rect(CGRect(x: 3, y: 0, width: 14, height: 14))),
+            arrowEdge: .bottom
+          ) { target in
             DiffCommentPopover(
               reference: DiffComment.reference(path: path, row: target.line),
               quoted: DiffComment.text(target.line)

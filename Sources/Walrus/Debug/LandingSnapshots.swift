@@ -26,6 +26,13 @@ import WalrusCore
           branch: "fix/acp-wake", base: "main", title: "Fix ACP reconnect race on wake", needsPush: true,
           hasRemote: false))
     }
+    r.shot("landing-pr-created", CGSize(width: 480, height: 180), settle: 0.3) {
+      CreatePullRequestSheet(
+        git: git,
+        request: CreatePullRequestRequest(
+          cwd: cwd, threadTitle: "Fix ACP reconnect race on wake",
+          previewCreatedURL: "https://github.com/example/walrus/pull/142"))
+    }
     r.shot("landing-branch-menu", CGSize(width: 250, height: 100)) {
       BranchLandingMenu(branch: "fix/acp-wake", createPullRequest: {}, showChanges: {})
         .frame(maxHeight: .infinity, alignment: .top)

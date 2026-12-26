@@ -228,6 +228,11 @@ extension AppModel {
       }
     }
 
+    var withheld = false
+    if let checkout {
+      withheld = await shouldWithholdDerivedSetup(branch: checkout.branch, source: repoPath, startCommit: checkout.start)
+    }
+
     guard let currentProject = projects.first(where: { $0.id == projectID }) else {
       var message = "The project was removed."
       if let checkout {
@@ -245,6 +250,10 @@ extension AppModel {
       return fail(message)
     }
 
+    let skipped = withheld && checkout != nil
+      ? claimWithheldWorktree(checkout!.token, at: checkout!.path, in: currentProject) : false
+    let freshToken = withheld ? nil : checkout?.token
+
     if remember, placement == nil, !project.isRemote { rememberLaunch(launch, agent: agent, in: projectID) }
     // Only take focus if the user is still looking at this project's new chat.
     let stillHere = isShowingNewChat(for: projectID)
@@ -255,12 +264,12 @@ extension AppModel {
     if enabled && attachments.isEmpty {
       thread = startThread(
         in: currentProject, agent: agent, cwd: checkout?.path, branch: checkout?.branch, isWorktree: checkout != nil,
-        firstMessage: text, launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: checkout?.token,
+        firstMessage: text, launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: freshToken,
         placement: placement, select: stillHere)
     } else {
       thread = createThread(
         in: currentProject, agent: agent, cwd: checkout?.path, branch: checkout?.branch, isWorktree: checkout != nil,
-        launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: checkout?.token,
+        launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: freshToken,
         placement: placement, select: stillHere)
       drafts[thread.id] = text.isEmpty ? nil : text
       if !attachments.isEmpty { setComposerAttachments(attachments, for: thread.id) }
@@ -268,6 +277,7 @@ extension AppModel {
       // The composer's own send records the submission like any other prompt.
       if enabled { submitComposerDraft(text, in: session(for: thread, cachedItems: [])) }
     }
+    if withheld { withholdWorktreeSetup(from: thread, skipped: skipped, why: .derived) }
     // In the same update that shows the thread, so it is unified from its first frame.
     setUnified(thread, true)
     if stillHere { focusComposer(thread.id) }

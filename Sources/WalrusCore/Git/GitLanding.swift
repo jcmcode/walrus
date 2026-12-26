@@ -642,11 +642,26 @@ public final class PullRequestDraftStore: @unchecked Sendable {
     self.url = url
     let raw = url.flatMap { try? Data(contentsOf: $0) }
       .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
-    drafts = raw.compactMapValues {
-      guard JSONSerialization.isValidJSONObject($0), let data = try? JSONSerialization.data(withJSONObject: $0)
-      else { return nil }
-      return try? JSONDecoder().decode(PullRequestDraft.self, from: data)
+    var loaded: [String: PullRequestDraft] = [:]
+    var pruned = false
+    let fm = FileManager.default
+    for (key, value) in raw {
+      guard JSONSerialization.isValidJSONObject(value),
+        let data = try? JSONSerialization.data(withJSONObject: value),
+        let decoded = try? JSONDecoder().decode(PullRequestDraft.self, from: data)
+      else { continue }
+      // Prune entries whose checkout folder is gone so a later worktree won't inherit stale text.
+      if url != nil, let sep = key.firstIndex(of: "\0") {
+        let folder = String(key[..<sep])
+        if !fm.fileExists(atPath: folder) {
+          pruned = true
+          continue
+        }
+      }
+      loaded[key] = decoded
     }
+    drafts = loaded
+    if pruned { save() }
   }
 
   private static func key(cwd: String, branch: String) -> String {

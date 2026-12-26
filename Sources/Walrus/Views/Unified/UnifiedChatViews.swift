@@ -294,6 +294,8 @@ struct NewChatView: View {
   @State private var isRepository: Bool?
   /// For snapshots, instead of asking git.
   var previewIsRepository: Bool?
+  var previewBaseBranches: [String]?
+  var previewCurrentBranch: String?
   /// Never for a project on a device: its Git is there.
   private var wantsWorktree: Bool { !project.isRemote && target == nil && (newWorktree ?? model.config.unifiedWorktreeByDefault) }
   /// The copy this chat will run on, when it isn't on this Mac.
@@ -456,20 +458,12 @@ struct NewChatView: View {
     .attachmentDropZone(enabled: !working, composerTargeted: dropTargeted) { drop($0) }
     .task(id: project.path) {
       startBranch = nil
-      guard previewIsRepository == nil, !project.isRemote else {
-        baseBranches = []
-        currentHeadBranch = nil
-        return
-      }
-      let path = project.path
-      let (repo, bases, head) = await Task.detached(priority: .utility) {
-        let isRepo = Git.isRepo(path)
-        return (isRepo, isRepo ? Git.baseBranchChoices(path) : [], isRepo ? Git.currentBranch(path) : nil)
-      }.value
-      guard !Task.isCancelled else { return }
-      isRepository = repo
-      baseBranches = bases
-      currentHeadBranch = head
+      await refreshRepositoryInfo()
+    }
+    .onChange(of: model.gitRevision) { Task { await refreshRepositoryInfo() } }
+    .onChange(of: model.switchedCheckout?.revision) { Task { await refreshRepositoryInfo() } }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      Task { await refreshRepositoryInfo() }
     }
     .task(id: target?.id) {
       guard target != nil, !Snapshots.isIsolatedRun else { return }
@@ -777,12 +771,36 @@ struct NewChatView: View {
     .disabled(working)
   }
 
+  private func refreshRepositoryInfo() async {
+    if let previewBaseBranches {
+      baseBranches = previewBaseBranches
+      currentHeadBranch = previewCurrentBranch
+      return
+    }
+    guard previewIsRepository == nil, !project.isRemote else {
+      if previewIsRepository == nil {
+        baseBranches = []
+        currentHeadBranch = nil
+      }
+      return
+    }
+    let path = project.path
+    let (repo, bases, head) = await Task.detached(priority: .utility) {
+      let isRepo = Git.isRepo(path)
+      return (isRepo, isRepo ? Git.baseBranchChoices(path) : [], isRepo ? Git.currentBranch(path) : nil)
+    }.value
+    guard !Task.isCancelled, project.path == path else { return }
+    isRepository = repo
+    baseBranches = bases
+    currentHeadBranch = head
+  }
+
   private var baseBranchMenu: some View {
     let label = startBranch ?? (currentHeadBranch.map { "from \($0)" } ?? "from HEAD")
     return UnifiedQuietMenu(
       symbol: "point.topleft.down.to.point.bottomright.curvepath",
       title: startBranch.map { "from \($0)" } ?? label,
-      help: "Base branch or commit to start the new worktree from"
+      help: "Branch or commit to start the new worktree from"
     ) {
       Button { startBranch = nil } label: {
         CheckMenuLabel(currentHeadBranch.map { "Current HEAD (\($0))" } ?? "Current HEAD", checked: startBranch == nil)
