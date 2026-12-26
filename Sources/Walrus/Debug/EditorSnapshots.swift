@@ -1381,15 +1381,21 @@ enum EditorSnapshots: SnapshotArea {
     undo.undo()
     try expect(doc.text == before && doc.isDirty, "⌘Z takes it back")
 
-    // The markdown source has the same text, and the same keys.
+    // The markdown source reuses `CodeEditorPane`, with the same text and keys.
     m.openInCode("Notes.md", in: checkout.path)
     let notes = checkout.appendingPathComponent("Notes.md")
     try "# Notes  \n\ntext\n".write(to: notes, atomically: true, encoding: .utf8)
     defer { try? FileManager.default.removeItem(at: notes) }
     dock.selected?.reloadFromDisk()
+    dock.selected?.mode = .preview
+    try expect(settles { dock.selected?.showsCodeEditor == false }, "preview hides the code editor")
+    try expect(!m.editorPaletteItems().contains { $0.id == "editor-go-to-line" }, "no editor palette commands in preview")
     dock.selected?.mode = .edit
-    func source() -> ScratchTextView? { host.descendants(of: ScratchTextView.self).first { !($0 is CodeTextView) } }
+    func source() -> ScratchTextView? {
+      dock.selected.flatMap { $0.title == "Notes.md" ? $0.editor.text : nil }.flatMap { $0.window === window ? $0 : nil }
+    }
     try expect(settles { source()?.string.hasPrefix("# Notes") == true }, "the source is shown")
+    try expect(m.editorPaletteItems().contains { $0.id == "editor-go-to-line" }, "editor palette commands in source")
     guard let markdown = source() else { return }
     window.makeFirstResponder(markdown)
     if let plus = Snapshots.keyDown("=", code: 24, .command, in: window) { _ = markdown.performKeyEquivalent(with: plus) }
@@ -1401,6 +1407,40 @@ enum EditorSnapshots: SnapshotArea {
     try expect(settles { window.firstResponder !== markdown && window.firstResponder !== window }, "away from the source")
     dock.stepPane(-1)
     try expect(settles { window.firstResponder === markdown }, "and back in it: \(String(describing: window.firstResponder.map { type(of: $0) }))")
+
+    // Refusing a save never runs tidy or records an undo step.
+    let guarded = checkout.appendingPathComponent("Guarded.swift")
+    try "let x = 1  ".write(to: guarded, atomically: true, encoding: .utf8)
+    defer { try? FileManager.default.removeItem(at: guarded) }
+    m.openInCode("Guarded.swift", in: checkout.path)
+    guard let blockedDoc = dock.selected, blockedDoc.title == "Guarded.swift" else {
+      throw Snapshots.Failure(description: "no guarded file")
+    }
+    try expect(settles { blockedDoc.editor.text.window === window }, "guarded shown")
+    let blockedUndo = blockedDoc.editor.undoManager(for: blockedDoc.editor.text)!
+    blockedUndo.removeAllActions()
+    m.changeEditor { $0.trimsOnSave = true; $0.endsWithNewline = true }
+    let prevBlocker = blockedDoc.writeBlocker
+    blockedDoc.writeBlocker = { _ in "Blocked for check" }
+    let refused = blockedDoc.write(tidy: true)
+    blockedDoc.writeBlocker = prevBlocker
+    try expect(!refused && blockedDoc.text == "let x = 1  " && !blockedUndo.canUndo, "refused save left text and undo untouched")
+    // Deleting a clean file lets Save restore it, while detecting a different file that reappeared.
+    try FileManager.default.removeItem(at: guarded)
+    try expect(settles { blockedDoc.missing && !blockedDoc.isDirty }, "clean deleted file marked missing")
+    try expect(!blockedDoc.diskConflict(), "still missing has no conflict")
+    try "let different = 2\n".write(to: guarded, atomically: true, encoding: .utf8)
+    try expect(blockedDoc.diskConflict(), "reappeared different file triggers conflict check")
+    try FileManager.default.removeItem(at: guarded)
+    var askedSave: Bool?
+    MarkdownPanelActions.save(blockedDoc, in: nil, blocking: true, tidy: false) { askedSave = $0 }
+    try expect(askedSave == true && blockedDoc.missing && !FileManager.default.fileExists(atPath: guarded.path),
+               "asking an agent leaves a deleted clean file deleted")
+    var restored: Bool?
+    MarkdownPanelActions.save(blockedDoc, in: nil, blocking: true, tidy: true) { restored = $0 }
+    try expect(restored == true && !blockedDoc.missing && (try? String(contentsOf: guarded, encoding: .utf8)) == "let x = 1\n",
+               "deleted clean file restored on user save")
+    m.changeEditor { $0.trimsOnSave = false; $0.endsWithNewline = false }
 
     // Out of sight, a file is saved by the settings as they are now, not as it last saw them.
     let hidden = checkout.appendingPathComponent("Hidden.txt")

@@ -111,6 +111,7 @@ final class TranscriptCommands {
     if model.showPalette, NSApp.keyWindow === model.mainWindow { return }
     if Self.noteFinder(.showFindInterface) { return }
     if NSApp.keyWindow === model.mainWindow, model.findInReader() { return }
+    if NSApp.keyWindow === model.mainWindow, model.findInEditor() { return }
     if let controller = active(model) { return controller.openFind() }
     guard !model.showPalette, NSApp.keyWindow?.sheetParent == nil, model.mainWindow?.attachedSheet == nil
     else { return }

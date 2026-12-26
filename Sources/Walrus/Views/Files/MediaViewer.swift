@@ -447,6 +447,10 @@ struct MediaControls: View {
         Text([viewer.pages > 0 ? "Page \(viewer.page) of \(viewer.pages)" : nil, viewer.detail].compactMap { $0 }.joined(separator: " · "))
           .font(Theme.ui(11)).monospacedDigit()
           .foregroundStyle(Theme.textMuted)
+      } else if viewer.pages > 0 && width >= 200 {
+        Text("p. \(viewer.page)/\(viewer.pages)")
+          .font(Theme.ui(11)).monospacedDigit()
+          .foregroundStyle(Theme.textMuted)
       }
       HStack(spacing: 0) {
         button("minus", "Zoom out (⌘−)") { viewer.zoom(.smaller) }
