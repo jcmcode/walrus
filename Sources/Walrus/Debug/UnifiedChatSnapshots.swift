@@ -145,8 +145,16 @@ enum UnifiedChatSnapshots: SnapshotArea {
       accept()
       check(editor.string == "/review ", "new chat reuses commands already advertised in this folder")
     } else { check(false, "new chat editor mounted") }
+    let typed = "Also cover the help text"
+    model.newChatDrafts[project.id] = typed
+    model.newChatAttachments[other.id] = [Attachment(kind: .file, path: "/tmp/walrus-snap-notes.txt")]
+    let saved = model.draftStore.loadNewChats(keeping: nil)
+    check(saved[project.id]?.text == typed && saved[other.id]?.attachments.count == 1,
+      "a new chat's unsent message and files are saved")
     window.close()
     model.newChatDrafts.removeAll()
+    model.newChatAttachments.removeAll()
+    check(model.draftStore.loadNewChats(keeping: nil).isEmpty, "a cleared new chat leaves nothing saved")
     session.status = .working
     session.models = offers[0].models
     session.currentModel = "opus"

@@ -551,3 +551,57 @@ private func draftLimitTests(_ t: T, dir: URL) throws {
   plain.flush()
   t.eq(reload().loadAttachments(keeping: nil)[b]?.count, DraftStore.maxTrayAttachments)
 }
+
+/// A new chat's unsent message has no thread yet: it is saved under its project.
+func newChatDraftTests(_ t: T) throws {
+  let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-new-chats-\(UUID().uuidString)")
+  defer { try? FileManager.default.removeItem(at: dir) }
+  let url = dir.appendingPathComponent("drafts.json")
+  let thread = UUID(), p = UUID(), q = UUID(), empty = UUID()
+  let shot = Attachment(kind: .image, path: "/tmp/new-chat.png", name: "Shot.png", mimeType: "image/png")
+  let chats = [p: DraftStore.NewChat(text: "first", attachments: [shot]), q: .init(attachments: [shot])]
+  func reopened() -> DraftStore { DraftStore(url: url, delay: 60) }
+
+  let store = reopened()
+  store.save([thread: "draft"])
+  store.saveNewChats(chats.merging([empty: .init()]) { a, _ in a })
+  store.flush()
+  t.eq(reopened().loadNewChats(keeping: nil), chats)
+  t.eq(reopened().load(keeping: nil), [thread: "draft"])
+  t.eq(DraftStore.decodeTrays(try Data(contentsOf: url)), [:])
+
+  // Every other write carries them, one made without an outbox or return included.
+  let typing = reopened()
+  typing.save([thread: "more"])
+  typing.flush()
+  t.expect(typing.takeReturns(["r"], thread: thread, into: [thread: "back"]))
+  t.expect(typing.addSubmission(.init(id: "s", thread: thread, text: "back", attachments: []), clearing: [:]))
+  t.eq(reopened().loadNewChats(keeping: nil), chats)
+
+  // Pruned against projects, but not when the index couldn't be read.
+  let pruned = reopened()
+  t.eq(pruned.loadNewChats(keeping: [q]), [q: chats[q]!])
+  pruned.save([:])
+  pruned.flush()
+  t.eq(reopened().loadNewChats(keeping: nil), [q: chats[q]!])
+  pruned.saveNewChats([:])
+  pruned.flush()
+  t.eq(reopened().loadNewChats(keeping: nil), [:])
+
+  // Older files have none, and a damaged entry loses only itself.
+  t.eq(DraftStore.decodeNewChats(Data(#"{"drafts":{}}"#.utf8)), [:])
+  let mixed = #"{"newChats":{"\#(p.uuidString)":{"text":"kept","attachments":[7,{"kind":"file","path":"rel"}]},"\#(q.uuidString)":"x","nope":{"text":"y"},"\#(empty.uuidString)":{"text":3}}}"#
+  t.eq(DraftStore.decodeNewChats(Data(mixed.utf8)), [p: .init(text: "kept")])
+
+  // Within the file's limit, a returned prompt stays before an unsent new chat.
+  let small = DraftStore(url: dir.appendingPathComponent("small.json"), delay: 60, maxFileBytes: 4096)
+  small.saveNewChats([p: .init(text: String(repeating: "n", count: 3000)), q: .init(text: "short")])
+  t.expect(small.takeReturns(["r"], thread: thread, into: [thread: String(repeating: "r", count: 3000)]))
+  let kept = DraftStore(url: dir.appendingPathComponent("small.json"), delay: 60, maxFileBytes: 4096)
+  t.eq(kept.load(keeping: nil)[thread]?.count, 3000)
+  t.eq(kept.loadNewChats(keeping: nil), [q: .init(text: "short")])
+
+  let memory = DraftStore(url: nil)
+  memory.saveNewChats(chats)
+  t.eq(memory.loadNewChats(keeping: nil), chats)
+}

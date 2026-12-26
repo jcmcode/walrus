@@ -136,10 +136,12 @@ extension AppModel {
     defer {
       if preparing { preparingThreadWorkspaces -= 1 }
       newChatStarting.remove(projectID)
+      newChatSending[projectID] = nil
     }
 
     // Take ownership before any suspension point, so a concurrent navigation or project removal
     // can't double-send or delete staged files we're about to send.
+    newChatSending[projectID] = .init(text: text, attachments: attachments)
     newChatDrafts[projectID] = nil
     let taken = takeNewChatAttachments(for: projectID)
     let ownedPaths = Set(attachments.map(\.path))
@@ -252,6 +254,8 @@ extension AppModel {
     // If the agent was turned off meanwhile, the thread is still made with the message left in its
     // composer: sent now, a disabled session would drop it.
     let enabled = resolvedSpec(agent).enabled
+    // The thread keeps the message from here on.
+    newChatSending[projectID] = nil
     if enabled && attachments.isEmpty {
       thread = startThread(
         in: currentProject, agent: agent, cwd: checkout?.path, branch: checkout?.branch, isWorktree: checkout != nil,

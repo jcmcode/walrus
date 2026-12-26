@@ -6,7 +6,8 @@ import Foundation
 ///
 /// Attachment trays are kept as descriptors of files that live elsewhere. One whose file is missing
 /// is kept (its volume may come back) and shown as unavailable. The outbox holds prompts a session
-/// host has not yet said it queued (`addSubmission`).
+/// host has not yet said it queued (`addSubmission`). New chats' unsent messages are here too, by
+/// project, since they have no thread yet (`saveNewChats`).
 package final class DraftStore: @unchecked Sendable {
   /// Longer drafts are saved truncated, so a pasted log doesn't make every keystroke rewrite
   /// megabytes.
@@ -46,6 +47,7 @@ package final class DraftStore: @unchecked Sendable {
     /// Submissions this window put back in a draft itself, newest last. The host may still return
     /// one under the same id: it is skipped.
     var restored: [String] = []
+    var newChats: [UUID: NewChat] = [:]
 
     var protected: Set<UUID> {
       uncapped.union(returned.compactMap { returnedThreads[$0] })
@@ -79,6 +81,17 @@ package final class DraftStore: @unchecked Sendable {
     }
   }
 
+  /// What waits in a project's new chat, before there is a thread to keep it under.
+  package struct NewChat: Equatable, Sendable {
+    package var text: String
+    package var attachments: [Attachment]
+    package init(text: String = "", attachments: [Attachment] = []) {
+      self.text = text
+      self.attachments = attachments
+    }
+    package var isEmpty: Bool { text.isEmpty && attachments.isEmpty }
+  }
+
   /// A nil `url` keeps everything in memory (isolated runs).
   package init(url: URL?, delay: TimeInterval = 0.5, maxFileBytes: Int = DraftStore.maxFileBytes) {
     self.url = url
@@ -108,6 +121,17 @@ package final class DraftStore: @unchecked Sendable {
       if let threads { next.outbox.removeAll { !threads.contains($0.thread) } }
       extras = next
       return next.trays
+    }
+  }
+
+  /// The unsent new chats of projects that still exist (all for nil, as in `load`), missing files
+  /// included. What this returns is what the next write keeps.
+  package func loadNewChats(keeping projects: Set<UUID>?) -> [UUID: NewChat] {
+    lock.withLock {
+      var next = loaded()
+      next.newChats = next.newChats.filter { projects?.contains($0.key) ?? true }
+      extras = next
+      return next.newChats
     }
   }
 
@@ -196,6 +220,18 @@ package final class DraftStore: @unchecked Sendable {
       var next = loaded()
       guard next.trays != trays else { return }
       next.trays = trays
+      extras = next
+      scheduleWrite(nil)
+    }
+  }
+
+  /// Schedules a write of `chats`, by project, beside the newest drafts.
+  package func saveNewChats(_ chats: [UUID: NewChat]) {
+    let chats = chats.filter { !$0.value.isEmpty }
+    lock.withLock {
+      var next = loaded()
+      guard next.newChats != chats else { return }
+      next.newChats = chats
       extras = next
       scheduleWrite(nil)
     }
@@ -373,6 +409,7 @@ package final class DraftStore: @unchecked Sendable {
       read.returnedThreads = Self.decodeReturnedThreads(data).filter { read.returned.contains($0.key) }
       read.outbox = Self.decodeOutbox(data)
       read.restored = Self.decodeRestored(data)
+      read.newChats = Self.decodeNewChats(data)
     }
     extras = read
     return read
@@ -442,7 +479,7 @@ package final class DraftStore: @unchecked Sendable {
   /// cut and its receipts left out, so it is never acknowledged and the session host keeps the
   /// text.
   private static func fileContents(_ drafts: [UUID: String], _ extras: Extras, limit: Int) -> (data: Data, receipts: Set<String>) {
-    var drafts = drafts, trays = extras.trays
+    var drafts = drafts, trays = extras.trays, newChats = extras.newChats
     var protected = extras.protected
     // Only the newest receipts survive a load.
     var receipts = Array(extras.returned.suffix(maxReturnReceipts))
@@ -453,33 +490,37 @@ package final class DraftStore: @unchecked Sendable {
       protected.remove(biggest)
       receipts.removeAll { extras.returnedThreads[$0] == biggest }
     }
-    func contents(_ drafts: [UUID: String], _ trays: [UUID: [Attachment]]) -> Data {
+    func contents(_ drafts: [UUID: String], _ trays: [UUID: [Attachment]], _ newChats: [UUID: NewChat]) -> Data {
       encode(drafts, returned: receipts, uncapped: protected, trays: trays,
-        returnedThreads: extras.returnedThreads, outbox: extras.outbox, restored: extras.restored)
+        returnedThreads: extras.returnedThreads, outbox: extras.outbox, restored: extras.restored, newChats: newChats)
     }
+    func size(_ tray: [Attachment]) -> Int { tray.reduce(64) { $0 + $1.path.utf8.count + $1.name.utf8.count + 128 } }
     while true {
-      let data = contents(drafts, trays)
+      let data = contents(drafts, trays, newChats)
       guard data.count > limit else { return (data, Set(receipts)) }
       // Returned prompts alone are too large: no other draft is shed for nothing.
       let ownDrafts = drafts.filter { protected.contains($0.key) }, ownTrays = trays.filter { protected.contains($0.key) }
-      if !protected.isEmpty, ownDrafts.count < drafts.count || ownTrays.count < trays.count,
-        contents(ownDrafts, ownTrays).count > limit {
+      if !protected.isEmpty, ownDrafts.count < drafts.count || ownTrays.count < trays.count || !newChats.isEmpty,
+        contents(ownDrafts, ownTrays, [:]).count > limit {
         demoteLargest()
         continue
       }
       var excess = data.count - limit
       // Largest first, until their estimated size covers the excess.
-      var others: [(size: Int, thread: UUID, tray: Bool)] = []
+      var others: [(size: Int, id: UUID, drop: () -> Void)] = []
       for (id, text) in drafts where !protected.contains(id) {
-        others.append((min(text.utf8.count, maxDraftBytes) + 64, id, false))
+        others.append((min(text.utf8.count, maxDraftBytes) + 64, id, { drafts[id] = nil }))
       }
       for (id, tray) in trays where !protected.contains(id) {
-        others.append((tray.reduce(64) { $0 + $1.path.utf8.count + $1.name.utf8.count + 128 }, id, true))
+        others.append((size(tray), id, { trays[id] = nil }))
+      }
+      for (id, chat) in newChats {
+        others.append((min(chat.text.utf8.count, maxDraftBytes) + size(chat.attachments), id, { newChats[id] = nil }))
       }
       if !others.isEmpty {
-        for o in others.sorted(by: { ($0.size, $0.thread.uuidString) > ($1.size, $1.thread.uuidString) }) {
+        for o in others.sorted(by: { ($0.size, $0.id.uuidString) > ($1.size, $1.id.uuidString) }) {
           guard excess > 0 else { break }
-          if o.tray { trays[o.thread] = nil } else { drafts[o.thread] = nil }
+          o.drop()
           excess -= o.size
         }
         continue
@@ -494,10 +535,10 @@ package final class DraftStore: @unchecked Sendable {
   /// `{"version": 1, "drafts": {"<thread uuid>": "text"}, "returned": ["<prompt id>"], "uncapped":
   /// ["<thread uuid>"], "attachments": {"<thread uuid>": [{"id", "kind", "path", "name",
   /// "mimeType"}]}, "outbox": [{"id", "thread", "text", "attachments"}], "restoredSubmissions":
-  /// ["<submission id>"]}`. All but the drafts are left out when empty; older builds ignore them.
+  /// ["<submission id>"], "newChats": {"<project uuid>": {"text", "attachments"}}}`. All but the drafts are left out when empty; older builds ignore them.
   package static func encode(_ drafts: [UUID: String], returned: [String] = [], uncapped: Set<UUID> = [],
     trays: [UUID: [Attachment]] = [:], returnedThreads: [String: UUID] = [:],
-    outbox: [Submission] = [], restored: [String] = []) -> Data {
+    outbox: [Submission] = [], restored: [String] = [], newChats: [UUID: NewChat] = [:]) -> Data {
     var out: [String: String] = [:]
     for (id, text) in bounded(drafts, uncapped: uncapped) { out[id.uuidString] = text }
     var object: [String: Any] = ["version": 1, "drafts": out]
@@ -516,6 +557,12 @@ package final class DraftStore: @unchecked Sendable {
       }
     }
     if !restored.isEmpty { object["restoredSubmissions"] = restored }
+    let unsent = boundedNewChats(newChats)
+    if !unsent.isEmpty {
+      object["newChats"] = Dictionary(uniqueKeysWithValues: unsent.map { id, chat -> (String, Any) in
+        (id.uuidString, ["text": chat.text, "attachments": chat.attachments.map(attachmentEntry)] as [String: Any])
+      })
+    }
     var owners: [String: String] = [:]
     for id in returned { if let thread = returnedThreads[id] { owners[id] = thread.uuidString } }
     if !owners.isEmpty { object["returnedThreads"] = owners }
@@ -583,6 +630,26 @@ package final class DraftStore: @unchecked Sendable {
       guard let tray = trays[id], !tray.isEmpty else { continue }
       out[id] = whole.contains(id) ? tray : Array(tray.prefix(maxTrayAttachments))
     }
+    return out
+  }
+
+  /// Never fails, like `decode`: a field of the wrong shape loses only itself.
+  package static func decodeNewChats(_ data: Data) -> [UUID: NewChat] {
+    guard let saved: [String: Any] = field("newChats", of: data) else { return [:] }
+    var chats: [UUID: NewChat] = [:]
+    for (key, value) in saved {
+      guard let id = UUID(uuidString: key), let e = value as? [String: Any] else { continue }
+      chats[id] = NewChat(
+        text: e["text"] as? String ?? "", attachments: (e["attachments"] as? [Any] ?? []).compactMap(attachment))
+    }
+    return boundedNewChats(chats)
+  }
+
+  /// The same limits as a thread's draft and tray.
+  private static func boundedNewChats(_ chats: [UUID: NewChat]) -> [UUID: NewChat] {
+    let texts = bounded(chats.mapValues(\.text)), trays = boundedTrays(chats.mapValues(\.attachments))
+    var out = texts.mapValues { NewChat(text: $0) }
+    for (id, tray) in trays { out[id, default: NewChat()].attachments = tray }
     return out
   }
 

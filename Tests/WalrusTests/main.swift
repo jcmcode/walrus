@@ -279,6 +279,7 @@ runSuites([
   ("chat.mentions", chatMentionTests),
   ("chat.staging", attachmentStagingTests),
   ("composer.drafts", draftStoreTests),
+  ("composer.new-chats", newChatDraftTests),
   ("composer.history", promptHistoryTests),
   ("composer.insertion", composerInsertionTests),
   ("composer.modes", modeCycleTests),

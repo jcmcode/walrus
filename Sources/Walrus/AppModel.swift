@@ -465,19 +465,36 @@ final class AppModel {
   var newChatStarting: Set<UUID> = []
   /// The last failed new-chat send per project, shown in its composer until the next send.
   var newChatErrors: [UUID: String] = [:]
-  /// Memory only, and not observed: only the new-chat view reads it, on appear.
-  @ObservationIgnored var newChatDrafts: [UUID: String] = [:]
+  /// Saved with the drafts, by project. Not observed: only the new-chat view reads it, on appear.
+  @ObservationIgnored var newChatDrafts: [UUID: String] = [:] { didSet { saveNewChats() } }
   /// True while handing off `newChatAttachments`, so `didSet` doesn't discard the staged files.
   @ObservationIgnored private var takingNewChatAttachments = false
-  /// Memory only: staged copies are discarded when replaced, removed, or at quit.
+  /// Saved like `newChatDrafts`. Staged copies are discarded when replaced or removed.
   @ObservationIgnored var newChatAttachments: [UUID: [Attachment]] = [:] {
     didSet {
+      saveNewChats()
       guard !takingNewChatAttachments else { return }
       var seen = Set((Array(newChatAttachments.values) + draftAttachments.values).joined().map(\.path))
       let removed = oldValue.values.joined().filter { seen.insert($0.path).inserted }
       guard !removed.isEmpty else { return }
       Task.detached(priority: .utility) { for a in removed { AttachmentStaging.discard(a) } }
     }
+  }
+
+  /// A first message on its way to a thread that doesn't exist yet. Making a worktree takes a while,
+  /// and a quit or crash then must not lose it.
+  @ObservationIgnored var newChatSending: [UUID: DraftStore.NewChat] = [:] { didSet { saveNewChats() } }
+
+  private func saveNewChats() {
+    var chats = newChatSending
+    for (id, text) in newChatDrafts where !text.isEmpty {
+      let sending = chats[id]?.text ?? ""
+      chats[id, default: .init()].text = sending.isEmpty ? text : sending + "\n\n" + text
+    }
+    for (id, files) in newChatAttachments {
+      chats[id, default: .init()].attachments = AttachmentStaging.merge(chats[id]?.attachments ?? [], files)
+    }
+    draftStore.saveNewChats(chats)
   }
 
   /// Clears the attachments without discarding their staged files: the caller takes ownership.
@@ -906,6 +923,9 @@ final class AppModel {
     // file without the drafts (maybe returned prompts) of threads the index is missing.
     drafts = draftStore.load(keeping: readable.map { Set($0.threads.map(\.id)) })
     draftAttachments = draftStore.loadAttachments(keeping: readable.map { Set($0.threads.map(\.id)) })
+    let newChats = draftStore.loadNewChats(keeping: readable.map { Set($0.projects.map(\.id)) })
+    newChatDrafts = newChats.mapValues(\.text).filter { !$0.value.isEmpty }
+    newChatAttachments = newChats.mapValues(\.attachments).filter { !$0.value.isEmpty }
     if !loaded.readable, FileManager.default.fileExists(atPath: store.stateURL.path) { draftStore.keepBadCopy() }
     let savedTabs = savedTabs ?? Self.loadEditorTabs()
     spaces = ProjectSpaces.restore(
@@ -2575,10 +2595,6 @@ final class AppModel {
     languageServers.stopAll(now: true)
     for session in sessions.values { session.cancelComposerFileCheck() }
     handoffDraft?.stopSummarizing()
-    // New-chat attachments don't survive a launch: clean up their staged copies before exiting.
-    let savedTrayPaths = Set(draftAttachments.values.flatMap { $0.map(\.path) })
-    let unsentNewChat = newChatAttachments.keys.flatMap { takeNewChatAttachments(for: $0) }
-    for a in unsentNewChat where !savedTrayPaths.contains(a.path) { AttachmentStaging.discard(a) }
     // Pages are ephemeral: don't save their panes into the layouts.
     browsers.closeAll()
     let tracked = statusRuns.compactMapValues(\.threadID)
