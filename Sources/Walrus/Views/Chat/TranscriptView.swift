@@ -178,6 +178,24 @@ final class RowDisclosure {
   var inputShown = false
   /// A nil index identifies the raw input, which follows the tool's content blocks.
   var fullOutputs: Set<Int?> = []
+  /// The user's pick for this very plan: a revised one opens as it should.
+  private var planPick: (plan: String, source: Bool)?
+  @ObservationIgnored private var planRead: (kind: String?, input: String?, request: PlanRequest?)?
+
+  /// `PlanRequest(tool)`, read once per request rather than on every pass.
+  func plan(of tool: ToolInfo) -> PlanRequest? {
+    if let read = planRead, read.kind == tool.kind, read.input == tool.rawInput { return read.request }
+    let request = PlanRequest(tool)
+    planRead = (tool.kind, tool.rawInput, request)
+    return request
+  }
+
+  func showsSource(_ request: PlanRequest) -> Bool {
+    if let planPick, planPick.plan == request.plan { return planPick.source }
+    return request.needsSource
+  }
+
+  func showSource(_ source: Bool, of request: PlanRequest) { planPick = (request.plan, source) }
 }
 
 /// Reserves each offscreen group's own height. A LazyVStack extrapolates from the rows it just

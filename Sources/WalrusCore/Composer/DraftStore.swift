@@ -27,6 +27,8 @@ package final class DraftStore: @unchecked Sendable {
   private var pending: [UUID: String]?
   private var scheduled = false
   private var submitted: [UUID: String]?
+  /// The file's drafts as loaded, for a write that comes before any `save`.
+  private var onFile: [UUID: String]?
   /// What the file holds beside the drafts, read once when first needed.
   private var extras: Extras?
   private struct Extras {
@@ -107,9 +109,9 @@ package final class DraftStore: @unchecked Sendable {
   package func load(keeping threads: Set<UUID>?) -> [UUID: String] {
     guard let url else { return [:] }
     guard let data = Self.readable(url, limit: fileLimit) else { return [:] }
-    let drafts = Self.decode(data)
-    guard let threads else { return drafts }
-    return drafts.filter { threads.contains($0.key) }
+    let drafts = Self.decode(data).filter { threads?.contains($0.key) ?? true }
+    lock.withLock { onFile = drafts }
+    return drafts
   }
 
   /// The trays of threads that still exist (all for nil), missing files included. Outbox entries of
@@ -263,7 +265,10 @@ package final class DraftStore: @unchecked Sendable {
   /// file's own.
   private func scheduleWrite(_ drafts: [UUID: String]?) {
     guard let url else { return }
-    pending = drafts ?? pending ?? submitted ?? Self.readable(url, limit: fileLimit).map(Self.decode) ?? [:]
+    if drafts == nil, pending == nil, submitted == nil, onFile == nil {
+      onFile = Self.readable(url, limit: fileLimit).map(Self.decode) ?? [:]
+    }
+    pending = drafts ?? pending ?? submitted ?? onFile
     guard !scheduled else { return }
     scheduled = true
     queue.asyncAfter(deadline: .now() + delay) { [self] in writePending() }
@@ -645,8 +650,10 @@ package final class DraftStore: @unchecked Sendable {
     return boundedNewChats(chats)
   }
 
-  /// The same limits as a thread's draft and tray.
+  /// The same limits as a thread's draft and tray, and `maxDrafts` in all.
   private static func boundedNewChats(_ chats: [UUID: NewChat]) -> [UUID: NewChat] {
+    let kept = Set(sorted(chats.filter { !$0.value.isEmpty }.keys, first: []).prefix(maxDrafts))
+    let chats = chats.filter { kept.contains($0.key) }
     let texts = bounded(chats.mapValues(\.text)), trays = boundedTrays(chats.mapValues(\.attachments))
     var out = texts.mapValues { NewChat(text: $0) }
     for (id, tray) in trays { out[id, default: NewChat()].attachments = tray }

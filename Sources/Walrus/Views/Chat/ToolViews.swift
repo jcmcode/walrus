@@ -56,7 +56,7 @@ struct ToolBody: View {
   private var inputCollapsed: Bool { !disclosure.inputShown && tool.hasDiff }
 
   var body: some View {
-    let plan = showRaw ? PlanRequest(tool) : nil
+    let plan = showRaw ? disclosure.plan(of: tool) : nil
     VStack(alignment: .leading, spacing: 8) {
       if let plan { PlanText(request: plan, id: tool.id, disclosure: disclosure) }
       ForEach(Array(tool.displayedContent.enumerated()), id: \.offset) { index, c in
@@ -431,14 +431,14 @@ private struct PlanText: View {
   let request: PlanRequest
   let id: String
   var approving = false
-  @State var disclosure = RowDisclosure()
-  private static let maxLines = 20
+  let disclosure: RowDisclosure
+  private static let maxLines = 24
 
-  private var source: Bool { request.needsSource != disclosure.inputShown }
+  private var source: Bool { disclosure.showsSource(request) }
 
   var body: some View {
-    let long = request.plan.count > 1_600
-      || request.plan.split(separator: "\n").count > Self.maxLines
+    // Blank lines count: the source shows them.
+    let long = request.plan.count > 1_600 || 1 + request.plan.count(where: \.isNewline) > Self.maxLines
     VStack(alignment: .leading, spacing: 6) {
       Group {
         // A fixed height: the row must not grow once the Markdown is laid out.
@@ -451,7 +451,7 @@ private struct PlanText: View {
             .font(Theme.ui(11, .medium)).foregroundStyle(Theme.amber)
         }
         Spacer(minLength: 0)
-        Button(source ? "Show formatted" : "Show source") { disclosure.inputShown.toggle() }
+        Button(source ? "Show formatted" : "Show source") { disclosure.showSource(!source, of: request) }
           .buttonStyle(.plain)
           .font(Theme.ui(11, .medium))
           .foregroundStyle(Theme.blue)
@@ -481,6 +481,7 @@ struct PermissionCard: View {
   /// Where it would run, when that isn't this Mac.
   var device: String?
   let respond: (String) -> Void
+  @State private var disclosures = TranscriptDisclosures()
 
   private var firstAllow: PermissionOption? { prompt.options.first { $0.kind.hasPrefix("allow") } }
   private var firstReject: PermissionOption? { prompt.options.first { $0.kind.hasPrefix("reject") } }
@@ -512,6 +513,7 @@ struct PermissionCard: View {
 
   var body: some View {
     let request = prompt.tool.flatMap(CommandRequest.init)
+    let disclosure = disclosures[prompt.id]
     HStack(spacing: 0) {
       VStack(alignment: .leading, spacing: 12) {
         HStack(spacing: 8) {
@@ -541,8 +543,8 @@ struct PermissionCard: View {
           CommandFields(fields: request.fields)
           // Agents repeat the description as content; anything else they attach still shows.
           if let extra = content(besides: request) { ToolBody(tool: extra, showRaw: false) }
-        } else if let plan = prompt.tool.flatMap(PlanRequest.init) {
-          PlanText(request: plan, id: prompt.id, approving: true)
+        } else if let plan = prompt.tool.flatMap(disclosure.plan) {
+          PlanText(request: plan, id: prompt.id, approving: true, disclosure: disclosure)
           if let extra = content(leavingOut: plan.repeats) { ToolBody(tool: extra, showRaw: false) }
         } else if let t = prompt.tool {
           // A diff keeps its raw input behind "Show input".
@@ -584,6 +586,9 @@ struct PermissionCard: View {
         }
       }
       .padding(14)
+      // The next request starts afresh, not scrolled or opened up like this one. Inside the stack:
+      // on the card itself it would also replace the marker that says where the card is.
+      .id(prompt.id)
     }
     .outlined(Theme.panel, stroke: Theme.amber.opacity(0.5), radius: Theme.radiusLarge)
     .clipShape(RoundedRectangle(cornerRadius: Theme.radiusLarge))

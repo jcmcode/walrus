@@ -701,6 +701,25 @@ func newChatDraftTests(_ t: T) throws {
   let mixed = #"{"newChats":{"\#(p.uuidString)":{"text":"kept","attachments":[7,{"kind":"file","path":"rel"}]},"\#(q.uuidString)":"x","nope":{"text":"y"},"\#(empty.uuidString)":{"text":3}}}"#
   t.eq(DraftStore.decodeNewChats(Data(mixed.utf8)), [p: .init(text: "kept")])
 
+  // Typing in a new chat before any draft changed keeps the drafts there, pruned as they were loaded.
+  let early = DraftStore(url: dir.appendingPathComponent("early.json"), delay: 60)
+  early.save([thread: "draft", q: "gone"])
+  early.flush()
+  let launched = DraftStore(url: dir.appendingPathComponent("early.json"), delay: 60)
+  t.eq(launched.load(keeping: [thread]), [thread: "draft"])
+  for text in ["a", "ab"] {
+    launched.saveNewChats([p: .init(text: text)])
+    launched.flush()
+  }
+  let after = DraftStore(url: dir.appendingPathComponent("early.json"), delay: 60)
+  t.eq(after.load(keeping: nil), [thread: "draft"])
+  t.eq(after.loadNewChats(keeping: nil), [p: .init(text: "ab")])
+
+  // Texts and trays share one limit.
+  var crowd: [UUID: DraftStore.NewChat] = [:]
+  for i in 0..<(DraftStore.maxDrafts * 2) { crowd[UUID()] = i.isMultiple(of: 2) ? .init(text: "x") : .init(attachments: [shot]) }
+  t.eq(DraftStore.decodeNewChats(DraftStore.encode([:], newChats: crowd)).count, DraftStore.maxDrafts)
+
   // Within the file's limit, a returned prompt stays before an unsent new chat.
   let small = DraftStore(url: dir.appendingPathComponent("small.json"), delay: 60, maxFileBytes: 4096)
   small.saveNewChats([p: .init(text: String(repeating: "n", count: 3000)), q: .init(text: "short")])

@@ -70,6 +70,23 @@ enum ChatSnapshots: SnapshotArea {
     r.shot("chat-plan-approval-source", CGSize(width: 820, height: 420), settle: 0.4) {
       chat(session, items: [], permission: PermissionPrompt(id: "p2", tool: hiding, options: allow))
     }
+    // Source picked for one plan is not a pick for the next, which hides something when formatted.
+    let picks = RowDisclosure()
+    if let first = picks.plan(of: planTool), let second = picks.plan(of: hiding) {
+      picks.showSource(true, of: first)
+      let kept = picks.showsSource(first)
+      picks.showSource(false, of: first)
+      Snapshots.check(kept && !picks.showsSource(first) && picks.showsSource(second), "chat: a plan's source pick stays with that plan")
+    } else {
+      Snapshots.check(false, "chat: plans read")
+    }
+    checkNextPlan(r, session, PermissionPrompt(id: "n1", tool: planTool, options: allow), PermissionPrompt(id: "n2", tool: hiding, options: allow))
+    var lengthy = planTool
+    lengthy.content = []
+    lengthy.rawInput = JSON.object(["plan": .string(planSample + "\n\n" + planSample)]).pretty
+    r.shot("chat-plan-approval-long", CGSize(width: 820, height: 700), settle: 0.4) {
+      chat(session, items: [], permission: PermissionPrompt(id: "p3", tool: lengthy, options: allow))
+    }
     var done = planTool
     done.status = "completed"
     let open = RowDisclosure()
@@ -152,6 +169,44 @@ enum ChatSnapshots: SnapshotArea {
       }
       .background(Theme.bg)
     }
+  }
+
+  /// The second of two plans in one mounted transcript, after the first was scrolled: it opens as its
+  /// source, from the top.
+  private static func checkNextPlan(
+    _ r: Snapshots.Renderer, _ session: ThreadSession, _ first: PermissionPrompt, _ second: PermissionPrompt
+  ) {
+    func long(_ prompt: PermissionPrompt) -> PermissionPrompt {
+      var prompt = prompt
+      let plan = (prompt.tool.flatMap(PlanRequest.init)?.plan ?? "") + String(repeating: "\n\nAnother step.", count: 40)
+      prompt.tool?.content = []
+      prompt.tool?.rawInput = JSON.object(["plan": .string(plan)]).pretty
+      return prompt
+    }
+    session.permission = long(first)
+    defer { session.permission = nil }
+    let (window, host) = Snapshots.mount(TranscriptView(session: session), r.model, size: CGSize(width: 820, height: 800))
+    defer { window.close() }
+    Snapshots.spin(0.5)
+    /// The plan's own scroll view, inside the transcript's.
+    func box(in view: NSView) -> NSScrollView? {
+      for child in view.subviews {
+        if let scroll = child as? NSScrollView, abs(scroll.frame.height - 400) < 1 { return scroll }
+        if let found = box(in: child) { return found }
+      }
+      return nil
+    }
+    guard let before = box(in: host) else { return Snapshots.check(false, "chat: a long plan scrolls") }
+    before.contentView.scroll(to: NSPoint(x: 0, y: 200))
+    before.reflectScrolledClipView(before.contentView)
+    Snapshots.spin(0.2)
+    session.permission = long(second)
+    Snapshots.spin(0.5)
+    let after = box(in: host)
+    Snapshots.check(
+      before.contentView.bounds.minY > 100 && after != nil && after !== before && after!.contentView.bounds.minY < 1,
+      "chat: the next plan starts at its top")
+    _ = try? host.writePNG(to: r.dir.appendingPathComponent("chat-plan-next.png"))
   }
 
   private static let planSample = """

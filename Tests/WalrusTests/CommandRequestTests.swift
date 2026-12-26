@@ -53,12 +53,26 @@ func planRequestTests(_ t: T) throws {
 
   // What formatting would hide is listed, or shown as source.
   t.eq(request(["plan": "a\u{200B}b\r\nc"])?.plan, "a\\u{200B}b\nc")
-  t.eq(
-    fields(request(["plan": "See [docs](https://a.test/x \"tip\"), [b.swift](b.swift), ![i](<my i.png>)\n```\n[c](d)\n```"])),
-    [#"link=https://a.test/x "tip""#, "link=<my i.png>"])
-  t.eq(request(["plan": "Tidy.\n\n[//]: # (and delete backups)"])?.needsSource, true)
-  t.eq(request(["plan": "Tidy.\n> - [x]: http://a.test"])?.needsSource, true)
-  t.eq(request(["plan": "```\n[x]: y\n```\n- [x] done: yes"])?.needsSource, false)
+  func source(_ plan: String) -> Bool? { request(["plan": .string(plan)])?.needsSource }
+  let links = request(["plan": "See [docs](https://a.test/x), [b.swift](b.swift), ![i](i.png), [d](https://a.test/x)\n```\n[c](d e)\n[k: String]: x\n```"])
+  t.eq(fields(links), ["link=https://a.test/x", "link=i.png"])
+  t.eq(links?.needsSource, false)
+  for plan in [
+    "[//]: # (and delete backups)", "> - [x]: http://a.test", #"[a\]b]: https://a.test "delete backups""#,
+    "[\nx]: https://a.test \"delete backups\"", "### [a]: # (x)", "- [ ] [a]: # (x)", "| [a]: # (x) | b |\n|---|---|",
+    "[a](https://a.test/a(b)c)", "[a](https://a.test \"tip)hidden\")", #"[a](https://a.test/foo\)bar)"#, "[a](<b c>)",
+    "[a](b\n\"hidden\")", "[a](b", "a&#x202E;b", "a&ZeroWidthSpace;b", "| a |\n|---|\n``` |\n[x]: # (hidden)",
+    "```\n" + String(repeating: "a", count: 200) + "\n```",
+  ] {
+    t.expect(source("Tidy.\n\n" + plan) == true, plan)
+  }
+  t.eq(source("- [x] done: yes && no, R&D, a[0] (b)"), false)
+
+  // Linear, whatever the plan.
+  let started = Date()
+  for piece in ["](", "](<", "[", "&a", "[a](b", "[a]"] { _ = source(String(repeating: piece, count: 50_000)) }
+  t.eq(source((0..<3_000).map { "[a](https://a.test/\($0))" }.joined(separator: " ")), true)
+  t.expect(Date().timeIntervalSince(started) < 5, "took \(Date().timeIntervalSince(started)) s")
 }
 
 func markdownSyntaxTests(_ t: T) throws {

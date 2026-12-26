@@ -848,10 +848,10 @@ final class AppModel {
     }
   }
 
-  /// Puts a sent message back in the message box: its text now, its files once they are copied.
+  /// Puts a sent message back in the message box. Its text waits for the copies of its files, so a
+  /// quick Return can't send it without them.
   func reusePrompt(_ text: String, attachments: [Attachment], thread: UUID) {
-    if !text.isEmpty { insertIntoComposer(text, thread: thread) }
-    guard !attachments.isEmpty else { return }
+    guard !attachments.isEmpty else { return insertIntoComposer(text, thread: thread) }
     Task {
       let files = await Task.detached(priority: .userInitiated) {
         attachments.compactMap { AttachmentStaging.reused($0) }
@@ -862,6 +862,7 @@ final class AppModel {
       }
       if files.count < attachments.count, !Snapshots.isIsolatedRun { NSSound.beep() }
       attach(files, to: thread)
+      insertIntoComposer(text, thread: thread)
     }
   }
 
@@ -2126,6 +2127,7 @@ final class AppModel {
     if newThreadProject?.id == project.id { newThreadProject = nil }
     newChatDrafts[project.id] = nil
     newChatAttachments[project.id] = nil
+    newChatSending[project.id] = nil
     promptRecall.forget(project.id)
     newChatErrors[project.id] = nil
     forgetCheckouts()
