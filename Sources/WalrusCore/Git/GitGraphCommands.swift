@@ -163,6 +163,14 @@ public enum GitGraphCommands {
     return out
   }
 
+  /// Safe `git show <commit> -- ':/<path>'` command for inspecting one file's patch from any
+  /// subdirectory of the repository. Returns nil if `hash` is not a valid commit hash.
+  public static func showFileCommand(hash: String, path: String) -> String? {
+    guard GitGraph.isValidHash(hash) else { return nil }
+    let trimmed = path.hasPrefix("/") ? String(path.dropFirst()) : path
+    return "git show \(hash) -- \(shellQuote(":/" + trimmed))"
+  }
+
   /// Hashes inserted into commands must be safe tokens.
   private static func safeCommitRef(_ hash: String) -> String {
     GitGraph.isValidHash(hash) ? hash : shellQuote(hash)

@@ -21,6 +21,10 @@ struct GitOperationSheet: View {
     var resolvers: [ThreadInfo] = []
     /// App-side side effects (e.g. new worktree chat/setup).
     var note: String?
+    /// Non-nil when opened from an idle worktree chat eligible for opt-in archive after merge.
+    var archivableThread: ThreadInfo?
+    /// Precomputed archive effect so `body` never touches the disk.
+    var archiveEffect: AppModel.ArchiveWorktreeEffect = .none
   }
 
   @Environment(AppModel.self) private var model
@@ -37,6 +41,7 @@ struct GitOperationSheet: View {
   @State private var notice: String?
   @State private var failure: String?
   @State private var copied = false
+  @State private var archiveAfterMerge = false
   @State private var bodyHeight: CGFloat = 260
   @FocusState private var nameFocused: Bool
 
@@ -99,14 +104,17 @@ struct GitOperationSheet: View {
     .onChange(of: name) { operation = operation.named(name.trimmingCharacters(in: .whitespaces)) }
     // Re-check blocker when agents in this folder become idle.
     .onChange(of: around.chats.map { model.existingSession($0.id)?.hasWorkForUpdate == true }) {
-      if let plan, !isPreview { around.blocker = model.gitOperationBlocker(plan) }
+      refreshLiveGuards()
+    }
+    .onChange(of: request.sourceThreadID.map { model.existingSession($0)?.hasWorkForUpdate == true }) {
+      refreshLiveGuards()
     }
     // Poll every 1s while blocked since external git/host changes don't notify.
     .task(id: around.blocker) {
       while around.blocker != nil, !isPreview, !Task.isCancelled {
         try? await Task.sleep(for: .seconds(1))
-        guard !Task.isCancelled, !running, let plan else { continue }
-        around.blocker = model.gitOperationBlocker(plan)
+        guard !Task.isCancelled, !running else { continue }
+        refreshLiveGuards()
       }
     }
     .onChange(of: operation.newName != nil, initial: true) { _, named in if named { nameFocused = true } }
@@ -194,6 +202,18 @@ struct GitOperationSheet: View {
           }
           .accessibilityElement(children: .combine)
           .accessibilityLabel("Warning: \(warning)")
+        }
+        if plan.canRun, around.archivableThread != nil {
+          let label: String = switch around.archiveEffect {
+          case .own: "Archive this chat and remove its worktree after merging"
+          case .subagents: "Archive this chat and remove its subagent worktrees after merging"
+          case .none: "Archive this chat after merging"
+          }
+          Toggle(label, isOn: $archiveAfterMerge)
+            .toggleStyle(.checkbox)
+            .font(Theme.ui(12))
+            .foregroundStyle(Theme.text)
+            .padding(.top, 2)
         }
       }
       // A conflict can still be worked through by hand; a blocker would stop the command too.
@@ -385,15 +405,39 @@ struct GitOperationSheet: View {
     notice = nil
   }
 
+  private func refreshLiveGuards() {
+    guard let plan, !isPreview else { return }
+    around.blocker = model.gitOperationBlocker(plan)
+    let archivable = model.archivableMergeThread(currentRequest(for: plan.operation), plan: plan)
+    around.archivableThread = archivable
+    around.archiveEffect = archivable.map(model.archiveWorktreeEffect(of:)) ?? .none
+    if archivable == nil { archiveAfterMerge = false }
+  }
+
+  private func currentRequest(for op: GitOperation) -> GitOperationRequest {
+    var sourceID: UUID? = nil
+    if case .merge(let origSource, _, _) = request.operation,
+      case .merge(let nextSource, _, _) = op,
+      origSource.name == nextSource.name
+    {
+      sourceID = request.sourceThreadID
+    }
+    return GitOperationRequest(project: request.project, cwd: request.cwd, operation: op, sourceThreadID: sourceID)
+  }
+
   private func show(_ fresh: GitOperationPlan) {
     plan = fresh
     planned = operation
+    let req = currentRequest(for: operation)
+    let archivable = model.archivableMergeThread(req, plan: fresh)
+    if archivable == nil { archiveAfterMerge = false }
     around = Surroundings(
       chats: model.gitOperationChats(fresh), unsaved: model.gitOperationUnsaved(fresh),
       blocker: model.gitOperationBlocker(fresh),
       resolvers: fresh.conflicts == nil ? [] : model.conflictResolvers(fresh),
-      note: model.gitOperationNote(
-        GitOperationRequest(project: request.project, cwd: request.cwd, operation: operation)))
+      note: model.gitOperationNote(req),
+      archivableThread: archivable,
+      archiveEffect: archivable.map(model.archiveWorktreeEffect(of:)) ?? .none)
   }
 
   private func run() {
@@ -401,14 +445,28 @@ struct GitOperationSheet: View {
     running = true
     failure = nil
     notice = nil
+    let shouldArchive = archiveAfterMerge
     // A blocker's suggestion may have replaced what was first asked for.
-    let asked = operation == request.operation
-      ? request : GitOperationRequest(project: request.project, cwd: request.cwd, operation: operation)
+    let asked = operation == request.operation ? request : currentRequest(for: operation)
     Task {
       let result = await model.runGitOperation(plan, request: asked)
       running = false
       switch result {
-      case .done: dismiss()
+      case .done:
+        if shouldArchive {
+          let outcome = model.gitOperationOutcome
+          let warned = outcome?.plan == plan && outcome?.result.warning != nil
+          if warned {
+            // Leave the chat and worktree intact when the merge finished with a warning, and keep
+            // the warning visible in the status bar.
+          } else if let thread = model.archivableMergeThread(asked, plan: plan) {
+            model.archiveThread(thread)
+          } else {
+            ChromeGitMonitor.shown?.show(
+              "Merge succeeded, but the chat is busy or changed so it was not archived.", isError: false)
+          }
+        }
+        dismiss()
       case .changed(let now):
         show(now)
         notice = "Something changed while this was open. Nothing was run. Review it again."

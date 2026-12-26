@@ -8,6 +8,8 @@ struct GitOperationRequest: Identifiable, Equatable {
   /// The folder the user was looking at.
   let cwd: String
   let operation: GitOperation
+  /// Set when merging from a specific worktree chat, enabling opt-in archive after merge.
+  var sourceThreadID: UUID? = nil
 }
 
 /// Shown over the graph until dismissed or replaced.
@@ -42,7 +44,9 @@ extension AppModel {
   private var canRunGitOperations: Bool { !Snapshots.isIsolatedRun || GitOperationsLiveCheck.isRunning }
 
   /// `cwd` is the folder being looked at.
-  func reviewGitOperation(_ operation: GitOperation, project: UUID, cwd: String) {
+  func reviewGitOperation(
+    _ operation: GitOperation, project: UUID, cwd: String, sourceThreadID: UUID? = nil
+  ) {
     resolvedFolders = [:]
     // A chat's own worktree goes with its agents and terminals: that confirmation handles it.
     if case .removeWorktree(let path) = operation {
@@ -53,7 +57,27 @@ extension AppModel {
         return
       }
     }
-    gitOperationRequest = GitOperationRequest(project: project, cwd: cwd, operation: operation)
+    gitOperationRequest = GitOperationRequest(
+      project: project, cwd: cwd, operation: operation, sourceThreadID: sourceThreadID)
+  }
+
+  /// Returns the thread eligible for opt-in archive after a successful merge, or nil if any member
+  /// of its subtree (including Walrus subagents) is busy, removing its worktree, or no longer on
+  /// the merged branch.
+  func archivableMergeThread(_ request: GitOperationRequest, plan: GitOperationPlan) -> ThreadInfo? {
+    guard case .merge(let source, _, _) = plan.operation,
+      let id = request.sourceThreadID,
+      let thread = threadInfo(for: id),
+      thread.isWorktree, !thread.archived, !thread.isSubagent, !thread.isHidden,
+      thread.branch == source.name
+    else { return nil }
+    let subtree = ThreadInfo.subtree(rootedAt: id, in: threads)
+    for member in subtree {
+      if worktreeWork.contains(member.id) || existingSession(member.id)?.hasWorkForUpdate == true {
+        return nil
+      }
+    }
+    return thread
   }
 
   // MARK: - What the sheet asks
@@ -218,14 +242,7 @@ extension AppModel {
     let agent = preferredAgent(for: project)
     var withheld = false
     if case .newWorktree(let branch, let start) = operation {
-      withheld = withholdsSetup(branch: branch, source: cwd)
-      let forks = threads.filter(isWorktreeSetupWithheld).compactMap(\.branch)
-      if !withheld, !forks.isEmpty {
-        let commit = start ?? GitBranchName(branch).fullRef
-        withheld = await Task.detached(priority: .userInitiated) {
-          Set(forks).contains { Git.sharesUnlandedWork(cwd, commit: commit, with: $0) }
-        }.value
-      }
+      withheld = await shouldWithholdDerivedSetup(branch: branch, source: cwd, startCommit: start)
     }
 
     var changed = plan.checkout
@@ -336,14 +353,6 @@ extension AppModel {
 
   // MARK: - Worktrees
 
-  /// Someone else's code gets no setup in a folder made from it either.
-  private func withholdsSetup(branch: String, source: String) -> Bool {
-    shouldWithholdSetup(from: source, currentBranch: nil, targetBranch: branch) || threads.contains {
-      isWorktreeSetupWithheld($0)
-        && ($0.branch == branch || Git.path($0.cwd, isInside: source) || Git.path(source, isInside: $0.cwd))
-    }
-  }
-
   /// As `requestWorktree` makes it. Returns a warning when the folder couldn't be set up.
   private func adoptWorktree(
     _ made: (path: String, start: String?, token: FreshWorktrees.Token?), branch: String,
@@ -427,10 +436,11 @@ extension AppModel {
   /// The branch and its base are read off the main thread.
   func reviewMerge(of thread: ThreadInfo) {
     guard canMergeBranch(thread) else { return }
-    reviewMerge(at: thread.effectiveWorktreePath, project: thread.projectID)
+    let source = (thread.isWorktree && !thread.archived && !thread.isSubagent && !thread.isHidden) ? thread.id : nil
+    reviewMerge(at: thread.effectiveWorktreePath, project: thread.projectID, sourceThreadID: source)
   }
 
-  func reviewMerge(at cwd: String, project: UUID) {
+  func reviewMerge(at cwd: String, project: UUID, sourceThreadID: UUID? = nil) {
     guard let reservation = reserveMerge(cwd) else { return }
     Task {
       defer { finishMerge(reservation) }
@@ -444,7 +454,8 @@ extension AppModel {
             : base == nil ? "Walrus couldn’t find a main branch in this repository." : "It is already on \(base ?? "main").")
       }
       reviewGitOperation(
-        .merge(GitBranchName(branch), into: base, fastForward: false), project: project, cwd: cwd)
+        .merge(GitBranchName(branch), into: base, fastForward: false), project: project, cwd: cwd,
+        sourceThreadID: sourceThreadID)
     }
   }
 

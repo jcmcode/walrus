@@ -286,10 +286,16 @@ struct NewChatView: View {
   @State private var launches: [String: ThreadLaunchOptions] = [:]
   /// Nil follows Settings (`unifiedWorktreeByDefault`).
   @State private var newWorktree: Bool?
+  /// Nil keeps the default behavior (branch from the main checkout's current HEAD).
+  @State private var startBranch: String?
+  @State private var baseBranches: [String] = []
+  @State private var currentHeadBranch: String?
   /// Nil until checked. A worktree needs a git repository.
   @State private var isRepository: Bool?
   /// For snapshots, instead of asking git.
   var previewIsRepository: Bool?
+  var previewBaseBranches: [String]?
+  var previewCurrentBranch: String?
   /// Never for a project on a device: its Git is there.
   private var wantsWorktree: Bool { !project.isRemote && target == nil && (newWorktree ?? model.config.unifiedWorktreeByDefault) }
   /// The copy this chat will run on, when it isn't on this Mac.
@@ -382,6 +388,7 @@ struct NewChatView: View {
         HStack(spacing: 4) {
           projectMenu
           checkoutMenu
+          if inWorktree && !baseBranches.isEmpty { baseBranchMenu }
           Spacer(minLength: 0)
           if inWorktree || target != nil {
             ViewThatFits(in: .horizontal) {
@@ -450,9 +457,13 @@ struct NewChatView: View {
     // The whole page: a drop needn't land on the text box.
     .attachmentDropZone(enabled: !working, composerTargeted: dropTargeted) { drop($0) }
     .task(id: project.path) {
-      guard previewIsRepository == nil, !project.isRemote else { return }
-      let path = project.path
-      isRepository = await Task.detached(priority: .utility) { Git.isRepo(path) }.value
+      startBranch = nil
+      await refreshRepositoryInfo()
+    }
+    .onChange(of: model.gitRevision) { Task { await refreshRepositoryInfo() } }
+    .onChange(of: model.switchedCheckout?.revision) { Task { await refreshRepositoryInfo() } }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      Task { await refreshRepositoryInfo() }
     }
     .task(id: target?.id) {
       guard target != nil, !Snapshots.isIsolatedRun else { return }
@@ -760,6 +771,50 @@ struct NewChatView: View {
     .disabled(working)
   }
 
+  private func refreshRepositoryInfo() async {
+    if let previewBaseBranches {
+      baseBranches = previewBaseBranches
+      currentHeadBranch = previewCurrentBranch
+      return
+    }
+    guard previewIsRepository == nil, !project.isRemote else {
+      if previewIsRepository == nil {
+        baseBranches = []
+        currentHeadBranch = nil
+      }
+      return
+    }
+    let path = project.path
+    let (repo, bases, head) = await Task.detached(priority: .utility) {
+      let isRepo = Git.isRepo(path)
+      return (isRepo, isRepo ? Git.baseBranchChoices(path) : [], isRepo ? Git.currentBranch(path) : nil)
+    }.value
+    guard !Task.isCancelled, project.path == path else { return }
+    isRepository = repo
+    baseBranches = bases
+    currentHeadBranch = head
+  }
+
+  private var baseBranchMenu: some View {
+    let label = startBranch ?? (currentHeadBranch.map { "from \($0)" } ?? "from HEAD")
+    return UnifiedQuietMenu(
+      symbol: "point.topleft.down.to.point.bottomright.curvepath",
+      title: startBranch.map { "from \($0)" } ?? label,
+      help: "Branch or commit to start the new worktree from"
+    ) {
+      Button { startBranch = nil } label: {
+        CheckMenuLabel(currentHeadBranch.map { "Current HEAD (\($0))" } ?? "Current HEAD", checked: startBranch == nil)
+      }
+      Divider()
+      ForEach(baseBranches, id: \.self) { branch in
+        Button { startBranch = branch } label: {
+          CheckMenuLabel(branch, checked: startBranch == branch)
+        }
+      }
+    }
+    .disabled(working)
+  }
+
   /// The next thing missing: a device, else this project's copy on one.
   private func setUpDevice() {
     if model.config.devices.isEmpty {
@@ -870,6 +925,7 @@ struct NewChatView: View {
     let edits = hasEdits && includesEdits
     let target = project
     let worktree = inWorktree
+    let chosenStart = worktree ? startBranch : nil
     // Only remember picks the user could see (the agent advertised something).
     let remember = offer.map { !$0.models.isEmpty || !$0.modes.isEmpty || $0.knowsSettings } ?? false
     sending = true
@@ -878,7 +934,7 @@ struct NewChatView: View {
     Task {
       let failure = await model.startNewChat(
         in: target, agent: chosen, launch: picks, text: message, attachments: tray,
-        newWorktree: worktree, target: place, includingEdits: edits, rememberLaunch: remember)
+        newWorktree: worktree, startBranch: chosenStart, target: place, includingEdits: edits, rememberLaunch: remember)
       sending = false
       if let failure {
         model.newChatErrors[target.id] = failure
