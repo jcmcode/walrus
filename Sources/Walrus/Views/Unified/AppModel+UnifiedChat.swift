@@ -237,8 +237,9 @@ extension AppModel {
       var message = "The project was removed."
       if let checkout {
         let rollback = await Task.detached(priority: .utility) {
-          FreshWorktrees.forget(checkout.path, token: checkout.token)
-          return Git.removeWorktreeAndBranch(repo: repoPath, path: checkout.path, branch: checkout.branch, force: false)
+          Git.rollbackNewWorktree(
+            repo: repoPath, path: checkout.path, branch: checkout.branch, start: checkout.start,
+            freshToken: checkout.token)
         }.value
         if case .failure(let error) = rollback {
           message = "The project was removed. \(error.message)"

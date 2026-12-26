@@ -102,21 +102,20 @@ enum DiffSnapshots: SnapshotArea {
     write("f.txt", edited)
     refresh()
     wait("edited restored") { m.branchFiles.count == 2 }
-    // Untracked file: editing it must clear its mark even though porcelain status text is identical.
+    // Untracked file: same-second edit must clear its mark via nanosecond lstat stamp.
     write("new.txt", "first\n")
     refresh()
     wait("untracked listed") { m.branchFiles.contains { $0.path == "new.txt" } }
     guard let untracked = m.branchFiles.first(where: { $0.path == "new.txt" }) else { fail("no untracked row") }
     m.toggleViewed(untracked)
     wait("untracked marked viewed") { m.isViewed(untracked) }
-    try? FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-2)], ofItemAtPath: dir + "/new.txt")
     write("new.txt", "second\n")
     refresh()
     wait("untracked mark cleared on edit") { !m.isViewed(untracked) }
     try? FileManager.default.removeItem(atPath: dir + "/new.txt")
     refresh()
     wait("untracked removed") { !m.branchFiles.contains { $0.path == "new.txt" } }
-    // Committing an unchanged file keeps its viewed mark (stable Git blob digest).
+    // Committing an unchanged modified file keeps its viewed mark (lstat stamp unchanged).
     guard let tracked = m.branchFiles.first(where: { $0.path == "f.txt" }) else { fail("no tracked row") }
     m.toggleViewed(tracked)
     wait("tracked marked viewed") { m.isViewed(tracked) }
@@ -227,13 +226,6 @@ enum DiffSnapshots: SnapshotArea {
     vm.setMode(.branch)
     vm.branchFiles = bm.branchFiles
     vm.branchStats = bm.branchStats
-    vm.branchDigests = [
-      "Sources/Walrus/Theme/Theme.swift": "d1",
-      "Sources/Walrus/Views/Files/FilesPanel.swift": "d2",
-      "Sources/Walrus/Views/Chat/ComposerBar.swift": "d3",
-      "Sources/Walrus/Views/OldPanel.swift": "d4",
-      "notes/todo.md": "d5",
-    ]
     vm.toggleViewed(bm.branchFiles[0])
     vm.toggleViewed(bm.branchFiles[1])
     vm.branchLoaded = true

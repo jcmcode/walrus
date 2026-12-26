@@ -568,7 +568,19 @@ struct NewThreadSheet: View {
       switch result {
       case .success(let made):
         let withheld = await m.shouldWithholdDerivedSetup(branch: b, source: p.path, startCommit: made.start)
-        let current = m.projects.first { $0.id == p.id } ?? p
+        guard let current = m.projects.first(where: { $0.id == p.id }) else {
+          var message = "The project was removed."
+          let rollback = await Task.detached(priority: .utility) {
+            Git.rollbackNewWorktree(
+              repo: p.path, path: made.path, branch: b, start: made.start, freshToken: made.freshToken)
+          }.value
+          if case .failure(let err) = rollback {
+            message += " \(err.message)"
+          }
+          working = false
+          error = message
+          return
+        }
         let skipped = withheld ? m.claimWithheldWorktree(made.freshToken, at: made.path, in: current) : false
         let thread = m.startThread(
           in: current, agent: ag, cwd: made.path, branch: b, isWorktree: true, firstMessage: msg, terminalUI: tui,

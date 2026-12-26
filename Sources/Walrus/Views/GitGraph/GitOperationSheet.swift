@@ -403,6 +403,13 @@ struct GitOperationSheet: View {
     show(fresh)
     failure = nil
     notice = nil
+    if case .newWorktree(let branch, let start) = wanted, fresh.canRun {
+      let withheld = await model.shouldWithholdDerivedSetup(branch: branch, source: request.cwd, startCommit: start)
+      guard !Task.isCancelled, operation == wanted else { return }
+      if withheld {
+        around.note = "Walrus adds an idle chat for this folder. No agent starts. Project setup is skipped because this work comes from a fork."
+      }
+    }
   }
 
   private func refreshLiveGuards() {
