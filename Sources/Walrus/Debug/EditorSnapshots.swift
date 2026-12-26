@@ -1432,9 +1432,14 @@ enum EditorSnapshots: SnapshotArea {
     try "let different = 2\n".write(to: guarded, atomically: true, encoding: .utf8)
     try expect(blockedDoc.diskConflict(), "reappeared different file triggers conflict check")
     try FileManager.default.removeItem(at: guarded)
+    var askedSave: Bool?
+    MarkdownPanelActions.save(blockedDoc, in: nil, blocking: true, tidy: false) { askedSave = $0 }
+    try expect(askedSave == true && blockedDoc.missing && !FileManager.default.fileExists(atPath: guarded.path),
+               "asking an agent leaves a deleted clean file deleted")
     var restored: Bool?
-    MarkdownPanelActions.save(blockedDoc, in: nil, blocking: true, tidy: false) { restored = $0 }
-    try expect(restored == true && !blockedDoc.missing && (try? String(contentsOf: guarded, encoding: .utf8)) == "let x = 1  ", "deleted clean file restored")
+    MarkdownPanelActions.save(blockedDoc, in: nil, blocking: true, tidy: true) { restored = $0 }
+    try expect(restored == true && !blockedDoc.missing && (try? String(contentsOf: guarded, encoding: .utf8)) == "let x = 1\n",
+               "deleted clean file restored on user save")
     m.changeEditor { $0.trimsOnSave = false; $0.endsWithNewline = false }
 
     // Out of sight, a file is saved by the settings as they are now, not as it last saw them.

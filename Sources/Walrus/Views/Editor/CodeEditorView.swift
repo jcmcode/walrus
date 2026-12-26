@@ -304,7 +304,10 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     if shared.look != look { restyle(look) }
     // Save As gave it another kind of name.
     if text.language != doc.language {
-      for view in views { view.text.language = doc.language }
+      for view in views {
+        view.text.language = doc.language
+        view.setWraps(settings.wraps || !doc.isCode)
+      }
       if shared.revision >= 0 { textChanged(doc.text, highlightNow: true) }
     }
     if shared.revision != doc.textRevision { install(doc.text, revision: doc.textRevision) }
@@ -543,7 +546,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     ruler.lineHeight = settings.lineHeight
     ruler.textFont = Self.font(settings)
     ruler.fit(lines: index.count)
-    setWraps(settings.wraps)
+    setWraps(settings.wraps || doc?.isCode == false)
     if left { scroll.scrollToLeft() }
     colorVisible()
     text.needsDisplay = true
@@ -790,7 +793,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   }
 
   func askAgent() {
-    guard doc?.readOnly != true else { return }
+    guard doc?.canAsk == true else { return }
     onKeyboard?()  // a problem's card can be clicked over a pane that isn't in use
     doc?.askRequests += 1
   }

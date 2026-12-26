@@ -159,9 +159,14 @@ public enum Syntax {
         r(dq + "|" + sq, .string), r("\\b(?:true|false)\\b", .keyword), r(number, .number),
       ],
       .markdown: [
-        r("```[\\s\\S]*?```", .string), r("^#{1,6} [^\\n]*", .keyword, .anchorsMatchLines),
-        r("`[^`\\n]+`", .string), r("\\*\\*[^*\\n]+\\*\\*", .type), r("^\\s*(?:[-*+]|\\d+\\.) ", .number, .anchorsMatchLines),
-        r("\\[[^\\]\\n]+\\]\\([^)\\n]+\\)", .function),
+        r("```[\\s\\S]*?```|~~~[\\s\\S]*?~~~", .string),
+        r("^ {0,3}#{1,6}(?:[ \\t][^\\n]*)?$", .keyword, .anchorsMatchLines),
+        r("(?m)^ {0,3}>[^\\n]*", .comment, .anchorsMatchLines),
+        r("`[^`\\n]+`", .string),
+        r("(\\*\\*|__)(?=\\S)[^\\n]*?\\S\\1", .type),
+        r("(?<![*\\w])([*_])(?=\\S)[^*_\\n]*?\\S\\1(?![*\\w])", .type),
+        r("^\\s*(?:[-*+]\\s+\\[[ xX]\\]|[-*+]|\\d+[.)])\\s", .number, .anchorsMatchLines),
+        r("!?\\[[^\\]\\n]*\\]\\([^)\\n]+\\)", .function),
       ],
       .c: [r("^[ \\t]*#[ \\t]*[a-z]+", .key, .anchorsMatchLines)] + cLike(words(
         "if else for while do switch case default break continue return goto struct enum union typedef const static extern inline volatile register void int char float double bool long short unsigned signed sizeof class namespace template typename public private protected virtual override final auto constexpr using new delete this try catch throw operator nullptr true false NULL self super id nil YES NO"

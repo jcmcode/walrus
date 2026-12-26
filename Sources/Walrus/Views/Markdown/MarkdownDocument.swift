@@ -256,6 +256,8 @@ final class MarkdownDocument: Identifiable {
   @ObservationIgnored var writeBlocker: ((URL) -> String?)?
   /// The text is the file's real content, so writing it can't blank one that failed to load.
   var canSave: Bool { isUntitled || (loaded && loadError == nil && !isMedia) }
+  /// Asking an agent requires a saved file and an editable document.
+  var canAsk: Bool { !readOnly && !isUntitled }
   /// A new document counts once it has any text.
   var isDirty: Bool { isUntitled ? !text.isEmpty : (loaded && loadError == nil && buffer.isDirty) }
   var title: String { url?.lastPathComponent ?? untitledTitle }
@@ -302,6 +304,17 @@ final class MarkdownDocument: Identifiable {
     watcher = FileWatcher(path: url.path) { [weak self] in self?.diskChanged() }
   }
 
+  private static func diskErrorMessage(for result: ScratchDocument.DiskRead) -> String? {
+    switch result {
+    case .tooLarge:
+      "This file changed on disk and is too large to open here (over \(ScratchDocument.maxBytes / 1_000_000) MB). Saving replaces it."
+    case .unreadable:
+      "This file changed on disk and isn't a UTF-8 text file. Saving replaces it."
+    case .missing, .text:
+      nil
+    }
+  }
+
   private func diskChanged() {
     guard let url else { return }
     if isMedia { return readMedia() }
@@ -316,14 +329,7 @@ final class MarkdownDocument: Identifiable {
         self.flagged = nil
         if self.isDirty || (result == .missing && !self.isCSV) {
           self.missing = result == .missing
-          self.diskError = switch result {
-          case .tooLarge:
-            "This file changed on disk and is too large to open here (over \(ScratchDocument.maxBytes / 1_000_000) MB). Saving replaces it."
-          case .unreadable:
-            "This file changed on disk and isn't a UTF-8 text file. Saving replaces it."
-          case .missing, .text:
-            nil
-          }
+          self.diskError = Self.diskErrorMessage(for: result)
           self.changedOnDisk = true
         } else {
           self.accept(result)
@@ -424,6 +430,7 @@ final class MarkdownDocument: Identifiable {
       if self.isDirty, self.textRevision != asked {
         self.endRead(result)
         self.flagged = if case .text(let disk, let target) = result { (disk, target) } else { nil }
+        self.diskError = Self.diskErrorMessage(for: result)
         self.changedOnDisk = true
         return
       }
@@ -535,7 +542,7 @@ final class MarkdownDocument: Identifiable {
       saveError = refusal
       return false
     }
-    // Tidy only after pre-flight guards pass so a refused save never mutates text or undo.
+    // Tidy only after pre-flight checks pass so those refusals leave text and undo untouched.
     if tidy { self.tidy(for: dest) }
     let snapshot = text
     // A read in flight is older than this save; don't let it land afterwards.
@@ -615,7 +622,8 @@ enum MarkdownPanelActions {
     }
     guard doc.canSave else { return done(false) }
     if doc.isUntitled { return saveAs(doc, in: window, done: done) }
-    guard doc.isDirty || doc.missing else { return done(true) }
+    // Restore a deleted clean file only on the user's own save (`tidy`), never before asking an agent.
+    guard doc.isDirty || (tidy && doc.missing) else { return done(true) }
     if doc.saveWaiters != nil {
       // A blocking caller (quit) can't wait for the pending save; it reveals the document.
       if blocking { return done(false) }
@@ -631,7 +639,7 @@ enum MarkdownPanelActions {
     func proceed(_ conflict: Bool) {
       // Saved, reloaded or closed while the file was being read.
       guard doc.canSave else { return finish(false) }
-      guard doc.isDirty || doc.missing else { return finish(true) }
+      guard doc.isDirty || (tidy && doc.missing) else { return finish(true) }
       guard conflict else { return finish(write()) }
       let alert = NSAlert(
         "\(doc.title) changed on disk",

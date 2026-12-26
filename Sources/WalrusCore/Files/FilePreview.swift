@@ -72,13 +72,40 @@ package enum FilePreview {
 
   /// Resolves a Markdown image `src` to a local file path, allowing `file://` URLs.
   package static func localImagePath(_ src: String, cwd: String) -> String? {
-    if let url = URL(string: src), let scheme = url.scheme?.lowercased() {
-      guard scheme == "file" else { return nil }
+    if let range = src.range(of: "://") {
+      let scheme = src[..<range.lowerBound].lowercased()
+      guard scheme == "file", let url = URL(string: src) else { return nil }
       let path = url.path
       return path.isEmpty ? nil : URL(fileURLWithPath: path).standardizedFileURL.path
     }
-    if src.contains("://") { return nil }
+    if src.lowercased().hasPrefix("data:") { return nil }
     return FileReference.resolve(FileReference.markdownPath(src), cwd: cwd)?.absolutePath
+  }
+
+  /// Point size of encoded image data using its DPI metadata when present (Retina screenshots are 144 dpi).
+  package static func imagePointSize(of data: Data, pixelSize: CGSize) -> CGSize {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+      let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+    else { return pixelSize }
+    let dpiX = (info[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue ?? 0
+    let dpiY = (info[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue ?? 0
+    guard dpiX > 0, dpiY > 0 else { return pixelSize }
+    return CGSize(width: pixelSize.width * 72.0 / dpiX, height: pixelSize.height * 72.0 / dpiY)
+  }
+
+  /// Decodes a bounded raster image thumbnail (up to 4096 px) with EXIF orientation and DPI point size.
+  package static func decodeImageThumbnail(from data: Data) -> (image: CGImage, pointSize: CGSize)? {
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceShouldCacheImmediately: true,
+      kCGImageSourceThumbnailMaxPixelSize: 4096,
+    ]
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    else { return nil }
+    let rawPixels = pixels(of: source, shownAs: image)
+    return (image, imagePointSize(of: data, pixelSize: rawPixels))
   }
 
   /// Turned the way `image` came out: whether an orientation is applied depends on the format.

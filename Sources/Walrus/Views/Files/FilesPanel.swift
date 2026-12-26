@@ -101,10 +101,10 @@ struct FilesPanel: View {
       .padding(.horizontal, 12).padding(.top, 10)
       searchBar
       Hairline()
-      if state.searchMode == .names && loading && files.isEmpty {
+      if contentSearch == nil && loading && files.isEmpty {
         ProgressView().controlSize(.small)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else if state.searchMode == .names && files.isEmpty {
+      } else if contentSearch == nil && files.isEmpty {
         if let failure = model.fileIndexErrors[cwd] {
           emptyPlaceholder(failure, symbol: "exclamationmark.triangle", retry: true)
         } else {

@@ -54,11 +54,8 @@ struct CodeEditorPane: View {
         if !Task.isCancelled, AppActivity.shared.isForeground, dock.panes.leads(pane, for: doc.id) { host.refreshMarks() }
       }
     }
-    .onChange(of: goingToLine) { was, now in
-      if was && !now { DispatchQueue.main.async { host.takeKeyboard() } }
-    }
     .background {
-      if inUse {
+      if inUse, doc.canAsk {
         Group {
           // `focused` can outlast the keyboard. The other keys are the text view's own.
           Button("Ask Agent") {
@@ -104,21 +101,23 @@ struct CodeEditorPane: View {
       if width >= 420, host.shown.ending == "\r\n" {
         Text("CRLF").help("Windows line endings (CRLF)")
       }
-      if width >= 460 {
+      if width >= 460, !doc.isCSV {
         Text(indentLabel).help("Indentation used when pressing Tab")
       }
-      EditorTextMenu()
+      EditorTextMenu(alwaysWraps: !doc.isCode)
       Spacer(minLength: 4)
-      Button { if doc.asking, asksHere { close() } else { doc.askRequests += 1 } } label: {
-        HStack(spacing: 4) {
-          Image(systemName: "sparkles").font(.system(size: 10, weight: .semibold))
-          if width >= 300 { Text("Ask Agent").font(Theme.ui(11, .semibold)) }
-          if width >= 380 { KeyHint("⌘L") }
+      if doc.canAsk {
+        Button { if doc.asking, asksHere { close() } else { doc.askRequests += 1 } } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "sparkles").font(.system(size: 10, weight: .semibold))
+            if width >= 300 { Text("Ask Agent").font(Theme.ui(11, .semibold)) }
+            if width >= 380 { KeyHint("⌘L") }
+          }
+          .foregroundStyle(Theme.accent)
         }
-        .foregroundStyle(Theme.accent)
+        .help("Hand this file, or the selected lines, to an agent (⌘L)")
+        .accessibilityLabel("Ask Agent")
       }
-      .help("Hand this file, or the selected lines, to an agent (⌘L)")
-      .accessibilityLabel("Ask Agent")
     }
     .buttonStyle(.plain)
     .font(Theme.ui(11))
@@ -171,6 +170,7 @@ struct CodeEditorPane: View {
 }
 
 private struct EditorTextMenu: View {
+  let alwaysWraps: Bool
   @Environment(AppModel.self) private var model
   @Environment(\.openSettings) private var openSettings
   @AppStorage(SettingsTab.selectionKey) private var settingsTab = SettingsTab.general
@@ -184,7 +184,9 @@ private struct EditorTextMenu: View {
         Button("Default Size (⌘0)") { model.zoomEditor(nil) }.disabled(settings.fontSize == EditorSettings.defaultSize)
       }
       Toggle("Wrap Long Lines", isOn: Binding(
-        get: { model.config.editor.wraps }, set: { on in model.changeEditor { $0.wraps = on } }))
+        get: { alwaysWraps || model.config.editor.wraps },
+        set: { on in if !alwaysWraps { model.changeEditor { $0.wraps = on } } }))
+        .disabled(alwaysWraps)
       Divider()
       Button("Editor Settings…") {
         settingsTab = .editor
@@ -234,6 +236,7 @@ private struct GoToLine: View {
     }
     .padding(10)
     .onAppear { focused = true }
+    .onExitCommand { go(nil) }
   }
 }
 

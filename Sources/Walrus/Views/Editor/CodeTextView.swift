@@ -44,6 +44,10 @@ final class CodeTextView: ScratchTextView {
   override func insertTab(_ sender: Any?) {
     if host?.completion.accept() == true { return }
     let range = selectedRange()
+    if host?.doc?.isCSV == true {
+      insertText("\t", replacementRange: range)
+      return
+    }
     if range.length > 0, ns.substring(with: range).contains(where: \.isNewline) {
       apply(CodeEditing.indent(in: ns, selection: range, unit: unit))
     } else {
@@ -196,7 +200,7 @@ final class CodeTextView: ScratchTextView {
   /// What can be done with the code comes before AppKit's own items.
   override func menu(for event: NSEvent) -> NSMenu? {
     let menu = super.menu(for: event) ?? NSMenu()
-    if host?.doc?.readOnly == true { return menu }
+    if host?.doc?.canAsk != true { return menu }
     func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
       let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
       item.target = self
@@ -258,7 +262,7 @@ final class CodeTextView: ScratchTextView {
 
   func placeAskButton() {
     let range = selectedRange()
-    guard let host, host.doc?.readOnly != true, range.length > 0, host.isSettled, !host.ask.isOpen,
+    guard let host, host.doc?.canAsk == true, range.length > 0, host.isSettled, !host.ask.isOpen,
       case let last = host.index.lines(in: range).upperBound,
       let line = lineFragments(host.index.range(ofLines: last...last), index: host.index)
     else {

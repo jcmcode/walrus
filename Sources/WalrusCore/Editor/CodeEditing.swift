@@ -90,7 +90,8 @@ package enum CodeEditing {
         let linePart = s[..<sep]
         let colPart = s[s.index(after: sep)...]
         guard let line = Int(linePart), line >= 1 else { return nil }
-        let col = Int(colPart).flatMap { $0 >= 1 ? $0 : nil }
+        if colPart.isEmpty { return (line, nil) }
+        guard let col = Int(colPart), col >= 1 else { return nil }
         return (line, col)
       }
       guard let line = Int(s), line >= 1 else { return nil }

@@ -410,10 +410,12 @@ private struct MarkdownTab: View {
           model.openInExternalEditor(url, line: doc.showsCodeEditor ? doc.caret.lines.lowerBound : nil)
         }
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        if let root = model.workPlace?.cwd, let rel = model.editorPath(url, in: root) {
-          Button("Copy Relative Path") { NSPasteboard.copyText(rel) }
-        } else if let root = model.activeProject?.path, let rel = model.editorPath(url, in: root) {
-          Button("Copy Relative Path") { NSPasteboard.copyText(rel) }
+        if model.workPlace != nil || model.activeProject != nil {
+          Button("Copy Relative Path") {
+            let rel = model.workPlace.flatMap { model.editorPath(url, in: $0.cwd) }
+              ?? model.activeProject.flatMap { model.editorPath(url, in: $0.path) }
+            NSPasteboard.copyText(rel ?? url.path)
+          }
         }
         Button("Copy Path") { NSPasteboard.copyText(url.path) }
       }

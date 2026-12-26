@@ -131,6 +131,20 @@ func editorEditingTests(_ t: T) throws {
   t.eq(CodeEditing.parseLineTarget("abc") == nil, true)
   t.eq(CodeEditing.parseLineTarget("42:abc") == nil, true)
   t.eq(CodeEditing.parseLineTarget("42:0") == nil, true)
+  t.eq(CodeEditing.parseLineTarget("#L42Cabc") == nil, true)
+
+  // Markdown syntax covers ~~~ fences (hiding #), quotes, __bold__, *italic*, and 1) lists.
+  let md = "~~~\n# not a heading\n~~~\n> quote\n__bold__ *italic*\n1) item\n"
+  let mdTokens = Syntax.tokenize(md, language: .markdown)
+  func kind(of snippet: String) -> SyntaxKind? {
+    let range = (md as NSString).range(of: snippet)
+    return mdTokens.first { NSIntersectionRange($0.range, range).length == range.length }?.kind
+  }
+  t.eq(kind(of: "# not a heading"), .string)
+  t.eq(kind(of: "> quote"), .comment)
+  t.eq(kind(of: "__bold__"), .type)
+  t.eq(kind(of: "*italic*"), .type)
+  t.eq(kind(of: "1) "), .number)
 
   try withDirectory("scratch-write-refusal") { dir in
     let real = dir.appendingPathComponent("real.txt")

@@ -1721,30 +1721,6 @@ class ScratchTextView: NSTextView {
     return rect.offsetBy(dx: origin.x, dy: origin.y)
   }
 
-  /// Put the caret on 1-based `line` and scroll it to roughly 40% from the top of the viewport.
-  @discardableResult
-  func scrollToLine(_ line: Int) -> Bool {
-    guard let found = lineRange(line) else { return false }
-    setSelectedRange(NSRange(location: found.location, length: 0))
-    guard let clip = enclosingScrollView?.contentView else { return false }
-    let visible = clip.bounds.height
-    guard visible > 0 else { return false }
-    if let layoutManager, let textContainer {
-      layoutManager.ensureLayout(for: textContainer)
-      let needed = layoutManager.usedRect(for: textContainer).height + textContainerInset.height * 2
-      if needed > frame.height {
-        setFrameSize(NSSize(width: frame.width, height: max(needed, visible)))
-      }
-    }
-    guard let lineRect = rectForLine(line) else { return false }
-    let maxY = max(0, frame.height - visible)
-    let targetY = min(maxY, max(0, lineRect.minY - visible * 0.4))
-    clip.scroll(to: NSPoint(x: 0, y: targetY))
-    enclosingScrollView?.reflectScrolledClipView(clip)
-    needsDisplay = true
-    return true
-  }
-
   func configurePlainTextFlags() {
     minSize = .zero
     maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
@@ -1798,19 +1774,9 @@ struct PlainTextEditor: NSViewRepresentable {
   let focus: Bool
   /// A normalization-only CSV edit changes bytes even when AppKit's string compares equal.
   var csvRevision: Int? = nil
-  var markdownStyling = false
-  /// Line to scroll to and mark (a new `id` for the same line scrolls again).
-  var lineJump: MarkdownLineJump? = nil
-  /// False for companion panes showing another file so jumps don't scroll them.
-  var followsJumps = true
-  /// Take the keyboard again, while `focus` is on, whenever this changes.
-  var focusRequests = 0
-  /// Settings > Editor's font and spacing, for a file in the editor. A note keeps its own.
-  var settings: EditorSettings? = nil
-  var onZoom: ((Double?) -> Void)? = nil
   @Environment(\.editorDropTarget) private var dropTarget
 
-  func makeCoordinator() -> Coordinator { Coordinator(text: $text, styling: markdownStyling) }
+  func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
 
   func makeNSView(context: Context) -> NSScrollView {
     let scroll = NSScrollView()
@@ -1828,26 +1794,20 @@ struct PlainTextEditor: NSViewRepresentable {
     tv.textContainer?.widthTracksTextView = true
     scroll.documentView = tv
     tv.configurePlainTextFlags()
-    tv.onZoom = onZoom
     tv.fileDrop = dropTarget
-    context.coordinator.settings = settings
-    context.coordinator.fontName = fontName
-    let look = look
-    tv.font = look.font
-    tv.defaultParagraphStyle = look.paragraph
-    tv.typingAttributes = [.font: look.font, .paragraphStyle: look.paragraph]
-    context.coordinator.baseFont = look.font
+    let paragraph = NSMutableParagraphStyle()
+    paragraph.lineHeightMultiple = 1.15
+    let font = ThemeState.shared.resolvedMonoFontName.flatMap { NSFont(name: $0, size: 13) }
+      ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
+    tv.font = font
+    tv.defaultParagraphStyle = paragraph
+    tv.typingAttributes = [.font: font, .paragraphStyle: paragraph]
     Self.applyTheme(scroll, tv, context.coordinator)
-    context.coordinator.themeKey = Self.themeKey
     tv.textContainerInset = NSSize(width: 16, height: 14)
     setText(tv, text)
     tv.delegate = context.coordinator
     context.coordinator.reloads = reloads
-    context.coordinator.focus = focus
-    context.coordinator.focusRequests = focusRequests
     context.coordinator.csvRevision = csvRevision
-    context.coordinator.restyle(tv)
-    context.coordinator.apply(jump: lineJump, to: tv, follows: followsJumps)
     if focus {
       DispatchQueue.main.async { if !TerminalPanelMarker.covers(tv) { tv.window?.makeFirstResponder(tv) } }
     }
@@ -1860,28 +1820,6 @@ struct PlainTextEditor: NSViewRepresentable {
     tv.fileDrop = dropTarget
     // Runs under Observation tracking, so reading Theme here re-runs this on a theme switch.
     Self.applyTheme(scroll, tv, context.coordinator)
-    // Styled text keeps colors from the theme it was styled in.
-    if context.coordinator.themeKey != Self.themeKey {
-      context.coordinator.themeKey = Self.themeKey
-      context.coordinator.restyle(tv)
-    }
-    if context.coordinator.settings != settings || context.coordinator.fontName != fontName {
-      context.coordinator.settings = settings
-      context.coordinator.fontName = fontName
-      relook(scroll, tv, context.coordinator)
-    }
-    context.coordinator.focus = focus
-    if context.coordinator.focusRequests != focusRequests {
-      context.coordinator.focusRequests = focusRequests
-      let coordinator = context.coordinator
-      if focus {
-        DispatchQueue.main.async {
-          // Still so: another pane may have been picked since.
-          guard coordinator.focus, let window = tv.window, window.firstResponder !== tv, !TerminalPanelMarker.covers(tv) else { return }
-          window.makeFirstResponder(tv)
-        }
-      }
-    }
     let reloaded = context.coordinator.reloads != reloads
     context.coordinator.reloads = reloads
     let changed: Bool
@@ -1896,60 +1834,23 @@ struct PlainTextEditor: NSViewRepresentable {
       // Replaced from disk: keep the caret roughly in place; old undo steps no longer apply.
       let selection = tv.selectedRange()
       setText(tv, text)
-      context.coordinator.restyle(tv)
       let len = (text as NSString).length
       tv.setSelectedRange(NSRange(location: min(selection.location, len), length: 0))
       tv.clearUndo(storage: reloaded)
     }
-    context.coordinator.apply(jump: lineJump, to: tv, follows: followsJumps)
-  }
-
-  private var fontName: String? { settings.map(CodeEditorHost.fontName) ?? ThemeState.shared.resolvedMonoFontName }
-
-  private var look: (font: NSFont, paragraph: NSParagraphStyle) {
-    let paragraph = NSMutableParagraphStyle()
-    guard let settings else {
-      paragraph.lineHeightMultiple = 1.15
-      return (fontName.flatMap { NSFont(name: $0, size: 13) } ?? .monospacedSystemFont(ofSize: 13, weight: .regular), paragraph)
-    }
-    paragraph.lineHeightMultiple = settings.lineHeight
-    return (CodeEditorHost.font(settings), paragraph)
-  }
-
-  /// Re-applies font/line-height while preserving the top visible line.
-  private func relook(_ scroll: NSScrollView, _ tv: ScratchTextView, _ coordinator: Coordinator) {
-    guard let storage = tv.textStorage, let layout = tv.layoutManager, let container = tv.textContainer else { return }
-    let clip = scroll.contentView, look = look
-    let top = clip.bounds.minY > 1 && storage.length > 0
-      ? layout.characterIndexForGlyph(at: layout.glyphIndex(
-        for: NSPoint(x: 0, y: clip.bounds.minY - tv.textContainerOrigin.y), in: container)) : nil
-    coordinator.baseFont = look.font
-    tv.defaultParagraphStyle = look.paragraph
-    tv.typingAttributes[.font] = look.font
-    tv.typingAttributes[.paragraphStyle] = look.paragraph
-    storage.addAttributes([.font: look.font, .paragraphStyle: look.paragraph], range: NSRange(location: 0, length: storage.length))
-    coordinator.restyle(tv)
-    guard let top, top < storage.length else { return }
-    layout.ensureLayout(for: container)
-    let row = layout.lineFragmentRect(forGlyphAt: layout.glyphIndexForCharacter(at: top), effectiveRange: nil)
-    clip.scroll(to: NSPoint(x: clip.bounds.minX, y: row.minY + tv.textContainerOrigin.y))
-    scroll.reflectScrolledClipView(clip)
   }
 
   static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
     (scroll.documentView as? ScratchTextView)?.clearUndo()
   }
 
-  private static var themeKey: String { "\(Theme.palette.id)|\(NSColor(Theme.accent))|\(NSColor(Theme.text))" }
-
-  /// Re-applies theme colors (AppKit copies them). Compares `appliedText`, not `tv.textColor`
-  /// (which returns the first character's color, e.g. a styled heading accent).
+  /// Re-applies theme colors (AppKit copies them). Compares `appliedText`, not `tv.textColor`.
   private static func applyTheme(_ scroll: NSScrollView, _ tv: ScratchTextView, _ coordinator: Coordinator) {
     let text = tv.applyPlainTheme(in: scroll)
     guard coordinator.appliedText != text else { return }
     coordinator.appliedText = text
     tv.typingAttributes[.foregroundColor] = text
-    tv.textColor = text  // recolors existing text too (styled text is restyled after)
+    tv.textColor = text
   }
 
   /// Replace all text with the editor's attributes (`string =` would keep stale ones).
@@ -1961,55 +1862,15 @@ struct PlainTextEditor: NSViewRepresentable {
     var text: Binding<String>
     var reloads = 0
     var csvRevision: Int?
-    let styling: Bool
-    /// Editor's base font (`tv.font` returns the first character's font, e.g. a bold heading).
-    var baseFont: NSFont?
-    var themeKey = ""
-    var settings: EditorSettings?
-    var fontName: String?
-    var focus = false
-    var focusRequests = 0
     var appliedText: NSColor?
-    var lastJumpID: UUID?
-    init(text: Binding<String>, styling: Bool) {
+    init(text: Binding<String>) {
       self.text = text
-      self.styling = styling
     }
 
     func textDidChange(_ notification: Notification) {
       guard let tv = notification.object as? ScratchTextView else { return }
       tv.highlightedLine = nil
       text.wrappedValue = tv.string
-      restyle(tv)
-    }
-
-    @MainActor func restyle(_ tv: NSTextView) {
-      guard styling, let storage = tv.textStorage, let font = baseFont else { return }
-      // Leave text being composed (an input method's marked text) alone until it's committed.
-      guard !tv.hasMarkedText() else { return }
-      MarkdownSourceStyler.apply(to: storage, font: font)
-    }
-
-    @MainActor func apply(jump: MarkdownLineJump?, to tv: ScratchTextView, follows: Bool = true) {
-      guard let jump else {
-        lastJumpID = nil
-        tv.highlightedLine = nil
-        return
-      }
-      guard jump.id != lastJumpID else { return }
-      lastJumpID = jump.id
-      guard follows else { return }
-      tv.highlightedLine = jump.line
-      // Wait for layout when the editor just mounted and has no viewport height yet.
-      DispatchQueue.main.async { [weak tv, weak self] in
-        guard let tv, self?.lastJumpID == jump.id else { return }
-        if !tv.scrollToLine(jump.line) {
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak tv, weak self] in
-            guard let tv, self?.lastJumpID == jump.id else { return }
-            _ = tv.scrollToLine(jump.line)
-          }
-        }
-      }
     }
   }
 }
