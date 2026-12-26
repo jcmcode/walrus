@@ -12,9 +12,51 @@ final class PromptRecall {
   /// Newest prompts last, per thread.
   var prompts: [UUID: [Prompt]] = [:]
   var warmed: [UUID: Date] = [:]
-  /// Of composers that went off screen with a draft set aside, per thread (or project, for a new
-  /// chat). Memory only: after a quit, the text that was in the box is the draft.
-  var histories: [UUID: PromptHistory] = [:]
+  /// The only record of what ⌘↑ is showing and which draft it set aside, per thread (or project, for
+  /// its new chat), whichever composers show it. A send ends it, or anything that leaves the saved
+  /// draft as all there is. Memory only: after a quit, the saved draft is what is left.
+  private(set) var histories: [UUID: PromptHistory] = [:]
+
+  /// The text to show for ⌘↑ / ⌘↓ in a box showing `shown`, if any.
+  func step(_ id: UUID, older: Bool, shown: String, source: () -> [String]) -> String? {
+    var history = histories[id] ?? PromptHistory()
+    let next = history.step(older: older, current: shown, source: source)
+    keep(history, for: id)
+    return next
+  }
+
+  /// What to save as the draft now that a box went from `shown` to `text`.
+  func edited(_ id: UUID, from shown: String, to text: String) -> String {
+    guard var history = histories[id] else { return text }
+    let draft = history.edit(from: shown, to: text)
+    keep(history, for: id)
+    return draft
+  }
+
+  func rewritten(_ id: UUID, to draft: String) {
+    guard var history = histories[id] else { return }
+    history.rewritten(to: draft)
+    keep(history, for: id)
+  }
+
+  /// `shown` is on its way: the recall, if any, and the draft to put in its place.
+  func sent(_ id: UUID, showing shown: String) -> (history: PromptHistory, draft: String)? {
+    guard let history = histories.removeValue(forKey: id), let draft = history.draft(afterSending: shown) else { return nil }
+    return (history, draft)
+  }
+
+  /// A send that `sent` let go of came back.
+  func unsent(_ id: UUID, _ history: PromptHistory, text: String) {
+    var history = history
+    history.unsent(text)
+    keep(history, for: id)
+  }
+
+  func forget(_ id: UUID) { histories[id] = nil }
+
+  private func keep(_ history: PromptHistory, for id: UUID) {
+    histories[id] = history.cursor == nil ? nil : history
+  }
 
   /// Threads read per project, most recently updated first.
   nonisolated static let maxThreads = 12
@@ -39,6 +81,7 @@ extension AppModel {
     if let id = TranscriptCommands.shared.activeThread(self) {
       return threadInfo(for: id).flatMap { takesMessage($0) ? .thread(id) : nil }
     }
+    guard !codeHidesPanes else { return nil }  // behind the editor or the terminal
     let empty = config.unifiedByDefault && showingWorkspace && workspace.root == nil
     guard let project = project(newChatProject) ?? (empty ? newThreadTarget : nil),
       !newChatStarting.contains(project.id)
@@ -50,10 +93,12 @@ extension AppModel {
 
   /// Thread › Attach Files… and ⌘K.
   func attachFiles() {
-    var target = attachTarget
+    var target = attachTarget, window = mainWindow
     if NSApp.keyWindow?.sheetParent != nil {
       // A subagent's sheet takes the files; under any other, nothing does.
-      target = TranscriptCommands.shared.active(self).map { .thread($0.thread) }
+      window = NSApp.keyWindow
+      target = TranscriptCommands.shared.active(self).flatMap { threadInfo(for: $0.thread) }
+        .flatMap { takesMessage($0) ? .thread($0.id) : nil }
     } else if mainWindow?.attachedSheet != nil {
       target = nil
     } else {
@@ -63,12 +108,23 @@ extension AppModel {
       if !Snapshots.isIsolatedRun { NSSound.beep() }
       return
     }
-    AttachButton.pick { [weak self] files in
-      switch target {
-      case .thread(let id): self?.attach(files, to: id)
-      case .newChat(let project): self?.newChatPicks = NewChatPicks(project: project.id, files: files)
+    AttachButton.pick(in: window) { [weak self] files in self?.attach(files, to: target) }
+  }
+
+  /// The chat may be gone, or its first message on its way, by the time files are picked and copied.
+  private func attach(_ files: [Attachment], to target: AttachTarget) {
+    switch target {
+    case .thread(let id):
+      if let thread = threadInfo(for: id), takesMessage(thread) { return attach(files, to: id) }
+    case .newChat(let project):
+      if projects.contains(where: { $0.id == project.id }), !newChatStarting.contains(project.id) {
+        newChatAttachments[project.id] = AttachmentStaging.merge(newChatAttachments[project.id] ?? [], files)
+        newChatTrayRevision += 1
+        return
       }
     }
+    if !Snapshots.isIsolatedRun { NSSound.beep() }
+    Task.detached(priority: .utility) { for file in files { AttachmentStaging.discard(file) } }
   }
 
   /// Even the same files make a new tray: a check or missing-file notice belonged to the old one.
@@ -86,9 +142,8 @@ extension AppModel {
   }
 
   /// A file check may finish with a different thread, or no editor, on screen: name the session.
-  /// `kept` is the draft a recalled prompt had set aside (`PromptHistory.aside`). It is the draft
-  /// again once `text` is sent.
-  func submitComposerDraft(_ text: String, in session: ThreadSession, keeping kept: String? = nil) {
+  /// `shown` is the box's own text, when `text` has more added to it.
+  func submitComposerDraft(_ text: String, in session: ThreadSession, showing shown: String? = nil) {
     let id = session.thread.id
     guard existingSession(id) === session, session.acceptsSends, !session.returningEdit else { return }
     // The composer is disabled for a missing checkout; this stops a key path that slips past.
@@ -97,7 +152,7 @@ extension AppModel {
       return
     }
     let tray = draftAttachments[id] ?? []
-    guard !tray.isEmpty else { return sendComposerDraft(text, attachments: [], in: session, keeping: kept) }
+    guard !tray.isEmpty else { return sendComposerDraft(text, attachments: [], in: session, showing: shown ?? text) }
     guard session.composerFileCheck == nil else { return }
     let revision = composerRevision(id), draft = drafts[id], stops = session.stopCount
     session.composerFileCheck = Task { @MainActor [weak self, weak session, probeComposerFiles] in
@@ -116,14 +171,16 @@ extension AppModel {
         if !Snapshots.isIsolatedRun { NSSound.beep() }
         return
       }
-      sendComposerDraft(text, attachments: tray, in: session, keeping: kept)
+      sendComposerDraft(text, attachments: tray, in: session, showing: shown ?? text)
     }
   }
 
   private func sendComposerDraft(
-    _ text: String, attachments: [Attachment], in session: ThreadSession, keeping kept: String?
+    _ text: String, attachments: [Attachment], in session: ThreadSession, showing shown: String
   ) {
     let id = session.thread.id
+    // The draft a recalled prompt had set aside is the draft again.
+    let kept = promptRecall.sent(id, showing: shown)?.draft
     // The host's outbox gets the prompt and the cleared draft in one write.
     let submission = recordSubmission(session, text: text, attachments: attachments, keeping: kept)
     drafts[id] = kept

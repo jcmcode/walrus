@@ -92,6 +92,8 @@ final class TranscriptScrolling: NSObject, ObservableObject {
   }
 
   func jumpToLatest() {
+    // Keys answer the approval there only once there has been time to see it.
+    approvalCard?.shown = ProcessInfo.processInfo.systemUptime
     suspended = false
     setFollowing(true)
     loops.reset()
@@ -377,10 +379,10 @@ extension TranscriptScrolling {
       shownFor: ProcessInfo.processInfo.systemUptime - card.shown)
   }
 
-  /// The next key press answers, once there has been time to see the card.
-  func revealApproval() {
-    approvalCard?.shown = ProcessInfo.processInfo.systemUptime
-    jumpToLatest()
+  /// For a click, which is on the card already: not one meant for the request that was there before.
+  func approvalTakesClicks(_ prompt: String) -> Bool {
+    guard let card = approvalCard, card.prompt == prompt else { return false }
+    return ProcessInfo.processInfo.systemUptime - card.shown >= ApprovalGate.minimumView
   }
 }
 

@@ -463,12 +463,8 @@ final class AppModel {
   var newChatProject: UUID?
   /// Projects whose new chat is starting: shows progress and blocks double sends.
   var newChatStarting: Set<UUID> = []
-  /// Files picked from the menu or ⌘K for the new chat on screen, which takes them into its tray.
-  var newChatPicks: NewChatPicks?
-  struct NewChatPicks: Equatable {
-    let project: UUID
-    let files: [Attachment]
-  }
+  /// Bumped when `newChatAttachments` was changed from outside the new chat on screen.
+  var newChatTrayRevision = 0
   /// The last failed new-chat send per project, shown in its composer until the next send.
   var newChatErrors: [UUID: String] = [:]
   /// Memory only, and not observed: only the new-chat view reads it, on appear.
@@ -614,7 +610,7 @@ final class AppModel {
   private(set) var fileIndexErrors: [String: String] = [:]
   /// So the palette and composer don't re-run a slow failing `git ls-files` on every open.
   @ObservationIgnored private var fileIndexFailedAt: [String: Date] = [:]
-  @ObservationIgnored private var fileIndexFreshUntil: [String: Date] = [:]
+  @ObservationIgnored private var fileIndexFreshUntil: [String: TimeInterval] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
 
   /// The changes are on screen: a tab of the editor in Code view, else the panel on the right.
@@ -694,7 +690,7 @@ final class AppModel {
   /// For a file search about to start: files come and go while agents work. The old list stays up
   /// meanwhile. A scan is reused for a few seconds, or longer where it is slow.
   func freshenFileIndex(for cwd: String) async {
-    if fileIndex[cwd] != nil, let fresh = fileIndexFreshUntil[cwd], fresh > Date() { return }
+    if fileIndex[cwd] != nil, let fresh = fileIndexFreshUntil[cwd], fresh > ProcessInfo.processInfo.systemUptime { return }
     _ = await loadFileIndex(for: cwd, keepingOld: true)
   }
 
@@ -711,11 +707,16 @@ final class AppModel {
       guard force else { return files }
       if let newer = indexingDirectories[cwd] { return await newer.value }
     }
+    let known = fileIndex[cwd]
     let pending = Task {
-      let started = Date()
-      let listing = await Task.detached(priority: .utility) { FileIndex.listing(cwd: cwd) }.value
-      fileIndexFreshUntil[cwd] = Date().addingTimeInterval(max(5, -started.timeIntervalSinceNow * 10))
-      let files = listing.files.sorted()
+      // Sorted and compared there too: a big repository has tens of thousands of paths.
+      let (listing, files, changed, took) = await Task.detached(priority: .utility) {
+        let started = ProcessInfo.processInfo.systemUptime
+        let listing = FileIndex.listing(cwd: cwd)
+        let files = listing.files.sorted()
+        return (listing, files, files != known, ProcessInfo.processInfo.systemUptime - started)
+      }.value
+      fileIndexFreshUntil[cwd] = ProcessInfo.processInfo.systemUptime + max(5, took * 10)
       if listing.error != nil, keepingOld, let old = fileIndex[cwd] {
         fileIndexFailedAt[cwd] = Date()
         indexingDirectories[cwd] = nil
@@ -726,7 +727,7 @@ final class AppModel {
         if fileIndex[cwd] != nil { fileIndex[cwd] = nil }
       } else {
         fileIndexFailedAt[cwd] = nil
-        if fileIndex[cwd] != files { fileIndex[cwd] = files }
+        if changed { fileIndex[cwd] = files }
       }
       if fileIndexErrors[cwd] != listing.error { fileIndexErrors[cwd] = listing.error }
       indexingDirectories[cwd] = nil
@@ -778,6 +779,7 @@ final class AppModel {
     guard merged != draft else { return }
     existingSession(thread)?.cancelComposerFileCheck()
     drafts[thread] = merged
+    promptRecall.rewritten(thread, to: merged)
     draftRestores[thread, default: 0] += 1
     if focus {
       if let closed = closedChat, closed.id == thread {
@@ -1839,7 +1841,7 @@ final class AppModel {
   func previewFiles(_ files: [String], in cwd: String) {
     guard Snapshots.isIsolatedRun else { return }
     fileIndex[cwd] = files
-    fileIndexFreshUntil[cwd] = .distantFuture
+    fileIndexFreshUntil[cwd] = .infinity
   }
 
   /// For snapshots.
@@ -2087,6 +2089,7 @@ final class AppModel {
     if newThreadProject?.id == project.id { newThreadProject = nil }
     newChatDrafts[project.id] = nil
     newChatAttachments[project.id] = nil
+    promptRecall.forget(project.id)
     newChatErrors[project.id] = nil
     forgetCheckouts()
     // The project folder's own terminals go like those of its chats.
@@ -2237,6 +2240,7 @@ final class AppModel {
       activity[thread.id] = nil
       // Any write to `drafts`, even a no-op, invalidates each composer and queues a save.
       if drafts[thread.id] != nil { drafts[thread.id] = nil }
+      promptRecall.forget(thread.id)
       removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
       subagentCoordinator.noteThreadDeleted(thread.id)
       if sessionHost == nil { store.deleteTranscript(thread.id) }

@@ -39,6 +39,7 @@ extension AppModel {
     let tray = files.isEmpty ? draftAttachments[thread] : AttachmentStaging.merge(files, draftAttachments[thread] ?? [])
     draftStore.takeReturns(prompts.compactMap(\.id), thread: thread, into: next, tray: tray)
     drafts = next
+    promptRecall.rewritten(thread, to: merged)
     if !files.isEmpty { setComposerAttachments(tray, for: thread) }
     draftRestores[thread, default: 0] += 1
   }

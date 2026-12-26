@@ -156,6 +156,8 @@ enum UnifiedChatSnapshots: SnapshotArea {
         "⌘↑ in a new chat recalls the project's prompts and keeps the draft")
       arrow(125)
       check(editor.string == "my idea", "⌘↓ in a new chat gives the draft back")
+      arrow(126)
+      checkFailedSend(model, project: project, recalled: editor.string)
     } else { check(false, "new chat editor mounted") }
     window.close()
     model.newChatDrafts.removeAll()
@@ -245,6 +247,38 @@ enum UnifiedChatSnapshots: SnapshotArea {
     model.setUnified(thread, true)
 
     checkRouting(model, project: project, other: other, thread: thread)
+  }
+
+  /// A recalled prompt that can't be sent comes back with the draft it had replaced still aside,
+  /// though the new chat was left and reopened while it was on its way.
+  private static func checkFailedSend(_ model: AppModel, project: Project, recalled: String) {
+    let probe = model.probeComposerFiles
+    defer { model.probeComposerFiles = probe }
+    var pending: CheckedContinuation<[Bool]?, Never>?
+    model.probeComposerFiles = { _ in await withCheckedContinuation { pending = $0 } }
+    var failure: String??
+    Task {
+      failure = await model.startNewChat(
+        in: project, agent: "claude", launch: .init(), text: recalled,
+        attachments: [Attachment(kind: .file, path: "/nonexistent/walrus-check.txt")], newWorktree: false,
+        rememberLaunch: false)
+    }
+    Snapshots.wait(upTo: 3, step: 0.02) { pending != nil }
+    check(model.newChatDrafts[project.id] == "my idea", "sending a recalled prompt in a new chat gives the draft back")
+    let view = NewChatView(project: project, previewOffers: [], previewAgent: "claude", previewIsRepository: true)
+    let (window, host) = Snapshots.mount(view, model, size: CGSize(width: 760, height: 620))
+    defer { window.discard() }
+    Snapshots.spin(0.3)
+    pending?.resume(returning: [false])
+    Snapshots.wait(upTo: 3, step: 0.02) { failure != nil }
+    Snapshots.spin(0.3)
+    guard let editor = host.firstDescendant(of: ComposerNSTextView.self) else { return check(false, "reopened new chat") }
+    check(failure != .some(nil) && editor.string == recalled, "a failed first message is back in a reopened new chat")
+    if let key = Snapshots.keyDown(code: 125, .command, in: window) { editor.keyDown(with: key) }
+    Snapshots.spin(0.2)
+    check(editor.string == "my idea" && model.newChatDrafts[project.id] == "my idea",
+      "and ⌘↓ still gives the draft it replaced")
+    model.newChatAttachments[project.id] = nil
   }
 
   private static func check(_ ok: Bool, _ what: String) {

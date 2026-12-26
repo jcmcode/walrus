@@ -210,6 +210,27 @@ enum ComposerKeyChecks {
     expect(back.string == recalled + "?", "the edited prompt after leaving: \(back.string)")
     pressBack(down, .command)
     expect(back.string == "half a thought", "the draft after leaving: \(back.string)")
+    // Clearing a recalled prompt doesn't clear the saved draft.
+    pressBack(up, .command)
+    back.selectAll(nil)
+    back.insertText("", replacementRange: back.selectedRange())
+    settle()
+    expect(back.string.isEmpty && r.model.drafts[id] == "half a thought", "clearing a recalled prompt cost the draft")
+    pressBack(down, .command)
+    // Edited in one message box of the thread, sent from another.
+    let (sheet, second) = mount(s, in: r.model, size: CGSize(width: 700, height: 160))
+    if let second {
+      pressBack(up, .command)
+      back.insertText("~", replacementRange: back.selectedRange())
+      settle()
+      expect(second.string == back.string && back.string.hasSuffix("~"), "the peer didn't take the edit: \(second.string)")
+      if let e = Snapshots.keyDown(code: 36, in: sheet) { second.keyDown(with: e) }
+      settle()
+      expect(back.string == "half a thought" && second.string == "half a thought",
+        "a send from the other composer cost the draft: \(back.string) / \(second.string)")
+    } else { expect(false, "no second editor") }
+    sheet.discard()
+    settle()
     // Sending a recalled prompt as it is brings the draft back.
     pressBack(up, .command)
     let sent = back.string, count = s.items.filter { $0.kind == .user }.count

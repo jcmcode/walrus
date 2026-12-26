@@ -124,7 +124,7 @@ struct TranscriptView: View {
       PermissionCard(prompt: p, device: model.deviceLabel(session.thread)) { id in
         if DemoData.isEnabled { return demoPermission = nil }
         // The second click of a double-click must not answer the request that took this one's place.
-        guard scrolling.approvalGate(p.id) != .wait else { return }
+        guard scrolling.approvalTakesClicks(p.id) else { return }
         session.respond(promptID: p.id, optionID: id)
       }
       .background(ApprovalCardMarker(prompt: p.id, scrolling: scrolling).accessibilityHidden(true))

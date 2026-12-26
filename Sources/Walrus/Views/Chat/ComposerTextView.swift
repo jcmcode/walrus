@@ -387,6 +387,8 @@ final class ComposerNSTextView: NSTextView {
   }
 
   override func keyDown(with event: NSEvent) {
+    // Out of sight behind another pane or the editor, until it has let go of the keyboard.
+    if coordinator?.covered == true { return }
     // Let an IME finish composing before Return/Escape/arrows mean anything to us.
     if isEditable, !hasMarkedText(), let key = Self.key(for: event), let c = coordinator {
       let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])

@@ -13,15 +13,15 @@ package enum ApprovalGate: Equatable, Sendable {
   package static let minimumView: TimeInterval = 0.3
 
   /// `card` and `viewport` are vertical extents in one coordinate space; nil when no card is drawn.
-  /// At the bottom of the transcript the card's buttons are always in view, even if a long one's
-  /// top is not, so `following` is enough.
+  /// At the bottom of the transcript (`following`) the end of the card, with its buttons, is enough:
+  /// one taller than the pane never fits.
   package static func decide(
     following: Bool, card: ClosedRange<CGFloat>?, viewport: ClosedRange<CGFloat>, shownFor: TimeInterval
   ) -> ApprovalGate {
     guard let card else { return .reveal }
     // Rounding can leave an edge a point outside.
-    let inView = viewport.lowerBound <= card.lowerBound + 2 && card.upperBound <= viewport.upperBound + 2
-    guard following || inView else { return .reveal }
+    let end = card.upperBound > viewport.lowerBound && card.upperBound <= viewport.upperBound + 2
+    guard end, following || viewport.lowerBound <= card.lowerBound + 2 else { return .reveal }
     return shownFor < minimumView ? .wait : .answer
   }
 }

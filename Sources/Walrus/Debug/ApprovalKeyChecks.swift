@@ -43,7 +43,9 @@ enum ApprovalKeyChecks {
     let s = model.session(for: thread, cachedItems: (0..<40).map {
       ChatItem(id: "old-\($0)", kind: $0 % 2 == 0 ? .user : .assistant, text: "Message \($0).\n\nA second paragraph.")
     })
-    s.updateSpec(AgentSpec(id: "check", name: "Check", command: ["/usr/bin/python3", agent.path]))
+    let spec = AgentSpec(id: "check", name: "Check", command: ["/usr/bin/python3", agent.path])
+    model.config.agents = [spec]
+    s.updateSpec(spec)
     defer {
       s.terminateNow()
       Snapshots.spin(0.2)
@@ -127,5 +129,60 @@ enum ApprovalKeyChecks {
     seen()
     enter()
     ended("⏎ didn't allow the request once it was shown")
+
+    // The pill brings the request back like the key does, with the same moment to read it.
+    scrollUp()
+    let pill = ask(1)
+    seen()
+    scrolling.jumpToLatest()
+    enter()
+    expect(s.permission?.id == pill, "⏎ answered right after the pill was clicked")
+    seen()
+    enter()
+    ended("⏎ didn't allow the request the pill showed")
+
+    window.discard()
+    zoomChecks(model, s, expect: expect, ask: ask)
+  }
+
+  /// A chat behind a zoomed pane keeps its place in the window. Its message box must not keep the
+  /// keyboard there.
+  private static func zoomChecks(
+    _ model: AppModel, _ s: ThreadSession, expect: (Bool, String) -> Void, ask: (Int) -> String?
+  ) {
+    let thread = s.thread
+    let other = ThreadInfo(projectID: thread.projectID, agent: "check", title: "other", cwd: thread.cwd)
+    model.threads.append(other)
+    _ = model.session(for: other, cachedItems: [])
+    guard model.placeThread(other.id, beside: thread.id, edge: .trailing), let root = model.workspace.root else {
+      return expect(false, "no split to zoom in")
+    }
+    let (window, host) = Snapshots.mount(WorkspaceView(root: root), model, size: CGSize(width: 1100, height: 600))
+    defer { window.discard() }
+    Snapshots.spin(0.6)
+    guard let transcript = TranscriptCommands.shared.controller(for: thread.id, in: window)?.scrollState,
+      let mine = host.descendants(of: ComposerNSTextView.self).min(by: {
+        $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX
+      })
+    else { return expect(false, "no split composer") }
+    func enter() {
+      if let key = Snapshots.keyDown(code: 36, in: window) { mine.keyDown(with: key) }
+    }
+    window.makeFirstResponder(mine)
+    Snapshots.spin(0.3)
+    expect(mine.isEditable && window.firstResponder === mine, "the split chat's message box doesn't take the keyboard")
+    let id = ask(1)
+    Snapshots.spin(ApprovalGate.minimumView + 0.3)
+    expect(id.map { transcript.approvalGate($0) } == .answer, "the split chat's request isn't in view")
+    model.toggleZoom(other.id)
+    Snapshots.spin(0.4)
+    expect(window.firstResponder !== mine, "a chat behind a zoomed pane kept the keyboard")
+    enter()
+    Snapshots.spin(0.1)
+    expect(s.permission?.id == id, "⏎ answered a request behind a zoomed pane")
+    model.toggleZoom(other.id)
+    Snapshots.spin(0.5)
+    enter()
+    expect(Snapshots.wait(upTo: 5, step: 0.02) { s.permission == nil }, "⏎ stayed dead once the chat was back")
   }
 }
