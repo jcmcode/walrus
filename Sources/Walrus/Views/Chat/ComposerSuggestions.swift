@@ -30,10 +30,7 @@ struct ComposerSuggestions: View {
 
   private var slashMatches: [SessionChoice] {
     guard text.hasPrefix("/"), !text.contains(where: { $0 == " " || $0 == "\n" || $0 == "\t" }) else { return [] }
-    let q = text.dropFirst().lowercased()
-    return commands.filter {
-      q.isEmpty || $0.name.lowercased().trimmingPrefix("/").contains(q)
-    }
+    return SlashCommands.matches(commands, query: String(text.dropFirst()))
   }
 
   private var mentionQuery: (range: NSRange, query: String)? {
@@ -55,7 +52,7 @@ struct ComposerSuggestions: View {
     guard mentionQuery != nil else { return false }
     // A failed listing leaves the index nil for good; waiting on it would swallow Enter and Tab.
     if mentionError != nil { return false }
-    return model.fileIndex[cwd] == nil || fileSearch != state.results.request
+    return model.fileIndex[cwd] == nil || !state.results.answers(fileSearch)
   }
 
   /// `git ls-files` failed, so the list is missing, not empty.
@@ -82,8 +79,13 @@ struct ComposerSuggestions: View {
     }
     .fileSearch(fileSearch, results: $state.results)
     .task(id: mentionQuery == nil ? nil : cwd) {
-      guard mentionQuery != nil, model.fileIndex[cwd] == nil else { return }
-      _ = await model.loadFileIndex(for: cwd)
+      guard mentionQuery != nil else { return }
+      await model.freshenFileIndex(for: cwd)
+    }
+    .onChange(of: fileMatches) { old, new in
+      // Files that came or went meanwhile must not move the selection to another one.
+      guard state.index > 0, slashMatches.isEmpty else { return }
+      state.index = old.indices.contains(state.index) ? new.firstIndex(of: old[state.index]) ?? 0 : 0
     }
     .onChange(of: text) {
       if state.pending?.text != text { state.pending = nil }
@@ -120,7 +122,7 @@ struct ComposerSuggestions: View {
       else { return false }
     case .up, .down:
       let commands = slashMatches.count
-      let count = commands > 0 ? min(commands, 8) : fileMatches.count
+      let count = commands > 0 ? commands : fileMatches.count
       guard count > 0 else { return false }
       state.index = min(count - 1, max(0, state.index + (key == .up ? -1 : 1)))
     default: return false
@@ -147,21 +149,40 @@ struct ComposerSuggestions: View {
     apply(change.text)
   }
 
+  private static let slashRow: CGFloat = 25
+  private static let slashRowsShown = 8
+
   private var slashPopup: some View {
-    popup("Commands") {
-      ForEach(Array(slashMatches.prefix(8).enumerated()), id: \.element.id) { i, c in
-        popupRow(i, onTap: { completeSlash(c) }) {
-          HStack(spacing: 8) {
-            Text("/" + c.name.trimmingPrefix("/"))
-              .font(Theme.mono(12, .medium))
-              .foregroundStyle(i == state.index ? Theme.accent : Theme.text)
-            if let d = c.detail {
-              Text(d).font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted).lineLimit(1)
-            }
-            Spacer()
+    let matches = slashMatches
+    let scrolls = matches.count > Self.slashRowsShown
+    return popup("Commands", count: scrolls ? "\(min(state.index, matches.count - 1) + 1) of \(matches.count)" : nil) {
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(spacing: 1) {
+            ForEach(Array(matches.enumerated()), id: \.offset) { i, c in slashRow(i, c) }
           }
         }
+        .scrollDisabled(!scrolls)
+        .frame(height: CGFloat(min(matches.count, Self.slashRowsShown)) * (Self.slashRow + 1) - 1)
+        .onChange(of: state.index) { _, i in proxy.scrollTo(i) }
+        .onChange(of: text) { proxy.scrollTo(0) }
       }
+    }
+  }
+
+  private func slashRow(_ i: Int, _ c: SessionChoice) -> some View {
+    popupRow(i, onTap: { completeSlash(c) }) {
+      HStack(spacing: 8) {
+        Text("/" + c.name.trimmingPrefix("/"))
+          .font(Theme.mono(12, .medium))
+          .foregroundStyle(i == state.index ? Theme.accent : Theme.text)
+          .lineLimit(1)
+        if let d = c.detail {
+          Text(d).font(Theme.ui(11.5)).foregroundStyle(Theme.textMuted).lineLimit(1)
+        }
+        Spacer()
+      }
+      .frame(height: Self.slashRow - 10)
     }
   }
 
@@ -193,11 +214,14 @@ struct ComposerSuggestions: View {
     }
   }
 
-  private func popup(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
+  private func popup(_ title: String, count: String? = nil, @ViewBuilder rows: () -> some View) -> some View {
     VStack(alignment: .leading, spacing: 1) {
       HStack {
         SectionLabel(title)
         Spacer()
+        if let count {
+          Text(count).font(Theme.mono(10)).monospacedDigit().foregroundStyle(Theme.textFaint)
+        }
         KeyHint("⇥")
       }
       .padding(.horizontal, 10).padding(.top, 5).padding(.bottom, 3)

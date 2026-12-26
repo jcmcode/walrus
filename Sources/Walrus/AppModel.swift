@@ -608,6 +608,7 @@ final class AppModel {
   private(set) var fileIndexErrors: [String: String] = [:]
   /// So the palette and composer don't re-run a slow failing `git ls-files` on every open.
   @ObservationIgnored private var fileIndexFailedAt: [String: Date] = [:]
+  @ObservationIgnored private var fileIndexFreshUntil: [String: Date] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
 
   /// The changes are on screen: a tab of the editor in Code view, else the panel on the right.
@@ -684,13 +685,17 @@ final class AppModel {
     }
   }
 
-  func refreshFileIndex(for cwd: String) {
-    Task { _ = await loadFileIndex(for: cwd) }
+  /// For a file search about to start: files come and go while agents work. The old list stays up
+  /// meanwhile. A scan is reused for a few seconds, or longer where it is slow.
+  func freshenFileIndex(for cwd: String) async {
+    if fileIndex[cwd] != nil, let fresh = fileIndexFreshUntil[cwd], fresh > Date() { return }
+    _ = await loadFileIndex(for: cwd, keepingOld: true)
   }
 
   /// Callers share one disk scan per checkout. A failed listing leaves `fileIndex[cwd]` nil;
-  /// retries are spaced 10 s apart unless `force` (the Refresh button).
-  func loadFileIndex(for cwd: String, force: Bool = false) async -> [String] {
+  /// retries are spaced 10 s apart unless `force` (the Refresh button). `keepingOld`: a list there
+  /// already outlives a failure, such as Git timing out.
+  func loadFileIndex(for cwd: String, force: Bool = false, keepingOld: Bool = false) async -> [String] {
     guard !RemoteAnchor.isAnchor(cwd) else { return [] }
     if !force, let failed = fileIndexFailedAt[cwd], Date().timeIntervalSince(failed) < 10 {
       return fileIndex[cwd] ?? []
@@ -701,8 +706,15 @@ final class AppModel {
       if let newer = indexingDirectories[cwd] { return await newer.value }
     }
     let pending = Task {
+      let started = Date()
       let listing = await Task.detached(priority: .utility) { FileIndex.listing(cwd: cwd) }.value
+      fileIndexFreshUntil[cwd] = Date().addingTimeInterval(max(5, -started.timeIntervalSinceNow * 10))
       let files = listing.files.sorted()
+      if listing.error != nil, keepingOld, let old = fileIndex[cwd] {
+        fileIndexFailedAt[cwd] = Date()
+        indexingDirectories[cwd] = nil
+        return old
+      }
       if listing.error != nil {
         fileIndexFailedAt[cwd] = Date()
         if fileIndex[cwd] != nil { fileIndex[cwd] = nil }
@@ -1821,6 +1833,7 @@ final class AppModel {
   func previewFiles(_ files: [String], in cwd: String) {
     guard Snapshots.isIsolatedRun else { return }
     fileIndex[cwd] = files
+    fileIndexFreshUntil[cwd] = .distantFuture
   }
 
   /// For snapshots.
