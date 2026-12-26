@@ -302,7 +302,8 @@ private final class AskButton: NSButton {
     image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
     title = "Ask Agent  ⌘L"
     imagePosition = .imageLeading
-    bezelStyle = .rounded
+    imageHugsTitle = true
+    isBordered = false
     controlSize = .small
     font = .systemFont(ofSize: 11, weight: .medium)
     refusesFirstResponder = true
@@ -313,6 +314,23 @@ private final class AskButton: NSButton {
 
   required init?(coder: NSCoder) { nil }
   @objc private func pressed() { run() }
+  override var intrinsicContentSize: NSSize {
+    let size = super.intrinsicContentSize
+    return NSSize(width: size.width + 16, height: size.height + 8)
+  }
+
+  // Opaque: it can lie over code, which a system bezel lets through.
+  override func draw(_ dirtyRect: NSRect) {
+    let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: Theme.radius, yRadius: Theme.radius)
+    NSColor(Theme.bg).withAlphaComponent(1).setFill()
+    shape.fill()
+    NSColor(Theme.raised).setFill()
+    shape.fill()
+    NSColor(Theme.borderStrong).setStroke()
+    shape.stroke()
+    super.draw(dirtyRect)
+  }
+
   // The text view behind would otherwise show its I-beam here.
   override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
 }
