@@ -99,7 +99,7 @@ enum MarkdownParser {
     }
     var tail = Checkpoint()
     let source = prefix.bytes == 0 ? text : String(decoding: text.utf8.dropFirst(prefix.bytes), as: UTF8.self)
-    blocks += parse(source, checkpoint: &tail, joinsLines: joinsLines)
+    blocks += parse(source, checkpoint: &tail, joinsLines: joinsLines, isStart: prefix.bytes == 0)
     let end = Checkpoint(bytes: prefix.bytes + tail.bytes, blocks: prefix.blocks + tail.blocks)
     cache.setObject(Document(text, blocks: blocks, checkpoint: end), forKey: key, cost: text.utf8.count)
     return blocks
@@ -143,7 +143,7 @@ enum MarkdownParser {
   }
 
   private static func parse(
-    _ text: String, checkpoint: inout Checkpoint, joinsLines: Bool, quoteDepth: Int = 0
+    _ text: String, checkpoint: inout Checkpoint, joinsLines: Bool, isStart: Bool = false, quoteDepth: Int = 0
   ) -> [MDBlock] {
     let raw = text.utf8.split(separator: 10, omittingEmptySubsequences: false)
     let lines = raw.enumerated().map { i, bytes in
@@ -156,18 +156,34 @@ enum MarkdownParser {
     var i = 0
     // A file's front matter is a list of settings, not a paragraph to join.
     var frontMatterEnd = 0
-    if joinsLines, quoteDepth == 0, lines.count > 2, lines[0] == "---", lines[1].contains(":") {
-      frontMatterEnd = lines.dropFirst().firstIndex(of: "---") ?? 0
+    if joinsLines, isStart, lines.count > 2, lines[0] == "---", lines[1].contains(":"),
+      let end = lines.dropFirst().prefix(while: { !$0.isEmpty }).firstIndex(of: "---")
+    {
+      frontMatterEnd = end
     }
+    var openHTML: String?  // what closes the HTML comment or <pre> the parser is inside
 
     func flushPara() {
       if !para.isEmpty {
-        let joins = joinsLines && i > frontMatterEnd
+        var joins = joinsLines && i > frontMatterEnd
+        if joinsLines {
+          // Blank lines split a comment into several paragraphs, none of which may join.
+          if openHTML != nil { joins = false }
+          openHTML = MarkdownLines.openHTML(openHTML, after: para)
+        }
         out.append(.paragraph(inline(joins ? MarkdownLines.joined(para) : para.joined(separator: "\n"))))
         para = []
       }
     }
+    /// Parsed as one, so bold or a link may wrap too. Once per item, however many lines it has.
+    func closeItem() {
+      if itemLines.count > 1, !list.isEmpty {
+        list[list.count - 1].text = inline(MarkdownLines.joined(itemLines))
+      }
+      itemLines = []
+    }
     func flushList() {
+      closeItem()
       if !list.isEmpty {
         out.append(.list(list))
         list = []
@@ -268,22 +284,19 @@ enum MarkdownParser {
       }
       if let (item, body) = listItem(line, trimmed: trimmed) {
         flushPara()
+        closeItem()
         list.append(item)
-        itemLines = [body]
+        if joinsLines { itemLines = [body] }
         i += 1
         continue
       }
       // Continuation of a list item: indented text right after it.
       if !list.isEmpty, line.hasPrefix(" ") || line.hasPrefix("\t") {
-        var last = list.removeLast()
         if joinsLines {
-          // Parsed as one, so bold or a link may wrap too. `line` keeps a hard break's spaces.
-          itemLines.append(line.trimmingCharacters(in: .newlines))
-          last.text = inline(MarkdownLines.joined(itemLines))
+          itemLines.append(line)  // `line` keeps a hard break's spaces
         } else {
-          last.text = last.text + AttributedString("\n") + inline(trimmed)
+          list[list.count - 1].text += AttributedString("\n") + inline(trimmed)
         }
-        list.append(last)
         i += 1
         continue
       }
@@ -359,12 +372,15 @@ struct MarkdownView: View, Equatable {
   private struct RenderKey: Equatable {
     let messageID: String?
     let theme: String
+    /// Saving a previewed file under another extension changes it in place.
+    let joinsLines: Bool
   }
 
   /// The source and theme let the parse task skip a redundant view update.
   private struct Rendered {
     let text: String
     let theme: String
+    let joinsLines: Bool
     let blocks: [MDBlock]
   }
 
@@ -375,7 +391,7 @@ struct MarkdownView: View, Equatable {
     self.joinsLines = joinsLines
     // Seeded from the cache so a mounted message lays out once, at its final height.
     _rendered = State(initialValue: MarkdownParser.cachedBlocks(text, messageID: messageID, joinsLines: joinsLines).map {
-      Rendered(text: text, theme: Theme.palette.colorCacheKey, blocks: $0)
+      Rendered(text: text, theme: Theme.palette.colorCacheKey, joinsLines: joinsLines, blocks: $0)
     })
   }
 
@@ -413,7 +429,7 @@ struct MarkdownView: View, Equatable {
     .foregroundStyle(Theme.text)
     .frame(maxWidth: .infinity, alignment: .leading)
     .resolvingFileLinks(in: text)  // clickable file paths (Views/Viewer/FileLinks.swift)
-    .task(id: RenderKey(messageID: messageID, theme: Theme.palette.colorCacheKey)) {
+    .task(id: RenderKey(messageID: messageID, theme: Theme.palette.colorCacheKey, joinsLines: joinsLines)) {
       let theme = Theme.palette.colorCacheKey
       let (stream, input) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
       requests = input
@@ -422,7 +438,7 @@ struct MarkdownView: View, Equatable {
       for await source in stream {
         guard !Task.isCancelled else { break }
         // Already showing these blocks (seeded from the cache on mount).
-        if let rendered, rendered.text == source, rendered.theme == theme { continue }
+        if let rendered, rendered.text == source, rendered.theme == theme, rendered.joinsLines == joinsLines { continue }
         let blocks: [MDBlock]
         if let cached = MarkdownParser.cachedBlocks(source, messageID: messageID, joinsLines: joinsLines) {
           blocks = cached
@@ -432,7 +448,7 @@ struct MarkdownView: View, Equatable {
           }.value
         }
         guard !Task.isCancelled else { break }
-        rendered = Rendered(text: source, theme: theme, blocks: blocks)
+        rendered = Rendered(text: source, theme: theme, joinsLines: joinsLines, blocks: blocks)
       }
     }
     .onChange(of: text) { _, text in requests?.yield(text) }

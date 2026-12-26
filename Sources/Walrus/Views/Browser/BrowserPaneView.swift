@@ -477,12 +477,17 @@ private struct BrowserToolbar: View {
           .focused(editing)
           .disabled(held)
           .help("Address (⌘L)")
-          // Drawn over the field, which keeps the full URL to edit and copy.
+          // Drawn over the field, which keeps the full URL to edit and copy. A click focuses the
+          // field from code, which selects the whole address, as browsers do.
           .overlay(alignment: .leading) {
             if let shortAddress {
               Text(shortAddress)
                 .font(Theme.mono(11)).foregroundStyle(Theme.text).lineLimit(1)
-                .allowsHitTesting(false).accessibilityHidden(true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { if !held { editing.wrappedValue = true } }
+                .help("Address (⌘L)")
+                .accessibilityHidden(true)
             }
           }
           .onSubmit {

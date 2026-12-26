@@ -637,7 +637,7 @@ struct ChatItemView: View {
         Hairline()
       }
       HStack(alignment: .firstTextBaseline, spacing: 6) {
-        Image(systemName: "info.circle").font(.system(size: 10.5))
+        Image(systemName: "info.circle").font(.system(size: 10.5)).accessibilityHidden(true)
         Text(item.text)
           .font(Theme.ui(11.5))
           // Notices can quote an agent's error of any length. They must wrap: text at its ideal
