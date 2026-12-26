@@ -208,6 +208,12 @@ public final class Store: @unchecked Sendable {
     }
   }
 
+  /// `thread` as a reload of the index gives it (dates lose their fractions). Nil if it can't be
+  /// encoded.
+  package static func savedForm(_ thread: ThreadInfo) -> ThreadInfo? {
+    (try? encoder.encode(thread)).flatMap { try? decoder.decode(ThreadInfo.self, from: $0) }
+  }
+
   public func loadTranscript(_ thread: UUID) -> [ChatItem] {
     (try? loadTranscriptIfPresent(thread)) ?? []
   }

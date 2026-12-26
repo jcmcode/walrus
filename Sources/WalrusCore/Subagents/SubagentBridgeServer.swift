@@ -30,6 +30,13 @@ private final class BridgeConnection: @unchecked Sendable {
 
   func shutdown() { Darwin.shutdown(fd, SHUT_RDWR) }
 
+  /// The process listening at the other end.
+  var peerPID: pid_t? {
+    var pid: pid_t = 0
+    var size = socklen_t(MemoryLayout<pid_t>.size)
+    return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 && pid > 0 ? pid : nil
+  }
+
   func write(_ data: Data) -> Bool {
     withExtendedLifetime(self) {
       writeLock.withLock { writeAll(data) }
@@ -386,6 +393,9 @@ public final class SubagentBridgeClient: @unchecked Sendable {
   deinit { close() }
 
   public func connect() throws { _ = try connectOnce() }
+
+  /// Nil while not connected.
+  var peerPID: pid_t? { lock.withLock { connection }?.peerPID }
 
   private func connectOnce() throws -> BridgeConnection {
     connectLock.lock()

@@ -36,6 +36,13 @@ enum TerminalModeSnapshots: SnapshotArea {
     }
     r.model.missingWorktrees.remove(removed.id)
 
+    // The session host was lost: the banner offers to reconnect, and so does ⌘K.
+    r.model.previewHostStopped(true)
+    r.shot("host-stopped-chat", CGSize(width: 760, height: 520)) { ThreadView(session: chat) }
+    r.model.previewHostStopped(true, reconnecting: true)
+    r.shot("host-reconnecting-chat", CGSize(width: 760, height: 520)) { ThreadView(session: chat) }
+    r.model.previewHostStopped(false)
+
     var tuiThread = thread
     tuiThread.id = UUID()
     tuiThread.terminalHandoff = true
