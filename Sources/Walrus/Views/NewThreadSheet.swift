@@ -98,6 +98,8 @@ struct NewThreadSheet: View {
             .foregroundStyle(Theme.textMuted)
         }
         .buttonStyle(.plain)
+        .help("Close (⎋)")
+        .accessibilityLabel("Close")
         .disabled(working)
       }
     } content: {

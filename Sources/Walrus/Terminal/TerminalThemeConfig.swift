@@ -95,9 +95,9 @@ enum TerminalThemeConfig {
       "super+w", "super+t", "super+alt+arrow_left", "super+alt+arrow_right", "super+shift+enter",
       "super+shift+d", "super+shift+[", "super+shift+]", "super+,", "super+shift+t",
       "super+shift+g", "super+j",
-      "super+n", "super+q", "super+f", "super+shift+f", "super+g", "super+e", "super+shift+p",
+      "super+n", "super+shift+n", "super+q", "super+f", "super+shift+f", "super+g", "super+e", "super+shift+p",
       "super+d", "super+[", "super+]", "super+shift+w", "super+alt+w", "super+alt+shift+w",
-      "super+enter", "super+ctrl+f", "super+alt+arrow_up", "super+alt+arrow_down",
+      "super+enter", "super+ctrl+f", "super+ctrl+s", "super+alt+arrow_up", "super+alt+arrow_down",
       "ctrl+tab", "ctrl+shift+tab", "super+shift+j", "super+ctrl+arrow_up", "super+ctrl+arrow_down",
       "super+ctrl+arrow_left", "super+ctrl+arrow_right",
     ] + (1...9).flatMap { ["super+\($0)", "super+digit_\($0)"] }

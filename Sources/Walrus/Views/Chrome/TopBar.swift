@@ -112,7 +112,6 @@ struct TopBar: View {
         withAnimation(Theme.snappy) { model.toggleColumn() }
       }
       .accessibilityLabel(model.columnShown ? "Collapse sidebar" : "Expand sidebar")
-      .keyboardShortcut("s", modifiers: [.command, .control])
       if !model.projects.isEmpty { ViewSwitch(labels: labels).padding(.leading, switchLead(labels: labels)) }
     }
   }
