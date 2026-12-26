@@ -563,10 +563,8 @@ final class MarkdownDocument: Identifiable {
     flagged = nil
     let moved = url != dest
     if moved { onMoved?(self) }
-    let wasCode = isCode
     url = dest
-    if wasCode, !isCode {
-      // `close()` won't know it had an editor. What that shows holds the document, which holds it.
+    if isMedia {
       asking = false
       for editor in editors { editor.close() }
     }

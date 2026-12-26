@@ -302,13 +302,14 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
       palette: Theme.palette.id, accent: NSColor(Theme.accent), text: NSColor(Theme.text),
       font: Self.fontName(settings), settings: settings)
     if shared.look != look { restyle(look) }
-    // Save As gave it another kind of name.
+    // Save As gave it another kind of name (language and/or wrapping rule may change).
     if text.language != doc.language {
-      for view in views {
-        view.text.language = doc.language
-        view.setWraps(settings.wraps || !doc.isCode)
-      }
+      for view in views { view.text.language = doc.language }
       if shared.revision >= 0 { textChanged(doc.text, highlightNow: true) }
+    }
+    let wantWrap = settings.wraps || !doc.isCode
+    if text.textContainer?.widthTracksTextView != wantWrap {
+      for view in views { view.setWraps(wantWrap) }
     }
     if shared.revision != doc.textRevision { install(doc.text, revision: doc.textRevision) }
     if start != nil { goToStart(tries: 5) }
