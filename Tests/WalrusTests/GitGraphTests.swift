@@ -235,6 +235,8 @@ func gitGraphCommandTests(_ t: T) throws {
   t.eq(GitGraphCommands.shellQuote("weird branch"), "'weird branch'")
   t.eq(GitGraphCommands.refArg("-weird"), "-- -weird")
   t.eq(GitGraphCommands.refArg("feat/ok"), "feat/ok")
+  t.eq(GitGraphCommands.showFileCommand(hash: "abc1234", path: "src/my file.swift"), "git show abc1234 -- 'src/my file.swift'")
+  t.eq(GitGraphCommands.showFileCommand(hash: "-bad", path: "a.swift"), nil)
 }
 
 func gitGraphRepoTests(_ t: T) throws {

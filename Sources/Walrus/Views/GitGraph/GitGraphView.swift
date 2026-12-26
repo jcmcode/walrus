@@ -420,7 +420,12 @@ struct GitGraphView: View {
         if g.workingTreeDirty > 0 {
           // Active chat may be remote; only link to Changes when the local inspector is available.
           let opens = appModel.offersInspector
-          Button { appModel.openChanges() } label: {
+          Button {
+            if appModel.workPlace.map({ Git.canonicalPath($0.cwd) != Git.canonicalPath(cwd) }) ?? true {
+              appModel.chooseCheckout(cwd)
+            }
+            appModel.openChanges()
+          } label: {
             notice("\(g.workingTreeDirty) uncommitted",
               help: "Not in the graph until you commit." + (opens ? " Click to see the changes." : ""))
               .contentShape(Rectangle())
@@ -811,7 +816,25 @@ struct GitGraphView: View {
                 onCopyHash: { model.copyShortHash(node.commit.shortHash) },
                 onJumpToCommit: { hash in jumpToCommit(hash, scrollProxy: scrollProxy) },
                 actions: tips.isEmpty ? GitGraphActions.commit(node.commit, in: graph) : [],
-                perform: perform
+                perform: perform,
+                onOpenFile: { file in
+                  appModel.closeGitGraph()
+                  appModel.openFile(file.path, in: cwd)
+                },
+                onRevealFile: { file in
+                  let url = URL(fileURLWithPath: cwd).appendingPathComponent(file.path)
+                  if FileManager.default.fileExists(atPath: url.path) {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                  } else {
+                    NSWorkspace.shared.open(url.deletingLastPathComponent())
+                  }
+                },
+                onShowPatchInTerminal: { file in
+                  guard let cmd = GitGraphCommands.showFileCommand(hash: node.commit.shortHash, path: file.path)
+                  else { return }
+                  appModel.closeGitGraph()
+                  appModel.openTerminal(in: cwd, typing: cmd)
+                }
               )
               .id(node.commit.hash)
             }

@@ -39,6 +39,7 @@ struct GitHubView: View {
       item.title.lowercased().contains(q) || "\(item.number)" == num
         || "\(item.number)".hasPrefix(num) && Int(num) != nil
         || item.author.lowercased().contains(q)
+        || item.assignees.contains { $0.lowercased().contains(q) }
         || item.labels.contains { $0.lowercased().contains(q) }
         || (item.headBranch ?? "").lowercased().contains(q)
     }
@@ -133,7 +134,7 @@ struct GitHubView: View {
         GitFilterField(
           placeholder: "Filter", text: $query, onMove: { move($0, visibleItems) },
           onSubmit: { listFocused = true })
-          .help("Filter by title, number, label, author or branch")
+          .help("Filter by title, number, label, author, assignee or branch")
       }
       if showsList, kind == .issue {
         // The words go before the filter does when the window is narrow.
@@ -267,6 +268,12 @@ struct GitHubView: View {
             listFocused = true
           }
           .padding(.top, 56)
+        } else if kindItems.count >= GitHubFeedFetcher.defaultLimit {
+          Text("Showing the \(GitHubFeedFetcher.defaultLimit) most recently updated items")
+            .font(Theme.ui(11))
+            .foregroundStyle(Theme.textMuted)
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity)
         }
       }
       .focusable()
