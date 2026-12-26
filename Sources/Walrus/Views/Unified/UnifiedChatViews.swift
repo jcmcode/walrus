@@ -276,6 +276,7 @@ struct NewChatView: View {
   var previewAgent: String?
 
   @State private var text = ""
+  @State private var history = PromptHistory()
   @State private var attachments: [Attachment] = []
   @State private var focused = false
   @State private var editor = ComposerEditorSync()
@@ -463,6 +464,8 @@ struct NewChatView: View {
       if let previewCopy { (copyID, hasEdits) = (previewCopy, true) }
       text = previewText ?? model.newChatDrafts[project.id] ?? ""
       attachments = model.newChatAttachments[project.id] ?? []
+      history = model.promptRecall.histories.removeValue(forKey: project.id) ?? PromptHistory()
+      history.reload(text, over: text)
       // Not when a file was just asked for beside it: ⌘N lets go of the editor first.
       focused = !covered && !model.markdownPanelFocused
       if previewOffers == nil { model.refreshStatusOffers() }
@@ -487,7 +490,11 @@ struct NewChatView: View {
       text = model.newChatDrafts[project.id] ?? ""
       attachments = model.newChatAttachments[project.id] ?? []
     }
-    .onChange(of: text) { _, value in model.newChatDrafts[project.id] = value.isEmpty ? nil : value }
+    // As in a chat, a recalled prompt nobody edited is not the draft.
+    .onChange(of: text) { _, value in
+      let draft = history.draft(showing: value)
+      model.newChatDrafts[project.id] = draft.isEmpty ? nil : draft
+    }
     .onChange(of: attachments) { _, value in model.newChatAttachments[project.id] = value.isEmpty ? nil : value }
   }
 
@@ -682,7 +689,7 @@ struct NewChatView: View {
           if !text.isEmpty {
             let existing = model.newChatDrafts[p.id] ?? ""
             model.newChatDrafts[p.id] = existing.isEmpty ? text : existing + "\n\n" + text
-            model.newChatDrafts[project.id] = nil
+            model.newChatDrafts[project.id] = history.aside
           }
           if !attachments.isEmpty {
             let existing = model.newChatAttachments[p.id] ?? []
@@ -820,6 +827,14 @@ struct NewChatView: View {
       guard modifiers.isEmpty, text.isEmpty, let last = attachments.last else { return false }
       attachments.removeAll { $0.id == last.id }
       return true
+    case .up, .down:
+      guard modifiers == .command else { return false }
+      if let next = history.step(
+        older: key == .up, current: text, source: { model.recallablePrompts(in: project.id) })
+      {
+        text = next
+      }
+      return true
     default:
       return false
     }
@@ -869,6 +884,7 @@ struct NewChatView: View {
     let place = self.target
     let edits = hasEdits && includesEdits
     let target = project
+    let recalled = history.resumable(showing: message, unedited: true)
     let worktree = inWorktree
     // Only remember picks the user could see (the agent advertised something).
     let remember = offer.map { !$0.models.isEmpty || !$0.modes.isEmpty || $0.knowsSettings } ?? false
@@ -880,6 +896,15 @@ struct NewChatView: View {
         in: target, agent: chosen, launch: picks, text: message, attachments: tray,
         newWorktree: worktree, target: place, includingEdits: edits, rememberLaunch: remember)
       sending = false
+      // The draft a recalled prompt had set aside: the project's next new chat has it, or this one
+      // again if the message came back.
+      if let recalled, let kept = recalled.aside {
+        if failure == nil, (model.newChatDrafts[target.id] ?? "").isEmpty { model.newChatDrafts[target.id] = kept }
+        if failure != nil {
+          history = recalled
+          model.promptRecall.histories[target.id] = recalled
+        }
+      }
       if let failure {
         model.newChatErrors[target.id] = failure
         focused = !covered  // the editor gave up the keyboard while it was disabled

@@ -144,6 +144,18 @@ enum UnifiedChatSnapshots: SnapshotArea {
       editor.insertText("/rev", replacementRange: editor.selectedRange())
       accept()
       check(editor.string == "/review ", "new chat reuses commands already advertised in this folder")
+      func arrow(_ code: UInt16) {
+        if let key = Snapshots.keyDown(code: code, .command, in: window) { editor.keyDown(with: key) }
+        Snapshots.spin(0.15)
+      }
+      editor.selectAll(nil)
+      editor.insertText("my idea", replacementRange: editor.selectedRange())
+      Snapshots.spin(0.15)
+      arrow(126)
+      check(editor.string.hasPrefix("Audit the CLI parser") && model.newChatDrafts[project.id] == "my idea",
+        "⌘↑ in a new chat recalls the project's prompts and keeps the draft")
+      arrow(125)
+      check(editor.string == "my idea", "⌘↓ in a new chat gives the draft back")
     } else { check(false, "new chat editor mounted") }
     window.close()
     model.newChatDrafts.removeAll()

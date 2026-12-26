@@ -180,6 +180,62 @@ enum ComposerKeyChecks {
     expect(tv.string.hasPrefix("with a file\n\n"), "returned text not shown: \(tv.string)")
     r.model.draftAttachments[s.thread.id] = nil
 
+    // Editing a recalled prompt keeps the draft it replaced, also across leaving the chat.
+    let id = s.thread.id
+    func replace(_ text: String) {
+      tv.selectAll(nil)
+      tv.insertText(text, replacementRange: tv.selectedRange())
+      settle()
+    }
+    replace("half a thought")
+    press(up, .command)
+    let recalled = tv.string
+    tv.insertText("!", replacementRange: tv.selectedRange())
+    settle()
+    expect(tv.string == recalled + "!" && r.model.drafts[id] == recalled + "!", "edited recall: \(tv.string)")
+    press(down, .command)
+    expect(tv.string == "half a thought" && r.model.drafts[id] == "half a thought", "edit cost the draft: \(tv.string)")
+    press(up, .command)
+    tv.insertText("?", replacementRange: tv.selectedRange())
+    settle()
+    window.discard()
+    settle()
+    let (again, reopened) = mount(s, in: r.model, size: CGSize(width: 700, height: 160))
+    defer { again.discard() }
+    guard let back = reopened else { return Snapshots.record("composer keys: no editor on return") }
+    func pressBack(_ code: UInt16, _ flags: NSEvent.ModifierFlags) {
+      if let e = Snapshots.keyDown(code: code, flags, in: again) { back.keyDown(with: e) }
+      settle()
+    }
+    expect(back.string == recalled + "?", "the edited prompt after leaving: \(back.string)")
+    pressBack(down, .command)
+    expect(back.string == "half a thought", "the draft after leaving: \(back.string)")
+    // Sending a recalled prompt as it is brings the draft back.
+    pressBack(up, .command)
+    let sent = back.string, count = s.items.filter { $0.kind == .user }.count
+    pressBack(36, [])
+    expect(s.items.filter { $0.kind == .user }.count == count + 1 && s.items.last { $0.kind == .user }?.text == sent,
+      "the recalled prompt wasn't sent")
+    expect(back.string == "half a thought" && r.model.drafts[id] == "half a thought",
+      "sending a recalled prompt cost the draft: \(back.string)")
+
+    // The slash menu reaches every command, and puts the one typed in full first.
+    s.commands = (1...12).map { SessionChoice(id: "c\($0)", name: "command-\($0)", detail: "Does thing \($0)") }
+      + [SessionChoice(id: "cr", name: "code-review"), SessionChoice(id: "r", name: "review")]
+    back.selectAll(nil)
+    back.insertText("/", replacementRange: back.selectedRange())
+    settle()
+    for _ in 0..<10 { pressBack(down, []) }
+    pressBack(tab, [])
+    expect(back.string == "/command-11 ", "the eleventh command: \(back.string)")
+    back.selectAll(nil)
+    back.insertText("/review", replacementRange: back.selectedRange())
+    settle()
+    pressBack(36, [])
+    expect(back.string == "/review ", "the exact command: \(back.string)")
+    s.commands = commands
+    s.terminateNow()
+
     peerChecks(r, expect: expect)
 
     failures.report("composer keys", failed: "composer keys: FAILED: ")

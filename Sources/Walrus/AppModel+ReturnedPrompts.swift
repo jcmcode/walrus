@@ -61,11 +61,11 @@ extension AppModel {
   /// The composer is about to send `text` and clear itself. The prompt goes in the outbox in one
   /// write with the cleared composer; returns the id to send it under. Nil: send without one (an
   /// in-process session, an older host, or a failed write).
-  func recordSubmission(_ session: ThreadSession, text: String, attachments: [Attachment]) -> String? {
+  func recordSubmission(_ session: ThreadSession, text: String, attachments: [Attachment], keeping kept: String? = nil) -> String? {
     guard session.namesSubmissions else { return nil }
     let thread = session.thread.id
     var cleared = drafts
-    cleared[thread] = nil
+    cleared[thread] = kept
     let id = UUID().uuidString
     let entry = DraftStore.Submission(id: id, thread: thread, text: text, attachments: attachments)
     return draftStore.addSubmission(entry, clearing: cleared) ? id : nil

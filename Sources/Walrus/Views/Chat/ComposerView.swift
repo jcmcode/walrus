@@ -115,7 +115,9 @@ struct ComposerView: View {
       model.refreshStatusOffers()
     }
     .onAppear {
+      history = model.promptRecall.histories.removeValue(forKey: session.thread.id) ?? PromptHistory()
       reloadDraft()
+      history.reload(text, over: text)
       focused = !covered && model.selection == session.thread.id && model.quietPane != session.thread.id
       if model.quietPane == session.thread.id { model.quietPane = nil }
       // Another composer of this thread edited the draft; not this one's own edits.
@@ -126,9 +128,10 @@ struct ComposerView: View {
     }
     .onDisappear {
       model.composerPeers.leave(session.thread.id, editor)
+      model.promptRecall.histories[session.thread.id] = history.resumable(showing: text)
     }
     .onChange(of: focused) { _, isFocused in
-      if isFocused { model.warmPromptRecall(for: session.thread) }
+      if isFocused { model.warmPromptRecall(in: session.thread.projectID) }
       // Only a chat that isn't in front yet: selecting the front one brings it out from behind the
       // editor, which a focus landing just after the user maximized it must not.
       if isFocused, model.selection != session.thread.id, model.workspace.threadIDs.contains(session.thread.id) {
@@ -147,7 +150,7 @@ struct ComposerView: View {
     }
     .onChange(of: model.draftRestores[session.thread.id]) { _, _ in
       // A send, return or insertion supersedes any recalled prompt being shown.
-      history.reset()
+      history.reload(model.drafts[session.thread.id] ?? "", over: text)
       reloadDraft()
     }
   }
@@ -532,7 +535,7 @@ struct ComposerView: View {
       if restoresSeen != current { reloadDraft() }
       return
     }
-    model.submitComposerDraft(model.addingEditorContext(to: text, for: session.thread), in: session)
+    model.submitComposerDraft(model.addingEditorContext(to: text, for: session.thread), in: session, keeping: history.aside)
   }
 }
 
