@@ -280,8 +280,6 @@ private struct SourceControlContent: View {
               Text(pr.state.lowercased())
                 .font(Theme.mono(9.5))
                 .foregroundStyle(pr.state == "MERGED" ? Theme.purple : Theme.textMuted)
-            } else if pr.ci != .none {
-              GitHubCIDot(ci: pr.ci)
             }
           }
           .foregroundStyle(Theme.text)
