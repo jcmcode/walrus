@@ -58,7 +58,7 @@ struct DocTopic: Identifiable {
       DocEntry("Mention a file or complete a command", "Type @ and part of a file name anywhere in your message, even in a new chat, but not in one on another device. Press Tab to fill in the path. Type / at the start to see commands Walrus knows for this agent, and ↑ or ↓ to go through them."),
       DocEntry("Stop, retry, search or export", "Press ⌘. to stop. After a failed turn, click **Retry last message**, which may repeat work already done. ⌘F searches the chat, including command output and deleted lines. **Thread › Export Transcript…** saves it."),
       DocEntry("Chat also open in the Codex app?", "Keep going in Walrus. It continues in a copy with the full history, and the original stays in the Codex app. Later messages in one don't show up in the other."),
-      DocEntry("Hand work to another agent", "Choose **Thread › Hand Off to Agent…**. Pick the agents and click **Prepare handoff**. Edit the summary, then click **Start thread**."),
+      DocEntry("Hand work to another agent", "Choose **Thread › Hand Off to Agent…**. Pick the agents and click **Prepare Handoff**. Edit the summary, then click **Start Thread**."),
     ]),
     DocTopic("Projects and threads", symbol: "folder", entries: [
       DocEntry("Switch projects", "Use the project switcher at the top of the sidebar, ⌃1 to ⌃9, or ⇧⌘] and ⇧⌘[. Agents in other projects keep running."),
@@ -111,7 +111,7 @@ struct DocTopic: Identifiable {
       DocEntry("Hand code off as a new task", "Click **Hand Off as New Task…** in that card. Say what to do, pick the agent, and choose this checkout or a new worktree. You see what is sent before it starts."),
       DocEntry("Use your own editor", "Choose one in **Settings › General** under **Open files in**. Then ⌘-click a file link in chat, or right-click a file, thread or project and choose **Open in External Editor**."),
       DocEntry("Errors and autocomplete", "Click the lightbulb beside the language name at the bottom of the editor, then **Turn On for This Project**. Only do this for code you trust, since it can run the project’s build scripts. A language server must be installed. When it is on and the keyboard is in the code, press ⌥⇧F to format, F12 to go to definition and ⌃- to go back."),
-      DocEntry("Markdown, CSV, pictures and notes", "Pictures and PDFs open like any file. In **Code**, markdown opens with **Preview**, **Split** and **Code** views (⇧⌘P cycles them). To start a markdown file, choose **File › New Markdown File** or **Tools › Markdown File** at the top right. In a CSV, select cells and right-click to ask an agent about them. Press ⌥⌘N for a new note."),
+      DocEntry("Markdown, CSV, pictures and notes", "Pictures and PDFs open like any file. In **Code**, markdown opens with **Preview**, **Split** and **Code** views (⇧⌘P cycles them). The preview of a file joins wrapped lines; end a line with two spaces to break it. To start a markdown file, choose **File › New Markdown File** or **Tools › Markdown File** at the top right. In a CSV, select cells and right-click to ask an agent about them. Press ⌥⌘N for a new note."),
     ]),
     DocTopic("Changes and Git", symbol: "plusminus", entries: [
       DocEntry("Use Source Control", "Press ⌃⇧G, or click the branch icon in the sidebar of **Code**. Stage files, type a message and commit. Switch branch from the button at the top. Pull, push, fetch, merge, rebase and pull requests are below the commit button and in the **…** menu. Merges and rebases show a review first. **Graph** at the bottom lists recent commits; right-click one for more actions."),
@@ -150,7 +150,7 @@ struct DocTopic: Identifiable {
       DocEntry("Keep the built-in subagent skill up to date", "The installer adds a link to the `walrus-subagents` skill in your agents’ skills folders. App updates keep them current. You can turn this off in **Settings › Subagents** and still use subagents in Walrus."),
       DocEntry("Review what subagents are allowed to do", "Subagents’ permission requests are approved for you by default. To answer them yourself, turn off **Approve subagents’ permission requests automatically** in **Settings › Subagents**."),
       DocEntry("Turn loose ideas into sessions with Ramble", "Press ⇧⌘B, type everything on your mind and click **Organize**. Nothing starts until you click **Approve** or **Approve All**. Each session gets its own worktree and runs in the agent’s auto mode. Text you haven’t sent is kept, and the Ramble stays until you send or clear it."),
-      DocEntry("See what is left to do with Status", "Press ⇧⌘U and click **Run now** for a report on a project’s open threads. It only reads them. Set a schedule or turn it off in **Settings › Status**."),
+      DocEntry("See what is left to do with Status", "Press ⇧⌘U and click **Run Now** for a report on a project’s open threads. It only reads them. Set a schedule or turn it off in **Settings › Status**."),
     ]),
     DocTopic("Remote devices", symbol: "server.rack", entries: [
       DocEntry("Run agents on another machine", "Turn on **Remote devices** in **Settings › Devices**, then click **Add Device** and enter an address you can already reach with SSH. The agent must be installed and signed in there. This is off by default."),

@@ -1424,13 +1424,6 @@ final class ScratchDocument {
 
 enum EditorMode: String, CaseIterable {
   case edit, split, preview
-  var symbol: String {
-    switch self {
-    case .edit: "text.alignleft"
-    case .split: "rectangle.split.2x1"
-    case .preview: "eye"
-    }
-  }
   var help: String {
     switch self {
     case .edit: "Source only"
@@ -1530,9 +1523,10 @@ struct ScratchEditorView: View {
   @ViewBuilder private var controls: some View {
     if (doc.isMarkdown || doc.isCSV) && doc.loadError == nil {
       HStack(spacing: 2) {
-        ForEach(EditorMode.allCases, id: \.self) { m in
+        // In the order and with the icons of the Code view's switch.
+        ForEach(EditorMode.markdownOrder, id: \.self) { m in
           Button { mode = m } label: {
-            Image(systemName: m.symbol)
+            Image(systemName: m.markdownSymbol)
               .font(.system(size: 10, weight: .medium))
               .foregroundStyle(mode == m ? Theme.text : Theme.textMuted)
               .frame(width: 22, height: 18)
@@ -1593,6 +1587,8 @@ struct ScratchEditorView: View {
               // `open` depends only on the pane `id` and whether this is a window, so that is the owner.
               MarkdownDocumentView(
                 text: previewText, directory: doc.url.deletingLastPathComponent().path,
+                // A quick note's lines stay as typed.
+                joinsLines: !doc.isNote && FileReference.isMarkdown(doc.url.path),
                 linkOwner: "scratch-\(id)-\(context.isWindow)"
               ) { path in
                 openFromPreview(path)

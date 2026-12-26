@@ -361,6 +361,7 @@ runSuites([
   ("notifications.banner", bannerPayloadTests),
   ("notifications.state", notificationStateTests),
   ("chrome", chromeTests),
+  ("markdown.lines", markdownLinesTests),
   ("chrome.git-sync", chromeGitSyncTests),
   ("chrome.compact-age", compactAgeTests),
   ("acp.command-request", commandRequestTests),

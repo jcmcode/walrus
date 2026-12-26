@@ -73,7 +73,7 @@ enum ViewerSnapshots: SnapshotArea {
     }
 
     r.shot("viewer-rendered", CGSize(width: 520, height: 820)) {
-      MarkdownDocumentView(text: markdown, directory: dir.path, acceptsLine: true, linkOwner: "viewer") { _ in }
+      MarkdownDocumentView(text: markdown, directory: dir.path, acceptsLine: true, joinsLines: true, linkOwner: "viewer") { _ in }
     }
     FilesSnapshots.render(r)
 

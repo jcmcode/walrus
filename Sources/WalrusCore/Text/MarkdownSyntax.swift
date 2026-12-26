@@ -57,3 +57,41 @@ public enum MarkdownTable {
     return cells.prefix(columns - 1) + [cells[(columns - 1)...].joined(separator: " | ")]
   }
 }
+
+public enum MarkdownLines {
+  /// A paragraph's source lines as a Markdown file reads: a line that only wraps joins the next
+  /// with a space. Chat keeps its line breaks and doesn't come here.
+  public static func joined(_ lines: [String]) -> String {
+    guard var out = lines.first else { return "" }
+    // Indented code (which the renderer draws as a paragraph) stays as written.
+    if out.hasPrefix("    ") || out.hasPrefix("\t") { return lines.joined(separator: "\n") }
+    for (previous, line) in zip(lines, lines.dropFirst()) {
+      let next = String(line.drop { $0 == " " || $0 == "\t" })
+      let backslash = previous.reversed().prefix { $0 == "\\" }.count % 2 == 1
+      if backslash || previous.hasSuffix("  ") {
+        if backslash, out.hasSuffix("\\") { out.removeLast() }
+        out = trimmingEnd(out) + "\n" + next
+      } else if standsAlone(previous) || standsAlone(line) {
+        out += "\n" + line
+      } else {
+        out = trimmingEnd(out) + " " + next
+      }
+    }
+    return out
+  }
+
+  private static func trimmingEnd(_ s: String) -> String {
+    var s = s
+    while s.last == " " || s.last == "\t" { s.removeLast() }
+    return s
+  }
+
+  /// Lines the renderer shows as written, which running into their neighbours would garble: a
+  /// `===` heading underline, a `[name]: url` definition and a `[!NOTE]` marker.
+  private static func standsAlone(_ line: String) -> Bool {
+    let t = line.trimmingCharacters(in: .whitespaces)
+    if !t.isEmpty, t.allSatisfy({ $0 == "=" }) { return true }
+    guard t.hasPrefix("[") else { return false }
+    return t.contains("]:") || (t.hasPrefix("[!") && t.hasSuffix("]"))
+  }
+}
