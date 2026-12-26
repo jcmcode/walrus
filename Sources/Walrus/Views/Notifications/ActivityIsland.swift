@@ -162,6 +162,8 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
       pin(appeared)
     }
     if next != activity { activity = next }
+    // A reply whose row has left the island could no longer be seen or sent.
+    for id in drafts.keys where !next.rows.contains(where: { $0.id == id }) { handOffDrafts(only: id) }
     if let id = replyTo, !next.rows.contains(where: { $0.id == id }) { replyTo = nil }
     updatePanel()
   }
@@ -291,8 +293,11 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   func open(_ row: IslandActivity.Row) {
     guard expanded || activity.activePeek?.id == row.id, let current = model.threadInfo(for: row.id),
       let owner = IslandActivity.owner(of: current, in: model.threads) else { return }
-    collapse()
+    // Before collapsing, which keeps a reply open while it has text. Editing ends first so the field
+    // can't write the text back.
+    panel?.makeFirstResponder(nil)
     handOffDrafts(only: row.id)
+    collapse()
     SubagentNavigator.shared.close()
     model.select(owner)
     if owner != current.id {
@@ -304,6 +309,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   func handOffDrafts(only id: UUID? = nil) {
     for (thread, text) in drafts where id == nil || id == thread {
       drafts[thread] = nil
+      if replyTo == thread { replyTo = nil }
       guard model.threadInfo(for: thread) != nil,
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
       model.insertIntoComposer(text, thread: thread, focus: false)

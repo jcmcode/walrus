@@ -100,7 +100,8 @@ public struct NotificationFeed: Codable, Equatable, Sendable {
   @discardableResult
   public mutating func remove(threads: Set<UUID>) -> Bool {
     let before = items.count
-    items.removeAll { $0.threadID.map(threads.contains) == true }
+    // A subagent's entries are filed under its owner, with itself as the session.
+    items.removeAll { $0.threadID.map(threads.contains) == true || $0.sessionID.map(threads.contains) == true }
     return items.count != before
   }
 

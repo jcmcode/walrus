@@ -160,7 +160,7 @@ struct DocTopic: Identifiable {
       DocEntry("Answer from a banner", "Some permission banners offer **Allow Once** and **Deny**. These appear only when the whole command can be shown. Otherwise, click the banner to open the thread and review it."),
       DocEntry("Jump to what needs you", "Press ⇧⌘J to go to the next thread needing attention: permission requests first, then errors, then unread."),
       DocEntry("Check in from the menu bar", "Click the Walrus icon in the menu bar to see running threads, recent notifications and usage, or to start a new chat. The number beside the icon counts what needs your attention."),
-      DocEntry("Keep an eye on agents from other apps", "Turn on **Show the island** in **Settings › Island**. It appears at the top of your display while agents work or wait, so you can approve requests, reply or stop a turn."),
+      DocEntry("Keep an eye on agents from other apps", "Turn on **Show the island** in **Settings › Island**. It appears at the top of your display while agents work or wait, so you can approve requests, reply or stop a turn. When it can’t show a whole command, it offers **Deny** and **Review in Walrus** instead of allowing it."),
       DocEntry("Check limits, tokens and cost", "Plan limits show in the sidebar. Walrus can still check local usage logs for alerts in the background. **Settings › Usage** shows tokens and estimated cost at API list prices, read from local agent logs. Cursor provides no token counts."),
     ]),
     DocTopic("Quitting, updates and your data", symbol: "externaldrive", entries: [

@@ -92,6 +92,21 @@ enum IslandSnapshots: SnapshotArea {
     shot("message", notch: false)
     island.back()
     island.collapse()
+    // A command too long to show whole offers no Allow.
+    let long = "swift test --filter fixtures && " + String(repeating: "echo another step && ", count: 8) + "rm -rf .build"
+    Snapshots.check(
+      IslandView.fitsDetail("swift test --filter fixtures") && !IslandView.fitsDetail(long),
+      "island: only a command that fits two lines counts as shown")
+    paused.permission = PermissionPrompt(
+      id: "perm-2",
+      tool: ToolInfo(id: "t3", title: "Run the fixture tests", kind: "execute", status: "pending",
+        rawInput: #"{"command":"\#(long)"}"#),
+      options: paused.permission?.options ?? [])
+    island.refresh()
+    shot("attention-peek-long", notch: true)
+    island.toggle()
+    shot("sessions-long", notch: false)
+    island.collapse()
     paused.permission = nil
     paused.status = .idle
     island.refresh()

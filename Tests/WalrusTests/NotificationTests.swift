@@ -8,6 +8,9 @@ func notificationTests(_ t: T) throws {
   gone.add(AppNotification(kind: .usage, title: "b", body: ""))
   t.expect(gone.remove(threads: [deleted]) && gone.items.map(\.title) == ["b"], "a deleted thread's entries go")
   t.expect(!gone.remove(threads: [deleted]))
+  let child = UUID()
+  gone.add(AppNotification(kind: .needsInput, title: "c", body: "", threadID: UUID(), sessionID: child))
+  t.expect(gone.remove(threads: [child]) && gone.items.map(\.title) == ["b"], "and a deleted subagent's")
 
   var f = NotificationFeed()
   let th = UUID()

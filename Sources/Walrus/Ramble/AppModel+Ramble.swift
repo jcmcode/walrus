@@ -119,6 +119,13 @@ extension AppModel {
     updateRamble(id) { $0.draft = blank ? nil : text }
   }
 
+  /// The title field's text becomes the ramble's name, unless it is blank.
+  func saveRambleTitle(_ id: UUID) {
+    guard let title = rambleTitling.removeValue(forKey: id)?.trimmingCharacters(in: .whitespaces), !title.isEmpty
+    else { return }
+    updateRamble(id) { $0.title = title }
+  }
+
   func updateTask(_ key: String, in id: UUID, _ change: (inout RambleTask) -> Void) {
     updateRamble(id) { d in
       guard let i = d.tasks.firstIndex(where: { $0.key == key }) else { return }
@@ -150,6 +157,7 @@ extension AppModel {
     rambles.removeAll { $0.id == id }
     rambleNotices[id] = nil
     rambleTyping[id] = nil
+    rambleTitling[id] = nil
     if openRambleID == id { openRambleID = nil }
     persist()
   }
@@ -170,7 +178,6 @@ extension AppModel {
     }
     d.entries.append(RambleEntry(text: text))
     d.draft = nil
-    rambleTyping[id] = nil
     d.pendingRevision = true
 
     let planner: ThreadSession
@@ -193,6 +200,7 @@ extension AppModel {
         t.model = config.planner.model
         t.settings = config.planner.effort.map { ["effort": $0] }
       }
+      rambleTyping[id] = nil  // sent, from here on
       threads.append(t)
       d.plannerThreadID = t.id
       let session = session(for: t, cachedItems: [])
@@ -222,6 +230,7 @@ extension AppModel {
       }
       return true
     }
+    rambleTyping[id] = nil
     updateRamble(id) { $0 = d }
     planner.send(message)
     return true
@@ -289,6 +298,8 @@ extension AppModel {
   func finishRambleIfDone(_ id: UUID) {
     guard let d = ramble(id), RambleScheduler.isFinished(d), !ramblePreparing.contains(id) else { return }
     if let pid = d.plannerThreadID, let s = existingSession(pid), s.isBusy || !s.queued.isEmpty { return }
+    // Not under the cursor: the box may have been cleared to type it again.
+    guard rambleFocused != id else { return }
     // Typing that hasn't paused long enough to be saved keeps the ramble too.
     saveRambleDraft(id)
     guard let saved = ramble(id), RambleScheduler.isFinished(saved) else { return }
