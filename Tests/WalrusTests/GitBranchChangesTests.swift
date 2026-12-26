@@ -115,6 +115,74 @@ func gitBranchChangesTests(_ t: T) throws {
   try git(dir, ["branch", "-q", "-m", "main", "trunk"])
   t.eq(Git.branchBase(dir), nil)
   t.eq(Git.branchBase(dir + "/definitely-missing"), nil)
+
+  // Viewed marks track digests, advance to the next unviewed file, and clear on edit or removal.
+  let f1 = GitFileChange(path: "one.txt", area: .unstaged, status: "M")
+  let f2 = GitFileChange(path: "two.txt", area: .unstaged, status: "M")
+  let f3 = GitFileChange(path: "three.txt", area: .untracked, status: "?")
+  var digests = [f1.id: "d1", f2.id: "d2", f3.id: "d3"]
+  var marks = BranchReviewMarks()
+  t.eq(marks.viewedCount(in: [f1, f2, f3], current: digests), 0)
+  t.expect(marks.toggle(f1, current: digests))
+  t.expect(marks.isViewed(f1, current: digests))
+  t.eq(marks.viewedCount(in: [f1, f2, f3], current: digests), 1)
+  t.eq(marks.nextUnviewed(after: f1.id, in: [f1, f2, f3], current: digests)?.id, f2.id)
+  digests[f1.id] = "d1-edited"
+  t.expect(!marks.isViewed(f1, current: digests))
+  marks.reconcile(files: [f1, f2, f3], current: digests)
+  t.eq(marks.viewedCount(in: [f1, f2, f3], current: digests), 0)
+  t.expect(marks.toggle(f2, current: digests))
+  t.expect(marks.toggle(f3, current: digests))
+  t.eq(marks.nextUnviewed(after: f3.id, in: [f1, f2, f3], current: digests)?.id, f1.id)
+  t.expect(marks.toggle(f1, current: digests))
+  t.eq(marks.nextUnviewed(after: f1.id, in: [f1, f2, f3], current: digests), nil)
+
+  // Real repo branch digests catch same-line-count unstaged edits and explicit startRef.
+  let r2 = makeRepo()
+  let wt2 = r2 + "-wts"
+  defer {
+    try? FileManager.default.removeItem(atPath: r2)
+    try? FileManager.default.removeItem(atPath: wt2)
+  }
+  write(r2, "x.txt", "alpha\n")
+  try gitCommit(r2, "base")
+  let baseCommit = try sha(r2, "HEAD")
+  try git(r2, ["checkout", "-q", "-b", "alt"])
+  write(r2, "x.txt", "bravo\n")
+  try git(r2, ["commit", "-q", "-am", "alt edit"])
+  let altCommit = try sha(r2, "HEAD")
+  try git(r2, ["update-ref", "refs/remotes/origin/main", baseCommit])
+  let choices = Git.baseBranchChoices(r2)
+  t.expect(choices.contains("main") && choices.contains("alt"))
+  // Explicit startRef pins to the chosen commit rather than HEAD.
+  if case .success(let made) = Git.addWorktreeRecordingStart(
+    repo: r2, branch: "from-main", root: wt2, startRef: "main")
+  {
+    t.eq(made.start, baseCommit)
+    t.eq(try sha(made.path, "HEAD"), baseCommit)
+  } else {
+    t.fail("addWorktreeRecordingStart with explicit startRef failed")
+  }
+  // Refusals for bad/missing/option-like startRef and existing branch.
+  if case .success = Git.addWorktreeRecordingStart(repo: r2, branch: "bad1", root: wt2, startRef: "-b") {
+    t.fail("option-like startRef should fail")
+  }
+  if case .success = Git.addWorktreeRecordingStart(repo: r2, branch: "bad2", root: wt2, startRef: "does-not-exist") {
+    t.fail("missing startRef should fail")
+  }
+  if case .success = Git.addWorktreeRecordingStart(repo: r2, branch: "alt", root: wt2, startRef: "main") {
+    t.fail("existing branch with explicit startRef should fail")
+  }
+  // Same-line-count unstaged edit changes digest.
+  guard let bc1 = Git.branchChanges(cwd: r2, base: baseCommit) else { t.fail("bc1"); return }
+  let xFile = bc1.files.first { $0.path == "x.txt" }!
+  let dBefore = bc1.digests[xFile.id]
+  t.expect(dBefore != nil && !(dBefore?.isEmpty ?? true))
+  write(r2, "x.txt", "delta\n")
+  guard let bc2 = Git.branchChanges(cwd: r2, base: baseCommit) else { t.fail("bc2"); return }
+  let dAfter = bc2.digests[xFile.id]
+  t.expect(dBefore != dAfter, "same-line-count edit must change branch digest")
+  t.expect(altCommit != baseCommit)
 }
 
 /// `git diff --raw --numstat -z -M` is one pass for what `--name-status` and `--numstat` gave.

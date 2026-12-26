@@ -92,6 +92,16 @@ enum DiffSnapshots: SnapshotArea {
     m.error = nil
     m.select(m.branchFiles[1])
     wait("committed file diff") { m.diff?.rows.contains { $0.text == "committed on the branch" } == true }
+    // Viewed marks advance and clear automatically when a file's diff changes.
+    if m.viewedBranchCount != 0 { fail("expected 0 viewed initially") }
+    m.toggleViewed(m.branchFiles[0], advance: true)
+    if !m.isViewed(m.branchFiles[0]) || m.viewedBranchCount != 1 { fail("viewed mark not recorded") }
+    write("f.txt", edited.replacingOccurrences(of: "line two", with: "line 2x"))
+    refresh()
+    wait("viewed mark cleared on edit") { m.viewedBranchCount == 0 && !m.isViewed(m.branchFiles[0]) }
+    write("f.txt", edited)
+    refresh()
+    wait("edited restored") { m.branchFiles.count == 2 }
     // Committing the rest leaves the working tree clean and the review intact.
     git(["commit", "-qam", "edit f"])
     refresh()

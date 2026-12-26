@@ -20,6 +20,7 @@ private struct SourceControlContent: View {
   @Environment(AppModel.self) private var appModel
   @Environment(ChromeGitMonitor.self) private var git: ChromeGitMonitor?
   @State private var switching = false
+  @State private var checksShown = false
   @State private var pullRequestSheet: CreatePullRequestRequest?
   @State private var stagedShown = true
   @State private var changesShown = true
@@ -182,7 +183,7 @@ private struct SourceControlContent: View {
   }
 
   private var commitButton: some View {
-    let ready = model.canCommit && !model.locked && model.dirtyCount > 0
+    let ready = model.canCommit
     let title =
       model.committing ? "Committing…"
       : model.commitSuccess != nil ? "Committed"
@@ -267,8 +268,50 @@ private struct SourceControlContent: View {
   @ViewBuilder
   private func pullRequestButton(_ s: Standing) -> some View {
     if let pr = s.pr {
-      PanelButton(title: "Open Pull Request #\(pr.number)", symbol: "arrow.triangle.pull", help: pr.title) {
-        if let url = URL(string: pr.url) { NSWorkspace.shared.open(url) }
+      HStack(spacing: 6) {
+        Button {
+          if let url = URL(string: pr.url) { NSWorkspace.shared.open(url) }
+        } label: {
+          HStack(spacing: 5) {
+            Image(systemName: "arrow.triangle.pull").font(.system(size: 10.5, weight: .semibold))
+              .foregroundStyle(pr.state == "MERGED" ? Theme.purple : Theme.text)
+            Text("PR #\(pr.number)").font(Theme.ui(11, .semibold)).lineLimit(1)
+            if pr.state != "OPEN" {
+              Text(pr.state.lowercased())
+                .font(Theme.mono(9.5))
+                .foregroundStyle(pr.state == "MERGED" ? Theme.purple : Theme.textMuted)
+            } else if pr.ci != .none {
+              GitHubCIDot(ci: pr.ci)
+            }
+          }
+          .foregroundStyle(Theme.text)
+          .padding(.horizontal, 6)
+          .frame(maxWidth: .infinity)
+          .frame(height: 26)
+          .outlined(Theme.raised, stroke: Theme.border, radius: Theme.radius)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("\(pr.title) (\(pr.state.lowercased()), CI \(pr.ci.rawValue))")
+        if pr.ci != .none {
+          Button { checksShown.toggle() } label: {
+            HStack(spacing: 4) {
+              GitHubCIDot(ci: pr.ci)
+              Text("Checks").font(Theme.ui(11, .medium))
+            }
+            .foregroundStyle(pr.ci == .failing ? Theme.red : Theme.textDim)
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .outlined(checksShown ? Theme.selected : Theme.raised, stroke: Theme.border, radius: Theme.radius)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .help("\(GitHubCIDot.label(pr.ci)) · show checks")
+          .accessibilityLabel("\(GitHubCIDot.label(pr.ci)), show checks")
+          .popover(isPresented: $checksShown, arrowEdge: .trailing) {
+            PRChecksPopover(repo: cwd, number: pr.number, title: pr.title, thread: threadID)
+          }
+        }
       }
     } else {
       PanelButton(
@@ -373,7 +416,7 @@ private struct SourceControlContent: View {
 
   private func createPullRequest() {
     let title = threadID.flatMap(appModel.threadInfo(for:))?.title ?? model.status.displayBranch
-    pullRequestSheet = CreatePullRequestRequest(cwd: cwd, threadTitle: title)
+    pullRequestSheet = CreatePullRequestRequest(cwd: cwd, threadTitle: title, threadID: threadID)
   }
 
   // MARK: Pieces
