@@ -1058,7 +1058,11 @@ final class AppModel {
     let visible = Set(workspace.threadIDs)
     for (id, s) in sessions where !visible.contains(id) {
       if let pid = s.thread.parentThreadID, sessions[pid]?.isBusy == true { continue }
-      guard s.isConnected, !s.isBusy, s.permission == nil, !s.hasPendingPrompts, s.composerFileCheck == nil,
+      if s.hasWorkForUpdate {
+        touch(id)  // the clock doesn't see a background subagent's progress
+        continue
+      }
+      guard s.isConnected, s.permission == nil, s.composerFileCheck == nil,
         let a = activity[id], now.timeIntervalSince(a.at) > Self.idleReapAfter
       else { continue }
       s.shutdown()
@@ -1991,11 +1995,11 @@ final class AppModel {
 
   var runningCount: Int { sessions.values.filter { !$0.thread.isHidden && $0.isBusy }.count }
 
-  /// Quitting also stops Ramble planners and queued turns. Only Status runs are disposable.
+  /// Quitting also stops Ramble planners, queued turns and background subagents. Only Status runs are disposable.
   var quitBusyCount: Int {
     let shared = StatusHelperCleanup(threads).sharedIDs
     return sessions.values.filter {
-      ($0.isBusy || $0.hasPendingPrompts) && !outlivesQuit($0)
+      $0.hasWorkForUpdate && !outlivesQuit($0)
         && (shared.contains($0.thread.id)
           || !$0.thread.isStatusHelper(in: statusWorkDir, trackedID: statusRuns[$0.thread.projectID]?.threadID))
     }.count
@@ -2906,7 +2910,7 @@ extension AppModel: SubagentHost {
         continue
       }
       guard s.isConnected else { continue }
-      if s.isBusy {
+      if s.hasWorkForUpdate {
         deferred += 1
       } else {
         s.shutdown()

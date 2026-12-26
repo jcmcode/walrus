@@ -157,7 +157,8 @@ public class ThreadSession {
   /// `steering` is on the writer, so the agent may have it whatever happens next.
   @ObservationIgnored private var steerWritten = false
   /// Bumped by every Stop applied in this process (`cancelTurn`), including the session host's,
-  /// which doesn't touch `stopCount` here. A steer handed back after one is returned, not run.
+  /// which doesn't touch `stopCount` here, and by a refused turn that gives its queue back (`fail`).
+  /// A steer handed back after one is returned, not run.
   @ObservationIgnored private var cancels = 0
 
   /// Prompts the agent never received, for the composer, after their bubbles have left the
@@ -414,7 +415,19 @@ public class ThreadSession {
 
   public var isBusy: Bool { status == .working || status == .starting || status == .needsInput }
 
-  /// Only the host can also check pending ACP requests and the adapter's ability to load history.
+  /// Checked once the current step is over: `pump` empties the queue just before it starts the turn.
+  private func noteIfSettled() {
+    guard onSettled != nil, !settling, !isBusy, !hasPendingPrompts else { return }
+    settling = true
+    Task {
+      settling = false
+      if !isBusy, !hasPendingPrompts { onSettled?() }
+    }
+  }
+
+  /// Ending the agent now would lose work: a turn, a waiting prompt, or a background subagent that
+  /// outlived its turn. Only the host can also check pending ACP requests and the adapter's ability
+  /// to load history.
   package var hasWorkForUpdate: Bool {
     isBusy || hasPendingPrompts || subagents.contains { $0.info.isRunning }
   }
@@ -2791,13 +2804,25 @@ public class ThreadSession {
     let active = activeMessage
     activeMessage = nil
     if turnStarted != nil { turnStarted = nil }
-    if !fatal { clearRemoteTurn() }
+    if !fatal {
+      clearRemoteTurn()
+      // As when a turn ends: a foreground subagent went with it.
+      flushStream()
+      stopSubagents(includeAsync: false)
+    }
     if fatal {
       let a = agent
       resetConnection()
       if isHandoffSummarizer { a?.terminateNow(grace: 0.1) } else { a?.stop() }
     }
-    let failed = holdForRetry(active, clearingQueue: fatal)
+    // What waited was written for this turn's result, and would mostly fail the same way (a usage
+    // limit, an expired sign-in): it goes back as after a crash. A subagent's parent decides.
+    let givesBack = !fatal && !thread.isSubagent && !thread.isHidden
+    if givesBack {
+      cancels += 1
+      if active == nil { dropQueue() }  // an adopted turn, whose prompt isn't held here
+    }
+    let failed = holdForRetry(active, clearingQueue: fatal || givesBack)
     showError(msg, retrying: failed)
     flushItems()
     setStatus(.error)
