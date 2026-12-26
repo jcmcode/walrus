@@ -119,8 +119,8 @@ extension AppModel {
   /// project's copy there; `includingEdits` takes this checkout's uncommitted work along.
   func startNewChat(
     in project: Project, agent: String, launch: ThreadLaunchOptions, text: String,
-    attachments: [Attachment], newWorktree: Bool, target: DeviceCopy? = nil, includingEdits: Bool = false,
-    rememberLaunch remember: Bool
+    attachments: [Attachment], newWorktree: Bool, startBranch: String? = nil, target: DeviceCopy? = nil,
+    includingEdits: Bool = false, rememberLaunch remember: Bool
   ) async -> String? {
     let projectID = project.id
     let newWorktree = newWorktree && !project.isRemote && target == nil
@@ -220,7 +220,7 @@ extension AppModel {
         () -> (String, Result<(path: String, start: String?, freshToken: FreshWorktrees.Token?), GitError>) in
         let b = Self.newChatBranchName(
           text: text, attachments: attachments, existing: Git.branches(repoPath), fallbackID: fallbackID)
-        return (b, Git.addWorktreeRecordingStart(repo: repoPath, branch: b, root: root))
+        return (b, Git.addWorktreeRecordingStart(repo: repoPath, branch: b, root: root, startRef: startBranch))
       }.value
       switch result {
       case .success(let made): checkout = (made.path, branch, made.start, made.freshToken)
