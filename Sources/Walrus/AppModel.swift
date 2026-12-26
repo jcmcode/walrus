@@ -1050,8 +1050,8 @@ final class AppModel {
     if let s = sessions[id] { activity[id] = (s.status, s.items.count, Date()) }
   }
 
-  /// Stops agents for threads nobody is looking at: not selected or busy, no pending permission,
-  /// and idle for `idleReapAfter`. Viewing the thread reconnects.
+  /// Stops agents for threads nobody is looking at: not selected, no work left (a background
+  /// subagent counts), and idle for `idleReapAfter`. Viewing the thread reconnects.
   func reapIdleSessions(now: Date = Date()) {
     trackActivity()
     // Busy agents in background projects are protected below; idle ones reconnect when shown.
@@ -1989,6 +1989,10 @@ final class AppModel {
   }
 
   func existingSession(_ id: UUID) -> ThreadSession? { self[session: id] }
+
+  func savedTranscript(_ id: UUID) async -> [ChatItem] {
+    await Task.detached { [store] in store.loadTranscript(id) }.value
+  }
 
   func status(of thread: ThreadInfo) -> ThreadStatus { self[session: thread.id]?.status ?? .idle }
 

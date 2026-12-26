@@ -174,6 +174,9 @@ final class SessionHost: SubagentHost {
     worktreeRemovedNotices.append(notice)
   }
   func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
+  func savedTranscript(_ id: UUID) async -> [ChatItem] {
+    await Task.detached { [store] in store.loadTranscript(id) }.value
+  }
   func childThreads(of parentID: UUID) -> [ThreadInfo] {
     threads.values.filter { $0.parentThreadID == parentID }.sorted { $0.created < $1.created }
   }
@@ -253,10 +256,10 @@ final class SessionHost: SubagentHost {
       self?.notices.append(.error(info, error))
     }
     s.onCancel = { [weak self] in self?.coordinator.noteSessionCancelled(thread.id) }
+    s.onSettled = { [weak self] in self?.coordinator.noteSettled(thread.id) }
     s.returnsUnsentPrompts = takesPrompts
     s.onPromptsReturned = { [weak self, weak s] info, prompts in
       guard let self else { return }
-    s.onSettled = { [weak self] in self?.coordinator.noteSettled(thread.id) }
       returned += prompts.map { (info, $0, false) }
       guard saveReturns() else {
         // Not on file: keep them in the transcript, marked unsent, rather than only in memory.
