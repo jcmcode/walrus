@@ -24,6 +24,20 @@ public enum Tmux {
     set -g set-titles-string "\(titleFormat)"
     """
 
+  /// Without these tmux turns Shift+Return and Ctrl+Return into a bare Return, so an agent's TUI
+  /// sends the prompt instead of starting a new line. Only programs that ask get the longer
+  /// sequences, as `CSI u`: Codex reads no other form. Server-wide, so set on every attach like the
+  /// copy-mode keys; the fixed index keeps repeats from piling up, `-q` skips what an old tmux lacks.
+  static let keyOptions = [
+    "set-option -sq extended-keys on",
+    "set-option -sq extended-keys-format csi-u",
+    "set-option -sq 'terminal-features[100]' 'xterm*:extkeys'",
+  ]
+
+  /// A tmux server keeps the folder it was started in, and tmux 3.8 starts every later pane there
+  /// once that folder is deleted, whatever `-c` says. So start it where nothing gets removed.
+  package static let serverDirectory = "/"
+
   static func copyModeKeysURL(in dir: URL) -> URL { dir.appendingPathComponent("tmux-copy-mode.conf") }
 
   /// Mouse scrolling and selection enter tmux copy mode, which intercepts typing without a visible
@@ -73,12 +87,16 @@ public enum Tmux {
     let tmux = "\(Shell.quote(Shell.which("tmux") ?? "tmux")) -L \(socket)"
     let target = quotedTarget("=" + name)  // exact match
     let options = sessionOptions(name, confDir: confDir).joined(separator: " \\; ")
-    // cd first because tmux expands formats in -c. Set options in the creation call before
-    // short-lived commands exit. Keep environment session-local with -e.
+    // Set options in the creation call before short-lived commands exit. Keep environment
+    // session-local with -e.
     let env = environment.sorted { $0.key < $1.key }.map { " -e " + Shell.quote($0.key + "=" + $0.value) }.joined()
-    let new = "\(tmux) -f \(Shell.quote(confURL(in: confDir).path)) new-session -d -s \(Shell.quote(name))\(env)"
+    let new = "cd \(serverDirectory) && \(tmux) -f \(Shell.quote(confURL(in: confDir).path))"
+      + " new-session -d -s \(Shell.quote(name)) -c \(Shell.quote(directoryArgument(cwd)))\(env)"
+    // `-c` is ignored by a server that already lost its own folder, so the pane changes folder too.
+    let program = command.flatMap { $0.isEmpty ? nil : $0 } ?? #"exec "$SHELL" -l"#
+    let pane = "cd \(Shell.quote(cwd)) || exit 1; " + program
     // Stamp server IDs only on successful creation. Reattachment must preserve the original report.
-    var run = (command?.isEmpty == false ? " " + Shell.quote(command!) : "") + " \\; " + options
+    var run = " " + Shell.quote(pane) + " \\; " + options
     if let mcp, let data = try? JSONEncoder().encode(mcp) {
       run += " \\; set-option -t \(quotedTarget("=" + name + ":")) @walrus-mcp " + Shell.quote(data.base64EncodedString())
     }
@@ -106,7 +124,12 @@ public enum Tmux {
       "set-option -t \(target) set-titles-string \(Shell.quote(titleFormat))",
       "set-option -w -t \(target) remain-on-exit off",
       "source-file \(Shell.quote(copyModeKeysURL(in: confDir).path))",
-    ]
+    ] + keyOptions
+  }
+
+  /// A path as `new-session -c` takes it: tmux expands `#` formats there.
+  package static func directoryArgument(_ path: String) -> String {
+    argument(path.replacingOccurrences(of: "#", with: "##"))
   }
 
   /// Single-quote exact targets because zsh expands bare =word as a command path.

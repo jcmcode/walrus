@@ -657,8 +657,9 @@ public struct WorktreeSetup: Codable, Hashable, Sendable {
       let dir = Tmux.confDir(for: socket, override: confDir)
       Tmux.ensureConf(in: dir)
       made = Shell.run(
-        [tmux, "-L", socket, "-f", Tmux.confURL(in: dir).path, "new-session", "-d", "-s", session] + printed + program,
-        cwd: cwd)
+        [tmux, "-L", socket, "-f", Tmux.confURL(in: dir).path, "new-session", "-d", "-s", session,
+         "-c", Tmux.directoryArgument(cwd)] + printed + program,
+        cwd: Tmux.serverDirectory)
     }
     let fields = made.stdout.split(whereSeparator: \.isWhitespace)
     guard made.ok, let id = fields.first.map(String.init), id.hasPrefix("@") else {

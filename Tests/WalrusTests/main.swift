@@ -200,6 +200,7 @@ runSuites([
   ("terminal-ui", terminalUITests),
   ("tmux", tmuxTests),
   ("tmux.drawer", terminalDrawerTests),
+  ("tmux.opening", tmuxOpeningAndKeyTests),
   ("tmux.type", tmuxTypeTests),
   ("tmux.dead", tmuxDeadParsingTests),
   ("acp.rpc-lingering", rpcLingeringStdoutTests),

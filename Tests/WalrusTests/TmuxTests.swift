@@ -112,7 +112,9 @@ func tmuxTests(_ t: T) throws {
     return
   }
   t.expect(has < create && create < status && status < attach, "check → create detached → options → attach")
-  t.expect(cmd.contains("'claude --resume'"), "the session command runs on creation")
+  t.expect(cmd.contains("claude --resume'"), "the session command runs on creation")
+  t.expect(cmd.contains("cd / && ") && cmd.contains("new-session -d -s s-abc -c '/tmp/my dir'"),
+    "the server never starts in a folder that can be removed")
   t.expect(cmd.contains("remain-on-exit off"), "exit ends the session even if the server keeps dead panes")
   t.expect(!cmd[attach...].contains("set-option"), "nothing chained after attaching (it would wait for detach)")
   t.expect(cmd.hasSuffix("attach-session -t '=s-abc' 2>/dev/null || true; }"), "attaches last, exactly that session")
@@ -208,6 +210,64 @@ func tmuxTests(_ t: T) throws {
   t.eq((try? String(contentsOfFile: out, encoding: .utf8))?.trimmingCharacters(in: .newlines), "1|a b'c")
   let global = Shell.run([tmux, "-L", socket, "show-environment", "-g"]).stdout
   t.expect(!global.contains("WALRUS_AGENT") && !global.contains("WALRUS_T="), "session-scoped only")
+}
+
+/// A tmux 3.8 server whose own folder was deleted starts every later pane in it, `-c` or not, and
+/// without `extended-keys` Shift+Return reaches an agent's TUI as Return.
+func tmuxOpeningAndKeyTests(_ t: T) throws {
+  guard Tmux.available else { return }
+  let fm = FileManager.default
+  let root = fm.temporaryDirectory.appendingPathComponent("walrus-tmux-open-\(UUID().uuidString)", isDirectory: true)
+  let doomed = root.appendingPathComponent("doomed"), kept = root.appendingPathComponent("kept #{x} #S;")
+  for dir in [doomed, kept] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+  let tmux = Shell.which("tmux") ?? "tmux"
+  let socket = "walrus-test-\(UUID().uuidString.prefix(8))", fresh = socket + "-fresh"
+  Shell.run([tmux, "-L", socket, "-f", "/dev/null", "new-session", "-d", "-s", "first"], cwd: doomed.path)
+  var socketPaths: [String] = []
+  defer {
+    for name in [socket, fresh] { Shell.run([tmux, "-L", name, "kill-server"]) }
+    for path in socketPaths { try? fm.removeItem(atPath: path) }
+    try? fm.removeItem(at: root)
+  }
+  /// Creates a session as Ghostty does and returns where its command really ran.
+  func whereItRuns(_ name: String, socket: String) -> String {
+    let out = root.appendingPathComponent(name + ".txt").path
+    let command = Tmux.attachCommand(
+      name: name, cwd: kept.path, command: "/bin/pwd -P > \(Shell.quote(out)) 2>&1; sleep 30",
+      socket: socket, confDir: root)
+    t.expect(Shell.run(["/bin/zsh", "-lc", command]).ok, name)
+    var text = ""
+    spin(5) {
+      text = ((try? String(contentsOfFile: out, encoding: .utf8)) ?? "").trimmingCharacters(in: .newlines)
+      return !text.isEmpty
+    }
+    return text
+  }
+  try fm.removeItem(at: doomed)
+  t.expect(whereItRuns("after", socket: socket).hasSuffix(kept.path), "a server that lost its folder")
+  t.expect(whereItRuns("new", socket: fresh).hasSuffix(kept.path), "a new server")
+  for name in [socket, fresh] {
+    socketPaths.append(Shell.run([tmux, "-L", name, "display", "-p", "#{socket_path}"]).stdout
+      .trimmingCharacters(in: .whitespacesAndNewlines))
+  }
+  let home = Shell.run([tmux, "-L", fresh, "display", "-p", "-t", "=new:", "#{session_path}"]).stdout
+  t.eq(home.trimmingCharacters(in: .newlines), kept.path)
+
+  // A program that asks for modified keys, as Claude Code and Codex do.
+  let out = root.appendingPathComponent("keys.bin").path
+  let reader = "printf '\\033[>4;2m'; stty raw -echo; echo > \(Shell.quote(out + ".ready")); "
+    + "dd bs=1 count=7 of=\(Shell.quote(out)) 2>/dev/null; sleep 30"
+  t.expect(Shell.run(["/bin/zsh", "-lc", Tmux.attachCommand(
+    name: "keys", cwd: kept.path, command: reader, socket: fresh, confDir: root)]).ok)
+  spin(5) { fm.fileExists(atPath: out + ".ready") }
+  Thread.sleep(forTimeInterval: 0.3)
+  Shell.run([tmux, "-L", fresh, "send-keys", "-t", "=keys:", "S-Enter"])
+  var got = ""
+  spin(5) {
+    got = (try? String(contentsOfFile: out, encoding: .utf8)) ?? ""
+    return got.utf8.count == 7
+  }
+  t.eq(got, "\u{1B}[13;2u")
 }
 
 /// `Tmux.isDead` parsing: empty output (no panes reported) is unknown, never dead.

@@ -60,7 +60,7 @@ public enum UsageProbe {
       + argv.map(Shell.quote).joined(separator: " ")
     let started = Shell.run(
       ["tmux", "-L", Tmux.socket, "-f", Tmux.confURL(in: tmuxConfDir).path, "new-session", "-d", "-s", session,
-       "-x", "160", "-y", "70", cmd], timeout: 5)
+       "-x", "160", "-y", "70", cmd], cwd: Tmux.serverDirectory, timeout: 5)
     guard started.ok else { return .failure(.startFailed) }
 
     let deadline = Date().addingTimeInterval(timeout)
