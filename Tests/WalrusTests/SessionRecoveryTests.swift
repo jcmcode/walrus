@@ -186,6 +186,40 @@ func sessionRecoveryTests(_ t: T) throws {
       t.expect(!s.isBusy && !s.hasPendingPrompts && s.hasWorkForUpdate)
       s.shutdown()
       t.expect(!s.hasWorkForUpdate)
+      // One that never launched has nobody to report its end.
+      s.send("bgdenied")
+      t.expect(rig.wait { s.status == .idle && s.subagents.count == 2 })
+      t.eq(s.subagents.last?.info.status, .failed)
+      t.expect(!s.hasWorkForUpdate)
+    }
+
+    // A crash after the record went out but before that was saved: the session's own history says it
+    // has a prompt, so the record isn't sent twice. An empty session still gets it.
+    for delivered in [true, false] {
+      let (s, pidfile) = hello([])
+      mark(pidfile + ".gone")
+      s.connect()
+      t.expect(rig.wait { s.isConnected && s.status == .idle })
+      let (thread, items) = (s.thread, s.items)
+      t.expect(thread.pendingAgentHandoff != nil)
+      try? FileManager.default.removeItem(atPath: pidfile + ".history")  // the lost session's
+      var saved = items
+      if delivered {
+        s.send("which color?")
+        t.expect(rig.wait { s.status == .idle && replies(s) == 2 })
+        saved += s.items.suffix(2)
+      }
+      s.shutdown()
+      try? FileManager.default.removeItem(atPath: pidfile + ".gone")
+      let next = ThreadSession(thread: thread, spec: s.spec, cachedItems: saved)
+      defer { next.terminateNow() }
+      next.connect()
+      t.expect(rig.wait { next.isConnected && next.status == .idle })
+      t.eq(next.thread.pendingAgentHandoff == nil, delivered)
+      t.expect(notices(next).last?.contains(delivered ? "(all 2 rows)" : "next message carries") == true, notices(next).last ?? "none")
+      next.send("and now?")
+      t.expect(rig.wait { next.status == .idle && next.items.last?.kind == .assistant && users(next).last == "and now?" })
+      t.eq(prompts(pidfile).last?.count, delivered ? 1 : 2)
     }
 
     // The longer a save takes, the rarer it is while streaming, up to a limit.
@@ -274,6 +308,9 @@ func subagentRecoveryTests(_ t: T) throws {
     t.eq(waited.map { $0["status"]?.string }, ["idle", "error"])
     t.eq(waited.last?["error"]?.string, "usage limit")
     t.eq(call("agent_status", ["subagent_id": done])["output"]?.string, "Found three bugs.")
+    let cancelled = call("cancel_agent", ["subagent_id": failed])
+    t.eq(cancelled["error"]?.string, "usage limit")
+    t.eq(cancelled["turns"]?.int, 1)
     let all = call("agent_status", [:])["subagents"]?.array ?? []
     t.eq(all.first { $0["subagent_id"] == done }?["last_output_preview"]?.string, "Found three bugs.")
     t.expect(host.sessions.isEmpty, "reading starts nothing")

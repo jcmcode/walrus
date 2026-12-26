@@ -20,7 +20,7 @@ Ending an agent loses work while `ThreadSession.hasWorkForUpdate` is true: a tur
 
 Stop and errors:
 
-- Stop asks the agent (`session/cancel`). If the turn hasn't ended after 5 seconds, `canForceStop` turns true (sent to the window as `SessionPresentation.forceStop`) and the next Stop ends the process; the next message reconnects. While the agent is still starting, the first Stop does that, because `initialize` and `session/load` have no time limit. Neither ends a turn the normal way, so anything that waits on a session listens to `onSettled`.
+- Stop asks the agent (`session/cancel`). If the turn hasn't ended after 5 seconds, `canForceStop` turns true (sent to the window as `SessionPresentation.forceStop`) and the next Stop ends the process; the next message reconnects. While a device is out of reach the 5 seconds wait, and start once the link is back. While the agent is still starting, the first Stop does that, because `initialize` and `session/load` have no time limit. Neither ends a turn the normal way, so anything that waits on a session listens to `onSettled`.
 - A turn the agent refuses while its process stays up (a usage limit, an expired sign-in) is handled like a crash: Retry for that prompt, the rest of the queue back to the composer. Subagents and hidden helpers still run their queue.
 - While output streams, the transcript is saved every `saveDelay`: twenty times what the last save took, between 1 and 15 seconds. Prompts, permission prompts and turn ends are saved at once.
 

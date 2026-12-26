@@ -17,7 +17,7 @@ import WalrusCore
 /// --no-load-copy refuses to load a copy and closes it, as codex-acp does, a `<pidfile>.slowfork`
 /// file makes copying take a second, and `<pidfile>.gone` makes every load fail;
 /// "hang" never answers, not even a Stop; "background" ends its turn with a background subagent
-/// running, "subfail" is refused with a foreground one running; a `<pidfile>.hang` file makes
+/// running, "bgdenied" fails to launch one, "subfail" is refused with a foreground one running; a `<pidfile>.hang` file makes
 /// `initialize` hang and --no-load can't load sessions;
 /// "drip" streams one reply in two chunks a second apart;
 /// anything else replies "pong mode=<mode>". set_mode "bad" fails (and
@@ -132,12 +132,14 @@ while True:
             chunk(sid, "recovered"); reply(m["id"], {"stopReason": "end_turn"})
         elif text == "hang":
             time.sleep(60)
-        elif text in ("background", "subfail"):
-            background = text == "background"
+        elif text in ("background", "bgdenied", "subfail"):
+            background = text != "subfail"
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
                 "sessionUpdate": "tool_call", "toolCallId": text, "title": "Task", "status": "pending",
                 "_meta": {"claudeCode": {"toolName": "Agent"}},
                 "rawInput": {"description": text, "prompt": "p", "run_in_background": background}}}})
+            if text == "bgdenied": send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid,
+                "update": {"sessionUpdate": "tool_call_update", "toolCallId": text, "status": "failed"}}})
             if background: reply(m["id"], {"stopReason": "end_turn"})
             else: send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "usage limit"}})
         elif text == "reject":

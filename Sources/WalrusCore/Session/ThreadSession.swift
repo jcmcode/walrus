@@ -296,18 +296,32 @@ public class ThreadSession {
   private var turnActive = false {
     didSet {
       guard !turnActive else { return }
-      stopTimer = nil
-      if stopOverdue { stopOverdue = false }
+      stopAsked = false
+      disarmForceStop()
     }
   }
+  /// The turn was asked to stop.
+  @ObservationIgnored private var stopAsked = false
   /// A Stop has gone unanswered for `forceStopDelay`.
   var stopOverdue = false
   @ObservationIgnored private var stopTimer: Task<Void, Never>? { didSet { oldValue?.cancel() } }
   /// Tests shorten it.
   @ObservationIgnored package var forceStopDelay: Duration = .seconds(5)
-  /// The next Stop ends the agent's process instead of asking again. Not while its device is out of
-  /// reach, where nothing can be ended.
-  public var canForceStop: Bool { stopOverdue && !isOffline }
+  /// The next Stop ends the agent's process instead of asking again.
+  public var canForceStop: Bool { stopOverdue }
+  /// Not while its device is out of reach: the Stop only gets there once it is back, and the agent
+  /// has its time to answer from then on.
+  private func armForceStop() {
+    guard stopAsked, stopTimer == nil, !isOffline else { return }
+    stopTimer = Task { [weak self, forceStopDelay] in
+      try? await Task.sleep(for: forceStopDelay)
+      if !Task.isCancelled { self?.stopOverdue = true }
+    }
+  }
+  private func disarmForceStop() {
+    stopTimer = nil
+    if stopOverdue { stopOverdue = false }
+  }
   /// The turn's session/prompt has been written. Observed: `steerableIDs` reads it.
   private var promptSent = false
   package var promptWritten: Bool { turnActive && promptSent }
@@ -1027,12 +1041,8 @@ public class ThreadSession {
       flushItems()
       onTurnEnd?(thread, "cancelled")
     } else if turnActive {
-      if stopTimer == nil {
-        stopTimer = Task { [weak self, forceStopDelay] in
-          try? await Task.sleep(for: forceStopDelay)
-          if !Task.isCancelled { self?.stopOverdue = true }
-        }
-      }
+      stopAsked = true
+      armForceStop()
       if promptSent, let a = agent, let sid = sessionID {
         dropQueue()
         // Written while its device was out of reach: take it back rather than send it later.
@@ -1600,6 +1610,17 @@ public class ThreadSession {
     return marker.id
   }
 
+  private func handoffContext(_ handoff: (marker: String, items: [ChatItem], from: String?), for a: ACPAgent)
+    async -> AgentHandoff.Context? {
+    var thread = self.thread
+    if case .remote(_, let path) = a.route { thread.cwd = path }  // the folder the handoff names
+    let toName = spec.name
+    // Bounded, but it walks the whole transcript.
+    return await Task.detached(priority: .userInitiated) { [thread] in
+      AgentHandoff.context(items: handoff.items, thread: thread, from: handoff.from, to: toName)
+    }.value
+  }
+
   /// Clear the handoff and say on the marker what it carried.
   private func handoffDelivered(_ marker: String, _ context: AgentHandoff.Context?) {
     if thread.pendingAgentHandoff == marker { updateThread { $0.pendingAgentHandoff = nil } }
@@ -1724,6 +1745,7 @@ public class ThreadSession {
       a.onOffline = { [weak self] off in
         guard let self, gen == self.generation, self.isOffline != off else { return }
         self.isOffline = off
+        if off { self.disarmForceStop() } else { self.armForceStop() }
       }
       a.onReceived = { [weak self, weak a] item in
         guard let self, let a, self.agent === a else { return }
@@ -1801,6 +1823,7 @@ public class ThreadSession {
       var setup: ACPSessionSetup
       var isNew = false
       var loadFailure: String?
+      var hasPrompt = false
       // A turn was running on the device when Walrus last had the connection.
       let wasAway = !isLocal && thread.remoteTurn == true
       if let sid = thread.acpSessionID, a.supportsLoad {
@@ -1809,6 +1832,7 @@ public class ThreadSession {
           (setup, copyNotice) = try await restoreSession(sid, agent: a, gen: gen)
           guard !stale() else { return a.stop() }
           let replayed = replay?.items ?? []
+          hasPrompt = setup.runningTurn != nil || replayed.contains { $0.kind == .user }
           replay = nil
           let sampled = items.filter { preConnectIDs.contains($0.id) }
           // Quadratic in long histories, so off the main actor. The cache is read again afterwards,
@@ -1871,6 +1895,13 @@ public class ThreadSession {
         }
       } else {
         setThread(\.acpSessionID, setup.sessionID)
+      }
+      // The first prompt of a session that needs the record carries it, so one with a prompt has it:
+      // we went before that was saved, or before a device confirmed it.
+      if hasPrompt, let handoff = handoffSource(before: "") {
+        let context = await handoffContext(handoff, for: a)
+        guard !stale() else { return a.stop() }
+        handoffDelivered(handoff.marker, context)
       }
       options = SessionOptions(modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
       newSessionModel = nil
@@ -2275,9 +2306,6 @@ public class ThreadSession {
     let gen = generation
     // For a Retry too: its prompt may have reached only a session that is gone.
     let handoff = handoffSource(before: msg.id)
-    var thread = self.thread
-    if case .remote(_, let path) = a.route { thread.cwd = path }  // the folder the handoff names
-    let toName = spec.name
     Task {
       if self.turnStopped(gen, a) { return }
       do {
@@ -2285,10 +2313,7 @@ public class ThreadSession {
         guard let encoder = a.promptEncoder else { throw RPCConnection.Failure.notRunning }
         var context: AgentHandoff.Context?
         if let handoff {
-          // Bounded, but it walks the whole transcript.
-          context = await Task.detached(priority: .userInitiated) {
-            AgentHandoff.context(items: handoff.items, thread: thread, from: handoff.from, to: toName)
-          }.value
+          context = await self.handoffContext(handoff, for: a)
           if self.turnStopped(gen, a) { return }
         }
         // Its own block ahead of the user's. Replays strip it (`AgentHandoff.strip`), so

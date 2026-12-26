@@ -59,7 +59,9 @@ agent can't load sessions. `ThreadSession.noteLostSession` then adds a plain inf
 points `pendingAgentHandoff` at it, so the next prompt (a Retry too) carries the same record, with a
 preamble for the same agent. The row's text is rewritten once the record went out. The new session
 id and the pending id are saved in one update. An agent that can't load sessions gets this after
-every reconnect. A handoff already pending is left alone, and hidden helpers get no record.
+every reconnect. A handoff already pending is left alone, and hidden helpers get no record. If a
+reloaded session already has a prompt, the record went with it (Walrus stopped before noting that),
+so the pending id is cleared.
 
 `swift run walrus-tests agent-switch` covers fitting, stripping, replay alignment, a direct
 session switching between two fake agents and the hosted path. `WALRUS_SNAPSHOT_ONLY=Handoff`
