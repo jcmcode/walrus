@@ -256,6 +256,7 @@ final class SessionHost: SubagentHost {
     s.returnsUnsentPrompts = takesPrompts
     s.onPromptsReturned = { [weak self, weak s] info, prompts in
       guard let self else { return }
+    s.onSettled = { [weak self] in self?.coordinator.noteSettled(thread.id) }
       returned += prompts.map { (info, $0, false) }
       guard saveReturns() else {
         // Not on file: keep them in the transcript, marked unsent, rather than only in memory.

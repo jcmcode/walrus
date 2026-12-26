@@ -31,6 +31,8 @@ struct SessionPresentation: Codable, Equatable {
   var mcpLaunch: MCPLaunch?
   /// The connection to the thread's device is down for now.
   var offline: Bool?
+  /// The next Stop ends the agent (`ThreadSession.canForceStop`).
+  var forceStop: Bool?
 
   @MainActor init(_ s: ThreadSession) {
     thread = s.thread
@@ -59,6 +61,7 @@ struct SessionPresentation: Codable, Equatable {
     hostStopCount = s.stopCount
     steerableIDs = s.steerableIDs.isEmpty ? nil : s.steerableIDs
     offline = s.isOffline ? true : nil
+    forceStop = s.canForceStop ? true : nil
   }
 }
 
@@ -265,6 +268,7 @@ final class HostedThreadSession: ThreadSession {
     remote.queuedIDs = nil
     remote.steerableIDs = []
     remote.pendingRetry = false
+    stopOverdue = false
     turnStarted = nil
     permission = nil
     if spec.enabled && !handedOff && !thread.archived {
@@ -496,6 +500,7 @@ final class HostedThreadSession: ThreadSession {
     if remote.queuedIDs != s.queuedIDs { remote.queuedIDs = s.queuedIDs }
     if remote.steerableIDs != (s.steerableIDs ?? []) { remote.steerableIDs = s.steerableIDs ?? [] }
     if isOffline != (s.offline == true) { isOffline = s.offline == true }
+    if stopOverdue != (s.forceStop == true) { stopOverdue = s.forceStop == true }
     if remote.pendingRetry != (s.pendingRetry == true) { remote.pendingRetry = s.pendingRetry == true }
     if remote.pid != s.pid { remote.pid = s.pid }
     let retryID = client.supports(.retry) ? s.retryItemID : nil

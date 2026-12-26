@@ -66,7 +66,7 @@ public class ThreadSession {
   }
   /// Unlike `items`, changes only when a count or preview does, not on every streaming flush.
   public private(set) var summary = TranscriptSummary()
-  public var status: ThreadStatus = .idle
+  public var status: ThreadStatus = .idle { didSet { noteIfSettled() } }
   public var permission: PermissionPrompt?
   public var lastError: String?
   /// Shown beside a prompt restored by the host until the next send.
@@ -101,6 +101,7 @@ public class ThreadSession {
     didSet {
       queueRevision += 1
       reducer.waitingIDs = Set(followUps.map(\.id))
+      noteIfSettled()
     }
   }
   /// Bumps with `queue` so observers of `queued` update.
@@ -152,7 +153,11 @@ public class ThreadSession {
   /// The follow-up being steered in. Out of the queue but not yet known to be the agent's: a Stop
   /// or a lost connection before it is written puts it back (`dropQueue`, `resetConnection`).
   private var steering: QueuedMessage? {
-    didSet { if steering == nil { (steerWritten, steerReceived) = (false, false) } }
+    didSet {
+      guard steering == nil else { return }
+      (steerWritten, steerReceived) = (false, false)
+      noteIfSettled()
+    }
   }
   /// `steering` is on the writer, so the agent may have it whatever happens next.
   @ObservationIgnored private var steerWritten = false
@@ -254,6 +259,10 @@ public class ThreadSession {
   /// Likewise; nil for a restored session.
   @ObservationIgnored public internal(set) var newSessionModel: String?
   @ObservationIgnored public var onCancel: (() -> Void)?
+  /// Nothing is running, connecting or queued any more, however that came about: a Stop or shutdown
+  /// while connecting ends no turn and reports no error. May repeat.
+  @ObservationIgnored public var onSettled: (() -> Void)?
+  @ObservationIgnored private var settling = false
   @ObservationIgnored package var projectSkills: (store: SkillStore, project: Project)?
   package internal(set) var mcpLaunch: MCPLaunch?
   var mcpCapabilities: JSON? { agent?.capabilities?["mcpCapabilities"] }
@@ -284,7 +293,21 @@ public class ThreadSession {
   /// is ignored.
   @ObservationIgnored private var generation = 0
   /// Observed: `steerableIDs` reads it.
-  private var turnActive = false
+  private var turnActive = false {
+    didSet {
+      guard !turnActive else { return }
+      stopTimer = nil
+      if stopOverdue { stopOverdue = false }
+    }
+  }
+  /// A Stop has gone unanswered for `forceStopDelay`.
+  var stopOverdue = false
+  @ObservationIgnored private var stopTimer: Task<Void, Never>? { didSet { oldValue?.cancel() } }
+  /// Tests shorten it.
+  @ObservationIgnored package var forceStopDelay: Duration = .seconds(5)
+  /// The next Stop ends the agent's process instead of asking again. Not while its device is out of
+  /// reach, where nothing can be ended.
+  public var canForceStop: Bool { stopOverdue && !isOffline }
   /// The turn's session/prompt has been written. Observed: `steerableIDs` reads it.
   private var promptSent = false
   package var promptWritten: Bool { turnActive && promptSent }
@@ -871,6 +894,8 @@ public class ThreadSession {
   /// and saved through this before it is written to the agent, so a crash can't leave a delivered
   /// prompt looking unsent.
   @ObservationIgnored package var itemsSaved: (@MainActor () async -> Bool)?
+  /// Seconds the last save took.
+  @ObservationIgnored package var saveCost: (() -> TimeInterval)?
 
   /// Captures the marked save's version on the session actor. If a follow-up supersedes that write,
   /// its replacement must reach disk first.
@@ -880,6 +905,7 @@ public class ThreadSession {
       store.saveTranscript(id, items)
       didChange?()
     }
+    saveCost = { store.transcriptSaveCost(id) }
     itemsSaved = {
       let version = store.transcriptVersion(id)
       return await Task.detached(priority: .userInitiated) {
@@ -907,8 +933,6 @@ public class ThreadSession {
       showError(failed.error, retrying: QueuedMessage(id: bubble.id, text: failed.prompt, attachments: []))
     }
     for text in texts {
-  /// Seconds the last save took.
-  @ObservationIgnored package var saveCost: (() -> TimeInterval)?
       let bubble = ChatItem(kind: .user, text: text)
       appendItem(bubble)
       queue.append(QueuedMessage(id: bubble.id, text: text, attachments: []))
@@ -918,7 +942,6 @@ public class ThreadSession {
   /// No-op if `errorID` is no longer the error Retry answers.
   public func retry(errorID: String) {
     guard retryItemID == errorID else { return }
-    saveCost = { store.transcriptSaveCost(id) }
     retry()
   }
 
@@ -998,7 +1021,18 @@ public class ThreadSession {
     cancels += 1
     onCancel?()
     declinePermissions()
-    if turnActive {
+    if turnActive, canForceStop {
+      shutdown()
+      appendInfo("Stopped the agent. Your next message reconnects.")
+      flushItems()
+      onTurnEnd?(thread, "cancelled")
+    } else if turnActive {
+      if stopTimer == nil {
+        stopTimer = Task { [weak self, forceStopDelay] in
+          try? await Task.sleep(for: forceStopDelay)
+          if !Task.isCancelled { self?.stopOverdue = true }
+        }
+      }
       if promptSent, let a = agent, let sid = sessionID {
         dropQueue()
         // Written while its device was out of reach: take it back rather than send it later.
@@ -1019,13 +1053,21 @@ public class ThreadSession {
       // back beside the draft.
       flushItems()
       setStatus(.working)
+    } else if connectTask != nil {
+      // Starting has no time limit, so a hung agent would never get out of it.
+      let returned = queue.isEmpty || (returnsPrompts && !queue.contains { $0.isRetry })
+      shutdown()
+      if !returned {
+        appendInfo("Cancelled.")
+        flushItems()
+      }
     } else if !queue.isEmpty || (steering != nil && !steerWritten) {
       let returned = returnsPrompts && !queue.contains { $0.isRetry }
       dropQueue()
       // With the prompts back in the composer, nothing in the transcript was cancelled.
       if !returned { appendInfo("Cancelled.") }
       flushItems()
-      if status != .starting && status != .error { setStatus(.idle) }
+      if status != .error { setStatus(.idle) }
     }
   }
 
@@ -1562,7 +1604,7 @@ public class ThreadSession {
   private func handoffDelivered(_ marker: String, _ context: AgentHandoff.Context?) {
     if thread.pendingAgentHandoff == marker { updateThread { $0.pendingAgentHandoff = nil } }
     flushStream()
-    guard let i = reducer.items.lastIndex(where: { $0.id == marker }), reducer.items[i].agentSwitch != nil else { return }
+    guard let i = reducer.items.lastIndex(where: { $0.id == marker }) else { return }
     editRow(at: i) {
       if $0.agentSwitch == nil {
         $0.text = $0.text.replacingOccurrences(of: AgentHandoff.restartPending, with: AgentHandoff.restartDelivered(context))
@@ -1758,6 +1800,7 @@ public class ThreadSession {
 
       var setup: ACPSessionSetup
       var isNew = false
+      var loadFailure: String?
       // A turn was running on the device when Walrus last had the connection.
       let wasAway = !isLocal && thread.remoteTurn == true
       if let sid = thread.acpSessionID, a.supportsLoad {
@@ -1813,7 +1856,6 @@ public class ThreadSession {
           setup = try await a.newSession()
           isNew = true
         }
-      var loadFailure: String?
       } else {
         setup = try await a.newSession()
         isNew = true
@@ -2937,8 +2979,13 @@ public class ThreadSession {
     if status != s { status = s }
   }
 
+  /// A save rewrites the whole transcript, so a long one is saved less often while it streams: about
+  /// a twentieth of the time goes on it. Capped, since a crash loses what was streamed since.
+  package nonisolated static func saveDelay(cost: TimeInterval) -> TimeInterval { min(15, max(1, cost * 20)) }
+
   private func scheduleSave() {
     guard saveTask == nil else { return }
+    let delay = Self.saveDelay(cost: saveCost?() ?? 0)
     saveTask = Task { [weak self] in
       try? await Task.sleep(for: .seconds(delay))
       guard let self, !Task.isCancelled else { return }
@@ -3044,13 +3091,8 @@ public class ThreadSession {
     return offered.isEmpty
       ? "This agent doesn't offer a \(what.lowercased()) choice (asked for “\(requested)”)."
       : "\(what) “\(requested)” isn't available; offered: \(list)."
-  /// A save rewrites the whole transcript, so a long one is saved less often while it streams: about
-  /// a twentieth of the time goes on it. Capped, since a crash loses what was streamed since.
-  package nonisolated static func saveDelay(cost: TimeInterval) -> TimeInterval { min(15, max(1, cost * 20)) }
-
   }
 
-    let delay = Self.saveDelay(cost: saveCost?() ?? 0)
   nonisolated static func unknownSetting(_ key: String, in settings: [SessionSetting]) -> String {
     let list = settings.map(\.id).joined(separator: ", ")
     return settings.isEmpty

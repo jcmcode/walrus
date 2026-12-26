@@ -542,6 +542,9 @@ public final class SubagentCoordinator {
   /// going, and those in another checkout can carry on.
   public func dropPendingSpawns(of threadID: UUID) {
     pendingSpawns.removeValue(forKey: threadID)
+  /// See `ThreadSession.onSettled`.
+  public func noteSettled(_ threadID: UUID) { checkWaiters(changedThread: threadID) }
+
     checkWaiters(changedThread: threadID)
   }
 
@@ -555,6 +558,8 @@ public final class SubagentCoordinator {
       // A busy child's `onCancel` comes back here for its own children. One that ended its turn may
       // still have background agents. A prompt held by a mode change leaves a session idle, and
       // would run after the stop.
+    // Stopped before its turn began, so no turn end will say so.
+    if host.existingSession(threadID)?.status == .starting { lastStopReason[threadID] = "cancelled" }
       if let s = host.existingSession(child.id), s.isBusy || s.hasPendingPrompts {
         s.cancel()
       } else {

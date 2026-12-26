@@ -1980,6 +1980,7 @@ final class AppModel {
     s.onCancel = { [weak self] in
       self?.subagentCoordinator.noteSessionCancelled(thread.id)
     }
+    s.onSettled = { [weak self] in self?.subagentCoordinator.noteSettled(thread.id) }
     s.onPromptsReturned = { [weak self] info, prompts in self?.restoreDraft(info.id, prompts) }
     s.onSubmissionAccepted = { [weak self] _, id in self?.draftStore.confirmSubmissions([id]) }
     self[session: thread.id] = s
