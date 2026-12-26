@@ -73,7 +73,7 @@ struct PRChecksPopover: View {
         }
         .frame(height: min(CGFloat(checks.count) * Self.rowHeight + 8, 300))
       }
-      if checks != nil, let error {
+      if let error {
         Text("Couldn't refresh: \(error)")
           .font(Theme.ui(10.5)).foregroundStyle(Theme.amber)
           .lineLimit(2)

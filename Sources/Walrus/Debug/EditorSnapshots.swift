@@ -1303,7 +1303,7 @@ enum EditorSnapshots: SnapshotArea {
     m.openInCode("Settings.swift:2000", in: chat.id)
     guard let dock = m.markdownDock, let doc = dock.selected else { throw Snapshots.Failure(description: "no dock") }
     let size = CGSize(width: 900, height: 500)
-    let (window, host, close) = editorWindow(panel(dock, .cover, size.width, viewport: size.width), m, size)
+    let (window, _, close) = editorWindow(panel(dock, .cover, size.width, viewport: size.width), m, size)
     defer { close() }
     func settles(_ done: () -> Bool) -> Bool { Snapshots.wait(upTo: 4, step: 0.03, until: done) }
     let editor = doc.editor, tv = editor.text
