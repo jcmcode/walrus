@@ -2017,10 +2017,14 @@ final class AppModel {
   /// Quitting also stops Ramble planners, queued turns and background subagents. Only Status runs are disposable.
   var quitBusyCount: Int {
     let shared = StatusHelperCleanup(threads).sharedIDs
-    // Rows from a lost host still show the subagents it ran.
-    let lost = sessionHost?.isLost == true
+    // Lost, its chats show as stopped. While its process runs, what it was doing may still go on.
+    let lost = sessionHost.map { $0.isLost || $0.closed } == true
+    let running = sessionHost?.isHostRunning == true
+    func works(_ s: ThreadSession) -> Bool {
+      lost ? running && (s.isBusy || s.hasPendingPrompts || interruptedThreads.contains(s.thread.id)) : s.hasWorkForUpdate
+    }
     return sessions.values.filter {
-      (lost ? $0.isBusy || $0.hasPendingPrompts : $0.hasWorkForUpdate) && !outlivesQuit($0)
+      works($0) && !outlivesQuit($0)
         && (shared.contains($0.thread.id)
           || !$0.thread.isStatusHelper(in: statusWorkDir, trackedID: statusRuns[$0.thread.projectID]?.threadID))
     }.count
@@ -2468,10 +2472,7 @@ final class AppModel {
   func finishHostUpdate(force: Bool = false) {
     guard sessionHostUpdatePending, !didHandOff, let host = sessionHost else { return }
     // Lost: nothing to retire until it is back.
-    guard sessionHostError == nil else {
-      if force { reconnectSessionHost() }
-      return
-    }
+    guard sessionHostError == nil else { return }
     nextHostUpdateCheck = Date().addingTimeInterval(10)
     do {
       if !host.closed {
@@ -2521,33 +2522,44 @@ final class AppModel {
     sessionHostError = Self.hostReconnecting
     Task {
       let state = await lost.findHost()
-      reconnectingHost = false
+      defer { reconnectingHost = false }
       guard !didHandOff, sessionHost === lost else { return }
       guard state != .silent else {
-        sessionHostError = "The agent service isn’t responding. Your chats are saved."
+        sessionHostError = "The agent service isn’t responding. If Reconnect doesn’t help, quit and reopen Walrus."
         return reportHostStopped()
       }
-      do { try lost.letGo() } catch {
-        NSLog("walrus: could not reconnect the session host: %@", error.localizedDescription)
-        sessionHostError = Self.hostStopped
-        return reportHostStopped()
-      }
+      lost.letGo()
       // A new host boots from the index.
       persist()
-      store.flush()
-      startSessionHost(reattach: state == .answering)
-      if sessionHostError == nil { sessionHostReconnected() }
+      await Task.detached { [store] in store.flush() }.value
+      // `lost` stays in place, and with it the way to look for its host again, until the new
+      // client works.
+      var next: SessionHostClient?
+      do {
+        guard let host = try makeSessionHost(recover: false, reattaching: state == .answering ? lost : nil) else { return }
+        next = host
+        try await host.startAndConfigure(config, projects: projects)
+        guard !didHandOff, sessionHost === lost else { return host.discard() }
+        if host.isLost { throw SubagentBridgeServer.BridgeError.closed }
+        sessionHost = host
+        adoptSessionHost(host)
+        sessionHostReconnected(host)
+      } catch {
+        next?.discard()
+        NSLog("walrus: could not reconnect the session host: %@", error.localizedDescription)
+        sessionHostError = Self.hostStopped
+        reportHostStopped()
+      }
     }
   }
 
-  private func sessionHostReconnected() {
-    guard let host = sessionHost else { return }
-    // Deleted while nobody could be told. Harmless for one the host already dropped.
+  private func sessionHostReconnected(_ host: SessionHostClient) {
+    // Changed while nobody could be told: settings, deletes, and chats made since (it skips the
+    // ones it runs).
+    syncSubagentBridge()
     for id in deletedThreadIDs { host.forget(id) }
-    if host.reattached {
-      // Made meanwhile. It skips threads it runs.
-      host.index(threads.filter { $0.isStatusAgent != true && sessions[$0.id] == nil })
-    } else {
+    host.index(threads.filter { $0.isStatusAgent != true && sessions[$0.id] == nil })
+    if !host.reattached {
       for id in interruptedThreads {
         guard let thread = threadInfo(for: id), !thread.isHidden, !thread.isSubagent, !thread.archived else { continue }
         postNotification(
@@ -2559,60 +2571,64 @@ final class AppModel {
     reconnectDeviceTurns()
   }
 
-  /// `reattach`: the lost host still runs. Never start one beside it.
-  private func startSessionHost(fresh: Bool = false, reattach: Bool = false) {
+  /// A client wired to this model, not started yet. Nil in builds without a host.
+  private func makeSessionHost(recover: Bool, reattaching lost: SessionHostClient? = nil) throws -> SessionHostClient? {
     // SwiftPM development and snapshot runs have no updater: they keep direct sessions.
     guard Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil,
-      let executable = Bundle.main.executableURL else { return }
+      let executable = Bundle.main.executableURL else { return nil }
+    let helper = executable.deletingLastPathComponent().appendingPathComponent("walrus-mcp")
+    let host = try SessionHostClient(helper: helper, store: store,
+      handoffs: stateDir.appendingPathComponent("session-updates"),
+      guiBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+      recoverHandoff: recover, reattaching: lost)
+    host.browser = browsers
+    host.sessionForDelivery = { [weak self] info in
+      // Late deliveries and notices for a deleted thread go nowhere.
+      guard let self, !deletedThreadIDs.contains(info.id) else { return nil }
+      if let s = sessions[info.id] { return s }
+      if threadInfo(for: info.id) == nil {
+        guard info.isSubagent, projects.contains(where: { $0.id == info.projectID }) else { return nil }
+        threads.append(info)
+        if info.isWorktree { projectSkills.refresh() }
+        persist()
+      }
+      // The host supplies every row on a first delivery.
+      return session(for: threadInfo(for: info.id) ?? info, cachedItems: [])
+    }
+    host.onInstallRequested = {
+      DispatchQueue.main.async { AppUpdater.shared.installFromCommandLine() }
+    }
+    host.onTurnEnd = { [weak self] in self?.turnEnded($0, reason: $1, reply: $2) }
+    host.onWorktreeSetupNotice = { [weak self] in self?.reportWorktreeSetup($0) }
+    host.onWorktreeRemovedNotice = { [weak self] in self?.noteWorktreeRemoved($0) }
+    host.onFailure = { [weak self, weak host] message in
+      guard let self, let host, sessionHost === host else { return }
+      sessionHostLost(message)
+    }
+    return host
+  }
+
+  /// Every open chat moves to `host`, started and configured in place of an earlier one.
+  private func adoptSessionHost(_ host: SessionHostClient) {
+    subagentBridgeRunning = !host.bridgePath.isEmpty
+    sessionHostError = nil
+    for s in sessions.values { s.updateSpec(resolvedSpec(s.thread.agent)) }
+    host.reconnect(Array(sessions.values))
+    retryWorktreeRecovery()
+    sessionHostUpdatePending = host.isStale
+  }
+
+  private func startSessionHost(fresh: Bool = false) {
     let previous = sessionHost
     var started: SessionHostClient?
     do {
-      let helper = executable.deletingLastPathComponent().appendingPathComponent("walrus-mcp")
-      let host = try SessionHostClient(helper: helper, store: store,
-        handoffs: stateDir.appendingPathComponent("session-updates"),
-        guiBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-        recoverHandoff: reattach || (previous == nil && !fresh))
+      guard let host = try makeSessionHost(recover: previous == nil && !fresh) else { return }
       started = host
-      // It went, or stopped taking connections, since it answered. The next try finds out which.
-      if reattach, !host.reattached { throw SubagentBridgeServer.BridgeError.closed }
       sessionHost = host
-      host.browser = browsers
-      host.sessionForDelivery = { [weak self] info in
-        // Late deliveries and notices for a deleted thread go nowhere.
-        guard let self, !deletedThreadIDs.contains(info.id) else { return nil }
-        if let s = sessions[info.id] { return s }
-        if threadInfo(for: info.id) == nil {
-          guard info.isSubagent, projects.contains(where: { $0.id == info.projectID }) else { return nil }
-          threads.append(info)
-          if info.isWorktree { projectSkills.refresh() }
-          persist()
-        }
-        // The host supplies every row on a first delivery.
-        return session(for: threadInfo(for: info.id) ?? info, cachedItems: [])
-      }
-      host.onInstallRequested = {
-        DispatchQueue.main.async { AppUpdater.shared.installFromCommandLine() }
-      }
-      host.onTurnEnd = { [weak self] in self?.turnEnded($0, reason: $1, reply: $2) }
-      host.onWorktreeSetupNotice = { [weak self] in self?.reportWorktreeSetup($0) }
-      host.onWorktreeRemovedNotice = { [weak self] in self?.noteWorktreeRemoved($0) }
-      host.onFailure = { [weak self, weak host] message in
-        guard let self, let host, sessionHost === host else { return }
-        sessionHostLost(message)
-      }
       try host.start()
       if previous != nil {
-        do { try host.configure(config, projects: projects) }
-        catch {
-          // Agents already running there are not this failure's to stop.
-          if !host.reattached { try? host.quit() }
-          throw error
-        }
-        subagentBridgeRunning = !host.bridgePath.isEmpty
-        sessionHostError = nil
-        for s in sessions.values { s.updateSpec(resolvedSpec(s.thread.agent)) }
-        host.reconnect(Array(sessions.values))
-        retryWorktreeRecovery()
+        try host.configure(config, projects: projects)
+        adoptSessionHost(host)
       }
       sessionHostUpdatePending = host.isStale
     } catch {
@@ -2656,14 +2672,15 @@ final class AppModel {
   /// time limit.
   var canKeepAgentsAfterQuit: Bool {
     guard let sessionHost else { return false }
-    return !sessionHost.closed && !sessionHost.isLost && !sessionHost.isStale
+    // A lost one that still runs sees this window exit, and does the same.
+    return (sessionHost.isLost ? sessionHost.isHostRunning : !sessionHost.closed) && !sessionHost.isStale
   }
 
   private func quitSessionHost(_ host: SessionHostClient) {
     // Nothing to wait for. One still running sees this window exit and stops, or keeps busy agents
     // for the next launch.
     if host.closed || host.isLost {
-      if stopAgentsOnQuit { host.stopLostHost() }
+      if stopAgentsOnQuit || !canKeepAgentsAfterQuit { host.stopLostHost() }
       return
     }
     if stopAgentsOnQuit || !canKeepAgentsAfterQuit {

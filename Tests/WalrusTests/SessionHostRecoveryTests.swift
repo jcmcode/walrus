@@ -19,11 +19,11 @@ func sessionHostRecoveryTests(_ t: T) throws {
     let project = Project(name: "Test", path: rig.dir.path)
     var config = WalrusConfig(agents: [spec])
     config.subagentsEnabled = false
-    @MainActor func made(_ title: String, parent: UUID? = nil) -> ThreadInfo {
+    @MainActor func chat(_ title: String, parent: UUID? = nil) -> ThreadInfo {
       ThreadInfo(projectID: project.id, agent: "fake", title: title, cwd: rig.dir.path, parentThreadID: parent)
     }
-    let busy = made("Busy"), quiet = made("Quiet"), failed = made("Failed")
-    let child = made("Child", parent: busy.id), other = made("Unsaved")
+    let busy = chat("Busy"), quiet = chat("Quiet"), failed = chat("Failed")
+    let child = chat("Child", parent: busy.id), other = chat("Unsaved")
     let all = [busy, quiet, failed, child, other]
     let mirrors = Mirrors()
     @MainActor func save(except skipped: UUID? = nil) {
@@ -38,14 +38,30 @@ func sessionHostRecoveryTests(_ t: T) throws {
     var losses = 0
     var sockets: [String] = []
     defer { for path in sockets { unlink(path) } }
-    @MainActor func open() throws -> SessionHostClient {
-      let client = try SessionHostClient(helper: helper, store: store, handoffs: handoffs, bridgePath: bridge, guiBuild: "1")
+    @MainActor func made(reattaching lost: SessionHostClient? = nil, helper: URL = helper) throws -> SessionHostClient {
+      let client = try SessionHostClient(helper: helper, store: store, handoffs: handoffs, bridgePath: bridge,
+        guiBuild: "1", reattaching: lost)
       mirrors.serve(client) { config.agent($0.agent) }
       client.onFailure = { _ in losses += 1 }
       sockets.append(client.hostSocketPath)
+      return client
+    }
+    @MainActor func open() throws -> SessionHostClient {
+      let client = try made()
       try client.start()
       try client.configure(config, projects: [project])
       return client
+    }
+    /// As a window in use does it. Nil: started and configured.
+    @MainActor func startError(_ client: SessionHostClient, timeout: TimeInterval = 30) -> Error? {
+      var result: Result<Void, Error>?
+      Task { @MainActor in
+        do { result = .success(try await client.startAndConfigure(config, projects: [project])) }
+        catch { result = .failure(error) }
+      }
+      t.expect(rig.wait(timeout) { result != nil }, "the start ended")
+      if case .failure(let error)? = result { return error }
+      return nil
     }
     @MainActor func find(_ client: SessionHostClient, timeout: TimeInterval) -> LostHost? {
       var state: LostHost?
@@ -78,9 +94,19 @@ func sessionHostRecoveryTests(_ t: T) throws {
     // The stop it was sent meanwhile may land: it was asked to stop, so start over.
     t.expect(rig.wait { !FakeAgentRig.alive(agent) }, "the queued stop still stops its agents")
     t.eq(find(first, timeout: 10), .gone)
-    try first.letGo()
+    first.letGo()
 
-    let second = try open()
+    // A new host whose client is given up goes with it, or the next try would leave two.
+    let unused = try made()
+    t.expect(startError(unused) == nil)
+    let unusedHost = unused.hostPID
+    t.expect(FakeAgentRig.alive(unusedHost))
+    unused.discard()
+    t.expect(rig.wait { !unused.isHostRunning }, "an unused new host is ended")
+    t.eq(find(first, timeout: 10), .gone)
+
+    let second = try made()
+    t.expect(startError(second) == nil)
     t.expect(!second.reattached)
     second.reconnect(Array(mirrors.sessions.values))
     t.expect(rig.wait { mirror.isConnected && mirror.status == .idle }, "a new host reconnects the chat")
@@ -90,12 +116,41 @@ func sessionHostRecoveryTests(_ t: T) throws {
     mirror.send("perm2")
     t.expect(rig.wait { mirror.permission != nil })
     let working = mirror.agentPID, secondHost = second.hostPID
+    // A request still waiting on the old link fails, and that is applied, before a new one is up.
+    let quietMirror = second.sessionForDelivery!(quiet)!
+    kill(secondHost ?? 0, SIGSTOP)
+    quietMirror.updateThread { $0.title = "Quiet, renamed" }
+    _ = rig.wait(0.3) { false }
     second.simulateLostConnection()
     second.linkLost(Array(mirrors.sessions.values), message: "Stopped")
+    t.eq(quietMirror.lastError, nil)
+    let letting = Date()
+    second.letGo()
+    t.expect(Date().timeIntervalSince(letting) < 0.9, "giving up a link doesn't wait for its answers")
+    t.expect(quietMirror.lastError != nil, "the waiting request failed at once")
+    kill(secondHost ?? 0, SIGCONT)
     t.eq(find(second, timeout: 10), .answering)
-    try second.letGo()
-    let third = try open()
+    // A try that fails midway, with the recovery record gone too, leaves the host running and the
+    // way back to it open. No other host is started: this helper couldn't run.
+    try FileManager.default.removeItem(at: handoffs)
+    try FileManager.default.createDirectory(at: handoffs, withIntermediateDirectories: true)
+    let nowhere = URL(fileURLWithPath: "/nonexistent")
+    let halfway = try made(reattaching: second, helper: nowhere)
+    kill(secondHost ?? 0, SIGSTOP)
+    var failure: Error?
+    Task { @MainActor in
+      do { try await halfway.startAndConfigure(config, projects: [project]) } catch { failure = error }
+    }
+    _ = rig.wait(0.3) { false }
+    halfway.discard()
+    t.expect(rig.wait { failure != nil }, "a try given up ends")
+    t.expect(second.isHostRunning)
+    kill(secondHost ?? 0, SIGCONT)
+    t.eq(find(second, timeout: 10), .answering)
+    let third = try made(reattaching: second)
+    t.expect(startError(third) == nil)
     t.expect(third.reattached)
+    t.eq(try FileManager.default.contentsOfDirectory(atPath: handoffs.path).count, 1)
     t.eq(third.hostPID, secondHost)
     third.reconnect(Array(mirrors.sessions.values))
     t.eq(mirror.status, .needsInput)
@@ -142,16 +197,25 @@ func sessionHostRecoveryTests(_ t: T) throws {
     again.send("hello")
     t.expect(rig.wait { again.status == .idle && again.items.count > before.count })
 
+    // A new host has no failed prompt: this chat must offer no Retry and count as waiting for none.
+    let stuck = mirrors.sessions[failed.id]
+    t.expect(stuck?.retryItemID != nil)
+
+    // A control that doesn't get through shows an error, until there is a host again.
+    let unlucky = mirrors.sessions[other.id]
+
     // Killed outright: known at once, quitting doesn't wait, and a new host takes over.
     guard let last = mirrors.sessions[busy.id], let doomed = fourth.hostPID else { return t.fail("busy chat") }
     losses = 0
     kill(doomed, SIGKILL)
     t.expect(rig.wait { losses == 1 }, "the loss is reported")
     fourth.linkLost(Array(mirrors.sessions.values), message: "Stopped")
+    unlucky?.updateThread { $0.title = "Too late" }
+    t.expect(rig.wait { unlucky?.status == .error })
     t.eq(find(fourth, timeout: 10), .gone)
     let quitting = Date()
     fourth.stopLostHost()
-    try fourth.letGo()
+    fourth.letGo()
     t.expect(Date().timeIntervalSince(quitting) < 1.5, "a dead host doesn't hold up quitting")
     let fifth = try open()
     defer { try? fifth.quit() }
@@ -159,5 +223,9 @@ func sessionHostRecoveryTests(_ t: T) throws {
     fifth.reconnect(Array(mirrors.sessions.values))
     t.expect(rig.wait { last.isConnected && last.status == .idle && last.permission == nil })
     t.eq(losses, 1)
+    t.eq(unlucky?.status, .idle)
+    t.eq(unlucky?.lastError, nil)
+    t.eq(stuck?.retryItemID, nil)
+    t.eq(stuck?.hasPendingPrompts, false)
   }
 }

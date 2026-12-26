@@ -394,8 +394,9 @@ public final class SubagentBridgeClient: @unchecked Sendable {
 
   public func connect() throws { _ = try connectOnce() }
 
-  /// Nil while not connected.
-  var peerPID: pid_t? { lock.withLock { connection }?.peerPID }
+  /// The process last connected to, kept after the connection drops.
+  var peerPID: pid_t? { lock.withLock { lastPeer } }
+  private var lastPeer: pid_t?
 
   private func connectOnce() throws -> BridgeConnection {
     connectLock.lock()
@@ -420,6 +421,7 @@ public final class SubagentBridgeClient: @unchecked Sendable {
     try lock.withLock {
       guard !permanentlyClosed else { throw SubagentBridgeServer.BridgeError.closed }
       connection = client
+      lastPeer = client.peerPID ?? lastPeer
     }
     runBlocking("walrus.bridge.client-conn") { [weak self] in
       client.readLines { line in self?.receive(line, from: client) }

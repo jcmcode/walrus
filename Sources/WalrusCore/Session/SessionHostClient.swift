@@ -69,6 +69,7 @@ public final class SessionHostClient {
   private let channel: HostControlChannel
   private let manifest: URL
   private let guiBuild: String?
+  /// The host this client started, if it did.
   private var startingProcess: Process?
   private var sequence: Int
   private var listening: Task<Void, Never>?
@@ -120,10 +121,12 @@ public final class SessionHostClient {
   static let idleSettleTimeout: TimeInterval = 1
 
   /// `grace`, `owner` (a stand-in window process to kill), `hostFeatures` and `windowFeatures` are
-  /// for tests; the lists let either side play an older build.
+  /// for tests; the lists let either side play an older build. `reattaching` takes over the host
+  /// that client lost, found running by `findHost`, and never starts one.
   public init(helper: URL, store: Store, handoffs: URL, bridgePath: String? = nil,
     guiBuild: String? = nil, recoverHandoff: Bool = true, grace: TimeInterval? = nil,
-    owner: pid_t? = nil, hostFeatures: [String]? = nil, windowFeatures: [String]? = nil) throws {
+    owner: pid_t? = nil, hostFeatures: [String]? = nil, windowFeatures: [String]? = nil,
+    reattaching lost: SessionHostClient? = nil) throws {
     self.guiBuild = guiBuild
     listedFeatures = windowFeatures ?? SessionHostFeature.all
     ownerPID = owner ?? getpid()
@@ -134,7 +137,9 @@ public final class SessionHostClient {
       .map { String(format: "%02x", $0) }.joined()
     manifest = handoffs.appendingPathComponent(key + ".json")
     var recovered: SessionHandoff?
-    if recoverHandoff, FileManager.default.fileExists(atPath: manifest.path) {
+    if let lost {
+      recovered = SessionHandoff(endpoint: lost.endpoint, sequence: lost.sequence)
+    } else if recoverHandoff, FileManager.default.fileExists(atPath: manifest.path) {
       let saved = try JSONDecoder().decode(SessionHandoff.self, from: Data(contentsOf: manifest))
       let probe = Self.connection(saved.endpoint)
       do {
@@ -200,33 +205,60 @@ public final class SessionHostClient {
     SubagentBridgeClient(socketPath: endpoint.socket, token: endpoint.server().token(for: endpoint.id))
   }
 
-  /// Launch waits: the first frame needs to know whether the host is ours. The snapshot, which can
-  /// be large, is decoded on the control queue and only applied here.
-  private func attachAndClaim() throws {
-    let batch = try channel.call("host/attach", params: ["version": 1, "pid": .int(Int(ownerPID)),
-      "features": .array(listedFeatures.map { .string($0) })],
-      acknowledge: true, timeout: Self.launchTimeout) { try $0.unpack(SessionDelivery.self) }
+  private var attachParams: [String: JSON] {
+    ["version": 1, "pid": .int(Int(ownerPID)), "features": .array(listedFeatures.map { .string($0) })]
+  }
+  private var claimParams: [String: JSON] { ["pid": .int(Int(ownerPID))] }
+
+  private func attached(_ batch: SessionDelivery) {
     hostBuild = batch.hostBuild
     hostFeatures = Set(batch.features ?? [])
     apply(batch, restoring: true)
-    _ = try channel.call("host/claim", params: ["pid": .int(Int(ownerPID))], timeout: Self.launchTimeout)
+  }
+
+  /// Launch waits: the first frame needs to know whether the host is ours. The snapshot, which can
+  /// be large, is decoded on the control queue and only applied here.
+  private func attachAndClaim() throws {
+    attached(try channel.call("host/attach", params: attachParams, acknowledge: true,
+      timeout: Self.launchTimeout) { try $0.unpack(SessionDelivery.self) })
+    _ = try channel.call("host/claim", params: claimParams, timeout: Self.launchTimeout)
   }
 
   public func start() throws {
-    do {
-      try attachAndClaim()
-      startingProcess = nil
-      watchHost()
-      // Kept on disk while this window owns the host: after a crash or force quit the next launch
-      // reattaches through it. It holds the control socket's key, in a 0700 directory, and goes
-      // away on an explicit stop or a retired host. A stale sequence only repeats the last notices.
-      do { try writeHandoff() } catch {
-        NSLog("Walrus could not save the session recovery record: %@", error.localizedDescription)
-      }
-    } catch {
+    do { try attachAndClaim() } catch {
       // A failed replacement can be retried in this GUI. Reap only a helper we just spawned.
       if let startingProcess, startingProcess.isRunning { startingProcess.terminate() }
       throw error
+    }
+    startServing()
+  }
+
+  /// `start` and `configure` without holding the main thread, for a window in use. On an error the
+  /// caller `discard`s this client.
+  public func startAndConfigure(_ config: WalrusConfig, projects: [Project]) async throws {
+    attached(try await withCheckedThrowingContinuation { done in
+      channel.submitDelivery("host/attach", params: attachParams, timeout: Self.launchTimeout) { done.resume(with: $0) }
+    })
+    _ = try await withCheckedThrowingContinuation { (done: CheckedContinuation<JSON, Error>) in
+      channel.submit("host/claim", params: claimParams, timeout: Self.launchTimeout, decode: { $0 }) { done.resume(with: $0) }
+    }
+    startServing()
+    try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+      configureAsync(config, projects: projects) { error in
+        if let error { done.resume(throwing: error) } else { done.resume() }
+      }
+    }
+    if isLost || hostExited { throw SubagentBridgeServer.BridgeError.closed }
+  }
+
+  /// The host is this window's.
+  private func startServing() {
+    watchHost()
+    // Kept on disk while this window owns the host: after a crash or force quit the next launch
+    // reattaches through it. It holds the control socket's key, in a 0700 directory, and goes
+    // away on an explicit stop or a retired host. A stale sequence only repeats the last notices.
+    do { try writeHandoff() } catch {
+      NSLog("Walrus could not save the session recovery record: %@", error.localizedDescription)
     }
     let file = InstallerEndpoint.file(for: getpid())
     do {
@@ -261,7 +293,7 @@ public final class SessionHostClient {
 
   /// The one proof that a lost host is gone: a refused connection or silence isn't.
   private func watchHost() {
-    guard let pid = rpc.peerPID else { return }
+    guard let pid = rpc.peerPID ?? startingProcess?.processIdentifier else { return }
     hostPID = pid
     let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
     source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.hostExited = true } }
@@ -269,6 +301,9 @@ public final class SessionHostClient {
     source.resume()
     if kill(pid, 0) == -1 && errno == ESRCH { hostExited = true }
   }
+
+  /// Its process hasn't ended, whether or not it answers.
+  public var isHostRunning: Bool { hostPID != nil && !hostExited }
 
   /// Look for the host this client lost, off the main thread, for up to `timeout`.
   public func findHost(timeout: TimeInterval = 10) async -> LostHost {
@@ -278,11 +313,8 @@ public final class SessionHostClient {
       let endpoint = endpoint
       let left = max(0.5, deadline.timeIntervalSinceNow)
       let answered = await Task.detached(priority: .userInitiated) { () -> Bool in
-        let probe = Self.connection(endpoint)
-        defer { probe.close() }
         do {
-          try probe.connect()
-          _ = try probe.requestSync("host/offers", timeout: left)
+          try Self.ask(endpoint, "host/offers", timeout: left)
           return true
         } catch let error as RPCError {
           return error.code == RPCError.methodNotFound  // a host from before host/offers
@@ -295,31 +327,42 @@ public final class SessionHostClient {
   }
 
   /// Give up this lost link so a new client can take the same host over: what was still on its way
-  /// has failed and been applied, and nothing more arrives. Throws, changing nothing, when the
-  /// record the new client finds a running host by can't be written: it would start another.
-  public func letGo() throws {
+  /// has failed and been applied, and nothing more arrives.
+  public func letGo() {
     guard !closed else { return }
+    // First, so a request still waiting for its answer fails now rather than after the new client
+    // has brought the chats up to date.
+    rpc.close()
     channel.settle(timeout: Self.idleSettleTimeout)
-    if !hostExited, hostPID != nil { try writeHandoff() }
     disconnect()
   }
 
-  /// This client couldn't take over. Closed without telling the host anything.
+  /// This client won't be used. A host it started goes with it, or the next try would leave two;
+  /// one it reattached to keeps running, told nothing.
   public func discard() {
-    if let startingProcess, startingProcess.isRunning { startingProcess.terminate() }
+    if let startingProcess {
+      if startingProcess.isRunning { startingProcess.terminate() }
+      if hostPID != nil { try? FileManager.default.removeItem(at: manifest) }
+    }
     startingProcess = nil
     if !closed { disconnect() }
+  }
+
+  /// One request on a connection of its own, dialled once. Over within `timeout`, redials included.
+  private nonisolated static func ask(_ endpoint: SessionHostEndpoint, _ method: String, timeout: TimeInterval) throws {
+    let probe = connection(endpoint)
+    defer { probe.close() }
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { [weak probe] in probe?.close() }
+    try probe.connect()
+    _ = try probe.requestSync(method, timeout: timeout)
   }
 
   /// "Stop Agents and Quit" with the link lost. One dial and a short wait: a host that is gone or
   /// silent doesn't hold up quitting. It sees this window exit either way.
   public func stopLostHost() {
-    guard hostPID != nil, !hostExited else { return }
-    let probe = Self.connection(endpoint)
-    defer { probe.close() }
+    guard isHostRunning else { return }
     do {
-      try probe.connect()
-      _ = try probe.requestSync("host/quit", timeout: 3)
+      try Self.ask(endpoint, "host/quit", timeout: 3)
       try? FileManager.default.removeItem(at: manifest)
     } catch {
       NSLog("walrus: could not stop the lost session host: %@", error.localizedDescription)
@@ -615,6 +658,8 @@ public final class SessionHostClient {
   /// A delivery not newer than the last applied is a repeat. Only a reattach snapshot resets the
   /// count.
   private func apply(_ batch: SessionDelivery, restoring: Bool = false) {
+    // After a lost link the next client asks from `sequence` on, so it gets this one again.
+    guard !(closed && isLost) else { return }
     guard restoring || batch.sequence > sequence else { return }
     sequence = batch.sequence
     // After a crash the host repeats the last batch's notices if the recorded sequence is behind.

@@ -248,6 +248,8 @@ final class HostedThreadSession: ThreadSession {
 
   /// The link to the host went while this agent was running. `reconnect` settles it.
   private var lostLink = false
+  /// The error shown is only that a control didn't get through. A new link settles it.
+  private var controlFailed = false
   func linkLost(_ message: String) {
     lostLink = true
     status = .error
@@ -262,6 +264,8 @@ final class HostedThreadSession: ThreadSession {
     hostHasSession = false
     delivered = AppliedSubagents()  // sequences start again
     switchingAgent = false  // the retired host's reply never comes
+    connecting = false
+    answered.removeAll()  // it says itself what is still asked
     stopOverdue = false  // that host's Stop
     stopCount += 1  // a check begun against the retired host can't send to its replacement
   }
@@ -277,6 +281,12 @@ final class HostedThreadSession: ThreadSession {
     if current, !lost || isConnected || status != .idle { return }
     // The new host has no failed prompt for Retry to resend.
     if retryItemID != nil { retryItemID = nil }
+    if remote.pendingRetry { remote.pendingRetry = false }
+    if controlFailed, status == .error {
+      status = .idle
+      lastError = nil
+    }
+    controlFailed = false
     guard isConnected || isBusy || !queued.isEmpty || lost else { return }
     // These belong to the retired process, even if the first action on the new host fails.
     isConnected = false
@@ -285,7 +295,7 @@ final class HostedThreadSession: ThreadSession {
     remote.queued = []
     remote.queuedIDs = nil
     remote.steerableIDs = []
-    remote.pendingRetry = false
+    isOffline = false
     stopOverdue = false
     turnStarted = nil
     permission = nil
@@ -325,12 +335,20 @@ final class HostedThreadSession: ThreadSession {
     default: sending = false
     }
     if sending { pendingSends += 1 }
+    let asked = client
     client.perform(action, thread: thread, shown: shown, params: params, prepare: { [weak self] in
       if sending { self?.pendingSends -= 1 }
       prepare()
     }, applied: applied) { [weak self] error in
       let message = failed(error) ?? error.localizedDescription
       guard let self else { return }
+      // Late, from a host this mirror has left: the new one's state isn't this failure's to change.
+      guard client === asked else {
+        if sending { submissionNotice = message }
+        return
+      }
+      // A failed send's error says where the message is: keep that.
+      controlFailed = !sending && !(error is RPCError)
       status = .error
       lastError = message
       onError?(thread, message)
@@ -418,11 +436,12 @@ final class HostedThreadSession: ThreadSession {
     guard answered.insert(promptID).inserted else { return }  // a second click on the same prompt
     let hidden = permission?.id == promptID ? permission : nil
     if hidden != nil { permission = nil }
+    let asked = client
     perform(.respond(promptID, optionID), prepare: { [weak self] in
       self?.answered.remove(promptID)
     }, failed: { [weak self] _ in
       // The host never got the answer: put the question back.
-      if let self, let hidden, permission == nil { permission = hidden }
+      if let self, client === asked, let hidden, permission == nil { permission = hidden }
       return nil
     })
   }
