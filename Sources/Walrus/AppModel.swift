@@ -1415,6 +1415,19 @@ final class AppModel {
     showBrowser(page)
   }
 
+  /// A web address the browser's URL policy lets the selected chat's page open.
+  func canOpenInWalrusBrowser(_ url: URL) -> Bool {
+    ["http", "https"].contains(url.scheme?.lowercased()) && showingWorkspace && browserThread != nil
+      && (try? BrowserURLPolicy.resolve(url.absoluteString, allowExternal: config.browserAllowExternal)) != nil
+  }
+
+  func openInWalrusBrowser(_ url: URL) {
+    guard canOpenInWalrusBrowser(url), let thread = browserThread else { return NSSound.beep() }
+    if !isBrowserShown(for: thread) { toggleBrowser() }
+    browserAddressFocus = nil  // the address is already known
+    browsers.page(thread: thread.id)?.userOpen(url.absoluteString)
+  }
+
   func resizeSplit(_ id: UUID, fraction: Double) { workspace.resize(id, fraction: fraction) }
 
   // MARK: - Project spaces

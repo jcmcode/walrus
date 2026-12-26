@@ -71,7 +71,7 @@ struct BrowserPaneView: View {
           .background(Theme.bg)
         }
         if let notice = page.notice {
-          NoticeStrip(text: notice)
+          NoticeStrip(text: notice) { page.dismissNotice() }
         }
         if !servers.shown.isEmpty { LocalServerList(servers: servers, open: openServer) }
       }
@@ -92,9 +92,26 @@ struct BrowserPaneView: View {
       BrowserStatusLine(page: page, drawer: $drawer)
     }
     .background(Theme.bg)
+    .background(BrowserKeys(active: context.takesShortcuts, perform: perform))
     .onDisappear {
       page.setPicking(false)
       servers.leave()
+    }
+  }
+
+  private func perform(_ key: BrowserKeys.Key) {
+    // The agent's last action is still running: as the toolbar, which is disabled meanwhile.
+    guard !page.takeOverPending else { return }
+    switch key {
+    case .reload: page.userReload()
+    case .back: page.userBack()
+    case .forward: page.userForward()
+    case .address:
+      editingAddress = true
+      // Once the field has the keyboard, so typing replaces the old address.
+      DispatchQueue.main.async { [window = page.webView.window] in
+        (window?.firstResponder as? NSText)?.selectAll(nil)
+      }
     }
   }
 
@@ -235,6 +252,43 @@ private struct LocalServerList: View {
     .padding(.top, 4)
     .padding(.leading, 84)  // under the address field
     .padding(.trailing, 8)
+  }
+}
+
+/// ⌘R, ⌘L, ⌘[ and ⌘] while this is the active pane. A monitor rather than SwiftUI shortcuts, so it
+/// wins over a subagent's ⌘[ in another pane, and can leave the keys alone when the user is typing
+/// in the terminal panel or the editor.
+struct BrowserKeys: NSViewRepresentable {
+  enum Key: String { case reload = "r", address = "l", back = "[", forward = "]" }
+
+  @Environment(AppModel.self) private var model
+  let active: Bool
+  let perform: (Key) -> Void
+
+  func makeNSView(context: Context) -> Monitor { Monitor() }
+  func updateNSView(_ view: Monitor, context: Context) {
+    view.active = active
+    view.model = model
+    view.perform = perform
+  }
+
+  final class Monitor: EventMonitorView {
+    var active = false
+    weak var model: AppModel?
+    var perform: (Key) -> Void = { _ in }
+    override var observed: NSEvent.EventTypeMask { .keyDown }
+
+    override func observe(_ event: NSEvent) -> NSEvent? {
+      guard active, event.window === window, !isHiddenOrHasHiddenAncestor,
+        event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+        let key = event.charactersIgnoringModifiers.flatMap({ Key(rawValue: $0.lowercased()) }),
+        let window, let model, model.showingWorkspace, !model.codeHidesPanes, !model.showPalette, model.peek == nil,
+        window.attachedSheet == nil, !(window.firstResponder is WalrusTerminalView), !TerminalPanelMarker.hasKeyboard,
+        !MarkdownPanelHitArea.holdsKeyboard(in: window), !FileReaderMarker.hasKeyboard
+      else { return event }
+      perform(key)
+      return nil
+    }
   }
 }
 
@@ -400,10 +454,10 @@ private struct BrowserToolbar: View {
   var body: some View {
     HStack(spacing: 4) {
       let held = page.takeOverPending
-      navButton("chevron.left", help: "Back", enabled: page.canGoBack && !held) { page.userBack() }
-      navButton("chevron.right", help: "Forward", enabled: page.canGoForward && !held) { page.userForward() }
-      navButton(page.isLoading ? "xmark" : "arrow.clockwise", help: page.isLoading ? "Stop" : "Reload",
-                enabled: page.url != nil && !held) { page.userReload() }
+      navButton("chevron.left", help: "Back (⌘[)", enabled: page.canGoBack && !held) { page.userBack() }
+      navButton("chevron.right", help: "Forward (⌘])", enabled: page.canGoForward && !held) { page.userForward() }
+      navButton(page.isLoading ? "xmark" : "arrow.clockwise", help: page.isLoading ? "Stop (⌘R)" : "Reload (⌘R)",
+                enabled: (page.url != nil || page.failedURL != nil) && !held) { page.userReload() }
       HStack(spacing: 5) {
         Image(systemName: page.url?.scheme == "https" ? "lock.fill" : "network")
           .font(.system(size: 9)).foregroundStyle(Theme.textFaint)
@@ -413,6 +467,7 @@ private struct BrowserToolbar: View {
           .foregroundStyle(Theme.text)
           .focused(editing)
           .disabled(held)
+          .help("Address (⌘L)")
           .onSubmit {
             if let server = servers.selected { return open(server) }
             guard !address.trimmingCharacters(in: .whitespaces).isEmpty else { return }
@@ -451,14 +506,16 @@ private struct BrowserToolbar: View {
     .background(Theme.sidebar)
     .onGeometryChange(for: Bool.self) { $0.size.width < 460 } action: { compact = $0 }
     .onAppear {
-      address = page.url?.absoluteString ?? ""
+      address = shownAddress
       focusIfAsked()
     }
     .onChange(of: editing.wrappedValue) { _, _ in updateServers() }
     .onChange(of: address.isEmpty) { _, _ in updateServers() }
     .onChange(of: model.browserAddressFocus) { _, _ in focusIfAsked() }
-    .onChange(of: page.url) { _, url in if !editing.wrappedValue { address = url?.absoluteString ?? "" } }
+    .onChange(of: shownAddress) { _, shown in if !editing.wrappedValue { address = shown } }
   }
+
+  private var shownAddress: String { (page.failedURL ?? page.url)?.absoluteString ?? "" }
 
   /// Focuses the address field after a 50ms delay so docking/layout finishes first.
   private func focusIfAsked() {
@@ -835,12 +892,20 @@ private struct BrowserStatusLine: View {
 
 private struct NoticeStrip: View {
   let text: String
+  let dismiss: () -> Void
 
   var body: some View {
     HStack(spacing: 6) {
       Image(systemName: "exclamationmark.circle.fill").font(.system(size: 10))
       Text(text).font(Theme.ui(11)).lineLimit(2)
       Spacer(minLength: 0)
+      Button(action: dismiss) {
+        Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textMuted)
+          .frame(width: 18, height: 18).contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help("Dismiss")
+      .accessibilityLabel("Dismiss")
     }
     .foregroundStyle(Theme.text)
     .padding(.horizontal, 10).padding(.vertical, 6)

@@ -29,6 +29,9 @@ enum BrowserChecks {
     checkBurst(rig, page)
     checkServerList(rig)
     checkAccessibility(rig, page)
+    checkFailedLoad(rig, page)
+    checkRefusals(rig, page)
+    checkKeys(rig, page)
   }
 
   static func check(_ ok: Bool, _ what: String) {
@@ -628,6 +631,75 @@ enum BrowserChecks {
 
   private static func near(_ a: CGRect, _ b: CGRect) -> Bool {
     abs(a.minX - b.minX) < 1 && abs(a.minY - b.minY) < 1 && abs(a.width - b.width) < 1 && abs(a.height - b.height) < 1
+  }
+
+  // MARK: - Failures and keys
+
+  private static func checkFailedLoad(_ rig: Rig, _ page: BrowserPage) {
+    _ = rig.call(.navigate(url: rig.base + "/"))
+    guard let gone = CheckServer() else { return check(false, "a second server starts") }
+    let address = gone.base + "/later"
+    gone.stop()
+    Snapshots.spin(0.3)
+    page.userOpen(address)
+    let failed = Snapshots.wait(upTo: 10, step: 0.02) { page.failedURL != nil && !page.isLoading }
+    check(failed && page.failedURL?.absoluteString == address, "a failed load keeps its address")
+    check(page.url?.absoluteString == rig.base + "/", "WebKit goes back to the page before (got \(page.url?.absoluteString ?? "nil"))")
+    page.userOpen(rig.base + "/")
+    check(Snapshots.wait(upTo: 5, step: 0.02) { page.failedURL == nil }, "the next load forgets it")
+    _ = Snapshots.wait(upTo: 5, step: 0.02) { !page.isLoading }
+    page.userOpen(address)
+    _ = Snapshots.wait(upTo: 10, step: 0.02) { page.failedURL != nil && !page.isLoading }
+    page.userOpen(rig.base + "/nothing-yet")
+    _ = Snapshots.wait(upTo: 5, step: 0.02) { !page.isLoading && page.failedURL == nil }
+    page.userOpen(address)
+    _ = Snapshots.wait(upTo: 10, step: 0.02) { page.failedURL != nil && !page.isLoading }
+    let before = page.notice
+    page.dismissNotice()
+    check(before != nil && page.notice == nil, "the notice can be dismissed")
+    page.userReload()
+    check(page.lastOpened == address, "reload retries the failed address")
+    _ = Snapshots.wait(upTo: 10, step: 0.02) { !page.isLoading }
+  }
+
+  private static func checkRefusals(_ rig: Rig, _ page: BrowserPage) {
+    _ = rig.call(.navigate(url: rig.base + "/"))
+    page.webView.evaluateJavaScript("setTimeout(() => confirm('Delete?'), 20)", completionHandler: nil)
+    check(Snapshots.wait(upTo: 3, step: 0.02) { page.notice?.hasPrefix("confirm() was dismissed") == true },
+      "a confirm() between actions says it was dismissed")
+    page.dismissNotice()
+    page.webView.evaluateJavaScript(
+      "const a = document.body.appendChild(document.createElement('a')); a.href = '/ok'; a.download = 'x'; a.click()",
+      completionHandler: nil)
+    check(Snapshots.wait(upTo: 3, step: 0.02) { page.notice?.contains("can't download") == true }, "a refused download is said")
+    page.dismissNotice()
+  }
+
+  private static func checkKeys(_ rig: Rig, _ page: BrowserPage) {
+    _ = rig.call(.navigate(url: rig.base + "/"))
+    let pane = Pane(page)
+    defer { pane.close() }
+    guard let monitor = pane.window.contentView?.firstDescendant(of: BrowserKeys.Monitor.self) else {
+      return check(false, "the pane listens for its shortcuts")
+    }
+    /// True when the pane took the key. Handed to the monitor itself: posted keys need a key window.
+    func press(_ key: String, _ modifiers: NSEvent.ModifierFlags = .command) -> Bool {
+      guard let event = NSEvent.keyEvent(
+        with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+        windowNumber: pane.window.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key,
+        isARepeat: false, keyCode: 0)
+      else { return false }
+      let taken = monitor.observe(event) == nil
+      Snapshots.spin(0.2)
+      return taken
+    }
+    check(press("l") && pane.editingAddress, "⌘L puts the keyboard in the address")
+    let text = pane.window.firstResponder as? NSText
+    check(text.map { $0.selectedRange.length == ($0.string as NSString).length && !$0.string.isEmpty } == true, "⌘L selects the address")
+    check(press("r") && press("[") && press("]"), "⌘R, ⌘[ and ⌘] are the pane's")
+    check(!press("r", [.command, .shift]) && !press("t") && !press("r", []), "other keys pass")
+    monitor.active = false
+    check(!press("r") && !press("["), "an inactive pane leaves them alone")
   }
 
   // MARK: - Requests

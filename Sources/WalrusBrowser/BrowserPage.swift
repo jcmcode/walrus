@@ -48,6 +48,9 @@ public final class BrowserPage {
   public var takeOverPending: Bool { userInControl && busy && !busyObserving }
   /// A blocked navigation or failed load, shown in the pane until the next one starts.
   public private(set) var notice: String?
+  /// The address a load never got to. WebKit goes back to the previous one, which would drop what
+  /// was typed and leave nothing to reload.
+  public private(set) var failedURL: URL?
   /// Batch logs in flushLog to cap redraws at ten per second.
   public private(set) var logBook = BrowserLogBook()
   public var console: [BrowserConsoleEntry] { logBook.messages }
@@ -254,7 +257,24 @@ public final class BrowserPage {
   public func userBack() { webView.goBack() }
   public func userForward() { webView.goForward() }
   public func userReload() {
-    if webView.isLoading { webView.stopLoading() } else if webView.url != nil { webView.reload() }
+    if webView.isLoading {
+      webView.stopLoading()
+    } else if let failedURL {
+      userOpen(failedURL.absoluteString)  // through the policy, which may have changed since
+    } else if webView.url != nil {
+      webView.reload()
+    }
+  }
+
+  public func dismissNotice() {
+    notice = nil
+    noticeAfterCommit = nil
+  }
+
+  /// Something the page asked for was refused between agent actions: say so, or the page just
+  /// looks broken. During an action the agent's reply says it.
+  fileprivate func tellUser(_ text: String) {
+    if !busy { notice = text }
   }
 
   public func setPageSize(_ size: BrowserPageSize) {
@@ -668,7 +688,10 @@ public final class BrowserPage {
     log("navigation", "Blocked navigation to \(Self.shown(url)) (not a local address)")
   }
 
-  func loadFailed(_ error: Error) {
+  func loadStarted() { failedURL = nil }
+
+  /// `provisional`: nothing of the new page was shown.
+  func loadFailed(_ error: Error, provisional: Bool) {
     let ns = error as NSError
     // A newer navigation replacing this one, or a policy cancel, isn't a failure.
     if ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled { return }
@@ -676,6 +699,7 @@ public final class BrowserPage {
     let message = Self.clipped(ns.localizedDescription)
     loadError = message
     notice = message
+    if provisional { failedURL = ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL }
     log("error", "Navigation failed: \(message)")
   }
 
@@ -684,6 +708,7 @@ public final class BrowserPage {
     actionHighlight = nil
     notice = noticeAfterCommit
     noticeAfterCommit = nil
+    failedURL = nil
     documentMark = consoleMark
     flushLog()
     logBook.startPage()
@@ -1126,6 +1151,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     guard let page, let url = navigationAction.request.url else { return decisionHandler(.cancel) }
     if navigationAction.shouldPerformDownload {
       page.log("navigation", "Ignored a download of \(BrowserPage.shown(url)) (the Walrus browser doesn't download files)", notable: true)
+      page.tellUser(Self.noDownloads)
       return decisionHandler(.cancel)
     }
     let mainFrame = navigationAction.targetFrame?.isMainFrame ?? true
@@ -1152,11 +1178,14 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
         "navigation",
         "Ignored a download of \(navigationResponse.response.url.map(BrowserPage.shown) ?? "a file") (the Walrus browser doesn't download files)",
         notable: true)
+      page?.tellUser(Self.noDownloads)
       return decisionHandler(.cancel)
     }
     if navigationResponse.isForMainFrame { page?.responseStatus = (navigationResponse.response as? HTTPURLResponse)?.statusCode }
     decisionHandler(.allow)
   }
+
+  private static let noDownloads = "This browser can't download files. Open the page in your default browser."
 
   private func block(_ page: BrowserPage, _ url: URL, mainFrame: Bool) {
     if mainFrame { page.navigationBlocked(url) }
@@ -1169,16 +1198,20 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     page.navigationBlocked(url)
   }
 
+  func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+    page?.loadStarted()
+  }
+
   func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
     page?.committed(webView.url)
   }
 
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-    page?.loadFailed(error)
+    page?.loadFailed(error, provisional: false)
   }
 
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-    page?.loadFailed(error)
+    page?.loadFailed(error, provisional: true)
   }
 
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -1223,6 +1256,10 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     }
     let outcome = BrowserDialogOutcome.answer(kind, message: message, defaultText: defaultText, policy: page.dialogPolicy)
     page.log("dialog", outcome.note, notable: true)
+    // With a policy set, an agent's action is answering, and its reply says how.
+    if page.dialogPolicy == nil, !page.userInControl {
+      page.tellUser("\(kind.rawValue)() was dismissed. Click Take over to answer dialogs.")
+    }
     reply(outcome.accepted, outcome.text)
   }
 
@@ -1259,6 +1296,7 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     completionHandler: @escaping @MainActor @Sendable ([URL]?) -> Void
   ) {
     page?.log("dialog", "A file chooser opened; the Walrus browser can't upload files, so it was cancelled", notable: true)
+    page?.tellUser("This browser can't upload files. Open the page in your default browser.")
     completionHandler(nil)
   }
 

@@ -138,6 +138,7 @@ struct DocTopic: Identifiable {
       DocEntry("Open other websites", "By default only addresses on your Mac, such as localhost, open. Turn on **Allow sites beyond this Mac** in **Settings › Browser**. The browser does not use your other browsers’ logins."),
       DocEntry("Change page size or open in your default browser", "Use the page size menu beside the address to try **Phone**, **Tablet** or **Desktop**. Click the arrow in the address bar to open the page in your default browser. In a narrow pane, choose **Open in Default Browser** from the size menu."),
       DocEntry("Pick an element or take a screenshot", "Click the pointer in the toolbar, then click part of the page to add its details to your message. Press Esc to stop picking. The camera attaches a screenshot. Check the draft and pictures for private information before sending."),
+      DocEntry("Browser shortcuts and links", "With the browser pane active: ⌘R reload, ⌘L address, ⌘[ back, ⌘] forward. To open a link from a chat here, right-click it and choose **Open in Walrus Browser**."),
       DocEntry("See recent actions", "Click the agent’s status at the bottom of the browser to see what it did and which actions failed. Click again to close the list."),
       DocEntry("See console errors and network requests", "Click **Console** or the count at the bottom to open the list. Choose **Network** for requests. **Insert into Chat** adds the list to your draft. The insert button beside the error count adds just the errors. Nothing is sent until you send it."),
     ]),
