@@ -428,11 +428,13 @@ public enum RambleScheduler {
     return RambleLaunchPlan(branch: branch, prompt: task.prompt.trimmingCharacters(in: .whitespacesAndNewlines))
   }
 
-  /// Every kept task has taken its first prompt and no revision is pending. An all-dismissed board
-  /// stays for revising.
+  /// Every kept task has taken its first prompt, no revision is pending and nothing typed is
+  /// unsent (finishing deletes the ramble, text and all). An all-dismissed board stays for revising.
   public static func isFinished(_ ramble: Ramble) -> Bool {
     let kept = ramble.tasks.filter { $0.status != .dismissed }
-    return !ramble.pendingRevision && !kept.isEmpty && kept.allSatisfy { $0.status == .started && $0.dispatched }
+    let unsent = ramble.draft?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    return !ramble.pendingRevision && !unsent && !kept.isEmpty
+      && kept.allSatisfy { $0.status == .started && $0.dispatched }
   }
 
   public static func slug(_ text: String, words: Int = 5) -> String {

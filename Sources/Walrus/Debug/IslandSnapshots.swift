@@ -40,7 +40,9 @@ enum IslandSnapshots: SnapshotArea {
     paused.status = .needsInput
     paused.permission = PermissionPrompt(
       id: "perm-1",
-      tool: ToolInfo(id: "t2", title: "Run swift test --filter fixtures", kind: "execute", status: "pending"),
+      tool: ToolInfo(
+        id: "t2", title: "Run the fixture tests", kind: "execute", status: "pending",
+        rawInput: #"{"command":"swift test --filter fixtures 2>&1 | tee /tmp/studio/fixtures.log && rm -rf .build/fixtures"}"#),
       options: [
         PermissionOption(id: "allow", name: "Allow once", kind: "allow_once"),
         PermissionOption(id: "always", name: "Allow always", kind: "allow_always"),
@@ -89,6 +91,21 @@ enum IslandSnapshots: SnapshotArea {
     island.drafts[working.id] = "Include keyboard navigation"
     shot("message", notch: false)
     island.back()
+    island.collapse()
+    // A command too long to show whole offers no Allow.
+    let long = "swift test --filter fixtures && " + String(repeating: "echo another step && ", count: 8) + "rm -rf .build"
+    Snapshots.check(
+      IslandView.fitsDetail("swift test --filter fixtures") && !IslandView.fitsDetail(long),
+      "island: only a command that fits two lines counts as shown")
+    paused.permission = PermissionPrompt(
+      id: "perm-2",
+      tool: ToolInfo(id: "t3", title: "Run the fixture tests", kind: "execute", status: "pending",
+        rawInput: #"{"command":"\#(long)"}"#),
+      options: paused.permission?.options ?? [])
+    island.refresh()
+    shot("attention-peek-long", notch: true)
+    island.toggle()
+    shot("sessions-long", notch: false)
     island.collapse()
     paused.permission = nil
     paused.status = .idle

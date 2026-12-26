@@ -183,6 +183,30 @@ func islandActivityTests(_ t: T) throws {
 
   // Bounded live summaries stop at the current turn boundary and handle long prefixes/lines.
   t.eq(IslandActivity.permissionSummary(prompt), "Run swift test")
+
+  // Allow sits only beside a request shown whole.
+  func asking(_ input: String?, kind: String = "execute") -> PermissionPrompt {
+    PermissionPrompt(id: "c", tool: ToolInfo(id: "c", title: "Tidy up", kind: kind, rawInput: input), options: [])
+  }
+  func detail(_ input: String?, kind: String = "execute", limit: Int = 600) -> IslandActivity.PermissionDetail {
+    IslandActivity.permissionDetail(asking(input, kind: kind), threadCWD: "/tmp/a", limit: limit)
+  }
+  let split = detail(#"{"command":"make\n\rrm x\u202e"}"#)
+  t.eq(split.text, "make ⏎ ⟨U+D⟩rm x⟨U+202E⟩")
+  t.expect(!split.whole)
+  t.expect(detail(#"{"command":"ls","description":"list"}"#).whole)
+  t.expect(detail(#"{"command":"ls","cwd":"/tmp/a/"}"#).whole)
+  t.expect(!detail(#"{"command":"ls","cwd":"/tmp/b"}"#).whole)
+  t.expect(!detail(#"{"command":"ls","dangerouslyDisableSandbox":true}"#).whole)
+  t.expect(!detail(#"{"command":"ls "}"#).whole)
+  let cut = detail(#"{"command":"abcdefghijkl"}"#, limit: 6)
+  t.eq(cut.text, "abcd … kl")
+  t.expect(!cut.whole)
+  let unread = detail(nil)
+  t.eq(unread.text, "Tidy up")
+  t.expect(!unread.whole && !unread.isCommand, "a command that can't be read isn't shown whole")
+  t.expect(detail(nil, kind: "edit").whole)
+
   let crossTurnItems = [
     ChatItem(kind: .tool, tool: ToolInfo(id: "old", title: "Old pending tool", kind: "edit", status: "in_progress")),
     ChatItem(kind: .user, text: "New prompt"),

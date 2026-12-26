@@ -134,6 +134,12 @@ func rambleScheduleTests(_ t: T) throws {
   t.expect(RambleScheduler.isFinished(done))
   done.pendingRevision = true
   t.expect(!RambleScheduler.isFinished(done), "a pending revision keeps it")
+  var typing = done
+  typing.pendingRevision = false
+  typing.draft = "and one more thing"
+  t.expect(!RambleScheduler.isFinished(typing), "unsent text keeps it")
+  typing.draft = " \n"
+  t.expect(RambleScheduler.isFinished(typing), "blank text doesn't")
   done.pendingRevision = false
   done.tasks[0].status = .launching
   t.expect(!RambleScheduler.isFinished(done))

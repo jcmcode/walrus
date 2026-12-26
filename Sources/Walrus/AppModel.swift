@@ -497,6 +497,12 @@ final class AppModel {
   var openRambleID: UUID?
   /// Transient notices (e.g. the planner replied without a plan).
   var rambleNotices: [UUID: String] = [:]
+  /// What each open Ramble's box holds, which its debounced save may not have written yet.
+  @ObservationIgnored var rambleTyping: [UUID: String] = [:]
+  /// A title still being edited, for a quit, which ends no editing.
+  @ObservationIgnored var rambleTitling: [UUID: String] = [:]
+  /// The ramble whose box has the keyboard; it doesn't delete itself meanwhile.
+  @ObservationIgnored var rambleFocused: UUID?
   /// Rambles whose new planner is still getting its project brief (counts as busy).
   var ramblePreparing: Set<UUID> = []
   var statusRuns: [UUID: StatusRun] = [:]
@@ -2233,6 +2239,11 @@ final class AppModel {
     removeDeviceWorktrees(onDevices, of: deletion.threads.map(\.id), after: agentsStopped)
     let sharedRecords = Set(ordinary.filter { cleanup.sharedIDs.contains($0.id) })
     threads.removeAll { deleted.contains($0.id) || sharedRecords.contains($0) }
+    var feed = notifications
+    if feed.remove(threads: deleted.union(sharedRecords.map(\.id))) {
+      notifications = feed
+      persistNotifications()
+    }
     for id in Set(exclusive.map(\.projectID)) {
       if let index = projects.firstIndex(where: { $0.id == id }) {
         projects[index].removeFromThreadGroups(deleted)
@@ -2596,6 +2607,10 @@ final class AppModel {
       for s in sessions.values { s.terminateNow() }
     }
     subagentBridgeRunning = false
+    // Text still in a box that hasn't reached its saved place.
+    for id in Array(rambleTyping.keys) { saveRambleDraft(id) }
+    for id in Array(rambleTitling.keys) { saveRambleTitle(id) }
+    island?.handOffDrafts()
     persist()
     store.flush()
     draftStore.flush()

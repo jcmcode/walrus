@@ -90,7 +90,7 @@ struct UsagePanel: View {
           Text("No usage data yet").font(Theme.ui(11)).foregroundStyle(Theme.textFaint)
         } else {
           ForEach(snapshots) { snap in
-            UsageChip(snapshot: snap, now: now, window: model.config.usageCompactWindow[snap.agent])
+            UsageChip(snapshot: snap, name: displayName(snap.agent), now: now, window: model.config.usageCompactWindow[snap.agent])
           }
         }
         Spacer(minLength: 0)
@@ -135,6 +135,7 @@ private func gaugeSummary(_ g: UsageGauge, now: Date) -> String {
 
 private struct UsageChip: View {
   let snapshot: UsageSnapshot
+  let name: String
   let now: Date
   /// Configured window token (Settings → Usage); nil → the most-constrained window.
   var window: String? = nil
@@ -151,10 +152,12 @@ private struct UsageChip: View {
         .opacity(stale ? 0.6 : 1)
     }
     .help(tooltip(stale: stale))
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(head.map { "\(name) \(Int($0.percent.rounded()))% used" } ?? "\(name), no usage data")
   }
 
   private func tooltip(stale: Bool) -> String {
-    var lines = [snapshot.agent]
+    var lines = [name]
     lines += snapshot.gauges.map { gaugeSummary($0, now: now) }
     if let u = snapshot.updated {
       lines.append((stale ? "Stale — updated " : "Updated ") + UsageMerge.ago(u, now: now))

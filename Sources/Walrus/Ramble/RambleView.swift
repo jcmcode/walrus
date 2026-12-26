@@ -85,6 +85,7 @@ private struct RambleHeader: View {
   let busy: Bool
   let planner: ThreadSession?
   @State private var title = ""
+  @FocusState private var renaming: Bool
   @State private var confirmDelete = false
 
   var body: some View {
@@ -97,6 +98,9 @@ private struct RambleHeader: View {
           .textFieldStyle(.plain)
           .font(Theme.ui(13.5, .semibold))
           .onSubmit(commitTitle)
+          .focused($renaming)
+          .onChange(of: renaming) { _, renaming in if !renaming { commitTitle() } }
+          .onChange(of: title) { _, title in model.rambleTitling[ramble.id] = renaming ? title : nil }
           .frame(maxWidth: 360, alignment: .leading)
         if ramble.canRetarget && model.localProjects.count > 1 {
           projectPicker
@@ -126,6 +130,7 @@ private struct RambleHeader: View {
     .padding(.horizontal, 14).padding(.vertical, 9)
     .onAppear { title = ramble.title }
     .onChange(of: ramble.title) { _, t in title = t }
+    .onDisappear(perform: commitTitle)
     .confirmationDialog("Delete “\(ramble.title)”?", isPresented: $confirmDelete, titleVisibility: .visible) {
       Button("Delete", role: .destructive) { model.deleteRamble(ramble.id) }
     } message: {
@@ -189,6 +194,7 @@ private struct RambleHeader: View {
   }
 
   private func commitTitle() {
+    model.rambleTitling[ramble.id] = nil
     let t = title.trimmingCharacters(in: .whitespaces)
     guard !t.isEmpty else { title = ramble.title; return }
     model.updateRamble(ramble.id) { $0.title = t }
@@ -242,9 +248,29 @@ private struct RambleColumn: View {
       text = ramble.draft ?? ""
       if isFirst { focused = true }
     }
-    .onDisappear { saveDraft() }
+    .onChange(of: text) { _, text in model.rambleTyping[ramble.id] = text }
+    // Saved after a pause, so a crash keeps it too. Quitting saves the rest (`shutdownAll`).
+    .task(id: text) {
+      do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+      model.saveRambleDraft(ramble.id)
+    }
+    .onDisappear {
+      model.saveRambleDraft(ramble.id)
+      model.rambleTyping[ramble.id] = nil
+      if model.rambleFocused == ramble.id { model.rambleFocused = nil }
+    }
     .onChange(of: focused) { _, focused in
-      if focused { onComposerFocus() }
+      if focused {
+        model.rambleFocused = ramble.id
+        onComposerFocus()
+      } else if model.rambleFocused == ramble.id {
+        model.rambleFocused = nil
+      }
+    }
+    // Approving moves on from an empty box. A button click leaves it the keyboard, which would
+    // keep a finished ramble open.
+    .onChange(of: ramble.tasks.filter(\.isLocked).count) { old, new in
+      if new > old && text.isEmpty { focused = false }
     }
   }
 
@@ -357,11 +383,6 @@ private struct RambleColumn: View {
   private func send() {
     guard canSend else { return }
     if model.submitRamble(ramble.id, text: text) { text = "" }
-  }
-
-  private func saveDraft() {
-    let d = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
-    if d != ramble.draft { model.updateRamble(ramble.id) { $0.draft = d } }
   }
 }
 

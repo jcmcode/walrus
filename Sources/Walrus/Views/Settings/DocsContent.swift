@@ -145,7 +145,7 @@ struct DocTopic: Identifiable {
       DocEntry("Let agents hand work to each other", "Ask an agent to use another, such as “have Codex review this”. This is on by default. Choose which agents may take part, or turn it off, in **Settings › Subagents**."),
       DocEntry("Keep the built-in subagent skill up to date", "The installer adds a link to the `walrus-subagents` skill in your agents’ skills folders. App updates keep them current. You can turn this off in **Settings › Subagents** and still use subagents in Walrus."),
       DocEntry("Review what subagents are allowed to do", "Subagents’ permission requests are approved for you by default. To answer them yourself, turn off **Approve subagents’ permission requests automatically** in **Settings › Subagents**."),
-      DocEntry("Turn loose ideas into sessions with Ramble", "Press ⇧⌘B, type everything on your mind and click **Organize**. Nothing starts until you click **Approve** or **Approve All**. Each session gets its own worktree and runs in the agent’s auto mode."),
+      DocEntry("Turn loose ideas into sessions with Ramble", "Press ⇧⌘B, type everything on your mind and click **Organize**. Nothing starts until you click **Approve** or **Approve All**. Each session gets its own worktree and runs in the agent’s auto mode. Text you haven’t sent is kept, and the Ramble stays until you send or clear it."),
       DocEntry("See what is left to do with Status", "Press ⇧⌘U and click **Run now** for a report on a project’s open threads. It only reads them. Set a schedule or turn it off in **Settings › Status**."),
     ]),
     DocTopic("Remote devices", symbol: "server.rack", entries: [
@@ -156,10 +156,11 @@ struct DocTopic: Identifiable {
       DocEntry("Can I close my laptop?", "Yes. Agents on a device keep working while your Mac sleeps, is offline or Walrus is closed. Open Walrus again to catch up and carry on. The device itself has to stay on."),
     ]),
     DocTopic("Notifications and usage", symbol: "bell", entries: [
-      DocEntry("Choose what notifies you", "Open **Settings › Notifications** to pick needs input, finished and error alerts, sound, pull request updates and usage warnings. Click a subagent’s notification to open its conversation. To silence one thread, right-click it and choose **Mute Notifications**."),
+      DocEntry("Choose what notifies you", "Open **Settings › Notifications** to pick needs input, finished and error alerts, sound, pull request updates and usage warnings. If macOS is blocking notifications, that page says so and links to System Settings. Click a subagent’s notification to open its conversation. To silence one thread, right-click it and choose **Mute Notifications**."),
       DocEntry("Answer from a banner", "Some permission banners offer **Allow Once** and **Deny**. These appear only when the whole command can be shown. Otherwise, click the banner to open the thread and review it."),
       DocEntry("Jump to what needs you", "Press ⇧⌘J to go to the next thread needing attention: permission requests first, then errors, then unread."),
-      DocEntry("Keep an eye on agents from other apps", "Turn on **Show the island** in **Settings › Island**. It appears at the top of your display while agents work or wait, so you can approve requests, reply or stop a turn."),
+      DocEntry("Check in from the menu bar", "Click the Walrus icon in the menu bar to see running threads, recent notifications and usage, or to start a new chat. The number beside the icon counts what needs your attention."),
+      DocEntry("Keep an eye on agents from other apps", "Turn on **Show the island** in **Settings › Island**. It appears at the top of your display while agents work or wait, so you can approve requests, reply or stop a turn. When it can’t show a whole command, it offers **Deny** and **Review in Walrus** instead of allowing it."),
       DocEntry("Check limits, tokens and cost", "Plan limits show in the sidebar. Walrus can still check local usage logs for alerts in the background. **Settings › Usage** shows tokens and estimated cost at API list prices, read from local agent logs. Cursor provides no token counts."),
     ]),
     DocTopic("Quitting, updates and your data", symbol: "externaldrive", entries: [

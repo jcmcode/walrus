@@ -220,6 +220,47 @@ package struct IslandActivity: Equatable {
     nonEmptyLine(permission?.tool?.title) ?? "Approval required"
   }
 
+  /// What the island shows of a request.
+  package struct PermissionDetail: Equatable, Sendable {
+    package var text: String
+    package var isCommand: Bool
+    /// False when `text` leaves out something of a shell request, so Allow must not sit beside it.
+    /// The view also has to find that `text` fits.
+    package var whole: Bool
+  }
+
+  /// A shell request shows its command, with line breaks and characters that draw nothing spelled
+  /// out; a very long one keeps both ends. Anything else shows what the request is called.
+  package static func permissionDetail(
+    _ permission: PermissionPrompt?, threadCWD: String?, sessionCWD: String? = nil, limit: Int = 600
+  ) -> PermissionDetail {
+    let summary = permissionSummary(permission)
+    guard let tool = permission?.tool else { return PermissionDetail(text: summary, isCommand: false, whole: false) }
+    guard let command = NotificationText.command(of: tool), !command.isEmpty else {
+      return PermissionDetail(text: summary, isCommand: false, whole: tool.kind != "execute")
+    }
+    func shown(_ part: Substring) -> String {
+      var out = ""
+      for scalar in part.unicodeScalars {
+        if scalar == "\n" {
+          out += " ⏎ "
+        } else if NotificationText.isUndisplayed(scalar) {
+          out += "⟨U+\(String(scalar.value, radix: 16, uppercase: true))⟩"
+        } else {
+          out.unicodeScalars.append(scalar)
+        }
+      }
+      return out
+    }
+    guard command.count <= limit else {
+      let text = shown(command.prefix(limit * 2 / 3)) + " … " + shown(command.suffix(limit / 3))
+      return PermissionDetail(text: text, isCommand: true, whole: false)
+    }
+    return PermissionDetail(
+      text: shown(command[...]), isCommand: true,
+      whole: NotificationText.isWholeCommand(tool, threadCWD: threadCWD, sessionCWD: sessionCWD))
+  }
+
   /// Doesn't scan full transcripts.
   package static func liveSummary(items: [ChatItem], permission: PermissionPrompt?, phase: Phase) -> String? {
     switch phase {
