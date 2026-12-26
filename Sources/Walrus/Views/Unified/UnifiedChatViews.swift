@@ -197,33 +197,13 @@ struct UnifiedQuietMenu<Content: View>: View {
   }
 }
 
-struct UnifiedAttachButton: View {
+struct AttachButton: View {
   let onAttach: ([Attachment]) -> Void
   @Environment(\.isEnabled) private var isEnabled
   @State private var hover = false
 
   var body: some View {
-    Button {
-      let panel = NSOpenPanel()
-      panel.allowsMultipleSelection = true
-      panel.canChooseDirectories = false
-      panel.prompt = "Attach"
-      let finish: (NSApplication.ModalResponse) -> Void = { response in
-        guard response == .OK else { return }
-        let urls = panel.urls
-        Task.detached(priority: .userInitiated) {
-          let made = AttachmentStaging.attachments(for: urls)
-          guard !made.isEmpty else { return }
-          await MainActor.run { onAttach(made) }
-        }
-      }
-      // Non-modal, so the main thread stays responsive.
-      if let window = NSApp.keyWindow {
-        panel.beginSheetModal(for: window, completionHandler: finish)
-      } else {
-        panel.begin(completionHandler: finish)
-      }
-    } label: {
+    Button { Self.pick(onAttach) } label: {
       Image(systemName: "plus")
         .font(.system(size: 13, weight: .regular))
         .foregroundStyle(hover && isEnabled ? Theme.text : (isEnabled ? Theme.textDim : Theme.textFaint))
@@ -236,6 +216,28 @@ struct UnifiedAttachButton: View {
     .onHover { hover = $0 && isEnabled }
     .help("Attach files or images")
     .accessibilityLabel("Attach files")
+  }
+
+  /// Asks for files in a sheet of the key window. Beeps when none of them can be attached.
+  @MainActor static func pick(_ onAttach: @escaping @MainActor ([Attachment]) -> Void) {
+    let panel = NSOpenPanel()
+    panel.allowsMultipleSelection = true
+    panel.canChooseDirectories = false
+    panel.prompt = "Attach"
+    let finish: (NSApplication.ModalResponse) -> Void = { response in
+      guard response == .OK else { return }
+      let urls = panel.urls
+      Task {
+        let made = await Task.detached(priority: .userInitiated) { AttachmentStaging.attachments(for: urls) }.value
+        if made.isEmpty { NSSound.beep() } else { onAttach(made) }
+      }
+    }
+    // Non-modal, so the main thread stays responsive.
+    if let window = NSApp.keyWindow {
+      panel.beginSheetModal(for: window, completionHandler: finish)
+    } else {
+      panel.begin(completionHandler: finish)
+    }
   }
 }
 
@@ -470,6 +472,15 @@ struct NewChatView: View {
       focused = !covered && !model.markdownPanelFocused
       if previewOffers == nil { model.refreshStatusOffers() }
     }
+    .onDisappear { model.promptRecall.histories[project.id] = history.resumable(showing: text) }
+    .onChange(of: focused) { _, isFocused in
+      if isFocused { model.warmPromptRecall(in: project.id) }
+    }
+    .onChange(of: model.newChatPicks, initial: true) { _, picks in
+      guard let picks, picks.project == project.id else { return }
+      model.newChatPicks = nil
+      add(picks.files)
+    }
     .onChange(of: agent, initial: true) { _, agent in
       if previewOffers == nil, !elsewhere { model.lookUpAgentOptions(agent) }
     }
@@ -548,7 +559,7 @@ struct NewChatView: View {
 
   private func controls(_ density: ControlsDensity, groups: [UnifiedModelCatalog.Group], settings: [SessionSetting]) -> some View {
     HStack(spacing: 6) {
-      UnifiedAttachButton { add($0) }
+      AttachButton { add($0) }
         .disabled(working)
       if density == .minimal {
         overflowMenu(settings, settingsOnly: false)

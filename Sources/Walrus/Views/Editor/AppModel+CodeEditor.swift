@@ -88,7 +88,7 @@ extension AppModel {
   }
 
   /// `thread` has a message box that can take something now.
-  private func takesMessage(_ thread: ThreadInfo) -> Bool {
+  func takesMessage(_ thread: ThreadInfo) -> Bool {
     !thread.archived && thread.terminalHandoff != true && !worktreeUnavailable(thread.id)
       && unavailableAgentMessage(for: thread) == nil
   }

@@ -31,6 +31,46 @@ final class PromptRecall {
 }
 
 extension AppModel {
+  /// The message box in front: a chat's, or a new chat's.
+  private enum AttachTarget { case thread(UUID), newChat(Project) }
+
+  /// From model state only, which is what a menu item is updated by.
+  private var attachTarget: AttachTarget? {
+    if let id = TranscriptCommands.shared.activeThread(self) {
+      return threadInfo(for: id).flatMap { takesMessage($0) ? .thread(id) : nil }
+    }
+    let empty = config.unifiedByDefault && showingWorkspace && workspace.root == nil
+    guard let project = project(newChatProject) ?? (empty ? newThreadTarget : nil),
+      !newChatStarting.contains(project.id)
+    else { return nil }
+    return .newChat(project)
+  }
+
+  var canAttachFiles: Bool { attachTarget != nil }
+
+  /// Thread › Attach Files… and ⌘K.
+  func attachFiles() {
+    var target = attachTarget
+    if NSApp.keyWindow?.sheetParent != nil {
+      // A subagent's sheet takes the files; under any other, nothing does.
+      target = TranscriptCommands.shared.active(self).map { .thread($0.thread) }
+    } else if mainWindow?.attachedSheet != nil {
+      target = nil
+    } else {
+      showMainWindow()
+    }
+    guard let target else {
+      if !Snapshots.isIsolatedRun { NSSound.beep() }
+      return
+    }
+    AttachButton.pick { [weak self] files in
+      switch target {
+      case .thread(let id): self?.attach(files, to: id)
+      case .newChat(let project): self?.newChatPicks = NewChatPicks(project: project.id, files: files)
+      }
+    }
+  }
+
   /// Even the same files make a new tray: a check or missing-file notice belonged to the old one.
   func setComposerAttachments(_ tray: [Attachment]?, for id: UUID) {
     guard draftAttachments[id] != tray else { return }

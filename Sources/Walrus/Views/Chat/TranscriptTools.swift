@@ -645,6 +645,8 @@ struct TranscriptThreadCommands: View {
     Button("Next Prompt") { TranscriptCommands.shared.active(model)?.jumpToPrompt(.next) }
       .keyboardShortcut(.downArrow, modifiers: [.control, .command])
       .disabled(!hasPromptTarget)
+    Button("Attach Files…") { model.attachFiles() }
+      .disabled(!model.canAttachFiles)
     Button("Copy Transcript as Markdown") { if let thread { model.copyTranscript(thread) } }
       .disabled(thread == nil)
     Button("Export Transcript…") { if let thread { model.exportTranscript(thread) } }
@@ -666,9 +668,16 @@ struct TranscriptExportMenuItems: View {
 extension AppModel {
   /// Command palette entries for the selected thread's (or focused companion's) transcript.
   func transcriptPaletteItems() -> [PaletteItem] {
-    let watched = TranscriptCommands.shared.activeThread(self).flatMap(threadInfo(for:))
-    guard selectedThread != nil || watched != nil else { return [] }
     var out: [PaletteItem] = []
+    if canAttachFiles {
+      out.append(
+        PaletteItem(
+          id: "attach-files", category: "Actions", title: "Attach Files…",
+          symbol: "paperclip", tint: Theme.accent, searchText: "add image picture screenshot upload",
+          action: { [self] in attachFiles() }))
+    }
+    let watched = TranscriptCommands.shared.activeThread(self).flatMap(threadInfo(for:))
+    guard selectedThread != nil || watched != nil else { return out }
     if let findThread = watched ?? selectedThread,
       TranscriptCommands.shared.active(self, underPalette: true) != nil
     {

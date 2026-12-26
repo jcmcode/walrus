@@ -345,9 +345,8 @@ struct ComposerView: View {
 
   private func controls(_ d: Density, unifiedGroups: [UnifiedModelCatalog.Group]) -> some View {
     HStack(spacing: 6) {
-      if unified {
-        UnifiedAttachButton { model.attach($0, to: session.thread.id) }
-      } else if !session.models.isEmpty {
+      AttachButton { model.attach($0, to: session.thread.id) }
+      if !unified, !session.models.isEmpty {
         options.pill("Model", "cpu", session.models, session.currentModel) {
           session.setModel($0)
         }

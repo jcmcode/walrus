@@ -463,6 +463,12 @@ final class AppModel {
   var newChatProject: UUID?
   /// Projects whose new chat is starting: shows progress and blocks double sends.
   var newChatStarting: Set<UUID> = []
+  /// Files picked from the menu or ⌘K for the new chat on screen, which takes them into its tray.
+  var newChatPicks: NewChatPicks?
+  struct NewChatPicks: Equatable {
+    let project: UUID
+    let files: [Attachment]
+  }
   /// The last failed new-chat send per project, shown in its composer until the next send.
   var newChatErrors: [UUID: String] = [:]
   /// Memory only, and not observed: only the new-chat view reads it, on appear.
