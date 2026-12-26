@@ -406,7 +406,15 @@ private struct MarkdownTab: View {
       EditorTabPaneMenu(dock: dock, tab: doc.id, pane: pane)
       if let url = doc.url {
         Divider()
+        Button(doc.isMedia ? "Open in Its App" : "Open in External Editor") {
+          model.openInExternalEditor(url, line: doc.showsCodeEditor ? doc.caret.lines.lowerBound : nil)
+        }
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        if let root = model.workPlace?.cwd, let rel = model.editorPath(url, in: root) {
+          Button("Copy Relative Path") { NSPasteboard.copyText(rel) }
+        } else if let root = model.activeProject?.path, let rel = model.editorPath(url, in: root) {
+          Button("Copy Relative Path") { NSPasteboard.copyText(rel) }
+        }
         Button("Copy Path") { NSPasteboard.copyText(url.path) }
       }
     }
@@ -522,13 +530,10 @@ struct MarkdownDocumentPane: View {
     } else {
       HSplitView {
         if doc.mode != .preview {
-          PlainTextEditor(
-            text: $doc.text, reloads: doc.reloads, focus: inUse,
-            csvRevision: doc.isCSV ? doc.textRevision : nil,
-            markdownStyling: !doc.isCSV, lineJump: doc.lineJump, followsJumps: dock.panes.leads(pane, for: doc.id),
-            focusRequests: dock.focusRequests, settings: model.config.editor, onZoom: { model.zoomEditor($0) })
-            .id(doc.isCSV)
-            .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
+          GeometryReader { geo in
+            CodeEditorPane(doc: doc, dock: dock, pane: pane, width: geo.size.width)
+          }
+          .frame(minWidth: 180, maxWidth: .infinity, maxHeight: .infinity)
         }
         if doc.mode != .edit {
           preview
@@ -560,7 +565,8 @@ struct MarkdownDocumentPane: View {
       // model, so one owner per document keeps the link context equal across passes.
       MarkdownDocumentView(
         text: previewText, directory: doc.baseDirectory, acceptsLine: true,
-        linkOwner: "markdown-panel-\(ObjectIdentifier(doc).hashValue)"
+        linkOwner: "markdown-panel-\(ObjectIdentifier(doc).hashValue)",
+        refreshToken: doc.reloads
       ) { path in
         model.openLink(path, in: doc)
       }
@@ -568,8 +574,10 @@ struct MarkdownDocumentPane: View {
   }
 
   private var diskBanner: some View {
-    banner(symbol: "arrow.triangle.2.circlepath", tint: Theme.amber,
-           text: doc.missing ? "This file was moved or deleted. Saving puts it back." : "This file changed on disk.") {
+    let message = doc.missing
+      ? "This file was moved or deleted. Saving puts it back."
+      : (doc.diskError ?? "This file changed on disk.")
+    return banner(symbol: "arrow.triangle.2.circlepath", tint: Theme.amber, text: message) {
       Button("Keep Mine") { doc.keepMine() }
       Button("Reload") { confirmReload() }
         .disabled(doc.missing)
@@ -580,8 +588,11 @@ struct MarkdownDocumentPane: View {
   private func confirmReload() {
     guard doc.isDirty else { return doc.reloadFromDisk() }
     let doc = doc
+    let message = doc.diskError != nil
+      ? "The version on disk can't be opened here. Reloading will discard your unsaved changes."
+      : "Your unsaved changes will be lost."
     NSAlert(
-      "Reload \(doc.title) from disk?", "Your unsaved changes will be lost.",
+      "Reload \(doc.title) from disk?", message,
       buttons: ["Cancel", "Reload"], destructive: 1
     ).run(on: model.mainWindow) { if $0 == .alertSecondButtonReturn { doc.reloadFromDisk() } }
   }
@@ -624,8 +635,8 @@ private struct MarkdownToolbar: View {
         if let viewer = doc.shownViewer { MediaControls(viewer: viewer, width: width) }
         if doc.isMedia { mentionButton }
         if !doc.modes.isEmpty { modePicker(labels: width >= 600) }
-        // Only when there is something to save.
-        if doc.isDirty || doc.isUntitled { saveButton }
+        // Only when there is something to save or restore.
+        if doc.isDirty || doc.isUntitled || (doc.missing && doc.canSave) { saveButton }
         moreMenu
       }
       .padding(.horizontal, 10)
@@ -705,23 +716,24 @@ private struct MarkdownToolbar: View {
   }
 
   private var saveButton: some View {
-    let enabled = doc.isDirty || doc.isUntitled
+    let enabled = doc.isDirty || doc.isUntitled || doc.missing
+    let prominent = doc.isDirty || doc.missing
     return Button(action: save) {
       HStack(spacing: 4) {
         Image(systemName: "square.and.arrow.down").font(.system(size: 10, weight: .semibold))
         Text(doc.isUntitled ? "Save…" : "Save").font(Theme.ui(11.5, .semibold))
       }
-      .foregroundStyle(doc.isDirty ? Theme.onAccent : (enabled ? Theme.text : Theme.textFaint))
+      .foregroundStyle(prominent ? Theme.onAccent : (enabled ? Theme.text : Theme.textFaint))
       .padding(.horizontal, 9)
       .frame(height: 22)
-      .background(doc.isDirty ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
-      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(doc.isDirty ? .clear : Theme.border, lineWidth: 1))
+      .background(prominent ? Theme.accent : Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+      .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(prominent ? .clear : Theme.border, lineWidth: 1))
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .disabled(!enabled || !doc.canSave)
     .fixedSize()
-    .help(doc.isUntitled ? "Choose where to save (⌘S)" : "Save (⌘S)")
+    .help(doc.isUntitled ? "Choose where to save (⌘S)" : (doc.missing && !doc.isDirty ? "Restore this file (⌘S)" : "Save (⌘S)"))
   }
 
   private var moreMenu: some View {

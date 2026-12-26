@@ -113,6 +113,36 @@ func editorEditingTests(_ t: T) throws {
   t.eq(CodeEditing.lineEnding(of: "a\r\nb"), "\r\n")
   t.eq(CodeEditing.lineEnding(of: "a\nb"), "\n")
   t.eq(CodeEditing.lineEnding(of: "\na"), "\n")
+
+  t.eq(CodeEditing.parseLineTarget("42")?.line, 42)
+  t.eq(CodeEditing.parseLineTarget("42")?.column, nil)
+  t.eq(CodeEditing.parseLineTarget(" 42:10 ")?.line, 42)
+  t.eq(CodeEditing.parseLineTarget(" 42:10 ")?.column, 10)
+  t.eq(CodeEditing.parseLineTarget("42:10:9")?.line, 42)
+  t.eq(CodeEditing.parseLineTarget("42:10:9")?.column, 10)
+  t.eq(CodeEditing.parseLineTarget("#L42")?.line, 42)
+  t.eq(CodeEditing.parseLineTarget("#L42C7")?.line, 42)
+  t.eq(CodeEditing.parseLineTarget("#L42C7")?.column, 7)
+  t.eq(CodeEditing.parseLineTarget("L15")?.line, 15)
+  t.eq(CodeEditing.parseLineTarget("foo.swift#L99")?.line, 99)
+  t.eq(CodeEditing.parseLineTarget("") == nil, true)
+  t.eq(CodeEditing.parseLineTarget("0") == nil, true)
+  t.eq(CodeEditing.parseLineTarget("-3") == nil, true)
+  t.eq(CodeEditing.parseLineTarget("abc") == nil, true)
+  t.eq(CodeEditing.parseLineTarget("42:abc") == nil, true)
+  t.eq(CodeEditing.parseLineTarget("42:0") == nil, true)
+
+  try withDirectory("scratch-write-refusal") { dir in
+    let real = dir.appendingPathComponent("real.txt")
+    let other = dir.appendingPathComponent("other.txt")
+    let link = dir.appendingPathComponent("link.txt")
+    try "a".write(to: real, atomically: true, encoding: .utf8)
+    try "b".write(to: other, atomically: true, encoding: .utf8)
+    try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: real.lastPathComponent)
+    t.eq(ScratchFile.writeRefusal(to: link, expectedTarget: real.resolvingSymlinksInPath()), nil)
+    t.expect(ScratchFile.writeRefusal(to: link, expectedTarget: other.resolvingSymlinksInPath()) != nil)
+    t.expect(ScratchFile.writeRefusal(to: dir) != nil)
+  }
 }
 
 func editorLineChangeTests(_ t: T) throws {

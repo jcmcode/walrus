@@ -149,6 +149,8 @@ final class CodeEditorText {
 @Observable
 final class EditorPlaceOnScreen {
   var caret = EditorCaret()
+  var ending = "\n"
+  var indentUnit = "  "
 }
 
 /// One pane's view of a document's text and what drives it. Highlighting and change marks are
@@ -211,6 +213,8 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
       dress(look)
       text.unit = other.text.unit
       text.ending = other.text.ending
+      shown.indentUnit = other.text.unit
+      shown.ending = other.text.ending
       text.setSelectedRange(other.text.selectedRange())
       shown.caret = other.shown.caret
       start = other.anchor()
@@ -340,15 +344,22 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     }
   }
 
-  /// Puts the caret on 1-based `line` and scrolls it to the upper part of the view.
+  /// Puts the caret on 1-based `line` (and optional 1-based `column`) and scrolls it to the upper part of the view.
   @discardableResult
-  func reveal(line: Int) -> Bool {
+  func reveal(line: Int, column: Int? = nil) -> Bool {
     let clip = scroll.contentView
     guard clip.bounds.height > 0, let layout = text.layoutManager else { return false }
     start = nil
     let line = min(max(1, line), index.count)
     let range = index.range(ofLines: line...line)
-    text.setSelectedRange(NSRange(location: range.location, length: 0))
+    let location: Int
+    if let column {
+      let lineEnd = line - 1 < index.ends.count ? index.ends[line - 1] : NSMaxRange(range)
+      location = min(range.location + max(0, column - 1), lineEnd)
+    } else {
+      location = range.location
+    }
+    text.setSelectedRange(NSRange(location: location, length: 0))
     // Everything above it: with non-contiguous layout its position is an estimate until then.
     layout.ensureLayout(forCharacterRange: NSRange(location: 0, length: NSMaxRange(range)))
     guard let rect = text.lineFragments(range, index: index) else { return false }
@@ -398,9 +409,12 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     // Read again on a rewrite: a formatter may have changed either.
     shared.detectedUnit = CodeEditing.indentUnit(of: new, language: text.language)
     let ending = CodeEditing.lineEnding(of: new)
+    let unit = shared.look?.settings.unit(detected: shared.detectedUnit) ?? shared.detectedUnit
     for view in views {
-      view.text.unit = shared.look?.settings.unit(detected: shared.detectedUnit) ?? shared.detectedUnit
+      view.text.unit = unit
       view.text.ending = ending
+      view.shown.indentUnit = unit
+      view.shown.ending = ending
     }
     if first {
       for view in views { view.text.setSelectedRange(NSRange(location: 0, length: 0)) }
@@ -520,6 +534,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     text.typingAttributes = attributes
     text.marksCaretLine = settings.highlightsLine
     text.unit = settings.unit(detected: shared.detectedUnit)
+    shown.indentUnit = text.unit
     text.tabWidth = settings.tabWidth
     text.applyPlainTheme(in: scroll)
     // A little smaller than the code.

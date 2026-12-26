@@ -240,6 +240,31 @@ extension AppModel {
     sendToChat(EditorHandoff.explain(changes: files, base: changes.mode == .branch ? changes.branchBase : nil), id)
   }
 
+  /// In Code view, switches a Markdown, CSV or SVG preview to its source editor to show Find.
+  func findInEditor() -> Bool {
+    guard showingCode, !terminalFillsContent, let window = mainWindow,
+      MarkdownPanelHitArea.holdsKeyboard(in: window),
+      let dock = markdownDock, changesThread(in: dock) == nil, let doc = dock.selected
+    else { return false }
+    guard !doc.isMedia, doc.loaded, doc.loadError == nil else {
+      NSSound.beep()
+      return true
+    }
+    let pane = dock.panes.focused
+    if doc.mode == .preview { doc.mode = .edit }
+    Task { @MainActor in
+      let host = doc.editor(in: pane)
+      // Coming from a preview, the text view is yet to be mounted.
+      for _ in 0..<25 where host.text.window == nil { try? await Task.sleep(for: .milliseconds(20)) }
+      guard host.text.window != nil else { return }
+      host.takeKeyboard()
+      let item = NSMenuItem()
+      item.tag = NSTextFinder.Action.showFindInterface.rawValue
+      host.text.performTextFinderAction(item)
+    }
+    return true
+  }
+
   /// Not a picture or PDF, which is mentioned in a message instead.
   var askableDocument: MarkdownDocument? {
     guard showingCode, let dock = markdownDock, changesThread(in: dock) == nil, let doc = dock.selected,
@@ -263,6 +288,35 @@ extension AppModel {
         id: "ask-task", category: "Actions", title: "Hand Off as New Task…", subtitle: what,
         symbol: "arrowshape.turn.up.right", tint: Theme.accent, searchText: "new chat agent worktree code file selection",
         action: { [self] in openEditorTask(doc) }))
+      if doc.showsCodeEditor {
+        let host = doc.editor
+        out.append(PaletteItem(
+          id: "editor-go-to-line", category: "Editor", title: "Go to Line…", subtitle: "Jump to a line in \(doc.title)",
+          symbol: "arrow.down.to.line", tint: Theme.textDim, shortcut: "⌃G", searchText: "jump line number",
+          action: { host.onGoToLine?() }))
+        out.append(PaletteItem(
+          id: "editor-find-replace", category: "Editor", title: "Find and Replace…", subtitle: "Search and replace in \(doc.title)",
+          symbol: "magnifyingglass", tint: Theme.textDim, shortcut: "⌥⌘F", searchText: "search replace text",
+          action: { host.findAndReplace() }))
+        if doc.server?.can("documentFormattingProvider") == true {
+          out.append(PaletteItem(
+            id: "editor-format-file", category: "Editor", title: "Format File", subtitle: doc.title,
+            symbol: "text.alignleft", tint: Theme.textDim, shortcut: "⌥⇧F", searchText: "format code prettify",
+            action: { host.format() }))
+        }
+        if doc.server != nil {
+          out.append(PaletteItem(
+            id: "editor-go-to-definition", category: "Editor", title: "Go to Definition", subtitle: doc.title,
+            symbol: "arrow.turn.down.right", tint: Theme.textDim, shortcut: "F12", searchText: "jump symbol definition",
+            action: { host.goToDefinition() }))
+        }
+        if !editorTrail.isEmpty {
+          out.append(PaletteItem(
+            id: "editor-go-back", category: "Editor", title: "Go Back", subtitle: "Previous location in the editor",
+            symbol: "chevron.left", tint: Theme.textDim, shortcut: "⌃-", searchText: "navigate back definition",
+            action: { host.goBack() }))
+        }
+      }
     }
     if changesShown, let thread = chromeThread, !changes(in: thread.cwd).listed.isEmpty {
       out.append(PaletteItem(
