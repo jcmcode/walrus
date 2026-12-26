@@ -1046,8 +1046,8 @@ final class AppModel {
     }
   }
 
-  private func touch(_ id: UUID) {
-    if let s = sessions[id] { activity[id] = (s.status, s.items.count, Date()) }
+  private func touch(_ id: UUID, at now: Date = Date()) {
+    if let s = sessions[id] { activity[id] = (s.status, s.items.count, now) }
   }
 
   /// Stops agents for threads nobody is looking at: not selected, no work left (a background
@@ -1059,7 +1059,7 @@ final class AppModel {
     for (id, s) in sessions where !visible.contains(id) {
       if let pid = s.thread.parentThreadID, sessions[pid]?.isBusy == true { continue }
       if s.hasWorkForUpdate {
-        touch(id)  // the clock doesn't see a background subagent's progress
+        touch(id, at: now)  // the clock doesn't see a background subagent's progress
         continue
       }
       guard s.isConnected, s.permission == nil, s.composerFileCheck == nil,

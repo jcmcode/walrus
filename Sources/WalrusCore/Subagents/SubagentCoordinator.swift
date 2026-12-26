@@ -718,7 +718,7 @@ public final class SubagentCoordinator {
       case "send_to_agent": payload = try await handleSendToAgent(caller: caller, args: args)
       case "wait_agents": payload = try await handleWaitAgents(caller: caller, args: args)
       case "agent_status": payload = try await handleAgentStatus(caller: caller, args: args)
-      case "cancel_agent": payload = try handleCancelAgent(caller: caller, args: args)
+      case "cancel_agent": payload = try await handleCancelAgent(caller: caller, args: args)
       case "set_agent_options": payload = try await handleSetAgentOptions(caller: caller, args: args)
       case "finish_agent_worktree": payload = try await handleFinishAgentWorktree(caller: caller, args: args)
       default: return toolError("Unknown Walrus subagent tool: \(tool)")
@@ -1078,7 +1078,7 @@ public final class SubagentCoordinator {
     return ["subagents": .array(all)]
   }
 
-  private func handleCancelAgent(caller: SubagentCaller, args: JSON) throws -> JSON {
+  private func handleCancelAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
     let child = try resolveOwnedChild(requireChildID(args), parentID: parent.id, host: host)
     let session = host.existingSession(child.id)
@@ -1090,7 +1090,7 @@ public final class SubagentCoordinator {
       session?.shutdown()
       noteSessionCancelled(child.id)
     }
-    var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
+    var out = await summarize(child, host: host, includeOutput: false)
     // Don't advise waiting for what was just cancelled.
     out["note"] = nil
     return .object(out)

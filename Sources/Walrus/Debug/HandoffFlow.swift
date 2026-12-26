@@ -168,6 +168,8 @@ import WalrusCore
     worker.flushStream()
     try require(!worker.hasWorkForUpdate, "The background subagent never ended.")
     model.reapIdleSessions(now: later)
+    try require(worker.isConnected, "The idle time didn’t start over when the subagent ended.")
+    model.reapIdleSessions(now: later.addingTimeInterval(AppModel.idleReapAfter + 1))
     try require(!worker.isConnected, "An idle agent was not reaped.")
     print("PASS background subagents keep their agent running")
   }
