@@ -156,13 +156,12 @@ enum MarkdownParser {
       let trimmed = line.trimmingCharacters(in: .whitespaces)
 
       // fenced code (also tolerates an unterminated fence while streaming)
-      if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+      if let fence = MarkdownFence(opening: trimmed) {
         flush()
-        let fence = String(trimmed.prefix(3))
-        let lang = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces)
+        let lang = fence.info
         var code: [String] = []
         i += 1
-        while i < lines.count, !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix(fence) {
+        while i < lines.count, !fence.isClosed(by: lines[i]) {
           code.append(lines[i])
           i += 1
         }
@@ -185,13 +184,13 @@ enum MarkdownParser {
       // GFM table: a header row followed by a separator row like | --- | --- |
       if i + 1 < lines.count, trimmed.contains("|"), isTableSeparator(lines[i + 1]) {
         flush()
-        let headers = splitTableRow(trimmed).map(inline)
+        let headers = MarkdownTable.cells(trimmed).map(inline)
         i += 2
         var rows: [[AttributedString]] = []
         while i < lines.count {
           let rt = lines[i].trimmingCharacters(in: .whitespaces)
           guard rt.contains("|") else { break }
-          var cells = splitTableRow(rt).prefix(headers.count).map(inline)
+          var cells = MarkdownTable.cells(rt, columns: headers.count).map(inline)
           while cells.count < headers.count { cells.append(AttributedString("")) }
           rows.append(cells)
           i += 1
@@ -258,18 +257,9 @@ enum MarkdownParser {
 
   private static func isTableSeparator(_ line: String) -> Bool {
     guard line.contains("|") else { return false }
-    let cells = splitTableRow(line)
+    let cells = MarkdownTable.cells(line)
     return !cells.isEmpty && cells.allSatisfy { cell in
       cell.contains("-") && cell.allSatisfy { $0 == "-" || $0 == ":" }
-    }
-  }
-
-  private static func splitTableRow(_ line: String) -> [String] {
-    var s = line.trimmingCharacters(in: .whitespaces)
-    if s.hasPrefix("|") { s.removeFirst() }
-    if s.hasSuffix("|") { s.removeLast() }
-    return s.split(separator: "|", omittingEmptySubsequences: false).map {
-      $0.trimmingCharacters(in: .whitespaces)
     }
   }
 

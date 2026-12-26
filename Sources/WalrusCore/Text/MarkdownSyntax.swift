@@ -1,0 +1,59 @@
+import Foundation
+
+/// The opening line of a fenced code block. A block quoting Markdown opens with a longer fence than
+/// the ones inside it, so the closing line has to be at least as long.
+public struct MarkdownFence: Equatable, Sendable {
+  let mark: Character
+  let count: Int
+  /// The language, and anything else after the fence.
+  public let info: String
+
+  /// Nil when `line` doesn't open a block: "```like this```" is inline code.
+  public init?(opening line: some StringProtocol) {
+    let line = line.trimmingCharacters(in: .whitespaces)
+    guard let mark = line.first, mark == "`" || mark == "~" else { return nil }
+    let count = line.prefix { $0 == mark }.count
+    let info = line.dropFirst(count).trimmingCharacters(in: .whitespaces)
+    guard count >= 3, mark == "~" || !info.contains("`") else { return nil }
+    self.mark = mark
+    self.count = count
+    self.info = info
+  }
+
+  public func isClosed(by line: some StringProtocol) -> Bool {
+    let line = line.trimmingCharacters(in: .whitespaces)
+    return line.count >= count && line.allSatisfy { $0 == mark }
+  }
+}
+
+public enum MarkdownTable {
+  /// The cells of one row. `\|` is a literal bar, in inline code too. With `columns`, extra cells
+  /// (usually from an unescaped bar) stay in the last one, so no text disappears.
+  public static func cells(_ line: String, columns: Int? = nil) -> [String] {
+    var row = line.trimmingCharacters(in: .whitespaces)[...]
+    if row.first == "|" { row.removeFirst() }
+    var cells: [String] = []
+    var cell = ""
+    var escaped = false
+    for c in row {
+      if escaped {
+        if c != "|" { cell.append("\\") }
+        cell.append(c)
+        escaped = false
+      } else if c == "\\" {
+        escaped = true
+      } else if c == "|" {
+        cells.append(cell)
+        cell = ""
+      } else {
+        cell.append(c)
+      }
+    }
+    if escaped { cell.append("\\") }
+    // The bar that ends the row opens no cell.
+    if !cell.isEmpty || cells.isEmpty { cells.append(cell) }
+    cells = cells.map { $0.trimmingCharacters(in: .whitespaces) }
+    guard let columns, columns > 0, cells.count > columns else { return cells }
+    return cells.prefix(columns - 1) + [cells[(columns - 1)...].joined(separator: " | ")]
+  }
+}

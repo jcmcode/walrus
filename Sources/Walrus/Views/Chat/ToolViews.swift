@@ -56,11 +56,13 @@ struct ToolBody: View {
   private var inputCollapsed: Bool { !disclosure.inputShown && tool.hasDiff }
 
   var body: some View {
+    let plan = showRaw ? PlanRequest(tool) : nil
     VStack(alignment: .leading, spacing: 8) {
+      if let plan { PlanText(request: plan, id: tool.id, disclosure: disclosure) }
       ForEach(Array(tool.displayedContent.enumerated()), id: \.offset) { index, c in
         switch c {
         case .text(let t):
-          if !t.isEmpty { OutputText(text: t, disclosure: disclosure, index: index) }
+          if !t.isEmpty, plan?.repeats(t) != true { OutputText(text: t, disclosure: disclosure, index: index) }
         case .diff(let path, let old, let new):
           DiffView(
             cacheKey: "\(tool.id)/\(index)", path: path, oldText: old, newText: new, cwd: cwd,
@@ -72,7 +74,7 @@ struct ToolBody: View {
             .foregroundStyle(Theme.textMuted)
         }
       }
-      if showRaw, let raw = tool.rawInput, !raw.isEmpty {
+      if showRaw, plan == nil, let raw = tool.rawInput, !raw.isEmpty {
         if inputCollapsed {
           Button {
             disclosure.inputShown = true
@@ -424,6 +426,56 @@ private struct ApprovalText: View {
   }
 }
 
+/// A plan as Markdown, with its source a click away.
+private struct PlanText: View {
+  let request: PlanRequest
+  let id: String
+  var approving = false
+  @State var disclosure = RowDisclosure()
+  private static let maxLines = 20
+
+  private var source: Bool { request.needsSource != disclosure.inputShown }
+
+  var body: some View {
+    let long = request.plan.count > 1_600
+      || request.plan.split(separator: "\n").count > Self.maxLines
+    VStack(alignment: .leading, spacing: 6) {
+      Group {
+        // A fixed height: the row must not grow once the Markdown is laid out.
+        if long { ScrollView { content }.scrollIndicators(.visible).frame(height: 400) } else { content }
+      }
+      .outlined(Theme.sidebar, radius: Theme.radius)
+      HStack(spacing: 8) {
+        if approving, long {
+          Text("Scroll to read it all before you allow it.")
+            .font(Theme.ui(11, .medium)).foregroundStyle(Theme.amber)
+        }
+        Spacer(minLength: 0)
+        Button(source ? "Show formatted" : "Show source") { disclosure.inputShown.toggle() }
+          .buttonStyle(.plain)
+          .font(Theme.ui(11, .medium))
+          .foregroundStyle(Theme.blue)
+      }
+    }
+    CommandFields(fields: request.fields)
+  }
+
+  @ViewBuilder private var content: some View {
+    if source {
+      Text(request.plan)
+        .font(Theme.mono(12)).foregroundStyle(Theme.text)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+    } else {
+      MarkdownView(text: request.plan, messageID: "plan/\(id)", selectableProse: true)
+        .padding(12)
+        .environment(\.isLazyTranscriptHistory, true)  // parsed before it shows, not a frame later
+    }
+  }
+}
+
 struct PermissionCard: View {
   let prompt: PermissionPrompt
   /// Where it would run, when that isn't this Mac.
@@ -445,10 +497,14 @@ struct PermissionCard: View {
   }
 
   private func content(besides request: CommandRequest) -> ToolInfo? {
-    guard var tool = prompt.tool else { return nil }
     let shown = Set(request.fields.map(\.value) + [request.command])
+    return content { shown.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+  }
+
+  private func content(leavingOut shown: (String) -> Bool) -> ToolInfo? {
+    guard var tool = prompt.tool else { return nil }
     tool.content.removeAll {
-      if case .text(let t) = $0 { return shown.contains(t.trimmingCharacters(in: .whitespacesAndNewlines)) }
+      if case .text(let t) = $0 { return shown(t) }
       return false
     }
     return tool.content.isEmpty ? nil : tool
@@ -485,6 +541,9 @@ struct PermissionCard: View {
           CommandFields(fields: request.fields)
           // Agents repeat the description as content; anything else they attach still shows.
           if let extra = content(besides: request) { ToolBody(tool: extra, showRaw: false) }
+        } else if let plan = prompt.tool.flatMap(PlanRequest.init) {
+          PlanText(request: plan, id: prompt.id, approving: true)
+          if let extra = content(leavingOut: plan.repeats) { ToolBody(tool: extra, showRaw: false) }
         } else if let t = prompt.tool {
           // A diff keeps its raw input behind "Show input".
           ToolBody(tool: t, showRaw: t.hasDiff)

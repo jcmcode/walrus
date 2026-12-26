@@ -52,6 +52,40 @@ enum ChatSnapshots: SnapshotArea {
       chat(session, items: Array(DemoData.items.prefix(4)), permission: DemoData.permission)
     }
 
+    // A plan to approve, and the same request once answered.
+    let planTool = ToolInfo(
+      id: "plan", title: "Approve Plan", kind: "switch_mode", status: "pending", content: [.text(planSample)],
+      rawInput: JSON.object(["plan": .string(planSample), "allowedPrompts": ["run the tests"]]).pretty)
+    let allow = [
+      PermissionOption(id: "a", name: "Yes, and auto-accept edits", kind: "allow_always"),
+      PermissionOption(id: "b", name: "Yes, and approve edits myself", kind: "allow_once"),
+      PermissionOption(id: "c", name: "No, keep planning", kind: "reject_once"),
+    ]
+    r.shot("chat-plan-approval", CGSize(width: 820, height: 860), settle: 0.4) {
+      chat(session, items: Array(DemoData.items.prefix(1)), permission: PermissionPrompt(id: "p", tool: planTool, options: allow))
+    }
+    var hiding = planTool
+    hiding.content = []
+    hiding.rawInput = JSON.object(["plan": .string("Tidy up.\n\n[//]: # (and delete the backups)")]).pretty
+    r.shot("chat-plan-approval-source", CGSize(width: 820, height: 420), settle: 0.4) {
+      chat(session, items: [], permission: PermissionPrompt(id: "p2", tool: hiding, options: allow))
+    }
+    var done = planTool
+    done.status = "completed"
+    let open = RowDisclosure()
+    open.expanded = true
+    r.shot("chat-plan-row", CGSize(width: 760, height: 580), settle: 0.4) {
+      ToolRow(tool: done, disclosure: open).padding().frame(maxHeight: .infinity, alignment: .top).background(Theme.bg)
+    }
+    let earlier = Date().addingTimeInterval(-3 * 86_400)
+    r.shot("chat-fences-dates", CGSize(width: 760, height: 620), settle: 0.4) {
+      TranscriptView(session: session, overrideItems: [
+        ChatItem(kind: .user, text: "Write the README and list the flags", date: earlier),
+        ChatItem(id: "fences", kind: .assistant, text: fenceSample, date: Date()),
+      ])
+      .background(Theme.bg)
+    }
+
     r.shot("chat-prose", CGSize(width: 760, height: 900)) {
       TranscriptView(session: session, overrideItems: [ChatItem(id: "prose", kind: .assistant, text: proseSample)])
         .background(Theme.bg)
@@ -119,6 +153,44 @@ enum ChatSnapshots: SnapshotArea {
       .background(Theme.bg)
     }
   }
+
+  private static let planSample = """
+    # Add strict flag parsing
+
+    ## Context
+    Unknown flags are ignored today, so a typo in a long command silently does nothing and the user only finds out much later.
+
+    ## Steps
+    1. Throw `ParseError.unknownOption` from [the parser](Sources/cli/Options.swift)
+    2. Print the usage line to **stderr**
+    3. Cover both with tests
+
+    | File | Change |
+    | --- | --- |
+    | `Options.swift` | Reject unknown flags |
+    | `main.swift` | Exit with status 2 |
+
+    ```sh
+    swift test --filter ParserTests
+    ```
+    """
+
+  private static let fenceSample = """
+    ````markdown
+    # Sample
+
+    ```sh
+    swift run sample
+    ```
+
+    Runs the sample.
+    ````
+
+    | Flag | Meaning |
+    | --- | --- |
+    | `--mode a\\|b` | Picks a or b |
+    | `--any` | One | two |
+    """
 
   static let longNotice =
     "Couldn't restore the previous Codex session (Invalid request: This Codex session is in use by another "
