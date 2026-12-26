@@ -18,7 +18,7 @@ enum ApprovalKeyChecks {
         if meth == "initialize": send({"id": m["id"], "result": {"protocolVersion": 1, "agentCapabilities": {}}})
         elif meth == "session/new": send({"id": m["id"], "result": {"sessionId": "s"}})
         elif meth == "session/prompt":
-            turn = m["id"]; waiting = int(m["params"]["prompt"][0]["text"])
+            turn = m["id"]; waiting = int(m["params"]["prompt"][-1]["text"].split()[-1])  # a text record of the chat may come first
             for i in range(waiting):
                 send({"id": "p%d" % i, "method": "session/request_permission", "params": {"sessionId": "s",
                     "toolCall": {"toolCallId": "t%d" % i, "title": "Run step %d" % i, "kind": "execute"},

@@ -69,11 +69,13 @@ extension AppModel {
       let id = request.sourceThreadID,
       let thread = threadInfo(for: id),
       thread.isWorktree, !thread.archived, !thread.isSubagent, !thread.isHidden,
-      thread.branch == source.name
+      thread.branch == source.name, sessionHostError == nil
     else { return nil }
     let subtree = ThreadInfo.subtree(rootedAt: id, in: threads)
     for member in subtree {
-      if worktreeWork.contains(member.id) || existingSession(member.id)?.hasWorkForUpdate == true {
+      // Nothing says whether an agent in Terminal UI is idle, and archiving would end it.
+      if worktreeWork.contains(member.id) || member.terminalHandoff == true
+        || existingSession(member.id)?.hasWorkForUpdate == true {
         return nil
       }
     }

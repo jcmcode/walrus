@@ -279,10 +279,10 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
     refresh()
     guard let row = activity.rows.first(where: { $0.id == id }), canMessage(row),
-      let session = model.existingSession(id) else { return }
-    session.send(text)
-    if session.status == .error { refresh(); return }
+      let session = model.existingSession(id), session.acceptsSends else { return }
+    // A send that fails returns the text to the message box, so it never stays here as well.
     drafts[id] = nil
+    session.send(text)
     back()
   }
 

@@ -358,7 +358,8 @@ final class HostedThreadSession: ThreadSession {
   override func connect() {
     guard !handedOff, !isConnected, !connecting else { return }
     connecting = true
-    perform(.connect, prepare: { [weak self] in self?.connecting = false })
+    let asked = client
+    perform(.connect, prepare: { [weak self] in if self?.client === asked { self?.connecting = false } })
   }
   override var namesSubmissions: Bool { client.supports(.submissionIDs) }
 
@@ -465,8 +466,9 @@ final class HostedThreadSession: ThreadSession {
     guard canSwitchAgent, newSpec.id != thread.agent else { return false }
     cancelComposerFileCheck()
     switchingAgent = true
+    let asked = client
     perform(
-      .switchAgent(newSpec.id), prepare: { [weak self] in self?.switchingAgent = false },
+      .switchAgent(newSpec.id), prepare: { [weak self] in if self?.client === asked { self?.switchingAgent = false } },
       applied: { [weak self] _ in
         // `confirmedThread`, not `thread`: a rename queued behind the switch keeps `thread` at the
         // window's copy, which still names the old agent.
