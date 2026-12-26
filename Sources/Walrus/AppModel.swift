@@ -213,8 +213,8 @@ final class AppModel {
   @ObservationIgnored private var recentPanes: [UUID] = []
   /// Browser pages the user detached: re-showing one must not make it a companion again.
   @ObservationIgnored private var detachedBrowsers = Set<UUID>()
-  /// Terminals whose close (`requestCloseScratch`) is waiting on tmux or its alert.
-  @ObservationIgnored var pendingScratchCloses = Set<UUID>()
+  /// Terminal sessions whose close (`confirmEndingTerminals`) is waiting on tmux or its alert.
+  @ObservationIgnored var pendingTerminalCloses = Set<String>()
   /// Chats with terminals stashed off screen. Each row observes only its own entry.
   @ObservationIgnored private var stashedTerminalOwners = Set<UUID>()
 
@@ -1419,6 +1419,19 @@ final class AppModel {
     browserAddressFocus = page.id
     browsers.open(page)  // → onOpen docks it when auto-open is on
     showBrowser(page)
+  }
+
+  /// A web address the browser's URL policy lets the selected chat's page open.
+  func canOpenInWalrusBrowser(_ url: URL) -> Bool {
+    ["http", "https"].contains(url.scheme?.lowercased()) && showingWorkspace && browserThread != nil
+      && (try? BrowserURLPolicy.resolve(url.absoluteString, allowExternal: config.browserAllowExternal)) != nil
+  }
+
+  func openInWalrusBrowser(_ url: URL) {
+    guard canOpenInWalrusBrowser(url), let thread = browserThread else { return NSSound.beep() }
+    if !isBrowserShown(for: thread) { toggleBrowser() }
+    browserAddressFocus = nil  // the address is already known
+    browsers.page(thread: thread.id)?.userOpen(url.absoluteString)
   }
 
   func resizeSplit(_ id: UUID, fraction: Double) { workspace.resize(id, fraction: fraction) }

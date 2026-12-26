@@ -14,8 +14,26 @@ final class WalrusTerminalView: TerminalView {
 
   override func becomeFirstResponder() -> Bool {
     let taken = super.becomeFirstResponder()
-    if taken { TerminalCache.shared.lastFocused = sessionName }
+    if taken {
+      TerminalCache.shared.lastFocused = sessionName
+      noteTypingHere(true)
+    }
     return taken
+  }
+
+  override func resignFirstResponder() -> Bool {
+    let given = super.resignFirstResponder()
+    if given { noteTypingHere(false) }
+    return given
+  }
+
+  /// Later: focus can move during a view update, where observed state must not change.
+  private func noteTypingHere(_ here: Bool) {
+    let name = sessionName
+    DispatchQueue.main.async {
+      let cache = TerminalCache.shared
+      if here { cache.typingSession = name } else if cache.typingSession == name { cache.typingSession = nil }
+    }
   }
 
   // Keys are followed for `AppModel.runInTerminal`: an untouched shell shows what its empty prompt

@@ -215,12 +215,12 @@ extension AppModel {
   }
 
   /// Puts the terminal pane's recent output into the composer of the chat it belongs to.
-  func sendTerminalOutput(ofPane pane: UUID) {
+  func sendTerminalOutput(ofPane pane: UUID, question: String? = nil) {
     guard let owner = ScratchStore.shared.entry(pane)?.ownerThread, threadInfo(for: owner) != nil else {
       return NSSound.beep()
     }
     let source = paneOutputSource(pane)
-    insertTerminalOutput(session: source.session, title: source.title, into: owner)
+    insertTerminalOutput(session: source.session, title: source.title, into: owner, question: question)
   }
 
   /// Brings the chat into view so the draft is seen. `question` goes under the output.

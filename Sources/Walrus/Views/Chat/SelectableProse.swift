@@ -535,6 +535,12 @@ final class ProseTextView: NSTextView {
   /// AppKit's own menu plus Copy Entire Message.
   override func menu(for event: NSEvent) -> NSMenu? {
     let menu = super.menu(for: event) ?? NSMenu()
+    if let url = link(at: convert(event.locationInWindow, from: nil)), AppModel.shared.canOpenInWalrusBrowser(url) {
+      let open = NSMenuItem(title: "Open in Walrus Browser", action: #selector(openInWalrusBrowser(_:)), keyEquivalent: "")
+      open.target = self
+      open.representedObject = url
+      menu.insertItem(open, at: 0)
+    }
     if messageText?.isEmpty == false {
       let all = NSMenuItem(title: "Copy Entire Message", action: #selector(copyMessage(_:)), keyEquivalent: "")
       all.target = self
@@ -544,11 +550,28 @@ final class ProseTextView: NSTextView {
     return menu
   }
 
+  func link(at point: CGPoint) -> URL? {
+    guard let layout = layoutManager, let container = textContainer, let storage = textStorage, storage.length > 0
+    else { return nil }
+    let p = CGPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+    let glyph = layout.glyphIndex(for: p, in: container)
+    // The nearest glyph is returned even for a click in empty space.
+    guard glyph < layout.numberOfGlyphs, layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(p)
+    else { return nil }
+    let link = storage.attribute(.link, at: layout.characterIndexForGlyph(at: glyph), effectiveRange: nil)
+    return (link as? URL) ?? (link as? String).flatMap(URL.init(string:))
+  }
+
+  @objc private func openInWalrusBrowser(_ item: NSMenuItem) {
+    if let url = item.representedObject as? URL { AppModel.shared.openInWalrusBrowser(url) }
+  }
+
   @objc private func copyMessage(_ sender: Any?) {
     if let messageText { NSPasteboard.copyText(messageText) }
   }
 
   override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+    if item.action == #selector(openInWalrusBrowser(_:)) { return true }
     if item.action == #selector(copy(_:)) { return selectedRanges.contains { $0.rangeValue.length > 0 } }
     return super.validateMenuItem(item)
   }

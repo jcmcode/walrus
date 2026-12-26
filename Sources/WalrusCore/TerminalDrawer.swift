@@ -18,6 +18,25 @@ package enum TerminalOwner: Hashable, Sendable {
   }
 }
 
+/// How often a terminal whose attach client exits is attached again without being asked: a few
+/// times in a row, and afresh once one has lasted.
+package struct ReattachLimit {
+  private var since: [String: Date] = [:]
+  private var tries: [String: Int] = [:]
+
+  package init() {}
+
+  package mutating func attached(_ name: String, at now: Date = Date()) { since[name] = now }
+
+  package mutating func allow(_ name: String, at now: Date = Date()) -> Bool {
+    if let start = since[name], now.timeIntervalSince(start) > 30 { tries[name] = 0 }
+    since[name] = nil
+    guard tries[name, default: 0] < 3 else { return false }
+    tries[name, default: 0] += 1
+    return true
+  }
+}
+
 /// Preserve legacy drawer titles and selection but verify live shells with private tmux.
 package struct TerminalDrawer: Codable, Sendable {
   package struct Tab: Identifiable, Codable, Equatable, Sendable {

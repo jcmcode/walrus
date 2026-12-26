@@ -334,9 +334,11 @@ struct WalrusCommands: Commands {
         .keyboardShortcut("o")
       if model.config.remoteDevicesEnabled { addRemoteProjectButton }
       Divider()
-      // ⌘T: a terminal beside the focused chat, else a project one; a tab in a terminal window.
+      // ⌘T: a tab when typing in the terminal panel, else a terminal beside the focused chat, else
+      // a project one; a tab in a terminal window.
       Button(
-        model.companionOwner != nil
+        model.terminalPanelTyping
+          ? "New Terminal Tab" : model.companionOwner != nil
           ? "New Terminal Beside Chat" : model.activeProjectID != nil ? "New Project Terminal" : "New Terminal"
       ) { model.newTerminal() }
         .keyboardShortcut("t")
