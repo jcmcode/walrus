@@ -7,7 +7,7 @@ struct SettingsView: View {
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @Environment(\.surfacePreview) private var preview
   @AppStorage(SettingsTab.selectionKey) private var savedTab = SettingsTab.general
-  @State private var navigator = SettingsNavigator()
+  @State private var navigator = SettingsNavigator.shared
   @State private var query = ""
   @State private var fullScreen = false
   /// Snapshots show one page or search without touching the user's saved choice.
@@ -16,6 +16,13 @@ struct SettingsView: View {
 
   nonisolated static let size = CGSize(width: 820, height: 640)
   private static let sidebarWidth: CGFloat = 196
+
+  /// Opens Settings › Docs at the named topic without creating a separate window or sheet.
+  static func openDocs(topic: String, openSettings: () -> Void) {
+    UserDefaults.standard.set(SettingsTab.docs.rawValue, forKey: SettingsTab.selectionKey)
+    SettingsNavigator.shared.docTopic = topic
+    openSettings()
+  }
 
   private var tab: SettingsTab { previewTab ?? savedTab }
 

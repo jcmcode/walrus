@@ -38,6 +38,8 @@ struct DocTopic: Identifiable {
     return SettingsSearch.ranked(hits)
   }
 
+  static let keyboardShortcutsTitle = "Keyboard shortcuts"
+
   /// Name buttons and settings exactly as the app does; keep each answer to a few plain sentences.
   static let all: [DocTopic] = [
     DocTopic("Getting started", symbol: "sparkles", entries: [
@@ -107,9 +109,9 @@ struct DocTopic: Identifiable {
       DocEntry("Change the editor’s font and size", "Open **Settings › Editor** for the font, size, line height, wrapping, tabs and what happens on save. In the editor, ⌘+ and ⌘− change the size and ⌘0 puts it back."),
       DocEntry("Ask about selected code", "Select lines, press ⌘L and type a question or change. ⏎ sends it to the chat named in the card, ⌘⏎ to a new one. The file is saved first so the agent sees your edits. **Explain**, **Review**, **Fix** and **Write Tests** ask in one click, and are in the right-click menu too."),
       DocEntry("Hand code off as a new task", "Click **Hand Off as New Task…** in that card. Say what to do, pick the agent, and choose this checkout or a new worktree. You see what is sent before it starts."),
-      DocEntry("Use your own editor", "Choose one in **Settings › General** under **Open files in**. Then ⌘-click a file link in chat, or right-click a file and choose **Open in External Editor**."),
+      DocEntry("Use your own editor", "Choose one in **Settings › General** under **Open files in**. Then ⌘-click a file link in chat, or right-click a file, thread or project and choose **Open in External Editor**."),
       DocEntry("Errors and autocomplete", "Click the lightbulb beside the language name at the bottom of the editor, then **Turn On for This Project**. Only do this for code you trust, since it can run the project’s build scripts. A language server must be installed."),
-      DocEntry("Markdown, CSV, pictures and notes", "Pictures and PDFs open like any file. In **Code**, markdown opens with **Preview**, **Split** and **Code** views. To start a markdown file, choose **Tools › Markdown File** at the top right. In a CSV, select cells and right-click to ask an agent about them. Press ⌥⌘N for a new note."),
+      DocEntry("Markdown, CSV, pictures and notes", "Pictures and PDFs open like any file. In **Code**, markdown opens with **Preview**, **Split** and **Code** views (⇧⌘P cycles them). To start a markdown file, choose **File › New Markdown File** or **Tools › Markdown File** at the top right. In a CSV, select cells and right-click to ask an agent about them. Press ⌥⌘N for a new note."),
     ]),
     DocTopic("Changes and Git", symbol: "plusminus", entries: [
       DocEntry("Use Source Control", "Press ⌃⇧G, or click the branch icon in the sidebar of **Code**. Stage files, type a message and commit. Switch branch from the button at the top. Pull, push, fetch, merge, rebase and pull requests are below the commit button and in the **…** menu. Merges and rebases show a review first. **Graph** at the bottom lists recent commits; right-click one for more actions."),
@@ -158,7 +160,7 @@ struct DocTopic: Identifiable {
     DocTopic("Notifications and usage", symbol: "bell", entries: [
       DocEntry("Choose what notifies you", "Open **Settings › Notifications** to pick needs input, finished and error alerts, sound, pull request updates and usage warnings. Click a subagent’s notification to open its conversation. To silence one thread, right-click it and choose **Mute Notifications**."),
       DocEntry("Answer from a banner", "Some permission banners offer **Allow Once** and **Deny**. These appear only when the whole command can be shown. Otherwise, click the banner to open the thread and review it."),
-      DocEntry("Jump to what needs you", "Press ⇧⌘J to go to the next thread needing attention: permission requests first, then errors, then unread."),
+      DocEntry("Jump to what needs you", "Press ⇧⌘J to go to the next thread needing attention: permission requests first, then errors, then unread. Right-click a thread (or use **Thread** or ⌘K) to **Mark as Unread** or **Mark as Read**."),
       DocEntry("Keep an eye on agents from other apps", "Turn on **Show the island** in **Settings › Island**. It appears at the top of your display while agents work or wait, so you can approve requests, reply or stop a turn."),
       DocEntry("Check limits, tokens and cost", "Plan limits show in the sidebar. Walrus can still check local usage logs for alerts in the background. **Settings › Usage** shows tokens and estimated cost at API list prices, read from local agent logs. Cursor provides no token counts."),
     ]),
@@ -176,12 +178,14 @@ struct DocTopic: Identifiable {
       DocEntry("A prompt didn’t send", "Look in the message box, where unsent prompts usually return, or under **Not sent to the agent:** in the chat. If a turn failed, click **Retry last message**."),
       DocEntry("Report a bug", "Open an issue at `github.com/jcmcode/walrus/issues`. Include your Walrus version, shown in **Settings › General**, and leave out private code or credentials."),
     ]),
-    DocTopic("Keyboard shortcuts", symbol: "keyboard", entries: [
-      DocEntry("Chat shortcuts", "⌘N new chat · ⇧⌘N new agent session (**Settings › General** can swap them) · ⇧⌘B new Ramble · ⌘O add project · ⌘. stop · ⌘F find in chat · ⌘G find next · ⌃⌘↑ / ⌃⌘↓ previous or next prompt"),
-      DocEntry("Navigation shortcuts", "⌘K command palette · ⌘1–9 jump to thread · ⌃Tab / ⌃⇧Tab next or previous thread · ⇧⌘J next needing attention · ⇧⌘K all threads · ⇧⌘F filter threads · ⌃1–9 switch project · ⌘, settings"),
-      DocEntry("Pane and view shortcuts", "⌘T new terminal · ⌘J terminal panel · ⇧⌘T Chat or Terminal UI · ⇧⌘M Agents or Code · ⇧⌘E files · ⌃⇧G Source Control · ⇧⌘O browser · ⌥⌘← / ⌥⌘→ switch pane · ⇧⌘⏎ zoom or maximize · ⌘W close · ⌃⌘S sidebar · ⌘\\ split the editor · ⌃⌘← / ⌃⌘→ switch editor pane"),
+    DocTopic(keyboardShortcutsTitle, symbol: "keyboard", entries: [
+      DocEntry("Open this list", "Choose **Help › Keyboard Shortcuts** or search ⌘K for **Keyboard Shortcuts**."),
+      DocEntry("Chat shortcuts", "⌘N new chat · ⇧⌘N new agent session (**Settings › General** can swap them) · ⇧⌘B new Ramble · ⌘O add project · ⌘. stop · ⌘F find in chat · ⌘G find next · ⇧⌘G find previous while finding · ⌃⌘↑ / ⌃⌘↓ previous or next prompt"),
+      DocEntry("Navigation shortcuts", "⌘K command palette (⌃N / ⌃J down, ⌃P / ⌃K up, ⌘⏎ split right) · ⌘1–9 jump to thread · ⌃Tab / ⌃⇧Tab next or previous thread · ⇧⌘J next needing attention · ⇧⌘K all threads · ⇧⌘F filter threads · ⌃1–9 switch project · ⇧⌘] / ⇧⌘[ next or previous project · ⌃⌘T / ⌃⇧⌘T next or previous theme · ⌘, settings"),
+      DocEntry("Pane and view shortcuts", "⌘T new terminal · ⌘J terminal panel · ⇧⌘T Chat or Terminal UI · ⇧⌘M Agents or Code · ⇧⌘E files · ⌃⇧G Source Control · ⇧⌘O browser · ⌥⌘← / ⌥⌘→ switch pane · ⇧⌘↩ zoom or maximize · ⌘W close · ⌃⌘S sidebar · ⌘\\ split the editor · ⌃⌘← / ⌃⌘→ switch editor pane"),
+      DocEntry("Editor and file shortcuts", "⌘P go to file · ⌥⌘O open file in editor · ⌥⌘N new note · ⌘S save · ⇧⌘S save as · ⇧⌘P cycle Markdown Preview / Split / Code · ⌘+ / ⌘− / ⌘0 editor font size · ⌘L ask about selected code · ⌘/ toggle comment"),
       DocEntry("Message box and permission shortcuts", "⏎ send · ⇧⏎ new line · ⌘↑ / ⌘↓ earlier or later prompt · ⇧Tab change permission mode. With the message box empty: ⏎ allow · ⎋ deny · ⌥⌘⏎ always allow"),
-      DocEntry("Git and tool shortcuts", "⇧⌘D changes · ⇧⌘G GitHub issues and pull requests · ⇧⌘Y branch graph · ⌥⌘Y code map · ⇧⌘U Status · ⌘P go to file · ⌘L ask about selected code in the editor"),
+      DocEntry("Git and tool shortcuts", "⇧⌘D changes · ⇧⌘G GitHub issues and pull requests · ⇧⌘Y branch graph · ⌥⌘Y code map · ⇧⌘U Status"),
     ]),
   ]
 }
