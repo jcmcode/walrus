@@ -237,7 +237,7 @@ private struct FileReaderPanel: View {
         .lineLimit(1).truncationMode(.middle)
         .help(doc.url.map { ($0.path as NSString).abbreviatingWithTildeInPath } ?? "")
       Spacer(minLength: 4)
-      if let viewer = doc.shownViewer { MediaControls(viewer: viewer, width: width - 220).fixedSize() }
+      if let viewer = doc.shownViewer { MediaControls(viewer: viewer, width: width - 180).fixedSize() }
       if !doc.modes.isEmpty {
         let source = doc.showsSource
         ChromeIconButton(
@@ -260,6 +260,7 @@ private struct FileReaderPanel: View {
       .fixedSize()
       .help("Edit this file in Code")
       .accessibilityLabel("Open in Code")
+      moreMenu
       ChromeIconButton(
         symbol: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
         help: expanded ? "Back beside the chat" : "Expand over the chat", size: 22, iconSize: 10.5
@@ -269,6 +270,30 @@ private struct FileReaderPanel: View {
     .padding(.leading, 12).padding(.trailing, 6)
     .frame(height: 34)
     .background(Theme.sidebar)
+  }
+
+  private var moreMenu: some View {
+    Menu {
+      if let media = doc.media, media.isPicture {
+        Button("Copy Image") { media.copyPicture() }
+        Divider()
+      }
+      if let url = doc.url {
+        Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        Button(doc.isMedia ? "Open in Its App" : "Open in External Editor") {
+          model.openInExternalEditor(url, line: doc.showsSource ? doc.caret.lines.lowerBound : nil)
+        }
+        Button("Copy Path") { NSPasteboard.copyText(url.path) }
+        Divider()
+        Button("Reload from Disk") { doc.reloadFromDisk() }
+      }
+    } label: {
+      paneBarIcon("ellipsis")
+    }
+    .menuStyle(.borderlessButton)
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .help("More")
   }
 
   private func note(_ text: String) -> some View {
@@ -311,7 +336,8 @@ private struct FileReaderPanel: View {
     } else {
       MarkdownDocumentView(
         text: doc.text, directory: doc.baseDirectory, acceptsLine: true,
-        linkOwner: "file-reader-\(ObjectIdentifier(doc).hashValue)"
+        linkOwner: "file-reader-\(ObjectIdentifier(doc).hashValue)",
+        refreshToken: doc.reloads
       ) { model.openLink($0, in: doc) }
     }
   }

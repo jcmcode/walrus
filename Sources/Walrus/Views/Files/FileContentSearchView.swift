@@ -95,7 +95,7 @@ struct ContentHitRow: View {
 }
 
 /// The Contents-mode list: hits, then a note when the list isn't everything.
-struct ContentHitList: View {
+struct ContentHitList<MenuContent: View>: View {
   /// Nil while the current query's search is still running.
   let results: FileContentSearch.Results?
   let isSelected: (FileContentSearch.Hit) -> Bool
@@ -103,6 +103,7 @@ struct ContentHitList: View {
   /// The file behind a row that is dragged, and what the editor opens for it.
   let url: (FileContentSearch.Hit) -> URL?
   let opens: (FileContentSearch.Hit) -> EditorFileDrag
+  @ViewBuilder let menu: (FileContentSearch.Hit) -> MenuContent
 
   var body: some View {
     if let results {
@@ -111,6 +112,7 @@ struct ContentHitList: View {
           .fileDragSource(
             name: "\((hit.path as NSString).lastPathComponent):\(hit.line)", symbol: FileIcon.symbol(for: hit.path),
             opens: opens(hit)) { url(hit) }
+          .contextMenu { menu(hit) }
       }
       if let note = Self.note(results) {
         Text(note)
