@@ -75,9 +75,7 @@ struct CommandPalette: View {
       }
       .task(id: model.workPlace?.cwd) {
         model.refreshProjectCommands()
-        if let cwd = model.workPlace?.cwd, model.fileIndex[cwd] == nil {
-          model.refreshFileIndex(for: cwd)
-        }
+        if let cwd = model.workPlace?.cwd { await model.freshenFileIndex(for: cwd) }
       }
   }
 }

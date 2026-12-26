@@ -361,27 +361,15 @@ func promptHistoryTests(_ t: T) throws {
   t.eq(h.step(older: true, current: "", source: source), "fix the bug")
   t.eq(h.step(older: false, current: "fix the bug", source: source), "")
 
-  // Editing a recalled prompt makes it the draft: ⌘↓ leaves it alone, and ⌘↑ stashes it.
+  // With nothing set aside, editing a recalled prompt makes it the draft: ⌘↓ leaves it alone, and
+  // ⌘↑ stashes it.
   t.eq(h.step(older: true, current: "", source: source), "fix the bug")
-  t.eq(h.step(older: false, current: "fix the bug in the parser", source: source), nil)
+  t.eq(h.edit(from: "", to: "fix the bug"), "")  // unedited, not the user's writing
+  t.eq(h.edit(from: "fix the bug", to: "fix the bug in the parser"), "fix the bug in the parser")
   t.eq(h.cursor, nil)
+  t.eq(h.step(older: false, current: "fix the bug in the parser", source: source), nil)
   t.eq(h.step(older: true, current: "fix the bug in the parser", source: source), "fix the bug")
   t.eq(h.step(older: false, current: "fix the bug", source: source), "fix the bug in the parser")
-
-  // While a recalled prompt is showing untouched, the saved draft is still what was
-  // typed before; an edit makes the text the draft, and so does stepping back out.
-  var r = PromptHistory()
-  t.eq(r.draft(showing: "half a thought"), "half a thought")
-  t.eq(r.step(older: true, current: "half a thought", source: source), "fix the bug")
-  t.eq(r.draft(showing: "fix the bug"), "half a thought")
-  t.eq(r.step(older: true, current: "fix the bug", source: source), "run tests")
-  t.eq(r.draft(showing: "run tests"), "half a thought")
-  t.eq(r.draft(showing: "run tests again"), "run tests again")
-  t.eq(r.step(older: false, current: "run tests", source: source), "fix the bug")
-  t.eq(r.step(older: false, current: "fix the bug", source: source), "half a thought")
-  t.eq(r.draft(showing: "half a thought"), "half a thought")
-  r.reset()
-  t.eq(r.draft(showing: ""), "")
 
   // The text already in the box is not offered back.
   t.eq(h.step(older: true, current: "fix the bug ", source: source), "run tests")
@@ -394,6 +382,126 @@ func promptHistoryTests(_ t: T) throws {
   t.eq(h.step(older: true, current: "", source: source), "fix the bug")
   h.reset()
   t.eq(h, PromptHistory())
+
+  try setAsideDraftTests(t)
+}
+
+/// The draft a recalled prompt replaced is always either the saved draft or `aside`, and goes back
+/// into the box exactly once.
+private func setAsideDraftTests(_ t: T) throws {
+  let source = { ["fix the bug", "run tests"] }
+  /// ⌘↑ over "my draft".
+  func recalled() -> PromptHistory {
+    var h = PromptHistory()
+    t.eq(h.step(older: true, current: "my draft", source: source), "fix the bug")
+    t.eq(h.edit(from: "my draft", to: "fix the bug"), "my draft")
+    t.eq(h.aside, "my draft")
+    return h
+  }
+
+  // Edited: both are kept, wherever ⌘↑ / ⌘↓ go.
+  var e = recalled()
+  t.eq(e.edit(from: "fix the bug", to: "fix the bugs"), "fix the bugs")
+  t.eq(e.step(older: true, current: "fix the bugs", source: source), "run tests")
+  t.eq(e.edit(from: "fix the bugs", to: "run tests"), "my draft")
+  t.eq(e.step(older: false, current: "run tests", source: source), "fix the bugs")
+  t.eq(e.edit(from: "run tests", to: "fix the bugs"), "fix the bugs")
+  t.eq(e.step(older: false, current: "fix the bugs", source: source), "my draft")
+  t.eq(e.edit(from: "fix the bugs", to: "my draft"), "my draft")
+  t.eq(e, PromptHistory())
+
+  // Cleared: the saved draft is the one set aside, and stays within reach.
+  for edits in [[], ["fix the bugs"]] {
+    var h = recalled()
+    var shown = "fix the bug"
+    for text in edits { t.eq(h.edit(from: shown, to: text), text); shown = text }
+    t.eq(h.edit(from: shown, to: ""), "my draft")
+    // Text inserted now joins that draft, so nothing is left aside to come back twice.
+    var inserted = h
+    inserted.rewritten(to: "my draft @a.swift")
+    t.eq(inserted, PromptHistory())
+    // Leaving and coming back shows it.
+    var back = h
+    t.eq(back.edit(from: "", to: "my draft"), "my draft")
+    t.eq(back, PromptHistory())
+    var typed = h
+    t.eq(typed.edit(from: "", to: "something else"), "something else")
+    t.eq(typed.draft(afterSending: "something else"), "my draft")
+    t.eq(h.step(older: false, current: "", source: source), "my draft")
+  }
+
+  // Sent, edited or not.
+  t.eq(recalled().draft(afterSending: "fix the bug"), "my draft")
+  var s = recalled()
+  _ = s.edit(from: "fix the bug", to: "fix the bugs")
+  t.eq(s.draft(afterSending: "fix the bugs"), "my draft")
+  t.eq(PromptHistory().draft(afterSending: "anything"), nil)
+  // Failed: back in the box as the user's, the draft still aside.
+  var failed = recalled()
+  failed.unsent("fix the bug")
+  t.eq(failed.edit(from: "", to: "fix the bug"), "fix the bug")
+  t.eq(failed.step(older: false, current: "fix the bug", source: source), "my draft")
+
+  // Inserted into an edited prompt, on screen or not: still aside.
+  var i = recalled()
+  _ = i.edit(from: "fix the bug", to: "fix the bugs")
+  i.rewritten(to: "fix the bugs @a.swift")
+  t.eq(i.edit(from: "", to: "fix the bugs @a.swift"), "fix the bugs @a.swift")
+  t.eq(i.aside, "my draft")
+  // Into an unedited one it joins the draft itself, which is then all there is.
+  var plain = recalled()
+  plain.rewritten(to: "my draft @a.swift")
+  t.eq(plain, PromptHistory())
+
+  // Two message boxes of one thread. The second still shows the draft: sending or editing it there
+  // leaves no older copy to come back.
+  t.eq(recalled().draft(afterSending: "my draft"), nil)
+  var peer = recalled()
+  t.eq(peer.edit(from: "my draft", to: "my draft 2"), "my draft 2")
+  t.eq(peer, PromptHistory())
+  // Edited in the first, sent or edited on from the second: the draft comes back.
+  var both = recalled()
+  _ = both.edit(from: "fix the bug", to: "fix the bugs")
+  _ = both.edit(from: "fix the bugs", to: "fix the bugs!")
+  t.eq(both.draft(afterSending: "fix the bugs!"), "my draft")
+}
+
+func slashCommandTests(_ t: T) throws {
+  func names(_ list: [String], _ query: String) -> [String] {
+    SlashCommands.matches(list.map { SessionChoice(id: $0, name: $0) }, query: query).map(\.name)
+  }
+  let list = ["preview", "code-review", "review-pr", "tools:review", "review", "compact"]
+  t.eq(names(list, "review"), ["review", "review-pr", "code-review", "tools:review", "preview"])
+  t.eq(names(list, "REV"), ["review-pr", "review", "code-review", "tools:review", "preview"])
+  t.eq(names(list, ""), list)
+  t.eq(names(list, "nothing"), [])
+  // Some agents list the slash too.
+  t.eq(names(["/code-review", "/review"], "review"), ["/review", "/code-review"])
+}
+
+func approvalGateTests(_ t: T) throws {
+  func gate(_ following: Bool, _ card: ClosedRange<CGFloat>?, _ age: TimeInterval = 5) -> ApprovalGate {
+    ApprovalGate.decide(following: following, card: card, viewport: 100...500, shownFor: age)
+  }
+  // Following, or scrolled a little with the whole card still in view: one press answers.
+  t.eq(gate(true, 300...450), .answer)
+  t.eq(gate(false, 300...450), .answer)
+  t.eq(gate(false, 99...501), .answer)
+  // A card taller than the pane, at the bottom.
+  t.eq(gate(true, 20...450), .answer)
+  // Following, but the transcript hasn't got there yet (a jump, or a finger on the trackpad).
+  t.eq(gate(true, 600...800), .reveal)
+  t.eq(gate(true, 400...520), .reveal)
+  t.eq(gate(true, 10...90), .reveal)
+  // Out of view, or cut off, while scrolled up.
+  t.eq(gate(false, 600...800), .reveal)
+  t.eq(gate(false, 400...520), .reveal)
+  t.eq(gate(false, 20...450), .reveal)
+  // Not drawn yet.
+  t.eq(gate(true, nil), .reveal)
+  // It only just appeared.
+  t.eq(gate(true, 300...450, 0.1), .wait)
+  t.eq(gate(false, 600...800, 0.1), .reveal)
 }
 
 func modeCycleTests(_ t: T) throws {
@@ -550,4 +658,77 @@ private func draftLimitTests(_ t: T, dir: URL) throws {
   plain.saveAttachments([b: tray])
   plain.flush()
   t.eq(reload().loadAttachments(keeping: nil)[b]?.count, DraftStore.maxTrayAttachments)
+}
+
+/// A new chat's unsent message has no thread yet: it is saved under its project.
+func newChatDraftTests(_ t: T) throws {
+  let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-new-chats-\(UUID().uuidString)")
+  defer { try? FileManager.default.removeItem(at: dir) }
+  let url = dir.appendingPathComponent("drafts.json")
+  let thread = UUID(), p = UUID(), q = UUID(), empty = UUID()
+  let shot = Attachment(kind: .image, path: "/tmp/new-chat.png", name: "Shot.png", mimeType: "image/png")
+  let chats = [p: DraftStore.NewChat(text: "first", attachments: [shot]), q: .init(attachments: [shot])]
+  func reopened() -> DraftStore { DraftStore(url: url, delay: 60) }
+
+  let store = reopened()
+  store.save([thread: "draft"])
+  store.saveNewChats(chats.merging([empty: .init()]) { a, _ in a })
+  store.flush()
+  t.eq(reopened().loadNewChats(keeping: nil), chats)
+  t.eq(reopened().load(keeping: nil), [thread: "draft"])
+  t.eq(DraftStore.decodeTrays(try Data(contentsOf: url)), [:])
+
+  // Every other write carries them, one made without an outbox or return included.
+  let typing = reopened()
+  typing.save([thread: "more"])
+  typing.flush()
+  t.expect(typing.takeReturns(["r"], thread: thread, into: [thread: "back"]))
+  t.expect(typing.addSubmission(.init(id: "s", thread: thread, text: "back", attachments: []), clearing: [:]))
+  t.eq(reopened().loadNewChats(keeping: nil), chats)
+
+  // Pruned against projects, but not when the index couldn't be read.
+  let pruned = reopened()
+  t.eq(pruned.loadNewChats(keeping: [q]), [q: chats[q]!])
+  pruned.save([:])
+  pruned.flush()
+  t.eq(reopened().loadNewChats(keeping: nil), [q: chats[q]!])
+  pruned.saveNewChats([:])
+  pruned.flush()
+  t.eq(reopened().loadNewChats(keeping: nil), [:])
+
+  // Older files have none, and a damaged entry loses only itself.
+  t.eq(DraftStore.decodeNewChats(Data(#"{"drafts":{}}"#.utf8)), [:])
+  let mixed = #"{"newChats":{"\#(p.uuidString)":{"text":"kept","attachments":[7,{"kind":"file","path":"rel"}]},"\#(q.uuidString)":"x","nope":{"text":"y"},"\#(empty.uuidString)":{"text":3}}}"#
+  t.eq(DraftStore.decodeNewChats(Data(mixed.utf8)), [p: .init(text: "kept")])
+
+  // Typing in a new chat before any draft changed keeps the drafts there, pruned as they were loaded.
+  let early = DraftStore(url: dir.appendingPathComponent("early.json"), delay: 60)
+  early.save([thread: "draft", q: "gone"])
+  early.flush()
+  let launched = DraftStore(url: dir.appendingPathComponent("early.json"), delay: 60)
+  t.eq(launched.load(keeping: [thread]), [thread: "draft"])
+  for text in ["a", "ab"] {
+    launched.saveNewChats([p: .init(text: text)])
+    launched.flush()
+  }
+  let after = DraftStore(url: dir.appendingPathComponent("early.json"), delay: 60)
+  t.eq(after.load(keeping: nil), [thread: "draft"])
+  t.eq(after.loadNewChats(keeping: nil), [p: .init(text: "ab")])
+
+  // Texts and trays share one limit.
+  var crowd: [UUID: DraftStore.NewChat] = [:]
+  for i in 0..<(DraftStore.maxDrafts * 2) { crowd[UUID()] = i.isMultiple(of: 2) ? .init(text: "x") : .init(attachments: [shot]) }
+  t.eq(DraftStore.decodeNewChats(DraftStore.encode([:], newChats: crowd)).count, DraftStore.maxDrafts)
+
+  // Within the file's limit, a returned prompt stays before an unsent new chat.
+  let small = DraftStore(url: dir.appendingPathComponent("small.json"), delay: 60, maxFileBytes: 4096)
+  small.saveNewChats([p: .init(text: String(repeating: "n", count: 3000)), q: .init(text: "short")])
+  t.expect(small.takeReturns(["r"], thread: thread, into: [thread: String(repeating: "r", count: 3000)]))
+  let kept = DraftStore(url: dir.appendingPathComponent("small.json"), delay: 60, maxFileBytes: 4096)
+  t.eq(kept.load(keeping: nil)[thread]?.count, 3000)
+  t.eq(kept.loadNewChats(keeping: nil), [q: .init(text: "short")])
+
+  let memory = DraftStore(url: nil)
+  memory.saveNewChats(chats)
+  t.eq(memory.loadNewChats(keeping: nil), chats)
 }

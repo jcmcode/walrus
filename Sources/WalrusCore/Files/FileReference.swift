@@ -106,14 +106,15 @@ public enum FileReference {
     func add(_ s: String, explicit: Bool = false) {
       if (explicit || isCandidate(s)), seen.insert(s).inserted { out.append(s) }
     }
-    var inFence = false
+    var fence: MarkdownFence?
     for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
       let t = line.trimmingCharacters(in: .whitespaces)
-      if t.hasPrefix("```") || t.hasPrefix("~~~") {
-        inFence.toggle()
+      if let open = fence {
+        if open.isClosed(by: t) { fence = nil }
         continue
       }
-      if inFence { continue }
+      fence = MarkdownFence(opening: t)
+      if fence != nil { continue }
       var cur = line.startIndex
       while let a = line[cur...].firstIndex(of: "`") {
         let after = line.index(after: a)
@@ -195,7 +196,7 @@ public enum MarkdownSegments {
   public static func split(_ text: String) -> [Segment] {
     var out: [Segment] = []
     var buf: [String] = []
-    var inFence = false
+    var fence: MarkdownFence?
     func flush() {
       if !buf.isEmpty {
         out.append(.markdown(buf.joined(separator: "\n")))
@@ -204,7 +205,8 @@ public enum MarkdownSegments {
     }
     for line in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
       let t = line.trimmingCharacters(in: .whitespaces)
-      if t.hasPrefix("```") || t.hasPrefix("~~~") { inFence.toggle() }
+      let inFence = fence != nil
+      if let open = fence { if open.isClosed(by: t) { fence = nil } } else { fence = MarkdownFence(opening: t) }
       if !inFence, t.hasPrefix("!["), t.hasSuffix(")"), let mid = t.range(of: "]("),
         !t[mid.upperBound...].dropLast().contains(")")
       {

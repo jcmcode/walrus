@@ -463,21 +463,40 @@ final class AppModel {
   var newChatProject: UUID?
   /// Projects whose new chat is starting: shows progress and blocks double sends.
   var newChatStarting: Set<UUID> = []
+  /// Bumped when `newChatAttachments` was changed from outside the new chat on screen.
+  var newChatTrayRevision = 0
   /// The last failed new-chat send per project, shown in its composer until the next send.
   var newChatErrors: [UUID: String] = [:]
-  /// Memory only, and not observed: only the new-chat view reads it, on appear.
-  @ObservationIgnored var newChatDrafts: [UUID: String] = [:]
+  /// Saved with the drafts, by project. Not observed: only the new-chat view reads it, on appear.
+  @ObservationIgnored var newChatDrafts: [UUID: String] = [:] { didSet { saveNewChats() } }
   /// True while handing off `newChatAttachments`, so `didSet` doesn't discard the staged files.
   @ObservationIgnored private var takingNewChatAttachments = false
-  /// Memory only: staged copies are discarded when replaced, removed, or at quit.
+  /// Saved like `newChatDrafts`. Staged copies are discarded when replaced or removed.
   @ObservationIgnored var newChatAttachments: [UUID: [Attachment]] = [:] {
     didSet {
+      saveNewChats()
       guard !takingNewChatAttachments else { return }
       var seen = Set((Array(newChatAttachments.values) + draftAttachments.values).joined().map(\.path))
       let removed = oldValue.values.joined().filter { seen.insert($0.path).inserted }
       guard !removed.isEmpty else { return }
       Task.detached(priority: .utility) { for a in removed { AttachmentStaging.discard(a) } }
     }
+  }
+
+  /// A first message on its way to a thread that doesn't exist yet. Making a worktree takes a while,
+  /// and a quit or crash then must not lose it.
+  @ObservationIgnored var newChatSending: [UUID: DraftStore.NewChat] = [:] { didSet { saveNewChats() } }
+
+  private func saveNewChats() {
+    var chats = newChatSending
+    for (id, text) in newChatDrafts where !text.isEmpty {
+      let sending = chats[id]?.text ?? ""
+      chats[id, default: .init()].text = sending.isEmpty ? text : sending + "\n\n" + text
+    }
+    for (id, files) in newChatAttachments {
+      chats[id, default: .init()].attachments = AttachmentStaging.merge(chats[id]?.attachments ?? [], files)
+    }
+    draftStore.saveNewChats(chats)
   }
 
   /// Clears the attachments without discarding their staged files: the caller takes ownership.
@@ -614,6 +633,7 @@ final class AppModel {
   private(set) var fileIndexErrors: [String: String] = [:]
   /// So the palette and composer don't re-run a slow failing `git ls-files` on every open.
   @ObservationIgnored private var fileIndexFailedAt: [String: Date] = [:]
+  @ObservationIgnored private var fileIndexFreshUntil: [String: TimeInterval] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
 
   /// The changes are on screen: a tab of the editor in Code view, else the panel on the right.
@@ -690,13 +710,17 @@ final class AppModel {
     }
   }
 
-  func refreshFileIndex(for cwd: String) {
-    Task { _ = await loadFileIndex(for: cwd) }
+  /// For a file search about to start: files come and go while agents work. The old list stays up
+  /// meanwhile. A scan is reused for a few seconds, or longer where it is slow.
+  func freshenFileIndex(for cwd: String) async {
+    if fileIndex[cwd] != nil, let fresh = fileIndexFreshUntil[cwd], fresh > ProcessInfo.processInfo.systemUptime { return }
+    _ = await loadFileIndex(for: cwd, keepingOld: true)
   }
 
   /// Callers share one disk scan per checkout. A failed listing leaves `fileIndex[cwd]` nil;
-  /// retries are spaced 10 s apart unless `force` (the Refresh button).
-  func loadFileIndex(for cwd: String, force: Bool = false) async -> [String] {
+  /// retries are spaced 10 s apart unless `force` (the Refresh button). `keepingOld`: a list there
+  /// already outlives a failure, such as Git timing out.
+  func loadFileIndex(for cwd: String, force: Bool = false, keepingOld: Bool = false) async -> [String] {
     guard !RemoteAnchor.isAnchor(cwd) else { return [] }
     if !force, let failed = fileIndexFailedAt[cwd], Date().timeIntervalSince(failed) < 10 {
       return fileIndex[cwd] ?? []
@@ -706,15 +730,27 @@ final class AppModel {
       guard force else { return files }
       if let newer = indexingDirectories[cwd] { return await newer.value }
     }
+    let known = fileIndex[cwd]
     let pending = Task {
-      let listing = await Task.detached(priority: .utility) { FileIndex.listing(cwd: cwd) }.value
-      let files = listing.files.sorted()
+      // Sorted and compared there too: a big repository has tens of thousands of paths.
+      let (listing, files, changed, took) = await Task.detached(priority: .utility) {
+        let started = ProcessInfo.processInfo.systemUptime
+        let listing = FileIndex.listing(cwd: cwd)
+        let files = listing.files.sorted()
+        return (listing, files, files != known, ProcessInfo.processInfo.systemUptime - started)
+      }.value
+      fileIndexFreshUntil[cwd] = ProcessInfo.processInfo.systemUptime + max(5, took * 10)
+      if listing.error != nil, keepingOld, let old = fileIndex[cwd] {
+        fileIndexFailedAt[cwd] = Date()
+        indexingDirectories[cwd] = nil
+        return old
+      }
       if listing.error != nil {
         fileIndexFailedAt[cwd] = Date()
         if fileIndex[cwd] != nil { fileIndex[cwd] = nil }
       } else {
         fileIndexFailedAt[cwd] = nil
-        if fileIndex[cwd] != files { fileIndex[cwd] = files }
+        if changed { fileIndex[cwd] = files }
       }
       if fileIndexErrors[cwd] != listing.error { fileIndexErrors[cwd] = listing.error }
       indexingDirectories[cwd] = nil
@@ -776,6 +812,7 @@ final class AppModel {
     guard merged != draft else { return }
     existingSession(thread)?.cancelComposerFileCheck()
     drafts[thread] = merged
+    promptRecall.rewritten(thread, to: merged)
     draftRestores[thread, default: 0] += 1
     if focus {
       if let closed = closedChat, closed.id == thread {
@@ -824,6 +861,24 @@ final class AppModel {
         dropped.folders.map(\.lastPathComponent), to: deviceName(info))
     } else {
       insertIntoComposer(AttachmentStaging.folderMentions(dropped.folders, cwd: info.cwd), thread: thread)
+    }
+  }
+
+  /// Puts a sent message back in the message box. Its text waits for the copies of its files, so a
+  /// quick Return can't send it without them.
+  func reusePrompt(_ text: String, attachments: [Attachment], thread: UUID) {
+    guard !attachments.isEmpty else { return insertIntoComposer(text, thread: thread) }
+    Task {
+      let files = await Task.detached(priority: .userInitiated) {
+        attachments.compactMap { AttachmentStaging.reused($0) }
+      }.value
+      guard threadInfo(for: thread) != nil else {
+        await Task.detached(priority: .utility) { for a in files { AttachmentStaging.discard(a) } }.value
+        return
+      }
+      if files.count < attachments.count, !Snapshots.isIsolatedRun { NSSound.beep() }
+      attach(files, to: thread)
+      insertIntoComposer(text, thread: thread)
     }
   }
 
@@ -922,6 +977,9 @@ final class AppModel {
     // file without the drafts (maybe returned prompts) of threads the index is missing.
     drafts = draftStore.load(keeping: readable.map { Set($0.threads.map(\.id)) })
     draftAttachments = draftStore.loadAttachments(keeping: readable.map { Set($0.threads.map(\.id)) })
+    let newChats = draftStore.loadNewChats(keeping: readable.map { Set($0.projects.map(\.id)) })
+    newChatDrafts = newChats.mapValues(\.text).filter { !$0.value.isEmpty }
+    newChatAttachments = newChats.mapValues(\.attachments).filter { !$0.value.isEmpty }
     if !loaded.readable, FileManager.default.fileExists(atPath: store.stateURL.path) { draftStore.keepBadCopy() }
     let savedTabs = savedTabs ?? Self.loadEditorTabs()
     spaces = ProjectSpaces.restore(
@@ -1863,6 +1921,7 @@ final class AppModel {
   func previewFiles(_ files: [String], in cwd: String) {
     guard Snapshots.isIsolatedRun else { return }
     fileIndex[cwd] = files
+    fileIndexFreshUntil[cwd] = .infinity
   }
 
   /// For snapshots.
@@ -2110,6 +2169,8 @@ final class AppModel {
     if newThreadProject?.id == project.id { newThreadProject = nil }
     newChatDrafts[project.id] = nil
     newChatAttachments[project.id] = nil
+    newChatSending[project.id] = nil
+    promptRecall.forget(project.id)
     newChatErrors[project.id] = nil
     forgetCheckouts()
     // The project folder's own terminals go like those of its chats.
@@ -2265,6 +2326,7 @@ final class AppModel {
       activity[thread.id] = nil
       // Any write to `drafts`, even a no-op, invalidates each composer and queues a save.
       if drafts[thread.id] != nil { drafts[thread.id] = nil }
+      promptRecall.forget(thread.id)
       removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
       subagentCoordinator.noteThreadDeleted(thread.id)
       if sessionHost == nil { store.deleteTranscript(thread.id) }
@@ -2627,10 +2689,6 @@ final class AppModel {
     languageServers.stopAll(now: true)
     for session in sessions.values { session.cancelComposerFileCheck() }
     handoffDraft?.stopSummarizing()
-    // New-chat attachments don't survive a launch: clean up their staged copies before exiting.
-    let savedTrayPaths = Set(draftAttachments.values.flatMap { $0.map(\.path) })
-    let unsentNewChat = newChatAttachments.keys.flatMap { takeNewChatAttachments(for: $0) }
-    for a in unsentNewChat where !savedTrayPaths.contains(a.path) { AttachmentStaging.discard(a) }
     // Pages are ephemeral: don't save their panes into the layouts.
     browsers.closeAll()
     let tracked = statusRuns.compactMapValues(\.threadID)

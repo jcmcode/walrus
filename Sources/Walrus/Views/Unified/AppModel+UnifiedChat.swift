@@ -136,11 +136,15 @@ extension AppModel {
     defer {
       if preparing { preparingThreadWorkspaces -= 1 }
       newChatStarting.remove(projectID)
+      newChatSending[projectID] = nil
     }
 
     // Take ownership before any suspension point, so a concurrent navigation or project removal
     // can't double-send or delete staged files we're about to send.
-    newChatDrafts[projectID] = nil
+    newChatSending[projectID] = .init(text: text, attachments: attachments)
+    // The draft a recalled prompt had set aside waits for the project's next new chat.
+    let recall = promptRecall.sent(projectID, showing: text)
+    newChatDrafts[projectID] = recall?.draft
     let taken = takeNewChatAttachments(for: projectID)
     let ownedPaths = Set(attachments.map(\.path))
     discardUnreferenced(taken.filter { !ownedPaths.contains($0.path) })
@@ -159,9 +163,10 @@ extension AppModel {
     func fail(_ message: String) -> String {
       let stillExists = projects.contains { $0.id == projectID }
       let hasNewerDraft =
-        !(newChatDrafts[projectID] ?? "").isEmpty || !(newChatAttachments[projectID] ?? []).isEmpty
+        (newChatDrafts[projectID] ?? "") != (recall?.draft ?? "") || !(newChatAttachments[projectID] ?? []).isEmpty
       if stillExists && !hasNewerDraft {
         if !text.isEmpty { newChatDrafts[projectID] = text }
+        if let recall { promptRecall.unsent(projectID, recall.history, text: text) }
         if !attachments.isEmpty { newChatAttachments[projectID] = attachments }
       } else {
         discardUnreferenced(attachments)
@@ -262,6 +267,8 @@ extension AppModel {
     // If the agent was turned off meanwhile, the thread is still made with the message left in its
     // composer: sent now, a disabled session would drop it.
     let enabled = resolvedSpec(agent).enabled
+    // The thread keeps the message from here on.
+    newChatSending[projectID] = nil
     if enabled && attachments.isEmpty {
       thread = startThread(
         in: currentProject, agent: agent, cwd: checkout?.path, branch: checkout?.branch, isWorktree: checkout != nil,
