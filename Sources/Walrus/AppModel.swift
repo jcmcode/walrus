@@ -40,6 +40,8 @@ final class AppModel {
   /// Set while there is no working host: chats can't start until `reconnectSessionHost` gets one.
   private(set) var sessionHostError: String?
   private(set) var reconnectingHost = false
+  /// Being started by a reconnect. Quitting or updating meanwhile gives it up.
+  @ObservationIgnored private var pendingSessionHost: SessionHostClient?
   /// False when the host's program itself is missing: only a new launch can help.
   var offersHostReconnect: Bool { sessionHostError != nil && (sessionHost != nil || Snapshots.isIsolatedRun) }
   /// For snapshots: as with a lost host, or back to normal.
@@ -1721,6 +1723,15 @@ final class AppModel {
   func archiveThread(_ thread: ThreadInfo) {
     let subtree = ThreadInfo.subtree(rootedAt: thread.id, in: threads)
     guard let root = subtree.first else { return }
+    // The host keeps an open chat's record and runs its agent: with nobody to tell, the chat would
+    // come back a moment later.
+    if sessionHostError != nil, sessionHost != nil, subtree.contains(where: { sessions[$0.id] != nil }) {
+      if !Snapshots.isIsolatedRun {
+        NSAlert("Couldn’t archive “\(root.title)”", "The agent service isn’t connected. Reconnect it (⌘K › Reconnect Agent Service), then archive the chat.")
+          .run(on: mainWindow)
+      }
+      return
+    }
     for member in subtree.reversed() {
       browsers.retire(thread: member.id)
       sessions[member.id]?.shutdown()
@@ -2646,20 +2657,23 @@ final class AppModel {
       // A new host boots from the index.
       persist()
       await Task.detached { [store] in store.flush() }.value
+      guard !didHandOff, sessionHost === lost else { return }
       // `lost` stays in place, and with it the way to look for its host again, until the new
       // client works.
-      var next: SessionHostClient?
+      defer { pendingSessionHost = nil }
       do {
         guard let host = try makeSessionHost(recover: false, reattaching: state == .answering ? lost : nil) else { return }
-        next = host
+        pendingSessionHost = host
         try await host.startAndConfigure(config, projects: projects)
         guard !didHandOff, sessionHost === lost else { return host.discard() }
         if host.isLost { throw SubagentBridgeServer.BridgeError.closed }
         sessionHost = host
+        host.activate()
         adoptSessionHost(host)
         sessionHostReconnected(host)
       } catch {
-        next?.discard()
+        pendingSessionHost?.discard()
+        guard !didHandOff else { return }
         NSLog("walrus: could not reconnect the session host: %@", error.localizedDescription)
         sessionHostError = Self.hostStopped
         reportHostStopped()
@@ -2672,13 +2686,14 @@ final class AppModel {
     // ones it runs).
     syncSubagentBridge()
     for id in deletedThreadIDs { host.forget(id) }
-    host.index(threads.filter { $0.isStatusAgent != true && sessions[$0.id] == nil })
+    host.index(threads.filter { $0.isStatusAgent != true })
     if !host.reattached {
       for id in interruptedThreads {
         guard let thread = threadInfo(for: id), !thread.isHidden, !thread.isSubagent, !thread.archived else { continue }
-        postNotification(
-          .error, "Interrupted: \(thread.title)", "The agent service restarted while this chat was working. Send a message to continue.",
-          thread: thread)
+        let notice = "The agent service restarted while this chat was working. Send a message to continue."
+        // In the chat too: one being looked at gets no notification.
+        if let s = sessions[id], s.submissionNotice == nil { s.submissionNotice = notice }
+        notifyError(thread, notice)
       }
     }
     interruptedThreads = []
@@ -2772,6 +2787,7 @@ final class AppModel {
       if !sessionHost.closed, !sessionHost.isLost { try sessionHost.handOff() }
       for session in sessions.values { session.cancelComposerFileCheck() }
       didHandOff = true
+      pendingSessionHost?.discard()
     } else if quitBusyCount > 0 {
       throw NSError(domain: "Walrus", code: 1, userInfo: [
         NSLocalizedDescriptionKey: "The session host is unavailable. Let active Chat turns finish before updating."])
@@ -2824,18 +2840,24 @@ final class AppModel {
     for thread in threads {
       removeStatusThread(thread, trackedID: tracked[thread.projectID], cleanup: cleanup)
     }
+    // Text still in a box that hasn't reached its saved place. Before the host, which can take a
+    // while to stop.
+    for id in Array(rambleTyping.keys) { saveRambleDraft(id) }
+    for id in Array(rambleTitling.keys) { saveRambleTitle(id) }
+    island?.handOffDrafts()
+    persist()
+    store.flush()
+    draftStore.flush()
     if let sessionHost {
+      pendingSessionHost?.discard()
       if !didHandOff { quitSessionHost(sessionHost) }
+      didHandOff = true
     } else {
       subagentCoordinator.bridge.stop()
       subagentCoordinator.stopLookups()
       for s in sessions.values { s.terminateNow() }
     }
     subagentBridgeRunning = false
-    // Text still in a box that hasn't reached its saved place.
-    for id in Array(rambleTyping.keys) { saveRambleDraft(id) }
-    for id in Array(rambleTitling.keys) { saveRambleTitle(id) }
-    island?.handOffDrafts()
     persist()
     store.flush()
     draftStore.flush()

@@ -219,9 +219,11 @@ public final class SessionHostClient {
   /// Launch waits: the first frame needs to know whether the host is ours. The snapshot, which can
   /// be large, is decoded on the control queue and only applied here.
   private func attachAndClaim() throws {
-    attached(try channel.call("host/attach", params: attachParams, acknowledge: true,
-      timeout: Self.launchTimeout) { try $0.unpack(SessionDelivery.self) })
+    let batch = try channel.call("host/attach", params: attachParams, acknowledge: true,
+      timeout: Self.launchTimeout) { try $0.unpack(SessionDelivery.self) }
     _ = try channel.call("host/claim", params: claimParams, timeout: Self.launchTimeout)
+    // Not before the host is ours: nothing may be left on a client that is given up.
+    attached(batch)
   }
 
   public func start() throws {
@@ -230,19 +232,24 @@ public final class SessionHostClient {
       if let startingProcess, startingProcess.isRunning { startingProcess.terminate() }
       throw error
     }
+    watchHost()
     startServing()
   }
 
-  /// `start` and `configure` without holding the main thread, for a window in use. On an error the
-  /// caller `discard`s this client.
+  /// What `startAndConfigure` got, until `activate` applies it.
+  private var attachReply: SessionDelivery?
+
+  /// `start` and `configure` without holding the main thread, for a window in use. Changes nothing
+  /// in the window: the caller then either `activate`s this client or `discard`s it, and a host
+  /// still running repeats its reply to the next one.
   public func startAndConfigure(_ config: WalrusConfig, projects: [Project]) async throws {
-    attached(try await withCheckedThrowingContinuation { done in
+    attachReply = try await withCheckedThrowingContinuation { done in
       channel.submitDelivery("host/attach", params: attachParams, timeout: Self.launchTimeout) { done.resume(with: $0) }
-    })
+    }
     _ = try await withCheckedThrowingContinuation { (done: CheckedContinuation<JSON, Error>) in
       channel.submit("host/claim", params: claimParams, timeout: Self.launchTimeout, decode: { $0 }) { done.resume(with: $0) }
     }
-    startServing()
+    watchHost()
     try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
       configureAsync(config, projects: projects) { error in
         if let error { done.resume(throwing: error) } else { done.resume() }
@@ -251,9 +258,16 @@ public final class SessionHostClient {
     if isLost || hostExited { throw SubagentBridgeServer.BridgeError.closed }
   }
 
+  /// The window has taken this client on: bring its chats up to date, and start listening.
+  public func activate() {
+    guard let batch = attachReply, !closed else { return }
+    attachReply = nil
+    attached(batch)
+    startServing()
+  }
+
   /// The host is this window's.
   private func startServing() {
-    watchHost()
     // Kept on disk while this window owns the host: after a crash or force quit the next launch
     // reattaches through it. It holds the control socket's key, in a 0700 directory, and goes
     // away on an explicit stop or a retired host. A stale sequence only repeats the last notices.

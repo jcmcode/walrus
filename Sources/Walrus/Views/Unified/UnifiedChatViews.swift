@@ -423,6 +423,9 @@ struct NewChatView: View {
             .disabled(working)
             .padding(.horizontal, 14)
         }
+        if let stopped = model.sessionHostError {
+          AgentUnavailableBanner(message: stopped).padding(.horizontal, -26)  // as wide as the box
+        }
         if noAgentAvailable {
           HStack(spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -963,7 +966,8 @@ struct NewChatView: View {
         newWorktree: worktree, startBranch: chosenStart, target: place, includingEdits: edits, rememberLaunch: remember)
       sending = false
       if let failure {
-        model.newChatErrors[target.id] = failure
+        // While the agent service is stopped its banner says so, and goes once it is back.
+        if model.sessionHostError == nil { model.newChatErrors[target.id] = failure }
         focused = !covered  // the editor gave up the keyboard while it was disabled
       }
     }

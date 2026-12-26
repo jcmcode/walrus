@@ -52,11 +52,15 @@ func sessionHostRecoveryTests(_ t: T) throws {
       try client.configure(config, projects: [project])
       return client
     }
-    /// As a window in use does it. Nil: started and configured.
-    @MainActor func startError(_ client: SessionHostClient, timeout: TimeInterval = 30) -> Error? {
+    /// As a window in use does it. Nil: started, configured and (unless told not to) taken on.
+    @MainActor func startError(_ client: SessionHostClient, activate: Bool = true, timeout: TimeInterval = 30) -> Error? {
       var result: Result<Void, Error>?
       Task { @MainActor in
-        do { result = .success(try await client.startAndConfigure(config, projects: [project])) }
+        do {
+          try await client.startAndConfigure(config, projects: [project])
+          if activate { client.activate() }
+          result = .success(())
+        }
         catch { result = .failure(error) }
       }
       t.expect(rig.wait(timeout) { result != nil }, "the start ended")
@@ -146,6 +150,13 @@ func sessionHostRecoveryTests(_ t: T) throws {
     t.expect(rig.wait { failure != nil }, "a try given up ends")
     t.expect(second.isHostRunning)
     kill(secondHost ?? 0, SIGCONT)
+    t.eq(find(second, timeout: 10), .answering)
+    // One that got all the way but wasn't taken on has changed nothing in the window either.
+    let unwanted = try made(reattaching: second)
+    t.expect(startError(unwanted, activate: false) == nil)
+    t.eq(mirror.status, .error)
+    t.eq(mirror.lastError, "Stopped")
+    unwanted.discard()
     t.eq(find(second, timeout: 10), .answering)
     let third = try made(reattaching: second)
     t.expect(startError(third) == nil)
