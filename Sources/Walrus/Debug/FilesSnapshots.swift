@@ -71,7 +71,7 @@ enum FilesSnapshots {
     model.session(for: main, cachedItems: []).status = .needsInput
     model.showFiles()
     // Listed before drawing: on a busy machine git takes longer than the shot waits.
-    model.refreshFileIndex(for: main.cwd)
+    Task { await model.freshenFileIndex(for: main.cwd) }
     precondition(Snapshots.wait(upTo: 15, step: 0.05) { model.fileIndex[main.cwd] != nil })
     let shots = Snapshots.Renderer(dir: renderer.dir, model: model)
     let size = CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 480)
