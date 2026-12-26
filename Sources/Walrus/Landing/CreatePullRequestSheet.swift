@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WalrusCore
 
@@ -5,6 +6,8 @@ struct CreatePullRequestRequest: Identifiable {
   let id = UUID()
   var cwd: String
   var threadTitle: String
+  /// Thread whose agent may draft the title and description; nil uses the default agent.
+  var threadID: UUID? = nil
   /// Sample prefills for design snapshots, which must not run git.
   var preview: PullRequestDefaults?
 }
@@ -24,7 +27,11 @@ extension ChromeGitMonitor {
     }.value
     busy = nil
     guard self.cwd == cwd else { return result }
-    if case .created = result { show(draft ? "Draft pull request created" : "Pull request created", isError: false) }
+    if case .created(let url) = result {
+      let label = draft ? "Draft pull request" : "Pull request"
+      let text = PullRequestDefaults.number(from: url).map { "\(label) #\($0) created" } ?? "\(label) created"
+      show(text, isError: false, detail: url.isEmpty ? nil : url)
+    }
     // Nothing ran. Otherwise even a failed create may have pushed: refresh.
     if case .changed = result { return result }
     await refresh(cwd, force: true)
@@ -84,6 +91,10 @@ private struct BranchLandingMenuItem: View {
 /// The footer names where Create will push and what the pull request joins, or why it can't. Create
 /// validates, pushes the branch if the remote lacks its latest commits, then runs `gh pr create`.
 struct CreatePullRequestSheet: View {
+  private static let draftStore = PullRequestDraftStore(
+    url: Snapshots.isIsolatedRun ? nil : Paths.supportDir.appendingPathComponent("pr-drafts.json"))
+
+  @Environment(AppModel.self) private var appModel
   @Environment(\.dismiss) private var dismiss
   let git: ChromeGitMonitor
   let request: CreatePullRequestRequest
@@ -96,13 +107,83 @@ struct CreatePullRequestSheet: View {
   @State private var working = false
   /// `gh` is asked where the pull request goes. Create waits, so that shows before the press.
   @State private var resolving = false
+  @State private var loadedDraft = false
+  @State private var hadSavedDraft = false
+  @State private var initialDraft = PullRequestDraft()
+  /// Set after successful creation when GitHub returned a URL, so the user can open or copy it.
+  @State private var createdURL: String?
+  @State private var copiedURL = false
+
+  /// AI drafting (reuses `CommitMessageAI` and the same thread's agent).
+  @State private var generator: AgentSpec?
+  @State private var drafting = false
+  @State private var draftError: String?
+  /// Arrived after the user edited title or description: offered inline, never overwriting.
+  @State private var arrivedTitle: String?
+  @State private var arrivedBody: String?
 
   private var canCreate: Bool {
     !working && !resolving && defaults?.refusal(base: base) == nil && defaults != nil
       && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
+  private var currentDraft: PullRequestDraft {
+    PullRequestDraft(title: title, body: prBody, base: base, draft: draft)
+  }
+
+  private func resolveGenerator() -> AgentSpec? {
+    let agent = request.threadID.flatMap { appModel.threadInfo(for: $0)?.agent } ?? appModel.config.defaultAgent
+    return CommitMessageAI.generator(for: agent, available: appModel.availableAgents)
+  }
+
   var body: some View {
+    if let createdURL {
+      createdView(createdURL)
+    } else {
+      formView
+    }
+  }
+
+  private func createdView(_ url: String) -> some View {
+    let number = PullRequestDefaults.number(from: url)
+    let heading = draft
+      ? (number.map { "Draft pull request #\($0) created" } ?? "Draft pull request created")
+      : (number.map { "Pull request #\($0) created" } ?? "Pull request created")
+    return VStack(alignment: .leading, spacing: 14) {
+      HStack(spacing: 8) {
+        Image(systemName: "checkmark.circle.fill")
+          .font(.system(size: 16))
+          .foregroundStyle(Theme.green)
+        Text(heading).font(.headline)
+      }
+      Text(url)
+        .font(Theme.mono(11.5))
+        .foregroundStyle(Theme.textDim)
+        .textSelection(.enabled)
+        .lineLimit(2)
+        .truncationMode(.middle)
+      HStack(spacing: 8) {
+        Button {
+          if let u = URL(string: url) { NSWorkspace.shared.open(u) }
+        } label: {
+          Label("Open in Browser", systemImage: "arrow.up.right.square")
+        }
+        Button {
+          NSPasteboard.copyText(url)
+          copiedURL = true
+        } label: {
+          Label(copiedURL ? "Copied" : "Copy Link", systemImage: copiedURL ? "checkmark" : "doc.on.doc")
+        }
+        Spacer()
+        Button("Done") { dismiss() }
+          .keyboardShortcut(.defaultAction)
+      }
+    }
+    .padding(20)
+    .frame(width: 480)
+  }
+
+  private var formView: some View {
     Form {
       Section {
         HStack(spacing: 6) {
@@ -129,11 +210,18 @@ struct CreatePullRequestSheet: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
       }
-      Section("Description") {
+      Section {
         TextEditor(text: $prBody)
           .font(.system(size: 12.5))
           .frame(minHeight: 120, maxHeight: 240)
           .scrollContentBackground(.hidden)
+        draftNote
+      } header: {
+        HStack {
+          Text("Description")
+          Spacer()
+          if let generator { draftButton(generator) }
+        }
       }
       if let error {
         Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled)
@@ -156,7 +244,125 @@ struct CreatePullRequestSheet: View {
         }
       }
     }
+    .onAppear { generator = resolveGenerator() }
+    .onChange(of: appModel.availableAgents.map(\.id)) { generator = resolveGenerator() }
+    .onChange(of: appModel.config.defaultAgent) { generator = resolveGenerator() }
+    .onChange(of: currentDraft) { _, now in
+      guard loadedDraft, request.preview == nil, let branch = defaults?.branch, !branch.isEmpty else { return }
+      if now != initialDraft || hadSavedDraft {
+        Self.draftStore.set(now, cwd: request.cwd, branch: branch)
+      }
+    }
     .task { await load() }
+  }
+
+  private func draftButton(_ generator: AgentSpec) -> some View {
+    let targetBase = base.trimmingCharacters(in: .whitespaces)
+    let hasBase = !(targetBase.isEmpty ? (defaults?.repository?.defaultBranch ?? defaults?.base ?? "") : targetBase).isEmpty
+    return Button {
+      self.generator = resolveGenerator()
+      if let now = self.generator, now.id == generator.id { generateDraft(agent: now.id) }
+    } label: {
+      HStack(spacing: 4) {
+        if drafting {
+          ProgressView().controlSize(.mini)
+          Text("Drafting…")
+        } else {
+          Image(systemName: "sparkles").font(.system(size: 10.5))
+          Text("Draft with \(generator.name)")
+        }
+      }
+      .font(Theme.ui(11, .medium))
+      .foregroundStyle(Theme.accent)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .disabled(drafting || working || defaults == nil || !hasBase || request.preview != nil || Snapshots.isIsolatedRun)
+    .help(
+      drafting
+        ? "Drafting a title and description…"
+        : "Draft title and description with \(generator.name) from this branch's commits and diff (runs its CLI once)")
+  }
+
+  @ViewBuilder private var draftNote: some View {
+    if let draftError {
+      HStack(alignment: .firstTextBaseline, spacing: 5) {
+        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 9.5))
+        Text("Couldn't draft: \(draftError)")
+          .font(Theme.ui(10.5))
+          .lineLimit(2)
+          .help(draftError)
+        Spacer(minLength: 4)
+        Button { self.draftError = nil } label: {
+          Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold))
+        }
+        .buttonStyle(.plain)
+        .help("Dismiss")
+      }
+      .foregroundStyle(Theme.amber)
+    } else if arrivedTitle != nil || arrivedBody != nil {
+      HStack(spacing: 5) {
+        Image(systemName: "sparkles").font(.system(size: 9.5)).foregroundStyle(Theme.accent)
+        Text("A draft arrived while you were typing.")
+          .font(Theme.ui(10.5))
+          .foregroundStyle(Theme.textMuted)
+          .lineLimit(1)
+        Spacer(minLength: 4)
+        Button("Use It") {
+          if let t = arrivedTitle { title = t }
+          if let b = arrivedBody { prBody = b }
+          arrivedTitle = nil
+          arrivedBody = nil
+        }
+        .font(Theme.ui(10.5, .medium))
+        .foregroundStyle(Theme.accent)
+        .buttonStyle(.plain)
+        Button {
+          arrivedTitle = nil
+          arrivedBody = nil
+        } label: {
+          Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.textMuted)
+        }
+        .buttonStyle(.plain)
+        .help("Dismiss")
+      }
+    }
+  }
+
+  private func generateDraft(agent: String) {
+    guard !drafting, !working, request.preview == nil, !Snapshots.isIsolatedRun,
+      CommitMessageAI.supportedAgents.contains(agent)
+    else { return }
+    let cwd = request.cwd
+    let typedBase = base.trimmingCharacters(in: .whitespaces)
+    let targetBase = typedBase.isEmpty ? (defaults?.repository?.defaultBranch ?? defaults?.base ?? "") : typedBase
+    guard !targetBase.isEmpty else { return }
+    let beforeTitle = title
+    let beforeBody = prBody
+    drafting = true
+    draftError = nil
+    arrivedTitle = nil
+    arrivedBody = nil
+    Task {
+      let res = await Task.detached(priority: .userInitiated) { () -> Result<(title: String, body: String), GitError> in
+        let diff = Git.diffForPullRequest(cwd, base: targetBase)
+        guard !diff.isEmpty else { return .failure(GitError("No committed changes against '\(targetBase)' to describe.")) }
+        return CommitMessageAI.generatePullRequestDraft(agent: agent, cwd: cwd, diff: diff)
+      }.value
+      drafting = false
+      switch res {
+      case .success(let drafted):
+        // The CLI takes seconds. Anything typed meanwhile stays until the user chooses "Use It".
+        if !drafted.title.isEmpty {
+          if title == beforeTitle { title = drafted.title } else { arrivedTitle = drafted.title }
+        }
+        if !drafted.body.isEmpty {
+          if prBody == beforeBody { prBody = drafted.body } else { arrivedBody = drafted.body }
+        }
+      case .failure(let e):
+        draftError = e.message
+      }
+    }
   }
 
   private func load() async {
@@ -171,10 +377,22 @@ struct CreatePullRequestSheet: View {
         Git.pullRequestDefaults(cwd, threadTitle: threadTitle)
       }.value
     }
-    // Keep anything typed while git was running.
-    if title.isEmpty { title = d.title }
-    if base.isEmpty { base = d.base }
+    let saved = request.preview == nil ? d.branch.flatMap { Self.draftStore.draft(cwd: cwd, branch: $0) } : nil
+    initialDraft = PullRequestDraft(title: d.title, body: d.body, base: d.base, draft: false)
+    if let saved {
+      hadSavedDraft = true
+      if title.isEmpty { title = saved.title }
+      if prBody.isEmpty { prBody = saved.body }
+      if base.isEmpty { base = saved.base.isEmpty ? d.base : saved.base }
+      draft = saved.draft
+    } else {
+      // Keep anything typed while git was running.
+      if title.isEmpty { title = d.title }
+      if prBody.isEmpty { prBody = d.body }
+      if base.isEmpty { base = d.base }
+    }
     defaults = d
+    loadedDraft = true
     guard request.preview == nil, d.pushRefusal == nil else { return }
     resolving = true
     let resolved = await Task.detached(priority: .userInitiated) { GitHub.resolveRepository(d, cwd: cwd) }.value
@@ -182,7 +400,10 @@ struct CreatePullRequestSheet: View {
     // Create may have replaced what is shown while `gh` answered.
     guard defaults == d else { return }
     // The local guess can be wrong (a default branch named `trunk`): unedited, GitHub's wins.
-    if let actual = resolved.repository?.defaultBranch, base == d.base { base = actual }
+    if let actual = resolved.repository?.defaultBranch, base == d.base, saved?.base.isEmpty != false {
+      base = actual
+      initialDraft.base = actual
+    }
     defaults = resolved
   }
 
@@ -198,7 +419,15 @@ struct CreatePullRequestSheet: View {
         cwd: request.cwd, confirmed: confirmed, title: t, body: text, base: b, draft: asDraft)
       working = false
       switch result {
-      case .created: dismiss()
+      case .created(let url):
+        if request.preview == nil, let branch = confirmed.branch {
+          Self.draftStore.set(nil, cwd: request.cwd, branch: branch)
+        }
+        if url.isEmpty {
+          dismiss()
+        } else {
+          createdURL = url
+        }
       case .changed(let now):
         // The footer and button describe the new state; Create has to be pressed again.
         defaults = now

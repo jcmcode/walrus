@@ -1512,6 +1512,39 @@ extension Git {
     }
     return text
   }
+  /// Commit list and diff between `base` and HEAD, capped at `maxBytes`, for drafting a PR.
+  public static func diffForPullRequest(_ cwd: String, base: String, maxBytes: Int = 60_000) -> String {
+    guard maxBytes > 0, let root = topLevel(cwd) else { return "" }
+    let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.hasPrefix("-") else { return "" }
+    let remoteBase = "refs/remotes/origin/\(trimmed)"
+    let localBase = "refs/heads/\(trimmed)"
+    let from: String
+    if g(root, ["rev-parse", "--verify", "--quiet", remoteBase]).ok {
+      from = remoteBase
+    } else if g(root, ["rev-parse", "--verify", "--quiet", localBase]).ok {
+      from = localBase
+    } else if let resolved = resolveCommit(root, ref: trimmed) {
+      from = resolved
+    } else {
+      return ""
+    }
+    let logResult = Shell.runBounded(
+      ["git", "-c", "core.quotepath=off", "-C", root, "log", "--no-show-signature", "--oneline", "\(from)..HEAD"],
+      timeout: 15, maxStdoutBytes: min(4_000, maxBytes))
+    let log = logResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    let remaining = max(0, maxBytes - log.utf8.count)
+    let diffResult = Shell.runBounded(
+      ["git", "-c", "core.quotepath=off", "-C", root, "diff", "--no-color", "--no-ext-diff", "-M", "\(from)...HEAD"],
+      timeout: 30, maxStdoutBytes: remaining)
+    var out = ""
+    if !log.isEmpty { out += "Commits:\n\(log)\n\n" }
+    out += diffResult.stdout
+    if diffResult.truncated || out.utf8.count > maxBytes {
+      out = CommitMessageAI.utf8Prefix(out, bytes: maxBytes) + "\n[diff truncated]\n"
+    }
+    return out.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
 }
 
 // MARK: - Commit message generation
@@ -1519,6 +1552,8 @@ extension Git {
 public enum CommitMessageAI {
   public static let prompt =
     "Write a concise conventional commit message (subject ≤ 72 chars, optional body) for this diff. Output only the message."
+  public static let prPrompt =
+    "Write a concise pull request title on the first line (≤ 72 chars, no markdown heading), then a blank line, then a short markdown description covering what changed and why. Output only the title and description."
 
   /// Stands in for "instruction + diff" in an argv, for CLIs that ignore stdin (Grok).
   public static let combinedPromptArg = "{prompt+diff}"
@@ -1574,9 +1609,30 @@ public enum CommitMessageAI {
     return String(s[..<end])
   }
 
+  /// Splits a drafted pull request response into title (first non-empty line) and markdown body.
+  package static func parsePullRequestDraft(_ raw: String) -> (title: String, body: String) {
+    let cleaned = clean(raw)
+    var lines = cleaned.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+    while let first = lines.first, first.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeFirst() }
+    guard !lines.isEmpty else { return ("", "") }
+    var title = lines.removeFirst().trimmingCharacters(in: .whitespaces)
+    if title.hasPrefix("#") {
+      let stripped = title.drop { $0 == "#" }.trimmingCharacters(in: .whitespaces)
+      if !stripped.isEmpty { title = stripped }
+    } else if title.lowercased().hasPrefix("title:") {
+      let stripped = String(title.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+      if !stripped.isEmpty { title = stripped }
+    }
+    while let first = lines.first, first.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeFirst() }
+    let body = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    return (title, body)
+  }
+
   /// For one command line; see `commands`.
-  package static func invocation(_ cmd: [String], diff: String) -> (args: [String], input: String) {
-    let args = Array(cmd.dropFirst())
+  package static func invocation(_ cmd: [String], diff: String, prompt: String = CommitMessageAI.prompt)
+    -> (args: [String], input: String)
+  {
+    let args = Array(cmd.dropFirst()).map { $0 == CommitMessageAI.prompt ? prompt : $0 }
     if let i = args.firstIndex(of: combinedPromptArg) {
       var inline = args
       inline[i] = prompt + "\n\n" + utf8Prefix(diff, bytes: inlineDiffLimit)
@@ -1586,12 +1642,14 @@ public enum CommitMessageAI {
     return (args, prompt + "\n\n" + diff)
   }
 
-  public static func generate(agent: String, cwd: String, diff: String) -> Result<String, GitError> {
+  public static func generate(
+    agent: String, cwd: String, diff: String, prompt: String = CommitMessageAI.prompt
+  ) -> Result<String, GitError> {
     guard !diff.isEmpty else { return .failure(GitError("No changes to describe.")) }
     var lastErr = "agent CLI not found"
     for cmd in commands(agent: agent) {
       guard let exe = Shell.which(cmd[0]) else { lastErr = "'\(cmd[0])' not found in PATH"; continue }
-      let (args, input) = invocation(cmd, diff: diff)
+      let (args, input) = invocation(cmd, diff: diff, prompt: prompt)
       var dir = cwd
       if scratchDirCommands.contains(cmd[0]) {
         try? FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
@@ -1604,5 +1662,17 @@ public enum CommitMessageAI {
       if lastErr.isEmpty { lastErr = "no output (exit \(r.status))" }
     }
     return .failure(GitError(lastErr))
+  }
+
+  public static func generatePullRequestDraft(agent: String, cwd: String, diff: String)
+    -> Result<(title: String, body: String), GitError>
+  {
+    generate(agent: agent, cwd: cwd, diff: diff, prompt: prPrompt).flatMap { raw in
+      let parsed = parsePullRequestDraft(raw)
+      guard !parsed.title.isEmpty || !parsed.body.isEmpty else {
+        return .failure(GitError("Agent returned an empty draft."))
+      }
+      return .success(parsed)
+    }
   }
 }

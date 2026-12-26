@@ -18,6 +18,7 @@ struct PRChecksPopover: View {
 
   @State private var checks: [PRCheck]?
   @State private var error: String?
+  @State private var loading = false
   @State private var sending = false
   /// Cancelled when the popover closes, so a dismissed request can't switch threads later.
   @State private var sendTask: Task<Void, Never>?
@@ -35,6 +36,11 @@ struct PRChecksPopover: View {
         if let checks, !checks.isEmpty {
           Text(summary(checks)).font(Theme.ui(11)).foregroundStyle(Theme.textDim)
         }
+        ChromeIconButton(symbol: "arrow.clockwise", help: "Refresh checks", size: 22, iconSize: 10.5, busy: loading) {
+          Task { await load(force: true) }
+        }
+        .disabled(loading || sending || preview != nil)
+        .accessibilityLabel(loading ? "Refreshing checks" : "Refresh checks")
       }
       .padding(.horizontal, 12).padding(.vertical, 9)
       Divider()
@@ -68,9 +74,15 @@ struct PRChecksPopover: View {
         .frame(height: min(CGFloat(checks.count) * Self.rowHeight + 8, 300))
       }
     } else if let error {
-      Text(error).font(Theme.ui(12)).foregroundStyle(Theme.red)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text(error).font(Theme.ui(12)).foregroundStyle(Theme.red)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        Button("Try Again") { Task { await load(force: true) } }
+          .controlSize(.small)
+          .disabled(loading || sending)
+      }
+      .padding(12).frame(maxWidth: .infinity, alignment: .leading)
     } else {
       HStack(spacing: 8) {
         ProgressView().controlSize(.small)
@@ -134,16 +146,24 @@ struct PRChecksPopover: View {
     }.joined(separator: " · ")
   }
 
-  private func load() async {
-    guard checks == nil else { return }
+  private func load(force: Bool = false) async {
+    guard !loading else { return }
+    if !force, checks != nil { return }
     if let preview {
       checks = preview
       return
     }
     guard Snapshots.requested == nil else { return }
+    if force {
+      checks = nil
+      error = nil
+    }
+    loading = true
+    defer { loading = false }
     let repo = repo
     let number = number
     let result = await Task.detached(priority: .userInitiated) { GitHub.checks(repo: repo, number: number) }.value
+    guard !Task.isCancelled else { return }
     switch result {
     case .success(let list): checks = list
     case .failure(let e): error = e.message

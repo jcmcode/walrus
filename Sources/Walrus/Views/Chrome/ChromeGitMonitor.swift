@@ -233,8 +233,8 @@ final class ChromeGitMonitor {
   }
 
   /// Displays an external status message in the status bar.
-  func show(_ text: String, isError: Bool) {
-    message = Message(text: text, isError: isError)
+  func show(_ text: String, isError: Bool, detail: String? = nil) {
+    message = Message(text: text, isError: isError, detail: detail)
     Task { await expireMessage() }
   }
 
