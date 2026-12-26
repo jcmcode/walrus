@@ -53,6 +53,8 @@ final class SessionHost: SubagentHost {
   private var observed: Set<UUID> = []
   /// A missing entry means the next delivery includes the whole transcript.
   private var rowEdits: [UUID: RowEdits] = [:]
+  /// Sessions with row edits not yet handed to the store.
+  private var unsaved: Set<UUID> = []
   /// Subagent rows as the attached window was last sent them.
   private var delivered: [UUID: SentSubagents] = [:]
   private var notices: [SessionNotice] = [] {
@@ -174,6 +176,9 @@ final class SessionHost: SubagentHost {
     worktreeRemovedNotices.append(notice)
   }
   func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
+  func savedTranscript(_ id: UUID) async -> [ChatItem] {
+    await Task.detached { [store] in store.loadTranscript(id) }.value
+  }
   func childThreads(of parentID: UUID) -> [ThreadInfo] {
     threads.values.filter { $0.parentThreadID == parentID }.sorted { $0.created < $1.created }
   }
@@ -236,8 +241,9 @@ final class SessionHost: SubagentHost {
       if let edits { rowEdits[thread.id]?.formUnion(edits) }
       else { rowEdits[thread.id] = nil }
       dirty.insert(thread.id)
+      unsaved.insert(thread.id)
     }
-    s.persistTranscript(in: store)
+    s.persistTranscript(in: store) { [weak self] in self?.unsaved.remove(thread.id) }
     s.onNeedsInput = { [weak self, weak s] info in
       if info.isHidden { s?.answerPlannerPermission() }
       else { self?.notices.append(.permission(info)) }
@@ -253,6 +259,7 @@ final class SessionHost: SubagentHost {
       self?.notices.append(.error(info, error))
     }
     s.onCancel = { [weak self] in self?.coordinator.noteSessionCancelled(thread.id) }
+    s.onSettled = { [weak self] in self?.coordinator.noteSettled(thread.id) }
     s.returnsUnsentPrompts = takesPrompts
     s.onPromptsReturned = { [weak self, weak s] info, prompts in
       guard let self else { return }
@@ -346,6 +353,49 @@ final class SessionHost: SubagentHost {
     return true
   }
 
+  /// Before a window attaches: let go of chats that are only being remembered, so every transcript
+  /// opened since launch isn't packed and sent again. They are on disk, and `sessionForAction` and
+  /// the window both reload them from there. Anything the window might not have, or only this host
+  /// holds, keeps its session.
+  private func releaseQuietSessions(after ack: Int) {
+    var told = Set(notices.map(\.threadID)).union(returned.map(\.thread.id))
+      .union(setupNotices.map(\.thread.id)).union(worktreeRemovedNotices.map(\.thread.id))
+    if let last = pending, ack < last.sequence {
+      told.formUnion(last.changes.map(\.state.thread.id))
+      told.formUnion(last.notices.map(\.threadID))
+    }
+    func quiet(_ s: ThreadSession) -> Bool {
+      let id = s.thread.id
+      return !s.isConnected && s.agentPID == nil && s.status == .idle && s.permission == nil && s.lastError == nil
+        && s.retryItemID == nil && !s.isOffline && s.thread.remoteTurn != true && s.canRestartForUpdate
+        && !dirty.contains(id) && !told.contains(id) && !unsaved.contains(id)
+    }
+    // A chat and its subagents go together: a parent still running can ask about any of them.
+    func root(_ id: UUID) -> UUID {
+      var id = id, seen: Set<UUID> = [id]
+      while let parent = threads[id]?.parentThreadID, seen.insert(parent).inserted { id = parent }
+      return id
+    }
+    let trees = Dictionary(grouping: sessions.values) { root($0.thread.id) }
+    let candidates = trees.values.filter { $0.allSatisfy(quiet) }.flatMap { $0 }
+    guard !candidates.isEmpty, !coordinator.hasActiveCalls else { return }
+    store.flush()
+    // The window reads the index, not this session, for a chat it isn't sent.
+    guard let saved = store.loadIfReadable()?.threads else { return }
+    let index = Dictionary(saved.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    let known = Set(candidates.filter { s in
+      index[s.thread.id].map { Store.savedForm(s.thread) == $0 } == true && store.transcriptSaved(s.thread.id) != false
+    }.map(\.thread.id))
+    for tree in trees.values where tree.allSatisfy({ known.contains($0.thread.id) }) {
+      for id in tree.map(\.thread.id) {
+        sessions[id] = nil
+        rowEdits[id] = nil
+        delivered[id] = nil
+        observed.remove(id)
+      }
+    }
+  }
+
   /// Only replayable changes belong here. A send adds its own result to the reply, even when it
   /// repeats an unacknowledged delivery.
   private func delivery(after ack: Int, restoring: Bool) -> SessionDelivery {
@@ -418,6 +468,7 @@ final class SessionHost: SubagentHost {
       // Prompts handed back with no window attached, or to one that died before saving them, wait
       // for this one.
       if !takesPrompts, !returned.isEmpty { putBackReturns() }
+      releaseQuietSessions(after: ack)
       // A new GUI can fail to decode a newer host: keep the handoff live until it has applied the
       // snapshot and claimed ownership.
       return try .packet(delivery(after: ack, restoring: true))
@@ -599,6 +650,7 @@ final class SessionHost: SubagentHost {
       delivered[id] = nil
       observed.remove(id)
       dirty.remove(id)
+      unsaved.remove(id)
       notices.removeAll { $0.threadID == id }
       setupNotices.removeAll { $0.thread.id == id }
       worktreeRemovedNotices.removeAll { $0.thread.id == id }

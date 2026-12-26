@@ -180,7 +180,7 @@ enum NavigationPalette {
           search: "vscode cursor zed xcode directory") { model.openFolderInExternalEditor(thread.cwd) }
     }
     if let session = model.existingSession(thread.id), session.isBusy {
-      add("stop", "Stop", in: category, subtitle: thread.title, symbol: "stop.circle", tint: Theme.red, shortcut: "⌘.",
+      add("stop", session.canForceStop ? "Force Stop" : "Stop", in: category, subtitle: thread.title, symbol: "stop.circle", tint: Theme.red, shortcut: "⌘.",
           search: "cancel interrupt") { session.cancel() }
     }
     guard visible else { return out }

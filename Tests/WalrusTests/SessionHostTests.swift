@@ -158,7 +158,8 @@ func sessionHostTests(_ t: T) throws {
     // A first connect doesn't resend a transcript the mirror already shows. A mirror whose
     // rows differ from the file anywhere, even in an earlier row, gets the file's rows.
     @MainActor func connectCached(_ shown: [ChatItem], saved: [ChatItem]) -> [String] {
-      let info = ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path)
+      var info = ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path)
+      info.acpSessionID = "saved-parent"
       store.saveTranscript(info.id, saved)
       store.flush()
       let mirror = fresh.session(info, spec: parentSpec, cached: shown)

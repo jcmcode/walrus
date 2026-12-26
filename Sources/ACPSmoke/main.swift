@@ -226,6 +226,7 @@ final class SmokeSubagentHost: SubagentHost {
       self?.coordinator.noteTurnError(info.id, message: msg)
     }
     s.onNeedsInput = { [weak self] info in self?.coordinator.noteNeedsInput(info.id) }
+    s.onSettled = { [weak self] in self?.coordinator.noteSettled(thread.id) }
     sessions[thread.id] = s
     return s
   }

@@ -225,7 +225,9 @@ extension TranscriptReducer {
       }
     }
 
-    if !sa.isAsync, sa.status == .running, let s = u["status"]?.string, s == "completed" || s == "failed" {
+    // A background launch completes at once, with the subagent still running. One that failed (or was
+    // denied) started nothing, and no report will ever end it.
+    if sa.status == .running, let s = u["status"]?.string, (s == "completed" && !sa.isAsync) || s == "failed" {
       sa.status = s == "completed" ? .done : .failed
       sa.endedAt = now
       if sa.result == nil, let out = t.rawOutput, !out.isEmpty { sa.result = out }

@@ -21,6 +21,9 @@ public protocol SubagentHost: AnyObject {
   ) -> ThreadInfo
   func sessionForSubagent(_ thread: ThreadInfo) -> ThreadSession
   func existingSession(_ id: UUID) -> ThreadSession?
+  /// The cached rows of a thread with no session in this process, such as a subagent that finished
+  /// before a relaunch. Read off the main actor.
+  func savedTranscript(_ id: UUID) async -> [ChatItem]
   /// With the checkout it copies from.
   func worktreeSetup(forProject id: UUID) -> (setup: WorktreeSetup, source: String)?
   func reportWorktreeSetup(_ notice: WorktreeSetupNotice)
@@ -29,6 +32,7 @@ public protocol SubagentHost: AnyObject {
 }
 
 extension SubagentHost {
+  public func savedTranscript(_ id: UUID) async -> [ChatItem] { [] }
   public func unsavedWorktreeMessage(_ path: String) -> String? { nil }
   public func subagentProjects() -> [Project] { [] }
   public func storeRemoteSubagent(_ thread: ThreadInfo) throws {
@@ -538,6 +542,9 @@ public final class SubagentCoordinator {
     checkWaiters(changedThread: threadID)
   }
 
+  /// See `ThreadSession.onSettled`.
+  public func noteSettled(_ threadID: UUID) { checkWaiters(changedThread: threadID) }
+
   /// Forget `threadID`'s spawns under way without stopping its existing subagents: its worktree is
   /// going, and those in another checkout can carry on.
   public func dropPendingSpawns(of threadID: UUID) {
@@ -551,6 +558,8 @@ public final class SubagentCoordinator {
     defer { cancelling.remove(threadID) }
     pendingSpawns.removeValue(forKey: threadID)
     guard let host else { return }
+    // Stopped before its turn began, so no turn end will say so.
+    if host.existingSession(threadID)?.status == .starting { lastStopReason[threadID] = "cancelled" }
     for child in host.childThreads(of: threadID) {
       // A busy child's `onCancel` comes back here for its own children. One that ended its turn may
       // still have background agents. A prompt held by a mode change leaves a session idle, and
@@ -704,12 +713,12 @@ public final class SubagentCoordinator {
       try requireSubagentTools(caller)
       let payload: JSON
       switch tool {
-      case "list_agents": payload = try handleListAgents(caller: caller)
+      case "list_agents": payload = try await handleListAgents(caller: caller)
       case "spawn_agent": payload = try await handleSpawnAgent(caller: caller, args: args)
       case "send_to_agent": payload = try await handleSendToAgent(caller: caller, args: args)
       case "wait_agents": payload = try await handleWaitAgents(caller: caller, args: args)
-      case "agent_status": payload = try handleAgentStatus(caller: caller, args: args)
-      case "cancel_agent": payload = try handleCancelAgent(caller: caller, args: args)
+      case "agent_status": payload = try await handleAgentStatus(caller: caller, args: args)
+      case "cancel_agent": payload = try await handleCancelAgent(caller: caller, args: args)
       case "set_agent_options": payload = try await handleSetAgentOptions(caller: caller, args: args)
       case "finish_agent_worktree": payload = try await handleFinishAgentWorktree(caller: caller, args: args)
       default: return toolError("Unknown Walrus subagent tool: \(tool)")
@@ -744,7 +753,7 @@ public final class SubagentCoordinator {
     }
   }
 
-  private func handleListAgents(caller: SubagentCaller) throws -> JSON {
+  private func handleListAgents(caller: SubagentCaller) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
     let available: [JSON] = subagentChoices(host.config)
       .map { spec in
@@ -772,7 +781,7 @@ public final class SubagentCoordinator {
         return .object(o)
       }
     let devices = devices(parent, host: host)
-    let children = host.childThreads(of: parent.id).map { JSON.object(summarizeChild($0, host: host)) }
+    let children = await summarize(host.childThreads(of: parent.id), host: host)
     var out: [String: JSON] = [
       "available_agents": .array(available),
       "can_spawn": .bool(
@@ -1025,7 +1034,7 @@ public final class SubagentCoordinator {
   /// A timeout is noted, so the caller checks back.
   private func waitAndSummarize(_ child: ThreadInfo, host: any SubagentHost, timeout: Double) async -> JSON {
     let timedOut = await waitUntilDone(threadIDs: [child.id], mode: .all, timeout: timeout)
-    var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host)
+    var out = await summarize(child, host: host)
     if timedOut {
       out["timed_out"] = true
       out["note"] = "Subagent is still running. Call wait_agents or agent_status to check back."
@@ -1049,17 +1058,15 @@ public final class SubagentCoordinator {
     let mode: WaitMode = (args["mode"]?.string?.lowercased() == "any") ? .any : .all
     let timedOut = await waitUntilDone(
       threadIDs: Set(targets.map(\.id)), mode: mode, timeout: clampedTimeout(args["timeout_seconds"]))
-    let results = targets.map { t in
-      JSON.object(summarizeChild(host.threadInfo(for: t.id) ?? t, host: host))
-    }
+    let results = await summarize(targets, host: host)
     return ["subagents": .array(results), "timed_out": .bool(timedOut)]
   }
 
-  private func handleAgentStatus(caller: SubagentCaller, args: JSON) throws -> JSON {
+  private func handleAgentStatus(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
     if let idRaw = args["subagent_id"]?.string, !idRaw.isEmpty {
       let child = try resolveOwnedChild(idRaw, parentID: parent.id, host: host)
-      var out = summarizeChild(child, host: host)
+      var out = await summarize(child, host: host)
       if let s = host.existingSession(child.id), s.isConnected {
         let offered = ["models": s.models, "modes": s.modes, "efforts": s.effortSetting?.choices ?? []]
           .filter { !$0.value.isEmpty }
@@ -1067,11 +1074,11 @@ public final class SubagentCoordinator {
       }
       return .object(out)
     }
-    let all = host.childThreads(of: parent.id).map { JSON.object(summarizeChild($0, host: host, includeOutput: false)) }
+    let all = await summarize(host.childThreads(of: parent.id), host: host, includeOutput: false)
     return ["subagents": .array(all)]
   }
 
-  private func handleCancelAgent(caller: SubagentCaller, args: JSON) throws -> JSON {
+  private func handleCancelAgent(caller: SubagentCaller, args: JSON) async throws -> JSON {
     let (host, parent) = try requireParent(caller)
     let child = try resolveOwnedChild(requireChildID(args), parentID: parent.id, host: host)
     let session = host.existingSession(child.id)
@@ -1083,7 +1090,7 @@ public final class SubagentCoordinator {
       session?.shutdown()
       noteSessionCancelled(child.id)
     }
-    var out = summarizeChild(host.threadInfo(for: child.id) ?? child, host: host, includeOutput: false)
+    var out = await summarize(child, host: host, includeOutput: false)
     // Don't advise waiting for what was just cancelled.
     out["note"] = nil
     return .object(out)
@@ -1690,13 +1697,30 @@ public final class SubagentCoordinator {
       .filter { $0.id != threadID && !isSettled($0.id) }.count
   }
 
-  /// `thread` as given: a caller that waited since reading it looks it up again.
-  private func summarizeChild(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true) -> [String: JSON] {
-    let session = host.existingSession(thread.id)
-    let state = Self.stateName(session)
+  /// `summarizeChild` of the thread as it is now. One without a session is read from its saved
+  /// transcript: "idle" with no output would say it did nothing.
+  private func summarize(_ thread: ThreadInfo, host: any SubagentHost, includeOutput: Bool = true) async -> [String: JSON] {
+    let saved = host.existingSession(thread.id) == nil ? await host.savedTranscript(thread.id) : []
+    return summarizeChild(host.threadInfo(for: thread.id) ?? thread, host: host, saved: saved, includeOutput: includeOutput)
+  }
 
-    let items = session?.items ?? []
+  private func summarize(_ threads: [ThreadInfo], host: any SubagentHost, includeOutput: Bool = true) async -> [JSON] {
+    var out: [JSON] = []
+    for thread in threads { out.append(.object(await summarize(thread, host: host, includeOutput: includeOutput))) }
+    return out
+  }
+
+  /// `thread` as given: a caller that waited since reading it looks it up again. `saved` stands in
+  /// for a session that isn't there.
+  private func summarizeChild(
+    _ thread: ThreadInfo, host: any SubagentHost, saved: [ChatItem] = [], includeOutput: Bool = true
+  ) -> [String: JSON] {
+    let session = host.existingSession(thread.id)
+    let items = session?.items ?? saved
     let lastTurnItems = Self.itemsSinceLastUser(items)
+    let savedError = session == nil && lastTurnItems.last?.kind == .error ? lastTurnItems.last?.text : nil
+    let state = savedError == nil ? Self.stateName(session) : "error"
+
     let recentTools = lastTurnItems.compactMap { $0.kind == .tool ? $0.tool?.title : nil }.suffix(8)
     let nestedCount = host.childThreads(of: thread.id).count
 
@@ -1761,7 +1785,7 @@ public final class SubagentCoordinator {
     if let reason = lastStopReason[thread.id] { obj["stop_reason"] = .string(reason) }
     // The live session is authoritative: it clears its error on recovery, which never reaches the
     // cached copy.
-    if let err = session.map({ $0.lastError }) ?? lastErrorMessage[thread.id], !err.isEmpty {
+    if let err = session.map({ $0.lastError }) ?? lastErrorMessage[thread.id] ?? savedError, !err.isEmpty {
       obj["error"] = .string(err)
     }
     let reply = Self.latestAssistantOutput(in: items)

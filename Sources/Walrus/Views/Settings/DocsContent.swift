@@ -56,7 +56,7 @@ struct DocTopic: Identifiable {
       DocEntry("Send while the agent is working", "Press ⏎ to queue a follow-up. You can edit or remove queued messages, and some agents let you send one right away."),
       DocEntry("Attach files and reuse prompts", "Drop or paste files and images into a chat, click **+**, or choose **Thread › Attach Files…**. Press ⌘↑ or ⌘↓ to bring back earlier prompts, also in a new chat. What you were writing comes back after the newest one, or once you send. The arrow under a message you sent puts its text and files back in the message box. Unsent drafts are saved, even if you quit."),
       DocEntry("Mention a file or complete a command", "Type @ and part of a file name anywhere in your message, even in a new chat, but not in one on another device. Press Tab to fill in the path. Type / at the start to see commands Walrus knows for this agent, and ↑ or ↓ to go through them."),
-      DocEntry("Stop, retry, search or export", "Press ⌘. to stop. After a failed turn, click **Retry last message**, which may repeat work already done. ⌘F searches the chat, including command output and deleted lines. **Thread › Export Transcript…** saves it."),
+      DocEntry("Stop, retry, search or export", "Press ⌘. to stop. If the agent hasn’t stopped after 5 seconds, press it again to force it. After a failed turn, click **Retry last message**, which may repeat work already done. Messages queued behind it go back to the message box. ⌘F searches the chat, including command output and deleted lines. **Thread › Export Transcript…** saves it."),
       DocEntry("Chat also open in the Codex app?", "Keep going in Walrus. It continues in a copy with the full history, and the original stays in the Codex app. Later messages in one don't show up in the other."),
       DocEntry("Hand work to another agent", "Choose **Thread › Hand Off to Agent…**. Pick the agents and click **Prepare handoff**. Edit the summary, then click **Start thread**."),
     ]),
@@ -64,7 +64,7 @@ struct DocTopic: Identifiable {
       DocEntry("Switch projects", "Use the project switcher at the top of the sidebar, ⌃1 to ⌃9, or ⇧⌘] and ⇧⌘[. Agents in other projects keep running."),
       DocEntry("See all your threads", "**Project** shows one project’s chats. **Threads** lists open threads from every project, newest first. Press ⇧⌘K to switch between them."),
       DocEntry("Organize threads", "In **Project**, right-click a thread to **Pin** it or **Move to Group**. Drag a group’s header to move the group."),
-      DocEntry("Archive or delete?", "Right-click a thread. Archiving hides it and keeps the transcript, so you can restore it from **Archived**. Deleting removes the transcript for good. Either can also remove its worktree."),
+      DocEntry("Archive or delete?", "Right-click a thread. Archiving hides it and keeps the transcript, so you can restore it from **Archived**. It also stops the chat’s agent, except one in **Terminal UI** whose conversation Walrus couldn’t reopen. Deleting removes the transcript for good. Either can also remove its worktree."),
       DocEntry("Find an old thread", "Press ⇧⌘F to filter the sidebar. It searches archived threads too."),
     ]),
     DocTopic("Worktrees", symbol: "arrow.triangle.branch", entries: [
@@ -175,6 +175,7 @@ struct DocTopic: Identifiable {
     ]),
     DocTopic("Troubleshooting", symbol: "wrench.and.screwdriver", entries: [
       DocEntry("An agent is missing or won’t start", "Open **Settings › Agents**, expand the agent and click **Test**. If you’re signed out, sign in with the agent’s own command in a terminal. ⌘K › **Set Up Walrus…** checks for missing tools."),
+      DocEntry("“The agent service stopped”", "Agents run in a separate process. If it stops, Walrus reconnects once by itself. If that fails, click **Reconnect** in a chat, or press ⌘K and choose **Reconnect Agent Service**. Your chats are saved, but a turn that was running may need a new message to continue."),
       DocEntry("macOS blocks the first launch", "Walrus isn’t notarized by Apple yet. Open **System Settings › Privacy & Security** and click **Open Anyway**. You only need to do this once."),
       DocEntry("GitHub features don’t work", "Walrus needs the GitHub CLI. In a terminal, run `brew install gh`, then `gh auth login`."),
       DocEntry("Subagent or browser tools are missing", "Check the feature is on in **Settings › Subagents** or **Settings › Browser**, then click **Apply to Sessions** there. Busy chats and Terminal UI sessions pick it up when restarted."),

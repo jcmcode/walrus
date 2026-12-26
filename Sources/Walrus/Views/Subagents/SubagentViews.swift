@@ -748,7 +748,7 @@ private struct CrossSubagentDetailView: View {
               .background(Theme.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
           }
           .buttonStyle(.plain)
-          .help("Stop this subagent")
+          .help(session.canForceStop ? "Force stop this subagent" : "Stop this subagent")
         }
 
         headerButton(copiedID ? "checkmark" : "doc.on.doc", size: 10, color: copiedID ? Theme.green : Theme.textDim) {

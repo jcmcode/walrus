@@ -49,7 +49,7 @@ extension AppModel {
   func checkoutBlocker(
     _ root: String, users: [ThreadInfo], before action: String = "switching branches", holding: Bool = false
   ) -> String? {
-    if sessionHostError != nil { return "Reconnect the session host to check which agents are working." }
+    if sessionHostError != nil { return "Reconnect the agent service to check which agents are working (⌘K › Reconnect Agent Service)." }
     if (switchingCheckout != nil && !holding) || changeModels.contains(where: { $1.committing && Git.inCheckout($0, root: root) }) {
       return "Wait for the current Git operation to finish."
     }

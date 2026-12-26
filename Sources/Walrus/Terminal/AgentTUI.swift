@@ -186,6 +186,43 @@ enum OpenInTerminal {
     }
   }
 
+  /// Archiving stops the agent in either mode. The thread stays in Terminal UI, so restoring it
+  /// resumes the conversation there. Only this thread's own agent session ends, never a terminal
+  /// beside it.
+  static func stopForArchive(_ thread: ThreadInfo, model: AppModel) {
+    let state = AgentTUIState.shared
+    let id = thread.id
+    guard thread.terminalHandoff == true, !thread.isRemote, !Snapshots.isIsolatedRun,
+      // Until the TUI has gone a restored chat must not mount it, or this would end the new one.
+      state.returning.insert(id).inserted
+    else { return }
+    let name = sessionName(thread)
+    let spec = model.config.agent(thread.agent)
+    let since = state.started[id].flatMap { date in spec.map(isClaude) == true ? date : nil }
+    let taken = Set(model.threads.compactMap(\.acpSessionID))
+    let known = thread.acpSessionID, resumes = spec?.resumeCommand != nil
+    // One still waiting to launch keeps its first prompt for when it is restored.
+    let launched = TerminalCache.shared.states[name] != nil || TerminalCache.shared.ended.contains(name)
+    // The surface first, so its end doesn't read as leaving Terminal UI. It only detaches.
+    TerminalCache.shared.remove(name)
+    if launched { state.initialPrompt[id] = nil }
+    Task {
+      let conversation = await Task.detached { () -> String? in
+        guard resumes, let conversation = known
+          ?? since.flatMap({ ClaudeSessions.newest(cwd: thread.cwd, since: $0, excluding: taken) })
+        else { return nil }
+        Tmux.kill(name)
+        return conversation
+      }.value
+      state.returning.remove(id)
+      // The conversation isn't known, or its agent can't resume one: ending the TUI would lose it.
+      guard let conversation else { return }
+      state.started[id] = nil
+      state.reconciled.remove(id)
+      if known == nil { model.updateThread(id) { if $0.acpSessionID == nil { $0.acpSessionID = conversation } } }
+    }
+  }
+
   static func setTerminalUI(_ on: Bool, session: ThreadSession, model: AppModel) {
     TranscriptCommands.shared.userActed(goingTo: session.thread.id)
     if on { open(session: session, model: model) } else { resumeHere(session: session, model: model) }

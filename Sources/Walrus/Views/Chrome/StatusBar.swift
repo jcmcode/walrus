@@ -47,7 +47,8 @@ struct StatusBar: View {
       }
 
       HStack(spacing: 2) {
-        if model.sessionHostUpdatePending {
+        // With the host lost, the chat's banner offers Reconnect instead.
+        if model.sessionHostUpdatePending, model.sessionHostError == nil {
           restartHost
           separator
         }

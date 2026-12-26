@@ -269,7 +269,8 @@ struct ComposerView: View {
   @ViewBuilder
   private var actionButtons: some View {
     HStack(spacing: 6) {
-      if turnRunning {
+      // Also while the agent starts for a message already sent, in case it never does.
+      if turnRunning || (session.status == .starting && session.hasPendingPrompts) {
         if canSend {
           Button { submit() } label: {
             Image(systemName: "text.badge.plus")
@@ -293,7 +294,7 @@ struct ComposerView: View {
             .foregroundStyle(Theme.red)
         }
         .buttonStyle(.plain)
-        .help("Stop (⌘.)")
+        .help(session.canForceStop ? "Force stop (⌘.)" : "Stop (⌘.)")
       } else {
         Button { submit() } label: {
           Image(systemName: "arrow.up")

@@ -39,7 +39,7 @@ public final class TranscriptRow: Identifiable {
 /// Live state + controls for one thread's agent. The UI binds to this.
 ///
 /// `currentMode` / `currentModel` show what the agent confirmed, so a failed change reverts the
-/// picker. `onItemsChange` fires after each turn and (debounced ~1s) while streaming.
+/// picker. `onItemsChange` fires after each turn and, every `saveDelay`, while streaming.
 @MainActor
 @Observable
 public class ThreadSession {
@@ -66,7 +66,7 @@ public class ThreadSession {
   }
   /// Unlike `items`, changes only when a count or preview does, not on every streaming flush.
   public private(set) var summary = TranscriptSummary()
-  public var status: ThreadStatus = .idle
+  public var status: ThreadStatus = .idle { didSet { noteIfSettled() } }
   public var permission: PermissionPrompt?
   public var lastError: String?
   /// Shown beside a prompt restored by the host until the next send.
@@ -101,6 +101,7 @@ public class ThreadSession {
     didSet {
       queueRevision += 1
       reducer.waitingIDs = Set(followUps.map(\.id))
+      noteIfSettled()
     }
   }
   /// Bumps with `queue` so observers of `queued` update.
@@ -152,12 +153,17 @@ public class ThreadSession {
   /// The follow-up being steered in. Out of the queue but not yet known to be the agent's: a Stop
   /// or a lost connection before it is written puts it back (`dropQueue`, `resetConnection`).
   private var steering: QueuedMessage? {
-    didSet { if steering == nil { (steerWritten, steerReceived) = (false, false) } }
+    didSet {
+      guard steering == nil else { return }
+      (steerWritten, steerReceived) = (false, false)
+      noteIfSettled()
+    }
   }
   /// `steering` is on the writer, so the agent may have it whatever happens next.
   @ObservationIgnored private var steerWritten = false
   /// Bumped by every Stop applied in this process (`cancelTurn`), including the session host's,
-  /// which doesn't touch `stopCount` here. A steer handed back after one is returned, not run.
+  /// which doesn't touch `stopCount` here, and by a refused turn that gives its queue back (`fail`).
+  /// A steer handed back after one is returned, not run.
   @ObservationIgnored private var cancels = 0
 
   /// Prompts the agent never received, for the composer, after their bubbles have left the
@@ -253,6 +259,10 @@ public class ThreadSession {
   /// Likewise; nil for a restored session.
   @ObservationIgnored public internal(set) var newSessionModel: String?
   @ObservationIgnored public var onCancel: (() -> Void)?
+  /// Nothing is running, connecting or queued any more, however that came about: a Stop or shutdown
+  /// while connecting ends no turn and reports no error. May repeat.
+  @ObservationIgnored public var onSettled: (() -> Void)?
+  @ObservationIgnored private var settling = false
   @ObservationIgnored package var projectSkills: (store: SkillStore, project: Project)?
   package internal(set) var mcpLaunch: MCPLaunch?
   var mcpCapabilities: JSON? { agent?.capabilities?["mcpCapabilities"] }
@@ -283,7 +293,35 @@ public class ThreadSession {
   /// is ignored.
   @ObservationIgnored private var generation = 0
   /// Observed: `steerableIDs` reads it.
-  private var turnActive = false
+  private var turnActive = false {
+    didSet {
+      guard !turnActive else { return }
+      stopAsked = false
+      disarmForceStop()
+    }
+  }
+  /// The turn was asked to stop.
+  @ObservationIgnored private var stopAsked = false
+  /// A Stop has gone unanswered for `forceStopDelay`.
+  var stopOverdue = false
+  @ObservationIgnored private var stopTimer: Task<Void, Never>? { didSet { oldValue?.cancel() } }
+  /// Tests shorten it.
+  @ObservationIgnored package var forceStopDelay: Duration = .seconds(5)
+  /// The next Stop ends the agent's process instead of asking again.
+  public var canForceStop: Bool { stopOverdue }
+  /// Not while its device is out of reach: the Stop only gets there once it is back, and the agent
+  /// has its time to answer from then on.
+  private func armForceStop() {
+    guard stopAsked, stopTimer == nil, !isOffline else { return }
+    stopTimer = Task { [weak self, forceStopDelay] in
+      try? await Task.sleep(for: forceStopDelay)
+      if !Task.isCancelled { self?.stopOverdue = true }
+    }
+  }
+  private func disarmForceStop() {
+    stopTimer = nil
+    if stopOverdue { stopOverdue = false }
+  }
   /// The turn's session/prompt has been written. Observed: `steerableIDs` reads it.
   private var promptSent = false
   package var promptWritten: Bool { turnActive && promptSent }
@@ -414,7 +452,19 @@ public class ThreadSession {
 
   public var isBusy: Bool { status == .working || status == .starting || status == .needsInput }
 
-  /// Only the host can also check pending ACP requests and the adapter's ability to load history.
+  /// Checked once the current step is over: `pump` empties the queue just before it starts the turn.
+  private func noteIfSettled() {
+    guard onSettled != nil, !settling, !isBusy, !hasPendingPrompts else { return }
+    settling = true
+    Task {
+      settling = false
+      if !isBusy, !hasPendingPrompts { onSettled?() }
+    }
+  }
+
+  /// Ending the agent now would lose work: a turn, a waiting prompt, or a background subagent that
+  /// outlived its turn. Only the host can also check pending ACP requests and the adapter's ability
+  /// to load history.
   package var hasWorkForUpdate: Bool {
     isBusy || hasPendingPrompts || subagents.contains { $0.info.isRunning }
   }
@@ -858,6 +908,8 @@ public class ThreadSession {
   /// and saved through this before it is written to the agent, so a crash can't leave a delivered
   /// prompt looking unsent.
   @ObservationIgnored package var itemsSaved: (@MainActor () async -> Bool)?
+  /// Seconds the last save took.
+  @ObservationIgnored package var saveCost: (() -> TimeInterval)?
 
   /// Captures the marked save's version on the session actor. If a follow-up supersedes that write,
   /// its replacement must reach disk first.
@@ -867,6 +919,7 @@ public class ThreadSession {
       store.saveTranscript(id, items)
       didChange?()
     }
+    saveCost = { store.transcriptSaveCost(id) }
     itemsSaved = {
       let version = store.transcriptVersion(id)
       return await Task.detached(priority: .userInitiated) {
@@ -982,7 +1035,14 @@ public class ThreadSession {
     cancels += 1
     onCancel?()
     declinePermissions()
-    if turnActive {
+    if turnActive, canForceStop {
+      shutdown()
+      appendInfo("Stopped the agent. Your next message reconnects.")
+      flushItems()
+      onTurnEnd?(thread, "cancelled")
+    } else if turnActive {
+      stopAsked = true
+      armForceStop()
       if promptSent, let a = agent, let sid = sessionID {
         dropQueue()
         // Written while its device was out of reach: take it back rather than send it later.
@@ -1003,13 +1063,21 @@ public class ThreadSession {
       // back beside the draft.
       flushItems()
       setStatus(.working)
+    } else if connectTask != nil {
+      // Starting has no time limit, so a hung agent would never get out of it.
+      let returned = queue.isEmpty || (returnsPrompts && !queue.contains { $0.isRetry })
+      shutdown()
+      if !returned {
+        appendInfo("Cancelled.")
+        flushItems()
+      }
     } else if !queue.isEmpty || (steering != nil && !steerWritten) {
       let returned = returnsPrompts && !queue.contains { $0.isRetry }
       dropQueue()
       // With the prompts back in the composer, nothing in the transcript was cancelled.
       if !returned { appendInfo("Cancelled.") }
       flushItems()
-      if status != .starting && status != .error { setStatus(.idle) }
+      if status != .error { setStatus(.idle) }
     }
   }
 
@@ -1458,7 +1526,13 @@ public class ThreadSession {
       marker.id = items[earlier].id
       replaceRow(marker, at: earlier)
     } else {
-      if let earlier { editRow(at: earlier) { $0.agentSwitch?.superseded = true } }
+      if let earlier {
+        editRow(at: earlier) {
+          $0.agentSwitch?.superseded = true
+          // A lost session's row: the record goes with this switch instead.
+          $0.text = $0.text.replacingOccurrences(of: " " + AgentHandoff.restartPending, with: "")
+        }
+      }
       appendItem(marker)
     }
     flushItems()
@@ -1504,23 +1578,58 @@ public class ThreadSession {
     return true
   }
 
-  /// What the next prompt hands the new agent: the rows before the switch marker (or, if an older
-  /// build dropped the marker, everything before `prompt`).
-  private func handoffSource(before prompt: String) -> (marker: String, items: [ChatItem], from: String)? {
+  /// What the next prompt hands the new agent: the rows before the marker (or, if an older build
+  /// dropped the marker, everything before `prompt`). `from` is nil when the marker is
+  /// `noteLostSession`'s: the same agent, in a new session.
+  private func handoffSource(before prompt: String) -> (marker: String, items: [ChatItem], from: String?)? {
     guard let marker = thread.pendingAgentHandoff else { return nil }
     let all = reducer.items
-    let end = all.firstIndex { $0.id == marker } ?? all.firstIndex { $0.id == prompt } ?? all.count
-    let from = all.indices.contains(end) ? all[end].agentSwitch?.fromName : nil
-    return (marker, Array(all[..<end]), from ?? "another agent")
+    guard let i = all.firstIndex(where: { $0.id == marker }) else {
+      return (marker, Array(all[..<(all.firstIndex { $0.id == prompt } ?? all.count)]), "another agent")
+    }
+    return (marker, Array(all[..<i]), all[i].agentSwitch?.fromName)
+  }
+
+  /// A new session that doesn't know this chat gets a text record of it with the next prompt, as
+  /// after an agent switch. Returns the row marking it, for `pendingAgentHandoff`.
+  private func noteLostSession(_ failure: String?) -> String? {
+    // One is waiting already, and nothing has been said since.
+    guard thread.pendingAgentHandoff == nil else { return nil }
+    let known = items.contains {
+      $0.kind == .assistant || ($0.kind == .user && $0.unsent != true && $0.awaitingSend != true)
+    }
+    guard known, !thread.isHidden else {
+      if let failure { appendInfo(failure + " Started a new one.") }
+      return nil
+    }
+    // Without an id, a crash came before the index was saved.
+    let reason = failure ?? (thread.acpSessionID == nil
+      ? "The previous \(spec.name) session wasn't saved." : "\(spec.name) can't reopen its previous session.")
+    let marker = ChatItem(kind: .info, text: reason + " Started a new one. " + AgentHandoff.restartPending)
+    appendItem(marker)
+    return marker.id
+  }
+
+  private func handoffContext(_ handoff: (marker: String, items: [ChatItem], from: String?), for a: ACPAgent)
+    async -> AgentHandoff.Context? {
+    var thread = self.thread
+    if case .remote(_, let path) = a.route { thread.cwd = path }  // the folder the handoff names
+    let toName = spec.name
+    // Bounded, but it walks the whole transcript.
+    return await Task.detached(priority: .userInitiated) { [thread] in
+      AgentHandoff.context(items: handoff.items, thread: thread, from: handoff.from, to: toName)
+    }.value
   }
 
   /// Clear the handoff and say on the marker what it carried.
   private func handoffDelivered(_ marker: String, _ context: AgentHandoff.Context?) {
     if thread.pendingAgentHandoff == marker { updateThread { $0.pendingAgentHandoff = nil } }
     flushStream()
-    guard let i = reducer.items.lastIndex(where: { $0.id == marker }), reducer.items[i].agentSwitch != nil else { return }
+    guard let i = reducer.items.lastIndex(where: { $0.id == marker }) else { return }
     editRow(at: i) {
-      if let context {
+      if $0.agentSwitch == nil {
+        $0.text = $0.text.replacingOccurrences(of: AgentHandoff.restartPending, with: AgentHandoff.restartDelivered(context))
+      } else if let context {
         $0.agentSwitch?.sentRows = context.keptRows
         $0.agentSwitch?.totalRows = context.totalRows
       } else {
@@ -1636,6 +1745,7 @@ public class ThreadSession {
       a.onOffline = { [weak self] off in
         guard let self, gen == self.generation, self.isOffline != off else { return }
         self.isOffline = off
+        if off { self.disarmForceStop() } else { self.armForceStop() }
       }
       a.onReceived = { [weak self, weak a] item in
         guard let self, let a, self.agent === a else { return }
@@ -1712,6 +1822,8 @@ public class ThreadSession {
 
       var setup: ACPSessionSetup
       var isNew = false
+      var loadFailure: String?
+      var hasPrompt = false
       // A turn was running on the device when Walrus last had the connection.
       let wasAway = !isLocal && thread.remoteTurn == true
       if let sid = thread.acpSessionID, a.supportsLoad {
@@ -1720,6 +1832,7 @@ public class ThreadSession {
           (setup, copyNotice) = try await restoreSession(sid, agent: a, gen: gen)
           guard !stale() else { return a.stop() }
           let replayed = replay?.items ?? []
+          hasPrompt = setup.runningTurn != nil || replayed.contains { $0.kind == .user }
           replay = nil
           let sampled = items.filter { preConnectIDs.contains($0.id) }
           // Quadratic in long histories, so off the main actor. The cache is read again afterwards,
@@ -1763,7 +1876,7 @@ public class ThreadSession {
           guard !stale(), agent === a, a.isRunning, !(error is SessionInUse) else { throw error }
           replay = nil
           sessionID = nil
-          appendInfo("Couldn't restore the previous \(spec.name) session (\(errorText(error))). Started a new one.")
+          loadFailure = "Couldn't restore the previous \(spec.name) session (\(errorText(error)))."
           setup = try await a.newSession()
           isNew = true
         }
@@ -1773,7 +1886,23 @@ public class ThreadSession {
       }
       guard !stale() else { return a.stop() }
       sessionID = setup.sessionID
-      setThread(\.acpSessionID, setup.sessionID)
+      // Saved together: the new session's id alone would hide that it knows nothing.
+      if isNew, let marker = noteLostSession(loadFailure) {
+        flushItems()
+        updateThread {
+          $0.acpSessionID = setup.sessionID
+          $0.pendingAgentHandoff = marker
+        }
+      } else {
+        setThread(\.acpSessionID, setup.sessionID)
+      }
+      // The first prompt of a session that needs the record carries it, so one with a prompt has it:
+      // we went before that was saved, or before a device confirmed it.
+      if hasPrompt, let handoff = handoffSource(before: "") {
+        let context = await handoffContext(handoff, for: a)
+        guard !stale() else { return a.stop() }
+        handoffDelivered(handoff.marker, context)
+      }
       options = SessionOptions(modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
       newSessionModel = nil
       newSessionSettings = [:]
@@ -2175,11 +2304,8 @@ public class ThreadSession {
     reducer.breakMerge()
     setStatus(.working)
     let gen = generation
-    // A Retry's prompt already reached this agent once, and the handoff with it.
-    let handoff = msg.isRetry && msg.sent ? nil : handoffSource(before: msg.id)
-    var thread = self.thread
-    if case .remote(_, let path) = a.route { thread.cwd = path }  // the folder the handoff names
-    let toName = spec.name
+    // For a Retry too: its prompt may have reached only a session that is gone.
+    let handoff = handoffSource(before: msg.id)
     Task {
       if self.turnStopped(gen, a) { return }
       do {
@@ -2187,10 +2313,7 @@ public class ThreadSession {
         guard let encoder = a.promptEncoder else { throw RPCConnection.Failure.notRunning }
         var context: AgentHandoff.Context?
         if let handoff {
-          // Bounded, but it walks the whole transcript.
-          context = await Task.detached(priority: .userInitiated) {
-            AgentHandoff.context(items: handoff.items, thread: thread, from: handoff.from, to: toName)
-          }.value
+          context = await self.handoffContext(handoff, for: a)
           if self.turnStopped(gen, a) { return }
         }
         // Its own block ahead of the user's. Replays strip it (`AgentHandoff.strip`), so
@@ -2748,13 +2871,25 @@ public class ThreadSession {
     let active = activeMessage
     activeMessage = nil
     if turnStarted != nil { turnStarted = nil }
-    if !fatal { clearRemoteTurn() }
+    if !fatal {
+      clearRemoteTurn()
+      // As when a turn ends: a foreground subagent went with it.
+      flushStream()
+      stopSubagents(includeAsync: false)
+    }
     if fatal {
       let a = agent
       resetConnection()
       if isHandoffSummarizer { a?.terminateNow(grace: 0.1) } else { a?.stop() }
     }
-    let failed = holdForRetry(active, clearingQueue: fatal)
+    // What waited was written for this turn's result, and would mostly fail the same way (a usage
+    // limit, an expired sign-in): it goes back as after a crash. A subagent's parent decides.
+    let givesBack = !fatal && !thread.isSubagent && !thread.isHidden
+    if givesBack {
+      cancels += 1
+      if active == nil { dropQueue() }  // an adopted turn, whose prompt isn't held here
+    }
+    let failed = holdForRetry(active, clearingQueue: fatal || givesBack)
     showError(msg, retrying: failed)
     flushItems()
     setStatus(.error)
@@ -2869,10 +3004,15 @@ public class ThreadSession {
     if status != s { status = s }
   }
 
+  /// A save rewrites the whole transcript, so a long one is saved less often while it streams: about
+  /// a twentieth of the time goes on it. Capped, since a crash loses what was streamed since.
+  package nonisolated static func saveDelay(cost: TimeInterval) -> TimeInterval { min(15, max(1, cost * 20)) }
+
   private func scheduleSave() {
     guard saveTask == nil else { return }
+    let delay = Self.saveDelay(cost: saveCost?() ?? 0)
     saveTask = Task { [weak self] in
-      try? await Task.sleep(nanoseconds: 1_000_000_000)
+      try? await Task.sleep(for: .seconds(delay))
       guard let self, !Task.isCancelled else { return }
       self.saveTask = nil
       self.onItemsChange?(self.items)
