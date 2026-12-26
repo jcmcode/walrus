@@ -624,18 +624,28 @@ struct ChatItemView: View {
     }
   }
 
+  /// A short notice sits between hairlines; a long one reads as text, from the left.
   private var infoLine: some View {
-    HStack(spacing: 8) {
-      Hairline()
-      Text(item.text)
-        .font(Theme.mono(10.5))
-        .foregroundStyle(Theme.textMuted)
-        .multilineTextAlignment(.center)
-        // Notices can quote an agent's error of any length. They must wrap: text at its ideal width
-        // would widen the whole transcript and push every message out of view.
-        .fixedSize(horizontal: false, vertical: true)
-        .layoutPriority(1)
-      Hairline()
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) {
+        Hairline()
+        Text(item.text)
+          .font(Theme.mono(10.5))
+          .foregroundStyle(Theme.textMuted)
+          .multilineTextAlignment(.center)
+          .fixedSize()
+        Hairline()
+      }
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Image(systemName: "info.circle").font(.system(size: 10.5))
+        Text(item.text)
+          .font(Theme.ui(11.5))
+          // Notices can quote an agent's error of any length. They must wrap: text at its ideal
+          // width would widen the whole transcript and push every message out of view.
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .foregroundStyle(Theme.textMuted)
+      .frame(maxWidth: .infinity, alignment: .leading)
     }
     .padding(.vertical, 2)
   }

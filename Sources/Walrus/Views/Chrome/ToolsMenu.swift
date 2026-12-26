@@ -57,7 +57,7 @@ struct ToolsList: View {
         }
       }
       .disabled(model.gitGraphTargetProject == nil)
-      row("Code Map", "How files, functions and types connect", symbol: "map", key: "⌥⌘Y", active: model.codeMapShown) {
+      row("Code Map", "How your code connects", symbol: "map", key: "⌥⌘Y", active: model.codeMapShown) {
         model.toggleCodeMap(model.gitGraphTargetProject)
       }
       .disabled(model.gitGraphTargetProject == nil)

@@ -17,6 +17,15 @@ func chromeTests(_ t: T) throws {
   // The field never overlaps the trailing cluster.
   t.expect(mid.searchCenterX + (mid.searchWidth ?? 0) / 2 <= 1000 - 200)
 
+  // A long title slides the field right, keeping its width; a short one leaves it centred.
+  let long = TopBarLayout.compute(width: 1440, contentStart: 260, trailingWidth: 200, idealLeading: 500)
+  t.eq(long.searchWidth, 340)
+  t.eq(long.leadingMaxWidth, 500)
+  t.eq(TopBarLayout.compute(width: 1440, contentStart: 260, trailingWidth: 200, idealLeading: 200), wide)
+  // Longer than the room: the field stops short of the trailing cluster.
+  let longest = TopBarLayout.compute(width: 1440, contentStart: 260, trailingWidth: 200, idealLeading: 2000)
+  t.eq(longest.searchCenterX + 170, 1440 - 200 - 12)
+
   // Narrow: field collapses, title gets the whole content column.
   let narrow = TopBarLayout.compute(width: 880, contentStart: 260, trailingWidth: 200)
   t.eq(narrow.searchWidth, nil)

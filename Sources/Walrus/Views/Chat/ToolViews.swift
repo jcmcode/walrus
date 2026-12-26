@@ -257,7 +257,14 @@ private struct ToolRowHeader: View {
               onOpenFile(normalizePath(loc, cwd: cwd))
             }
           } label: {
-            Text(lastComponent(loc))
+            // Beside a title that names the file, a second copy of the name only squeezes it.
+            Group {
+              if tool.title.contains(lastComponent(loc)) {
+                Image(systemName: "arrow.up.forward.square")
+              } else {
+                Text(lastComponent(loc))
+              }
+            }
               .font(Theme.mono(11))
               .foregroundStyle(chipHover ? Theme.text : Theme.textMuted)
               .padding(.horizontal, 5).padding(.vertical, 1)
@@ -267,6 +274,7 @@ private struct ToolRowHeader: View {
           .buttonStyle(.plain)
           .fileContextMenu(path: loc, cwd: cwd)
           .help("Open \(loc) in the viewer (⌘-click: default app)")
+          .accessibilityLabel("Open \(lastComponent(loc))")
         } else {
           Text(lastComponent(loc))
             .font(Theme.mono(11))
@@ -579,7 +587,8 @@ struct PermissionCard: View {
             HStack(spacing: 6) {
               if firstAllow != nil { keyHint("⏎", "Allow") }
               if alwaysAllow != nil { keyHint("⌥⌘⏎", "Always") }
-              if firstReject != nil { keyHint("⎋", "Reject") }
+              // Named as its button is, unless that is too long for a hint.
+              if let reject = firstReject { keyHint("⎋", reject.name.count <= 16 ? reject.name : "Reject") }
             }
             .help("When the message box is focused and empty")
           }

@@ -473,10 +473,18 @@ private struct BrowserToolbar: View {
         TextField(page.allowExternal ? "Address or localhost:3000" : "Local address, e.g. localhost:3000", text: $address)
           .textFieldStyle(.plain)
           .font(Theme.mono(11))
-          .foregroundStyle(Theme.text)
+          .foregroundStyle(shortAddress == nil ? Theme.text : .clear)
           .focused(editing)
           .disabled(held)
           .help("Address (⌘L)")
+          // Drawn over the field, which keeps the full URL to edit and copy.
+          .overlay(alignment: .leading) {
+            if let shortAddress {
+              Text(shortAddress)
+                .font(Theme.mono(11)).foregroundStyle(Theme.text).lineLimit(1)
+                .allowsHitTesting(false).accessibilityHidden(true)
+            }
+          }
           .onSubmit {
             if let server = servers.selected { return open(server) }
             guard !address.trimmingCharacters(in: .whitespaces).isEmpty else { return }
@@ -526,6 +534,13 @@ private struct BrowserToolbar: View {
   }
 
   private var shownAddress: String { (page.failedURL ?? page.url)?.absoluteString ?? "" }
+
+  /// Without `http://`, so a narrow pane still shows the port and path. Nil while the field is
+  /// being edited or holds something typed.
+  private var shortAddress: String? {
+    guard !editing.wrappedValue, address == shownAddress, address.hasPrefix("http://") else { return nil }
+    return String(address.dropFirst("http://".count))
+  }
 
   /// Focuses the address field after a 50ms delay so docking/layout finishes first.
   private func focusIfAsked() {

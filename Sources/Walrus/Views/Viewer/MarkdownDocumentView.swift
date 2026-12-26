@@ -9,6 +9,8 @@ struct MarkdownDocumentView: View {
   let directory: String
   /// See `FileLinkContext.acceptsLine`.
   var acceptsLine: Bool = false
+  /// For a Markdown file, whose wrapped lines join. See `MarkdownView.joinsLines`.
+  var joinsLines = false
   /// A stable owner avoids re-rendering every block when the opener is unchanged.
   let linkOwner: String
   /// Bumped when the document reloads from disk so local images reload too.
@@ -23,7 +25,7 @@ struct MarkdownDocumentView: View {
         ForEach(segments.indices, id: \.self) { index in
           switch segments[index] {
           case .markdown(let md):
-            MarkdownView(text: md, selectableProse: true)
+            MarkdownView(text: md, selectableProse: true, joinsLines: joinsLines)
           case .image(let alt, let src):
             DocumentImage(alt: alt, src: src, directory: directory, refreshToken: refreshToken)
           }

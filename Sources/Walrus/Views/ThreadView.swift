@@ -210,7 +210,8 @@ private struct ThreadStatusLine<Leading: View>: View {
   var body: some View {
     HStack(spacing: 6) {
       leading
-      Text(text).lineLimit(1).truncationMode(.middle)
+      // Two lines: cut in the middle, a sentence loses what it says.
+      Text(text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
     }
     .font(Theme.ui(11.5))
     .foregroundStyle(Theme.textMuted)
@@ -234,7 +235,7 @@ struct BringingBranchLine: View {
   let branch: String
   let device: String
   var body: some View {
-    ThreadStatusLine(text: "Bringing “\(branch)” from \(device)…") {
+    ThreadStatusLine(text: "Bringing “\(ThreadTitleCluster.middleTruncate(branch, 40))” from \(device)…") {
       ProgressView().controlSize(.mini)
     }
   }

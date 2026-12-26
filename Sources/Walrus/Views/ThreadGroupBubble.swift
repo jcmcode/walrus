@@ -93,7 +93,8 @@ struct ThreadGroupBubble<Rows: View>: View {
     } label: {
       HStack(spacing: 4) {
         Image(systemName: "plus").font(.system(size: 9, weight: .semibold))
-        Text(compact ? "Add…" : "Add Threads…")
+        // Only the plus in the header, which leaves the group's name room.
+        if !compact { Text("Add Threads…") }
       }
       .fixedSize(horizontal: true, vertical: false)
       .font(Theme.ui(10.5, .medium))

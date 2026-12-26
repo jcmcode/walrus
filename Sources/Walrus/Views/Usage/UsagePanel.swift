@@ -249,10 +249,15 @@ private struct UsageBar: View {
         Text(describe(gauge.label))
           .font(Theme.ui(10.5)).foregroundStyle(Theme.textDim)
           .lineLimit(1).truncationMode(.tail)
+          .layoutPriority(1)
         Spacer(minLength: 4)
-        Text(resetText)
-          .font(Theme.mono(9.5)).monospacedDigit()
-          .foregroundStyle(Theme.textFaint).lineLimit(1)
+        // Where the row is tight, the time alone; the tooltip says it all.
+        ViewThatFits(in: .horizontal) {
+          Text(resetText)
+          Text(resetTime)
+        }
+        .font(Theme.mono(9.5)).monospacedDigit()
+        .foregroundStyle(Theme.textFaint).lineLimit(1)
         Text("\(Int(gauge.percent.rounded()))%")
           .font(Theme.mono(10.5, .medium)).monospacedDigit()
           .foregroundStyle(gauge.percent >= 60 ? color : Theme.textDim)
@@ -274,9 +279,11 @@ private struct UsageBar: View {
     .help(tooltip)
   }
 
-  private var resetText: String {
-    gauge.resetsAt.map { "resets in " + UsageMerge.resetsIn($0, now: now) } ?? ""
+  private var resetTime: String {
+    gauge.resetsAt.map { UsageMerge.resetsIn($0, now: now) } ?? ""
   }
+
+  private var resetText: String { resetTime.isEmpty ? "" : "resets in " + resetTime }
 
   private var tooltip: String {
     var s = String(format: "%@: %.1f%% used", describe(gauge.label), gauge.percent)

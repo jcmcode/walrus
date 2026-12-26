@@ -336,6 +336,7 @@ private struct FileReaderPanel: View {
     } else {
       MarkdownDocumentView(
         text: doc.text, directory: doc.baseDirectory, acceptsLine: true,
+        joinsLines: doc.url.map { FileReference.isMarkdown($0.path) } ?? true,
         linkOwner: "file-reader-\(ObjectIdentifier(doc).hashValue)",
         refreshToken: doc.reloads
       ) { model.openLink($0, in: doc) }

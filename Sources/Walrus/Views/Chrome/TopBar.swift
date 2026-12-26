@@ -10,6 +10,8 @@ struct TopBar: View {
   let sidebarVisible: Bool
   let sidebarWidth: CGFloat
   var fullScreen = false
+  /// What the leading cluster would take uncut.
+  @State private var idealLeading: CGFloat = 0
 
   private static let button: CGFloat = 28
   private static let spacing: CGFloat = 2
@@ -37,15 +39,24 @@ struct TopBar: View {
       let labels = sidebarVisible
         ? segmentWidth(labels: true) <= sidebarWidth
         : layout(geo.size.width, labels: true, minLeading).leadingMaxWidth >= (showsThread ? 300 : 170)
-      let layout = layout(geo.size.width, labels: labels, minLeading)
+      // Which badges the title carries is decided by the room beside a centred search; the room a
+      // long title then gains only un-truncates it.
+      let room = layout(geo.size.width, labels: labels, minLeading).leadingMaxWidth
+      let layout = layout(geo.size.width, labels: labels, minLeading, ideal: idealLeading)
       let collapsedSearch = layout.searchWidth == nil
       ZStack(alignment: .topLeading) {
         HStack(spacing: 0) {
           sidebarSegment(labels: labels)
             .frame(width: segmentWidth(labels: labels), alignment: .leading)
           Color.clear.frame(width: 1)
-          leadingCluster(room: layout.leadingMaxWidth)
+          leadingCluster(room: room)
             .frame(maxWidth: layout.leadingMaxWidth, alignment: .leading)
+            .background(alignment: .leading) {
+              leadingCluster(room: room)
+                .fixedSize()
+                .hidden()
+                .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded(.up) } action: { idealLeading = $0 }
+            }
             .padding(.leading, 12)
           Spacer(minLength: 0)
           trailing(searchCollapsed: collapsedSearch)
@@ -68,12 +79,12 @@ struct TopBar: View {
     .themedSurface(.bar)
   }
 
-  private func layout(_ width: CGFloat, labels: Bool, _ minLeading: CGFloat) -> TopBarLayout {
+  private func layout(_ width: CGFloat, labels: Bool, _ minLeading: CGFloat, ideal: CGFloat = 0) -> TopBarLayout {
     func compute(searchCollapsed: Bool) -> TopBarLayout {
       TopBarLayout.compute(
         width: width, contentStart: segmentWidth(labels: labels) + 1 + 12,  // + divider + leading padding
         trailingWidth: trailingWidth(search: searchCollapsed), preferredSearch: 300, minSearch: 170,
-        minLeading: minLeading)
+        minLeading: minLeading, idealLeading: ideal)
     }
     let open = compute(searchCollapsed: false)
     guard open.searchWidth == nil else { return open }

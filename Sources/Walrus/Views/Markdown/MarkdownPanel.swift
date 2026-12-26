@@ -575,6 +575,7 @@ struct MarkdownDocumentPane: View {
       // model, so one owner per document keeps the link context equal across passes.
       MarkdownDocumentView(
         text: previewText, directory: doc.baseDirectory, acceptsLine: true,
+        joinsLines: doc.url.map { FileReference.isMarkdown($0.path) } ?? true,
         linkOwner: "markdown-panel-\(ObjectIdentifier(doc).hashValue)",
         refreshToken: doc.reloads
       ) { path in

@@ -608,13 +608,14 @@ struct AgentCards: View {
         let selected = active == spec.id
         let tint = Theme.agentColor(spec.id)
         Button { selection = spec.id } label: {
-          let card = HStack(spacing: 7) {
+          let card = HStack(spacing: 6) {
             AgentLogo(agent: spec.id, size: 13).opacity(selected ? 1 : 0.55)
             Text(spec.name)
               .font(Theme.ui(compact ? 12 : 12.5, selected ? .semibold : .regular))
               .foregroundStyle(selected ? Theme.text : Theme.textDim)
-              .lineLimit(1).minimumScaleFactor(compact ? 1 : 0.8)
+              .lineLimit(1).minimumScaleFactor(compact ? 0.9 : 0.8)
           }
+          .padding(.horizontal, 4)
           .frame(maxWidth: .infinity)
           .padding(.vertical, 9)
           .outlined(

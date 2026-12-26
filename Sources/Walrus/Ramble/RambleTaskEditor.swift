@@ -5,12 +5,14 @@ import WalrusCore
 struct AgentOptionPicker<Title: View>: View {
   @Binding var selection: String?
   let choices: [String]
+  /// How a choice reads; the selection stays the agent's own value.
+  var label: (String) -> String = { $0 }
   @ViewBuilder let title: Title
 
   var body: some View {
     Picker(selection: $selection) {
       Text("Agent default").tag(String?.none)
-      ForEach(choices, id: \.self) { Text($0).tag(String?.some($0)) }
+      ForEach(choices, id: \.self) { Text(label($0)).tag(String?.some($0)) }
     } label: {
       title
     }
@@ -18,8 +20,8 @@ struct AgentOptionPicker<Title: View>: View {
 }
 
 extension AgentOptionPicker where Title == Text {
-  init(_ title: String, selection: Binding<String?>, choices: [String]) {
-    self.init(selection: selection, choices: choices) { Text(title) }
+  init(_ title: String, selection: Binding<String?>, choices: [String], label: @escaping (String) -> String = { $0 }) {
+    self.init(selection: selection, choices: choices, label: label) { Text(title) }
   }
 }
 
@@ -85,7 +87,7 @@ struct RambleTaskEditor: View {
           AgentOptionPicker("Model", selection: $draft.model, choices: Self.modelChoices(offer, current: draft.model))
           AgentOptionPicker(
             "Effort", selection: $draft.effort,
-            choices: Self.effortChoices(offer, model: draft.model, current: draft.effort))
+            choices: Self.effortChoices(offer, model: draft.model, current: draft.effort), label: \.capitalized)
           TextField(
             "Branch", text: Binding(get: { draft.branch ?? "" }, set: { draft.branch = $0.isEmpty ? nil : $0 }),
             prompt: Text("ramble/\(RambleScheduler.slug(draft.title))-…"))
