@@ -16,6 +16,9 @@ import WalrusCore
 /// the first time), --fork advertises `session/fork`, which a `<pidfile>.nofork` file refuses,
 /// --no-load-copy refuses to load a copy and closes it, as codex-acp does, a `<pidfile>.slowfork`
 /// file makes copying take a second, and `<pidfile>.gone` makes every load fail;
+/// "hang" never answers, not even a Stop; "background" ends its turn with a background subagent
+/// running, "subfail" is refused with a foreground one running; a `<pidfile>.hang` file makes
+/// `initialize` hang and --no-load can't load sessions;
 /// "drip" streams one reply in two chunks a second apart;
 /// anything else replies "pong mode=<mode>". set_mode "bad" fails (and
 /// "full-access" with --refuse-full), "slow" answers; --no-modes advertises no modes (Grok)
@@ -55,7 +58,8 @@ while True:
     if "--log" in sys.argv:
         with open(pidfile + ".log", "a") as f: f.write("%s\n" % meth)
     if meth == "initialize":
-        caps = {"loadSession": True}
+        if os.path.exists(pidfile + ".hang"): time.sleep(60)
+        caps = {"loadSession": "--no-load" not in sys.argv}
         caps["promptCapabilities"] = {"image": "--image" in sys.argv, "embeddedContext": "--embedded" in sys.argv}
         res = {"protocolVersion": 1, "agentCapabilities": caps}
         if "--fork" in sys.argv: caps["sessionCapabilities"] = {"fork": {}}
@@ -118,13 +122,24 @@ while True:
         prompts += 1
         if "--replay" in sys.argv:
             with open(pidfile + ".history", "a") as f: f.write(json.dumps(p["prompt"]) + "\n")
-        text = p["prompt"][0].get("text", ""); sid = p["sessionId"]
+        said = [b for b in p["prompt"] if not b.get("text", "").startswith("<walrus-handoff>")]
+        text = said[0].get("text", ""); sid = p["sessionId"]
         if text == "crash":
             sys.stderr.write("boom crash\n"); sys.stderr.flush(); os._exit(9)
         elif text == "crashonce" and not os.path.exists(pidfile + ".crashed"):
             open(pidfile + ".crashed", "w").close(); os._exit(9)
         elif text == "crashonce":
             chunk(sid, "recovered"); reply(m["id"], {"stopReason": "end_turn"})
+        elif text == "hang":
+            time.sleep(60)
+        elif text in ("background", "subfail"):
+            background = text == "background"
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {
+                "sessionUpdate": "tool_call", "toolCallId": text, "title": "Task", "status": "pending",
+                "_meta": {"claudeCode": {"toolName": "Agent"}},
+                "rawInput": {"description": text, "prompt": "p", "run_in_background": background}}}})
+            if background: reply(m["id"], {"stopReason": "end_turn"})
+            else: send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "usage limit"}})
         elif text == "reject":
             send({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": "prompt refused"}})
         elif text == "closein":

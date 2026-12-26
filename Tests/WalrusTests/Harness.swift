@@ -176,6 +176,8 @@ final class FakeSubagentHost: SubagentHost {
   }
 
   func existingSession(_ id: UUID) -> ThreadSession? { sessions[id] }
+  var saved: [UUID: [ChatItem]] = [:]
+  func savedTranscript(_ id: UUID) async -> [ChatItem] { saved[id] ?? [] }
 
   func shutdownAll() {
     for s in sessions.values { s.terminateNow(grace: 0.5) }
