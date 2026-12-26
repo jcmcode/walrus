@@ -131,6 +131,25 @@ enum ThreadNavSnapshots: SnapshotArea {
     model.threadBecameVisible()
     check("jump forgotten after leaving", model.attentionJump == nil)
 
+    // Manual unread: stays marked while selected (including after palette close / refocus),
+    // is visited by ⇧⌘J, and clears once the user leaves and reopens the thread.
+    model.setManualUnread(true, thread: unread2.id)
+    check("manual unread set on active chat", model[unread: unread2.id])
+    model.showPalette = true
+    model.threadBecameVisible()
+    model.showPalette = false
+    model.threadBecameVisible(force: true)
+    check("manual unread survives palette close and refocus", model[unread: unread2.id])
+    model.setManualUnread(true, thread: unread.id)
+    check("manual unread is visited by attention", !model[unread: quiet.id] && model[unread: unread.id])
+    model.selection = quiet.id
+    model.threadBecameVisible()
+    model.selection = unread2.id
+    model.threadBecameVisible()
+    check("manual unread clears after leaving and reopening", !model[unread: unread2.id])
+    model.setManualUnread(false, thread: unread.id)
+    check("explicit mark as read clears manual unread", !model[unread: unread.id])
+
     // A subagent blocked on a permission sends ⇧⌘J to its owner, and opens the subagent.
     var child = thread(p1, "codex", "Run the migration", age: 30)
     child.parentThreadID = quiet.id
@@ -493,6 +512,7 @@ enum ThreadNavSnapshots: SnapshotArea {
         ("Toggle Terminal Panel", "j", [.command]),
         ("Previous Prompt", String(UnicodeScalar(NSUpArrowFunctionKey)!), [.command, .control]),
         ("Filter Threads", "f", [.command, .shift]),
+        ("Collapse Sidebar", "s", [.command, .control]),
       ]
       for (title, key, modifiers) in wanted {
         guard let found = item(title, in: menu) else {
