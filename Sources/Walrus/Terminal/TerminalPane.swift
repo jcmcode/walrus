@@ -44,6 +44,7 @@ final class TerminalCache {
   @ObservationIgnored private(set) var clean: Set<String> = []
   /// How each shell created here looks with nothing typed, read before the first key.
   @ObservationIgnored private(set) var emptyPrompts: [String: Tmux.InputLine] = [:]
+  @ObservationIgnored var reattaches = ReattachLimit()
   /// The terminal that has the keyboard now. Observed, unlike `lastFocused`.
   var typingSession: String?
   /// Last to have the keyboard: the one meant when the palette or a menu asks for output.
@@ -186,6 +187,7 @@ final class TerminalCache {
         }
       }
       self.states[name] = s
+      self.reattaches.attached(name)
       if self.focusWhenReady == name { self.focus(name) }
       // The config may have changed while this state was being built.
       if let latest = self.currentConfig, latest != config {

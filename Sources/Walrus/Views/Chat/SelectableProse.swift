@@ -556,7 +556,7 @@ final class ProseTextView: NSTextView {
     let p = CGPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
     let glyph = layout.glyphIndex(for: p, in: container)
     // The nearest glyph is returned even for a click in empty space.
-    guard layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(p)
+    guard glyph < layout.numberOfGlyphs, layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(p)
     else { return nil }
     let link = storage.attribute(.link, at: layout.characterIndexForGlyph(at: glyph), effectiveRange: nil)
     return (link as? URL) ?? (link as? String).flatMap(URL.init(string:))

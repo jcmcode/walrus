@@ -23,7 +23,7 @@ Every agent session, subagents included, gets `browser_*` tools on the same `wal
 - `BrowserTools.all` is the one table of tools. Settings lists each tool's `summary` from it, and a test checks that the guide in `SubagentSkill.browserMarkdown` describes every tool. MCP instructions and prompts use the browser grant and advertised features, so an older host gets only the basic guide. The guide's statements are promises about the code, so change them together.
 - A load that fails before showing anything is kept as `BrowserPage.failedURL`: WebKit reverts `url` to the previous page (or nil), and the address field and Reload use it instead.
 - Between agent actions, a dismissed dialog, file chooser or download is said in the pane's notice strip.
-- ⌘R, ⌘L, ⌘[ and ⌘] come from a key monitor (`BrowserKeys`) that acts only for the active browser pane, and not while the terminal panel, editor or file reader has the keyboard.
+- ⌘R, ⌘L, ⌘[ and ⌘] come from a key monitor (`BrowserKeys`) that acts only for the active browser pane while the keyboard is inside it. Opening an address moves the keyboard to the page.
 - There is no drag tool: a drag needs either WebKit's own drag session, which our events can't start, or synthetic events that each drag library reads differently. `browser_type` already picks options in a `select`, so there is no separate tool for that.
 - `BrowserChecks` drives real WebKit against a small local server and runs with the `Browser` snapshots (`PASS` / `FAIL` lines).
 - `acp-smoke <agent> "<prompt>" --browser` runs a headless page in-process and prints each call.

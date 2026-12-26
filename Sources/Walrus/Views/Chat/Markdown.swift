@@ -115,7 +115,26 @@ enum MarkdownParser {
         a[run.range].foregroundColor = Theme.blue
       }
     }
+    linkBareURLs(&a)
     return a
+  }
+
+  private static let urlDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+  /// A written-out `http://…` is a link too, as agents rarely bracket one. Code spans and existing
+  /// links are left as they are; anything without a scheme stays text.
+  private static func linkBareURLs(_ a: inout AttributedString) {
+    let plain = String(a.characters)
+    guard plain.contains("://"), let urlDetector else { return }
+    for match in urlDetector.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) {
+      guard let url = match.url, let found = Range(match.range, in: plain),
+        plain[found].lowercased().hasPrefix("http://") || plain[found].lowercased().hasPrefix("https://"),
+        let range = Range<AttributedString.Index>(match.range, in: a),
+        !a[range].runs.contains(where: { $0.link != nil || $0.inlinePresentationIntent?.contains(.code) == true })
+      else { continue }
+      a[range].link = url
+      a[range].foregroundColor = Theme.blue
+    }
   }
 
   private static func parse(_ text: String, checkpoint: inout Checkpoint, quoteDepth: Int = 0) -> [MDBlock] {

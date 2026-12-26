@@ -131,19 +131,18 @@ extension AppModel {
   func closeTerminalTab(_ tab: TerminalTabItem, in place: TerminalPlace) {
     let store = TerminalTabStore.shared
     guard store.tabs(for: place).count > 1 else { return }
-    confirmEndingTerminals(tab.id, sessions: [tab.sessionName]) { [weak self] in
-      self?.endTerminalTabs([tab], in: place)
-    }
+    confirmEndingTerminals([tab.sessionName], stillThere: {
+      store.tabs(for: place).count > 1 && store.tabs(for: place).contains { $0.id == tab.id }
+    }) { [weak self] in self?.endTerminalTabs([tab], in: place) }
   }
 
   func closeOtherTerminalTabs(than tab: TerminalTabItem, in place: TerminalPlace) {
     let others = TerminalTabStore.shared.tabs(for: place).filter { $0.id != tab.id }
     guard !others.isEmpty else { return }
-    confirmEndingTerminals(tab.id, sessions: others.map(\.sessionName)) { [weak self] in
-      // The tab to keep may have gone while the question was up.
-      guard TerminalTabStore.shared.tabs(for: place).contains(where: { $0.id == tab.id }) else { return }
-      self?.endTerminalTabs(others, in: place)
-    }
+    // Only while the tab to keep is still there.
+    confirmEndingTerminals(others.map(\.sessionName), stillThere: {
+      TerminalTabStore.shared.tabs(for: place).contains { $0.id == tab.id }
+    }) { [weak self] in self?.endTerminalTabs(others, in: place) }
   }
 
   private func endTerminalTabs(_ tabs: [TerminalTabItem], in place: TerminalPlace) {
@@ -154,8 +153,7 @@ extension AppModel {
     if typing { focusTerminal(store.activeTab(for: place).sessionName) }
   }
 
-  /// The keyboard is in a panel tab, so ⌘T adds one. Observed, for the File menu's title; the
-  /// action itself asks the window.
+  /// The keyboard is in a panel tab, so ⌘T adds one. Observed, so the File menu's title follows.
   var terminalPanelTyping: Bool {
     guard showTerminal, let session = TerminalCache.shared.typingSession, let place = terminalPlace else { return false }
     return TerminalTabStore.shared.tabs(for: place).contains { $0.sessionName == session }

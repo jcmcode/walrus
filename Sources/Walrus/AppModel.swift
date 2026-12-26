@@ -213,8 +213,8 @@ final class AppModel {
   @ObservationIgnored private var recentPanes: [UUID] = []
   /// Browser pages the user detached: re-showing one must not make it a companion again.
   @ObservationIgnored private var detachedBrowsers = Set<UUID>()
-  /// Terminals whose close (`requestCloseScratch`) is waiting on tmux or its alert.
-  @ObservationIgnored var pendingScratchCloses = Set<UUID>()
+  /// Terminal sessions whose close (`confirmEndingTerminals`) is waiting on tmux or its alert.
+  @ObservationIgnored var pendingTerminalCloses = Set<String>()
   /// Chats with terminals stashed off screen. Each row observes only its own entry.
   @ObservationIgnored private var stashedTerminalOwners = Set<UUID>()
 

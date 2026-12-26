@@ -240,8 +240,12 @@ extension AppModel {
       ScratchWindows.openWindow(for: item, tabbingInto: window)
       return
     }
-    // Typing in the terminal panel, ⌘T means what it does in any terminal app.
-    if isMainWindowKey, showTerminal, TerminalPanelMarker.hasKeyboard { return newTerminalTab() }
+    // Typing in the terminal panel, ⌘T means what it does in any terminal app. The same test as the
+    // File menu's title, so the two agree.
+    if terminalPanelTyping, !showPalette, mainWindow?.attachedSheet == nil {
+      if !isMainWindowKey { showMainWindow() }
+      return newTerminalTab()
+    }
     // Bring the main window forward unless a sheet is waiting on the user.
     if !isMainWindowKey {
       guard mainWindow?.attachedSheet == nil else { return }
@@ -364,31 +368,36 @@ extension AppModel {
   /// Confirms before closing a terminal with a non-shell foreground process.
   func requestCloseScratch(_ id: UUID) {
     guard let entry = ScratchStore.shared.entry(id), entry.item.isTerminal else { return closeScratch(id) }
-    confirmEndingTerminals(id, sessions: [ScratchWindows.sessionName(id)]) { [weak self] in
-      guard ScratchStore.shared.entry(id) != nil else { return }
-      self?.closeScratch(id)
+    confirmEndingTerminals([ScratchWindows.sessionName(id)], stillThere: { ScratchStore.shared.entry(id) != nil }) {
+      [weak self] in self?.closeScratch(id)
     }
   }
 
   /// Runs `close`, asking first when something other than a shell holds one of `sessions`. Queries
-  /// tmux off the main thread with a 0.5s timeout (closes without asking if unknown). Repeats for
-  /// the same `id` while one is waiting are dropped.
-  func confirmEndingTerminals(_ id: UUID, sessions: [String], close: @escaping @MainActor () -> Void) {
-    guard pendingScratchCloses.insert(id).inserted else { return }
+  /// tmux off the main thread with a 0.5s timeout (closes without asking if unknown). A repeat for
+  /// the same sessions while one is waiting is dropped. `stillThere` is asked before the question
+  /// and again after it: the terminals can go meanwhile.
+  func confirmEndingTerminals(
+    _ sessions: [String], stillThere: @escaping @MainActor () -> Bool, close: @escaping @MainActor () -> Void
+  ) {
+    let key = sessions.joined(separator: " ")
+    guard pendingTerminalCloses.insert(key).inserted else { return }
     Task {
-      defer { pendingScratchCloses.remove(id) }
+      defer { pendingTerminalCloses.remove(key) }
       let running = await Task.detached(priority: .userInitiated) {
         sessions.compactMap { Tmux.foregroundCommand($0, timeout: 0.5) }.filter { !Tmux.isShell($0) }
       }.value
+      guard stillThere() else { return }
       guard let first = running.first else { return close() }
-      let one = sessions.count == 1
-      let alert = NSAlert(
-        running.count == 1 ? "End the running process “\(first)”?" : "End \(running.count) running processes?",
-        one ? "Closing this terminal ends its shell and everything running in it."
-          : "Closing these terminals ends their shells and everything running in them, including "
-            + running.map { "“\($0)”" }.joined(separator: ", ") + ".",
-        buttons: [one ? "End Terminal" : "End Terminals", "Cancel"])
-      if alert.runModal() == .alertFirstButtonReturn { close() }
+      let alert = sessions.count == 1
+        ? NSAlert(
+          "End the running process “\(first)”?", "Closing this terminal ends its shell and everything running in it.",
+          buttons: ["End Terminal", "Cancel"])
+        : NSAlert(
+          "Close \(sessions.count) terminals?",
+          "Still running in them: \(running.map { "“\($0)”" }.joined(separator: ", ")). Closing ends it.",
+          buttons: ["Close Terminals", "Cancel"])
+      if alert.runModal() == .alertFirstButtonReturn, stillThere() { close() }
     }
   }
 
@@ -718,7 +727,6 @@ private struct ScratchTerminalView: View {
   let cwd: String
   let context: ScratchContext
   @Environment(AppModel.self) private var model
-  @State private var reattached = Date.distantPast
 
   private var name: String { ScratchWindows.sessionName(id) }
   private var title: String {
@@ -784,8 +792,7 @@ private struct ScratchTerminalView: View {
       guard let sessions, ScratchStore.shared.entry(id) != nil, TerminalCache.shared.ended.contains(name) else { return }
       guard sessions.contains(name) else { return model.closeScratch(id) }
       // A client that can't stay attached is left at the Restart button, not retried forever.
-      guard Date().timeIntervalSince(reattached) > 2 else { return }
-      reattached = Date()
+      guard TerminalCache.shared.reattaches.allow(name) else { return }
       TerminalCache.shared.remove(name)
       TerminalCache.shared.prepare(name: name, cwd: cwd, makeCommand: nil)
     }

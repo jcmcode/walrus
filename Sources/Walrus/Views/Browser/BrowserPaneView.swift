@@ -30,7 +30,7 @@ struct BrowserPaneView: View {
   var body: some View {
     VStack(spacing: 0) {
       BrowserBar(page: page, context: context)
-      BrowserToolbar(page: page, servers: servers, open: openServer, editing: $editingAddress)
+      BrowserToolbar(page: page, servers: servers, open: openServer, submitted: focusPage, editing: $editingAddress)
         .onChange(of: page.takeOverPending) { _, pending in
           // Keys must not reach the page while the agent's last action finishes.
           guard pending, let window = page.webView.window, let responder = window.firstResponder as? NSView,
@@ -108,8 +108,9 @@ struct BrowserPaneView: View {
     case .forward: page.userForward()
     case .address:
       editingAddress = true
-      // Once the field has the keyboard, so typing replaces the old address.
-      DispatchQueue.main.async { [window = page.webView.window] in
+      // Once the field has the keyboard, so typing replaces the old address. The keyboard was in
+      // this pane, whose only text is the address: a tick too early finds the page and does nothing.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [window = page.webView.window] in
         (window?.firstResponder as? NSText)?.selectAll(nil)
       }
     }
@@ -119,6 +120,12 @@ struct BrowserPaneView: View {
     page.userOpen(server.address)
     editingAddress = false
     servers.leave()
+    focusPage()
+  }
+
+  /// As a browser does once an address is entered, which also keeps its shortcuts at hand.
+  private func focusPage() {
+    DispatchQueue.main.async { [page] in _ = page.webView.window?.makeFirstResponder(page.webView) }
   }
 }
 
@@ -255,9 +262,9 @@ private struct LocalServerList: View {
   }
 }
 
-/// ⌘R, ⌘L, ⌘[ and ⌘] while this is the active pane. A monitor rather than SwiftUI shortcuts, so it
-/// wins over a subagent's ⌘[ in another pane, and can leave the keys alone when the user is typing
-/// in the terminal panel or the editor.
+/// ⌘R, ⌘L, ⌘[ and ⌘] while this is the active pane and the keyboard is in it (the page or the
+/// address): a field elsewhere keeps its keys. A monitor rather than SwiftUI shortcuts, so it wins
+/// over a subagent's ⌘[ in another pane.
 struct BrowserKeys: NSViewRepresentable {
   enum Key: String { case reload = "r", address = "l", back = "[", forward = "]" }
 
@@ -283,8 +290,7 @@ struct BrowserKeys: NSViewRepresentable {
         event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
         let key = event.charactersIgnoringModifiers.flatMap({ Key(rawValue: $0.lowercased()) }),
         let window, let model, model.showingWorkspace, !model.codeHidesPanes, !model.showPalette, model.peek == nil,
-        window.attachedSheet == nil, !(window.firstResponder is WalrusTerminalView), !TerminalPanelMarker.hasKeyboard,
-        !MarkdownPanelHitArea.holdsKeyboard(in: window), !FileReaderMarker.hasKeyboard
+        window.attachedSheet == nil, let focused = FocusedRect.of(window), FocusedRect.contains(self, focused)
       else { return event }
       perform(key)
       return nil
@@ -446,6 +452,8 @@ private struct BrowserToolbar: View {
   let page: BrowserPage
   let servers: ServerSuggestions
   let open: (LocalServer) -> Void
+  /// A typed address was opened.
+  let submitted: () -> Void
   var editing: FocusState<Bool>.Binding
   @State private var address = ""
   /// Narrow-pane mode (<460pt): drops Take Over label and moves Open-in-Browser to size menu.
@@ -459,7 +467,8 @@ private struct BrowserToolbar: View {
       navButton(page.isLoading ? "xmark" : "arrow.clockwise", help: page.isLoading ? "Stop (⌘R)" : "Reload (⌘R)",
                 enabled: (page.url != nil || page.failedURL != nil) && !held) { page.userReload() }
       HStack(spacing: 5) {
-        Image(systemName: page.url?.scheme == "https" ? "lock.fill" : "network")
+        // No lock for an address that never loaded.
+        Image(systemName: page.failedURL == nil && page.url?.scheme == "https" ? "lock.fill" : "network")
           .font(.system(size: 9)).foregroundStyle(Theme.textFaint)
         TextField(page.allowExternal ? "Address or localhost:3000" : "Local address, e.g. localhost:3000", text: $address)
           .textFieldStyle(.plain)
@@ -473,6 +482,7 @@ private struct BrowserToolbar: View {
             guard !address.trimmingCharacters(in: .whitespaces).isEmpty else { return }
             page.userOpen(address)
             editing.wrappedValue = false
+            submitted()
           }
           .onKeyPress(.downArrow) { servers.move(1) ? .handled : .ignored }
           .onKeyPress(.upArrow) { servers.move(-1) ? .handled : .ignored }

@@ -32,6 +32,7 @@ enum BrowserChecks {
     checkFailedLoad(rig, page)
     checkRefusals(rig, page)
     checkKeys(rig, page)
+    checkBareLinks()
   }
 
   static func check(_ ok: Bool, _ what: String) {
@@ -693,13 +694,22 @@ enum BrowserChecks {
       Snapshots.spin(0.2)
       return taken
     }
-    check(press("l") && pane.editingAddress, "⌘L puts the keyboard in the address")
+    pane.window.makeFirstResponder(nil)
+    check(!press("r") && !press("l"), "with the keyboard outside the pane the keys pass")
+    pane.window.makeFirstResponder(page.webView)
+    check(press("l") && pane.editingAddress, "⌘L goes from the page to the address")
     let text = pane.window.firstResponder as? NSText
     check(text.map { $0.selectedRange.length == ($0.string as NSString).length && !$0.string.isEmpty } == true, "⌘L selects the address")
     check(press("r") && press("[") && press("]"), "⌘R, ⌘[ and ⌘] are the pane's")
     check(!press("r", [.command, .shift]) && !press("t") && !press("r", []), "other keys pass")
     monitor.active = false
     check(!press("r") && !press("["), "an inactive pane leaves them alone")
+  }
+
+  private static func checkBareLinks() {
+    let text = MarkdownParser.inline("Running at http://localhost:5173/app. Not `http://localhost:1` or localhost:2, [docs](https://x.test/a).")
+    let links = text.runs.compactMap { run in run.link.map { "\(String(text[run.range].characters)) \($0.absoluteString)" } }
+    check(links == ["http://localhost:5173/app http://localhost:5173/app", "docs https://x.test/a"], "a written-out URL is a link, code is not: \(links)")
   }
 
   // MARK: - Requests

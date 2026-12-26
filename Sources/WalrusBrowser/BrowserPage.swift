@@ -261,6 +261,8 @@ public final class BrowserPage {
       webView.stopLoading()
     } else if let failedURL {
       userOpen(failedURL.absoluteString)  // through the policy, which may have changed since
+      // Refused now: the notice says why, and Reload shouldn't stay on it.
+      if (try? BrowserURLPolicy.resolve(failedURL.absoluteString, allowExternal: allowExternal)) == nil { self.failedURL = nil }
     } else if webView.url != nil {
       webView.reload()
     }
