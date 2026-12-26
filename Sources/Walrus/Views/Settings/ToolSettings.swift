@@ -1,13 +1,31 @@
 import AppKit
 import SwiftUI
+import UserNotifications
 import WalrusCore
 
 struct NotificationSettings: View {
   @Environment(AppModel.self) private var model
+  /// Snapshots set this: isolated runs never ask macOS.
+  var previewBlocked = false
+  @State private var blocked = false
 
   var body: some View {
     @Bindable var model = model
     SettingsPage {
+      if blocked || previewBlocked {
+        SettingsSection {
+          HStack {
+            SettingLabel(.notifyBlocked, "Nothing below shows a banner until you allow them.")
+            Spacer()
+            Button("Open System Settings") {
+              if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                NSWorkspace.shared.open(url)
+              }
+            }
+          }
+          .setting(.notifyBlocked)
+        }
+      }
       SettingsSection("Agents") {
         SettingToggle(.notifyThreads, "You can also mute a single thread from its menu.", isOn: $model.config.notifications)
         NotificationEventToggles().setting(.notifyEvents)
@@ -19,6 +37,17 @@ struct NotificationSettings: View {
         SettingToggle(.notifyUsage, isOn: $model.config.notifyUsage)
       }
     }
+    .task { await readPermission() }
+    // Coming back from System Settings.
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      Task { await readPermission() }
+    }
+  }
+
+  private func readPermission() async {
+    // Without a bundle there is no notification center to ask.
+    guard !Snapshots.isIsolatedRun, Bundle.main.bundleIdentifier != nil else { return }
+    blocked = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus == .denied
   }
 }
 

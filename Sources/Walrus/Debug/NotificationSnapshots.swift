@@ -51,6 +51,9 @@ enum NotificationSnapshots: SnapshotArea {
     s.shot("menubar-panel", CGSize(width: 320, height: 640), settle: 0.4) {
       MenuBarPanelView(onJump: { _ in }, onNewThread: {}, onOpen: {}, onQuit: {})
     }
+    s.shot("notif-settings-blocked", CGSize(width: 624, height: 520), settle: 0.4) {
+      NotificationSettings(previewBlocked: true)
+    }
     let idleModel = AppModel(store: m.store)
     /// The idle and the busy label beside another app's icon, on a dark or a light menu bar.
     func menuBar(ink: Color, bar: Color) -> some View {

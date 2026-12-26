@@ -116,8 +116,10 @@ private struct MenuThreadRow: View {
         VStack(alignment: .leading, spacing: 1) {
           Text(thread.title).font(Theme.ui(12, .medium)).foregroundStyle(Theme.text).lineLimit(1)
           HStack(spacing: 6) {
-            Text(model.agentName(thread.agent))
-              .font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted)
+            // The list spans every project.
+            Text([model.agentName(thread.agent), model.projects.count > 1 ? model.project(for: thread).map(model.menuName) : nil]
+              .compactMap { $0 }.joined(separator: " · "))
+              .font(Theme.ui(10.5)).foregroundStyle(Theme.textMuted).lineLimit(1)
             DeviceMark(thread: thread)
           }
         }

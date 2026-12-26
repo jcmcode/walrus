@@ -183,6 +183,16 @@ func islandActivityTests(_ t: T) throws {
 
   // Bounded live summaries stop at the current turn boundary and handle long prefixes/lines.
   t.eq(IslandActivity.permissionSummary(prompt), "Run swift test")
+
+  // The command shown beside Allow comes from the tool input, with nothing hidden in it.
+  func asking(_ input: String?, kind: String = "execute") -> PermissionPrompt {
+    PermissionPrompt(id: "c", tool: ToolInfo(id: "c", title: "Tidy up", kind: kind, rawInput: input), options: [])
+  }
+  t.eq(IslandActivity.permissionCommand(asking(#"{"command":"make\n\trm -rf x\u202e"}"#)), "make ⏎  rm -rf x⟨U+202E⟩")
+  t.eq(IslandActivity.permissionCommand(asking(#"{"command":"  "}"#)), nil)
+  t.eq(IslandActivity.permissionCommand(asking(#"{"command":"ls"}"#, kind: "edit")), nil)
+  t.eq(IslandActivity.permissionCommand(asking(nil)), nil)
+  t.eq(IslandActivity.permissionCommand(asking(#"{"command":"abcdefghijkl"}"#), limit: 6), "abcd … kl")
   let crossTurnItems = [
     ChatItem(kind: .tool, tool: ToolInfo(id: "old", title: "Old pending tool", kind: "edit", status: "in_progress")),
     ChatItem(kind: .user, text: "New prompt"),

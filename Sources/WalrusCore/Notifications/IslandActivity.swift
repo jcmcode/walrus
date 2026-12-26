@@ -220,6 +220,29 @@ package struct IslandActivity: Equatable {
     nonEmptyLine(permission?.tool?.title) ?? "Approval required"
   }
 
+  /// The command Allow would run, to show beside the button. Line breaks and characters that draw
+  /// nothing are spelled out, and a very long one keeps both ends, where the surprises are.
+  package static func permissionCommand(_ permission: PermissionPrompt?, limit: Int = 600) -> String? {
+    guard let command = permission?.tool.flatMap(NotificationText.command(of:)) else { return nil }
+    let text = command.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { return nil }
+    func shown(_ part: Substring) -> String {
+      var out = ""
+      for scalar in part.unicodeScalars {
+        if scalar == "\n" { out += " ⏎ " }
+        else if scalar == "\t" || scalar == "\r" { out += " " }
+        else if NotificationText.isUndisplayed(scalar) {
+          out += "⟨U+\(String(scalar.value, radix: 16, uppercase: true))⟩"
+        } else {
+          out.unicodeScalars.append(scalar)
+        }
+      }
+      return out
+    }
+    guard text.count > limit else { return shown(text[...]) }
+    return shown(text.prefix(limit * 2 / 3)) + " … " + shown(text.suffix(limit / 3))
+  }
+
   /// Doesn't scan full transcripts.
   package static func liveSummary(items: [ChatItem], permission: PermissionPrompt?, phase: Phase) -> String? {
     switch phase {
