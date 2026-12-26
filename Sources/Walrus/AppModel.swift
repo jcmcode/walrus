@@ -828,6 +828,23 @@ final class AppModel {
     }
   }
 
+  /// Puts a sent message back in the message box: its text now, its files once they are copied.
+  func reusePrompt(_ text: String, attachments: [Attachment], thread: UUID) {
+    if !text.isEmpty { insertIntoComposer(text, thread: thread) }
+    guard !attachments.isEmpty else { return }
+    Task {
+      let files = await Task.detached(priority: .userInitiated) {
+        attachments.compactMap { AttachmentStaging.reused($0) }
+      }.value
+      guard threadInfo(for: thread) != nil else {
+        await Task.detached(priority: .utility) { for a in files { AttachmentStaging.discard(a) } }.value
+        return
+      }
+      if files.count < attachments.count, !Snapshots.isIsolatedRun { NSSound.beep() }
+      attach(files, to: thread)
+    }
+  }
+
   /// Takes attachments out of the tray without sending. Images that staging copied into the
   /// attachments folder are deleted; the user's own files aren't.
   func removeAttachments(_ removed: [Attachment], from thread: UUID) {

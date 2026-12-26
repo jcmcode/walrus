@@ -167,7 +167,19 @@ func attachmentStagingTests(_ t: T) throws {
 
   // Discard deletes only what staging made (and its per-copy folder), never user files.
   let copied = got[1]
+  // Reusing a sent message copies what staging made, so taking it out of the tray again leaves the
+  // message's own file alone.
+  let reused = AttachmentStaging.reused(copied, dir: copies)
+  t.expect(reused != nil && reused?.path != copied.path && reused?.id != copied.id)
+  t.eq(reused?.name, copied.name)
+  if let reused {
+    t.expect(FileManager.default.contentsEqual(atPath: reused.path, andPath: copied.path))
+    AttachmentStaging.discard(reused, dir: copies)
+  }
+  t.expect(FileManager.default.fileExists(atPath: copied.path))
+  t.eq(AttachmentStaging.reused(got[0], dir: copies)?.path, got[0].path)
   AttachmentStaging.discard(copied, dir: copies)
+  t.expect(AttachmentStaging.reused(copied, dir: copies) == nil, "its file is gone")
   t.expect(!FileManager.default.fileExists(atPath: copied.path))
   t.expect(!FileManager.default.fileExists(atPath: (copied.path as NSString).deletingLastPathComponent))
   AttachmentStaging.discard(got[0], dir: copies)

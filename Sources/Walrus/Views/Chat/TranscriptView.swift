@@ -65,6 +65,7 @@ struct TranscriptView: View {
       }
       .font(.system(size: model.config.chatFontSize))
       .environment(\.chatFontSize, model.config.chatFontSize)
+      .environment(\.transcriptThread, threadID)
       .environment(\.fileLinks, FileLinkContext(baseDir: cwd, owner: threadID.uuidString, acceptsLine: true) { [model] in
         model.openFile($0, in: threadID)
       })
@@ -243,7 +244,7 @@ private struct TranscriptMessageRow: View, Equatable {
   var body: some View {
     // Built here: a stored closure would make every row compare unequal.
     ChatItemView(item: item, cwd: cwd, live: live, disclosures: disclosures,
-      onReuse: { [model, threadID] in model.insertIntoComposer($0, thread: threadID) }
+      onReuse: { [model, threadID] in model.reusePrompt($0, attachments: $1, thread: threadID) }
     ) { [model, threadID] path in
       model.openFile(path, in: threadID)
     }
@@ -568,7 +569,7 @@ struct ChatItemView: View {
   var live = false
   var disclosures: TranscriptDisclosures?
   /// Puts a user prompt back into the composer. Nil (subagent drawers, previews) hides the action.
-  var onReuse: ((String) -> Void)? = nil
+  var onReuse: ((String, [Attachment]) -> Void)? = nil
   var onOpenFile: ((String) -> Void)? = nil
 
   var body: some View {
@@ -654,12 +655,39 @@ enum MessageActions {
   static let restingOpacity = 0.6
 }
 
+/// Bumped at midnight, when "14:05" stops meaning today.
+@MainActor
+@Observable
+private final class CurrentDay {
+  static let shared = CurrentDay()
+  private(set) var changes = 0
+
+  private init() {
+    NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { _ in
+      MainActor.assumeIsolated { CurrentDay.shared.changes += 1 }
+    }
+  }
+}
+
+private struct MessageTimeText: View {
+  let date: Date
+
+  var body: some View {
+    let _ = CurrentDay.shared.changes
+    Text(MessageTime.label(date))
+      .font(Theme.mono(9.5))
+      .foregroundStyle(Theme.textFaint)
+      .lineLimit(1)
+      .help(date.formatted(date: .complete, time: .standard))
+  }
+}
+
 private struct UserBubble: View {
   let text: String
   let date: Date
   let attachments: [Attachment]
   let onOpenImage: ((String) -> Void)?
-  var onReuse: ((String) -> Void)? = nil
+  var onReuse: ((String, [Attachment]) -> Void)? = nil
   @State private var hover = false
   @State private var copied = false
 
@@ -681,23 +709,21 @@ private struct UserBubble: View {
         }
 
         HStack(spacing: 8) {
-          Text(date, format: .dateTime.hour().minute())
-            .font(Theme.mono(9.5))
-            .foregroundStyle(Theme.textFaint)
+          MessageTimeText(date: date)
           if !text.isEmpty {
             CopyTextButton(text: text, copied: $copied, duration: 1.2) { icon in
               icon.font(.system(size: 9.5))
             }
             .help("Copy prompt")
-            if let onReuse {
-              Button { onReuse(text) } label: {
-                Image(systemName: "arrow.uturn.down")
-                  .font(.system(size: 9.5))
-                  .foregroundStyle(Theme.textMuted)
-              }
-              .buttonStyle(.plain)
-              .help("Reuse: put this prompt in the message box")
+          }
+          if let onReuse, !text.isEmpty || !attachments.isEmpty {
+            Button { onReuse(text, attachments) } label: {
+              Image(systemName: "arrow.uturn.down")
+                .font(.system(size: 9.5))
+                .foregroundStyle(Theme.textMuted)
             }
+            .buttonStyle(.plain)
+            .help("Reuse: put this message in the message box")
           }
         }
         .opacity(hover || copied ? 1 : MessageActions.restingOpacity)
@@ -740,9 +766,7 @@ private struct AssistantMessage: View {
       HStack(spacing: 8) {
         MessageCopyButton(text: text, iconSize: 9.5, copied: $copied)
           .help("Copy entire message")
-        Text(date, format: .dateTime.hour().minute())
-          .font(Theme.mono(9.5))
-          .foregroundStyle(Theme.textFaint)
+        MessageTimeText(date: date)
         if let worked, let label = TurnDuration.label(worked) {
           Text("Worked \(label)")
             .font(Theme.mono(9.5))

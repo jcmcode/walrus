@@ -128,7 +128,7 @@ enum ComposerSnapshots: SnapshotArea {
       .padding()
     }
     r.shot("user-bubble-actions", CGSize(width: 700, height: 110), settle: 0.3, hoverAt: CGPoint(x: 600, y: 40)) {
-      ChatItemView(item: ChatItem(kind: .user, text: "Why is this layout broken?"), onReuse: { _ in })
+      ChatItemView(item: ChatItem(kind: .user, text: "Why is this layout broken?"), onReuse: { _, _ in })
         .padding()
     }
     r.model.draftAttachments[s.thread.id] = nil

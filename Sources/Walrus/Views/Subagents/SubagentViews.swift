@@ -273,15 +273,29 @@ extension View {
 
 // MARK: - Transcript cards
 
+private struct TranscriptThreadKey: EnvironmentKey {
+  static let defaultValue: UUID? = nil
+}
+
+extension EnvironmentValues {
+  /// Whose transcript a card is in. A subagent opened from another's sheet has to be looked up
+  /// there, not in the chat the sheet is over.
+  var transcriptThread: UUID? {
+    get { self[TranscriptThreadKey.self] }
+    set { self[TranscriptThreadKey.self] = newValue }
+  }
+}
+
 /// The launching Agent/Task tool call. Click to open its own transcript.
 struct SubagentCard: View {
   let toolID: String
   let info: SubagentInfo
+  @Environment(\.transcriptThread) private var transcriptThread
   @State private var hover = false
 
   var body: some View {
     Button {
-      SubagentNavigator.shared.show(.native(toolID: toolID, ownerThreadID: nil))
+      SubagentNavigator.shared.show(.native(toolID: toolID, ownerThreadID: transcriptThread))
     } label: {
       HStack(spacing: 0) {
         VStack(alignment: .leading, spacing: 6) {
@@ -448,9 +462,21 @@ struct SubagentDetailView: View {
   }
 
   private func missingView(_ text: String) -> some View {
-    Text(text)
-      .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    VStack(spacing: 0) {
+      HStack {
+        if let previousTrailLabel {
+          subagentBackButton(previousTrailLabel) { nav.back() }
+        }
+        Spacer(minLength: 8)
+        subagentCloseButton { close() }
+      }
+      .padding(.horizontal, 18).padding(.vertical, 12)
+      .background(Theme.sidebar)
+      Hairline()
+      Text(text)
+        .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
   }
 
   private var previousTrailLabel: String? {
@@ -580,6 +606,7 @@ struct SubagentDetailView: View {
       }
       .onChange(of: kids.count) { if pinnedToBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
       .environment(\.fileLinks, links)
+      .environment(\.transcriptThread, thread.id)
     }
   }
 
