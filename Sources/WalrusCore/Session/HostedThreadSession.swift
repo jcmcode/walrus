@@ -243,20 +243,37 @@ final class HostedThreadSession: ThreadSession {
     super.init(thread: thread, spec: spec, cachedItems: cached, holdsQueue: false)
   }
 
+  /// The link to the host went while this agent was running. `reconnect` settles it.
+  private var lostLink = false
+  func linkLost(_ message: String) {
+    lostLink = true
+    status = .error
+    lastError = message
+  }
+
+  /// From here on `host` is asked and believed. What only the last client knew is dropped.
+  func move(to host: SessionHostClient) {
+    guard client !== host else { return }
+    client = host
+    hostStopCount = 0
+    hostHasSession = false
+    delivered = AppliedSubagents()  // sequences start again
+    switchingAgent = false  // the retired host's reply never comes
+    stopCount += 1  // a check begun against the retired host can't send to its replacement
+  }
+
   /// Views retain this mirror across a host swap. Restores previously live adapters; preloaded
   /// transcripts and terminal handoffs stay dormant until opened.
   func reconnect(to host: SessionHostClient) {
-    if client !== host {
-      hostStopCount = 0
-      hostHasSession = false
-      delivered = AppliedSubagents()  // sequences start again
-      switchingAgent = false  // the retired host's reply never comes
-      stopCount += 1  // a check begun against the retired host can't send to its replacement
-    }
-    client = host
+    // Back on a host that kept running: its attach already brought this mirror up to date.
+    let current = host.reattached && client === host && hostHasSession
+    move(to: host)
+    let lost = lostLink
+    lostLink = false
+    if current, !lost || isConnected || status != .idle { return }
     // The new host has no failed prompt for Retry to resend.
     if retryItemID != nil { retryItemID = nil }
-    guard isConnected || isBusy || !queued.isEmpty else { return }
+    guard isConnected || isBusy || !queued.isEmpty || lost else { return }
     // These belong to the retired process, even if the first action on the new host fails.
     isConnected = false
     installingAdapter = false

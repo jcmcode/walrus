@@ -34,6 +34,32 @@ private struct HostSettings: Equatable {
   }
 }
 
+/// Whether a lost session host is reconnected without asking: once, so a host that keeps failing
+/// isn't started over and over. After that the user decides.
+public struct HostReconnects {
+  /// A host that lasted this long after the last try had recovered.
+  static let settled: TimeInterval = 10 * 60
+  private var last: Date?
+
+  public init() {}
+
+  public mutating func allowsAutomatic(now: Date = Date()) -> Bool {
+    if let last, now.timeIntervalSince(last) < Self.settled { return false }
+    last = now
+    return true
+  }
+}
+
+/// What became of a host whose link was lost (`SessionHostClient.findHost`).
+public enum LostHost {
+  /// Running and answering: reattach.
+  case answering
+  /// Its process has ended: a new host can take over.
+  case gone
+  /// Running but not answering. Its agents may be working, so nothing may replace it.
+  case silent
+}
+
 /// The foreground app is the only consumer. Everything goes through `HostControlChannel` in the
 /// order issued, without holding the UI thread while the host is busy.
 @MainActor
@@ -48,8 +74,14 @@ public final class SessionHostClient {
   private var listening: Task<Void, Never>?
   private var browsing: Task<Void, Never>?
   public private(set) var closed = false
-  /// `onFailure` is called only once.
-  private var reportedFailure = false
+  /// The link dropped. `onFailure` is called only once.
+  public private(set) var isLost = false
+  /// Set once attached. Nil: this client never had a host.
+  package private(set) var hostPID: pid_t?
+  private var hostExited = false
+  private var hostWatch: DispatchSourceProcess?
+  /// Took over a running host instead of starting one.
+  public let reattached: Bool
   private var lastSettings: HostSettings?
   public private(set) var bridgePath = ""
   package private(set) var hostBuild: String?
@@ -125,6 +157,7 @@ public final class SessionHostClient {
       }
       probe.close()
     }
+    reattached = recovered != nil
     endpoint = recovered?.endpoint ?? SessionHostEndpoint()
     sequence = recovered?.sequence ?? 0
     let rpc = Self.connection(endpoint)
@@ -163,7 +196,7 @@ public final class SessionHostClient {
     }
   }
 
-  private static func connection(_ endpoint: SessionHostEndpoint) -> SubagentBridgeClient {
+  private nonisolated static func connection(_ endpoint: SessionHostEndpoint) -> SubagentBridgeClient {
     SubagentBridgeClient(socketPath: endpoint.socket, token: endpoint.server().token(for: endpoint.id))
   }
 
@@ -183,6 +216,7 @@ public final class SessionHostClient {
     do {
       try attachAndClaim()
       startingProcess = nil
+      watchHost()
       // Kept on disk while this window owns the host: after a crash or force quit the next launch
       // reattaches through it. It holds the control socket's key, in a 0700 directory, and goes
       // away on an explicit stop or a retired host. A stale sequence only repeats the last notices.
@@ -225,10 +259,77 @@ public final class SessionHostClient {
     }
   }
 
+  /// The one proof that a lost host is gone: a refused connection or silence isn't.
+  private func watchHost() {
+    guard let pid = rpc.peerPID else { return }
+    hostPID = pid
+    let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+    source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.hostExited = true } }
+    hostWatch = source
+    source.resume()
+    if kill(pid, 0) == -1 && errno == ESRCH { hostExited = true }
+  }
+
+  /// Look for the host this client lost, off the main thread, for up to `timeout`.
+  public func findHost(timeout: TimeInterval = 10) async -> LostHost {
+    let deadline = Date().addingTimeInterval(timeout)
+    while true {
+      if hostPID == nil || hostExited { return .gone }
+      let endpoint = endpoint
+      let left = max(0.5, deadline.timeIntervalSinceNow)
+      let answered = await Task.detached(priority: .userInitiated) { () -> Bool in
+        let probe = Self.connection(endpoint)
+        defer { probe.close() }
+        do {
+          try probe.connect()
+          _ = try probe.requestSync("host/offers", timeout: left)
+          return true
+        } catch let error as RPCError {
+          return error.code == RPCError.methodNotFound  // a host from before host/offers
+        } catch { return false }
+      }.value
+      if answered { return .answering }
+      if Date() >= deadline { return hostExited ? .gone : .silent }
+      try? await Task.sleep(for: .milliseconds(200))
+    }
+  }
+
+  /// Give up this lost link so a new client can take the same host over: what was still on its way
+  /// has failed and been applied, and nothing more arrives. Throws, changing nothing, when the
+  /// record the new client finds a running host by can't be written: it would start another.
+  public func letGo() throws {
+    guard !closed else { return }
+    channel.settle(timeout: Self.idleSettleTimeout)
+    if !hostExited, hostPID != nil { try writeHandoff() }
+    disconnect()
+  }
+
+  /// This client couldn't take over. Closed without telling the host anything.
+  public func discard() {
+    if let startingProcess, startingProcess.isRunning { startingProcess.terminate() }
+    startingProcess = nil
+    if !closed { disconnect() }
+  }
+
+  /// "Stop Agents and Quit" with the link lost. One dial and a short wait: a host that is gone or
+  /// silent doesn't hold up quitting. It sees this window exit either way.
+  public func stopLostHost() {
+    guard hostPID != nil, !hostExited else { return }
+    let probe = Self.connection(endpoint)
+    defer { probe.close() }
+    do {
+      try probe.connect()
+      _ = try probe.requestSync("host/quit", timeout: 3)
+      try? FileManager.default.removeItem(at: manifest)
+    } catch {
+      NSLog("walrus: could not stop the lost session host: %@", error.localizedDescription)
+    }
+  }
+
   /// Report it once and stop the polling loops; only a new client reattaches.
   private func connectionLost(_ message: String) {
-    guard !closed, !reportedFailure else { return }
-    reportedFailure = true
+    guard !closed, !isLost else { return }
+    isLost = true
     channel.connectionLost(SubagentBridgeServer.BridgeError.connectFailed(message))
     stopPolling()
     onFailure?(message)
@@ -454,6 +555,13 @@ public final class SessionHostClient {
     HostedThreadSession(thread: thread, spec: spec, cached: cached, client: self)
   }
 
+  /// Marks running chats as stopped until `reconnect` settles them.
+  public func linkLost(_ mirrors: [ThreadSession], message: String) {
+    for case let mirror as HostedThreadSession in mirrors where mirror.isBusy || mirror.isConnected {
+      mirror.linkLost(message)
+    }
+  }
+
   public func reconnect(_ mirrors: [ThreadSession]) {
     for case let mirror as HostedThreadSession in mirrors { mirror.reconnect(to: self) }
   }
@@ -520,6 +628,7 @@ public final class SessionHostClient {
     var incomplete: [UUID] = []
     for change in batch.changes {
       guard let mirror = sessionForDelivery?(change.state.thread) as? HostedThreadSession else { continue }
+      if !closed { mirror.move(to: self) }
       patchedRows += change.patches?.count ?? 0
       if !mirror.apply(change, sequence: batch.sequence) { incomplete.append(change.state.thread.id) }
     }

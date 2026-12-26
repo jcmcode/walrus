@@ -703,6 +703,14 @@ private extension CommandPalette {
           symbol: "waveform", tint: Theme.purple,
           action: { [model] in model.openRamble(d.id) }))
     }
+    if model.offersHostReconnect, !model.reconnectingHost {
+      out.append(
+        PaletteItem(
+          id: "host-reconnect", category: "Actions",
+          title: "Reconnect Agent Service", subtitle: "Chats can’t run until it is back",
+          symbol: "arrow.clockwise", tint: Theme.amber, searchText: "session host restart",
+          action: { [model] in model.reconnectSessionHost() }))
+    }
     out.append(
       PaletteItem(
         id: "setup-check", category: "Actions",

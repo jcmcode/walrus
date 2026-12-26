@@ -170,6 +170,7 @@ struct DocTopic: Identifiable {
     ]),
     DocTopic("Troubleshooting", symbol: "wrench.and.screwdriver", entries: [
       DocEntry("An agent is missing or won’t start", "Open **Settings › Agents**, expand the agent and click **Test**. If you’re signed out, sign in with the agent’s own command in a terminal. ⌘K › **Set Up Walrus…** checks for missing tools."),
+      DocEntry("“The agent service stopped”", "Agents run in a separate process. If it stops, Walrus reconnects once by itself. If that fails, click **Reconnect** in a chat, or press ⌘K and choose **Reconnect Agent Service**. Your chats are saved, but a turn that was running may need a new message to continue."),
       DocEntry("macOS blocks the first launch", "Walrus isn’t notarized by Apple yet. Open **System Settings › Privacy & Security** and click **Open Anyway**. You only need to do this once."),
       DocEntry("GitHub features don’t work", "Walrus needs the GitHub CLI. In a terminal, run `brew install gh`, then `gh auth login`."),
       DocEntry("Subagent or browser tools are missing", "Check the feature is on in **Settings › Subagents** or **Settings › Browser**, then click **Apply to Sessions** there. Busy chats and Terminal UI sessions pick it up when restarted."),

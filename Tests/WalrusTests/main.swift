@@ -188,6 +188,7 @@ runSuites([
   ("handoff.summarizer", handoffSummarizerTests),
   ("session.summary", transcriptSummaryTests),
   ("sessions.update-handoff", sessionHostTests),
+  ("sessions.host-recovery", sessionHostRecoveryTests),
   ("sessions.queue", promptQueueTests),
   ("sessions.steer", steeringTests),
   ("sessions.steer.live", steeringLiveTests),
