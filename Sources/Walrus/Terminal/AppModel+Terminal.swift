@@ -127,11 +127,38 @@ extension AppModel {
     focusTerminal(tab.sessionName)
   }
 
+  /// Asks first when something is running in it, as for a terminal beside a chat.
   func closeTerminalTab(_ tab: TerminalTabItem, in place: TerminalPlace) {
     let store = TerminalTabStore.shared
-    let typing = TerminalPanelMarker.hasKeyboard && store.activeTab(for: place).id == tab.id
-    store.closeTab(tab, for: place)
+    guard store.tabs(for: place).count > 1 else { return }
+    confirmEndingTerminals(tab.id, sessions: [tab.sessionName]) { [weak self] in
+      self?.endTerminalTabs([tab], in: place)
+    }
+  }
+
+  func closeOtherTerminalTabs(than tab: TerminalTabItem, in place: TerminalPlace) {
+    let others = TerminalTabStore.shared.tabs(for: place).filter { $0.id != tab.id }
+    guard !others.isEmpty else { return }
+    confirmEndingTerminals(tab.id, sessions: others.map(\.sessionName)) { [weak self] in
+      // The tab to keep may have gone while the question was up.
+      guard TerminalTabStore.shared.tabs(for: place).contains(where: { $0.id == tab.id }) else { return }
+      self?.endTerminalTabs(others, in: place)
+    }
+  }
+
+  private func endTerminalTabs(_ tabs: [TerminalTabItem], in place: TerminalPlace) {
+    let store = TerminalTabStore.shared
+    let typing = TerminalPanelMarker.hasKeyboard && terminalPlace == place
+      && tabs.contains { $0.id == store.activeTab(for: place).id }
+    for tab in tabs { store.closeTab(tab, for: place) }
     if typing { focusTerminal(store.activeTab(for: place).sessionName) }
+  }
+
+  /// The keyboard is in a panel tab, so ⌘T adds one. Observed, for the File menu's title; the
+  /// action itself asks the window.
+  var terminalPanelTyping: Bool {
+    guard showTerminal, let session = TerminalCache.shared.typingSession, let place = terminalPlace else { return false }
+    return TerminalTabStore.shared.tabs(for: place).contains { $0.sessionName == session }
   }
 
   // MARK: Running commands
@@ -237,6 +264,12 @@ extension AppModel {
   var terminalOutputChat: ThreadInfo? {
     let chat = terminalPlace?.thread.flatMap(threadInfo(for:)) ?? chromeThread
     return chat.flatMap { $0.archived || $0.isHidden ? nil : $0 }
+  }
+
+  /// A tab's recent output, into the chat's message. Nothing is sent.
+  func sendOutput(of tab: TerminalTabItem) {
+    guard let chat = terminalOutputChat else { return NSSound.beep() }
+    insertTerminalOutput(session: tab.sessionName, title: tab.displayTitle, into: chat.id)
   }
 
   /// The tab on show. `question` goes under the output. Nothing is sent.

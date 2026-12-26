@@ -44,6 +44,8 @@ final class TerminalCache {
   @ObservationIgnored private(set) var clean: Set<String> = []
   /// How each shell created here looks with nothing typed, read before the first key.
   @ObservationIgnored private(set) var emptyPrompts: [String: Tmux.InputLine] = [:]
+  /// The terminal that has the keyboard now. Observed, unlike `lastFocused`.
+  var typingSession: String?
   /// Last to have the keyboard: the one meant when the palette or a menu asks for output.
   @ObservationIgnored var lastFocused: String?
 

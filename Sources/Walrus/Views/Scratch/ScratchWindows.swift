@@ -240,6 +240,8 @@ extension AppModel {
       ScratchWindows.openWindow(for: item, tabbingInto: window)
       return
     }
+    // Typing in the terminal panel, ⌘T means what it does in any terminal app.
+    if isMainWindowKey, showTerminal, TerminalPanelMarker.hasKeyboard { return newTerminalTab() }
     // Bring the main window forward unless a sheet is waiting on the user.
     if !isMainWindowKey {
       guard mainWindow?.attachedSheet == nil else { return }
@@ -359,22 +361,34 @@ extension AppModel {
     }
   }
 
-  /// Confirms before closing a terminal with a non-shell foreground process. Queries tmux off
-  /// the main thread with a 0.5s timeout (closes without prompting if unknown) and deduplicates repeats.
+  /// Confirms before closing a terminal with a non-shell foreground process.
   func requestCloseScratch(_ id: UUID) {
     guard let entry = ScratchStore.shared.entry(id), entry.item.isTerminal else { return closeScratch(id) }
+    confirmEndingTerminals(id, sessions: [ScratchWindows.sessionName(id)]) { [weak self] in
+      guard ScratchStore.shared.entry(id) != nil else { return }
+      self?.closeScratch(id)
+    }
+  }
+
+  /// Runs `close`, asking first when something other than a shell holds one of `sessions`. Queries
+  /// tmux off the main thread with a 0.5s timeout (closes without asking if unknown). Repeats for
+  /// the same `id` while one is waiting are dropped.
+  func confirmEndingTerminals(_ id: UUID, sessions: [String], close: @escaping @MainActor () -> Void) {
     guard pendingScratchCloses.insert(id).inserted else { return }
-    let name = ScratchWindows.sessionName(id)
     Task {
       defer { pendingScratchCloses.remove(id) }
-      let command = await Task.detached(priority: .userInitiated) { Tmux.foregroundCommand(name, timeout: 0.5) }.value
-      guard ScratchStore.shared.entry(id) != nil else { return }
-      guard let command, !Tmux.isShell(command) else { return closeScratch(id) }
+      let running = await Task.detached(priority: .userInitiated) {
+        sessions.compactMap { Tmux.foregroundCommand($0, timeout: 0.5) }.filter { !Tmux.isShell($0) }
+      }.value
+      guard let first = running.first else { return close() }
+      let one = sessions.count == 1
       let alert = NSAlert(
-        "End the running process “\(command)”?",
-        "Closing this terminal ends its shell and everything running in it.",
-        buttons: ["End Terminal", "Cancel"])
-      if alert.runModal() == .alertFirstButtonReturn { closeScratch(id) }
+        running.count == 1 ? "End the running process “\(first)”?" : "End \(running.count) running processes?",
+        one ? "Closing this terminal ends its shell and everything running in it."
+          : "Closing these terminals ends their shells and everything running in them, including "
+            + running.map { "“\($0)”" }.joined(separator: ", ") + ".",
+        buttons: [one ? "End Terminal" : "End Terminals", "Cancel"])
+      if alert.runModal() == .alertFirstButtonReturn { close() }
     }
   }
 
@@ -704,6 +718,7 @@ private struct ScratchTerminalView: View {
   let cwd: String
   let context: ScratchContext
   @Environment(AppModel.self) private var model
+  @State private var reattached = Date.distantPast
 
   private var name: String { ScratchWindows.sessionName(id) }
   private var title: String {
@@ -734,6 +749,12 @@ private struct ScratchTerminalView: View {
             .buttonStyle(.plain)
             .help("Insert this terminal's recent output into the chat's message")
             .accessibilityLabel("Insert terminal output into the chat's message")
+            Button { model.sendTerminalOutput(ofPane: id, question: AppModel.explainOutput) } label: {
+              paneBarIcon("questionmark.bubble", size: 10)
+            }
+            .buttonStyle(.plain)
+            .help("Explain output: put it in the chat's message with a question, not sent")
+            .accessibilityLabel("Explain output")
           }
         }
       }
@@ -749,7 +770,24 @@ private struct ScratchTerminalView: View {
     .modifier(ScratchWindowChrome(id: id, terminal: true, context: context, title: title, documentURL: URL(fileURLWithPath: cwd)))
     // `exit` in the shell ends the tmux session: close the tab or window.
     .onChange(of: TerminalCache.shared.ended.contains(name)) { _, ended in
-      if ended { model.closeScratch(id) }
+      if ended { attachEnded() }
+    }
+  }
+
+  /// The attach process exiting isn't the shell exiting: ⌃B D detaches with everything still
+  /// running, and closing would kill it.
+  private func attachEnded() {
+    let name = name, cwd = cwd
+    Task {
+      // Nil when tmux can't answer, which must not end anything. Without tmux the process was the shell.
+      let sessions = await Task.detached { Tmux.available ? Tmux.checkedSessions() : [] }.value
+      guard let sessions, ScratchStore.shared.entry(id) != nil, TerminalCache.shared.ended.contains(name) else { return }
+      guard sessions.contains(name) else { return model.closeScratch(id) }
+      // A client that can't stay attached is left at the Restart button, not retried forever.
+      guard Date().timeIntervalSince(reattached) > 2 else { return }
+      reattached = Date()
+      TerminalCache.shared.remove(name)
+      TerminalCache.shared.prepare(name: name, cwd: cwd, makeCommand: nil)
     }
   }
 }
@@ -1045,7 +1083,7 @@ private struct ScratchRow: View {
     .buttonStyle(.plain)
     .overlay(alignment: .trailing) {
       if hovered {
-        Button { model.closeScratch(entry.id) } label: {
+        Button { model.requestCloseScratch(entry.id) } label: {
           Image(systemName: "xmark").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Theme.textDim)
             .frame(width: 16, height: 16).contentShape(Rectangle())
         }
@@ -1088,7 +1126,7 @@ private struct ScratchRowMenu: View {
       }
     }
     Divider()
-    Button(entry.item.isTerminal ? "Close Terminal" : "Close") { model.closeScratch(entry.id) }
+    Button(entry.item.isTerminal ? "Close Terminal" : "Close") { model.requestCloseScratch(entry.id) }
   }
 }
 
