@@ -69,6 +69,12 @@ extension AppModel {
   func openFolderInExternalEditor(_ path: String) {
     guard !Snapshots.isIsolatedRun else { return }
     let url = URL(fileURLWithPath: path, isDirectory: true)
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+      NSSound.beep()
+      postNotification(.error, "Didn't open \(url.lastPathComponent)", "This folder is no longer on disk.")
+      return
+    }
     if openInConfiguredEditor(url) { return }
     NSSound.beep()
     let editor = config.externalEditor.trimmingCharacters(in: .whitespacesAndNewlines)

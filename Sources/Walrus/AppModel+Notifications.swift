@@ -231,8 +231,8 @@ extension AppModel {
     guard let info = threadInfo(for: id), info.isSubagent,
       let owner = IslandActivity.owner(of: info, in: threads), owner != id
     else {
-      if notificationPrefs.manualUnreadHold.shouldSkipClear(for: id) { return }
-      markThreadRead(id)
+      // Still settle real news for a held chat while keeping only its manual unread mark.
+      markThreadRead(id, keepingManual: notificationPrefs.manualUnreadHold.shouldSkipClear(for: id))
       clearBanners(thread: id)
       return
     }
@@ -334,6 +334,10 @@ extension AppModel {
         self?.refreshMissingWorktrees()
         self?.projectSkills.refresh()
       }
+    }
+    // Keep a manually marked open chat unread across a relaunch until the user leaves and reopens it.
+    if let active = activeChat, notificationPrefs.state.isManuallyUnread(active.id) {
+      notificationPrefs.manualUnreadHold.hold(active.id, currentChat: active.id)
     }
     mainWindowKeyChanged()
     watchVisibleThread()
@@ -550,6 +554,7 @@ extension AppModel {
     } else {
       notificationPrefs.manualUnreadHold.release(thread)
       markThreadRead(thread)
+      clearBanners(thread: thread)
     }
   }
 }
@@ -672,7 +677,7 @@ struct ThreadMuteMenuItem: View {
 }
 
 struct ThreadUnreadMenuItem: View {
-  @Environment(AppModel.self) private var model
+  let model: AppModel
   let thread: ThreadInfo
 
   var body: some View {

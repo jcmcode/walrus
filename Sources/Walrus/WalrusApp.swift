@@ -461,7 +461,7 @@ struct WalrusCommands: Commands {
       // Not under a new chat, a board or a hidden/closed chat: it would change a thread the user can't see.
       .disabled(model.visibleChat.map { $0.isSubagent || $0.isHidden } ?? true)
       if let thread = model.visibleChat, !thread.archived && !thread.isSubagent && !thread.isHidden {
-        ThreadUnreadMenuItem(thread: thread)
+        ThreadUnreadMenuItem(model: model, thread: thread)
       }
       Button("Toggle Terminal Panel") { model.toggleTerminalPanel() }
         .keyboardShortcut("j")
@@ -557,10 +557,10 @@ struct WalrusCommands: Commands {
       }
       Button("Reload Terminal Config") { TerminalCache.shared.reloadConfig() }
       Button("Stop") {
-        if let t = model.visibleChat { model.existingSession(t.id)?.cancel() }
+        if let t = model.activeChat { model.existingSession(t.id)?.cancel() }
       }
       .keyboardShortcut(".")
-      .disabled(model.visibleChat == nil)
+      .disabled(model.activeChat == nil)
       Divider()
       TranscriptThreadCommands(model: model)
       Divider()

@@ -179,11 +179,11 @@ enum NavigationPalette {
           subtitle: thread.title, symbol: "arrow.up.forward.app",
           search: "vscode cursor zed xcode directory") { model.openFolderInExternalEditor(thread.cwd) }
     }
-    guard visible else { return out }
     if let session = model.existingSession(thread.id), session.isBusy {
       add("stop", "Stop", in: category, subtitle: thread.title, symbol: "stop.circle", tint: Theme.red, shortcut: "⌘.",
           search: "cancel interrupt") { session.cancel() }
     }
+    guard visible else { return out }
     // Rename/Delete live in the sidebar; delay 0.15s so the palette finishes closing before
     // the sidebar steals focus.
     func askSidebar(_ request: @escaping @MainActor () -> Void) {

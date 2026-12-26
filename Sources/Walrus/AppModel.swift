@@ -741,10 +741,11 @@ final class AppModel {
   }
 
   /// Only `threadBecameVisible` (or explicit Mark as Read) should call this.
-  func markThreadRead(_ id: UUID) {
-    let wasManual = notificationPrefs.state.isManuallyUnread(id)
+  /// `keepingManual` settles real news for a held chat without clearing its manual unread flag.
+  func markThreadRead(_ id: UUID, keepingManual: Bool = false) {
+    let wasManual = !keepingManual && notificationPrefs.state.isManuallyUnread(id)
     let wasFeed = notifications.unreadThreadIDs.contains(id)
-    guard wasManual || wasFeed || unreadThreads.contains(id) else { return }
+    guard wasManual || wasFeed || (!keepingManual && unreadThreads.contains(id)) else { return }
     if wasManual { notificationPrefs.update { $0.setManuallyUnread(false, thread: id) } }
     if wasFeed {
       notifications.markRead(thread: id)
@@ -1716,10 +1717,11 @@ final class AppModel {
     selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
   }
 
-  /// The active chat when the workspace panes are actually shown on screen, so destructive or
-  /// mutating commands never hit a chat hidden behind a board or closed beside the editor.
+  /// The active chat when its pane is actually visible (not hidden behind a board, code, a
+  /// zoomed companion terminal/browser, or closed beside the editor), so destructive or mutating
+  /// commands never hit a chat the user can't see.
   var visibleChat: ThreadInfo? {
-    showingWorkspace && !codeHidesPanes ? activeChat : nil
+    showingWorkspace && !codeHidesPanes ? watchedPane.flatMap(threadInfo(for:)) : nil
   }
 
   /// The selected thread, or the chat owning the selected terminal or browser, so panels don't come
@@ -2226,8 +2228,13 @@ final class AppModel {
     // One locked read-modify-write for the batch: Delete All Archived can remove hundreds.
     let deleted = Set(exclusive.map(\.id))
     if !deleted.isEmpty {
+      for id in deleted { notificationPrefs.manualUnreadHold.release(id) }
       notificationPrefs.update { state in
-        deleted.reduce(false) { changed, id in state.setMuted(false, thread: id) || changed }
+        deleted.reduce(false) { changed, id in
+          let unmuted = state.setMuted(false, thread: id)
+          let unreadCleared = state.setManuallyUnread(false, thread: id)
+          return changed || unmuted || unreadCleared
+        }
       }
     }
     for thread in exclusive.reversed() {

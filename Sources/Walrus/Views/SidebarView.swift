@@ -774,7 +774,7 @@ private struct ThreadRowMenu: View {
       }
     }
     if !thread.archived && !thread.isSubagent && !thread.isHidden {
-      ThreadUnreadMenuItem(thread: thread)
+      ThreadUnreadMenuItem(model: model, thread: thread)
     }
     ThreadMuteMenuItem(thread: thread)
     TranscriptExportMenuItems(thread: thread)
