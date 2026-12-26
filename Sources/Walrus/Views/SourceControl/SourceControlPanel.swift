@@ -63,7 +63,7 @@ private struct SourceControlContent: View {
         // The graph offers `git init` for this folder.
         placeholder(
           "Not a git repository", systemImage: "questionmark.folder", detail: cwd,
-          openGraph: s.project == nil ? nil : { openGraph(s) })
+          openGraph: s.project.flatMap { $0.isRemote ? nil : { openGraph(s) } })
       } else if !model.loaded {
         ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {

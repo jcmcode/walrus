@@ -52,7 +52,7 @@ struct TopBar: View {
           leadingCluster(room: room)
             .frame(maxWidth: layout.leadingMaxWidth, alignment: .leading)
             .background(alignment: .leading) {
-              leadingCluster(room: room)
+              leadingCluster(room: room, measuring: true)
                 .fixedSize()
                 .hidden()
                 .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded(.up) } action: { idealLeading = $0 }
@@ -129,7 +129,8 @@ struct TopBar: View {
 
   // MARK: Leading cluster (what you're looking at)
 
-  @ViewBuilder private func leadingCluster(room: CGFloat) -> some View {
+  /// `measuring` is the hidden copy that sizes the title: the same widths, nothing that animates.
+  @ViewBuilder private func leadingCluster(room: CGFloat, measuring: Bool = false) -> some View {
     if let pid = model.githubProject, let p = model.projects.first(where: { $0.id == pid }) {
       crumb(p.name, detail: "GitHub issues & pull requests", symbol: "tray.full")
     } else if let pid = model.gitGraphProject, let p = model.projects.first(where: { $0.id == pid }) {
@@ -150,7 +151,7 @@ struct TopBar: View {
         }
         ThreadTitleCluster(
           thread: t, session: model.existingSession(t.id), branch: git.summary(in: model.workPlace?.cwd)?.branch,
-          room: room - (project != nil ? 120 : 0))
+          room: room - (project != nil ? 120 : 0), measuring: measuring)
       }
     } else if let p = model.activeProject {
       HStack(spacing: 8) {
@@ -318,13 +319,19 @@ struct ThreadTitleCluster: View {
   var branch: String?
   @State private var switching = false
   let room: CGFloat
+  var measuring = false
 
   var body: some View {
     let showModel = room >= 470
     let place = model.workPlace
     let branchName = room >= 430 ? (branch ?? (place?.cwd == thread.cwd ? thread.branch : nil)) : nil
     HStack(spacing: 8) {
-      StatusDot(status: session?.status ?? .idle)
+      // `hidden()` leaves AppKit views mounted and animating, so the measured copy has none.
+      if measuring {
+        Color.clear.frame(width: 12, height: 12)
+      } else {
+        StatusDot(status: session?.status ?? .idle)
+      }
       Text(thread.title)
         .font(Theme.ui(12.5, .semibold))
         .foregroundStyle(Theme.text)
@@ -333,7 +340,11 @@ struct ThreadTitleCluster: View {
         .layoutPriority(1)
         .help(thread.title)
       if let page = model.browsers.page(thread: thread.id) {
-        ShowBrowserButton(page: page)
+        if measuring {
+          Color.clear.frame(width: 22, height: 22)
+        } else {
+          ShowBrowserButton(page: page)
+        }
       }
       agentBadge(showModel: showModel)
         .fixedSize()

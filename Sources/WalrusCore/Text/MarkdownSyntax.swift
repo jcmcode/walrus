@@ -65,6 +65,8 @@ public enum MarkdownLines {
     guard var out = lines.first else { return "" }
     // Indented code (which the renderer draws as a paragraph) stays as written.
     if out.hasPrefix("    ") || out.hasPrefix("\t") { return lines.joined(separator: "\n") }
+    // So does anything with HTML in it, where a line may mean something.
+    if lines.contains(where: isHTML) { return lines.joined(separator: "\n") }
     for (previous, line) in zip(lines, lines.dropFirst()) {
       let next = String(line.drop { $0 == " " || $0 == "\t" })
       let backslash = previous.reversed().prefix { $0 == "\\" }.count % 2 == 1
@@ -78,6 +80,24 @@ public enum MarkdownLines {
       }
     }
     return out
+  }
+
+  private static func isHTML(_ line: String) -> Bool {
+    line.drop { $0 == " " || $0 == "\t" }.hasPrefix("<") || line.contains("<!--") || line.contains("-->")
+  }
+
+  /// What would close the HTML comment or `<pre>` still open after `lines`, nil outside one. Only
+  /// a line that starts with the opener begins one, so `<!--` quoted in prose doesn't.
+  public static func openHTML(_ closer: String?, after lines: [String]) -> String? {
+    var closer = closer
+    for line in lines {
+      if closer == nil {
+        let t = line.drop { $0 == " " || $0 == "\t" }.lowercased()
+        if t.hasPrefix("<!--") { closer = "-->" } else if t.hasPrefix("<pre") { closer = "</pre>" }
+      }
+      if let c = closer, line.lowercased().contains(c) { closer = nil }
+    }
+    return closer
   }
 
   private static func trimmingEnd(_ s: String) -> String {
