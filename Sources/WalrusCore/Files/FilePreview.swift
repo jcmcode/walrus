@@ -47,10 +47,38 @@ package enum FilePreview {
       return (.image(image, pixels: pixels(of: source, shownAs: image)), size)
     }
     if viewer == .pdf { return (.pdf(data), size) }
-    guard !data.prefix(4096).contains(0) else { return (.unavailable("Binary file"), size) }
-    let source = asCSV ? CSVTable.source(from: data) : String(data: data, encoding: .utf8)
-    guard let text = source else { return (.unavailable("Non-UTF-8 text file"), size) }
+    if !asCSV, data.prefix(4096).contains(0) { return (.unavailable("Binary file"), size) }
+    guard let text = decodeText(data, csv: asCSV) else { return (.unavailable("Non-UTF-8 text file"), size) }
     return (.text(text), size)
+  }
+
+  /// Decodes UTF-8 text from file bytes, rejecting non-CSV binary files (NUL in the first 4 KB).
+  package static func decodeText(_ data: Data, csv: Bool) -> String? {
+    if !csv, data.prefix(4096).contains(0) { return nil }
+    return csv ? CSVTable.source(from: data) : String(data: data, encoding: .utf8)
+  }
+
+  /// Reads up to `limit` bytes from a regular file without blocking on FIFOs or special files.
+  package static func readRegularData(_ url: URL, limit: Int) -> Data? {
+    let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else { return nil }
+    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    defer { try? handle.close() }
+    var info = stat()
+    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, Int(info.st_size) <= limit else { return nil }
+    guard let data = try? handle.read(upToCount: limit + 1) ?? Data(), data.count <= limit else { return nil }
+    return data
+  }
+
+  /// Resolves a Markdown image `src` to a local file path, allowing `file://` URLs.
+  package static func localImagePath(_ src: String, cwd: String) -> String? {
+    if let url = URL(string: src), let scheme = url.scheme?.lowercased() {
+      guard scheme == "file" else { return nil }
+      let path = url.path
+      return path.isEmpty ? nil : URL(fileURLWithPath: path).standardizedFileURL.path
+    }
+    if src.contains("://") { return nil }
+    return FileReference.resolve(FileReference.markdownPath(src), cwd: cwd)?.absolutePath
   }
 
   /// Turned the way `image` came out: whether an orientation is applied depends on the format.

@@ -1236,8 +1236,7 @@ final class ScratchDocument {
     if info.st_size > maxBytes { return .tooLarge }
     guard let data = try? handle.read(upToCount: maxBytes + 1) ?? Data() else { return .unreadable }
     if data.count > maxBytes { return .tooLarge }
-    let source = CSVTable.isCSV(url.path) ? CSVTable.source(from: data) : String(data: data, encoding: .utf8)
-    guard let source else { return .unreadable }
+    guard let source = FilePreview.decodeText(data, csv: CSVTable.isCSV(url.path)) else { return .unreadable }
     return .text(source, target: target)
   }
 

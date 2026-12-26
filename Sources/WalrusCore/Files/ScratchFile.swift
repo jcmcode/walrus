@@ -5,22 +5,31 @@ public enum ScratchFile {
   /// Shared by the CSV inspector and its document editor.
   package static let maxDocumentBytes = 4_000_000
 
+  /// Resolves the final write target and returns a refusal message when saving must not proceed.
+  package static func writeRefusal(to destination: URL, expectedTarget: URL? = nil) -> String? {
+    let target = resolvedTarget(for: destination)
+    if let expectedTarget, target != expectedTarget {
+      return "The file now points to a different location. Reopen it or use Save As."
+    }
+    var entry = stat()
+    if lstat(target.path, &entry) == 0, entry.st_mode & S_IFMT != S_IFREG {
+      return "The destination must be a regular file or a link to one."
+    }
+    return nil
+  }
+
+  private static func resolvedTarget(for destination: URL) -> URL {
+    let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath()
+    return parent.appendingPathComponent(destination.lastPathComponent).resolvingSymlinksInPath()
+  }
+
   /// Atomic replacement must happen at a link's target. Compare it with the one the editor read, so
   /// a retargeted link cannot redirect an in-place save.
   @discardableResult
   package static func write(_ text: String, to destination: URL, expectedTarget: URL? = nil) throws -> URL {
-    let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath()
-    let target = parent.appendingPathComponent(destination.lastPathComponent).resolvingSymlinksInPath()
-    if let expectedTarget, target != expectedTarget {
-      throw CocoaError(.fileWriteUnknown, userInfo: [
-        NSLocalizedDescriptionKey: "The file now points to a different location. Reopen it or use Save As."
-      ])
-    }
-    var entry = stat()
-    if lstat(target.path, &entry) == 0, entry.st_mode & S_IFMT != S_IFREG {
-      throw CocoaError(.fileWriteUnknown, userInfo: [
-        NSLocalizedDescriptionKey: "The destination must be a regular file or a link to one."
-      ])
+    let target = resolvedTarget(for: destination)
+    if let refusal = writeRefusal(to: destination, expectedTarget: expectedTarget) {
+      throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: refusal])
     }
     try text.write(to: target, atomically: true, encoding: .utf8)
     return target
