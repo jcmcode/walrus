@@ -116,28 +116,44 @@ func gitBranchChangesTests(_ t: T) throws {
   t.eq(Git.branchBase(dir), nil)
   t.eq(Git.branchBase(dir + "/definitely-missing"), nil)
 
-  // Viewed marks track digests by path, advance to the next unviewed file, and clear on edit or removal.
+  // Viewed marks key by row identity (status + path + origPath), isolate D vs ? and renames, and
+  // ignore keys omitted from unchangedKeys so an in-flight poll never clears a newer mark.
   let f1 = GitFileChange(path: "one.txt", area: .unstaged, status: "M")
   let f2 = GitFileChange(path: "two.txt", area: .unstaged, status: "M")
   let f3 = GitFileChange(path: "three.txt", area: .untracked, status: "?")
-  var digests = [f1.path: "d1", f2.path: "d2", f3.path: "d3"]
+  let delRow = GitFileChange(path: "same.txt", area: .unstaged, status: "D")
+  let untrackedRow = GitFileChange(path: "same.txt", area: .untracked, status: "?")
+  let renA = GitFileChange(path: "c.txt", origPath: "a.txt", area: .unstaged, status: "R")
+  let renB = GitFileChange(path: "c.txt", origPath: "b.txt", area: .unstaged, status: "R")
+  t.expect(BranchReviewMarks.key(for: delRow) != BranchReviewMarks.key(for: untrackedRow))
+  t.expect(BranchReviewMarks.key(for: renA) != BranchReviewMarks.key(for: renB))
   var marks = BranchReviewMarks()
-  t.eq(marks.viewedCount(in: [f1, f2, f3], current: digests), 0)
-  t.expect(marks.toggle(f1, current: digests))
-  t.expect(marks.isViewed(f1, current: digests))
-  t.eq(marks.viewedCount(in: [f1, f2, f3], current: digests), 1)
-  t.eq(marks.nextUnviewed(after: f1.id, in: [f1, f2, f3], current: digests)?.id, f2.id)
-  digests[f1.path] = "d1-edited"
-  t.expect(!marks.isViewed(f1, current: digests))
-  marks.reconcile(files: [f1, f2, f3], current: digests)
-  t.eq(marks.viewedCount(in: [f1, f2, f3], current: digests), 0)
-  t.expect(marks.toggle(f2, current: digests))
-  t.expect(marks.toggle(f3, current: digests))
-  t.eq(marks.nextUnviewed(after: f3.id, in: [f1, f2, f3], current: digests)?.id, f1.id)
-  t.expect(marks.toggle(f1, current: digests))
-  t.eq(marks.nextUnviewed(after: f1.id, in: [f1, f2, f3], current: digests), nil)
+  let k1 = BranchReviewMarks.key(for: f1), k2 = BranchReviewMarks.key(for: f2), k3 = BranchReviewMarks.key(for: f3)
+  t.eq(marks.viewedCount(in: [f1, f2, f3]), 0)
+  marks.setViewed(f1, digest: "b:1:10:1:2:3")
+  t.expect(marks.isViewed(f1))
+  t.eq(marks.viewedCount(in: [f1, f2, f3]), 1)
+  t.eq(marks.nextUnviewed(after: f1.id, in: [f1, f2, f3])?.id, f2.id)
+  // Marking f2 while a poll checking only f1 is in flight preserves f2.
+  marks.setViewed(f2, digest: "b:1:11:1:2:4")
+  marks.reconcile(checked: [k1: "b:1:10:1:9:3"], validKeys: [k1, k2, k3], unchangedKeys: [k1])
+  t.expect(!marks.isViewed(f1), "changed stamp clears f1")
+  t.expect(marks.isViewed(f2), "in-flight poll must not clear newer mark on f2")
+  marks.setViewed(f3, digest: "b:1:12:1:2:5")
+  t.eq(marks.nextUnviewed(after: f3.id, in: [f1, f2, f3])?.id, f1.id)
+  marks.setViewed(f1, digest: "b:1:10:1:9:3")
+  t.eq(marks.nextUnviewed(after: f1.id, in: [f1, f2, f3]), nil)
+  // Reconciling a deleted + untracked pair keeps each independent.
+  marks.setViewed(delRow, digest: "b:0")
+  marks.setViewed(untrackedRow, digest: "b:1:5:1:2:9")
+  t.expect(marks.isViewed(delRow) && marks.isViewed(untrackedRow))
+  let kU = BranchReviewMarks.key(for: untrackedRow)
+  marks.reconcile(checked: [kU: "b:1:6:1:2:9"], validKeys: [BranchReviewMarks.key(for: delRow), kU], unchangedKeys: [kU])
+  t.expect(marks.isViewed(delRow), "editing untracked row keeps deleted row mark")
+  t.expect(!marks.isViewed(untrackedRow), "editing untracked row clears untracked mark")
+  _ = k3
 
-  // Real repo branch digests catch same-line-count unstaged edits, survive commit, and honor startRef.
+  // Real repo: lstat digest, rollbackNewWorktree, and explicit startRef.
   let r2 = makeRepo()
   let wt2 = r2 + "-wts"
   defer {
@@ -163,6 +179,46 @@ func gitBranchChangesTests(_ t: T) throws {
   } else {
     t.fail("addWorktreeRecordingStart with explicit startRef failed")
   }
+  // Rollback removes a newly created branch cut from a non-HEAD commit (altCommit is unmerged into main).
+  try git(r2, ["checkout", "-q", "main"])
+  if case .success(let made) = Git.addWorktreeRecordingStart(
+    repo: r2, branch: "rollback-new", root: wt2, startRef: "alt")
+  {
+    t.eq(made.start, altCommit)
+    let rb = Git.rollbackNewWorktree(
+      repo: r2, path: made.path, branch: "rollback-new", start: made.start, freshToken: made.freshToken)
+    t.expect(rb.isOK, "rollback of unmerged new branch succeeds")
+    t.eq(Git.branches(r2).contains("rollback-new"), false)
+    t.eq(FileManager.default.fileExists(atPath: made.path), false)
+  } else {
+    t.fail("addWorktreeRecordingStart for rollback-new failed")
+  }
+  // Rollback keeps a newly created branch if it moved past its start commit.
+  if case .success(let made) = Git.addWorktreeRecordingStart(
+    repo: r2, branch: "rollback-moved", root: wt2, startRef: "alt")
+  {
+    write(made.path, "extra.txt", "keep\n")
+    try git(made.path, ["add", "."])
+    try git(made.path, ["commit", "-qm", "move branch"])
+    let rb = Git.rollbackNewWorktree(
+      repo: r2, path: made.path, branch: "rollback-moved", start: made.start, freshToken: made.freshToken)
+    t.expect(!rb.isOK, "rollback refuses moved branch")
+    t.expect(Git.branches(r2).contains("rollback-moved"), "moved branch kept")
+  } else {
+    t.fail("addWorktreeRecordingStart for rollback-moved failed")
+  }
+  // Rollback leaves a pre-existing branch alone when start is nil.
+  try git(r2, ["branch", "-q", "existing-keep", altCommit])
+  if case .success(let made) = Git.addWorktreeRecordingStart(repo: r2, branch: "existing-keep", root: wt2) {
+    t.eq(made.start, nil)
+    let rb = Git.rollbackNewWorktree(
+      repo: r2, path: made.path, branch: "existing-keep", start: made.start, freshToken: made.freshToken)
+    t.expect(rb.isOK, "rollback removes clean checkout of existing branch")
+    t.expect(Git.branches(r2).contains("existing-keep"), "pre-existing branch kept")
+    t.eq(FileManager.default.fileExists(atPath: made.path), false)
+  } else {
+    t.fail("addWorktreeRecordingStart for existing-keep failed")
+  }
   // Refusals for bad/missing/option-like startRef and existing branch.
   if case .success = Git.addWorktreeRecordingStart(repo: r2, branch: "bad1", root: wt2, startRef: "-b") {
     t.fail("option-like startRef should fail")
@@ -173,34 +229,18 @@ func gitBranchChangesTests(_ t: T) throws {
   if case .success = Git.addWorktreeRecordingStart(repo: r2, branch: "alt", root: wt2, startRef: "main") {
     t.fail("existing branch with explicit startRef should fail")
   }
-  // Same-line-count unstaged edit changes digest, while committing unchanged content keeps it.
-  guard let bc1 = Git.branchChanges(cwd: r2, base: baseCommit) else { t.fail("bc1"); return }
-  let xFile = bc1.files.first { $0.path == "x.txt" }!
-  let dBefore = bc1.digests[xFile.path]
-  t.expect(dBefore != nil && !(dBefore?.isEmpty ?? true))
+  // lstat stamp catches same-second content change and stays unchanged across staging/committing.
+  try git(r2, ["checkout", "-q", "alt"])
   write(r2, "x.txt", "delta\n")
-  guard let bc2 = Git.branchChanges(cwd: r2, base: baseCommit) else { t.fail("bc2"); return }
-  let dAfter = bc2.digests[xFile.path]
-  t.expect(dBefore != dAfter, "same-line-count edit must change branch digest")
-  try git(r2, ["commit", "-q", "-am", "commit delta"])
-  guard let bc3 = Git.branchChanges(cwd: r2, base: baseCommit) else { t.fail("bc3"); return }
-  t.expect(bc3.digests[xFile.path] == dAfter, "committing unchanged content must keep digest")
-  // Untracked -> staged -> committed keeps the exact same digest.
-  write(r2, "new.txt", "hello\n")
-  guard let bu1 = Git.branchChanges(cwd: r2, base: baseCommit) else { t.fail("bu1"); return }
-  let uDigest = bu1.digests["new.txt"]
-  t.expect(uDigest != nil, "untracked digest exists")
-  try git(r2, ["add", "new.txt"])
-  guard let bu2 = Git.branchChanges(cwd: r2, base: baseCommit) else { t.fail("bu2"); return }
-  t.expect(bu2.digests["new.txt"] == uDigest, "staging untracked file keeps digest")
-  try git(r2, ["commit", "-q", "-m", "add new"])
-  guard let bu3 = Git.branchChanges(cwd: r2, base: baseCommit) else { t.fail("bu3"); return }
-  t.expect(bu3.digests["new.txt"] == uDigest, "committing new file keeps digest")
-  // Selective hashing skips unrequested dirty files.
-  write(r2, "skip.txt", "s\n")
-  guard let bs = Git.branchChanges(cwd: r2, base: baseCommit, hashedPaths: []) else { t.fail("bs"); return }
-  t.eq(bs.digests["skip.txt"], nil)
-  t.expect(bs.digests["new.txt"] != nil, "committed blob digest still present")
+  let sBefore = Git.branchReviewDigest(root: r2, path: "x.txt", base: baseCommit)
+  try git(r2, ["add", "x.txt"])
+  t.eq(Git.branchReviewDigest(root: r2, path: "x.txt", base: baseCommit), sBefore)
+  try git(r2, ["commit", "-q", "-m", "commit delta"])
+  t.eq(Git.branchReviewDigest(root: r2, path: "x.txt", base: baseCommit), sBefore)
+  write(r2, "x.txt", "delta2\n")
+  let sAfter = Git.branchReviewDigest(root: r2, path: "x.txt", base: baseCommit)
+  t.expect(sBefore != sAfter, "edit changes lstat stamp")
+  t.expect(Git.branchReviewDigest(root: r2, path: "missing-file.txt", base: baseCommit) == "\(baseCommit):0")
   t.expect(altCommit != baseCommit)
 }
 

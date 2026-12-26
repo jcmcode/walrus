@@ -253,9 +253,10 @@ final class DiffModel {
   var branchBase: BranchBase?
   var branchFiles: [GitFileChange] = []
   var branchStats: [String: [Int]] = [:]
-  var branchDigests: [String: String] = [:]
   /// Kept across `disappeared()` so viewed marks survive closing the panel; reconciled on refresh.
   private var branchMarks = BranchReviewMarks()
+  @ObservationIgnored private var markRevisions: [String: Int] = [:]
+  @ObservationIgnored private var markTasks: [String: Task<Void, Never>] = [:]
   var branchLoaded = false
   /// The commit the thread's worktree was created from, when recorded.
   @ObservationIgnored var pinnedBase: String?
@@ -314,7 +315,8 @@ final class DiffModel {
     branchToken = nil
     branchFiles = []
     branchStats = [:]
-    branchDigests = [:]
+    for task in markTasks.values { task.cancel() }
+    markTasks.removeAll()
     branchLoaded = false
   }
 
@@ -382,8 +384,8 @@ final class DiffModel {
       // For a clean tree too: branch review rows are relative to the repository root, not `cwd`. A
       // forced refresh asks Git again: the folder can become a repository of its own meanwhile.
       let root = force ? Git.topLevel(cwd) ?? knownRoot : knownRoot ?? Git.topLevel(cwd)
-      // Porcelain has staged blob IDs; unstaged and untracked files can change content without changing it.
-      let modified = st.files.filter { $0.area != .staged }
+      // Porcelain has staged blob IDs; only unstaged files can change numstat without changing it.
+      let modified = st.files.filter { $0.area == .unstaged }
         .map { file -> Date? in
           let path = (root ?? cwd) + "/" + file.path
           return (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
@@ -481,19 +483,33 @@ final class DiffModel {
     }
     guard mode == .branch, let base = branchBase else { return }
     let wanted = BranchToken(base: base.sha, token: token)
-    guard force || wanted != branchToken else { return }
-    var hashedPaths = Set(branchMarks.digests.keys)
-    if let sel = selected { hashedPaths.insert(sel.path) }
-    let changes = await Task.detached(priority: .utility) {
-      Git.branchChanges(cwd: cwd, base: base.sha, hashedPaths: hashedPaths)
+    let snapshotEntries = branchMarks.entries
+    let snapshotRevs = Dictionary(uniqueKeysWithValues: snapshotEntries.keys.map { ($0, markRevisions[$0] ?? 0) })
+    if !force && wanted == branchToken {
+      guard !snapshotEntries.isEmpty else { return }
+      // Check stamps only for marked rows off the main thread so unmarked untracked files are untouched.
+      let fresh = await Task.detached(priority: .utility) {
+        Git.branchReviewDigests(cwd: cwd, base: base.sha, entries: snapshotEntries)
+      }.value
+      guard mode == .branch, branchBase == base, self.token == token, !Task.isCancelled else { return }
+      let unchanged = Set(snapshotEntries.keys.filter { (markRevisions[$0] ?? 0) == snapshotRevs[$0] })
+      branchMarks.reconcile(checked: fresh, validKeys: nil, unchangedKeys: unchanged)
+      return
+    }
+    let (changes, fresh) = await Task.detached(priority: .utility) {
+      (
+        Git.branchChanges(cwd: cwd, base: base.sha),
+        snapshotEntries.isEmpty ? [:] : Git.branchReviewDigests(cwd: cwd, base: base.sha, entries: snapshotEntries)
+      )
     }.value
     guard mode == .branch, branchBase == base, self.token == token, !Task.isCancelled else { return }
     guard let changes else { return }
     branchToken = wanted
     branchFiles = changes.files
     branchStats = changes.stats
-    branchDigests = changes.digests
-    branchMarks.reconcile(files: branchFiles, current: branchDigests)
+    let validKeys = Set(changes.files.map(BranchReviewMarks.key(for:)))
+    let unchanged = Set(snapshotEntries.keys.filter { (markRevisions[$0] ?? 0) == snapshotRevs[$0] })
+    branchMarks.reconcile(checked: fresh, validKeys: validKeys, unchangedKeys: unchanged)
     branchLoaded = true
     if selected == nil {
       selection = branchFiles.first?.id
@@ -633,42 +649,52 @@ final class DiffModel {
   }
 
   func isViewed(_ c: GitFileChange) -> Bool {
-    branchMarks.isViewed(c, current: branchDigests)
+    branchMarks.isViewed(c)
   }
 
   var viewedBranchCount: Int {
-    branchMarks.viewedCount(in: branchFiles, current: branchDigests)
+    branchMarks.viewedCount(in: branchFiles)
   }
 
   func toggleViewed(_ c: GitFileChange, advance: Bool = false) {
-    if branchMarks.isViewed(c, current: branchDigests) {
-      _ = branchMarks.toggle(c, current: branchDigests)
+    let key = BranchReviewMarks.key(for: c)
+    if branchMarks.isViewed(c) {
+      markTasks[key]?.cancel()
+      markTasks[key] = nil
+      markRevisions[key, default: 0] += 1
+      branchMarks.remove(key: key)
       return
     }
-    if branchDigests[c.path] != nil {
-      let marked = branchMarks.toggle(c, current: branchDigests)
-      if advance, marked,
-        let next = branchMarks.nextUnviewed(after: c.id, in: branchFiles, current: branchDigests),
-        next.id != c.id
-      {
+    if let pending = markTasks[key] {
+      pending.cancel()
+      markTasks[key] = nil
+      markRevisions[key, default: 0] += 1
+      return
+    }
+    if isStaticPreview {
+      branchMarks.setViewed(c, digest: "preview")
+      if advance, let next = branchMarks.nextUnviewed(after: c.id, in: branchFiles), next.id != c.id {
         select(next)
       }
       return
     }
-    // Working-tree/untracked rows aren't hashed during list polls: hash just this one off-main.
-    guard let base = branchBase?.sha, !isStaticPreview else { return }
-    let cwd = cwd, path = c.path, id = c.id
-    Task {
+    // Stamp off the main thread at the moment of marking; a revision guard keeps polls and double
+    // clicks from overwriting each other.
+    guard let base = branchBase?.sha else { return }
+    let rev = (markRevisions[key] ?? 0) + 1
+    markRevisions[key] = rev
+    let cwd = cwd, id = c.id
+    let entry = BranchReviewMarks.Entry(path: c.path, digest: "")
+    markTasks[key] = Task {
       let fetched = await Task.detached(priority: .userInitiated) {
-        Git.branchDigests(cwd: cwd, base: base, paths: [path])
+        Git.branchReviewDigests(cwd: cwd, base: base, entries: [key: entry])[key]
       }.value
-      guard mode == .branch, branchBase?.sha == base, let digest = fetched[path] else { return }
-      branchDigests[path] = digest
-      branchMarks.setViewed(path, digest: digest)
-      if advance,
-        let next = branchMarks.nextUnviewed(after: id, in: branchFiles, current: branchDigests),
-        next.id != id
-      {
+      if (markRevisions[key] ?? 0) == rev { markTasks[key] = nil }
+      guard !Task.isCancelled, (markRevisions[key] ?? 0) == rev,
+        mode == .branch, branchBase?.sha == base, let digest = fetched
+      else { return }
+      branchMarks.setViewed(c, digest: digest)
+      if advance, let next = branchMarks.nextUnviewed(after: id, in: branchFiles), next.id != id {
         select(next)
       }
     }

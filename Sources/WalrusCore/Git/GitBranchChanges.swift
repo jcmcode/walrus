@@ -20,66 +20,72 @@ package struct BranchChanges: Equatable, Sendable {
   package var files: [GitFileChange] = []
   /// `GitFileChange.id` -> [added, removed], as in the working tree list.
   package var stats: [String: [Int]] = [:]
-  /// Repo-relative path -> canonical diff digest (`oldSHA:newMode:contentOID`), stable across
-  /// untracked -> staged -> committed when the diff itself hasn't changed.
-  package var digests: [String: String] = [:]
 }
 
-/// Tracks which branch-review files the user marked viewed, keyed by repo-relative path and
-/// guarded by each file's canonical diff digest so any edit to a file clears its mark automatically
-/// while staging or committing unchanged content keeps it.
+/// Tracks which branch-review rows the user marked viewed, keyed by row identity
+/// (`status + path + origPath`) and guarded by merge base + `lstat` stamp so edits clear marks
+/// automatically while staging or committing unchanged files keeps them.
 package struct BranchReviewMarks: Equatable, Sendable {
-  package private(set) var digests: [String: String] = [:]
+  package struct Entry: Equatable, Sendable {
+    package let path: String
+    package let digest: String
+
+    package init(path: String, digest: String) {
+      self.path = path
+      self.digest = digest
+    }
+  }
+
+  package private(set) var entries: [String: Entry] = [:]
 
   package init() {}
 
-  package func isViewed(_ path: String, current: [String: String]) -> Bool {
-    guard let saved = digests[path], let now = current[path] else { return false }
-    return saved == now
+  package var isEmpty: Bool { entries.isEmpty }
+
+  /// Row identity separates a deleted (`D`) row from an untracked (`?`) row at the same path,
+  /// and distinguishes renames from different source paths.
+  package static func key(for change: GitFileChange) -> String {
+    "\(change.status)\0\(change.path)\0\(change.origPath ?? "")"
   }
 
-  package func isViewed(_ change: GitFileChange, current: [String: String]) -> Bool {
-    isViewed(change.path, current: current)
+  package func isViewed(_ change: GitFileChange) -> Bool {
+    entries[Self.key(for: change)] != nil
   }
 
-  /// Toggles the mark for `change`. Returns true when marked viewed, false when cleared.
-  @discardableResult
-  package mutating func toggle(_ change: GitFileChange, current: [String: String]) -> Bool {
-    if isViewed(change.path, current: current) {
-      digests[change.path] = nil
-      return false
+  package mutating func setViewed(_ change: GitFileChange, digest: String) {
+    entries[Self.key(for: change)] = Entry(path: change.path, digest: digest)
+  }
+
+  package mutating func remove(key: String) {
+    entries[key] = nil
+  }
+
+  /// Drops marks only for keys in `unchangedKeys` (so marks toggled while a poll was in flight are
+  /// never cleared by that poll) when the row disappeared or its stamp changed.
+  package mutating func reconcile(
+    checked: [String: String], validKeys: Set<String>?, unchangedKeys: Set<String>
+  ) {
+    for key in unchangedKeys {
+      guard let entry = entries[key] else { continue }
+      if let validKeys, !validKeys.contains(key) {
+        entries[key] = nil
+      } else if checked[key] != entry.digest {
+        entries[key] = nil
+      }
     }
-    guard let now = current[change.path] else { return false }
-    digests[change.path] = now
-    return true
   }
 
-  /// Sets the mark for `path` to `digest` directly (used when computed asynchronously).
-  package mutating func setViewed(_ path: String, digest: String) {
-    digests[path] = digest
-  }
-
-  /// Drops marks for files that disappeared or whose diff digest changed.
-  package mutating func reconcile(files: [GitFileChange], current: [String: String]) {
-    let paths = Set(files.map(\.path))
-    digests = digests.filter { path, saved in
-      paths.contains(path) && current[path] == saved
-    }
-  }
-
-  package func viewedCount(in files: [GitFileChange], current: [String: String]) -> Int {
-    files.count { isViewed($0.path, current: current) }
+  package func viewedCount(in files: [GitFileChange]) -> Int {
+    files.count { isViewed($0) }
   }
 
   /// Next unviewed file after `currentID`, wrapping around the list. Nil when all files are viewed.
-  package func nextUnviewed(
-    after currentID: String?, in files: [GitFileChange], current: [String: String]
-  ) -> GitFileChange? {
+  package func nextUnviewed(after currentID: String?, in files: [GitFileChange]) -> GitFileChange? {
     guard !files.isEmpty else { return nil }
     let start = currentID.flatMap { id in files.firstIndex { $0.id == id } }.map { $0 + 1 } ?? 0
     for offset in 0..<files.count {
       let candidate = files[(start + offset) % files.count]
-      if !isViewed(candidate.path, current: current) { return candidate }
+      if !isViewed(candidate) { return candidate }
     }
     return nil
   }
@@ -135,6 +141,24 @@ extension Git {
     return .success((path, start, FreshWorktrees.note(path)))
   }
 
+  /// Rolls back a checkout from `addWorktreeRecordingStart`. Deletes `branch` only when it was
+  /// just created (`start != nil`) and still points at `start`; leaves pre-existing branches alone.
+  package static func rollbackNewWorktree(
+    repo: String, path: String, branch: String, start: String?, freshToken: FreshWorktrees.Token?
+  ) -> Result<Void, GitError> {
+    guard let start else {
+      FreshWorktrees.forget(path, token: freshToken)
+      let target = realPath(path)
+      guard let checkout = worktrees(repo).dropFirst().first(where: { $0.path == target }),
+        checkout.branch == branch, !checkout.isLocked
+      else { return .failure(GitError("Worktree kept. Check its branch, HEAD and lock status before removing it.")) }
+      return removeWorktreeSaving(path: path, cleanCheckout: checkout, requireNoIgnored: true, dropping: nil).map { _ in () }
+    }
+    var wt = NewWorktree(repo: repo, path: path, branch: branch, head: start)
+    wt.freshToken = freshToken
+    return discardUnusedWorktree(wt)
+  }
+
   /// Local branches plus `origin/<base>` when present, for choosing where a new worktree starts.
   public static func baseBranchChoices(_ cwd: String) -> [String] {
     var out = branches(cwd)
@@ -174,13 +198,10 @@ extension Git {
 
   /// Everything from `base` to the working tree: commits, staged and unstaged edits, and untracked
   /// files, which `git diff` leaves out. Nil when Git can't diff against `base`.
-  /// When `hashedPaths` is non-nil, only those dirty/untracked paths are hashed with `git hash-object`
-  /// (committed blobs always get their digest for free from `--raw --no-abbrev`).
-  package static func branchChanges(cwd: String, base: String, hashedPaths: Set<String>? = nil) -> BranchChanges? {
+  package static func branchChanges(cwd: String, base: String) -> BranchChanges? {
     guard !base.hasPrefix("-"), let root = topLevel(cwd) else { return nil }
-    // With `-z`, `--raw` entries come first, then `--numstat` rows. `--no-abbrev` makes blob SHAs
-    // match `git hash-object` directly so marks survive staging and committing.
-    let diff = git(root, ["diff", "--raw", "--no-abbrev", "--numstat", "-z", "-M", base, "--"])
+    // With `-z`, `--raw` entries come first, then `--numstat` rows.
+    let diff = git(root, ["diff", "--raw", "--numstat", "-z", "-M", base, "--"])
     guard diff.ok else { return nil }
     var out = BranchChanges()
     let parsed = parseRawNumstatZ(diff.stdout)
@@ -190,108 +211,33 @@ extension Git {
     for (path, c) in parsed.stats {
       out.stats[GitFileChange.Area.unstaged.rawValue + ":" + path] = c
     }
-    var toHash: [String: (oldSHA: String, mode: String)] = [:]
-    out.digests = parseRawDigestsZ(diff.stdout, hashedPaths: hashedPaths, needsHash: &toHash)
     let others = git(root, ["ls-files", "--others", "--exclude-standard", "-z"])
     if others.ok {
-      let zeroWidth = out.digests.values.first.flatMap { $0.split(separator: ":").first?.count }
-      var zeroSHA: String? = zeroWidth.map { String(repeating: "0", count: $0) }
       for path in others.stdout.split(separator: "\0") {
-        let s = String(path)
-        out.files.append(GitFileChange(path: s, area: .untracked, status: "?"))
-        guard hashedPaths?.contains(s) ?? true else { continue }
-        let mode = workingFileMode(root: root, path: s)
-        let oid = zeroSHA ?? {
-          let z = emptyObjectOID(root: root)
-          zeroSHA = z
-          return z
-        }()
-        toHash[s] = (oid, mode)
-      }
-    }
-    if !toHash.isEmpty {
-      let hashed = gitBlobOIDs(root: root, paths: Array(toHash.keys))
-      for (path, meta) in toHash {
-        if let oid = hashed[path] {
-          out.digests[path] = "\(meta.oldSHA):\(meta.mode):\(oid)"
-        }
+        out.files.append(GitFileChange(path: String(path), area: .untracked, status: "?"))
       }
     }
     return out
   }
 
-  /// Computes canonical diff digests for specific paths (used when marking an unhashed row viewed).
-  package static func branchDigests(cwd: String, base: String, paths: Set<String>) -> [String: String] {
-    guard !paths.isEmpty, let changes = branchChanges(cwd: cwd, base: base, hashedPaths: paths) else { return [:] }
-    return changes.digests.filter { paths.contains($0.key) }
-  }
-
-  /// Extracts per-path digests from `--raw --no-abbrev -z` entries. Committed blob SHAs are used
-  /// directly; working-tree entries (all-zero destination SHA) are queued for `git hash-object`.
-  private static func parseRawDigestsZ(
-    _ raw: String, hashedPaths: Set<String>?, needsHash: inout [String: (oldSHA: String, mode: String)]
-  ) -> [String: String] {
-    var tokens = raw.split(separator: "\0", omittingEmptySubsequences: false)[...]
-    var out: [String: String] = [:]
-    while let token = tokens.popFirst(), token.hasPrefix(":") {
-      let fields = token.dropFirst().split(separator: " ")
-      guard fields.count >= 5, let file = changedFile(status: fields[4], rest: &tokens) else { break }
-      let (newMode, oldSHA, newSHA, status) = (String(fields[1]), String(fields[2]), String(fields[3]), fields[4])
-      if status == "D" {
-        out[file.path] = "\(oldSHA):000000:0"
-      } else if newSHA.allSatisfy({ $0 == "0" }) {
-        if hashedPaths?.contains(file.path) ?? true {
-          needsHash[file.path] = (oldSHA, newMode)
-        }
-      } else {
-        out[file.path] = "\(oldSHA):\(newMode):\(newSHA)"
-      }
-    }
-    return out
-  }
-
-  private static func emptyObjectOID(root: String) -> String {
-    let algo = output(git(root, ["rev-parse", "--show-object-format"])) ?? "sha1"
-    return String(repeating: "0", count: algo == "sha256" ? 64 : 40)
-  }
-
-  private static func workingFileMode(root: String, path: String) -> String {
+  /// Merge base plus the file's own `lstat` stamp (exists, size, mtime sec+nsec, inode).
+  /// Never follows symlinks and never reads file contents.
+  package static func branchReviewDigest(root: String, path: String, base: String) -> String {
     let full = root + "/" + path
-    guard let attrs = try? FileManager.default.attributesOfItem(atPath: full) else { return "100644" }
-    if (attrs[.type] as? FileAttributeType) == .typeSymbolicLink { return "120000" }
-    let perms = (attrs[.posixPermissions] as? Int) ?? 0o644
-    return (perms & 0o111) != 0 ? "100755" : "100644"
+    var st = stat()
+    if lstat(full, &st) != 0 { return "\(base):0" }
+    return "\(base):1:\(st.st_size):\(st.st_mtimespec.tv_sec):\(st.st_mtimespec.tv_nsec):\(st.st_ino)"
   }
 
-  /// Hashes regular files in one batched `git hash-object --stdin-paths` call, and symlinks by
-  /// their target string (matching Git's `120000` blob representation).
-  private static func gitBlobOIDs(root: String, paths: [String]) -> [String: String] {
-    var regular: [String] = []
+  /// Stamps specific `(key, path)` entries off the main thread in one repository root lookup.
+  package static func branchReviewDigests(cwd: String, base: String, entries: [String: BranchReviewMarks.Entry])
+    -> [String: String]
+  {
+    guard !entries.isEmpty, let root = topLevel(cwd) else { return [:] }
     var out: [String: String] = [:]
-    let fm = FileManager.default
-    for path in paths {
-      let full = root + "/" + path
-      guard let attrs = try? fm.attributesOfItem(atPath: full) else { continue }
-      if (attrs[.type] as? FileAttributeType) == .typeSymbolicLink,
-        let dest = try? fm.destinationOfSymbolicLink(atPath: full)
-      {
-        let r = Shell.runWithInput("/usr/bin/git", ["-C", root, "hash-object", "--stdin"], input: dest, cwd: root, timeout: 10)
-        if r.ok, let oid = output(r) { out[path] = oid }
-      } else if (attrs[.type] as? FileAttributeType) == .typeRegular {
-        regular.append(path)
-      }
-    }
-    if !regular.isEmpty {
-      // One call for all dirty/untracked marked paths (bounded by the small set of viewed files).
-      let input = regular.joined(separator: "\n") + "\n"
-      let r = Shell.runWithInput(
-        "/usr/bin/git", ["-C", root, "hash-object", "--stdin-paths"], input: input, cwd: root, timeout: 15)
-      if r.ok {
-        let lines = r.stdout.split(whereSeparator: \.isNewline).map(String.init)
-        if lines.count == regular.count {
-          for (p, oid) in zip(regular, lines) { out[p] = oid }
-        }
-      }
+    out.reserveCapacity(entries.count)
+    for (key, entry) in entries {
+      out[key] = branchReviewDigest(root: root, path: entry.path, base: base)
     }
     return out
   }
