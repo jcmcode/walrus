@@ -76,29 +76,35 @@ package struct UsageAlerts: Codable, Equatable, Sendable {
   }
 }
 
-/// The GUI's own state, beside `state.json`. Mutes are not on `ThreadInfo` because threads
-/// round-trip through the session host, and an older host would drop the field.
+/// The GUI's own state, beside `state.json`. Mutes and manual unread flags are not on `ThreadInfo`
+/// because threads round-trip through the session host, and an older host would drop the field.
 package struct NotificationState: Codable, Equatable, Sendable {
   package private(set) var muted: Set<UUID> = []
+  package private(set) var manualUnread: Set<UUID> = []
   package var usage = UsageAlerts()
 
   package init() {}
 
-  /// A garbled field reads as empty: losing a mute is better than losing the file.
+  /// A garbled field reads as empty: losing a mute or unread mark is better than losing the file.
   package init(from decoder: Decoder) throws {
     let c = try? decoder.container(keyedBy: CodingKeys.self)
     let ids = (try? c?.decodeIfPresent([String].self, forKey: .muted)) ?? []
     muted = Set(ids.compactMap(UUID.init(uuidString:)))
+    let unreadIDs = (try? c?.decodeIfPresent([String].self, forKey: .manualUnread)) ?? []
+    manualUnread = Set(unreadIDs.compactMap(UUID.init(uuidString:)))
     usage = (try? c?.decodeIfPresent(UsageAlerts.self, forKey: .usage)) ?? UsageAlerts()
   }
 
   package func encode(to encoder: Encoder) throws {
     var c = encoder.container(keyedBy: CodingKeys.self)
     try c.encode(muted.map(\.uuidString).sorted(), forKey: .muted)
+    if !manualUnread.isEmpty {
+      try c.encode(manualUnread.map(\.uuidString).sorted(), forKey: .manualUnread)
+    }
     try c.encode(usage, forKey: .usage)
   }
 
-  private enum CodingKeys: String, CodingKey { case muted, usage }
+  private enum CodingKeys: String, CodingKey { case muted, manualUnread, usage }
 
   package func isMuted(_ thread: UUID) -> Bool { muted.contains(thread) }
 
@@ -106,6 +112,26 @@ package struct NotificationState: Codable, Equatable, Sendable {
   @discardableResult
   package mutating func setMuted(_ on: Bool, thread: UUID) -> Bool {
     on ? muted.insert(thread).inserted : muted.remove(thread) != nil
+  }
+
+  package func isManuallyUnread(_ thread: UUID) -> Bool { manualUnread.contains(thread) }
+
+  /// Returns whether anything changed, so callers only write then.
+  @discardableResult
+  package mutating func setManuallyUnread(_ on: Bool, thread: UUID) -> Bool {
+    on ? manualUnread.insert(thread).inserted : manualUnread.remove(thread) != nil
+  }
+
+  /// Clears every manually marked unread thread; returns whether anything changed.
+  @discardableResult
+  package mutating func clearManualUnread() -> Bool {
+    guard !manualUnread.isEmpty else { return false }
+    manualUnread.removeAll()
+    return true
+  }
+
+  package func mergedUnread(with feedUnread: Set<UUID>) -> Set<UUID> {
+    feedUnread.union(manualUnread)
   }
 
   package static func load(from url: URL) -> NotificationState {
@@ -124,6 +150,35 @@ package struct NotificationState: Codable, Equatable, Sendable {
     } catch {
       return false
     }
+  }
+}
+
+/// Keeps a thread's manual unread mark from being cleared right away while it stays the selected
+/// chat (for example when the command palette closes or the window refocuses), then releases it
+/// once the user moves away so opening the thread again clears it.
+package struct ManualUnreadHold: Equatable, Sendable {
+  package private(set) var held: Set<UUID> = []
+
+  package init() {}
+
+  package mutating func hold(_ id: UUID, currentChat: UUID?) {
+    if currentChat == id { held.insert(id) }
+  }
+
+  package mutating func release(_ id: UUID) {
+    held.remove(id)
+  }
+
+  package mutating func clear() {
+    held.removeAll()
+  }
+
+  package mutating func sync(currentChat: UUID?) {
+    held = held.filter { $0 == currentChat }
+  }
+
+  package func shouldSkipClear(for id: UUID) -> Bool {
+    held.contains(id)
   }
 }
 

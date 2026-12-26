@@ -17,6 +17,10 @@ final class NotificationPrefs {
   @ObservationIgnored fileprivate var hooksStarted = false
   /// The sessions last handled as visible, so layout changes don't repeat the work.
   @ObservationIgnored fileprivate var visible: Set<UUID> = []
+  /// Keeps a manual unread mark from immediately clearing while its chat remains selected.
+  @ObservationIgnored var manualUnreadHold = ManualUnreadHold()
+  /// Called whenever `state.manualUnread` changes so `AppModel` can update its per-row unread set.
+  @ObservationIgnored var onManualUnreadChanged: (@MainActor () -> Void)?
   /// Memory only: banners from an earlier run can open their thread but never answer.
   @ObservationIgnored fileprivate var tickets = BannerTickets()
   /// For headless checks, which have no windows: treat the main window or viewer sheet as key.
@@ -38,14 +42,16 @@ final class NotificationPrefs {
     return state.isMuted(id)
   }
 
-  /// Invalidates only the threads whose mute flipped.
+  /// Invalidates only the threads whose mute flipped, and notifies `AppModel` if manual unread changed.
   private func publish(_ next: NotificationState) {
+    let unreadChanged = next.manualUnread != state.manualUnread
     var flipped = Array(next.muted.symmetricDifference(state.muted))
     func apply() {
       guard let id = flipped.popLast() else { return state = next }
       withMutation(keyPath: \Self.[muted: id]) { apply() }
     }
     apply()
+    if unreadChanged { onManualUnreadChanged?() }
   }
 
   /// Applies `change` in memory, then as a locked read-modify-write of the latest file off the main
@@ -214,6 +220,7 @@ extension AppModel {
       if jump.thread != active, jump.thread != active.flatMap({ workspace.owner(of: $0) }) { attentionJump = nil }
     }
     let prefs = notificationPrefs
+    prefs.manualUnreadHold.sync(currentChat: activeChat?.id)
     let watched = watchedSessions
     let seen = force ? watched : watched.subtracting(prefs.visible)
     prefs.visible = watched
@@ -224,7 +231,8 @@ extension AppModel {
     guard let info = threadInfo(for: id), info.isSubagent,
       let owner = IslandActivity.owner(of: info, in: threads), owner != id
     else {
-      markThreadRead(id)
+      // Still settle real news for a held chat while keeping only its manual unread mark.
+      markThreadRead(id, keepingManual: notificationPrefs.manualUnreadHold.shouldSkipClear(for: id))
       clearBanners(thread: id)
       return
     }
@@ -326,6 +334,10 @@ extension AppModel {
         self?.refreshMissingWorktrees()
         self?.projectSkills.refresh()
       }
+    }
+    // Keep a manually marked open chat unread across a relaunch until the user leaves and reopens it.
+    if let active = activeChat, notificationPrefs.state.isManuallyUnread(active.id) {
+      notificationPrefs.manualUnreadHold.hold(active.id, currentChat: active.id)
     }
     mainWindowKeyChanged()
     watchVisibleThread()
@@ -528,6 +540,23 @@ extension AppModel {
     notificationPrefs.update { $0.setMuted(on, thread: thread) }
     if on { clearBanners(thread: thread) }
   }
+
+  // MARK: - Manual Unread
+
+  var hasManualUnread: Bool { !notificationPrefs.state.manualUnread.isEmpty }
+
+  /// Marks a thread unread (holding it while it stays the selected chat) or explicitly marks it
+  /// read (clearing both manual unread and any unread feed items for that thread).
+  func setManualUnread(_ on: Bool, thread: UUID) {
+    if on {
+      notificationPrefs.manualUnreadHold.hold(thread, currentChat: activeChat?.id)
+      notificationPrefs.update { $0.setManuallyUnread(true, thread: thread) }
+    } else {
+      notificationPrefs.manualUnreadHold.release(thread)
+      markThreadRead(thread)
+      clearBanners(thread: thread)
+    }
+  }
 }
 
 /// The UserNotifications calls, one at a time per group and in order: a clear could otherwise run
@@ -643,6 +672,18 @@ struct ThreadMuteMenuItem: View {
     let muted = model.notificationPrefs[muted: thread.id]
     Button(muted ? "Unmute Notifications" : "Mute Notifications") {
       model.setMuted(!muted, thread: thread.id)
+    }
+  }
+}
+
+struct ThreadUnreadMenuItem: View {
+  let model: AppModel
+  let thread: ThreadInfo
+
+  var body: some View {
+    let unread = model[unread: thread.id]
+    Button(unread ? "Mark as Read" : "Mark as Unread") {
+      model.setManualUnread(!unread, thread: thread.id)
     }
   }
 }

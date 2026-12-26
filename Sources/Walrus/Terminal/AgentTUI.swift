@@ -195,9 +195,9 @@ enum OpenInTerminal {
     setTerminalUI(!session.handedOff, session: session, model: model)
   }
 
-  /// Acts on the selected pane's thread at call time.
+  /// Acts on the active visible pane's thread at call time.
   static func toggleSelected(model: AppModel) {
-    guard let t = model.selectedThread else { return }
+    guard let t = model.visibleChat else { return }
     if let s = model.existingSession(t.id) { return toggle(session: s, model: model) }
     Task { if let s = await model.loadSession(for: t) { toggle(session: s, model: model) } }
   }

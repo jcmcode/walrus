@@ -738,7 +738,7 @@ final class AppModel {
   }
 
   private func syncUnreadThreads() {
-    let next = notifications.unreadThreadIDs
+    let next = notificationPrefs.state.mergedUnread(with: notifications.unreadThreadIDs)
     for id in next.symmetricDifference(unreadThreads) {
       withMutation(keyPath: \Self.[unread: id]) {
         if next.contains(id) { unreadThreads.insert(id) } else { unreadThreads.remove(id) }
@@ -746,14 +746,24 @@ final class AppModel {
     }
   }
 
-  /// Only `threadBecameVisible`, which decides when a thread has been seen, should call this.
-  func markThreadRead(_ id: UUID) {
-    guard unreadThreads.contains(id) else { return }
-    notifications.markRead(thread: id)
-    persistNotifications()
+  /// Only `threadBecameVisible` (or explicit Mark as Read) should call this.
+  /// `keepingManual` settles real news for a held chat without clearing its manual unread flag.
+  func markThreadRead(_ id: UUID, keepingManual: Bool = false) {
+    let wasManual = !keepingManual && notificationPrefs.state.isManuallyUnread(id)
+    let wasFeed = notifications.unreadThreadIDs.contains(id)
+    guard wasManual || wasFeed || (!keepingManual && unreadThreads.contains(id)) else { return }
+    if wasManual { notificationPrefs.update { $0.setManuallyUnread(false, thread: id) } }
+    if wasFeed {
+      notifications.markRead(thread: id)
+      persistNotifications()
+    }
+    syncUnreadThreads()
   }
-  @ObservationIgnored private(set) lazy var notificationPrefs = NotificationPrefs(
-    url: stateDir.appendingPathComponent("notification-state.json"))
+  @ObservationIgnored private(set) lazy var notificationPrefs: NotificationPrefs = {
+    let prefs = NotificationPrefs(url: stateDir.appendingPathComponent("notification-state.json"))
+    prefs.onManualUnreadChanged = { [weak self] in self?.syncUnreadThreads() }
+    return prefs
+  }()
   var running = 0
   var activeThreadIDs: [UUID] = []
   var collapsedProjects: Set<UUID> = []
@@ -1720,11 +1730,24 @@ final class AppModel {
 
   var selectedThread: ThreadInfo? { selection.flatMap(threadInfo(for:)) }
 
+  /// The selected thread, or the chat owning the selected terminal or browser — never a chat
+  /// closed beside the editor (`closedChat`).
+  var activeChat: ThreadInfo? {
+    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
+  }
+
+  /// The active chat when its pane is actually visible (not hidden behind a board, code, a
+  /// zoomed companion terminal/browser, or closed beside the editor), so destructive or mutating
+  /// commands never hit a chat the user can't see.
+  var visibleChat: ThreadInfo? {
+    showingWorkspace && !codeHidesPanes ? watchedPane.flatMap(threadInfo(for:)) : nil
+  }
+
   /// The selected thread, or the chat owning the selected terminal or browser, so panels don't come
   /// and go with the keyboard. A chat closed beside the code still names the checkout
   /// (`closedChat`).
   var chromeThread: ThreadInfo? {
-    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) } ?? closedChat
+    activeChat ?? closedChat
   }
 
   func threads(in project: Project) -> [ThreadInfo] {
@@ -2224,8 +2247,13 @@ final class AppModel {
     // One locked read-modify-write for the batch: Delete All Archived can remove hundreds.
     let deleted = Set(exclusive.map(\.id))
     if !deleted.isEmpty {
+      for id in deleted { notificationPrefs.manualUnreadHold.release(id) }
       notificationPrefs.update { state in
-        deleted.reduce(false) { changed, id in state.setMuted(false, thread: id) || changed }
+        deleted.reduce(false) { changed, id in
+          let unmuted = state.setMuted(false, thread: id)
+          let unreadCleared = state.setManuallyUnread(false, thread: id)
+          return changed || unmuted || unreadCleared
+        }
       }
     }
     for thread in exclusive.reversed() {
@@ -2658,6 +2686,8 @@ final class AppModel {
   }
 
   func markAllNotificationsRead() {
+    notificationPrefs.manualUnreadHold.clear()
+    notificationPrefs.update { $0.clearManualUnread() }
     notifications.markAllRead()
     persistNotifications()
   }

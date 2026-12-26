@@ -131,6 +131,36 @@ enum ThreadNavSnapshots: SnapshotArea {
     model.threadBecameVisible()
     check("jump forgotten after leaving", model.attentionJump == nil)
 
+    // Manual unread: stays marked while selected (including after palette close / refocus),
+    // is visited by ⇧⌘J, and clears once the user leaves and reopens the thread.
+    model.setManualUnread(true, thread: unread2.id)
+    check("manual unread set on active chat", model[unread: unread2.id])
+    // S2: real news arriving while held is still settled when looking at the chat.
+    model.notifications.add(AppNotification(kind: .finished, title: "Done", threadID: unread2.id, threadEvent: true))
+    check("news added while held", model.notifications.unreadThreadIDs.contains(unread2.id))
+    model.showPalette = true
+    model.threadBecameVisible()
+    model.showPalette = false
+    model.threadBecameVisible(force: true)
+    check("manual unread survives palette close and refocus", model[unread: unread2.id])
+    check("held chat still settles feed news", !model.notifications.unreadThreadIDs.contains(unread2.id))
+    model.setManualUnread(true, thread: unread.id)
+    check("manual unread is visited by attention", !model[unread: quiet.id] && model[unread: unread.id])
+    model.selection = quiet.id
+    model.threadBecameVisible()
+    model.selection = unread2.id
+    model.threadBecameVisible()
+    check("manual unread clears after leaving and reopening", !model[unread: unread2.id])
+    model.setManualUnread(false, thread: unread.id)
+    check("explicit mark as read clears manual unread", !model[unread: unread.id])
+    // S5: deleting a manually unread thread removes its mark from saved state.
+    let doomed = thread(p1, "claude", "Delete me while unread", age: 90)
+    model.threads.append(doomed)
+    model.setManualUnread(true, thread: doomed.id)
+    check("doomed thread marked unread", model.hasManualUnread && model.notificationPrefs.state.isManuallyUnread(doomed.id))
+    model.deleteThread(doomed)
+    check("deleting thread clears its manual unread mark", !model.notificationPrefs.state.isManuallyUnread(doomed.id) && !model.hasManualUnread)
+
     // A subagent blocked on a permission sends ⇧⌘J to its owner, and opens the subagent.
     var child = thread(p1, "codex", "Run the migration", age: 30)
     child.parentThreadID = quiet.id
@@ -333,6 +363,9 @@ enum ThreadNavSnapshots: SnapshotArea {
       model.threadBecameVisible()
       check("not watched behind its zoomed terminal",
         model.watchedSessions.isEmpty && TranscriptCommands.shared.activeThread(model) == nil)
+      let zoomedTitles = Set(NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.title))
+      check("archive hidden behind zoomed terminal",
+        model.visibleChat == nil && model.activeChat?.id == chat.id && !zoomedTitles.contains("Archive Thread"))
       // Behind its zoomed terminal the chat isn't in front: when it is the only thing
       // waiting, ⇧⌘J still goes to it.
       let chatSession = model.session(for: chat, cachedItems: [])
@@ -471,8 +504,58 @@ enum ThreadNavSnapshots: SnapshotArea {
     shots.shot("threadnav-delete-from-files", CGSize(width: 1120, height: 580), settle: 0.5) { RootView() }
     check("delete opens the column on the chats", model.threadDeleteRequest == nil && model.columnShown && model.columnTool == .chats)
 
+    // m3: Threads-tab filter showing archived matches, and Rambles in All Projects mode.
+    var archivedOld = thread(p1, "claude", "Old migration archive", age: 1800)
+    archivedOld.archived = true
+    model.threads.append(archivedOld)
+    model.showsThreadList = true
+    let matchedArchived = ArchivedThreads.matching(model.archivedThreads, filter: "migration", projects: model.projects)
+    check("threads filter matches archived thread", matchedArchived.map(\.id) == [archivedOld.id])
+    shots.shot("threadnav-threads-filter-archived", CGSize(width: 280, height: 340), settle: 0.4) {
+      SidebarView(initialFilter: "migration")
+    }
+    model.showsThreadList = false
+    let ramble = Ramble(projectID: p1.id, title: "Release checklist")
+    model.rambles.append(ramble)
+    check("all projects has ramble", !model.rambles(in: p1.id).isEmpty)
+    shots.shot("threadnav-all-projects-ramble", CGSize(width: 280, height: 420), settle: 0.4) {
+      SidebarView(allProjectsOverride: true)
+    }
+    model.rambles.removeAll { $0.id == ramble.id }
+    model.threads.removeAll { $0.id == archivedOld.id }
+
     // The menu shortcuts, when AppKit has built the menu this early.
     if let menu = NSApp.mainMenu {
+      // M1: force SwiftUI to build the Thread menu with a selected open chat on AppModel.shared,
+      // catching any menu item that reads @Environment(AppModel.self) instead of taking `model`.
+      let shared = AppModel.shared
+      let savedProjects = shared.projects
+      let savedThreads = shared.threads
+      let savedSelection = shared.selection
+      let probeProject = Project(name: "probe", path: p1.path)
+      let probeThread = thread(probeProject, "claude", "Menu probe chat", age: 10)
+      shared.projects = [probeProject]
+      shared.threads = [probeThread]
+      shared.selection = probeThread.id
+      Snapshots.spin(0.3)
+      func collectTitles(_ m: NSMenu) -> [String] {
+        m.delegate?.menuNeedsUpdate?(m)
+        var titles: [String] = []
+        for entry in m.items {
+          titles.append(entry.title)
+          if let sub = entry.submenu { titles += collectTitles(sub) }
+        }
+        return titles
+      }
+      let titles = collectTitles(menu)
+      let unreadBuilt = titles.contains("Mark as Unread") || titles.contains("Mark as Read")
+      let unreadDetail = "visibleChat=\(shared.visibleChat?.title ?? "nil") items=\(titles.filter { !$0.isEmpty }.prefix(40))"
+      shared.selection = savedSelection
+      shared.threads = savedThreads
+      shared.projects = savedProjects
+      Snapshots.spin(0.1)
+      check("menu builds ThreadUnreadMenuItem with selected chat", unreadBuilt, unreadDetail)
+
       func item(_ title: String, in menu: NSMenu) -> NSMenuItem? {
         for entry in menu.items {
           if entry.title == title { return entry }
@@ -493,6 +576,7 @@ enum ThreadNavSnapshots: SnapshotArea {
         ("Toggle Terminal Panel", "j", [.command]),
         ("Previous Prompt", String(UnicodeScalar(NSUpArrowFunctionKey)!), [.command, .control]),
         ("Filter Threads", "f", [.command, .shift]),
+        ("Collapse Sidebar", "s", [.command, .control]),
       ]
       for (title, key, modifiers) in wanted {
         guard let found = item(title, in: menu) else {

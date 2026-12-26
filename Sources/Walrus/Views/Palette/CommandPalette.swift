@@ -664,7 +664,7 @@ private extension CommandPalette {
           subtitle: source.title, symbol: "arrowshape.turn.up.right", tint: Theme.accent,
           action: { [model] in model.openHandoff(source) }))
     }
-    if let source = model.selectedThread, model.canSwitchAgent(source) {
+    if let source = model.visibleChat, model.canSwitchAgent(source) {
       out.append(
         PaletteItem(
           id: "agent-switch", category: "Actions", title: "Switch Agent…",
@@ -718,7 +718,7 @@ private extension CommandPalette {
         symbol: "point.3.connected.trianglepath.dotted", tint: Theme.purple,
         action: { [model] in model.showSubagentSetup = true }))
 
-    if let t = model.selectedThread, !t.isHidden {
+    if let t = model.visibleChat, !t.isHidden {
       if model.missingWorktrees.contains(t.id) {
         // Not while it is being recreated already.
         if !model.worktreeWork.contains(t.id) {
@@ -738,7 +738,7 @@ private extension CommandPalette {
             action: { [model] in model.worktreeRemovalRequest = t.id }))
       }
     }
-    if let t = model.selectedThread, !t.archived, !model.isRemote(t), model.unavailableAgentMessage(for: t) == nil {
+    if let t = model.visibleChat, !t.archived, !model.isRemote(t), model.unavailableAgentMessage(for: t) == nil {
       let inTUI = model.existingSession(t.id)?.handedOff == true
       let agent = model.resolvedSpec(t.agent).name
       out.append(
@@ -838,6 +838,14 @@ private extension CommandPalette {
         title: "Add Project…",
         symbol: "folder.badge.plus", shortcut: "⌘O",
         action: { [model] in ProjectPicker.present(model) }))
+    if let p = model.activeProject, !p.isRemote, model.hasExternalEditor {
+      out.append(
+        PaletteItem(
+          id: "project-open-external", category: "Actions",
+          title: "Open Project in External Editor", subtitle: p.name,
+          symbol: "arrow.up.forward.app", searchText: "vscode cursor zed xcode folder",
+          action: { [model] in model.openFolderInExternalEditor(p.path) }))
+    }
     if let p = model.activeProject, model.offersCopies(of: p) {
       out.append(
         PaletteItem(
@@ -845,7 +853,7 @@ private extension CommandPalette {
           symbol: DeviceBadge.symbol, searchText: "ssh server remote run on",
           action: { [model] in model.copiesEditor = p }))
     }
-    if let thread = model.selectedThread, model.canBringBranchHere(thread) {
+    if let thread = model.visibleChat, model.canBringBranchHere(thread) {
       out.append(
         PaletteItem(
           id: "bring-branch", category: "Actions", title: "Bring Branch to This Mac…",
@@ -861,6 +869,13 @@ private extension CommandPalette {
           symbol: "server.rack", searchText: "ssh device server remote",
           action: { [model] in model.showAddRemoteProject = true }))
     }
+    out.append(
+      PaletteItem(
+        id: "keyboard-shortcuts", category: "Actions",
+        title: "Keyboard Shortcuts",
+        subtitle: "Open Settings › Docs at keyboard shortcuts",
+        symbol: "keyboard", searchText: "help hotkeys keybindings keys docs",
+        action: { SettingsView.openDocs(topic: DocTopic.keyboardShortcutsTitle) { openSettings() } }))
     out.append(
       PaletteItem(
         id: "settings", category: "Actions",

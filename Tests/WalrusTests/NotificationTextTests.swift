@@ -582,7 +582,53 @@ func notificationStateTests(_ t: T) throws {
     t.eq(NotificationState.load(from: url), NotificationState())
   }
   try Data("{\"muted\": [\"\(a.uuidString)\"], \"future\": true}".utf8).write(to: url)
-  t.expect(NotificationState.load(from: url).isMuted(a))
+  let legacy = NotificationState.load(from: url)
+  t.expect(legacy.isMuted(a) && !legacy.isManuallyUnread(a))
+
+  // Manual unread survives persistence, merges with feed unread, and tolerates garbled JSON.
+  var unreadState = NotificationState()
+  t.expect(unreadState.setManuallyUnread(true, thread: a))
+  t.expect(!unreadState.setManuallyUnread(true, thread: a))
+  t.expect(unreadState.setManuallyUnread(true, thread: b))
+  t.eq(unreadState.mergedUnread(with: []), Set([a, b]))
+  let c = UUID()
+  t.eq(unreadState.mergedUnread(with: [c]), Set([a, b, c]))
+  unreadState.save(to: url)
+  var loadedUnread = NotificationState.load(from: url)
+  t.eq(loadedUnread, unreadState)
+  t.expect(loadedUnread.isManuallyUnread(a) && loadedUnread.isManuallyUnread(b))
+  t.expect(loadedUnread.setManuallyUnread(false, thread: a))
+  t.expect(!loadedUnread.setManuallyUnread(false, thread: a))
+  t.expect(!loadedUnread.isManuallyUnread(a) && loadedUnread.isManuallyUnread(b))
+  t.expect(loadedUnread.clearManualUnread())
+  t.expect(!loadedUnread.clearManualUnread())
+  t.expect(loadedUnread.manualUnread.isEmpty)
+  for text in ["{\"manualUnread\": 3}", "{\"manualUnread\": [\"nope\"]}"] {
+    try Data(text.utf8).write(to: url)
+    t.eq(NotificationState.load(from: url), NotificationState())
+  }
+  // Empty manualUnread is omitted when encoding so older files remain unchanged.
+  let encodedEmpty = String(decoding: try JSONEncoder().encode(NotificationState()), as: UTF8.self)
+  t.expect(!encodedEmpty.contains("manualUnread"))
+
+  // ManualUnreadHold keeps a thread marked while it stays selected, then releases once left.
+  var hold = ManualUnreadHold()
+  hold.hold(b, currentChat: a)  // marking a different chat doesn't hold it
+  t.expect(!hold.shouldSkipClear(for: b))
+  hold.hold(a, currentChat: a)  // marking the active chat holds it
+  t.expect(hold.shouldSkipClear(for: a))
+  hold.sync(currentChat: a)  // palette close / window refocus while still on A
+  t.expect(hold.shouldSkipClear(for: a))
+  hold.sync(currentChat: b)  // user switched away to B
+  t.expect(!hold.shouldSkipClear(for: a))
+  hold.sync(currentChat: a)  // opening A again is no longer held
+  t.expect(!hold.shouldSkipClear(for: a))
+  hold.hold(a, currentChat: a)
+  hold.release(a)  // explicit Mark as Read
+  t.expect(!hold.shouldSkipClear(for: a))
+  hold.hold(a, currentChat: a)
+  hold.clear()  // Mark All Notifications Read
+  t.expect(!hold.shouldSkipClear(for: a))
 
   // Config: the per-event switches default on and tolerate junk.
   let old = try JSONDecoder().decode(WalrusConfig.self, from: Data("{\"notifications\": false}".utf8))

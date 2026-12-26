@@ -27,6 +27,24 @@ enum NavigationPalette {
         subtitle: model.threadsTabSelected ? "" : "Every project's open threads in the sidebar, newest first",
         symbol: SidebarModeSwitch.threadsSymbol, tint: Theme.accent, shortcut: "⇧⌘K", search: "sessions threads recent all projects"
       ) { model.toggleThreadList() }
+      add(
+        "filter-threads", "Filter Threads",
+        symbol: "line.3.horizontal.decrease.circle", shortcut: "⇧⌘F", search: "search sidebar chats"
+      ) {
+        model.showMainWindow()
+        model.sidebarFilterRequested = true
+      }
+      if model.offersCode {
+        add(
+          "markdown-new", "New Markdown File",
+          subtitle: "Write a new document beside the chat", symbol: "doc.richtext",
+          search: "document md create"
+        ) { model.newMarkdown() }
+      }
+      add(
+        "markdown-open", "Open Markdown File…",
+        symbol: "doc.text", search: "document md browse"
+      ) { model.choosePanelDocuments() }
     }
     if let thread = model.browserThread {
       add(
@@ -60,6 +78,9 @@ enum NavigationPalette {
           add("editor-pane-next", "Next Editor Pane", symbol: "arrow.right.square", shortcut: "⌃⌘→", search: "focus split") {
             model.stepEditorPane(by: 1)
           }
+          add("editor-pane-prev", "Previous Editor Pane", symbol: "arrow.left.square", shortcut: "⌃⌘←", search: "focus split") {
+            model.stepEditorPane(by: -1)
+          }
           add("editor-pane-close", "Close Editor Pane", subtitle: "Its files move to the pane beside it", symbol: "xmark.square",
               search: "split join merge") { model.markdownDock.map { $0.dissolvePane($0.panes.focused) } }
         }
@@ -79,9 +100,10 @@ enum NavigationPalette {
     add("term-reload", "Reload Terminal Config", symbol: "arrow.clockwise", search: "ghostty terminal.conf") {
       TerminalCache.shared.reloadConfig()
     }
-    if model.notifications.unread > 0 {
+    if model.notifications.unread > 0 || model.hasManualUnread {
+      let subtitle = model.notifications.unread > 0 ? "\(model.notifications.unread) unread" : "Clear unread marks"
       add(
-        "notif-read", "Mark All Notifications Read", subtitle: "\(model.notifications.unread) unread",
+        "notif-read", "Mark All Notifications Read", subtitle: subtitle,
         symbol: "bell.badge", search: "clear unread"
       ) { model.markAllNotificationsRead() }
     }
@@ -93,6 +115,12 @@ enum NavigationPalette {
     }
 
     // Moving around.
+    if model.projects.count >= 2 {
+      add("project-next", "Next Project", in: "Navigation", symbol: "arrow.right.circle", shortcut: "⇧⌘]",
+          search: "switch workspace") { model.cycleProject(by: 1) }
+      add("project-prev", "Previous Project", in: "Navigation", symbol: "arrow.left.circle", shortcut: "⇧⌘[",
+          search: "switch workspace") { model.cycleProject(by: -1) }
+    }
     if model.canNavigate(.cycle(1), from: .palette) {
       add("thread-next", "Next Thread", in: "Navigation", symbol: "chevron.down", shortcut: "⌃⇥") {
         model.cycleThread(by: 1)
@@ -138,19 +166,48 @@ enum NavigationPalette {
           search: "split hide") { model.performCloseCommand() }
     }
 
-    // The selected thread.
-    guard let thread = model.selectedThread, !thread.isHidden else { return out }
+    // The active chat (including when a companion terminal or browser has focus).
+    guard let thread = model.activeChat, !thread.isHidden else { return out }
     let category = "Thread"
+    let visible = model.visibleChat?.id == thread.id
+    if let branch = thread.branch {
+      add("copy-branch", "Copy Branch Name", in: category, subtitle: branch, symbol: "doc.on.doc",
+          search: "git clipboard") { NSPasteboard.copyText(branch) }
+    }
+    if !model.isRemote(thread), model.hasExternalEditor {
+      add("open-folder-external", "Open Thread Folder in External Editor", in: category,
+          subtitle: thread.title, symbol: "arrow.up.forward.app",
+          search: "vscode cursor zed xcode directory") { model.openFolderInExternalEditor(thread.cwd) }
+    }
     if let session = model.existingSession(thread.id), session.isBusy {
       add("stop", "Stop", in: category, subtitle: thread.title, symbol: "stop.circle", tint: Theme.red, shortcut: "⌘.",
           search: "cancel interrupt") { session.cancel() }
     }
-    guard !thread.archived else { return out }
+    guard visible else { return out }
     // Rename/Delete live in the sidebar; delay 0.15s so the palette finishes closing before
     // the sidebar steals focus.
     func askSidebar(_ request: @escaping @MainActor () -> Void) {
       setSidebarVisible(true)
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { request() }
+    }
+    if thread.archived {
+      add("restore", "Restore Thread", in: category, subtitle: thread.title, symbol: "arrow.uturn.backward",
+          search: "unarchive") { model.unarchiveThread(thread) }
+      add("delete", "Delete Thread…", in: category, subtitle: thread.title, symbol: "trash", tint: Theme.red,
+          search: "remove") {
+        askSidebar { model.threadDeleteRequest = thread.id }
+      }
+      return out
+    }
+    if !thread.isSubagent {
+      let unread = model[unread: thread.id]
+      add("unread", unread ? "Mark as Read" : "Mark as Unread", in: category, subtitle: thread.title,
+          symbol: unread ? "envelope.open" : "envelope.badge",
+          search: "review later queue dot attention") { model.setManualUnread(!unread, thread: thread.id) }
+      let unified = model.isUnified(thread)
+      add("unified", unified ? "Switch to Agent Session" : "Switch to Unified Chat", in: category,
+          subtitle: thread.title, symbol: "bubble.left.and.bubble.right",
+          search: "unified chat agent session toggle") { model.setUnified(thread, !unified) }
     }
     add("rename", "Rename Thread…", in: category, subtitle: thread.title, symbol: "pencil", search: "title") {
       askSidebar { model.threadRenameRequest = thread.id }

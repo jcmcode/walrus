@@ -632,7 +632,7 @@ struct TranscriptThreadCommands: View {
   let model: AppModel
 
   var body: some View {
-    let thread = model.selectedThread
+    let thread = model.chromeThread
     let hasPromptTarget = TranscriptCommands.shared.activeThread(model) != nil || thread != nil
     Button("Previous Prompt") { TranscriptCommands.shared.active(model)?.jumpToPrompt(.previous) }
       .keyboardShortcut(.upArrow, modifiers: [.control, .command])
@@ -659,12 +659,12 @@ struct TranscriptExportMenuItems: View {
 }
 
 extension AppModel {
-  /// Command palette entries for the selected thread's (or focused companion's) transcript.
+  /// Command palette entries for the active chat's (or focused companion's) transcript.
   func transcriptPaletteItems() -> [PaletteItem] {
     let watched = TranscriptCommands.shared.activeThread(self).flatMap(threadInfo(for:))
-    guard selectedThread != nil || watched != nil else { return [] }
+    guard chromeThread != nil || watched != nil else { return [] }
     var out: [PaletteItem] = []
-    if let findThread = watched ?? selectedThread,
+    if let findThread = watched ?? chromeThread,
       TranscriptCommands.shared.active(self, underPalette: true) != nil
     {
       out.append(
@@ -673,8 +673,20 @@ extension AppModel {
           subtitle: findThread.title, symbol: "magnifyingglass", tint: Theme.accent, shortcut: "⌘F",
           searchText: "search",
           action: { [self] in TranscriptCommands.shared.find(self) }))
+      out.append(
+        PaletteItem(
+          id: "transcript-prev-prompt", category: "Navigation", title: "Previous Prompt",
+          subtitle: findThread.title, symbol: "arrow.up", shortcut: "⌃⌘↑",
+          searchText: "message jump transcript",
+          action: { [self] in TranscriptCommands.shared.active(self)?.jumpToPrompt(.previous) }))
+      out.append(
+        PaletteItem(
+          id: "transcript-next-prompt", category: "Navigation", title: "Next Prompt",
+          subtitle: findThread.title, symbol: "arrow.down", shortcut: "⌃⌘↓",
+          searchText: "message jump transcript",
+          action: { [self] in TranscriptCommands.shared.active(self)?.jumpToPrompt(.next) }))
     }
-    if let thread = selectedThread {
+    if let thread = chromeThread {
       out.append(
         PaletteItem(
           id: "transcript-copy", category: "Actions", title: "Copy Transcript as Markdown",
