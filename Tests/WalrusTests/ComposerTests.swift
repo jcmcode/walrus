@@ -394,6 +394,76 @@ func promptHistoryTests(_ t: T) throws {
   t.eq(h.step(older: true, current: "", source: source), "fix the bug")
   h.reset()
   t.eq(h, PromptHistory())
+
+  // Editing a recalled prompt while a draft is set aside keeps both.
+  var e = PromptHistory()
+  t.eq(e.aside, nil)
+  t.eq(e.step(older: true, current: "my draft", source: source), "fix the bug")
+  t.eq(e.aside, "my draft")
+  t.eq(e.resumable(showing: "fix the bug"), nil)  // the saved draft is already "my draft"
+  t.eq(e.draft(showing: "fix the bugs"), "fix the bugs")
+  t.eq(e.step(older: true, current: "fix the bugs", source: source), "run tests")
+  t.eq(e.draft(showing: "run tests"), "my draft")
+  t.eq(e.step(older: false, current: "run tests", source: source), "fix the bugs")
+  t.eq(e.draft(showing: "fix the bugs"), "fix the bugs")
+  t.eq(e.step(older: false, current: "fix the bugs", source: source), "my draft")
+  t.eq(e.aside, nil)
+  // Clearing the box doesn't blank the entry, and the draft is still there.
+  t.eq(e.step(older: true, current: "my draft", source: source), "fix the bug")
+  t.eq(e.step(older: false, current: "", source: source), "my draft")
+
+  // A send leaves the draft that was set aside; an insert into an edited prompt keeps it aside.
+  t.eq(e.step(older: true, current: "my draft", source: source), "fix the bug")
+  var sent = e
+  sent.reload("my draft", over: "fix the bugs")
+  t.eq(sent, PromptHistory())
+  var inserted = e
+  inserted.reload("fix the bugs @a.swift", over: "fix the bugs")
+  t.eq(inserted.aside, "my draft")
+  t.eq(inserted.draft(showing: "fix the bugs @a.swift"), "fix the bugs @a.swift")
+  t.eq(inserted.step(older: false, current: "fix the bugs @a.swift", source: source), "my draft")
+  // Into an unedited one it goes to the draft itself, which is then all there is.
+  var plain = e
+  plain.reload("my draft @a.swift", over: "fix the bug")
+  t.eq(plain, PromptHistory())
+  // Leaving the chat and coming back.
+  var back = e.resumable(showing: "fix the bugs")
+  back?.reload("fix the bugs", over: "fix the bugs")
+  t.eq(back?.step(older: false, current: "fix the bugs", source: source), "my draft")
+}
+
+func slashCommandTests(_ t: T) throws {
+  func names(_ list: [String], _ query: String) -> [String] {
+    SlashCommands.matches(list.map { SessionChoice(id: $0, name: $0) }, query: query).map(\.name)
+  }
+  let list = ["preview", "code-review", "review-pr", "tools:review", "review", "compact"]
+  t.eq(names(list, "review"), ["review", "review-pr", "code-review", "tools:review", "preview"])
+  t.eq(names(list, "REV"), ["review-pr", "review", "code-review", "tools:review", "preview"])
+  t.eq(names(list, ""), list)
+  t.eq(names(list, "nothing"), [])
+  // Some agents list the slash too.
+  t.eq(names(["/code-review", "/review"], "review"), ["/review", "/code-review"])
+}
+
+func approvalGateTests(_ t: T) throws {
+  func gate(_ following: Bool, _ card: ClosedRange<CGFloat>?, _ age: TimeInterval = 5) -> ApprovalGate {
+    ApprovalGate.decide(following: following, card: card, viewport: 100...500, shownFor: age)
+  }
+  // Following, or scrolled a little with the whole card still in view: one press answers.
+  t.eq(gate(true, 300...450), .answer)
+  t.eq(gate(false, 300...450), .answer)
+  t.eq(gate(false, 99...501), .answer)
+  // A card taller than the pane, at the bottom.
+  t.eq(gate(true, 20...450), .answer)
+  // Out of view, or cut off, while scrolled up.
+  t.eq(gate(false, 600...800), .reveal)
+  t.eq(gate(false, 400...520), .reveal)
+  t.eq(gate(false, 20...450), .reveal)
+  // Not drawn yet.
+  t.eq(gate(true, nil), .reveal)
+  // It only just appeared.
+  t.eq(gate(true, 300...450, 0.1), .wait)
+  t.eq(gate(false, 600...800, 0.1), .reveal)
 }
 
 func modeCycleTests(_ t: T) throws {

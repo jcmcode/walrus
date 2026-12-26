@@ -50,7 +50,7 @@ struct DocTopic: Identifiable {
     DocTopic("Chats", symbol: "bubble.left.and.bubble.right", entries: [
       DocEntry("Unified chat or agent session?", "A unified chat lets you switch agents later. An agent session keeps the agent you pick first. ⌘N and ⇧⌘N start one each; **Settings › General** chooses which is which."),
       DocEntry("Change agent, model or permissions", "Use the menus at the message box. Switching agents works only in unified chats, and the new agent gets a text record of the chat. ⇧Tab steps through permission modes, skipping full access."),
-      DocEntry("Answer a permission prompt", "With the message box empty, press ⏎ to allow or ⎋ to deny. ⌥⌘⏎ always allows, when the agent offers that."),
+      DocEntry("Answer a permission prompt", "With the message box empty, press ⏎ to allow or ⎋ to deny. ⌥⌘⏎ always allows, when the agent offers that. If you have scrolled away from the request, the first press shows it and the next one answers."),
       DocEntry("Send while the agent is working", "Press ⏎ to queue a follow-up. You can edit or remove queued messages, and some agents let you send one right away."),
       DocEntry("Attach files and reuse prompts", "Drop or paste files and images into a chat. Press ⌘↑ or ⌘↓ to bring back earlier prompts. Unsent drafts are saved, even if you quit."),
       DocEntry("Mention a file or complete a command", "Type @ and part of a file name anywhere in your message, even in a new chat, but not in one on another device. Press Tab to fill in the path. Type / at the start to see commands Walrus knows for this agent."),

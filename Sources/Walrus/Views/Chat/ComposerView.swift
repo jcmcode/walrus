@@ -467,9 +467,7 @@ struct ComposerView: View {
         return true
       }
       if let p = session.permission, !canSend {
-        if let o = p.options.first(where: { $0.kind.hasPrefix("allow") }) {
-          session.respond(promptID: p.id, optionID: o.id)
-        }
+        if let o = p.options.first(where: { $0.kind.hasPrefix("allow") }) { answer(p, o) }
         return true
       }
       submit()
@@ -481,7 +479,7 @@ struct ComposerView: View {
       if !canSend, let p = session.permission,
         let o = p.options.first(where: { $0.kind.hasPrefix("reject") })
       {
-        session.respond(promptID: p.id, optionID: o.id)
+        answer(p, o)
         return true
       }
       return false
@@ -522,8 +520,20 @@ struct ComposerView: View {
     guard !canSend, let p = session.permission,
       let o = p.options.first(where: { $0.kind == "allow_always" })
     else { return false }
-    session.respond(promptID: p.id, optionID: o.id)
+    answer(p, o)
     return true
+  }
+
+  /// Only for a card the user can see. One scrolled out of view is brought back instead, and the
+  /// next press answers it.
+  private func answer(_ prompt: PermissionPrompt, _ option: PermissionOption) {
+    let transcript = TranscriptCommands.shared.controller(for: session.thread.id, in: editor.textView?.window)
+    guard let scrolling = transcript?.scrolling else { return }
+    switch scrolling.approvalGate(prompt.id) {
+    case .answer: session.respond(promptID: prompt.id, optionID: option.id)
+    case .reveal: scrolling.revealApproval()
+    case .wait: break
+    }
   }
 
   private func submit() {

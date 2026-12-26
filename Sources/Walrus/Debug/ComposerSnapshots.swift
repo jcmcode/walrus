@@ -146,6 +146,13 @@ enum ComposerSnapshots: SnapshotArea {
         r.shot("composer-\(agent)-\(Int(w))", CGSize(width: w, height: 110)) { composer(s) }
       }
     }
+    let slash = session("claude")
+    slash.commands = (1...20).map { SessionChoice(id: "c\($0)", name: "command-\($0)", detail: "Does thing \($0)") }
+    r.model.drafts[slash.thread.id] = "/"
+    r.shot("composer-slash", CGSize(width: 700, height: 380)) { composer(slash) }
+    r.model.drafts[slash.thread.id] = nil
+    ApprovalKeyChecks.run(r)
+    checkNewFiles()
     ComposerKeyChecks.run(r, session: session("claude"))
     FileDropChecks.run(r)
   }

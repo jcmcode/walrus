@@ -78,6 +78,11 @@ final class TranscriptCommands {
     (controllers[controller.thread] ?? []).filter { $0.controller != nil && $0.controller !== controller }
   }
 
+  /// The transcript of `thread` in `window`: a subagent can also be on screen in its parent's sheet.
+  func controller(for thread: UUID, in window: NSWindow?) -> TranscriptController? {
+    controllers[thread]?.last { $0.controller != nil && $0.controller?.window === window }?.controller
+  }
+
   /// For the debug harnesses.
   func controller(for thread: UUID) -> TranscriptController? {
     controllers[thread]?.last(where: { $0.controller != nil })?.controller
@@ -181,7 +186,7 @@ final class TranscriptCommands {
 final class TranscriptController {
   let thread: UUID
   /// The pane's scroll state owns this controller.
-  private weak var scrolling: TranscriptScrolling?
+  private(set) weak var scrolling: TranscriptScrolling?
   /// For the layout soak, which outlives neither.
   var scrollState: TranscriptScrolling { scrolling! }
   /// Snapshots open the bar on this query, since they can't press ⌘F.

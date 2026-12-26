@@ -388,10 +388,13 @@ final class ComposerNSTextView: NSTextView {
 
   override func keyDown(with event: NSEvent) {
     // Let an IME finish composing before Return/Escape/arrows mean anything to us.
-    if isEditable, !hasMarkedText(), let key = Self.key(for: event), let c = coordinator,
-      c.parent.onKey(key, event.modifierFlags.intersection([.shift, .control, .option, .command]))
-    {
-      return
+    if isEditable, !hasMarkedText(), let key = Self.key(for: event), let c = coordinator {
+      let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
+      // Held down, these would go on to send, or answer the next approval, unseen.
+      if event.isARepeat, key == .enter || key == .escape, modifiers.isEmpty || modifiers == [.command, .option] {
+        return
+      }
+      if c.parent.onKey(key, modifiers) { return }
     }
     super.keyDown(with: event)
   }
