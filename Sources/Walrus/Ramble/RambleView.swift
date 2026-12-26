@@ -361,16 +361,16 @@ private struct RambleColumn: View {
       }
       .frame(minHeight: isFirst && rows.isEmpty ? 180 : 72, maxHeight: isFirst ? 360 : 200)
       HStack(spacing: 8) {
-        Text("⌘↩")
-          .font(Theme.mono(10.5))
-          .foregroundStyle(Theme.textFaint)
         Spacer()
         if busy {
           Button("Stop") { model.stopPlanner(ramble.id) }
             .controlSize(.small)
         }
         Button(action: send) {
-          Label(isFirst ? "Organize" : "Update Plan", systemImage: "sparkles")
+          HStack(spacing: 5) {
+            Label(isFirst ? "Organize" : "Update Plan", systemImage: "sparkles")
+            Text("⌘↩").font(Theme.mono(9.5, .medium)).opacity(0.75).accessibilityHidden(true)
+          }
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)

@@ -2691,13 +2691,10 @@ public class ThreadSession {
     let wasConnected = isConnected
     resetConnection()
     let failed = holdForRetry(active, clearingQueue: true)
-    var msg = "\(spec.name) exited unexpectedly (status \(status))."
+    var msg = exitMessage(status, tail)
     if case .remote(let device, _) = route {
       msg = RemoteError.explain(status: status, stderr: tail, device: device).message
       if wasConnected, !msg.contains("another Walrus") { msg += "\nYour next message reconnects and picks up the conversation." }
-    } else {
-      let t = tail.suffix(6).joined(separator: "\n")
-      if !t.isEmpty { msg += "\n" + t }
     }
     showError(msg, retrying: failed)
     flushItems()
@@ -2706,6 +2703,12 @@ public class ThreadSession {
   }
 
   // MARK: - Helpers
+
+  /// One wording, whichever path notices the exit first.
+  private func exitMessage(_ status: Int32, _ tail: [String]) -> String {
+    let t = tail.suffix(6).joined(separator: "\n")
+    return "\(spec.name) exited unexpectedly (status \(status))." + (t.isEmpty ? "" : "\n" + t)
+  }
 
   private func applyConfigOptions(_ o: JSON?, fallbackModel: String? = nil) {
     guard o?.array != nil || fallbackModel != nil else { return }
@@ -2739,8 +2742,8 @@ public class ThreadSession {
   private func fail(_ error: Error, fatal: Bool) {
     var msg = explainingSignIn(errorText(error))
     let tail = agent?.stderrTail ?? []
-    if case RPCConnection.Failure.exited = error {
-      // already includes stderr
+    if case RPCConnection.Failure.exited(let status, let stderr) = error {
+      msg = explainingSignIn(exitMessage(status, stderr))  // includes stderr
     } else if !tail.isEmpty, !(error is RemoteError) {
       msg += "\n" + tail.suffix(5).joined(separator: "\n")
     }

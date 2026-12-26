@@ -23,7 +23,10 @@ struct DiffPanel: View {
   var body: some View {
     VStack(spacing: 0) {
       if model.notRepo {
-        placeholder("Not a git repository", systemImage: "questionmark.folder", detail: cwd)
+        // The graph offers `git init` for this folder.
+        placeholder(
+          "Not a git repository", systemImage: "questionmark.folder", detail: cwd,
+          openGraph: appModel.newThreadTarget.flatMap { p in p.isRemote ? nil : { appModel.openGitGraph(p, cwd: cwd) } })
       } else if !model.loaded {
         ProgressView().controlSize(.small)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -81,7 +84,9 @@ struct DiffPanel: View {
     }
   }
 
-  private func placeholder(_ title: String, systemImage: String, detail: String?) -> some View {
+  private func placeholder(
+    _ title: String, systemImage: String, detail: String?, openGraph: (() -> Void)? = nil
+  ) -> some View {
     VStack(spacing: 8) {
       Image(systemName: systemImage).font(.system(size: 24, weight: .light)).foregroundStyle(Theme.textFaint)
       Text(title).font(Theme.ui(12.5, .medium)).foregroundStyle(Theme.textMuted)
@@ -89,6 +94,7 @@ struct DiffPanel: View {
         Text(detail).font(Theme.mono(10.5)).foregroundStyle(Theme.textFaint)
           .lineLimit(2).truncationMode(.middle)
       }
+      if let openGraph { Button("Open Branch Graph", action: openGraph).controlSize(.small) }
     }
     .padding()
     .frame(maxWidth: .infinity, maxHeight: .infinity)

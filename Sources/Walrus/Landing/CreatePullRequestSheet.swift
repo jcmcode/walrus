@@ -203,8 +203,12 @@ struct CreatePullRequestSheet: View {
       }
       Section {
         TextField("Title", text: $title, prompt: Text("What this branch does"))
-        TextField("Base", text: $base, prompt: Text(defaults?.repository?.defaultBranch ?? "main"))
-          .font(Theme.mono(12))
+        // The font on the field alone, or the label takes it too.
+        LabeledContent("Base") {
+          TextField("Base", text: $base, prompt: Text(defaults?.repository?.defaultBranch ?? "main"))
+            .labelsHidden()
+            .font(Theme.mono(12))
+        }
         Toggle("Create as draft", isOn: $draft)
       } footer: {
         // What Create will do beyond opening the PR, or why it can't.

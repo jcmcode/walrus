@@ -232,6 +232,11 @@ struct GitHubView: View {
       HStack(spacing: 8) {
         GitScreenButton(title: "Try Again", symbol: "arrow.clockwise") { model.refreshGitHub(project) }
         if let command {
+          // Typed, not run: signing in and installing are the user's to start.
+          if !project.isRemote {
+            GitScreenButton(title: "Open in Terminal", symbol: "terminal") { model.openTerminal(in: project.path, typing: command) }
+              .help("Open a terminal with “\(command)” typed")
+          }
           GitScreenButton(title: "Copy Command", symbol: "doc.on.doc") { NSPasteboard.copyText(command) }
             .help("Copy “\(command)”")
         }
