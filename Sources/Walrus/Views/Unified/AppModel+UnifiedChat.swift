@@ -119,8 +119,8 @@ extension AppModel {
   /// project's copy there; `includingEdits` takes this checkout's uncommitted work along.
   func startNewChat(
     in project: Project, agent: String, launch: ThreadLaunchOptions, text: String,
-    attachments: [Attachment], newWorktree: Bool, target: DeviceCopy? = nil, includingEdits: Bool = false,
-    rememberLaunch remember: Bool
+    attachments: [Attachment], newWorktree: Bool, startBranch: String? = nil, target: DeviceCopy? = nil,
+    includingEdits: Bool = false, rememberLaunch remember: Bool
   ) async -> String? {
     let projectID = project.id
     let newWorktree = newWorktree && !project.isRemote && target == nil
@@ -136,11 +136,15 @@ extension AppModel {
     defer {
       if preparing { preparingThreadWorkspaces -= 1 }
       newChatStarting.remove(projectID)
+      newChatSending[projectID] = nil
     }
 
     // Take ownership before any suspension point, so a concurrent navigation or project removal
     // can't double-send or delete staged files we're about to send.
-    newChatDrafts[projectID] = nil
+    newChatSending[projectID] = .init(text: text, attachments: attachments)
+    // The draft a recalled prompt had set aside waits for the project's next new chat.
+    let recall = promptRecall.sent(projectID, showing: text)
+    newChatDrafts[projectID] = recall?.draft
     let taken = takeNewChatAttachments(for: projectID)
     let ownedPaths = Set(attachments.map(\.path))
     discardUnreferenced(taken.filter { !ownedPaths.contains($0.path) })
@@ -159,9 +163,10 @@ extension AppModel {
     func fail(_ message: String) -> String {
       let stillExists = projects.contains { $0.id == projectID }
       let hasNewerDraft =
-        !(newChatDrafts[projectID] ?? "").isEmpty || !(newChatAttachments[projectID] ?? []).isEmpty
+        (newChatDrafts[projectID] ?? "") != (recall?.draft ?? "") || !(newChatAttachments[projectID] ?? []).isEmpty
       if stillExists && !hasNewerDraft {
         if !text.isEmpty { newChatDrafts[projectID] = text }
+        if let recall { promptRecall.unsent(projectID, recall.history, text: text) }
         if !attachments.isEmpty { newChatAttachments[projectID] = attachments }
       } else {
         discardUnreferenced(attachments)
@@ -220,7 +225,7 @@ extension AppModel {
         () -> (String, Result<(path: String, start: String?, freshToken: FreshWorktrees.Token?), GitError>) in
         let b = Self.newChatBranchName(
           text: text, attachments: attachments, existing: Git.branches(repoPath), fallbackID: fallbackID)
-        return (b, Git.addWorktreeRecordingStart(repo: repoPath, branch: b, root: root))
+        return (b, Git.addWorktreeRecordingStart(repo: repoPath, branch: b, root: root, startRef: startBranch))
       }.value
       switch result {
       case .success(let made): checkout = (made.path, branch, made.start, made.freshToken)
@@ -228,12 +233,18 @@ extension AppModel {
       }
     }
 
+    var withheld = false
+    if let checkout {
+      withheld = await shouldWithholdDerivedSetup(branch: checkout.branch, source: repoPath, startCommit: checkout.start)
+    }
+
     guard let currentProject = projects.first(where: { $0.id == projectID }) else {
       var message = "The project was removed."
       if let checkout {
         let rollback = await Task.detached(priority: .utility) {
-          FreshWorktrees.forget(checkout.path, token: checkout.token)
-          return Git.removeWorktreeAndBranch(repo: repoPath, path: checkout.path, branch: checkout.branch, force: false)
+          Git.rollbackNewWorktree(
+            repo: repoPath, path: checkout.path, branch: checkout.branch, start: checkout.start,
+            freshToken: checkout.token)
         }.value
         if case .failure(let error) = rollback {
           message = "The project was removed. \(error.message)"
@@ -245,6 +256,10 @@ extension AppModel {
       return fail(message)
     }
 
+    let skipped = withheld && checkout != nil
+      ? claimWithheldWorktree(checkout!.token, at: checkout!.path, in: currentProject) : false
+    let freshToken = withheld ? nil : checkout?.token
+
     if remember, placement == nil, !project.isRemote { rememberLaunch(launch, agent: agent, in: projectID) }
     // Only take focus if the user is still looking at this project's new chat.
     let stillHere = isShowingNewChat(for: projectID)
@@ -252,15 +267,17 @@ extension AppModel {
     // If the agent was turned off meanwhile, the thread is still made with the message left in its
     // composer: sent now, a disabled session would drop it.
     let enabled = resolvedSpec(agent).enabled
+    // The thread keeps the message from here on.
+    newChatSending[projectID] = nil
     if enabled && attachments.isEmpty {
       thread = startThread(
         in: currentProject, agent: agent, cwd: checkout?.path, branch: checkout?.branch, isWorktree: checkout != nil,
-        firstMessage: text, launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: checkout?.token,
+        firstMessage: text, launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: freshToken,
         placement: placement, select: stillHere)
     } else {
       thread = createThread(
         in: currentProject, agent: agent, cwd: checkout?.path, branch: checkout?.branch, isWorktree: checkout != nil,
-        launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: checkout?.token,
+        launch: launch, worktreeBaseSHA: checkout?.start, freshWorktree: freshToken,
         placement: placement, select: stillHere)
       drafts[thread.id] = text.isEmpty ? nil : text
       if !attachments.isEmpty { setComposerAttachments(attachments, for: thread.id) }
@@ -268,6 +285,7 @@ extension AppModel {
       // The composer's own send records the submission like any other prompt.
       if enabled { submitComposerDraft(text, in: session(for: thread, cachedItems: [])) }
     }
+    if withheld { withholdWorktreeSetup(from: thread, skipped: skipped, why: .derived) }
     // In the same update that shows the thread, so it is unified from its first frame.
     setUnified(thread, true)
     if stillHere { focusComposer(thread.id) }

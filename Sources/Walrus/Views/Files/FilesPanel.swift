@@ -101,12 +101,12 @@ struct FilesPanel: View {
       .padding(.horizontal, 12).padding(.top, 10)
       searchBar
       Hairline()
-      if loading && files.isEmpty {
+      if contentSearch == nil && loading && files.isEmpty {
         ProgressView().controlSize(.small)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else if files.isEmpty {
+      } else if contentSearch == nil && files.isEmpty {
         if let failure = model.fileIndexErrors[cwd] {
-          emptyPlaceholder(failure, symbol: "exclamationmark.triangle")
+          emptyPlaceholder(failure, symbol: "exclamationmark.triangle", retry: true)
         } else {
           emptyPlaceholder("No files found", symbol: "folder")
         }
@@ -186,7 +186,8 @@ struct FilesPanel: View {
               opened = ($0.path, $0.line)
               open($0.path, line: $0.line)
             },
-            url: { safeFileURL($0.path) }, opens: { dragged($0.path, line: $0.line) }
+            url: { safeFileURL($0.path) }, opens: { dragged($0.path, line: $0.line) },
+            menu: { fileMenu($0.path) }
           )
         } else if !state.query.trimmingCharacters(in: .whitespaces).isEmpty {
           let request = fileSearch
@@ -335,11 +336,16 @@ struct FilesPanel: View {
     .accessibilityLabel(help)
   }
 
-  private func emptyPlaceholder(_ text: String, symbol: String) -> some View {
+  private func emptyPlaceholder(_ text: String, symbol: String, retry: Bool = false) -> some View {
     VStack(spacing: 8) {
       Image(systemName: symbol).font(.system(size: 22, weight: .light)).foregroundStyle(Theme.textFaint)
       Text(text).font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
         .multilineTextAlignment(.center).padding(.horizontal, 16)
+      if retry {
+        Button("Retry") { Task { await reloadFiles(force: true) } }
+          .controlSize(.small)
+          .disabled(loading)
+      }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
   }

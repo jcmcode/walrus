@@ -210,6 +210,8 @@ struct TerminalTabButton: View {
   @Binding var renameText: String
   let onSelect: () -> Void
   let onClose: () -> Void
+  let onCloseOthers: () -> Void
+  let onInsertOutput: (() -> Void)?
   let onStartRename: () -> Void
   let onCommitRename: () -> Void
   let onCancelRename: () -> Void
@@ -263,11 +265,20 @@ struct TerminalTabButton: View {
       radius: Theme.radius)
     .contentShape(Rectangle())
     .onHover { hover = $0 }
-    .onTapGesture(count: 2, perform: onStartRename)
     .onTapGesture(perform: onSelect)
+    // Simultaneous, so a single click doesn't wait out the double-click interval.
+    .simultaneousGesture(TapGesture(count: 2).onEnded(onStartRename))
+    .contextMenu {
+      Button("Rename", action: onStartRename)
+      Button("Insert Output into Message") { onInsertOutput?() }.disabled(onInsertOutput == nil)
+      Divider()
+      Button("Close", action: onClose).disabled(!canClose)
+      Button("Close Other Tabs", action: onCloseOthers).disabled(!canClose)
+    }
     .help(tab.displayTitle)
     .accessibilityElement(children: .contain)
     .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
     .accessibilityAction { onSelect() }
+    .accessibilityAction(named: "Rename", onStartRename)
   }
 }

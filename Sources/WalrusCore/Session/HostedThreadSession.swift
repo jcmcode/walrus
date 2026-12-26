@@ -31,6 +31,8 @@ struct SessionPresentation: Codable, Equatable {
   var mcpLaunch: MCPLaunch?
   /// The connection to the thread's device is down for now.
   var offline: Bool?
+  /// The next Stop ends the agent (`ThreadSession.canForceStop`).
+  var forceStop: Bool?
 
   @MainActor init(_ s: ThreadSession) {
     thread = s.thread
@@ -59,6 +61,7 @@ struct SessionPresentation: Codable, Equatable {
     hostStopCount = s.stopCount
     steerableIDs = s.steerableIDs.isEmpty ? nil : s.steerableIDs
     offline = s.isOffline ? true : nil
+    forceStop = s.canForceStop ? true : nil
   }
 }
 
@@ -243,20 +246,48 @@ final class HostedThreadSession: ThreadSession {
     super.init(thread: thread, spec: spec, cachedItems: cached, holdsQueue: false)
   }
 
+  /// The link to the host went while this agent was running. `reconnect` settles it.
+  private var lostLink = false
+  /// The error shown is only that a control didn't get through. A new link settles it.
+  private var controlFailed = false
+  func linkLost(_ message: String) {
+    lostLink = true
+    status = .error
+    lastError = message
+  }
+
+  /// From here on `host` is asked and believed. What only the last client knew is dropped.
+  func move(to host: SessionHostClient) {
+    guard client !== host else { return }
+    client = host
+    hostStopCount = 0
+    hostHasSession = false
+    delivered = AppliedSubagents()  // sequences start again
+    switchingAgent = false  // the retired host's reply never comes
+    connecting = false
+    answered.removeAll()  // it says itself what is still asked
+    stopOverdue = false  // that host's Stop
+    stopCount += 1  // a check begun against the retired host can't send to its replacement
+  }
+
   /// Views retain this mirror across a host swap. Restores previously live adapters; preloaded
   /// transcripts and terminal handoffs stay dormant until opened.
   func reconnect(to host: SessionHostClient) {
-    if client !== host {
-      hostStopCount = 0
-      hostHasSession = false
-      delivered = AppliedSubagents()  // sequences start again
-      switchingAgent = false  // the retired host's reply never comes
-      stopCount += 1  // a check begun against the retired host can't send to its replacement
-    }
-    client = host
+    // Back on a host that kept running: its attach already brought this mirror up to date.
+    let current = host.reattached && client === host && hostHasSession
+    move(to: host)
+    let lost = lostLink
+    lostLink = false
+    if current, !lost || isConnected || status != .idle { return }
     // The new host has no failed prompt for Retry to resend.
     if retryItemID != nil { retryItemID = nil }
-    guard isConnected || isBusy || !queued.isEmpty else { return }
+    if remote.pendingRetry { remote.pendingRetry = false }
+    if controlFailed, status == .error {
+      status = .idle
+      lastError = nil
+    }
+    controlFailed = false
+    guard isConnected || isBusy || !queued.isEmpty || lost else { return }
     // These belong to the retired process, even if the first action on the new host fails.
     isConnected = false
     installingAdapter = false
@@ -264,7 +295,8 @@ final class HostedThreadSession: ThreadSession {
     remote.queued = []
     remote.queuedIDs = nil
     remote.steerableIDs = []
-    remote.pendingRetry = false
+    isOffline = false
+    stopOverdue = false
     turnStarted = nil
     permission = nil
     if spec.enabled && !handedOff && !thread.archived {
@@ -303,12 +335,20 @@ final class HostedThreadSession: ThreadSession {
     default: sending = false
     }
     if sending { pendingSends += 1 }
+    let asked = client
     client.perform(action, thread: thread, shown: shown, params: params, prepare: { [weak self] in
       if sending { self?.pendingSends -= 1 }
       prepare()
     }, applied: applied) { [weak self] error in
       let message = failed(error) ?? error.localizedDescription
       guard let self else { return }
+      // Late, from a host this mirror has left: the new one's state isn't this failure's to change.
+      guard client === asked else {
+        if sending { submissionNotice = message }
+        return
+      }
+      // A failed send's error says where the message is: keep that.
+      controlFailed = !sending && !(error is RPCError)
       status = .error
       lastError = message
       onError?(thread, message)
@@ -318,7 +358,8 @@ final class HostedThreadSession: ThreadSession {
   override func connect() {
     guard !handedOff, !isConnected, !connecting else { return }
     connecting = true
-    perform(.connect, prepare: { [weak self] in self?.connecting = false })
+    let asked = client
+    perform(.connect, prepare: { [weak self] in if self?.client === asked { self?.connecting = false } })
   }
   override var namesSubmissions: Bool { client.supports(.submissionIDs) }
 
@@ -396,11 +437,12 @@ final class HostedThreadSession: ThreadSession {
     guard answered.insert(promptID).inserted else { return }  // a second click on the same prompt
     let hidden = permission?.id == promptID ? permission : nil
     if hidden != nil { permission = nil }
+    let asked = client
     perform(.respond(promptID, optionID), prepare: { [weak self] in
       self?.answered.remove(promptID)
     }, failed: { [weak self] _ in
       // The host never got the answer: put the question back.
-      if let self, let hidden, permission == nil { permission = hidden }
+      if let self, client === asked, let hidden, permission == nil { permission = hidden }
       return nil
     })
   }
@@ -424,8 +466,9 @@ final class HostedThreadSession: ThreadSession {
     guard canSwitchAgent, newSpec.id != thread.agent else { return false }
     cancelComposerFileCheck()
     switchingAgent = true
+    let asked = client
     perform(
-      .switchAgent(newSpec.id), prepare: { [weak self] in self?.switchingAgent = false },
+      .switchAgent(newSpec.id), prepare: { [weak self] in if self?.client === asked { self?.switchingAgent = false } },
       applied: { [weak self] _ in
         // `confirmedThread`, not `thread`: a rename queued behind the switch keeps `thread` at the
         // window's copy, which still names the old agent.
@@ -496,6 +539,7 @@ final class HostedThreadSession: ThreadSession {
     if remote.queuedIDs != s.queuedIDs { remote.queuedIDs = s.queuedIDs }
     if remote.steerableIDs != (s.steerableIDs ?? []) { remote.steerableIDs = s.steerableIDs ?? [] }
     if isOffline != (s.offline == true) { isOffline = s.offline == true }
+    if stopOverdue != (s.forceStop == true) { stopOverdue = s.forceStop == true }
     if remote.pendingRetry != (s.pendingRetry == true) { remote.pendingRetry = s.pendingRetry == true }
     if remote.pid != s.pid { remote.pid = s.pid }
     let retryID = client.supports(.retry) ? s.retryItemID : nil

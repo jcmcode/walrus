@@ -20,6 +20,7 @@ private func makeBridgeHost(config: WalrusConfig, coordinator: SubagentCoordinat
     s.onError = { info, msg in coordinator.noteTurnError(info.id, message: msg) }
     s.onNeedsInput = { info in coordinator.noteNeedsInput(info.id) }
     s.onCancel = { coordinator.noteSessionCancelled(thread.id) }
+    s.onSettled = { coordinator.noteSettled(thread.id) }
   }
   return host
 }

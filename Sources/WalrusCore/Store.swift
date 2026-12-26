@@ -93,6 +93,7 @@ public final class Store: @unchecked Sendable {
   /// Number requests per thread. A coalesced write's disk result covers all versions it supersedes.
   private var transcriptVersions: [UUID: Int] = [:]
   private var transcriptWritten: [UUID: (version: Int, ok: Bool)] = [:]
+  private var transcriptCosts: [UUID: TimeInterval] = [:]
 
   public convenience init(stateURL: URL = Paths.stateFile, threadsDir: URL = Paths.threadsDir) {
     self.init(stateURL: stateURL, threadsDir: threadsDir) { try $0.write(to: $1, options: .atomic) }
@@ -207,6 +208,12 @@ public final class Store: @unchecked Sendable {
     }
   }
 
+  /// `thread` as a reload of the index gives it (dates lose their fractions). Nil if it can't be
+  /// encoded.
+  package static func savedForm(_ thread: ThreadInfo) -> ThreadInfo? {
+    (try? encoder.encode(thread)).flatMap { try? decoder.decode(ThreadInfo.self, from: $0) }
+  }
+
   public func loadTranscript(_ thread: UUID) -> [ChatItem] {
     (try? loadTranscriptIfPresent(thread)) ?? []
   }
@@ -230,6 +237,7 @@ public final class Store: @unchecked Sendable {
       let version = transcriptVersions[thread]!
       enqueueLocked(at: url) { [self] in
         var ok = false
+        let started = ContinuousClock.now
         do {
           try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
           try writeTranscript(TranscriptRows.encode(items, with: Self.encoder), url)
@@ -237,7 +245,9 @@ public final class Store: @unchecked Sendable {
         } catch {
           NSLog("walrus: could not save transcript: %@", error.localizedDescription)
         }
+        let cost = (ContinuousClock.now - started) / .seconds(1)
         lock.withLock {
+          transcriptCosts[thread] = cost
           transcriptWritten[thread] = (version, ok)
           lock.broadcast()
         }
@@ -248,6 +258,11 @@ public final class Store: @unchecked Sendable {
   /// The version of the newest transcript save asked for `thread` (0 for none).
   package func transcriptVersion(_ thread: UUID) -> Int {
     lock.withLock { transcriptVersions[thread] ?? 0 }
+  }
+
+  /// Seconds the last write took, encoding included (0 before the first).
+  package func transcriptSaveCost(_ thread: UUID) -> TimeInterval {
+    lock.withLock { transcriptCosts[thread] ?? 0 }
   }
 
   /// Wait off-main for this version or newer to reach disk. flush can miss a replacement queued

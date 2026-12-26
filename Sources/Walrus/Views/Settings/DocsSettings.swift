@@ -14,6 +14,7 @@ struct DocsSettings: View {
             DocTopicRow(topic: topic, expanded: open) {
               withAnimation(Theme.snappy) { expanded.formSymmetricDifference([topic.id]) }
             }
+            .id(topic.id)
             if open {
               ForEach(topic.entries) { entry in
                 DocEntryRow(entry: entry, marked: entry == navigator?.doc).id(entry.id)
@@ -28,6 +29,13 @@ struct DocsSettings: View {
         expanded.insert(topic.id)
         // The rows just added have no layout to scroll to until the next pass.
         DispatchQueue.main.async { withAnimation(Theme.snappy) { proxy.scrollTo(entry.id, anchor: .center) } }
+      }
+      .onChange(of: navigator?.docTopic, initial: true) { _, topicTitle in
+        guard let topicTitle, let topic = DocTopic.all.first(where: { $0.title == topicTitle }) else { return }
+        expanded.insert(topic.id)
+        navigator?.doc = nil
+        navigator?.docTopic = nil
+        DispatchQueue.main.async { withAnimation(Theme.snappy) { proxy.scrollTo(topic.id, anchor: .top) } }
       }
     }
   }

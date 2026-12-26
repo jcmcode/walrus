@@ -139,7 +139,7 @@ struct ActivityRail: View {
           branchMenu = false
           if let cwd = git.cwd, cwd == place?.cwd {
             let title = place?.thread.flatMap(model.threadInfo(for:))?.title ?? s?.branch ?? ""
-            pullRequestSheet = CreatePullRequestRequest(cwd: cwd, threadTitle: title)
+            pullRequestSheet = CreatePullRequestRequest(cwd: cwd, threadTitle: title, threadID: place?.thread)
           }
         } showChanges: {
           branchMenu = false

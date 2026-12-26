@@ -29,7 +29,7 @@ enum SourceControlSnapshots: SnapshotArea {
     model.threads = []
     let shots = Snapshots.Renderer(dir: r.dir, model: model)
 
-    func shot(_ name: String, _ cwd: String, width: CGFloat, message: String = "") {
+    func shot(_ name: String, _ cwd: String, width: CGFloat, message: String = "", pr: PullRequest? = nil) {
       let changes = model.changes(in: cwd)
       changes.isStaticPreview = true
       if Snapshots.result(upTo: 15, step: 0.02, of: { await changes.refresh(force: true) }) == nil {
@@ -38,7 +38,7 @@ enum SourceControlSnapshots: SnapshotArea {
       changes.commitMessage = message
       let monitor = ChromeGitMonitor()
       monitor.preview(
-        cwd: cwd, summary: changes.notRepo ? nil : GitSyncSummary(changes.status), pr: nil, mainBranch: "main")
+        cwd: cwd, summary: changes.notRepo ? nil : GitSyncSummary(changes.status), pr: pr, mainBranch: "main")
       shots.shot(name, CGSize(width: width, height: 720)) {
         SourceControlPanel(cwd: cwd, threadID: nil).environment(monitor)
       }
@@ -49,6 +49,11 @@ enum SourceControlSnapshots: SnapshotArea {
     write("Theme.swift", "let b = 20\n")
     write("Login.swift", "struct Login {}\n")
     shot("source-control", repo, width: 300, message: "Fix the login redirect")
+    shot(
+      "source-control-pr-checks", repo, width: 300, message: "Fix the login redirect",
+      pr: PullRequest(
+        number: 42, title: "Fix the login redirect", state: "OPEN",
+        url: "https://github.com/example/walrus/pull/42", ci: .failing))
     shot("source-control-narrow", repo, width: 250)
     git(["add", "."])
     git(["commit", "-qm", "work"])

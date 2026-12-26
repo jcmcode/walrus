@@ -160,6 +160,8 @@ public struct PullRequestDefaults: Equatable, Sendable {
   /// uses the repository's own default (`target`).
   public var base: String
   public var title: String
+  /// Prefilled description (from a single commit's body when ahead == 1).
+  public var body: String
   /// `remote` doesn't have `tip` on the branch yet.
   public var needsPush: Bool
   public var hasRemote: Bool
@@ -189,17 +191,26 @@ public struct PullRequestDefaults: Equatable, Sendable {
 
   public init(
     branch: String?, base: String, title: String, needsPush: Bool, hasRemote: Bool, remote: String? = nil,
-    tip: String? = nil, pushURLs: [String] = [], repository: PullRequestRepository? = nil
+    tip: String? = nil, pushURLs: [String] = [], repository: PullRequestRepository? = nil, body: String = ""
   ) {
     self.branch = branch
     self.base = base
     self.title = title
+    self.body = body
     self.needsPush = needsPush
     self.hasRemote = hasRemote
     self.remote = remote
     self.tip = tip
     self.pushURLs = pushURLs
     self.repository = repository
+  }
+
+  /// Parses the pull request number from a GitHub URL such as `https://github.com/org/repo/pull/42`.
+  public static func number(from url: String) -> Int? {
+    guard let parsed = URL(string: url.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+    let parts = parsed.pathComponents
+    guard let i = parts.firstIndex(of: "pull"), parts.indices.contains(i + 1) else { return nil }
+    return Int(parts[i + 1])
   }
 
   /// The upstream's remote when it is one of the repository's (an upstream can also be a local
@@ -511,6 +522,11 @@ extension Git {
     output(g(cwd, ["log", "-1", "--no-show-signature", "--format=%s"]))
   }
 
+  /// Commit body for prefilling a single-commit PR description.
+  public static func lastCommitBody(_ cwd: String) -> String? {
+    output(g(cwd, ["log", "-1", "--no-show-signature", "--format=%b"]))
+  }
+
   /// Reads only. Synchronous.
   public static func pullRequestDefaults(_ cwd: String, threadTitle: String) -> PullRequestDefaults {
     let branch = currentBranch(cwd)
@@ -543,7 +559,8 @@ extension Git {
       branch: branch, base: base,
       title: PullRequestDefaults.title(
         lastSubject: lastCommitSubject(cwd), ahead: ahead, threadTitle: threadTitle, branch: branch),
-      needsPush: needsPush, hasRemote: !remotes.isEmpty, remote: remote, tip: tip, pushURLs: pushURLs)
+      needsPush: needsPush, hasRemote: !remotes.isEmpty, remote: remote, tip: tip, pushURLs: pushURLs,
+      body: ahead == 1 ? (lastCommitBody(cwd) ?? "") : "")
     if pushURLs.count == 1, let found = PullRequestDefaults.remoteHost(pushURLs[0]) {
       d.pushHost = found.ssh ? sshHostName(found.host) : found.host
     }
@@ -587,4 +604,95 @@ extension Git {
   static func contains(_ cwd: String, _ tip: String, ancestor: String) -> Bool {
     commitID(cwd, ancestor) != nil && g(cwd, ["merge-base", "--is-ancestor", ancestor, tip]).ok
   }
+}
+
+// MARK: - Pull request drafts
+
+public struct PullRequestDraft: Codable, Equatable, Sendable {
+  public var title: String
+  public var body: String
+  public var base: String
+  public var draft: Bool
+
+  public init(title: String = "", body: String = "", base: String = "", draft: Bool = false) {
+    self.title = title
+    self.body = body
+    self.base = base
+    self.draft = draft
+  }
+
+  public var isEmpty: Bool {
+    title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && base.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && !draft
+  }
+}
+
+/// Unsent pull request text keyed by checkout and branch, kept on disk so closing the sheet
+/// doesn't discard what the user wrote.
+public final class PullRequestDraftStore: @unchecked Sendable {
+  private let url: URL?
+  private let lock = NSLock()
+  private let queue = DispatchQueue(label: "walrus.pr-drafts")
+  private var drafts: [String: PullRequestDraft]
+
+  /// Nil keeps drafts in memory only.
+  public init(url: URL?) {
+    self.url = url
+    let raw = url.flatMap { try? Data(contentsOf: $0) }
+      .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] } ?? [:]
+    var loaded: [String: PullRequestDraft] = [:]
+    var pruned = false
+    let fm = FileManager.default
+    for (key, value) in raw {
+      guard JSONSerialization.isValidJSONObject(value),
+        let data = try? JSONSerialization.data(withJSONObject: value),
+        let decoded = try? JSONDecoder().decode(PullRequestDraft.self, from: data)
+      else { continue }
+      // Prune entries whose checkout folder is gone so a later worktree won't inherit stale text.
+      if url != nil, let sep = key.firstIndex(of: "\0") {
+        let folder = String(key[..<sep])
+        if !fm.fileExists(atPath: folder) {
+          pruned = true
+          continue
+        }
+      }
+      loaded[key] = decoded
+    }
+    drafts = loaded
+    if pruned { save() }
+  }
+
+  private static func key(cwd: String, branch: String) -> String {
+    "\(Git.canonicalPath(cwd))\0\(branch)"
+  }
+
+  public func draft(cwd: String, branch: String) -> PullRequestDraft? {
+    guard !branch.isEmpty else { return nil }
+    return lock.withLock { drafts[Self.key(cwd: cwd, branch: branch)] }
+  }
+
+  public func set(_ draft: PullRequestDraft?, cwd: String, branch: String) {
+    guard !branch.isEmpty else { return }
+    let key = Self.key(cwd: cwd, branch: branch)
+    let kept = draft.flatMap { $0.isEmpty ? nil : $0 }
+    let changed = lock.withLock {
+      guard drafts[key] != kept else { return false }
+      drafts[key] = kept
+      return true
+    }
+    if changed { save() }
+  }
+
+  private func save() {
+    guard let url else { return }
+    queue.async { [self] in
+      guard let data = try? JSONEncoder().encode(lock.withLock { drafts }) else { return }
+      try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try? data.write(to: url, options: .atomic)
+    }
+  }
+
+  public func flush() { queue.sync {} }
 }

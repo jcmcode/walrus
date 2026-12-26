@@ -391,7 +391,7 @@ struct EditorLanguageLabel: View {
   @State private var explained = false
 
   var body: some View {
-    let title = doc.language.title
+    let title = doc.isCSV ? "CSV" : doc.language.title
     switch doc.languageStatus {
     case .none: Text(title)
     case .ready(let name): Text(title).help("\(name) is helping: errors, autocomplete (⌃Space), definitions (⌘-click)")

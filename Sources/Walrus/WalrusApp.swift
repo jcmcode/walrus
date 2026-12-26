@@ -316,6 +316,7 @@ private struct IsolatedWindowCloser: NSViewRepresentable {
 
 struct WalrusCommands: Commands {
   let model: AppModel
+  @Environment(\.openSettings) private var openSettings
 
   var body: some Commands {
     CommandGroup(after: .appInfo) { CheckForUpdatesButton() }
@@ -334,9 +335,11 @@ struct WalrusCommands: Commands {
         .keyboardShortcut("o")
       if model.config.remoteDevicesEnabled { addRemoteProjectButton }
       Divider()
-      // ⌘T: a terminal beside the focused chat, else a project one; a tab in a terminal window.
+      // ⌘T: a tab when typing in the terminal panel, else a terminal beside the focused chat, else
+      // a project one; a tab in a terminal window.
       Button(
-        model.companionOwner != nil
+        model.terminalPanelTyping
+          ? "New Terminal Tab" : model.companionOwner != nil
           ? "New Terminal Beside Chat" : model.activeProjectID != nil ? "New Project Terminal" : "New Terminal"
       ) { model.newTerminal() }
         .keyboardShortcut("t")
@@ -374,6 +377,10 @@ struct WalrusCommands: Commands {
       TranscriptFindCommands(model: model)
     }
     CommandGroup(after: .sidebar) {
+      Button(model.columnShown ? "Collapse Sidebar" : "Expand Sidebar") {
+        withAnimation(Theme.snappy) { model.toggleColumn() }
+      }
+      .keyboardShortcut("s", modifiers: [.command, .control])
       Menu("Theme") {
         Toggle("Match System", isOn: themeBinding(ThemePalette.systemID))
         Divider()
@@ -390,7 +397,7 @@ struct WalrusCommands: Commands {
     }
     CommandMenu("Project") {
       ForEach(Array(model.projects.prefix(9).enumerated()), id: \.element.id) { i, p in
-        Toggle(model.menuName(p), isOn: Binding(get: { model.activeProjectID == p.id }, set: { _ in model.switchProject(p.id) }))
+        Toggle(model.menuName(p), isOn: Binding(get: { model.activeProjectID == p.id }, set: { _ in model.jumpToProject(p.id) }))
           .keyboardShortcut(KeyEquivalent(Character("\(i + 1)")), modifiers: .control)
       }
       if !model.projects.isEmpty { Divider() }
@@ -430,40 +437,44 @@ struct WalrusCommands: Commands {
         if let doc = model.askableDocument { model.openEditorTask(doc) }
       }
       .disabled(model.askableDocument == nil)
-      if let thread = model.selectedThread, model.canBringBranchHere(thread) || model.bringingBranch.contains(thread.id) {
+      if let thread = model.visibleChat, model.canBringBranchHere(thread) || model.bringingBranch.contains(thread.id) {
         Button("Bring Branch to This Mac…") {
           model.showMainWindow()
           model.bringBranchHere(thread)
         }
         .disabled(!model.canBringBranchHere(thread))
       }
-      if let thread = model.selectedThread, model.offersAgentSwitching(thread) {
+      if let thread = model.visibleChat, model.offersAgentSwitching(thread) {
         Button("Switch Agent…") {
-          if let thread = model.selectedThread {
+          if let thread = model.visibleChat {
             model.showMainWindow()
             model.openAgentSwitch(thread)
           }
         }
-        .disabled(!model.showingWorkspace || model.selectedThread.map { model.canSwitchAgent($0) } != true)
+        .disabled(!model.canSwitchAgent(thread))
       }
       // Switches between agent session and unified chat without touching history or agent.
       Toggle(
         "Unified Chat",
         isOn: Binding(
-          get: { model.selectedThread.map { model.isUnified($0) } ?? false },
-          set: { on in if let thread = model.selectedThread { model.setUnified(thread, on) } })
+          get: { model.visibleChat.map { model.isUnified($0) } ?? false },
+          set: { on in if let thread = model.visibleChat { model.setUnified(thread, on) } })
       )
-      // Not under a new chat or a board: it would change a thread the user can't see.
-      .disabled(!model.showingWorkspace || (model.selectedThread.map { $0.isSubagent || $0.isHidden } ?? true))
+      // Not under a new chat, a board or a hidden/closed chat: it would change a thread the user can't see.
+      .disabled(model.visibleChat.map { $0.isSubagent || $0.isHidden } ?? true)
+      if let thread = model.visibleChat, !thread.archived && !thread.isSubagent && !thread.isHidden {
+        ThreadUnreadMenuItem(model: model, thread: thread)
+      }
       Button("Toggle Terminal Panel") { model.toggleTerminalPanel() }
         .keyboardShortcut("j")
         // Hiding always works; opening needs the folder to exist.
         .disabled(model.showPalette || !model.showTerminal && model.terminalPlace.map { model.terminalUnavailable($0) != nil } ?? true)
-      let inTUI = model.selectedThread.flatMap { model.existingSession($0.id) }?.handedOff == true
+      let tuiTarget = model.visibleChat
+      let inTUI = tuiTarget.flatMap { model.existingSession($0.id) }?.handedOff == true
       Button(inTUI ? "Switch to Chat" : "Switch to Terminal UI") { OpenInTerminal.toggleSelected(model: model) }
         .keyboardShortcut("t", modifiers: [.command, .shift])
         // Going back to chat always works; a TUI needs a thread whose agent can start.
-        .disabled(model.selectedThread.map { t in
+        .disabled(tuiTarget.map { t in
           !inTUI && (t.archived || model.isRemote(t) || model.unavailableAgentMessage(for: t) != nil)
         } ?? true)
       Button("Focus Next Pane") { if !model.showPalette { model.cyclePane(by: 1) } }
@@ -548,15 +559,21 @@ struct WalrusCommands: Commands {
       }
       Button("Reload Terminal Config") { TerminalCache.shared.reloadConfig() }
       Button("Stop") {
-        if let t = model.selectedThread { model.existingSession(t.id)?.cancel() }
+        if let t = model.activeChat { model.existingSession(t.id)?.cancel() }
       }
       .keyboardShortcut(".")
+      .disabled(model.activeChat == nil)
       Divider()
       TranscriptThreadCommands(model: model)
       Divider()
       ForEach(1..<10) { n in
         Button("Thread \(n)") { model.selectThread(number: n) }
           .keyboardShortcut(KeyEquivalent(Character("\(n)")))
+      }
+    }
+    CommandGroup(replacing: .help) {
+      Button("Keyboard Shortcuts") {
+        SettingsView.openDocs(topic: DocTopic.keyboardShortcutsTitle) { openSettings() }
       }
     }
   }

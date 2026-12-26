@@ -47,7 +47,8 @@ struct StatusBar: View {
       }
 
       HStack(spacing: 2) {
-        if model.sessionHostUpdatePending {
+        // With the host lost, the chat's banner offers Reconnect instead.
+        if model.sessionHostUpdatePending, model.sessionHostError == nil {
           restartHost
           separator
         }
@@ -182,6 +183,8 @@ struct StatusBar: View {
 
   private var toggles: some View {
     let cfg = model.config
+    let unavailable = model.terminalPlace.flatMap { model.terminalUnavailable($0) }
+    let disabled = !model.showTerminal && (model.terminalPlace == nil || unavailable != nil)
     return HStack(spacing: 1) {
       Button { model.showTerminal.toggle() } label: {
         Image(systemName: "rectangle.bottomthird.inset.filled")
@@ -191,8 +194,11 @@ struct StatusBar: View {
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .disabled(model.terminalPlace == nil)
-      .help(model.showTerminal ? "Hide the terminal panel (⌘J)" : "Show the terminal panel (⌘J)")
+      .disabled(disabled)
+      .help(
+        model.showTerminal
+          ? "Hide the terminal panel (⌘J)"
+          : unavailable ?? "Show the terminal panel (⌘J)")
       .accessibilityLabel("Terminal panel")
       .accessibilityValue(model.showTerminal ? "Open" : "Hidden")
 

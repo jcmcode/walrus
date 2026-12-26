@@ -78,6 +78,11 @@ final class TranscriptCommands {
     (controllers[controller.thread] ?? []).filter { $0.controller != nil && $0.controller !== controller }
   }
 
+  /// The transcript of `thread` in `window`: a subagent can also be on screen in its parent's sheet.
+  func controller(for thread: UUID, in window: NSWindow?) -> TranscriptController? {
+    controllers[thread]?.last { $0.controller != nil && $0.controller?.window === window }?.controller
+  }
+
   /// For the debug harnesses.
   func controller(for thread: UUID) -> TranscriptController? {
     controllers[thread]?.last(where: { $0.controller != nil })?.controller
@@ -111,6 +116,7 @@ final class TranscriptCommands {
     if model.showPalette, NSApp.keyWindow === model.mainWindow { return }
     if Self.noteFinder(.showFindInterface) { return }
     if NSApp.keyWindow === model.mainWindow, model.findInReader() { return }
+    if NSApp.keyWindow === model.mainWindow, model.findInEditor() { return }
     if let controller = active(model) { return controller.openFind() }
     guard !model.showPalette, NSApp.keyWindow?.sheetParent == nil, model.mainWindow?.attachedSheet == nil
     else { return }
@@ -181,7 +187,7 @@ final class TranscriptCommands {
 final class TranscriptController {
   let thread: UUID
   /// The pane's scroll state owns this controller.
-  private weak var scrolling: TranscriptScrolling?
+  private(set) weak var scrolling: TranscriptScrolling?
   /// For the layout soak, which outlives neither.
   var scrollState: TranscriptScrolling { scrolling! }
   /// Snapshots open the bar on this query, since they can't press ⌘F.
@@ -632,7 +638,7 @@ struct TranscriptThreadCommands: View {
   let model: AppModel
 
   var body: some View {
-    let thread = model.selectedThread
+    let thread = model.chromeThread
     let hasPromptTarget = TranscriptCommands.shared.activeThread(model) != nil || thread != nil
     Button("Previous Prompt") { TranscriptCommands.shared.active(model)?.jumpToPrompt(.previous) }
       .keyboardShortcut(.upArrow, modifiers: [.control, .command])
@@ -640,6 +646,8 @@ struct TranscriptThreadCommands: View {
     Button("Next Prompt") { TranscriptCommands.shared.active(model)?.jumpToPrompt(.next) }
       .keyboardShortcut(.downArrow, modifiers: [.control, .command])
       .disabled(!hasPromptTarget)
+    Button("Attach Files…") { model.attachFiles() }
+      .disabled(!model.canAttachFiles)
     Button("Copy Transcript as Markdown") { if let thread { model.copyTranscript(thread) } }
       .disabled(thread == nil)
     Button("Export Transcript…") { if let thread { model.exportTranscript(thread) } }
@@ -659,12 +667,19 @@ struct TranscriptExportMenuItems: View {
 }
 
 extension AppModel {
-  /// Command palette entries for the selected thread's (or focused companion's) transcript.
+  /// Command palette entries for the active chat's (or focused companion's) transcript.
   func transcriptPaletteItems() -> [PaletteItem] {
-    let watched = TranscriptCommands.shared.activeThread(self).flatMap(threadInfo(for:))
-    guard selectedThread != nil || watched != nil else { return [] }
     var out: [PaletteItem] = []
-    if let findThread = watched ?? selectedThread,
+    if canAttachFiles {
+      out.append(
+        PaletteItem(
+          id: "attach-files", category: "Actions", title: "Attach Files…",
+          symbol: "paperclip", tint: Theme.accent, searchText: "add image picture screenshot upload",
+          action: { [self] in attachFiles() }))
+    }
+    let watched = TranscriptCommands.shared.activeThread(self).flatMap(threadInfo(for:))
+    guard chromeThread != nil || watched != nil else { return out }
+    if let findThread = watched ?? chromeThread,
       TranscriptCommands.shared.active(self, underPalette: true) != nil
     {
       out.append(
@@ -673,8 +688,20 @@ extension AppModel {
           subtitle: findThread.title, symbol: "magnifyingglass", tint: Theme.accent, shortcut: "⌘F",
           searchText: "search",
           action: { [self] in TranscriptCommands.shared.find(self) }))
+      out.append(
+        PaletteItem(
+          id: "transcript-prev-prompt", category: "Navigation", title: "Previous Prompt",
+          subtitle: findThread.title, symbol: "arrow.up", shortcut: "⌃⌘↑",
+          searchText: "message jump transcript",
+          action: { [self] in TranscriptCommands.shared.active(self)?.jumpToPrompt(.previous) }))
+      out.append(
+        PaletteItem(
+          id: "transcript-next-prompt", category: "Navigation", title: "Next Prompt",
+          subtitle: findThread.title, symbol: "arrow.down", shortcut: "⌃⌘↓",
+          searchText: "message jump transcript",
+          action: { [self] in TranscriptCommands.shared.active(self)?.jumpToPrompt(.next) }))
     }
-    if let thread = selectedThread {
+    if let thread = chromeThread {
       out.append(
         PaletteItem(
           id: "transcript-copy", category: "Actions", title: "Copy Transcript as Markdown",

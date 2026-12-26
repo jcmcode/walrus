@@ -21,8 +21,12 @@ public struct CommandRequest: Equatable, Sendable {
       let input = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any]
     else { return nil }
     self.command = Self.visible(command)
-    fields = input.keys.sorted().filter { !NotificationText.commandKeys.contains($0) }.map {
-      Field(name: Self.visible($0), value: Self.visible(Self.text(input[$0])))
+    fields = Self.fields(of: input, except: NotificationText.commandKeys)
+  }
+
+  static func fields(of input: [String: Any], except shown: some Collection<String>) -> [Field] {
+    input.keys.sorted().filter { !shown.contains($0) }.map {
+      Field(name: visible($0), value: visible(text(input[$0])))
     }
   }
 

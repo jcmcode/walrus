@@ -29,7 +29,14 @@ struct FileSearch: Equatable, Sendable {
     var matches: [FileIndex.Match] = []
 
     func matches(for current: FileSearch?) -> [FileIndex.Match] {
-      request == current ? matches : []
+      answers(current) ? matches : []
+    }
+
+    /// The same search, though perhaps of an older list of the folder's files: those matches stay
+    /// up until the new ones are in.
+    func answers(_ current: FileSearch?) -> Bool {
+      request?.cwd == current?.cwd && request?.query == current?.query && request?.limit == current?.limit
+        && request?.named == current?.named
     }
   }
 }

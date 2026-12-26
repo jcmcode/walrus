@@ -60,6 +60,8 @@ struct WorkspaceView: View {
               .frame(width: frame.width, height: frame.height)
               .offset(x: frame.minX, y: frame.minY)
               .environment(\.terminalPaneVisible, !hidden && !covered)
+              // Its composer lets go of the keyboard: ⏎ could answer an approval nobody sees.
+              .environment(\.workspaceCovered, hidden || covered)
               .shown(!hidden)
               .zIndex(zoomed == pane.id ? 1 : 0)
               .id(pane.id)
@@ -638,7 +640,8 @@ private struct ZoomEscape: NSViewRepresentable {
     override var observed: NSEvent.EventTypeMask { .keyDown }
 
     override func observe(_ event: NSEvent) -> NSEvent? {
-      guard let handle, event.window === window, event.keyCode == 53,
+      // Not a repeat: held down, the one that rejected an approval would go on to unzoom.
+      guard let handle, event.window === window, event.keyCode == 53, !event.isARepeat,
         event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function]).isEmpty
       else { return event }
       return handle() ? nil : event

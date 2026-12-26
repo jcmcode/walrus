@@ -65,6 +65,7 @@ struct TranscriptView: View {
       }
       .font(.system(size: model.config.chatFontSize))
       .environment(\.chatFontSize, model.config.chatFontSize)
+      .environment(\.transcriptThread, threadID)
       .environment(\.fileLinks, FileLinkContext(baseDir: cwd, owner: threadID.uuidString, acceptsLine: true) { [model] in
         model.openFile($0, in: threadID)
       })
@@ -98,14 +99,16 @@ struct TranscriptView: View {
     .overlay(alignment: .bottom) {
       if !scrolling.following && !rows.isEmpty {
         Button(action: scrolling.jumpToLatest) {
+          // An approval is drawn at the end, out of sight from here.
+          let waiting = permission != nil
           HStack(spacing: 5) {
             Image(systemName: "arrow.down").font(.system(size: 10, weight: .semibold))
-            Text("Jump to latest").font(Theme.ui(11.5, .medium))
+            Text(waiting ? "Needs approval" : "Jump to latest").font(Theme.ui(11.5, .medium))
           }
-          .foregroundStyle(Theme.text)
+          .foregroundStyle(waiting ? Theme.amber : Theme.text)
           .padding(.horizontal, 12).padding(.vertical, 6)
           .background(Theme.panel, in: Capsule())
-          .overlay(Capsule().stroke(Theme.borderStrong, lineWidth: 1))
+          .overlay(Capsule().stroke(waiting ? Theme.amber.opacity(0.6) : Theme.borderStrong, lineWidth: 1))
           .shadow(color: Theme.shadow(0.35), radius: 8, y: 3)
         }
         .buttonStyle(.plain)
@@ -120,8 +123,12 @@ struct TranscriptView: View {
   @ViewBuilder private func footer(rows: [TranscriptRow]) -> some View {
     if let p = permission {
       PermissionCard(prompt: p, device: model.deviceLabel(session.thread)) { id in
-        if DemoData.isEnabled { demoPermission = nil } else { session.respond(promptID: p.id, optionID: id) }
+        if DemoData.isEnabled { return demoPermission = nil }
+        // The second click of a double-click must not answer the request that took this one's place.
+        guard scrolling.approvalTakesClicks(p.id) else { return }
+        session.respond(promptID: p.id, optionID: id)
       }
+      .background(ApprovalCardMarker(prompt: p.id, scrolling: scrolling).accessibilityHidden(true))
       .padding(.top, 16)
     }
     if working { TranscriptActivity(last: rows.last, agentID: session.spec.id, started: session.turnStarted) }
@@ -171,6 +178,24 @@ final class RowDisclosure {
   var inputShown = false
   /// A nil index identifies the raw input, which follows the tool's content blocks.
   var fullOutputs: Set<Int?> = []
+  /// The user's pick for this very plan: a revised one opens as it should.
+  private var planPick: (plan: String, source: Bool)?
+  @ObservationIgnored private var planRead: (kind: String?, input: String?, request: PlanRequest?)?
+
+  /// `PlanRequest(tool)`, read once per request rather than on every pass.
+  func plan(of tool: ToolInfo) -> PlanRequest? {
+    if let read = planRead, read.kind == tool.kind, read.input == tool.rawInput { return read.request }
+    let request = PlanRequest(tool)
+    planRead = (tool.kind, tool.rawInput, request)
+    return request
+  }
+
+  func showsSource(_ request: PlanRequest) -> Bool {
+    if let planPick, planPick.plan == request.plan { return planPick.source }
+    return request.needsSource
+  }
+
+  func showSource(_ source: Bool, of request: PlanRequest) { planPick = (request.plan, source) }
 }
 
 /// Reserves each offscreen group's own height. A LazyVStack extrapolates from the rows it just
@@ -243,7 +268,7 @@ private struct TranscriptMessageRow: View, Equatable {
   var body: some View {
     // Built here: a stored closure would make every row compare unequal.
     ChatItemView(item: item, cwd: cwd, live: live, disclosures: disclosures,
-      onReuse: { [model, threadID] in model.insertIntoComposer($0, thread: threadID) }
+      onReuse: { [model, threadID] in model.reusePrompt($0, attachments: $1, thread: threadID) }
     ) { [model, threadID] path in
       model.openFile(path, in: threadID)
     }
@@ -568,7 +593,7 @@ struct ChatItemView: View {
   var live = false
   var disclosures: TranscriptDisclosures?
   /// Puts a user prompt back into the composer. Nil (subagent drawers, previews) hides the action.
-  var onReuse: ((String) -> Void)? = nil
+  var onReuse: ((String, [Attachment]) -> Void)? = nil
   var onOpenFile: ((String) -> Void)? = nil
 
   var body: some View {
@@ -599,18 +624,28 @@ struct ChatItemView: View {
     }
   }
 
+  /// A short notice sits between hairlines; a long one reads as text, from the left.
   private var infoLine: some View {
-    HStack(spacing: 8) {
-      Hairline()
-      Text(item.text)
-        .font(Theme.mono(10.5))
-        .foregroundStyle(Theme.textMuted)
-        .multilineTextAlignment(.center)
-        // Notices can quote an agent's error of any length. They must wrap: text at its ideal width
-        // would widen the whole transcript and push every message out of view.
-        .fixedSize(horizontal: false, vertical: true)
-        .layoutPriority(1)
-      Hairline()
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) {
+        Hairline()
+        Text(item.text)
+          .font(Theme.mono(10.5))
+          .foregroundStyle(Theme.textMuted)
+          .multilineTextAlignment(.center)
+          .fixedSize()
+        Hairline()
+      }
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Image(systemName: "info.circle").font(.system(size: 10.5)).accessibilityHidden(true)
+        Text(item.text)
+          .font(Theme.ui(11.5))
+          // Notices can quote an agent's error of any length. They must wrap: text at its ideal
+          // width would widen the whole transcript and push every message out of view.
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .foregroundStyle(Theme.textMuted)
+      .frame(maxWidth: .infinity, alignment: .leading)
     }
     .padding(.vertical, 2)
   }
@@ -654,12 +689,39 @@ enum MessageActions {
   static let restingOpacity = 0.6
 }
 
+/// Bumped at midnight, when "14:05" stops meaning today.
+@MainActor
+@Observable
+private final class CurrentDay {
+  static let shared = CurrentDay()
+  private(set) var changes = 0
+
+  private init() {
+    NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { _ in
+      MainActor.assumeIsolated { CurrentDay.shared.changes += 1 }
+    }
+  }
+}
+
+private struct MessageTimeText: View {
+  let date: Date
+
+  var body: some View {
+    let _ = CurrentDay.shared.changes
+    Text(MessageTime.label(date))
+      .font(Theme.mono(9.5))
+      .foregroundStyle(Theme.textFaint)
+      .lineLimit(1)
+      .help(date.formatted(date: .complete, time: .standard))
+  }
+}
+
 private struct UserBubble: View {
   let text: String
   let date: Date
   let attachments: [Attachment]
   let onOpenImage: ((String) -> Void)?
-  var onReuse: ((String) -> Void)? = nil
+  var onReuse: ((String, [Attachment]) -> Void)? = nil
   @State private var hover = false
   @State private var copied = false
 
@@ -681,23 +743,21 @@ private struct UserBubble: View {
         }
 
         HStack(spacing: 8) {
-          Text(date, format: .dateTime.hour().minute())
-            .font(Theme.mono(9.5))
-            .foregroundStyle(Theme.textFaint)
+          MessageTimeText(date: date)
           if !text.isEmpty {
             CopyTextButton(text: text, copied: $copied, duration: 1.2) { icon in
               icon.font(.system(size: 9.5))
             }
             .help("Copy prompt")
-            if let onReuse {
-              Button { onReuse(text) } label: {
-                Image(systemName: "arrow.uturn.down")
-                  .font(.system(size: 9.5))
-                  .foregroundStyle(Theme.textMuted)
-              }
-              .buttonStyle(.plain)
-              .help("Reuse: put this prompt in the message box")
+          }
+          if let onReuse, !text.isEmpty || !attachments.isEmpty {
+            Button { onReuse(text, attachments) } label: {
+              Image(systemName: "arrow.uturn.down")
+                .font(.system(size: 9.5))
+                .foregroundStyle(Theme.textMuted)
             }
+            .buttonStyle(.plain)
+            .help("Reuse: put this message in the message box")
           }
         }
         .opacity(hover || copied ? 1 : MessageActions.restingOpacity)
@@ -740,9 +800,7 @@ private struct AssistantMessage: View {
       HStack(spacing: 8) {
         MessageCopyButton(text: text, iconSize: 9.5, copied: $copied)
           .help("Copy entire message")
-        Text(date, format: .dateTime.hour().minute())
-          .font(Theme.mono(9.5))
-          .foregroundStyle(Theme.textFaint)
+        MessageTimeText(date: date)
         if let worked, let label = TurnDuration.label(worked) {
           Text("Worked \(label)")
             .font(Theme.mono(9.5))

@@ -10,6 +10,8 @@ struct TopBar: View {
   let sidebarVisible: Bool
   let sidebarWidth: CGFloat
   var fullScreen = false
+  /// What the leading cluster would take uncut.
+  @State private var idealLeading: CGFloat = 0
 
   private static let button: CGFloat = 28
   private static let spacing: CGFloat = 2
@@ -37,15 +39,24 @@ struct TopBar: View {
       let labels = sidebarVisible
         ? segmentWidth(labels: true) <= sidebarWidth
         : layout(geo.size.width, labels: true, minLeading).leadingMaxWidth >= (showsThread ? 300 : 170)
-      let layout = layout(geo.size.width, labels: labels, minLeading)
+      // Which badges the title carries is decided by the room beside a centred search; the room a
+      // long title then gains only un-truncates it.
+      let room = layout(geo.size.width, labels: labels, minLeading).leadingMaxWidth
+      let layout = layout(geo.size.width, labels: labels, minLeading, ideal: idealLeading)
       let collapsedSearch = layout.searchWidth == nil
       ZStack(alignment: .topLeading) {
         HStack(spacing: 0) {
           sidebarSegment(labels: labels)
             .frame(width: segmentWidth(labels: labels), alignment: .leading)
           Color.clear.frame(width: 1)
-          leadingCluster(room: layout.leadingMaxWidth)
+          leadingCluster(room: room)
             .frame(maxWidth: layout.leadingMaxWidth, alignment: .leading)
+            .background(alignment: .leading) {
+              leadingCluster(room: room, measuring: true)
+                .fixedSize()
+                .hidden()
+                .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded(.up) } action: { idealLeading = $0 }
+            }
             .padding(.leading, 12)
           Spacer(minLength: 0)
           trailing(searchCollapsed: collapsedSearch)
@@ -68,12 +79,12 @@ struct TopBar: View {
     .themedSurface(.bar)
   }
 
-  private func layout(_ width: CGFloat, labels: Bool, _ minLeading: CGFloat) -> TopBarLayout {
+  private func layout(_ width: CGFloat, labels: Bool, _ minLeading: CGFloat, ideal: CGFloat = 0) -> TopBarLayout {
     func compute(searchCollapsed: Bool) -> TopBarLayout {
       TopBarLayout.compute(
         width: width, contentStart: segmentWidth(labels: labels) + 1 + 12,  // + divider + leading padding
         trailingWidth: trailingWidth(search: searchCollapsed), preferredSearch: 300, minSearch: 170,
-        minLeading: minLeading)
+        minLeading: minLeading, idealLeading: ideal)
     }
     let open = compute(searchCollapsed: false)
     guard open.searchWidth == nil else { return open }
@@ -112,14 +123,14 @@ struct TopBar: View {
         withAnimation(Theme.snappy) { model.toggleColumn() }
       }
       .accessibilityLabel(model.columnShown ? "Collapse sidebar" : "Expand sidebar")
-      .keyboardShortcut("s", modifiers: [.command, .control])
       if !model.projects.isEmpty { ViewSwitch(labels: labels).padding(.leading, switchLead(labels: labels)) }
     }
   }
 
   // MARK: Leading cluster (what you're looking at)
 
-  @ViewBuilder private func leadingCluster(room: CGFloat) -> some View {
+  /// `measuring` is the hidden copy that sizes the title: the same widths, nothing that animates.
+  @ViewBuilder private func leadingCluster(room: CGFloat, measuring: Bool = false) -> some View {
     if let pid = model.githubProject, let p = model.projects.first(where: { $0.id == pid }) {
       crumb(p.name, detail: "GitHub issues & pull requests", symbol: "tray.full")
     } else if let pid = model.gitGraphProject, let p = model.projects.first(where: { $0.id == pid }) {
@@ -140,7 +151,7 @@ struct TopBar: View {
         }
         ThreadTitleCluster(
           thread: t, session: model.existingSession(t.id), branch: git.summary(in: model.workPlace?.cwd)?.branch,
-          room: room - (project != nil ? 120 : 0))
+          room: room - (project != nil ? 120 : 0), measuring: measuring)
       }
     } else if let p = model.activeProject {
       HStack(spacing: 8) {
@@ -308,13 +319,19 @@ struct ThreadTitleCluster: View {
   var branch: String?
   @State private var switching = false
   let room: CGFloat
+  var measuring = false
 
   var body: some View {
     let showModel = room >= 470
     let place = model.workPlace
     let branchName = room >= 430 ? (branch ?? (place?.cwd == thread.cwd ? thread.branch : nil)) : nil
     HStack(spacing: 8) {
-      StatusDot(status: session?.status ?? .idle)
+      // `hidden()` leaves AppKit views mounted and animating, so the measured copy has none.
+      if measuring {
+        Color.clear.frame(width: 12, height: 12)
+      } else {
+        StatusDot(status: session?.status ?? .idle)
+      }
       Text(thread.title)
         .font(Theme.ui(12.5, .semibold))
         .foregroundStyle(Theme.text)
@@ -323,7 +340,11 @@ struct ThreadTitleCluster: View {
         .layoutPriority(1)
         .help(thread.title)
       if let page = model.browsers.page(thread: thread.id) {
-        ShowBrowserButton(page: page)
+        if measuring {
+          Color.clear.frame(width: 22, height: 22)
+        } else {
+          ShowBrowserButton(page: page)
+        }
       }
       agentBadge(showModel: showModel)
         .fixedSize()

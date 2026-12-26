@@ -26,6 +26,10 @@ struct NewThreadSheet: View {
   @State private var newWorktree = false
   @State private var branch = ""
   @State private var existingBranches: [String] = []
+  /// Nil keeps the default behavior (branch from the main checkout's current HEAD).
+  @State private var startBranch: String?
+  @State private var baseBranchOptions: [String] = []
+  @State private var currentHeadBranch: String?
   /// Fallback branch suffix when the first message yields no valid branch characters (e.g. CJK, emoji).
   @State private var fallbackBranchID = String(UUID().uuidString.prefix(6)).lowercased()
   @State private var firstMessage = ""
@@ -98,6 +102,8 @@ struct NewThreadSheet: View {
             .foregroundStyle(Theme.textMuted)
         }
         .buttonStyle(.plain)
+        .help("Close (⎋)")
+        .accessibilityLabel("Close")
         .disabled(working)
       }
     } content: {
@@ -169,6 +175,26 @@ struct NewThreadSheet: View {
           if newWorktree {
             VStack(alignment: .leading, spacing: 6) {
               branchField
+
+              if !baseBranchOptions.isEmpty && !existingBranches.contains(trimmedBranch) {
+                HStack(spacing: 6) {
+                  Text("From")
+                    .font(Theme.ui(11.5))
+                    .foregroundStyle(Theme.textMuted)
+                  Picker("Start from", selection: $startBranch) {
+                    Text(currentHeadBranch.map { "Current HEAD (\($0))" } ?? "Current HEAD").tag(String?.none)
+                    Divider()
+                    ForEach(baseBranchOptions, id: \.self) { b in
+                      Text(b).tag(Optional(b))
+                    }
+                  }
+                  .labelsHidden()
+                  .pickerStyle(.menu)
+                  .font(Theme.mono(11))
+                  .fixedSize()
+                  Spacer(minLength: 0)
+                }
+              }
 
               if !existingBranches.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -288,6 +314,7 @@ struct NewThreadSheet: View {
       staysChat = (old.isRemote || staysChat || copyID != nil) && !new.isRemote && !firstMessage.isEmpty
       copyID = nil
       selectedAgent = nil
+      startBranch = nil
       // Clear per-agent overrides so the new project's remembered defaults apply.
       launches = [:]
       loadBranches()
@@ -451,12 +478,23 @@ struct NewThreadSheet: View {
   }
 
   private func loadBranches() {
-    guard !project.isRemote else { return existingBranches = [] }
+    guard !project.isRemote else {
+      existingBranches = []
+      baseBranchOptions = []
+      currentHeadBranch = nil
+      return
+    }
     let targetID = project.id
     let path = project.path
     Task {
-      let list = await Task.detached(priority: .utility) { Git.branches(path) }.value
-      if project.id == targetID { existingBranches = list + model.deviceBranches(of: project) }
+      let (list, bases, head) = await Task.detached(priority: .utility) {
+        (Git.branches(path), Git.baseBranchChoices(path), Git.currentBranch(path))
+      }.value
+      if project.id == targetID {
+        existingBranches = list + model.deviceBranches(of: project)
+        baseBranchOptions = bases
+        currentHeadBranch = head
+      }
     }
   }
 
@@ -501,6 +539,7 @@ struct NewThreadSheet: View {
     let tui = terminalUI
     let wt = isolates
     let typed = trimmedBranch
+    let chosenStart = existingBranches.contains(typed) ? nil : startBranch
     let fallbackID = fallbackBranchID
     let root = model.config.worktreeRoot
     let opts = launch
@@ -524,16 +563,33 @@ struct NewThreadSheet: View {
           typed.isEmpty
           ? NewThreadBranch.derived(from: msg, existing: Git.branches(p.path), fallbackID: fallbackID) ?? "" : typed
         guard !b.isEmpty else { return (b, .failure(GitError("Enter a branch name."))) }
-        return (b, Git.addWorktreeRecordingStart(repo: p.path, branch: b, root: root))
+        return (b, Git.addWorktreeRecordingStart(repo: p.path, branch: b, root: root, startRef: chosenStart))
       }.value
-      working = false
       switch result {
       case .success(let made):
-        m.startThread(
-          in: p, agent: ag, cwd: made.path, branch: b, isWorktree: true, firstMessage: msg, terminalUI: tui, launch: opts,
-          worktreeBaseSHA: made.start, freshWorktree: made.freshToken)
+        let withheld = await m.shouldWithholdDerivedSetup(branch: b, source: p.path, startCommit: made.start)
+        guard let current = m.projects.first(where: { $0.id == p.id }) else {
+          var message = "The project was removed."
+          let rollback = await Task.detached(priority: .utility) {
+            Git.rollbackNewWorktree(
+              repo: p.path, path: made.path, branch: b, start: made.start, freshToken: made.freshToken)
+          }.value
+          if case .failure(let err) = rollback {
+            message += " \(err.message)"
+          }
+          working = false
+          error = message
+          return
+        }
+        let skipped = withheld ? m.claimWithheldWorktree(made.freshToken, at: made.path, in: current) : false
+        let thread = m.startThread(
+          in: current, agent: ag, cwd: made.path, branch: b, isWorktree: true, firstMessage: msg, terminalUI: tui,
+          launch: opts, worktreeBaseSHA: made.start, freshWorktree: withheld ? nil : made.freshToken)
+        if withheld { m.withholdWorktreeSetup(from: thread, skipped: skipped, why: .derived) }
+        working = false
         dismiss()
       case .failure(let e):
+        working = false
         error = e.message
       }
     }
@@ -552,13 +608,14 @@ struct AgentCards: View {
         let selected = active == spec.id
         let tint = Theme.agentColor(spec.id)
         Button { selection = spec.id } label: {
-          let card = HStack(spacing: 7) {
+          let card = HStack(spacing: 6) {
             AgentLogo(agent: spec.id, size: 13).opacity(selected ? 1 : 0.55)
             Text(spec.name)
               .font(Theme.ui(compact ? 12 : 12.5, selected ? .semibold : .regular))
               .foregroundStyle(selected ? Theme.text : Theme.textDim)
-              .lineLimit(1).minimumScaleFactor(compact ? 1 : 0.8)
+              .lineLimit(1).minimumScaleFactor(compact ? 0.9 : 0.8)
           }
+          .padding(.horizontal, 4)
           .frame(maxWidth: .infinity)
           .padding(.vertical, 9)
           .outlined(

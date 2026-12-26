@@ -16,11 +16,12 @@ public struct TopBarLayout: Equatable, Sendable {
     self.leadingMaxWidth = leadingMaxWidth
   }
 
-  /// contentStart marks the sidebar edge. trailingWidth includes padding.
+  /// contentStart marks the sidebar edge. trailingWidth includes padding. A leading cluster wider
+  /// than the centred field leaves it (`idealLeading`) slides the field right instead of being cut.
   public static func compute(
     width: CGFloat, contentStart: CGFloat, trailingWidth: CGFloat,
     preferredSearch: CGFloat = 340, minSearch: CGFloat = 180, minLeading: CGFloat = 220,
-    gap: CGFloat = 12
+    gap: CGFloat = 12, idealLeading: CGFloat = 0
   ) -> TopBarLayout {
     let contentEnd = max(contentStart, width - trailingWidth)
     let available = contentEnd - contentStart
@@ -31,7 +32,8 @@ public struct TopBarLayout: Equatable, Sendable {
     let room = rightLimit - leftLimit
     if room >= minSearch {
       let search = min(preferredSearch, room)
-      let start = max(leftLimit, min(center - search / 2, rightLimit - search))
+      let wanted = max(center - search / 2, contentStart + idealLeading + gap)
+      let start = max(leftLimit, min(wanted, rightLimit - search))
       let leading = start - gap - contentStart
       return TopBarLayout(
         searchWidth: search, searchCenterX: start + search / 2, leadingMaxWidth: max(0, leading))

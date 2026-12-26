@@ -58,7 +58,7 @@ enum SettingID: String, CaseIterable, Identifiable {
   // App icon
   case iconColors, iconGlyph
   // Notifications
-  case notifyThreads, notifyEvents, notifySound, notifyGitHub, notifyUsage
+  case notifyBlocked, notifyThreads, notifyEvents, notifySound, notifyGitHub, notifyUsage
   // Island
   case island, islandDisplay, islandPermissions, islandFinished, islandIdle
   // Agents
@@ -118,6 +118,7 @@ enum SettingID: String, CaseIterable, Identifiable {
     case .iconColors: (.appIcon, "Icon colors", "palette gradient glow custom background")
     case .iconGlyph: (.appIcon, "Icon", "dock menu bar logo mascot " + AppIconGlyph.all.map(\.name).joined(separator: " "))
 
+    case .notifyBlocked: (.notifications, "macOS is blocking notifications from Walrus.", "permission allow denied system settings")
     case .notifyThreads: (.notifications, "Notify me about agents", "alerts banner needs input finishes")
     case .notifyEvents: (.notifications, "Which agent events notify", "needs input finishes error alerts")
     case .notifySound: (.notifications, "Play a sound", "audio mute quiet")
@@ -198,6 +199,8 @@ enum SettingID: String, CaseIterable, Identifiable {
     switch self {
     case .worktreeFolder: c.usesWorktreeFolder
     case .surfaceTint, .windowMaterial: ThemePalette.resolve(c.appearance).adjustableSurfaces
+    // Depends on what macOS says, not on the config, so search never offers it.
+    case .notifyBlocked: false
     case .deviceList: c.remoteDevicesEnabled
     case .statusButton, .statusBadge, .statusSchedule, .statusOnlyActive, .statusAgent, .statusModel,
       .statusEffort, .statusThreads, .statusTimeLimit, .statusProjects:

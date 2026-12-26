@@ -29,6 +29,42 @@ enum SubagentSnapshots: SnapshotArea {
         SubagentDetailView(session: session, fixedID: id)
       }
     }
+    checkNestedCard(r)
+  }
+
+  /// A Walrus subagent's own Task card, clicked in that subagent's sheet, opens from its transcript.
+  private static func checkNestedCard(_ r: Snapshots.Renderer) {
+    let model = Snapshots.scratchModel("nested-subagent")
+    let project = Project(name: "sample", path: "/Users/dev/sample")
+    let root = ThreadInfo(projectID: project.id, agent: "claude", title: "Root", cwd: project.path)
+    var child = ThreadInfo(projectID: project.id, agent: "claude", title: "Child", cwd: project.path)
+    child.parentThreadID = root.id
+    child.subagentDepth = 1
+    model.projects = [project]
+    model.threads = [root, child]
+    let rootSession = model.session(for: root, cachedItems: [])
+    let tool = demoItems().first { $0.tool?.id == "sa-2" }!
+    _ = model.session(for: child, cachedItems: [tool])
+
+    let nav = SubagentNavigator.shared
+    defer { nav.close() }
+    nav.open(.session(threadID: child.id), owner: root.id)
+    let size = CGSize(width: 760, height: 560)
+    let (window, _) = Snapshots.mount(SubagentDetailView(session: rootSession), model, size: size)
+    defer { window.close() }
+    Snapshots.spin(0.5)
+    let hand = CodeMapWindowChecks.Hand(window, size: size)
+    for y in stride(from: 90.0, to: 440, by: 20) where nav.path.count == 1 {
+      hand.click(CGPoint(x: size.width / 2, y: y))
+    }
+    Snapshots.check(
+      nav.path.last == .native(toolID: "sa-2", ownerThreadID: child.id),
+      "subagents: a card in a subagent's sheet opens from that subagent")
+    Snapshots.spin(0.3)
+    _ = try? window.contentView?.writePNG(to: r.dir.appendingPathComponent("subagents-nested-detail.png"))
+    nav.show(.native(toolID: "gone", ownerThreadID: child.id))
+    Snapshots.spin(0.3)
+    _ = try? window.contentView?.writePNG(to: r.dir.appendingPathComponent("subagents-missing.png"))
   }
 
   static func demoItems() -> [ChatItem] {

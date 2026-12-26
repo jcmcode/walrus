@@ -61,4 +61,42 @@ func filePreviewTests(_ t: T) throws {
   if case .unavailable(let message) = FilePreview.read(fifo, displayPath: fifo.path).content {
     t.eq(message, "Not a regular file")
   } else { t.fail("Preview accepted a FIFO") }
+
+  // Non-CSV binary detection rejects NUL bytes even when valid UTF-8.
+  let nulText = Data("hello\0world".utf8)
+  t.expect(FilePreview.decodeText(nulText, csv: false) == nil, "non-CSV NUL bytes rejected")
+  t.expect(FilePreview.decodeText(nulText, csv: true) == nil, "CSV NUL bytes rejected")
+  t.eq(FilePreview.decodeText(Data("hello\nworld".utf8), csv: false), "hello\nworld")
+
+  // Regular-file bounded read rejects FIFOs and oversized files.
+  t.expect(FilePreview.readRegularData(fifo, limit: 1024) == nil, "readRegularData rejected FIFO")
+  let small = dir.appendingPathComponent("small.svg")
+  try Data("<svg/>".utf8).write(to: small)
+  t.eq(FilePreview.readRegularData(small, limit: 1024), Data("<svg/>".utf8))
+  t.expect(FilePreview.readRegularData(small, limit: 3) == nil, "readRegularData enforced limit")
+
+  // Local Markdown image path resolution allows file:// URLs and colon-containing filenames.
+  let fileURL = URL(fileURLWithPath: small.path).absoluteString
+  t.eq(FilePreview.localImagePath(fileURL, cwd: dir.path), small.standardizedFileURL.path)
+  t.eq(FilePreview.localImagePath("small.svg", cwd: dir.path), small.standardizedFileURL.path)
+  t.eq(FilePreview.localImagePath("chart:1.png", cwd: dir.path), dir.appendingPathComponent("chart:1.png").standardizedFileURL.path)
+  t.expect(FilePreview.localImagePath("https://example.com/a.png", cwd: dir.path) == nil)
+  t.expect(FilePreview.localImagePath("data:image/png;base64,abc", cwd: dir.path) == nil)
+
+  // Retina DPI metadata scales point size while keeping thumbnail decoding bounded.
+  let retinaURL = dir.appendingPathComponent("retina.png")
+  let retinaDest = CGImageDestinationCreateWithURL(retinaURL as CFURL, "public.png" as CFString, 1, nil)!
+  let smallBitmap = CGContext(data: nil, width: 400, height: 200, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!.makeImage()!
+  CGImageDestinationAddImage(retinaDest, smallBitmap, [
+    kCGImagePropertyDPIWidth: 144.0,
+    kCGImagePropertyDPIHeight: 144.0,
+  ] as CFDictionary)
+  t.expect(CGImageDestinationFinalize(retinaDest))
+  if let retinaData = FilePreview.readRegularData(retinaURL, limit: 1024 * 1024),
+    let (_, pointSize) = FilePreview.decodeImageThumbnail(from: retinaData)
+  {
+    t.eq(pointSize.width, 200)
+    t.eq(pointSize.height, 100)
+  } else { t.fail("Could not decode retina thumbnail") }
 }

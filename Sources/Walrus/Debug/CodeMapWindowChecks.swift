@@ -210,6 +210,8 @@ enum CodeMapWindowChecks {
 
     m.showCode()
     wait("Code didn't show") { m.showingCode }
+    // The rail has one button less in Code: its others move up first.
+    hand.settle()
     click("Map")
     wait("the rail button didn't open the map from Code", ready)
     expect(place() == "Till.add", "opened from Code somewhere else: \(place())")

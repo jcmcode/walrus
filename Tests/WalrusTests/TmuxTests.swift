@@ -86,6 +86,17 @@ func terminalDrawerTests(_ t: T) throws {
   t.eq(old.tabs.map(\.title), ["Terminal 1", "Terminal 2"])
   let mixed = Data(#"{"tabs":[false,{"id":"\#(second.id)","title":"Kept","sessionName":"\#(second.sessionName)"}]}"#.utf8)
   t.eq(TerminalDrawer.restore(owner: owner, data: mixed, sessions: live).tabs.first?.title, "Kept")
+
+  var limit = ReattachLimit()
+  let start = Date(timeIntervalSince1970: 0)
+  var allowed: [Bool] = []
+  for i in 0..<4 {
+    limit.attached("a", at: start + Double(i))
+    allowed.append(limit.allow("a", at: start + Double(i) + 5))
+  }
+  t.eq(allowed, [true, true, true, false])  // a client that keeps failing is left alone
+  limit.attached("a", at: start + 100)
+  t.eq(limit.allow("a", at: start + 200), true)  // one that lasted starts the count again
 }
 
 /// The attach command must not depend on how the shared tmux server was started: another

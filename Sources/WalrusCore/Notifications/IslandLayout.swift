@@ -97,9 +97,9 @@ package struct IslandLayout: Equatable {
   package var rowsScrollable = false
   package static let bodyTopPadding: CGFloat = 6
   package static let peekHeight: CGFloat = 38
-  package static let permissionPeekHeight: CGFloat = 46
+  package static let permissionPeekHeight: CGFloat = 76
   package static let rowHeight: CGFloat = 56
-  package static let permissionRowHeight: CGFloat = 84
+  package static let permissionRowHeight: CGFloat = 110
   package static let footerHeight: CGFloat = 42
   package static let composerHeight: CGFloat = 114
 

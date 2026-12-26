@@ -330,54 +330,57 @@ struct IslandView: View {
   private func permissionPeek(_ row: IslandActivity.Row) -> some View {
     let prompt = island.model.existingSession(row.id)?.permission
     let actions = prompt.map { IslandActivity.quickActions(for: $0) }
-    let summary = IslandActivity.permissionSummary(prompt)
+    let shown = permissionShown(row, prompt)
 
-    return HStack(spacing: 8) {
-      Button { island.expand() } label: {
-        HStack(spacing: 8) {
-          IslandAgentLogo(agent: row.thread.agent, size: 14)
-            .frame(width: 24, height: 24)
-            .background(IslandPalette.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
-          VStack(alignment: .leading, spacing: 1) {
-            Text(summary)
+    return VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 8) {
+        Button { island.expand() } label: {
+          HStack(spacing: 8) {
+            IslandAgentLogo(agent: row.thread.agent, size: 14)
+              .frame(width: 24, height: 24)
+              .background(IslandPalette.amber.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+            if let device = island.model.deviceLabel(row.thread) {
+              DeviceMarkLabel(name: device, size: 10, color: IslandPalette.ink)
+            }
+            Text(row.thread.title)
               .font(Theme.ui(11.5, .semibold))
               .foregroundStyle(IslandPalette.ink)
               .lineLimit(1)
-            HStack(spacing: 5) {
-              if let device = island.model.deviceLabel(row.thread) {
-                DeviceMarkLabel(name: device, size: 10, color: IslandPalette.ink)
-              }
-              Text(row.thread.title)
-                .font(Theme.ui(10))
-                .foregroundStyle(IslandPalette.inkSecondary)
-                .lineLimit(1)
-            }
+            Spacer(minLength: 0)
           }
-          Spacer(minLength: 0)
+          .contentShape(Rectangle())
         }
-        .contentShape(Rectangle())
-      }
-      .help("Expand to inspect permission request")
+        .help("Expand the island")
 
-      if let prompt, let allow = actions?.allow {
-        Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: allow.id) } label: {
-          peekPill("Allow", fg: IslandPalette.background, bg: IslandPalette.amber)
+        if !shown.whole {
+          Button { island.open(row) } label: {
+            peekPill("Review in Walrus", fg: IslandPalette.background, bg: IslandPalette.amber)
+          }
+          .help("Open \(row.thread.title) in Walrus")
+        } else if let prompt, let allow = actions?.allow {
+          Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: allow.id) } label: {
+            peekPill("Allow", fg: IslandPalette.background, bg: IslandPalette.amber)
+          }
+          .help(allow.name)
         }
-        .help(allow.name)
-      }
-      if let prompt, let deny = actions?.deny {
-        Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: deny.id) } label: {
-          peekPill("Deny", fg: IslandPalette.ink, bg: IslandPalette.tileHover, weight: .medium, pad: 9)
+        if let prompt, let deny = actions?.deny {
+          Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: deny.id) } label: {
+            peekPill("Deny", fg: IslandPalette.ink, bg: IslandPalette.tileHover, weight: .medium, pad: 9)
+          }
+          .help(deny.name)
         }
-        .help(deny.name)
-      }
-      if actions?.allow == nil && actions?.deny == nil {
-        Button { island.expand() } label: {
-          peekPill("Review", fg: IslandPalette.background, bg: IslandPalette.amber)
+        if shown.whole && actions?.allow == nil && actions?.deny == nil {
+          Button { island.expand() } label: {
+            peekPill("Review", fg: IslandPalette.background, bg: IslandPalette.amber)
+          }
+          .help("Inspect all permission options")
         }
-        .help("Inspect all permission options")
+        dismissButton(size: 20, iconSize: 9, label: "Dismiss banner", help: "Hide banner")
       }
-      dismissButton(size: 20, iconSize: 9, label: "Dismiss banner", help: "Hide banner")
+      // Full width under the buttons: what Allow would run has to be readable here.
+      Button { island.expand() } label: {
+        permissionDetail(shown, ink: IslandPalette.ink)
+      }
     }
     .buttonStyle(IslandPressStyle())
     .padding(.horizontal, 14)
@@ -411,6 +414,41 @@ struct IslandView: View {
     .buttonStyle(IslandPressStyle())
     .padding(.horizontal, 14)
     .frame(maxWidth: .infinity, minHeight: IslandLayout.peekHeight)
+  }
+
+  private func permissionShown(_ row: IslandActivity.Row, _ prompt: PermissionPrompt?) -> IslandActivity.PermissionDetail {
+    let model = island.model
+    let owner = IslandActivity.owner(of: row.thread, in: model.threads).flatMap(model.threadInfo(for:)) ?? row.thread
+    var detail = IslandActivity.permissionDetail(
+      prompt, threadCWD: model.folder(of: owner), sessionCWD: model.folder(of: row.thread))
+    if detail.isCommand && !Self.fitsDetail(detail.text) { detail.whole = false }
+    return detail
+  }
+
+  /// Whether a command shows uncut in the two lines a banner or row has, measured a little narrower
+  /// than the narrower of the two.
+  static func fitsDetail(_ command: String) -> Bool {
+    let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)]
+    func height(_ text: String) -> CGFloat {
+      (text as NSString).boundingRect(
+        with: CGSize(width: 360, height: CGFloat.greatestFiniteMagnitude),
+        options: .usesLineFragmentOrigin, attributes: attributes).height
+    }
+    return height(command) <= height("A") * 2 + 1
+  }
+
+  /// Two lines of the command in mono, else of the request's title. The system's mono font, not the
+  /// code font: the height here is fixed.
+  private func permissionDetail(_ detail: IslandActivity.PermissionDetail, ink: Color) -> some View {
+    Text(detail.text)
+      .font(detail.isCommand ? .system(size: 10.5, design: .monospaced) : Theme.ui(11))
+      .foregroundStyle(ink)
+      .lineLimit(2)
+      .truncationMode(.middle)
+      .multilineTextAlignment(.leading)
+      .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
+      .contentShape(Rectangle())
+      .help(detail.whole ? detail.text : "\(detail.text)\nOpen in Walrus to review the whole request.")
   }
 
   // MARK: - Expanded Sessions List
@@ -484,25 +522,16 @@ struct IslandView: View {
 
   private func permissionSessionRow(_ row: IslandActivity.Row) -> some View {
     let prompt = island.model.existingSession(row.id)?.permission
-    let summary = IslandActivity.permissionSummary(prompt)
     let firstAllowID = prompt?.options.first(where: { $0.kind == "allow_once" })?.id
       ?? prompt?.options.first(where: { $0.kind.hasPrefix("allow") })?.id
+    let shown = permissionShown(row, prompt)
 
-    return VStack(alignment: .leading, spacing: 7) {
+    return VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 8) {
         IslandAgentLogo(agent: row.thread.agent, size: 14)
           .frame(width: 24, height: 24)
           .background(IslandPalette.amber.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
-        VStack(alignment: .leading, spacing: 1) {
-          islandRowTitle(row.thread, project: island.model.project(for: row.thread), device: island.model.deviceLabel(row.thread), size: 12)
-          HStack(spacing: 5) {
-            Circle().fill(IslandPalette.amber).frame(width: 5, height: 5)
-            Text(summary)
-              .font(Theme.ui(11))
-              .foregroundStyle(IslandPalette.inkSecondary)
-              .lineLimit(1)
-          }
-        }
+        islandRowTitle(row.thread, project: island.model.project(for: row.thread), device: island.model.deviceLabel(row.thread), size: 12)
         Spacer(minLength: 4)
         Button { island.open(row) } label: {
           Image(systemName: "arrow.up.right")
@@ -515,8 +544,22 @@ struct IslandView: View {
         .accessibilityLabel("Open \(row.thread.title) in Walrus")
       }
 
+      permissionDetail(shown, ink: IslandPalette.inkSecondary)
+
       HStack(spacing: 6) {
-        if let prompt, !prompt.options.isEmpty {
+        if let prompt, !shown.whole {
+          reviewButton(row)
+          if let deny = IslandActivity.quickActions(for: prompt).deny {
+            Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: deny.id) } label: {
+              Text("Deny")
+                .font(Theme.ui(11, .medium))
+                .foregroundStyle(IslandPalette.red.opacity(0.95))
+                .padding(.horizontal, 10).frame(height: 24)
+                .background(IslandPalette.red.opacity(0.14), in: Capsule())
+            }
+            .help(deny.name)
+          }
+        } else if let prompt, !prompt.options.isEmpty {
           let partitioned = IslandActivity.partitionOptions(prompt.options)
           ViewThatFits(in: .horizontal) {
             HStack(spacing: 6) {
@@ -548,16 +591,7 @@ struct IslandView: View {
             permissionOptionsMenu(title: "Choose action", options: prompt.options, rowID: row.id, promptID: prompt.id, prominent: true)
           }
         } else {
-          Button { island.open(row) } label: {
-            HStack(spacing: 4) {
-              Text("Review in Walrus")
-              Image(systemName: "arrow.up.right").font(.system(size: 8.5, weight: .bold))
-            }
-            .font(Theme.ui(11, .semibold))
-            .foregroundStyle(IslandPalette.background)
-            .padding(.horizontal, 10).frame(height: 24)
-            .background(IslandPalette.amber, in: Capsule())
-          }
+          reviewButton(row)
         }
         Spacer(minLength: 0)
       }
@@ -574,6 +608,19 @@ struct IslandView: View {
     }
     .padding(.horizontal, 12)
     .frame(height: IslandLayout.permissionRowHeight)
+  }
+
+  private func reviewButton(_ row: IslandActivity.Row) -> some View {
+    Button { island.open(row) } label: {
+      HStack(spacing: 4) {
+        Text("Review in Walrus")
+        Image(systemName: "arrow.up.right").font(.system(size: 8.5, weight: .bold))
+      }
+      .font(Theme.ui(11, .semibold))
+      .foregroundStyle(IslandPalette.background)
+      .padding(.horizontal, 10).frame(height: 24)
+      .background(IslandPalette.amber, in: Capsule())
+    }
   }
 
   private func permissionOptionsMenu(

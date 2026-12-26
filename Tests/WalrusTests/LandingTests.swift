@@ -1058,6 +1058,54 @@ func landingPullRequestTests(_ t: T) throws {
   t.eq(PullRequestDefaults.pushRemote(upstreamRemote: nil, remotes: ["backup", "mirror"]), nil)
   t.eq(PullRequestDefaults.pushRemote(upstreamRemote: nil, remotes: []), nil)
 
+  // PR URL number parsing.
+  t.eq(PullRequestDefaults.number(from: "https://github.com/example/walrus/pull/42"), 42)
+  t.eq(PullRequestDefaults.number(from: "https://github.com/example/walrus/pull/42/files"), 42)
+  t.eq(PullRequestDefaults.number(from: "https://github.com/example/walrus"), nil)
+  t.eq(PullRequestDefaults.number(from: ""), nil)
+
+  // Draft store persistence and clearing.
+  let draftURL = FileManager.default.temporaryDirectory
+    .appendingPathComponent("walrus-pr-drafts-\(UUID().uuidString).json")
+  defer { try? FileManager.default.removeItem(at: draftURL) }
+  let ds = PullRequestDraftStore(url: draftURL)
+  let sample = PullRequestDraft(title: "My PR", body: "Details here", base: "main", draft: true)
+  ds.set(sample, cwd: dir, branch: "feat/pr")
+  ds.flush()
+  let dsReloaded = PullRequestDraftStore(url: draftURL)
+  t.eq(dsReloaded.draft(cwd: dir, branch: "feat/pr"), sample)
+  t.eq(dsReloaded.draft(cwd: dir, branch: "other"), nil)
+  dsReloaded.set(PullRequestDraft(), cwd: dir, branch: "feat/pr")
+  t.eq(dsReloaded.draft(cwd: dir, branch: "feat/pr"), nil)
+  // Stale drafts for removed folders are pruned on load.
+  let staleDir = dir + "-gone"
+  dsReloaded.set(sample, cwd: staleDir, branch: "old")
+  dsReloaded.flush()
+  let dsPruned = PullRequestDraftStore(url: draftURL)
+  t.eq(dsPruned.draft(cwd: staleDir, branch: "old"), nil)
+
+  // Single-commit PR body prefill and PR diff helper (including preferLocalBase for forks).
+  let prRepo = makeRepo()
+  defer { try? FileManager.default.removeItem(atPath: prRepo) }
+  write(prRepo, "main.txt", "base\n")
+  sh(prRepo, ["add", "."])
+  sh(prRepo, ["commit", "-qm", "init"])
+  let origMain = rev(prRepo, ["rev-parse", "HEAD"])
+  sh(prRepo, ["checkout", "-q", "-b", "single"])
+  write(prRepo, "main.txt", "updated\n")
+  sh(prRepo, ["commit", "-qam", "feat: update main\n\nExplain why this changed."])
+  let singleDefaults = Git.pullRequestDefaults(prRepo, threadTitle: "")
+  t.eq(singleDefaults.body, "Explain why this changed.")
+  let prDiff = Git.diffForPullRequest(prRepo, base: "main")
+  t.expect(prDiff.contains("feat: update main") && prDiff.contains("+updated"), "PR diff includes commit log and patch")
+  // Simulate stale origin/main pointing to a different branch commit; preferLocalBase uses local main.
+  sh(prRepo, ["update-ref", "refs/remotes/origin/main", rev(prRepo, ["rev-parse", "HEAD"])])
+  let forkDiff = Git.diffForPullRequest(prRepo, base: "main", preferLocalBase: true)
+  t.expect(forkDiff.contains("feat: update main") && forkDiff.contains("+updated"), "fork PR diff compares with local base")
+  t.eq(Git.diffForPullRequest(prRepo, base: "main", preferLocalBase: false), "")
+  t.expect(!origMain.isEmpty)
+  t.eq(Git.diffForPullRequest(prRepo, base: "--bad"), "")
+
   var p = PullRequestDefaults(
     branch: "main", base: "main", title: "T", needsPush: true, hasRemote: true, remote: "origin", tip: "1")
   t.expect(p.refusal(base: "main")?.contains("base branch itself") == true)

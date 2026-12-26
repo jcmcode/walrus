@@ -42,6 +42,8 @@ final class MarkdownDocument: Identifiable {
   private(set) var saveError: String?
   /// The file changed on disk while there were unsaved edits here.
   private(set) var changedOnDisk = false
+  /// Why a changed-on-disk replacement cannot be opened here (unreadable or too large).
+  private(set) var diskError: String?
   /// Bumped whenever the text is replaced from disk (the editor drops its undo history).
   private(set) var reloads = 0
   /// Not written yet, or deleted. Checked while shown: the watcher gives up on a missing file.
@@ -131,8 +133,8 @@ final class MarkdownDocument: Identifiable {
     guard loaded, loadError == nil else { return nil }
     return isMedia ? media : isSVG && mode == .preview && !drawingFailed ? drawing : nil
   }
-  /// Not while it is read, or when it can't be.
-  var showsCodeEditor: Bool { isCode && loaded && loadError == nil && !(isSVG && mode == .preview) }
+  /// Not while it is read, when it can't be, or while showing a preview.
+  var showsCodeEditor: Bool { !isMedia && loaded && loadError == nil && (isCode ? !(isSVG && mode == .preview) : mode != .preview) }
   /// Byte for byte: in code and data, another spelling of an accent is an edit to save.
   private var isExact: Bool { isCSV || isCode }
   var language: Language { url.map { Language.detect(path: $0.path) } ?? .markdown }
@@ -198,7 +200,7 @@ final class MarkdownDocument: Identifiable {
   /// Makes its view now if not yet shown there. (The very first is made when the file is.)
   func use(_ pane: UUID) {
     usedPane = pane
-    guard isCode, !editors.isEmpty else { return }
+    guard !isMedia, !editors.isEmpty else { return }
     let host = editor(in: pane)
     guard host !== usedEditor else { return }
     usedEditor = host
@@ -254,6 +256,8 @@ final class MarkdownDocument: Identifiable {
   @ObservationIgnored var writeBlocker: ((URL) -> String?)?
   /// The text is the file's real content, so writing it can't blank one that failed to load.
   var canSave: Bool { isUntitled || (loaded && loadError == nil && !isMedia) }
+  /// Asking an agent requires a saved file and an editable document.
+  var canAsk: Bool { !readOnly && !isUntitled }
   /// A new document counts once it has any text.
   var isDirty: Bool { isUntitled ? !text.isEmpty : (loaded && loadError == nil && buffer.isDirty) }
   var title: String { url?.lastPathComponent ?? untitledTitle }
@@ -300,6 +304,17 @@ final class MarkdownDocument: Identifiable {
     watcher = FileWatcher(path: url.path) { [weak self] in self?.diskChanged() }
   }
 
+  private static func diskErrorMessage(for result: ScratchDocument.DiskRead) -> String? {
+    switch result {
+    case .tooLarge:
+      "This file changed on disk and is too large to open here (over \(ScratchDocument.maxBytes / 1_000_000) MB). Saving replaces it."
+    case .unreadable:
+      "This file changed on disk and isn't a UTF-8 text file. Saving replaces it."
+    case .missing, .text:
+      nil
+    }
+  }
+
   private func diskChanged() {
     guard let url else { return }
     if isMedia { return readMedia() }
@@ -314,6 +329,7 @@ final class MarkdownDocument: Identifiable {
         self.flagged = nil
         if self.isDirty || (result == .missing && !self.isCSV) {
           self.missing = result == .missing
+          self.diskError = Self.diskErrorMessage(for: result)
           self.changedOnDisk = true
         } else {
           self.accept(result)
@@ -321,6 +337,7 @@ final class MarkdownDocument: Identifiable {
         return
       }
       self.missing = false
+      self.diskError = nil
       // Our own saves fire the watcher too; they match what was saved.
       guard self.savedTarget != target || self.loadError != nil
         || !FileTextBuffer.matches(disk, self.buffer.savedText, csv: self.isExact) else { return }
@@ -371,6 +388,7 @@ final class MarkdownDocument: Identifiable {
     loaded = true
     let name = title
     missing = result == .missing
+    diskError = nil
     switch result {
     case .text(let disk, let target):
       replace(with: disk, target: target)
@@ -386,6 +404,7 @@ final class MarkdownDocument: Identifiable {
     restored = false
     restoredLine = nil
     changedOnDisk = false
+    diskError = nil
     flagged = nil
     overriddenDisk = nil
     if buffer.load(disk, csv: isExact) {
@@ -411,6 +430,7 @@ final class MarkdownDocument: Identifiable {
       if self.isDirty, self.textRevision != asked {
         self.endRead(result)
         self.flagged = if case .text(let disk, let target) = result { (disk, target) } else { nil }
+        self.diskError = Self.diskErrorMessage(for: result)
         self.changedOnDisk = true
         return
       }
@@ -428,6 +448,7 @@ final class MarkdownDocument: Identifiable {
       reloadFromDisk()
     } else {
       missing = false
+      diskError = nil
       flagged = nil
       changedOnDisk = true
       watch()
@@ -494,32 +515,40 @@ final class MarkdownDocument: Identifiable {
     }
   }
 
+  /// Pre-flight checks that refuse a save before `tidy` touches the buffer or undo history.
+  private func writeRefusal(for dest: URL) -> String? {
+    if let blocked = writeBlocker?(dest) { return blocked }
+    // It went with its worktree or branch: remade, it would be in the way of the checkout.
+    guard FileManager.default.fileExists(atPath: dest.deletingLastPathComponent().path) else {
+      return "Its folder no longer exists. Use Save As to keep your edits."
+    }
+    let expected = url == dest ? savedTarget : nil
+    return ScratchFile.writeRefusal(to: dest, expectedTarget: expected)
+  }
+
   /// False (with `saveError`) on failure. A new document goes through `MarkdownPanelActions.save`.
   @discardableResult
-  func write() -> Bool {
+  func write(tidy: Bool = false) -> Bool {
     guard let url else { return false }
-    return write(to: url)
+    return write(to: url, tidy: tidy)
   }
 
   /// Writes the text to `dest` and makes it this document's file.
   @discardableResult
-  func write(to dest: URL) -> Bool {
+  func write(to dest: URL, tidy: Bool = false) -> Bool {
     guard canSave else { return false }
     let dest = dest.standardizedFileURL
-    if let blocked = writeBlocker?(dest) {
-      saveError = blocked
+    if let refusal = writeRefusal(for: dest) {
+      saveError = refusal
       return false
     }
+    // Tidy only after pre-flight checks pass so those refusals leave text and undo untouched.
+    if tidy { self.tidy(for: dest) }
     let snapshot = text
     // A read in flight is older than this save; don't let it land afterwards.
     readGeneration += 1
     saveEpoch += 1
     do {
-      // It went with its worktree or branch: remade, it would be in the way of the checkout.
-      guard FileManager.default.fileExists(atPath: dest.deletingLastPathComponent().path) else {
-        saveError = "Its folder no longer exists. Use Save As to keep your edits."
-        return false
-      }
       let expected = url == dest ? savedTarget : nil
       savedTarget = try ScratchFile.write(snapshot, to: dest, expectedTarget: expected)
     } catch {
@@ -528,15 +557,14 @@ final class MarkdownDocument: Identifiable {
     }
     saveError = nil
     changedOnDisk = false
+    diskError = nil
     missing = false
     overriddenDisk = nil
     flagged = nil
     let moved = url != dest
     if moved { onMoved?(self) }
-    let wasCode = isCode
     url = dest
-    if wasCode, !isCode {
-      // `close()` won't know it had an editor. What that shows holds the document, which holds it.
+    if isMedia {
       asking = false
       for editor in editors { editor.close() }
     }
@@ -588,12 +616,12 @@ enum MarkdownPanelActions {
   ) {
     /// Settings > Editor's edits are made at the last moment, as part of what is written.
     func write() -> Bool {
-      if tidy { doc.tidy() }
-      return doc.write()
+      doc.write(tidy: tidy)
     }
     guard doc.canSave else { return done(false) }
     if doc.isUntitled { return saveAs(doc, in: window, done: done) }
-    guard doc.isDirty else { return done(true) }
+    // Restore a deleted clean file only on the user's own save (`tidy`), never before asking an agent.
+    guard doc.isDirty || (tidy && doc.missing) else { return done(true) }
     if doc.saveWaiters != nil {
       // A blocking caller (quit) can't wait for the pending save; it reveals the document.
       if blocking { return done(false) }
@@ -609,7 +637,7 @@ enum MarkdownPanelActions {
     func proceed(_ conflict: Bool) {
       // Saved, reloaded or closed while the file was being read.
       guard doc.canSave else { return finish(false) }
-      guard doc.isDirty else { return finish(true) }
+      guard doc.isDirty || (tidy && doc.missing) else { return finish(true) }
       guard conflict else { return finish(write()) }
       let alert = NSAlert(
         "\(doc.title) changed on disk",
@@ -637,8 +665,7 @@ enum MarkdownPanelActions {
     panel.isExtensionHidden = false
     let finish: (NSApplication.ModalResponse) -> Void = { response in
       guard response == .OK, let dest = panel.url else { return done(false) }
-      doc.tidy(for: dest)
-      done(doc.write(to: dest))
+      done(doc.write(to: dest, tidy: true))
     }
     if let window, window.attachedSheet == nil {
       panel.beginSheetModal(for: window, completionHandler: finish)

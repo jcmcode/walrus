@@ -4,10 +4,14 @@ import WalrusCore
 @MainActor
 @Observable
 final class SettingsNavigator {
+  /// Shared by the live Settings window so Help › Keyboard Shortcuts and ⌘K can open a Docs topic.
+  static let shared = SettingsNavigator()
   var target: SettingID?
   var highlighted: SettingID?
   /// Stays highlighted until another doc entry is opened.
   var doc: DocEntry?
+  /// Expands and scrolls to this Docs topic title, then clears once opened.
+  var docTopic: String?
   @ObservationIgnored private var fade: Task<Void, Never>?
 
   func arrived(at id: SettingID) {

@@ -327,16 +327,16 @@ func promptQueueTests(_ t: T) throws {
       t.eq(inbox.texts, ["second"])
       t.eq(users(s), ["first"])
       t.eq(s.queued, [])
-      t.expect(rig.wait { s.status == .error && s.items.filter { $0.kind == .error }.count == 3 })
+      t.eq(s.status, .idle)  // at once: the start it waited for may never end
       t.eq(s.retryItemID, nil)
       s.send("again")
-      t.expect(rig.wait { s.status == .error && s.items.filter { $0.kind == .error }.count == 4 })
+      t.expect(rig.wait { s.status == .error && s.items.filter { $0.kind == .error }.count == 3 })
       t.eq(s.retryItemID, s.items.last?.id)
       // Terminal UI threads don't retry here.
       s.handedOff = true
       t.eq(s.retryItemID, nil)
       s.retry()
-      t.eq(s.items.filter { $0.kind == .error }.count, 4)
+      t.eq(s.items.filter { $0.kind == .error }.count, 3)
     }
 
     // A mode that can't be restored holds the queue for a mode pick: nothing to retry.

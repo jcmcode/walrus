@@ -33,7 +33,7 @@ struct RambleSettings: View {
           SettingLabel(.plannerModel)
         }
         .setting(.plannerModel)
-        AgentOptionPicker(selection: $model.config.planner.effort, choices: effortChoices) {
+        AgentOptionPicker(selection: $model.config.planner.effort, choices: effortChoices, label: \.capitalized) {
           SettingLabel(.plannerEffort)
         }
         .setting(.plannerEffort)

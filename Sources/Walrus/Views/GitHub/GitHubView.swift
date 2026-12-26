@@ -39,6 +39,7 @@ struct GitHubView: View {
       item.title.lowercased().contains(q) || "\(item.number)" == num
         || "\(item.number)".hasPrefix(num) && Int(num) != nil
         || item.author.lowercased().contains(q)
+        || item.assignees.contains { $0.lowercased().contains(q) }
         || item.labels.contains { $0.lowercased().contains(q) }
         || (item.headBranch ?? "").lowercased().contains(q)
     }
@@ -133,7 +134,7 @@ struct GitHubView: View {
         GitFilterField(
           placeholder: "Filter", text: $query, onMove: { move($0, visibleItems) },
           onSubmit: { listFocused = true })
-          .help("Filter by title, number, label, author or branch")
+          .help("Filter by title, number, label, author, assignee or branch")
       }
       if showsList, kind == .issue {
         // The words go before the filter does when the window is narrow.
@@ -231,6 +232,11 @@ struct GitHubView: View {
       HStack(spacing: 8) {
         GitScreenButton(title: "Try Again", symbol: "arrow.clockwise") { model.refreshGitHub(project) }
         if let command {
+          // Typed, not run: signing in and installing are the user's to start.
+          if !project.isRemote {
+            GitScreenButton(title: "Open in Terminal", symbol: "terminal") { model.openTerminal(in: project.path, typing: command) }
+              .help("Open a terminal with “\(command)” typed")
+          }
           GitScreenButton(title: "Copy Command", symbol: "doc.on.doc") { NSPasteboard.copyText(command) }
             .help("Copy “\(command)”")
         }
@@ -267,6 +273,14 @@ struct GitHubView: View {
             listFocused = true
           }
           .padding(.top, 56)
+        } else if query.trimmingCharacters(in: .whitespaces).isEmpty,
+          kindItems.count >= GitHubFeedFetcher.defaultLimit
+        {
+          Text("Only the \(GitHubFeedFetcher.defaultLimit) newest are loaded")
+            .font(Theme.ui(11))
+            .foregroundStyle(Theme.textMuted)
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity)
         }
       }
       .focusable()

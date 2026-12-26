@@ -61,8 +61,10 @@ public enum GitHubFeedFetcher {
     }
   }
 
+  public static let defaultLimit = 100
+
   /// `repo` is a local path. Blocking; call off the main thread.
-  public static func fetch(repo: String, limit: Int = 100) -> Result<[GitHubItem], GitHubError> {
+  public static func fetch(repo: String, limit: Int = defaultLimit) -> Result<[GitHubItem], GitHubError> {
     guard Shell.which("gh") != nil else { return .failure(GitHubErrors.ghMissing) }
     let n = String(max(1, limit))
     let calls: [[String]] = [

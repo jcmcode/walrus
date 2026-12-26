@@ -236,7 +236,7 @@ struct StatusView: View {
       } else if report == nil && state?.lastRun == nil {
         StatusFirstRunSetup(project: current)
       } else if report == nil {
-        Button("Run now") { model.runStatus(project.id) }.buttonStyle(.borderedProminent).controlSize(.small)
+        Button("Run Now") { model.runStatus(project.id) }.buttonStyle(.borderedProminent).controlSize(.small)
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -441,7 +441,7 @@ struct StatusFirstRunSetup: View {
       )
       .font(Theme.ui(10.5))
       .foregroundStyle(Theme.textMuted)
-      Button("Run now") { model.runStatus(project.id) }
+      Button("Run Now") { model.runStatus(project.id) }
         .buttonStyle(.borderedProminent)
         .controlSize(.small)
     }
@@ -731,7 +731,7 @@ struct StatusSettingsFields: View {
     }
     AgentOptionPicker("Model", selection: Binding(get: { settings.model }, set: selectModel), choices: modelChoices)
       .modifier(anchor(.statusModel))
-    AgentOptionPicker("Effort", selection: $settings.effort, choices: effortChoices)
+    AgentOptionPicker("Effort", selection: $settings.effort, choices: effortChoices, label: \.capitalized)
       .modifier(anchor(.statusEffort))
     Picker("Threads per run", selection: $settings.maxThreads) {
       ForEach(Self.withCurrent(StatusSettings.maxThreadsChoices, settings.maxThreads), id: \.self) {

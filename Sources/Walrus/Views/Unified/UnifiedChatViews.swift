@@ -197,33 +197,13 @@ struct UnifiedQuietMenu<Content: View>: View {
   }
 }
 
-struct UnifiedAttachButton: View {
+struct AttachButton: View {
   let onAttach: ([Attachment]) -> Void
   @Environment(\.isEnabled) private var isEnabled
   @State private var hover = false
 
   var body: some View {
-    Button {
-      let panel = NSOpenPanel()
-      panel.allowsMultipleSelection = true
-      panel.canChooseDirectories = false
-      panel.prompt = "Attach"
-      let finish: (NSApplication.ModalResponse) -> Void = { response in
-        guard response == .OK else { return }
-        let urls = panel.urls
-        Task.detached(priority: .userInitiated) {
-          let made = AttachmentStaging.attachments(for: urls)
-          guard !made.isEmpty else { return }
-          await MainActor.run { onAttach(made) }
-        }
-      }
-      // Non-modal, so the main thread stays responsive.
-      if let window = NSApp.keyWindow {
-        panel.beginSheetModal(for: window, completionHandler: finish)
-      } else {
-        panel.begin(completionHandler: finish)
-      }
-    } label: {
+    Button { Self.pick(in: NSApp.keyWindow, onAttach) } label: {
       Image(systemName: "plus")
         .font(.system(size: 13, weight: .regular))
         .foregroundStyle(hover && isEnabled ? Theme.text : (isEnabled ? Theme.textDim : Theme.textFaint))
@@ -236,6 +216,29 @@ struct UnifiedAttachButton: View {
     .onHover { hover = $0 && isEnabled }
     .help("Attach files or images")
     .accessibilityLabel("Attach files")
+  }
+
+  /// Asks for files in a sheet of `window`. Beeps when none of them can be attached.
+  @MainActor static func pick(in window: NSWindow?, _ onAttach: @escaping @MainActor ([Attachment]) -> Void) {
+    let panel = NSOpenPanel()
+    panel.allowsMultipleSelection = true
+    panel.canChooseDirectories = false
+    panel.prompt = "Attach"
+    let finish: (NSApplication.ModalResponse) -> Void = { response in
+      guard response == .OK else { return }
+      let urls = panel.urls
+      Task {
+        let made = await Task.detached(priority: .userInitiated) { AttachmentStaging.attachments(for: urls) }.value
+        guard made.isEmpty else { return onAttach(made) }
+        if !Snapshots.isIsolatedRun { NSSound.beep() }
+      }
+    }
+    // Non-modal, so the main thread stays responsive.
+    if let window {
+      panel.beginSheetModal(for: window, completionHandler: finish)
+    } else {
+      panel.begin(completionHandler: finish)
+    }
   }
 }
 
@@ -286,10 +289,16 @@ struct NewChatView: View {
   @State private var launches: [String: ThreadLaunchOptions] = [:]
   /// Nil follows Settings (`unifiedWorktreeByDefault`).
   @State private var newWorktree: Bool?
+  /// Nil keeps the default behavior (branch from the main checkout's current HEAD).
+  @State private var startBranch: String?
+  @State private var baseBranches: [String] = []
+  @State private var currentHeadBranch: String?
   /// Nil until checked. A worktree needs a git repository.
   @State private var isRepository: Bool?
   /// For snapshots, instead of asking git.
   var previewIsRepository: Bool?
+  var previewBaseBranches: [String]?
+  var previewCurrentBranch: String?
   /// Never for a project on a device: its Git is there.
   private var wantsWorktree: Bool { !project.isRemote && target == nil && (newWorktree ?? model.config.unifiedWorktreeByDefault) }
   /// The copy this chat will run on, when it isn't on this Mac.
@@ -382,6 +391,7 @@ struct NewChatView: View {
         HStack(spacing: 4) {
           projectMenu
           checkoutMenu
+          if inWorktree && !baseBranches.isEmpty { baseBranchMenu }
           Spacer(minLength: 0)
           if inWorktree || target != nil {
             ViewThatFits(in: .horizontal) {
@@ -412,6 +422,9 @@ struct NewChatView: View {
           DeviceEditsToggle(device: target.device.displayName, includes: $includesEdits)
             .disabled(working)
             .padding(.horizontal, 14)
+        }
+        if let stopped = model.sessionHostError {
+          AgentUnavailableBanner(message: stopped).padding(.horizontal, -26)  // as wide as the box
         }
         if noAgentAvailable {
           HStack(spacing: 6) {
@@ -450,9 +463,13 @@ struct NewChatView: View {
     // The whole page: a drop needn't land on the text box.
     .attachmentDropZone(enabled: !working, composerTargeted: dropTargeted) { drop($0) }
     .task(id: project.path) {
-      guard previewIsRepository == nil, !project.isRemote else { return }
-      let path = project.path
-      isRepository = await Task.detached(priority: .utility) { Git.isRepo(path) }.value
+      startBranch = nil
+      await refreshRepositoryInfo()
+    }
+    .onChange(of: model.gitRevision) { Task { await refreshRepositoryInfo() } }
+    .onChange(of: model.switchedCheckout?.revision) { Task { await refreshRepositoryInfo() } }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      Task { await refreshRepositoryInfo() }
     }
     .task(id: target?.id) {
       guard target != nil, !Snapshots.isIsolatedRun else { return }
@@ -466,6 +483,14 @@ struct NewChatView: View {
       // Not when a file was just asked for beside it: ⌘N lets go of the editor first.
       focused = !covered && !model.markdownPanelFocused
       if previewOffers == nil { model.refreshStatusOffers() }
+    }
+    .onChange(of: focused) { _, isFocused in
+      if isFocused { model.warmPromptRecall(in: project.id) }
+    }
+    .onChange(of: model.newChatTrayRevision) {
+      guard !working else { return }
+      attachments = model.newChatAttachments[project.id] ?? []
+      focused = !covered
     }
     .onChange(of: agent, initial: true) { _, agent in
       if previewOffers == nil, !elsewhere { model.lookUpAgentOptions(agent) }
@@ -483,11 +508,16 @@ struct NewChatView: View {
     // A send that failed while this view was remounted put its text and attachments back in the
     // model; show them rather than let the next keystroke overwrite them.
     .onChange(of: model.newChatStarting.contains(project.id)) { _, inFlight in
-      guard !inFlight, !sending, text.isEmpty, attachments.isEmpty else { return }
+      // Nothing was typed here meanwhile: the box is disabled during a send.
+      guard !inFlight, !sending else { return }
       text = model.newChatDrafts[project.id] ?? ""
       attachments = model.newChatAttachments[project.id] ?? []
     }
-    .onChange(of: text) { _, value in model.newChatDrafts[project.id] = value.isEmpty ? nil : value }
+    // As in a chat, a recalled prompt nobody edited is not the draft.
+    .onChange(of: text) { shown, value in
+      let draft = model.promptRecall.edited(project.id, from: shown, to: value)
+      model.newChatDrafts[project.id] = draft.isEmpty ? nil : draft
+    }
     .onChange(of: attachments) { _, value in model.newChatAttachments[project.id] = value.isEmpty ? nil : value }
   }
 
@@ -541,7 +571,7 @@ struct NewChatView: View {
 
   private func controls(_ density: ControlsDensity, groups: [UnifiedModelCatalog.Group], settings: [SessionSetting]) -> some View {
     HStack(spacing: 6) {
-      UnifiedAttachButton { add($0) }
+      AttachButton { add($0) }
         .disabled(working)
       if density == .minimal {
         overflowMenu(settings, settingsOnly: false)
@@ -681,8 +711,10 @@ struct NewChatView: View {
           // Merge into any draft waiting in the target project instead of overwriting it.
           if !text.isEmpty {
             let existing = model.newChatDrafts[p.id] ?? ""
-            model.newChatDrafts[p.id] = existing.isEmpty ? text : existing + "\n\n" + text
-            model.newChatDrafts[project.id] = nil
+            let merged = existing.isEmpty ? text : existing + "\n\n" + text
+            model.newChatDrafts[p.id] = merged
+            model.promptRecall.rewritten(p.id, to: merged)
+            model.newChatDrafts[project.id] = model.promptRecall.sent(project.id, showing: text)?.draft
           }
           if !attachments.isEmpty {
             let existing = model.newChatAttachments[p.id] ?? []
@@ -760,6 +792,50 @@ struct NewChatView: View {
     .disabled(working)
   }
 
+  private func refreshRepositoryInfo() async {
+    if let previewBaseBranches {
+      baseBranches = previewBaseBranches
+      currentHeadBranch = previewCurrentBranch
+      return
+    }
+    guard previewIsRepository == nil, !project.isRemote else {
+      if previewIsRepository == nil {
+        baseBranches = []
+        currentHeadBranch = nil
+      }
+      return
+    }
+    let path = project.path
+    let (repo, bases, head) = await Task.detached(priority: .utility) {
+      let isRepo = Git.isRepo(path)
+      return (isRepo, isRepo ? Git.baseBranchChoices(path) : [], isRepo ? Git.currentBranch(path) : nil)
+    }.value
+    guard !Task.isCancelled, project.path == path else { return }
+    isRepository = repo
+    baseBranches = bases
+    currentHeadBranch = head
+  }
+
+  private var baseBranchMenu: some View {
+    let label = startBranch ?? (currentHeadBranch.map { "from \($0)" } ?? "from HEAD")
+    return UnifiedQuietMenu(
+      symbol: "point.topleft.down.to.point.bottomright.curvepath",
+      title: startBranch.map { "from \($0)" } ?? label,
+      help: "Branch or commit to start the new worktree from"
+    ) {
+      Button { startBranch = nil } label: {
+        CheckMenuLabel(currentHeadBranch.map { "Current HEAD (\($0))" } ?? "Current HEAD", checked: startBranch == nil)
+      }
+      Divider()
+      ForEach(baseBranches, id: \.self) { branch in
+        Button { startBranch = branch } label: {
+          CheckMenuLabel(branch, checked: startBranch == branch)
+        }
+      }
+    }
+    .disabled(working)
+  }
+
   /// The next thing missing: a device, else this project's copy on one.
   private func setUpDevice() {
     if model.config.devices.isEmpty {
@@ -820,6 +896,14 @@ struct NewChatView: View {
       guard modifiers.isEmpty, text.isEmpty, let last = attachments.last else { return false }
       attachments.removeAll { $0.id == last.id }
       return true
+    case .up, .down:
+      guard modifiers == .command else { return false }
+      if let next = model.promptRecall.step(
+        project.id, older: key == .up, shown: text, source: { model.recallablePrompts(in: project.id) })
+      {
+        text = next
+      }
+      return true
     default:
       return false
     }
@@ -870,6 +954,7 @@ struct NewChatView: View {
     let edits = hasEdits && includesEdits
     let target = project
     let worktree = inWorktree
+    let chosenStart = worktree ? startBranch : nil
     // Only remember picks the user could see (the agent advertised something).
     let remember = offer.map { !$0.models.isEmpty || !$0.modes.isEmpty || $0.knowsSettings } ?? false
     sending = true
@@ -878,10 +963,11 @@ struct NewChatView: View {
     Task {
       let failure = await model.startNewChat(
         in: target, agent: chosen, launch: picks, text: message, attachments: tray,
-        newWorktree: worktree, target: place, includingEdits: edits, rememberLaunch: remember)
+        newWorktree: worktree, startBranch: chosenStart, target: place, includingEdits: edits, rememberLaunch: remember)
       sending = false
       if let failure {
-        model.newChatErrors[target.id] = failure
+        // While the agent service is stopped its banner says so, and goes once it is back.
+        if model.sessionHostError == nil { model.newChatErrors[target.id] = failure }
         focused = !covered  // the editor gave up the keyboard while it was disabled
       }
     }

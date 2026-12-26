@@ -60,8 +60,34 @@ extension AppModel {
     }
   }
 
+  /// True when an external editor is configured in Settings › General (does not touch the disk).
+  var hasExternalEditor: Bool {
+    !config.externalEditor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  /// Opens a local folder in the configured external editor without falling back to Finder.
+  func openFolderInExternalEditor(_ path: String) {
+    guard !Snapshots.isIsolatedRun else { return }
+    let url = URL(fileURLWithPath: path, isDirectory: true)
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else {
+      NSSound.beep()
+      postNotification(.error, "Didn't open \(url.lastPathComponent)", "This folder is no longer on disk.")
+      return
+    }
+    if openInConfiguredEditor(url) { return }
+    NSSound.beep()
+    let editor = config.externalEditor.trimmingCharacters(in: .whitespacesAndNewlines)
+    postNotification(
+      .error, "Didn't open \(url.lastPathComponent)",
+      editor.isEmpty
+        ? "Set an editor in Settings › General to open folders in an external editor."
+        : "The editor in Settings › General (\(editor)) wasn't found or can't be read.")
+  }
+
   /// Pictures, PDFs, media and archives keep their own apps whatever the editor is.
   static func belongsInEditor(_ url: URL) -> Bool {
+    if url.hasDirectoryPath { return true }
     guard let type = UTType(filenameExtension: url.pathExtension) else { return true }
     let viewers: [UTType] = [.image, .pdf, .audiovisualContent, .archive, .diskImage, .font]
     return !viewers.contains { type.conforms(to: $0) }

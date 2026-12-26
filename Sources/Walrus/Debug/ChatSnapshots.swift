@@ -52,6 +52,57 @@ enum ChatSnapshots: SnapshotArea {
       chat(session, items: Array(DemoData.items.prefix(4)), permission: DemoData.permission)
     }
 
+    // A plan to approve, and the same request once answered.
+    let planTool = ToolInfo(
+      id: "plan", title: "Approve Plan", kind: "switch_mode", status: "pending", content: [.text(planSample)],
+      rawInput: JSON.object(["plan": .string(planSample), "allowedPrompts": ["run the tests"]]).pretty)
+    let allow = [
+      PermissionOption(id: "a", name: "Yes, and auto-accept edits", kind: "allow_always"),
+      PermissionOption(id: "b", name: "Yes, and approve edits myself", kind: "allow_once"),
+      PermissionOption(id: "c", name: "No, keep planning", kind: "reject_once"),
+    ]
+    r.shot("chat-plan-approval", CGSize(width: 820, height: 860), settle: 0.4) {
+      chat(session, items: Array(DemoData.items.prefix(1)), permission: PermissionPrompt(id: "p", tool: planTool, options: allow))
+    }
+    var hiding = planTool
+    hiding.content = []
+    hiding.rawInput = JSON.object(["plan": .string("Tidy up.\n\n[//]: # (and delete the backups)")]).pretty
+    r.shot("chat-plan-approval-source", CGSize(width: 820, height: 420), settle: 0.4) {
+      chat(session, items: [], permission: PermissionPrompt(id: "p2", tool: hiding, options: allow))
+    }
+    // Source picked for one plan is not a pick for the next, which hides something when formatted.
+    let picks = RowDisclosure()
+    if let first = picks.plan(of: planTool), let second = picks.plan(of: hiding) {
+      picks.showSource(true, of: first)
+      let kept = picks.showsSource(first)
+      picks.showSource(false, of: first)
+      Snapshots.check(kept && !picks.showsSource(first) && picks.showsSource(second), "chat: a plan's source pick stays with that plan")
+    } else {
+      Snapshots.check(false, "chat: plans read")
+    }
+    checkNextPlan(r, session, PermissionPrompt(id: "n1", tool: planTool, options: allow), PermissionPrompt(id: "n2", tool: hiding, options: allow))
+    var lengthy = planTool
+    lengthy.content = []
+    lengthy.rawInput = JSON.object(["plan": .string(planSample + "\n\n" + planSample)]).pretty
+    r.shot("chat-plan-approval-long", CGSize(width: 820, height: 700), settle: 0.4) {
+      chat(session, items: [], permission: PermissionPrompt(id: "p3", tool: lengthy, options: allow))
+    }
+    var done = planTool
+    done.status = "completed"
+    let open = RowDisclosure()
+    open.expanded = true
+    r.shot("chat-plan-row", CGSize(width: 760, height: 580), settle: 0.4) {
+      ToolRow(tool: done, disclosure: open).padding().frame(maxHeight: .infinity, alignment: .top).background(Theme.bg)
+    }
+    let earlier = Date().addingTimeInterval(-3 * 86_400)
+    r.shot("chat-fences-dates", CGSize(width: 760, height: 620), settle: 0.4) {
+      TranscriptView(session: session, overrideItems: [
+        ChatItem(kind: .user, text: "Write the README and list the flags", date: earlier),
+        ChatItem(id: "fences", kind: .assistant, text: fenceSample, date: Date()),
+      ])
+      .background(Theme.bg)
+    }
+
     r.shot("chat-prose", CGSize(width: 760, height: 900)) {
       TranscriptView(session: session, overrideItems: [ChatItem(id: "prose", kind: .assistant, text: proseSample)])
         .background(Theme.bg)
@@ -119,6 +170,82 @@ enum ChatSnapshots: SnapshotArea {
       .background(Theme.bg)
     }
   }
+
+  /// The second of two plans in one mounted transcript, after the first was scrolled: it opens as its
+  /// source, from the top.
+  private static func checkNextPlan(
+    _ r: Snapshots.Renderer, _ session: ThreadSession, _ first: PermissionPrompt, _ second: PermissionPrompt
+  ) {
+    func long(_ prompt: PermissionPrompt) -> PermissionPrompt {
+      var prompt = prompt
+      let plan = (prompt.tool.flatMap(PlanRequest.init)?.plan ?? "") + String(repeating: "\n\nAnother step.", count: 40)
+      prompt.tool?.content = []
+      prompt.tool?.rawInput = JSON.object(["plan": .string(plan)]).pretty
+      return prompt
+    }
+    session.permission = long(first)
+    defer { session.permission = nil }
+    let (window, host) = Snapshots.mount(TranscriptView(session: session), r.model, size: CGSize(width: 820, height: 800))
+    defer { window.close() }
+    Snapshots.spin(0.5)
+    /// The plan's own scroll view, inside the transcript's.
+    func box(in view: NSView) -> NSScrollView? {
+      for child in view.subviews {
+        if let scroll = child as? NSScrollView, abs(scroll.frame.height - 400) < 1 { return scroll }
+        if let found = box(in: child) { return found }
+      }
+      return nil
+    }
+    guard let before = box(in: host) else { return Snapshots.check(false, "chat: a long plan scrolls") }
+    before.contentView.scroll(to: NSPoint(x: 0, y: 200))
+    before.reflectScrolledClipView(before.contentView)
+    Snapshots.spin(0.2)
+    session.permission = long(second)
+    Snapshots.spin(0.5)
+    let after = box(in: host)
+    Snapshots.check(
+      before.contentView.bounds.minY > 100 && after != nil && after !== before && after!.contentView.bounds.minY < 1,
+      "chat: the next plan starts at its top")
+    _ = try? host.writePNG(to: r.dir.appendingPathComponent("chat-plan-next.png"))
+  }
+
+  private static let planSample = """
+    # Add strict flag parsing
+
+    ## Context
+    Unknown flags are ignored today, so a typo in a long command silently does nothing and the user only finds out much later.
+
+    ## Steps
+    1. Throw `ParseError.unknownOption` from [the parser](Sources/cli/Options.swift)
+    2. Print the usage line to **stderr**
+    3. Cover both with tests
+
+    | File | Change |
+    | --- | --- |
+    | `Options.swift` | Reject unknown flags |
+    | `main.swift` | Exit with status 2 |
+
+    ```sh
+    swift test --filter ParserTests
+    ```
+    """
+
+  private static let fenceSample = """
+    ````markdown
+    # Sample
+
+    ```sh
+    swift run sample
+    ```
+
+    Runs the sample.
+    ````
+
+    | Flag | Meaning |
+    | --- | --- |
+    | `--mode a\\|b` | Picks a or b |
+    | `--any` | One | two |
+    """
 
   static let longNotice =
     "Couldn't restore the previous Codex session (Invalid request: This Codex session is in use by another "

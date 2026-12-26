@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import WalrusCore
 
@@ -19,6 +20,9 @@ struct GitCommitInspector: View {
   /// Commit-only actions; branch tip actions live in `GitBranchSection`.
   let actions: [GitGraphAction]
   let perform: (GitGraphAction) -> Void
+  var onOpenFile: ((GitCommitFileStat) -> Void)? = nil
+  var onRevealFile: ((GitCommitFileStat) -> Void)? = nil
+  var onShowPatchInTerminal: ((GitCommitFileStat) -> Void)? = nil
   /// Reset per commit via `.id(node.commit.hash)` in the parent.
   @State private var showsAllFiles = false
   @State private var showsAllBranches = false
@@ -191,9 +195,19 @@ struct GitCommitInspector: View {
       if let d = detail {
         if showsAllFiles {
           // Lazy is safe here: every row has the same fixed height.
-          LazyVStack(spacing: 0) { ForEach(d.files) { CommitFileRow(file: $0) } }
+          LazyVStack(spacing: 0) {
+            ForEach(d.files) {
+              CommitFileRow(
+                file: $0, onOpen: onOpenFile, onReveal: onRevealFile, onShowPatch: onShowPatchInTerminal)
+            }
+          }
         } else {
-          VStack(spacing: 0) { ForEach(d.files.prefix(Self.filePreview)) { CommitFileRow(file: $0) } }
+          VStack(spacing: 0) {
+            ForEach(d.files.prefix(Self.filePreview)) {
+              CommitFileRow(
+                file: $0, onOpen: onOpenFile, onReveal: onRevealFile, onShowPatch: onShowPatchInTerminal)
+            }
+          }
           if d.files.count > Self.filePreview {
             Button("Show all \(d.files.count) files") { showsAllFiles = true }
               .buttonStyle(.plain)
@@ -245,6 +259,12 @@ struct GitCommitInspector: View {
 
 private struct CommitFileRow: View {
   let file: GitCommitFileStat
+  var onOpen: ((GitCommitFileStat) -> Void)? = nil
+  var onReveal: ((GitCommitFileStat) -> Void)? = nil
+  var onShowPatch: ((GitCommitFileStat) -> Void)? = nil
+  @State private var hover = false
+
+  private var isDeleted: Bool { file.status.hasPrefix("D") }
 
   var body: some View {
     let dir = (file.path as NSString).deletingLastPathComponent
@@ -277,7 +297,28 @@ private struct CommitFileRow: View {
       .fixedSize()
       .layoutPriority(2)
     }
+    .padding(.horizontal, 4)
     .frame(height: 24)
+    .background(hover ? Theme.raised.opacity(0.6) : .clear, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+    .padding(.horizontal, -4)
+    .contentShape(Rectangle())
+    .onHover { hover = $0 }
+    .onTapGesture {
+      if !isDeleted { onOpen?(file) }
+    }
+    .contextMenu {
+      if let onOpen, !isDeleted {
+        Button("Open File") { onOpen(file) }
+      }
+      Button("Copy Relative Path") { NSPasteboard.copyText(file.path) }
+      if let onReveal {
+        Button("Reveal in Finder") { onReveal(file) }
+      }
+      if let onShowPatch {
+        Divider()
+        Button("Show Commit Patch in Terminal") { onShowPatch(file) }
+      }
+    }
     .help(file.origPath.map { "\($0) → \(file.path)" } ?? file.path)
     .accessibilityElement(children: .combine)
   }
