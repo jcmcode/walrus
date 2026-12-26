@@ -1472,6 +1472,23 @@ enum EditorSnapshots: SnapshotArea {
     try expect(settles { away.editor.text.string.contains("\r\n") && away.editor.text.ending == "\r\n" && away.editor.text.unit == "\t" }, "endings and indent are read again")
     steps.grouped { away.tidy() }
     try expect(away.text == "a {\r\n\tb\r\n\tc\r\n}\r\n", "and the last line ends like the rest")
+    // Save As between .txt and .csv (same Language.plain) updates wrapping; Save As to .md keeps undo.
+    m.changeEditor { $0.wraps = false; $0.trimsOnSave = false; $0.endsWithNewline = false }
+    try expect(settles { away.editor.text.textContainer?.widthTracksTextView == false }, "txt starts unwrapped")
+    let savedCSV = checkout.appendingPathComponent("Hidden.csv")
+    let savedMD = checkout.appendingPathComponent("Hidden.md")
+    defer {
+      try? FileManager.default.removeItem(at: savedCSV)
+      try? FileManager.default.removeItem(at: savedMD)
+    }
+    try expect(away.write(to: savedCSV), "saved as csv")
+    try expect(settles { away.editor.text.textContainer?.widthTracksTextView == true }, "csv wraps after Save As from txt")
+    steps.grouped { away.editor.text.insertText("x", replacementRange: NSRange(location: 0, length: 0)) }
+    try expect(steps.canUndo, "edit before Save As to md is undoable")
+    try expect(away.write(to: savedMD), "saved as md")
+    try expect(steps.canUndo, "Save As to md keeps undo history")
+    try expect(away.write(to: hidden), "saved back as txt")
+    try expect(settles { away.editor.text.textContainer?.widthTracksTextView == false }, "txt unwraps after Save As from md")
     print("editor settings: ok")
   }
 

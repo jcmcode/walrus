@@ -49,6 +49,7 @@ private struct DocumentImage: View {
   @State private var image: NSImage?
   @State private var diskTick = 0
   @State private var watcher: FileWatcher?
+  @State private var watchedPath: String?
 
   private struct LoadKey: Equatable {
     let src: String
@@ -89,7 +90,7 @@ private struct DocumentImage: View {
         return
       }
       let url = URL(fileURLWithPath: path)
-      image = await Task.detached(priority: .utility) { () -> NSImage? in
+      let loaded = await Task.detached(priority: .utility) { () -> NSImage? in
         let isSVG = FileViewer.isSVG(path)
         let limit = isSVG ? ScratchFile.maxDocumentBytes : 64 * 1024 * 1024
         guard let data = FilePreview.readRegularData(url, limit: limit) else { return nil }
@@ -100,18 +101,30 @@ private struct DocumentImage: View {
         }
         return NSImage(data: data)
       }.value
+      guard !Task.isCancelled else { return }
+      image = loaded
+      guard !Snapshots.isIsolatedRun else { return }
+      if loaded != nil {
+        if watchedPath != path {
+          watcher?.cancel()
+          watchedPath = path
+          watcher = FileWatcher(path: path) { diskTick += 1 }
+        }
+      } else if watcher != nil {
+        watcher?.cancel()
+        watcher = nil
+        watchedPath = nil
+      }
     }
-    .onChange(of: WatchKey(src: src, directory: directory), initial: true) { _, key in
+    .onChange(of: WatchKey(src: src, directory: directory), initial: true) { _, _ in
       watcher?.cancel()
       watcher = nil
-      guard !Snapshots.isIsolatedRun, let path = FilePreview.localImagePath(key.src, cwd: key.directory),
-        FileManager.default.fileExists(atPath: path)
-      else { return }
-      watcher = FileWatcher(path: path) { diskTick += 1 }
+      watchedPath = nil
     }
     .onDisappear {
       watcher?.cancel()
       watcher = nil
+      watchedPath = nil
     }
   }
 

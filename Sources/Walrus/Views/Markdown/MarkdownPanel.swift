@@ -340,6 +340,13 @@ private struct MarkdownTab: View {
   let inUse: Bool
   @State private var hovered = false
   @State private var closeHovered = false
+  @State private var relativePath: String?
+
+  private struct RelativeKey: Equatable {
+    let url: URL?
+    let workPlace: String?
+    let project: String?
+  }
 
   var body: some View {
     HStack(spacing: 5) {
@@ -410,15 +417,16 @@ private struct MarkdownTab: View {
           model.openInExternalEditor(url, line: doc.showsCodeEditor ? doc.caret.lines.lowerBound : nil)
         }
         Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        if model.workPlace != nil || model.activeProject != nil {
-          Button("Copy Relative Path") {
-            let rel = model.workPlace.flatMap { model.editorPath(url, in: $0.cwd) }
-              ?? model.activeProject.flatMap { model.editorPath(url, in: $0.path) }
-            NSPasteboard.copyText(rel ?? url.path)
-          }
+        if let relativePath {
+          Button("Copy Relative Path") { NSPasteboard.copyText(relativePath) }
         }
         Button("Copy Path") { NSPasteboard.copyText(url.path) }
       }
+    }
+    .task(id: RelativeKey(url: doc.url, workPlace: model.workPlace?.cwd, project: model.activeProject?.path)) {
+      guard let url = doc.url else { relativePath = nil; return }
+      relativePath = model.workPlace.flatMap { model.editorPath(url, in: $0.cwd) }
+        ?? model.activeProject.flatMap { model.editorPath(url, in: $0.path) }
     }
   }
 }

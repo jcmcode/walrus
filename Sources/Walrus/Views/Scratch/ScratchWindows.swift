@@ -1842,8 +1842,8 @@ struct PlainTextEditor: NSViewRepresentable {
     tv.fileDrop = dropTarget
     let paragraph = NSMutableParagraphStyle()
     paragraph.lineHeightMultiple = 1.15
-    let font = ThemeState.shared.resolvedMonoFontName.flatMap { NSFont(name: $0, size: 13) }
-      ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
+    let currentFontName = ThemeState.shared.resolvedMonoFontName
+    let font = Self.monoFont(named: currentFontName)
     tv.font = font
     tv.defaultParagraphStyle = paragraph
     tv.typingAttributes = [.font: font, .paragraphStyle: paragraph]
@@ -1853,6 +1853,7 @@ struct PlainTextEditor: NSViewRepresentable {
     tv.delegate = context.coordinator
     context.coordinator.reloads = reloads
     context.coordinator.csvRevision = csvRevision
+    context.coordinator.fontName = currentFontName
     if focus {
       DispatchQueue.main.async { if !TerminalPanelMarker.covers(tv) { tv.window?.makeFirstResponder(tv) } }
     }
@@ -1865,6 +1866,16 @@ struct PlainTextEditor: NSViewRepresentable {
     tv.fileDrop = dropTarget
     // Runs under Observation tracking, so reading Theme here re-runs this on a theme switch.
     Self.applyTheme(scroll, tv, context.coordinator)
+    let currentFontName = ThemeState.shared.resolvedMonoFontName
+    if context.coordinator.fontName != currentFontName {
+      context.coordinator.fontName = currentFontName
+      let font = Self.monoFont(named: currentFontName)
+      tv.font = font
+      tv.typingAttributes[.font] = font
+      if let storage = tv.textStorage, storage.length > 0 {
+        storage.addAttribute(.font, value: font, range: NSRange(location: 0, length: storage.length))
+      }
+    }
     let reloaded = context.coordinator.reloads != reloads
     context.coordinator.reloads = reloads
     let changed: Bool
@@ -1898,6 +1909,10 @@ struct PlainTextEditor: NSViewRepresentable {
     tv.textColor = text
   }
 
+  private static func monoFont(named name: String?) -> NSFont {
+    name.flatMap { NSFont(name: $0, size: 13) } ?? .monospacedSystemFont(ofSize: 13, weight: .regular)
+  }
+
   /// Replace all text with the editor's attributes (`string =` would keep stale ones).
   private func setText(_ tv: NSTextView, _ s: String) {
     tv.textStorage?.setAttributedString(NSAttributedString(string: s, attributes: tv.typingAttributes))
@@ -1908,6 +1923,7 @@ struct PlainTextEditor: NSViewRepresentable {
     var reloads = 0
     var csvRevision: Int?
     var appliedText: NSColor?
+    var fontName: String?
     init(text: Binding<String>) {
       self.text = text
     }
