@@ -167,6 +167,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   }
 
   func stop() {
+    handOffDrafts()
     stopped = true
     settleTask?.cancel()
     settleTask = nil
@@ -291,10 +292,21 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     guard expanded || activity.activePeek?.id == row.id, let current = model.threadInfo(for: row.id),
       let owner = IslandActivity.owner(of: current, in: model.threads) else { return }
     collapse()
+    handOffDrafts(only: row.id)
     SubagentNavigator.shared.close()
     model.select(owner)
     if owner != current.id {
       SubagentNavigator.shared.open(.session(threadID: current.id), owner: owner)
+    }
+  }
+
+  /// Moves typed replies into their threads' message boxes, which keep them. Nothing is sent.
+  func handOffDrafts(only id: UUID? = nil) {
+    for (thread, text) in drafts where id == nil || id == thread {
+      drafts[thread] = nil
+      guard model.threadInfo(for: thread) != nil,
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+      model.insertIntoComposer(text, thread: thread, focus: false)
     }
   }
 

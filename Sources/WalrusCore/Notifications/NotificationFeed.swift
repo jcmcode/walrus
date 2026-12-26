@@ -96,6 +96,14 @@ public struct NotificationFeed: Codable, Equatable, Sendable {
 
   public mutating func clear() { items = [] }
 
+  /// Deleted threads' entries could be neither read nor opened. False when there were none.
+  @discardableResult
+  public mutating func remove(threads: Set<UUID>) -> Bool {
+    let before = items.count
+    items.removeAll { $0.threadID.map(threads.contains) == true }
+    return items.count != before
+  }
+
   /// Each newest first.
   public func grouped(now: Date = Date(), calendar: Calendar = .current)
     -> (today: [AppNotification], earlier: [AppNotification])

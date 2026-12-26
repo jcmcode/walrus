@@ -112,6 +112,13 @@ extension AppModel {
     persist()
   }
 
+  /// The box's text becomes the ramble's saved draft.
+  func saveRambleDraft(_ id: UUID) {
+    guard let text = rambleTyping[id] else { return }
+    let blank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    updateRamble(id) { $0.draft = blank ? nil : text }
+  }
+
   func updateTask(_ key: String, in id: UUID, _ change: (inout RambleTask) -> Void) {
     updateRamble(id) { d in
       guard let i = d.tasks.firstIndex(where: { $0.key == key }) else { return }
@@ -142,6 +149,7 @@ extension AppModel {
     discardRambleReceipts(in: d)
     rambles.removeAll { $0.id == id }
     rambleNotices[id] = nil
+    rambleTyping[id] = nil
     if openRambleID == id { openRambleID = nil }
     persist()
   }
@@ -162,6 +170,7 @@ extension AppModel {
     }
     d.entries.append(RambleEntry(text: text))
     d.draft = nil
+    rambleTyping[id] = nil
     d.pendingRevision = true
 
     let planner: ThreadSession
@@ -280,6 +289,9 @@ extension AppModel {
   func finishRambleIfDone(_ id: UUID) {
     guard let d = ramble(id), RambleScheduler.isFinished(d), !ramblePreparing.contains(id) else { return }
     if let pid = d.plannerThreadID, let s = existingSession(pid), s.isBusy || !s.queued.isEmpty { return }
+    // Typing that hasn't paused long enough to be saved keeps the ramble too.
+    saveRambleDraft(id)
+    guard let saved = ramble(id), RambleScheduler.isFinished(saved) else { return }
 
     let wasOpen = openRambleID == id
     let first = d.tasks.compactMap(\.threadID).first { threadInfo(for: $0) != nil }

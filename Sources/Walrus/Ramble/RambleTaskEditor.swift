@@ -105,10 +105,12 @@ struct RambleTaskEditor: View {
         Spacer()
         Button("Cancel", role: .cancel) { dismiss() }
           .keyboardShortcut(.cancelAction)
-        Button("Save") { save(approve: false) }
-          .disabled(!canSave)
+        // Return in a field saves; approving starts an agent, so it takes ⌘↩.
         Button("Save & Approve") { save(approve: true) }
-          .buttonStyle(.borderedProminent)
+          .keyboardShortcut(.return, modifiers: .command)
+          .help("Save and start this session (⌘↩)")
+          .disabled(!canSave)
+        Button("Save") { save(approve: false) }
           .keyboardShortcut(.defaultAction)
           .disabled(!canSave)
       }
