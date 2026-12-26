@@ -197,33 +197,13 @@ struct UnifiedQuietMenu<Content: View>: View {
   }
 }
 
-struct UnifiedAttachButton: View {
+struct AttachButton: View {
   let onAttach: ([Attachment]) -> Void
   @Environment(\.isEnabled) private var isEnabled
   @State private var hover = false
 
   var body: some View {
-    Button {
-      let panel = NSOpenPanel()
-      panel.allowsMultipleSelection = true
-      panel.canChooseDirectories = false
-      panel.prompt = "Attach"
-      let finish: (NSApplication.ModalResponse) -> Void = { response in
-        guard response == .OK else { return }
-        let urls = panel.urls
-        Task.detached(priority: .userInitiated) {
-          let made = AttachmentStaging.attachments(for: urls)
-          guard !made.isEmpty else { return }
-          await MainActor.run { onAttach(made) }
-        }
-      }
-      // Non-modal, so the main thread stays responsive.
-      if let window = NSApp.keyWindow {
-        panel.beginSheetModal(for: window, completionHandler: finish)
-      } else {
-        panel.begin(completionHandler: finish)
-      }
-    } label: {
+    Button { Self.pick(in: NSApp.keyWindow, onAttach) } label: {
       Image(systemName: "plus")
         .font(.system(size: 13, weight: .regular))
         .foregroundStyle(hover && isEnabled ? Theme.text : (isEnabled ? Theme.textDim : Theme.textFaint))
@@ -236,6 +216,29 @@ struct UnifiedAttachButton: View {
     .onHover { hover = $0 && isEnabled }
     .help("Attach files or images")
     .accessibilityLabel("Attach files")
+  }
+
+  /// Asks for files in a sheet of `window`. Beeps when none of them can be attached.
+  @MainActor static func pick(in window: NSWindow?, _ onAttach: @escaping @MainActor ([Attachment]) -> Void) {
+    let panel = NSOpenPanel()
+    panel.allowsMultipleSelection = true
+    panel.canChooseDirectories = false
+    panel.prompt = "Attach"
+    let finish: (NSApplication.ModalResponse) -> Void = { response in
+      guard response == .OK else { return }
+      let urls = panel.urls
+      Task {
+        let made = await Task.detached(priority: .userInitiated) { AttachmentStaging.attachments(for: urls) }.value
+        guard made.isEmpty else { return onAttach(made) }
+        if !Snapshots.isIsolatedRun { NSSound.beep() }
+      }
+    }
+    // Non-modal, so the main thread stays responsive.
+    if let window {
+      panel.beginSheetModal(for: window, completionHandler: finish)
+    } else {
+      panel.begin(completionHandler: finish)
+    }
   }
 }
 
@@ -467,6 +470,14 @@ struct NewChatView: View {
       focused = !covered && !model.markdownPanelFocused
       if previewOffers == nil { model.refreshStatusOffers() }
     }
+    .onChange(of: focused) { _, isFocused in
+      if isFocused { model.warmPromptRecall(in: project.id) }
+    }
+    .onChange(of: model.newChatTrayRevision) {
+      guard !working else { return }
+      attachments = model.newChatAttachments[project.id] ?? []
+      focused = !covered
+    }
     .onChange(of: agent, initial: true) { _, agent in
       if previewOffers == nil, !elsewhere { model.lookUpAgentOptions(agent) }
     }
@@ -483,11 +494,16 @@ struct NewChatView: View {
     // A send that failed while this view was remounted put its text and attachments back in the
     // model; show them rather than let the next keystroke overwrite them.
     .onChange(of: model.newChatStarting.contains(project.id)) { _, inFlight in
-      guard !inFlight, !sending, text.isEmpty, attachments.isEmpty else { return }
+      // Nothing was typed here meanwhile: the box is disabled during a send.
+      guard !inFlight, !sending else { return }
       text = model.newChatDrafts[project.id] ?? ""
       attachments = model.newChatAttachments[project.id] ?? []
     }
-    .onChange(of: text) { _, value in model.newChatDrafts[project.id] = value.isEmpty ? nil : value }
+    // As in a chat, a recalled prompt nobody edited is not the draft.
+    .onChange(of: text) { shown, value in
+      let draft = model.promptRecall.edited(project.id, from: shown, to: value)
+      model.newChatDrafts[project.id] = draft.isEmpty ? nil : draft
+    }
     .onChange(of: attachments) { _, value in model.newChatAttachments[project.id] = value.isEmpty ? nil : value }
   }
 
@@ -541,7 +557,7 @@ struct NewChatView: View {
 
   private func controls(_ density: ControlsDensity, groups: [UnifiedModelCatalog.Group], settings: [SessionSetting]) -> some View {
     HStack(spacing: 6) {
-      UnifiedAttachButton { add($0) }
+      AttachButton { add($0) }
         .disabled(working)
       if density == .minimal {
         overflowMenu(settings, settingsOnly: false)
@@ -681,8 +697,10 @@ struct NewChatView: View {
           // Merge into any draft waiting in the target project instead of overwriting it.
           if !text.isEmpty {
             let existing = model.newChatDrafts[p.id] ?? ""
-            model.newChatDrafts[p.id] = existing.isEmpty ? text : existing + "\n\n" + text
-            model.newChatDrafts[project.id] = nil
+            let merged = existing.isEmpty ? text : existing + "\n\n" + text
+            model.newChatDrafts[p.id] = merged
+            model.promptRecall.rewritten(p.id, to: merged)
+            model.newChatDrafts[project.id] = model.promptRecall.sent(project.id, showing: text)?.draft
           }
           if !attachments.isEmpty {
             let existing = model.newChatAttachments[p.id] ?? []
@@ -819,6 +837,14 @@ struct NewChatView: View {
     case .deleteBackward:
       guard modifiers.isEmpty, text.isEmpty, let last = attachments.last else { return false }
       attachments.removeAll { $0.id == last.id }
+      return true
+    case .up, .down:
+      guard modifiers == .command else { return false }
+      if let next = model.promptRecall.step(
+        project.id, older: key == .up, shown: text, source: { model.recallablePrompts(in: project.id) })
+      {
+        text = next
+      }
       return true
     default:
       return false

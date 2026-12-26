@@ -99,14 +99,16 @@ struct TranscriptView: View {
     .overlay(alignment: .bottom) {
       if !scrolling.following && !rows.isEmpty {
         Button(action: scrolling.jumpToLatest) {
+          // An approval is drawn at the end, out of sight from here.
+          let waiting = permission != nil
           HStack(spacing: 5) {
             Image(systemName: "arrow.down").font(.system(size: 10, weight: .semibold))
-            Text("Jump to latest").font(Theme.ui(11.5, .medium))
+            Text(waiting ? "Needs approval" : "Jump to latest").font(Theme.ui(11.5, .medium))
           }
-          .foregroundStyle(Theme.text)
+          .foregroundStyle(waiting ? Theme.amber : Theme.text)
           .padding(.horizontal, 12).padding(.vertical, 6)
           .background(Theme.panel, in: Capsule())
-          .overlay(Capsule().stroke(Theme.borderStrong, lineWidth: 1))
+          .overlay(Capsule().stroke(waiting ? Theme.amber.opacity(0.6) : Theme.borderStrong, lineWidth: 1))
           .shadow(color: Theme.shadow(0.35), radius: 8, y: 3)
         }
         .buttonStyle(.plain)
@@ -121,8 +123,12 @@ struct TranscriptView: View {
   @ViewBuilder private func footer(rows: [TranscriptRow]) -> some View {
     if let p = permission {
       PermissionCard(prompt: p, device: model.deviceLabel(session.thread)) { id in
-        if DemoData.isEnabled { demoPermission = nil } else { session.respond(promptID: p.id, optionID: id) }
+        if DemoData.isEnabled { return demoPermission = nil }
+        // The second click of a double-click must not answer the request that took this one's place.
+        guard scrolling.approvalTakesClicks(p.id) else { return }
+        session.respond(promptID: p.id, optionID: id)
       }
+      .background(ApprovalCardMarker(prompt: p.id, scrolling: scrolling).accessibilityHidden(true))
       .padding(.top, 16)
     }
     if working { TranscriptActivity(last: rows.last, agentID: session.spec.id, started: session.turnStarted) }

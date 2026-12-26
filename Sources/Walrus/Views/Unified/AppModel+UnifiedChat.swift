@@ -142,7 +142,9 @@ extension AppModel {
     // Take ownership before any suspension point, so a concurrent navigation or project removal
     // can't double-send or delete staged files we're about to send.
     newChatSending[projectID] = .init(text: text, attachments: attachments)
-    newChatDrafts[projectID] = nil
+    // The draft a recalled prompt had set aside waits for the project's next new chat.
+    let recall = promptRecall.sent(projectID, showing: text)
+    newChatDrafts[projectID] = recall?.draft
     let taken = takeNewChatAttachments(for: projectID)
     let ownedPaths = Set(attachments.map(\.path))
     discardUnreferenced(taken.filter { !ownedPaths.contains($0.path) })
@@ -161,9 +163,10 @@ extension AppModel {
     func fail(_ message: String) -> String {
       let stillExists = projects.contains { $0.id == projectID }
       let hasNewerDraft =
-        !(newChatDrafts[projectID] ?? "").isEmpty || !(newChatAttachments[projectID] ?? []).isEmpty
+        (newChatDrafts[projectID] ?? "") != (recall?.draft ?? "") || !(newChatAttachments[projectID] ?? []).isEmpty
       if stillExists && !hasNewerDraft {
         if !text.isEmpty { newChatDrafts[projectID] = text }
+        if let recall { promptRecall.unsent(projectID, recall.history, text: text) }
         if !attachments.isEmpty { newChatAttachments[projectID] = attachments }
       } else {
         discardUnreferenced(attachments)

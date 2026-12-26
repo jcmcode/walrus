@@ -7,7 +7,6 @@ struct ComposerView: View {
   @Environment(\.workspaceCovered) private var covered
   let session: ThreadSession
   @State private var text = ""
-  @State private var history = PromptHistory()
   @State private var focused = false
   @State private var editorHeight: CGFloat = 18
   /// `model.draftRestores` as of the last time `text` was loaded from the model. Behind it, the
@@ -128,7 +127,7 @@ struct ComposerView: View {
       model.composerPeers.leave(session.thread.id, editor)
     }
     .onChange(of: focused) { _, isFocused in
-      if isFocused { model.warmPromptRecall(for: session.thread) }
+      if isFocused { model.warmPromptRecall(in: session.thread.projectID) }
       // Only a chat that isn't in front yet: selecting the front one brings it out from behind the
       // editor, which a focus landing just after the user maximized it must not.
       if isFocused, model.selection != session.thread.id, model.workspace.threadIDs.contains(session.thread.id) {
@@ -146,8 +145,6 @@ struct ComposerView: View {
       if request?.thread == session.thread.id, !covered { focused = true }
     }
     .onChange(of: model.draftRestores[session.thread.id]) { _, _ in
-      // A send, return or insertion supersedes any recalled prompt being shown.
-      history.reset()
       reloadDraft()
     }
   }
@@ -214,11 +211,12 @@ struct ComposerView: View {
       let rewritten = model.drafts[id] ?? ""
       value = ReturnedPrompt.rebase(edit: value, of: text, onto: rewritten) ?? rewritten
     }
+    let shown = text
     if text != value {
       session.cancelComposerFileCheck()
       text = value
     }
-    let draft = history.draft(showing: value)
+    let draft = model.promptRecall.edited(id, from: shown, to: value)
     let saved = draft.isEmpty ? nil : draft
     guard model.drafts[id] != saved else { return }
     model.drafts[id] = saved
@@ -342,9 +340,8 @@ struct ComposerView: View {
 
   private func controls(_ d: Density, unifiedGroups: [UnifiedModelCatalog.Group]) -> some View {
     HStack(spacing: 6) {
-      if unified {
-        UnifiedAttachButton { model.attach($0, to: session.thread.id) }
-      } else if !session.models.isEmpty {
+      AttachButton { model.attach($0, to: session.thread.id) }
+      if !unified, !session.models.isEmpty {
         options.pill("Model", "cpu", session.models, session.currentModel) {
           session.setModel($0)
         }
@@ -464,9 +461,7 @@ struct ComposerView: View {
         return true
       }
       if let p = session.permission, !canSend {
-        if let o = p.options.first(where: { $0.kind.hasPrefix("allow") }) {
-          session.respond(promptID: p.id, optionID: o.id)
-        }
+        if let o = p.options.first(where: { $0.kind.hasPrefix("allow") }) { answer(p, o) }
         return true
       }
       submit()
@@ -478,7 +473,7 @@ struct ComposerView: View {
       if !canSend, let p = session.permission,
         let o = p.options.first(where: { $0.kind.hasPrefix("reject") })
       {
-        session.respond(promptID: p.id, optionID: o.id)
+        answer(p, o)
         return true
       }
       return false
@@ -502,7 +497,11 @@ struct ComposerView: View {
 
   /// ⌘↑ / ⌘↓. What was typed is stashed and comes back after the newest prompt.
   private func stepHistory(older: Bool) {
-    let next = history.step(older: older, current: text) { model.recallablePrompts(for: session) }
+    // A draft rewritten meanwhile is shown first: what is set aside must be the one that is saved.
+    guard restoresSeen == currentRevision else { return reloadDraft() }
+    let next = model.promptRecall.step(session.thread.id, older: older, shown: text) {
+      model.recallablePrompts(for: session)
+    }
     if let next { setText(next) }
   }
 
@@ -519,8 +518,20 @@ struct ComposerView: View {
     guard !canSend, let p = session.permission,
       let o = p.options.first(where: { $0.kind == "allow_always" })
     else { return false }
-    session.respond(promptID: p.id, optionID: o.id)
+    answer(p, o)
     return true
+  }
+
+  /// Only for a card the user can see. One scrolled out of view is brought back instead, and the
+  /// next press answers it.
+  private func answer(_ prompt: PermissionPrompt, _ option: PermissionOption) {
+    let transcript = TranscriptCommands.shared.controller(for: session.thread.id, in: editor.textView?.window)
+    guard !covered, let scrolling = transcript?.scrolling else { return }
+    switch scrolling.approvalGate(prompt.id) {
+    case .answer: session.respond(promptID: prompt.id, optionID: option.id)
+    case .reveal: scrolling.jumpToLatest()
+    case .wait: break
+    }
   }
 
   private func submit() {
@@ -532,7 +543,7 @@ struct ComposerView: View {
       if restoresSeen != current { reloadDraft() }
       return
     }
-    model.submitComposerDraft(model.addingEditorContext(to: text, for: session.thread), in: session)
+    model.submitComposerDraft(model.addingEditorContext(to: text, for: session.thread), in: session, showing: text)
   }
 }
 

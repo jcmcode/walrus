@@ -146,7 +146,44 @@ enum ComposerSnapshots: SnapshotArea {
         r.shot("composer-\(agent)-\(Int(w))", CGSize(width: w, height: 110)) { composer(s) }
       }
     }
+    let slash = session("claude")
+    slash.commands = (1...20).map { SessionChoice(id: "c\($0)", name: "command-\($0)", detail: "Does thing \($0)") }
+    r.model.drafts[slash.thread.id] = "/"
+    r.shot("composer-slash", CGSize(width: 700, height: 380)) { composer(slash) }
+    r.model.drafts[slash.thread.id] = nil
+    ApprovalKeyChecks.run(r)
+    checkNewFiles()
     ComposerKeyChecks.run(r, session: session("claude"))
     FileDropChecks.run(r)
+  }
+
+  /// A file an agent makes after the first `@` is offered by a later one.
+  private static func checkNewFiles() {
+    let dir = Snapshots.tempDirectory("new-files")
+    let model = Snapshots.scratchModel(in: Snapshots.tempDirectory("new-files-state"))
+    let project = Project(name: "Files", path: dir.path)
+    let thread = ThreadInfo(projectID: project.id, agent: "check", title: "files", cwd: dir.path)
+    model.stage([project], [thread])
+    func write(_ name: String) { try? Data().write(to: dir.appendingPathComponent(name)) }
+    write("First.swift")
+    let s = model.session(for: thread, cachedItems: [])
+    let (window, host) = Snapshots.mount(ComposerView(session: s), model, size: CGSize(width: 600, height: 300))
+    defer { window.discard() }
+    Snapshots.spin(0.2)
+    guard let editor = host.firstDescendant(of: ComposerNSTextView.self) else {
+      return Snapshots.check(false, "composer: an editor for the new files check")
+    }
+    func complete(_ text: String) -> String {
+      editor.selectAll(nil)
+      editor.insertText(text, replacementRange: editor.selectedRange())
+      Snapshots.spin(0.8)
+      if let tab = Snapshots.keyDown(code: 48, in: window) { editor.keyDown(with: tab) }
+      Snapshots.spin(0.3)
+      return editor.string
+    }
+    Snapshots.check(complete("@Fir") == "@First.swift ", "composer: @ finds a file")
+    write("Second.swift")
+    Snapshots.spin(5)  // a list just made is reused
+    Snapshots.check(complete("@Sec") == "@Second.swift ", "composer: @ finds a file made since")
   }
 }

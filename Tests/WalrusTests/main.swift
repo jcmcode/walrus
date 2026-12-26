@@ -281,6 +281,8 @@ runSuites([
   ("composer.drafts", draftStoreTests),
   ("composer.new-chats", newChatDraftTests),
   ("composer.history", promptHistoryTests),
+  ("composer.slash", slashCommandTests),
+  ("composer.approval", approvalGateTests),
   ("composer.insertion", composerInsertionTests),
   ("composer.modes", modeCycleTests),
   ("acp.optionMetadata", acpOptionMetadataTests),
