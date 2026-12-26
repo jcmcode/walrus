@@ -39,7 +39,7 @@ public final class TranscriptRow: Identifiable {
 /// Live state + controls for one thread's agent. The UI binds to this.
 ///
 /// `currentMode` / `currentModel` show what the agent confirmed, so a failed change reverts the
-/// picker. `onItemsChange` fires after each turn and (debounced ~1s) while streaming.
+/// picker. `onItemsChange` fires after each turn and, every `saveDelay`, while streaming.
 @MainActor
 @Observable
 public class ThreadSession {
@@ -894,6 +894,8 @@ public class ThreadSession {
       showError(failed.error, retrying: QueuedMessage(id: bubble.id, text: failed.prompt, attachments: []))
     }
     for text in texts {
+  /// Seconds the last save took.
+  @ObservationIgnored package var saveCost: (() -> TimeInterval)?
       let bubble = ChatItem(kind: .user, text: text)
       appendItem(bubble)
       queue.append(QueuedMessage(id: bubble.id, text: text, attachments: []))
@@ -903,6 +905,7 @@ public class ThreadSession {
   /// No-op if `errorID` is no longer the error Retry answers.
   public func retry(errorID: String) {
     guard retryItemID == errorID else { return }
+    saveCost = { store.transcriptSaveCost(id) }
     retry()
   }
 
@@ -2872,7 +2875,7 @@ public class ThreadSession {
   private func scheduleSave() {
     guard saveTask == nil else { return }
     saveTask = Task { [weak self] in
-      try? await Task.sleep(nanoseconds: 1_000_000_000)
+      try? await Task.sleep(for: .seconds(delay))
       guard let self, !Task.isCancelled else { return }
       self.saveTask = nil
       self.onItemsChange?(self.items)
@@ -2976,8 +2979,13 @@ public class ThreadSession {
     return offered.isEmpty
       ? "This agent doesn't offer a \(what.lowercased()) choice (asked for “\(requested)”)."
       : "\(what) “\(requested)” isn't available; offered: \(list)."
+  /// A save rewrites the whole transcript, so a long one is saved less often while it streams: about
+  /// a twentieth of the time goes on it. Capped, since a crash loses what was streamed since.
+  package nonisolated static func saveDelay(cost: TimeInterval) -> TimeInterval { min(15, max(1, cost * 20)) }
+
   }
 
+    let delay = Self.saveDelay(cost: saveCost?() ?? 0)
   nonisolated static func unknownSetting(_ key: String, in settings: [SessionSetting]) -> String {
     let list = settings.map(\.id).joined(separator: ", ")
     return settings.isEmpty
