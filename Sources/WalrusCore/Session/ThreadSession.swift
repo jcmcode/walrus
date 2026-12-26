@@ -1461,7 +1461,13 @@ public class ThreadSession {
       marker.id = items[earlier].id
       replaceRow(marker, at: earlier)
     } else {
-      if let earlier { editRow(at: earlier) { $0.agentSwitch?.superseded = true } }
+      if let earlier {
+        editRow(at: earlier) {
+          $0.agentSwitch?.superseded = true
+          // A lost session's row: the record goes with this switch instead.
+          $0.text = $0.text.replacingOccurrences(of: " " + AgentHandoff.restartPending, with: "")
+        }
+      }
       appendItem(marker)
     }
     flushItems()
@@ -1507,14 +1513,36 @@ public class ThreadSession {
     return true
   }
 
-  /// What the next prompt hands the new agent: the rows before the switch marker (or, if an older
-  /// build dropped the marker, everything before `prompt`).
-  private func handoffSource(before prompt: String) -> (marker: String, items: [ChatItem], from: String)? {
+  /// What the next prompt hands the new agent: the rows before the marker (or, if an older build
+  /// dropped the marker, everything before `prompt`). `from` is nil when the marker is
+  /// `noteLostSession`'s: the same agent, in a new session.
+  private func handoffSource(before prompt: String) -> (marker: String, items: [ChatItem], from: String?)? {
     guard let marker = thread.pendingAgentHandoff else { return nil }
     let all = reducer.items
-    let end = all.firstIndex { $0.id == marker } ?? all.firstIndex { $0.id == prompt } ?? all.count
-    let from = all.indices.contains(end) ? all[end].agentSwitch?.fromName : nil
-    return (marker, Array(all[..<end]), from ?? "another agent")
+    guard let i = all.firstIndex(where: { $0.id == marker }) else {
+      return (marker, Array(all[..<(all.firstIndex { $0.id == prompt } ?? all.count)]), "another agent")
+    }
+    return (marker, Array(all[..<i]), all[i].agentSwitch?.fromName)
+  }
+
+  /// A new session that doesn't know this chat gets a text record of it with the next prompt, as
+  /// after an agent switch. Returns the row marking it, for `pendingAgentHandoff`.
+  private func noteLostSession(_ failure: String?) -> String? {
+    // One is waiting already, and nothing has been said since.
+    guard thread.pendingAgentHandoff == nil else { return nil }
+    let known = items.contains {
+      $0.kind == .assistant || ($0.kind == .user && $0.unsent != true && $0.awaitingSend != true)
+    }
+    guard known, !thread.isHidden else {
+      if let failure { appendInfo(failure + " Started a new one.") }
+      return nil
+    }
+    // Without an id, a crash came before the index was saved.
+    let reason = failure ?? (thread.acpSessionID == nil
+      ? "The previous \(spec.name) session wasn't saved." : "\(spec.name) can't reopen its previous session.")
+    let marker = ChatItem(kind: .info, text: reason + " Started a new one. " + AgentHandoff.restartPending)
+    appendItem(marker)
+    return marker.id
   }
 
   /// Clear the handoff and say on the marker what it carried.
@@ -1523,7 +1551,9 @@ public class ThreadSession {
     flushStream()
     guard let i = reducer.items.lastIndex(where: { $0.id == marker }), reducer.items[i].agentSwitch != nil else { return }
     editRow(at: i) {
-      if let context {
+      if $0.agentSwitch == nil {
+        $0.text = $0.text.replacingOccurrences(of: AgentHandoff.restartPending, with: AgentHandoff.restartDelivered(context))
+      } else if let context {
         $0.agentSwitch?.sentRows = context.keptRows
         $0.agentSwitch?.totalRows = context.totalRows
       } else {
@@ -1766,17 +1796,27 @@ public class ThreadSession {
           guard !stale(), agent === a, a.isRunning, !(error is SessionInUse) else { throw error }
           replay = nil
           sessionID = nil
-          appendInfo("Couldn't restore the previous \(spec.name) session (\(errorText(error))). Started a new one.")
+          loadFailure = "Couldn't restore the previous \(spec.name) session (\(errorText(error)))."
           setup = try await a.newSession()
           isNew = true
         }
+      var loadFailure: String?
       } else {
         setup = try await a.newSession()
         isNew = true
       }
       guard !stale() else { return a.stop() }
       sessionID = setup.sessionID
-      setThread(\.acpSessionID, setup.sessionID)
+      // Saved together: the new session's id alone would hide that it knows nothing.
+      if isNew, let marker = noteLostSession(loadFailure) {
+        flushItems()
+        updateThread {
+          $0.acpSessionID = setup.sessionID
+          $0.pendingAgentHandoff = marker
+        }
+      } else {
+        setThread(\.acpSessionID, setup.sessionID)
+      }
       options = SessionOptions(modes: setup.modes, models: setup.models, configOptions: setup.configOptions)
       newSessionModel = nil
       newSessionSettings = [:]
@@ -2178,8 +2218,8 @@ public class ThreadSession {
     reducer.breakMerge()
     setStatus(.working)
     let gen = generation
-    // A Retry's prompt already reached this agent once, and the handoff with it.
-    let handoff = msg.isRetry && msg.sent ? nil : handoffSource(before: msg.id)
+    // For a Retry too: its prompt may have reached only a session that is gone.
+    let handoff = handoffSource(before: msg.id)
     var thread = self.thread
     if case .remote(_, let path) = a.route { thread.cwd = path }  // the folder the handoff names
     let toName = spec.name

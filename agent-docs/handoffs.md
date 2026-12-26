@@ -52,6 +52,15 @@ effort start at the new agent's defaults.
   `SessionHostFeature.agentSwitch`; with an older host the control is disabled. The host
   resolves the spec itself, and `AppModel.threadChanged` gives a mirror the new spec.
 
+## When a session can't be reopened
+
+A new session in a chat that already has turns knows none of them: `session/load` failed, or the
+agent can't load sessions. `ThreadSession.noteLostSession` then adds a plain info row saying so and
+points `pendingAgentHandoff` at it, so the next prompt (a Retry too) carries the same record, with a
+preamble for the same agent. The row's text is rewritten once the record went out. The new session
+id and the pending id are saved in one update. An agent that can't load sessions gets this after
+every reconnect. A handoff already pending is left alone, and hidden helpers get no record.
+
 `swift run walrus-tests agent-switch` covers fitting, stripping, replay alignment, a direct
 session switching between two fake agents and the hosted path. `WALRUS_SNAPSHOT_ONLY=Handoff`
 renders the sheet and the transcript rows.
