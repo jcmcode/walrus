@@ -148,7 +148,7 @@ Right-click a project to pick its color or its default agent, rename it, move it
 or edit its **New Worktree Setup…**. **Remove Project…** keeps the checkouts and removes
 Walrus skill copies, saving edits and script output separately.
 
-Expand **MCP Servers** at the foot of the Project sidebar and choose **Add Server…**.
+Click the server icon under a project’s chats and choose **Add Server…**.
 Enter a command or Streamable HTTP URL, or use **Paste JSON** to review an `mcpServers` list.
 **Test** runs the command or contacts the URL immediately, so use only servers you trust.
 Keep secrets in environment variables or headers. Click a server to edit or remove it.
@@ -158,7 +158,8 @@ the same server name. Walrus relays URLs for agents that only accept commands. T
 supports Claude, Codex and Antigravity. For other agents, use Chat. If an entry is damaged,
 **Show File** reveals the list in Finder. Fix the entry and click **Reload**.
 
-Drop a skill folder, ZIP, `.skill` or Markdown file on **Skills** or choose **Add Skill…**. Review its
+Drop a skill folder, ZIP, `.skill` or Markdown file on the book icon under a project’s chats, or click
+it and choose **Add Skill…**. Review its
 files before adding it. Agents can run scripts. The skill starts in this project only.
 Right-click it to choose projects, including **All Projects** for future projects, or show
 the original in Finder. Folders added directly to the library start off everywhere.
@@ -193,7 +194,7 @@ Press ⌃⌘S to collapse the sidebar to a strip of agent logos. A line separate
 tinted band ties each group’s threads together. Hover over a logo for the full thread name,
 project, group, and worktree details. Click it to open that thread in its project.
 
-Expand **Worktrees** beside **Archived** in the Project sidebar to see each checkout’s
+Click the branch icon under a project’s chats to see each checkout’s
 approximate disk use and merge state. Click a row to open its newest chat. For conflicts,
 **Ask Agent to Resolve…** drafts a request you can edit before sending. **Remove All Merged…**
 lists clean, idle worktrees in the project’s worktree folder for review. It skips checkouts

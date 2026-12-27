@@ -11,6 +11,9 @@ extension AppModel {
 struct SkillSection: View {
   @Environment(AppModel.self) private var model
   let project: Project
+  /// Snapshots can't capture a popover, so they draw its contents in place.
+  var panelOnly = false
+  @State private var open = false
   @State private var choosing: SkillRow?
   @State private var removing: SkillRow?
   @State private var review: Review?
@@ -23,9 +26,8 @@ struct SkillSection: View {
     let item: SkillImport
   }
 
-  var body: some View {
-    let settings = model.projectSkills
-    let rows = (settings.rows[project.id] ?? []).map { row -> SkillRow in
+  private var rows: [SkillRow] {
+    (model.projectSkills.rows[project.id] ?? []).map { row -> SkillRow in
       // After removal the only thing left may be a script’s output.
       guard row.source == nil, row.hash == nil, row.scope == nil,
         let first = row.issues.first, row.issues.allSatisfy(\.output) else { return row }
@@ -33,15 +35,24 @@ struct SkillSection: View {
       saved.issues = row.issues
       return saved
     }
-    let warning = settings.error != nil || settings.warnings[project.id] != nil
-      || rows.contains { $0.issues.contains { !$0.output || $0.edit != nil } }
-      || (model.needsSkillHostUpdate && rows.contains { $0.source == nil })
-    ProjectDisclosure(title: "Skills", symbol: "book.closed", count: rows.count, warning: warning, open: settings.previewOpen) {
+  }
+
+  /// Closes the popover before showing a dialog, which belongs to the button under it.
+  private func present(_ action: @escaping @MainActor () -> Void) {
+    open = false
+    Task { @MainActor in action() }
+  }
+
+  private var panel: some View {
+    let settings = model.projectSkills
+    let rows = rows
+    return ProjectToolPanel(title: "Skills") {
+    } content: {
       ForEach(rows) { row in
         skill(row)
           .contextMenu {
             if row.source == nil {
-              Button("Choose Projects…") { choosing = row }
+              Button("Choose Projects…") { present { choosing = row } }
             }
             Button("Show Files") { show(row.url) }
             if row.source == nil {
@@ -49,7 +60,7 @@ struct SkillSection: View {
               if let store = settings.store {
                 Button("Show Previous Versions") { show(store.directory.appendingPathComponent("previous-skills")) }
               }
-              Button("Remove…", role: .destructive) { removing = row }
+              Button("Remove…", role: .destructive) { present { removing = row } }
             }
           }
         ForEach(row.issues) { issue in
@@ -72,34 +83,54 @@ struct SkillSection: View {
                 Button("Discard", role: .destructive) { resolve(issue, row: row, keep: false) }
               }
             }
-          }.buttonStyle(.link).padding(.leading, 20).padding(.bottom, 5)
+          }.buttonStyle(.link).padding(.leading, 7).padding(.bottom, 5)
         }
       }
       if let message = settings.error ?? settings.warnings[project.id] {
-        Text(message).foregroundStyle(Theme.red).padding(.leading, 20)
+        Text(message).foregroundStyle(Theme.red).padding(.leading, 7)
       }
       if model.needsSkillHostUpdate && rows.contains(where: { $0.source == nil }) {
         Text("Chats can’t check for skill updates at startup until the session host updates. Let running chats finish.")
-          .foregroundStyle(Theme.amber).padding(.leading, 20)
+          .foregroundStyle(Theme.amber).padding(.leading, 7)
       }
-      Button(action: pick) {
+      Button { present(pick) } label: {
         HStack(spacing: 5) {
           Image(systemName: "plus").font(.system(size: 10))
           Text("Add Skill…")
         }.padding(.vertical, 4)
-      }.buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.leading, 20)
+      }.buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.leading, 7)
       if rows.contains(where: { $0.source == nil }) {
         Text("Open chats pick up changes in their next session.")
-          .foregroundStyle(Theme.textMuted).padding(.leading, 20)
+          .foregroundStyle(Theme.textMuted).padding(.leading, 7)
       }
     }
-    .font(Theme.ui(11)).fixedSize(horizontal: false, vertical: true)
     .background(targeted ? Theme.textMuted.opacity(0.12) : .clear)
-    .dropDestination(for: URL.self) { urls, _ in
-      guard urls.count == 1, let url = urls.first, url.isFileURL else { return false }
-      load(url)
-      return true
-    } isTargeted: { targeted = $0 }
+    .dropDestination(for: URL.self) { urls, _ in drop(urls) } isTargeted: { targeted = $0 }
+  }
+
+  private func drop(_ urls: [URL]) -> Bool {
+    guard urls.count == 1, let url = urls.first, url.isFileURL else { return false }
+    open = false
+    load(url)
+    return true
+  }
+
+  var body: some View {
+    let settings = model.projectSkills
+    let rows = rows
+    let warning = settings.error != nil || settings.warnings[project.id] != nil
+      || rows.contains { $0.issues.contains { !$0.output || $0.edit != nil } }
+      || (model.needsSkillHostUpdate && rows.contains { $0.source == nil })
+    Group {
+      if panelOnly {
+        panel
+      } else {
+        ProjectToolButton(title: "Skills", symbol: "book.closed", count: rows.count, warning: warning, open: $open)
+          .dropDestination(for: URL.self) { urls, _ in drop(urls) } isTargeted: { targeted = $0 }
+          .background(targeted ? Theme.selected : .clear, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+          .popover(isPresented: $open, arrowEdge: .trailing) { panel.environment(model) }
+      }
+    }
     .alert("Couldn’t add the skill", isPresented: Binding(
       get: { problem != nil }, set: { if !$0 { problem = nil } })
     ) { Button("OK") {} } message: { Text(problem ?? "") }
@@ -135,7 +166,7 @@ struct SkillSection: View {
     return VStack(alignment: .leading, spacing: 1) {
       HStack(spacing: 4) {
         Button {
-          if row.source == nil { choosing = row } else { show(row.url) }
+          if row.source == nil { present { choosing = row } } else { show(row.url) }
         } label: {
           HStack(spacing: 4) {
             Text(row.name).lineLimit(1).truncationMode(.middle)
@@ -162,7 +193,7 @@ struct SkillSection: View {
       if let source = row.source {
         Text(source).foregroundStyle(Theme.textMuted).font(Theme.ui(10)).lineLimit(1)
       }
-    }.foregroundStyle(Theme.textDim).padding(.leading, 20).padding(.trailing, 6)
+    }.foregroundStyle(Theme.textDim).padding(.leading, 7).padding(.trailing, 6)
       .help(row.source == nil ? row.summary : row.url.path)
   }
 

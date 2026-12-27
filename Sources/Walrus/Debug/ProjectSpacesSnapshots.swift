@@ -119,7 +119,7 @@ enum ProjectSpacesSnapshots: SnapshotArea {
     pr.shot("spaces-sidebar-filter-archived", CGSize(width: 270, height: 560)) {
       SidebarView(allProjectsOverride: false, initialFilter: "sidebar")
     }
-    // Each project keeps its own archive at the foot of its list, opened here on two of them.
+    // Each project keeps its own row of tools at the foot of its list.
     var oldSDK = ThreadInfo(projectID: sdk.id, agent: "claude", title: "Retry flaky stream test", cwd: sdk.path)
     oldSDK.archived = true
     oldSDK.model = "sonnet"
@@ -127,7 +127,10 @@ enum ProjectSpacesSnapshots: SnapshotArea {
     oldSDK.updated = Date().addingTimeInterval(-3 * 86_400)
     m.threads.append(oldSDK)
     pr.shot("spaces-sidebar-project-archives", CGSize(width: 290, height: 720)) {
-      SidebarView(allProjectsOverride: true, openArchives: [walrus.id, sdk.id])
+      SidebarView(allProjectsOverride: true)
+    }
+    pr.shot("spaces-archived-panel", CGSize(width: 300, height: 120)) {
+      ArchivedTool(project: sdk, threads: [oldSDK], select: { _ in }, delete: { _ in }, deleteAll: {}, panelOnly: true)
     }
     // Every trailing glyph at once at the narrowest width: the row keeps one line of time and its height.
     let crowded = ThreadInfo(

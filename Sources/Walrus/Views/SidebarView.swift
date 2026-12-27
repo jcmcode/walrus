@@ -20,7 +20,6 @@ struct SidebarView: View {
   /// Pre-fetched before opening (an open dialog won't redraw its message); nil if the check failed.
   @State private var unmergedWork: [UnmergedSubagentWork]? = []
   @State private var deleteCheck: Task<Void, Never>?
-  @State private var openArchives: Set<UUID> = []
   @State private var hover = SidebarHighlight()
   @State private var press = SidebarHighlight()
   @State private var drag = DragPreview<SidebarPlacement>()
@@ -30,12 +29,11 @@ struct SidebarView: View {
   @AppStorage("sidebarAllProjects") private var allProjectsStored = false
   /// Snapshots force a mode without touching user defaults.
   var allProjectsOverride: Bool?
-  var worktreePreview: (rows: [WorktreeSummary], open: Bool)?
+  var worktreePreview: [WorktreeSummary]?
 
-  init(allProjectsOverride: Bool? = nil, initialFilter: String = "", openArchives: Set<UUID> = []) {
+  init(allProjectsOverride: Bool? = nil, initialFilter: String = "") {
     self.allProjectsOverride = allProjectsOverride
     _filter = State(initialValue: initialFilter)  // snapshots only
-    _openArchives = State(initialValue: openArchives)  // snapshots only
   }
   private var threadList: Bool { model.showsThreadList }
   private var allProjects: Bool {
@@ -281,13 +279,30 @@ struct SidebarView: View {
     return filtering ? ArchivedThreads.matching(own, filter: filter, projects: [project]) : own
   }
 
+  /// The row of icons under a project's chats. A filter lists archived matches in place instead.
   @ViewBuilder private func projectArchive(_ project: Project, archived: [ThreadInfo]) -> some View {
-    if !filtering, !project.isRemote { WorktreeSection(project: project, preview: worktreePreview).id(project.id) }
-    if !archived.isEmpty {
-      archivedSection(archived, in: project).padding(.top, 10)
+    if filtering {
+      if !archived.isEmpty { archivedMatches(archived).padding(.top, 10) }
+    } else {
+      // No spacing, so an empty Worktrees slot leaves no gap; the buttons pad themselves.
+      HStack(spacing: 0) {
+        if !project.isRemote { WorktreeSection(project: project, preview: worktreePreview) }
+        if !archived.isEmpty {
+          ArchivedTool(
+            project: project, threads: archived,
+            select: { model.selection = $0.id },
+            delete: { requestDelete(.thread($0)) },
+            deleteAll: { requestDelete(.archived(archived.map(\.id))) })
+        }
+        if !project.isRemote {
+          MCPServerSection(project: project)
+          SkillSection(project: project)
+        }
+        Spacer(minLength: 0)
+      }
+      .padding(.top, 8)
+      .id(project.id)
     }
-    if !filtering, !project.isRemote { MCPServerSection(project: project).id("mcp-\(project.id)") }
-    if !filtering, !project.isRemote { SkillSection(project: project).id("skills-\(project.id)") }
   }
 
   @ViewBuilder private var groupedProjects: some View {
@@ -526,67 +541,30 @@ struct SidebarView: View {
     .padding(.top, 48)
   }
 
-  private func archivedSection(_ archived: [ThreadInfo], in project: Project) -> some View {
-    let open = filtering || openArchives.contains(project.id)
-    return VStack(alignment: .leading, spacing: 2) {
-      Button {
-        withAnimation(Theme.snappy) { openArchives.formSymmetricDifference([project.id]) }
-      } label: {
-        HStack(spacing: 5) {
-          Image(systemName: "chevron.right")
-            .font(.system(size: 8, weight: .bold))
-            .foregroundStyle(Theme.textFaint)
-            .rotationEffect(.degrees(open ? 90 : 0))
-            .frame(width: 10)
-          Image(systemName: "archivebox")
-            .font(.system(size: 10))
-            .foregroundStyle(Theme.textMuted)
-          Text("Archived")
-            .font(Theme.ui(11, .medium))
-            .foregroundStyle(Theme.textMuted)
-          Text("\(archived.count)")
-            .font(Theme.mono(10))
-            .foregroundStyle(Theme.textFaint)
-          Spacer()
-        }
-        .padding(.horizontal, 6).padding(.vertical, 4)
-        .contentShape(Rectangle())
+  private func archivedMatches(_ archived: [ThreadInfo]) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+      HStack(spacing: 5) {
+        Image(systemName: "archivebox").font(.system(size: 10))
+        Text("Archived").font(Theme.ui(11, .medium))
+        Text("\(archived.count)").font(Theme.mono(10)).foregroundStyle(Theme.textFaint)
       }
-      .buttonStyle(.plain)
-      .disabled(filtering)
-      .help(open ? "Hide archived threads in \(project.name)" : "Show archived threads in \(project.name)")
-      // Hide "Delete All" while filtering since the list is a subset.
-      .overlay(alignment: .trailing) {
-        if open && !filtering {
-          ChromeIconButton(symbol: "trash", help: "Delete All Archived in \(project.name)…", size: 20, iconSize: 10) {
-            requestDelete(.archived(archived.map(\.id)))
-          }
-          .accessibilityLabel("Delete All Archived")
-        }
-      }
-      .contextMenu {
-        if !filtering {
-          Button("Delete All Archived…", role: .destructive) { requestDelete(.archived(archived.map(\.id))) }
-        }
-      }
-
-      if open {
-        ForEach(archived) { thread in
-          ArchivedThreadRow(
-            thread: thread,
-            hover: hover,
-            press: press,
-            selectionNS: selectionNS,
-            onHoverChanged: rowHover(thread),
-            select: { model.selection = thread.id },
-            restore: { model.unarchiveThread(thread) },
-            delete: { requestDelete(.thread(thread)) }
-          )
-          .contextMenu {
-            Button("Restore Thread") { model.unarchiveThread(thread) }
-            WorktreeMenuItems(thread: thread)
-            Button("Delete Thread…", role: .destructive) { requestDelete(.thread(thread)) }
-          }
+      .foregroundStyle(Theme.textMuted)
+      .padding(.horizontal, 6).padding(.vertical, 4)
+      ForEach(archived) { thread in
+        ArchivedThreadRow(
+          thread: thread,
+          hover: hover,
+          press: press,
+          selectionNS: selectionNS,
+          onHoverChanged: rowHover(thread),
+          select: { model.selection = thread.id },
+          restore: { model.unarchiveThread(thread) },
+          delete: { requestDelete(.thread(thread)) }
+        )
+        .contextMenu {
+          Button("Restore Thread") { model.unarchiveThread(thread) }
+          WorktreeMenuItems(thread: thread)
+          Button("Delete Thread…", role: .destructive) { requestDelete(.thread(thread)) }
         }
       }
     }
@@ -1025,6 +1003,66 @@ struct SidebarRowBackground: View {
         .padding(.leading, 1)
         .themeGlow(Theme.accent, radius: 4)
     }
+  }
+}
+
+/// The archive icon and its popover. Snapshots draw the panel in place.
+struct ArchivedTool: View {
+  @Environment(AppModel.self) private var model
+  let project: Project
+  let threads: [ThreadInfo]
+  let select: (ThreadInfo) -> Void
+  let delete: (ThreadInfo) -> Void
+  let deleteAll: () -> Void
+  var panelOnly = false
+  @State private var open = false
+  // A popover is its own window, so it tracks its own hover and press.
+  @State private var hover = SidebarHighlight()
+  @State private var press = SidebarHighlight()
+  @Namespace private var selectionNS
+
+  var body: some View {
+    if panelOnly {
+      panel
+    } else {
+      ProjectToolButton(title: "Archived", symbol: "archivebox", count: threads.count, open: $open)
+        .popover(isPresented: $open, arrowEdge: .trailing) { panel.environment(model) }
+        // "Remove Worktree…" in a row's menu asks from a dialog outside the popover.
+        .onChange(of: model.worktreeRemovalRequest) { _, request in if request != nil { open = false } }
+        .contextMenu { Button("Delete All Archived…", role: .destructive, action: deleteAll) }
+    }
+  }
+
+  private var panel: some View {
+    ProjectToolPanel(title: "Archived") {
+      ChromeIconButton(symbol: "trash", help: "Delete All Archived in \(project.name)…", size: 20, iconSize: 10) {
+        open = false
+        deleteAll()
+      }
+      .accessibilityLabel("Delete All Archived")
+    } content: {
+      ForEach(threads) { thread in
+        ArchivedThreadRow(
+          thread: thread,
+          hover: hover,
+          press: press,
+          selectionNS: selectionNS,
+          onHoverChanged: { inside in
+            hover.enter(thread.id, inside: inside)
+            if inside { model.preloadSession(for: thread) } else { model.cancelSessionPreload(for: thread.id) }
+          },
+          select: { open = false; select(thread) },
+          restore: { model.unarchiveThread(thread) },
+          delete: { open = false; delete(thread) }
+        )
+        .contextMenu {
+          Button("Restore Thread") { model.unarchiveThread(thread) }
+          WorktreeMenuItems(thread: thread)
+          Button("Delete Thread…", role: .destructive) { open = false; delete(thread) }
+        }
+      }
+    }
+    .background(SidebarPointerObserver(onPressStart: { press.set(hover.id) }, onPressEnd: { press.set(nil) }))
   }
 }
 

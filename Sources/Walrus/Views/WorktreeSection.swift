@@ -46,13 +46,17 @@ struct WorktreeSection: View {
   @State private var turns = 0
   @State private var measurements: [String: WorktreeMeasurement] = [:]
   @State private var checking = false
+  @State private var resolutionMessage: String?
+  private let panelOnly: Bool
 
-  init(project: Project, preview: (rows: [WorktreeSummary], open: Bool)? = nil) {
+  /// `panelOnly` is for snapshots, which can't capture a popover.
+  init(project: Project, preview: [WorktreeSummary]? = nil, panelOnly: Bool = false) {
     self.project = project
+    self.panelOnly = panelOnly
     if let preview {
-      _rows = State(initialValue: preview.rows)
-      _count = State(initialValue: preview.rows.count)
-      _open = State(initialValue: preview.open)
+      _rows = State(initialValue: preview)
+      _count = State(initialValue: preview.count)
+      _open = State(initialValue: panelOnly)
     }
   }
 
@@ -76,49 +80,37 @@ struct WorktreeSection: View {
     return Set(rows.flatMap(\.users).filter { model.existingSession($0)?.isBusy == true })
   }
 
-  var body: some View {
-    let pending = model.worktreeChanges.pending.filter { notice in
+  private var pending: [Git.RemovalNotice] {
+    model.worktreeChanges.pending.filter { notice in
       guard let owner = notice.project else { return true }
       let key = model.resolvedForWording(owner)
       return key == model.resolvedForWording(project.path) || !model.projects.contains { model.resolvedForWording($0.path) == key }
     }
+  }
+
+  var body: some View {
+    let pending = pending
     let working = busy
     let key = refresh
-    VStack(alignment: .leading, spacing: 2) {
-      if count > 0 || !pending.isEmpty {
-        header
-        ForEach(pending) { notice in
-          VStack(alignment: .leading, spacing: 3) {
-            Label("Removal paused · " + (notice.path as NSString).lastPathComponent, systemImage: "exclamationmark.triangle")
-              .foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
-            HStack(spacing: 10) {
-              Button("Try Again") { model.retryWorktreeRecovery() }.disabled(model.worktreeChanges.recovering)
-              if notice.diskMissing {
-                Button("Disk Gone?") { model.giveUpOnDisk(notice) }.disabled(model.worktreeChanges.recovering)
-              } else if notice.canDismiss {
-                // The checkout is gone, so there is no folder to show.
-                Button("Dismiss") { model.dismissWorktreeRecovery(notice) }.disabled(model.worktreeChanges.recovering)
-              } else if let item = notice.reveal {
-                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item)]) }
-              }
-            }.buttonStyle(.link)
-          }
-          .font(Theme.ui(10)).padding(.leading, 7).frame(height: 37).help(notice.message)
-          .accessibilityHint(notice.message)
-        }
-        if open {
-          if rows.isEmpty && count > 0 {
-            Text("Checking worktrees…").font(Theme.ui(10)).foregroundStyle(Theme.textMuted)
-              .padding(.leading, 7).frame(height: 37)
-          }
-          ForEach(rows.sorted { $0.precedes($1, working: working) }) { row in
-            WorktreeRow(project: project, row: row, busy: !working.isDisjoint(with: row.users),
-                        measurement: measurements[row.id])
-          }
+    let listed = count > 0 || !pending.isEmpty
+    // A stack rather than a Group: an empty Group never runs the task that counts the worktrees.
+    HStack(spacing: 0) {
+      if listed {
+        if panelOnly {
+          panel
+        } else {
+          ProjectToolButton(title: "Worktrees", symbol: "arrow.triangle.branch", count: count,
+                            warning: !pending.isEmpty, open: $open)
+            .popover(isPresented: $open, arrowEdge: .trailing) { panel.environment(model) }
         }
       }
     }
-    .padding(.top, count > 0 || !pending.isEmpty ? 10 : 0)
+    // The button can leave while its popover is up, which must not reopen it later.
+    .onChange(of: listed) { _, listed in if !listed && !panelOnly { open = false } }
+    // On the button, not the popover: the answer can arrive after the popover closes.
+    .alert("Ask Agent to Resolve", isPresented: Binding(
+      get: { resolutionMessage != nil }, set: { if !$0 { resolutionMessage = nil } }
+    )) { Button("OK") {} } message: { Text(resolutionMessage ?? "") }
     .onChange(of: working) { before, after in
       let ended = before.subtracting(after)
       if open && !ended.isEmpty {
@@ -155,19 +147,41 @@ struct WorktreeSection: View {
     }
   }
 
-  private var header: some View {
-    HStack(spacing: 2) {
-      ProjectDisclosureButton(
-        title: "Worktrees", symbol: "arrow.triangle.branch", count: count, detail: totalSize, open: $open)
-        .help("Worktrees in \(project.name). Approximate disk use includes build files. APFS clones may share space.")
-      if open {
-        ChromeIconButton(symbol: "trash", help: "Remove All Merged…", size: 20, iconSize: 10, action: clean)
-          .accessibilityLabel("Remove All Merged…").disabled(!canClean)
+  private var panel: some View {
+    let working = busy
+    return ProjectToolPanel(title: "Worktrees", detail: totalSize) {
+      ChromeIconButton(symbol: "trash", help: "Remove All Merged…", size: 20, iconSize: 10, action: clean)
+        .accessibilityLabel("Remove All Merged…").disabled(!canClean)
+    } content: {
+      ForEach(pending) { notice in
+        VStack(alignment: .leading, spacing: 3) {
+          Label("Removal paused · " + (notice.path as NSString).lastPathComponent, systemImage: "exclamationmark.triangle")
+            .foregroundStyle(.orange).lineLimit(1).truncationMode(.middle)
+          HStack(spacing: 10) {
+            Button("Try Again") { model.retryWorktreeRecovery() }.disabled(model.worktreeChanges.recovering)
+            if notice.diskMissing {
+              Button("Disk Gone?") { open = false; model.giveUpOnDisk(notice) }.disabled(model.worktreeChanges.recovering)
+            } else if notice.canDismiss {
+              // The checkout is gone, so there is no folder to show.
+              Button("Dismiss") { model.dismissWorktreeRecovery(notice) }.disabled(model.worktreeChanges.recovering)
+            } else if let item = notice.reveal {
+              Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item)]) }
+            }
+          }.buttonStyle(.link)
+        }
+        .font(Theme.ui(10)).padding(.leading, 7).frame(height: 37).help(notice.message)
+        .accessibilityHint(notice.message)
+      }
+      if rows.isEmpty && count > 0 {
+        Text("Checking worktrees…").font(Theme.ui(10)).foregroundStyle(Theme.textMuted)
+          .padding(.leading, 7).frame(height: 37)
+      }
+      ForEach(rows.sorted { $0.precedes($1, working: working) }) { row in
+        WorktreeRow(project: project, row: row, busy: !working.isDisjoint(with: row.users),
+                    measurement: measurements[row.id], close: { open = false }, resolutionMessage: $resolutionMessage)
       }
     }
-    .contextMenu {
-      if open { Button("Remove All Merged…", role: .destructive, action: clean).disabled(!canClean) }
-    }
+    .help("Worktrees in \(project.name). Approximate disk use includes build files. APFS clones may share space.")
   }
 
   private var totalSize: String? {
@@ -185,6 +199,7 @@ struct WorktreeSection: View {
       return copy
     }
     checking = true
+    open = false
     Task {
       await model.removeMergedWorktrees(candidates, project: project)
       checking = false
@@ -198,13 +213,17 @@ private struct WorktreeRow: View {
   let row: WorktreeSummary
   let busy: Bool
   let measurement: WorktreeMeasurement?
-  @State private var resolutionMessage: String?
+  let close: () -> Void
+  @Binding var resolutionMessage: String?
   @State private var hovered = false
 
   var body: some View {
     HStack(spacing: 3) {
       Button {
-        if let chat = row.chat { model.openWorktreeChat(chat) }
+        if let chat = row.chat {
+          close()
+          model.openWorktreeChat(chat)
+        }
       } label: {
         VStack(alignment: .leading, spacing: 2) {
           HStack(spacing: 4) {
@@ -234,13 +253,11 @@ private struct WorktreeRow: View {
     .padding(.horizontal, 7).frame(height: 37)
     .background(hovered ? Theme.raised : .clear, in: RoundedRectangle(cornerRadius: Theme.radius))
     .contentShape(Rectangle()).onHover { hovered = $0 }
-    .contextMenu { WorktreeRowMenu(project: project, row: row, remove: remove, resolutionMessage: $resolutionMessage) }
-    .alert("Ask Agent to Resolve", isPresented: Binding(
-      get: { resolutionMessage != nil }, set: { if !$0 { resolutionMessage = nil } }
-    )) { Button("OK") {} } message: { Text(resolutionMessage ?? "") }
+    .contextMenu { WorktreeRowMenu(project: project, row: row, remove: remove, close: close, resolutionMessage: $resolutionMessage) }
   }
 
   private func remove() {
+    close()
     if let owner = row.owner { model.worktreeRemovalRequest = owner }
     else { model.removeChatlessWorktree(row, project: project) }
   }
@@ -251,25 +268,28 @@ private struct WorktreeRowMenu: View {
   let project: Project
   let row: WorktreeSummary
   let remove: () -> Void
+  let close: () -> Void
   @Binding var resolutionMessage: String?
 
   var body: some View {
     let chat = row.chat.flatMap(model.threadInfo(for:))
-    if let chat { Button("Open Chat") { model.openWorktreeChat(chat.id) } }
+    if let chat { Button("Open Chat") { close(); model.openWorktreeChat(chat.id) } }
     if let chat, !row.conflicts.isEmpty {
       Button("Ask Agent to Resolve…") {
         guard !Snapshots.isIsolatedRun else { return }
         Task {
           let plan = await Task.detached { Git.mergePlan(worktree: row.id) }.value
-          resolutionMessage = model.resolveWorktreeConflict(plan, chat: chat.id)
+          let refusal = model.resolveWorktreeConflict(plan, chat: chat.id)
+          close()
+          resolutionMessage = refusal
           model.worktreeChanges.refresh(project.id)
         }
       }
     }
     if let chat, model.canMergeBranch(chat) {
-      Button("Merge Branch into Base…") { model.reviewMerge(of: chat) }
+      Button("Merge Branch into Base…") { close(); model.reviewMerge(of: chat) }
     } else if chat == nil, row.checkout.branch != nil, row.problem == nil {
-      Button("Merge Branch into Base…") { model.reviewMerge(at: row.id, project: project.id) }
+      Button("Merge Branch into Base…") { close(); model.reviewMerge(at: row.id, project: project.id) }
     }
     Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: row.id)]) }
     Divider()

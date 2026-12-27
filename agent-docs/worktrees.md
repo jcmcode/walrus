@@ -25,7 +25,7 @@ A thread owns its transcript and its branch. Its worktree is only a checkout of 
 
 ## Project sidebar
 
-Worktrees beside Archived counts linked registrations except the open checkout. Closed sections observe their own project. Open sections also track chat paths across projects, check status and ahead/behind counts, cache conflicting paths by both tips and measure allocated blocks one checkout at a time. Counts run independently of the two scan workers. An unknown size only affects the estimate. Click a row for its newest chat or draft a request to resolve a conflict.
+The row of icons under a project’s chats (Worktrees, Archived, MCP Servers, Skills) opens each list in a popover (`ProjectTools.swift`). Dialogs and sheets hang off the icon, so close the popover before presenting one. Worktrees counts linked registrations except the open checkout. A closed popover observes its own project. An open one also tracks chat paths across projects, checks status and ahead/behind counts, caches conflicting paths by both tips and measures allocated blocks one checkout at a time. Counts run independently of the two scan workers. An unknown size only affects the estimate. Click a row for its newest chat or draft a request to resolve a conflict.
 
 Remove All Merged requires a reachable tip with a commit in the branch reflog. The last entry must be a commit or a completed rebase that kept work beyond its onto commit. Fresh branches, fast-forwards, expired evidence and squash-only merges stay out. Merged means reachable even after a later revert. Match paths with `Git.checkoutKey` and `containsCheckoutKey`, including project and editor paths. Derive the managed folder from the main checkout.
 

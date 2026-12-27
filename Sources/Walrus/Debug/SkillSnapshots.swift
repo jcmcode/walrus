@@ -15,8 +15,10 @@ import WalrusCore
     func sidebar(_ name: String, height: CGFloat, width: CGFloat = Theme.sidebarDefaultWidth) {
       shots.shot("skills-\(name)", CGSize(width: width, height: height)) { SidebarView(allProjectsOverride: false) }
     }
-    model.projectSkills.previewOpen = true
-    sidebar("empty", height: 382, width: narrow)
+    func panel(_ name: String, height: CGFloat) {
+      shots.shot("skills-\(name)", CGSize(width: 300, height: height)) { SkillSection(project: project, panelOnly: true) }
+    }
+    panel("empty", height: 80)
     do {
       let url = dir.appendingPathComponent("check-layout")
       try fm.createDirectory(at: url.appendingPathComponent("scripts"), withIntermediateDirectories: true)
@@ -50,31 +52,28 @@ import WalrusCore
         SkillRow("team-style", url: dir.appendingPathComponent("team-style"), source: "Project · .agents"),
         SkillRow("writing", url: dir.appendingPathComponent("writing"), source: "Home · .claude")
       ]
-      sidebar("list", height: 608)
-      sidebar("list-full", height: 710)
-      sidebar("narrow", height: 708, width: narrow)
+      panel("list", height: 450)
+      sidebar("narrow", height: 382, width: narrow)
       let chosen = row
       row.issues = [SkillIssue("/tmp/atlas", "Edited copy that Git doesn’t ignore", edit: "b")]
       model.projectSkills.rows[project.id] = [row]
-      sidebar("shown", height: 560, width: narrow)
+      panel("shown", height: 200)
       row.issues = [SkillIssue("/tmp/atlas", "An existing skill takes precedence. Its files match, but Walrus can’t tell whether it put them there. Delete that folder to use Walrus’s copy. Walrus pauses this name across the repository.")]
       model.projectSkills.rows[project.id] = [row]
-      sidebar("left", height: 560, width: narrow)
+      panel("left", height: 200)
       row.issues = [SkillIssue("/tmp/atlas", "Saved files from this skill", output: true)]
       model.projectSkills.rows[project.id] = [row]
-      sidebar("output", height: 450)
+      panel("output", height: 200)
       shots.shot("skills-projects", CGSize(width: 400, height: 254)) { SkillChooser(row: chosen).fixedSize() }
-      model.projectSkills.previewOpen = false
       model.projectSkills.warnings[project.id] = "Start a new chat to use updated skills."
       sidebar("warning", height: 390, width: narrow)
       model.projects = [project, Project(name: "docs", path: project.path + "/docs")]
       shots.shot("skills-nested", CGSize(width: 400, height: 350)) { SkillChooser(row: chosen).fixedSize() }
-      model.projectSkills.previewOpen = true
       model.projectSkills.warnings = [:]
       row = SkillRow(item.name, url: url, summary: info, hash: "a", scope: SkillScope())
       row.issues = [SkillIssue(url.path, "Saved edited copy", edit: "a", output: true)]
       model.projectSkills.rows[project.id] = [row]
-      sidebar("saved-edit", height: 560)
+      panel("saved-edit", height: 240)
       Snapshots.pass(model.projectSkills.store == nil && model.subagentCoordinator.skillStore == nil, "Skills snapshot isolation")
     } catch { Snapshots.record("FAIL Skills preview: \(error)") }
     quitWhileScanning(model, in: dir)

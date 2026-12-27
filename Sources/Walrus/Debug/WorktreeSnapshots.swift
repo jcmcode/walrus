@@ -38,21 +38,22 @@ import WalrusCore
     model.selection = chats[1].id
     model.session(for: chats[3], cachedItems: []).status = .working
     let renderer = Snapshots.Renderer(dir: r.dir, model: model)
-    func sidebar(_ open: Bool) -> SidebarView {
+    func sidebar() -> SidebarView {
       var view = SidebarView(allProjectsOverride: false)
-      view.worktreePreview = (rows, open)
+      view.worktreePreview = rows
       return view
     }
-    renderer.shot("worktrees-collapsed", CGSize(width: Theme.sidebarDefaultWidth, height: 440)) { sidebar(false) }
-    renderer.shot("worktrees-expanded", CGSize(width: Theme.sidebarDefaultWidth, height: 600)) { sidebar(true) }
-    renderer.shot("worktrees-narrow", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 600)) { sidebar(true) }
+    func panel() -> some View { WorktreeSection(project: project, preview: rows, panelOnly: true) }
+    renderer.shot("worktrees-collapsed", CGSize(width: Theme.sidebarDefaultWidth, height: 440)) { sidebar() }
+    renderer.shot("worktrees-expanded", CGSize(width: 300, height: 240)) { panel() }
+    renderer.shot("worktrees-narrow", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 440)) { sidebar() }
     model.worktreeChanges.pending = [Git.RemovalNotice(project: project.path, path: project.path + ".worktrees/topic",
       message: "Move the other folder aside, then choose Try Again.", reveal: project.path + ".worktrees"),
       Git.RemovalNotice(project: project.path, path: project.path + ".worktrees/deleted",
         message: "If it is gone for good, choose Dismiss.", reveal: project.path, record: "synthetic"),
       Git.RemovalNotice(project: project.path, path: project.path + ".worktrees/on-a-disk",
         message: "Check that the right disk is connected.", reveal: project.path + "-disk", record: "synthetic", diskMissing: true)]
-    renderer.shot("worktrees-recovery", CGSize(width: Theme.sidebarWidthRange.lowerBound, height: 560)) { sidebar(false) }
+    renderer.shot("worktrees-recovery", CGSize(width: 300, height: 360)) { panel() }
     model.worktreeChanges.pending = []
     var facts = MergePlan.Facts(worktree: rows[2].id, mainRepo: project.path)
     facts.branch = rows[2].name

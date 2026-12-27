@@ -7,7 +7,6 @@ import WalrusCore
   let store: SharedMCPStore?
   var servers: [SharedMCPServer] = []
   var loadError: String?
-  var previewOpen = false
   var completeProjectList = false
 
   init(directory: URL?) {
@@ -52,78 +51,66 @@ extension AppModel {
   }
 }
 
-/// Matching the project footer's disclosure, including the icon-free narrow width.
-struct ProjectDisclosure<Content: View>: View {
-  let title: String
-  let symbol: String
-  let count: Int
-  var warning = false
-  @State var open: Bool = false
-  @ViewBuilder var content: () -> Content
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 2) {
-      ProjectDisclosureButton(title: title, symbol: symbol, count: count, warning: warning, open: $open)
-      if open { content() }
-    }.padding(.top, 10)
-  }
-}
-
-struct ProjectDisclosureButton: View {
-  let title: String
-  let symbol: String
-  let count: Int
-  var warning = false
-  var detail: String?
-  @Binding var open: Bool
-
-  var body: some View {
-    Button {
-      withAnimation(Theme.snappy) { open.toggle() }
-    } label: {
-      ViewThatFits(in: .horizontal) {
-        heading(compact: false)
-        heading(compact: true)
-      }
-      .lineLimit(1).foregroundStyle(Theme.textMuted)
-      .padding(.leading, 6).padding(.vertical, 4).contentShape(Rectangle())
-    }.buttonStyle(.plain)
-  }
-
-  private func heading(compact: Bool) -> some View {
-    HStack(spacing: compact ? 3 : 5) {
-      Image(systemName: "chevron.right").font(.system(size: 8, weight: .bold))
-        .foregroundStyle(Theme.textFaint).rotationEffect(.degrees(open ? 90 : 0)).frame(width: 10)
-      if !compact { Image(systemName: symbol).font(.system(size: 10)) }
-      Text(title).font(Theme.ui(11, .medium)).fixedSize()
-      Text("\(count)").font(Theme.mono(10)).foregroundStyle(Theme.textFaint).fixedSize()
-      if warning && !open {
-        Circle().fill(Theme.amber).frame(width: 6, height: 6).accessibilityLabel("Needs attention")
-      }
-      Spacer(minLength: 0)
-      if let detail {
-        Text(detail).font(Theme.ui(10)).foregroundStyle(Theme.textFaint).minimumScaleFactor(0.8)
-      }
-    }
-  }
-}
-
 struct MCPServerSection: View {
   @Environment(AppModel.self) private var model
   let project: Project
+  /// Snapshots can't capture a popover, so they draw its contents in place.
+  var panelOnly = false
+  @State private var open = false
   @State private var draft: SharedMCPServer?
   @State private var error: String?
   @State private var cleanup: Set<UUID> = []
 
+  private var servers: [SharedMCPServer] { model.sharedMCP.servers.filter { $0.visible(in: project.id) } }
+
   var body: some View {
     let settings = model.sharedMCP
-    let servers = settings.servers.filter { $0.visible(in: project.id) }
-    ProjectDisclosure(title: "MCP Servers", symbol: "server.rack", count: servers.count, open: settings.previewOpen) {
+    let servers = servers
+    Group {
+      if panelOnly {
+        panel
+      } else {
+        ProjectToolButton(title: "MCP Servers", symbol: "server.rack", count: servers.count,
+                          warning: settings.loadError != nil || error != nil, open: $open)
+          .popover(isPresented: $open, arrowEdge: .trailing) { panel.environment(model) }
+      }
+    }
+    .sheet(item: $draft) { server in
+      MCPServerSheet(project: project, server: server, editing: servers.contains(server))
+    }
+    .confirmationDialog("Remove servers from projects no longer in Walrus?",
+      isPresented: Binding(get: { !cleanup.isEmpty }, set: { if !$0 { cleanup = [] } }),
+      titleVisibility: .visible, presenting: cleanup
+    ) { ids in
+      Button("Remove Servers", role: .destructive) {
+        guard ids.isSubset(of: settings.disconnected(model.projects)),
+          ids.isSubset(of: SharedMCPStore.disconnected(in: settings.servers, projects: model.store.loadIfReadable()?.projects))
+        else { error = "Can’t verify the project list. Reload before trying again."; return }
+        do { try settings.forget(ids); error = nil }
+        catch { self.error = error.localizedDescription }
+      }
+    } message: { ids in
+      Text("This deletes these servers and their saved settings: " +
+        settings.servers.filter { $0.project.map(ids.contains) == true }.map(\.name).joined(separator: ", "))
+    }
+  }
+
+  /// Closes the popover before showing a dialog, which belongs to the button under it.
+  private func present(_ action: @escaping @MainActor () -> Void) {
+    open = false
+    Task { @MainActor in action() }
+  }
+
+  private var panel: some View {
+    let settings = model.sharedMCP
+    let servers = servers
+    return ProjectToolPanel(title: "MCP Servers") {
+    } content: {
       ForEach(servers) { server in
         let transport = server.isHTTP ? "URL" : "Command"
         let scope = server.project == nil ? "All Projects" : project.name
         HStack(spacing: 5) {
-          Button { draft = server } label: {
+          Button { present { draft = server } } label: {
             HStack(spacing: 5) {
               Image(systemName: server.isHTTP ? "link" : "terminal").font(.system(size: 10))
               Text(server.name).lineLimit(1).truncationMode(.middle)
@@ -148,49 +135,34 @@ struct MCPServerSection: View {
               } catch { self.error = error.localizedDescription }
             }))
             .toggleStyle(.switch).labelsHidden().controlSize(.mini)
-        }.disabled(settings.loadError != nil).foregroundStyle(Theme.textDim).padding(.leading, 20).padding(.trailing, 6).frame(height: 24)
+        }.disabled(settings.loadError != nil).foregroundStyle(Theme.textDim).padding(.leading, 7).padding(.trailing, 6).frame(height: 24)
       }
       if let problem = settings.loadError ?? error {
-        Text(problem).foregroundStyle(Theme.red).padding(.leading, 20)
+        Text(problem).foregroundStyle(Theme.red).padding(.leading, 7)
         Button("Show File") {
           guard let file = settings.store?.file else { return }
           NSWorkspace.shared.activateFileViewerSelecting([file])
         }
-        .buttonStyle(.link).padding(.leading, 20)
+        .buttonStyle(.link).padding(.leading, 7)
         .help("Show mcp-servers.json in Finder")
       }
       let missing = settings.disconnected(model.projects)
       if !missing.isEmpty {
-        Button("Clean Up Missing Projects…") { cleanup = missing }
-          .buttonStyle(.link).padding(.leading, 20)
-          .confirmationDialog("Remove servers from projects no longer in Walrus?",
-            isPresented: Binding(get: { !cleanup.isEmpty }, set: { if !$0 { cleanup = [] } }),
-            titleVisibility: .visible, presenting: cleanup
-          ) { ids in
-            Button("Remove Servers", role: .destructive) {
-              guard ids.isSubset(of: settings.disconnected(model.projects)),
-                ids.isSubset(of: SharedMCPStore.disconnected(in: settings.servers, projects: model.store.loadIfReadable()?.projects))
-              else { error = "Can’t verify the project list. Reload before trying again."; return }
-              do { try settings.forget(ids); error = nil }
-              catch { self.error = error.localizedDescription }
-            }
-          } message: { ids in
-            Text("This deletes these servers and their saved settings: " +
-              settings.servers.filter { $0.project.map(ids.contains) == true }.map(\.name).joined(separator: ", "))
-          }
+        Button("Clean Up Missing Projects…") { present { cleanup = missing } }
+          .buttonStyle(.link).padding(.leading, 7)
       }
       if model.needsMCPHostUpdate {
         Text(MCPLaunch.updating)
-          .foregroundStyle(Theme.amber).padding(.leading, 20)
+          .foregroundStyle(Theme.amber).padding(.leading, 7)
       }
       HStack {
-        Button { draft = SharedMCPServer(project: project.id) } label: {
+        Button { present { draft = SharedMCPServer(project: project.id) } } label: {
           HStack(spacing: 5) {
             Image(systemName: "plus").font(.system(size: 10))
             Text("Add Server…")
           }.padding(.vertical, 4)
         }
-        .buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.leading, 20)
+        .buttonStyle(.plain).foregroundStyle(Theme.textMuted).padding(.leading, 7)
         .disabled(settings.loadError != nil)
         Spacer(minLength: 0)
         if settings.loadError != nil || error != nil || !servers.isEmpty {
@@ -200,12 +172,8 @@ struct MCPServerSection: View {
       }
       if !servers.isEmpty && settings.loadError == nil {
         Text("Open chats pick up changes in their next session.")
-          .foregroundStyle(Theme.textMuted).padding(.leading, 20)
+          .foregroundStyle(Theme.textMuted).padding(.leading, 7)
       }
-    }
-    .font(Theme.ui(11))
-    .sheet(item: $draft) { server in
-      MCPServerSheet(project: project, server: server, editing: servers.contains(server))
     }
   }
 }

@@ -18,14 +18,16 @@ import WalrusCore
     func sidebar(_ name: String, height: CGFloat, width: CGFloat = Theme.sidebarDefaultWidth) {
       shots.shot(name, CGSize(width: width, height: height)) { SidebarView(allProjectsOverride: false) }
     }
+    func panel(_ name: String, height: CGFloat) {
+      shots.shot(name, CGSize(width: 300, height: height)) { MCPServerSection(project: project, panelOnly: true) }
+    }
     func sheet(_ name: String, height: CGFloat, _ server: SharedMCPServer, editing: Bool = false, error: String? = nil) {
       shots.shot(name, CGSize(width: 464, height: height)) {
         MCPServerSheet(project: project, server: server, editing: editing, error: error).fixedSize()
       }
     }
     sidebar("mcp-row", height: 380)
-    model.sharedMCP.previewOpen = true
-    sidebar("mcp-empty", height: 402, width: Theme.sidebarWidthRange.lowerBound)
+    panel("mcp-empty", height: 80)
     var local = SharedMCPServer(project: project.id)
     do {
       _ = try SharedMCPServer.imported("invalid", project: project.id)
@@ -45,7 +47,7 @@ import WalrusCore
     docs.agents = ["claude", "codex"]
     docs.disabled.insert(project.id)
     model.sharedMCP.servers = [local, docs]
-    sidebar("mcp-list", height: 480)
+    panel("mcp-list", height: 160)
     sheet("mcp-command", height: 442, local)
     sheet("mcp-url", height: 508, docs, editing: true)
     do {
@@ -60,7 +62,7 @@ import WalrusCore
       }
       model.sharedMCP.servers = settings.servers
       model.sharedMCP.loadError = settings.loadError
-      sidebar("mcp-reload", height: 480)
+      panel("mcp-reload", height: 200)
       model.removeProject(project)
       guard model.projects.first?.id == project.id, model.threads.count == 2,
         model.projectPrompts.removalError?.contains("broken") == true,
@@ -80,7 +82,7 @@ import WalrusCore
       var disconnected = local
       disconnected.project = UUID()
       model.sharedMCP.servers = [disconnected, docs]
-      sidebar("mcp-disconnected", height: 480, width: Theme.sidebarWidthRange.lowerBound)
+      panel("mcp-disconnected", height: 200)
       print("PASS MCP partial load and repair")
     } catch { Snapshots.record("FAIL MCP partial load and repair") }
     local.name = "walrus"

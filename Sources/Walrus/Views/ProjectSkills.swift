@@ -40,7 +40,6 @@ final class SkillEvents {
   private var scanError: String?
   var error: String? { changeError ?? scanError }
   var warnings = [UUID: String]()
-  var previewOpen = false
   var busy = false
   @ObservationIgnored private var events: SkillEvents?
   @ObservationIgnored private var notices: SkillEvents?
