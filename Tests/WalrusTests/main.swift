@@ -189,6 +189,7 @@ runSuites([
   ("session.summary", transcriptSummaryTests),
   ("sessions.update-handoff", sessionHostTests),
   ("sessions.host-recovery", sessionHostRecoveryTests),
+  ("sessions.host-slow", slowSessionHostTests),
   ("sessions.queue", promptQueueTests),
   ("sessions.steer", steeringTests),
   ("sessions.steer.live", steeringLiveTests),

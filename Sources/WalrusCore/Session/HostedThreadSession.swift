@@ -127,6 +127,9 @@ enum SessionAction: Codable {
   case steer(String)
   /// Continue the thread with this agent id (`SessionHostFeature.agentSwitch`).
   case switchAgent(String)
+
+  /// The case alone. What it carries (prompts, answers) must never reach a log.
+  var name: String { Mirror(reflecting: self).children.first?.label ?? "\(self)" }
 }
 
 enum SessionNotice: Codable {

@@ -111,8 +111,10 @@ public final class SessionHostClient {
   private let ownerPID: pid_t
 
   /// A busy host answers late, not never, and queued controls don't hold the UI: wait this long
-  /// before the host counts as wedged.
-  static let controlTimeout: TimeInterval = 30
+  /// before asking whether the host is still there. Only tests change it.
+  package static var controlTimeout: TimeInterval = 30
+  /// One that is gets this long in all: every chat's controls are waiting behind the request.
+  nonisolated static let slowControlLimit: TimeInterval = 120
   /// Calls the main actor waits on. Long, since a host packing many transcripts or stopping agents
   /// is slow but healthy.
   static let launchTimeout: TimeInterval = 20
@@ -167,8 +169,21 @@ public final class SessionHostClient {
     sequence = recovered?.sequence ?? 0
     let rpc = Self.connection(endpoint)
     self.rpc = rpc
-    channel = HostControlChannel(sequence: sequence) { method, params, timeout in
-      try rpc.requestSync(method, params: params, timeout: timeout)
+    let endpoint = endpoint
+    channel = HostControlChannel(sequence: sequence) { method, params, wait in
+      let started = Date()
+      let name = [method, params["kind"]?.string].compactMap { $0 }.joined(separator: " ")
+      do {
+        return try rpc.requestSync(method, params: params, timeout: wait.timeout, keepWaiting: !wait.extends ? nil : {
+          let waited = Date().timeIntervalSince(started)
+          guard waited < Self.slowControlLimit, Self.answers(endpoint, timeout: 10) else { return false }
+          NSLog("walrus: session host is slow: no reply to %@ after %.0f s", name, waited)
+          return true
+        })
+      } catch SubagentBridgeServer.BridgeError.timedOut {
+        NSLog("walrus: session host did not reply to %@ in %.0f s", name, Date().timeIntervalSince(started))
+        throw SubagentBridgeServer.BridgeError.timedOut(name)
+      }
     }
     // Otherwise every later control stays queued behind a host that stopped answering. The delivery
     // loop's wait then fails and reports it.
@@ -326,14 +341,7 @@ public final class SessionHostClient {
       if hostPID == nil || hostExited { return .gone }
       let endpoint = endpoint
       let left = max(0.5, deadline.timeIntervalSinceNow)
-      let answered = await Task.detached(priority: .userInitiated) { () -> Bool in
-        do {
-          try Self.ask(endpoint, "host/offers", timeout: left)
-          return true
-        } catch let error as RPCError {
-          return error.code == RPCError.methodNotFound  // a host from before host/offers
-        } catch { return false }
-      }.value
+      let answered = await Task.detached(priority: .userInitiated) { Self.answers(endpoint, timeout: left) }.value
       if answered { return .answering }
       if Date() >= deadline { return hostExited ? .gone : .silent }
       try? await Task.sleep(for: .milliseconds(200))
@@ -360,6 +368,15 @@ public final class SessionHostClient {
     }
     startingProcess = nil
     if !closed { disconnect() }
+  }
+
+  private nonisolated static func answers(_ endpoint: SessionHostEndpoint, timeout: TimeInterval) -> Bool {
+    do {
+      try ask(endpoint, "host/offers", timeout: timeout)
+      return true
+    } catch let error as RPCError {
+      return error.code == RPCError.methodNotFound  // a host from before host/offers
+    } catch { return false }
   }
 
   /// One request on a connection of its own, dialled once. Over within `timeout`, redials included.
@@ -513,20 +530,36 @@ public final class SessionHostClient {
     }
   }
 
-  /// Fire-and-forget, behind earlier controls. `answered` runs once the host replied, or can't.
-  private func send(_ method: String, _ params: () throws -> [String: JSON],
-    answered: @escaping @MainActor () -> Void = {}) {
-    guard !closed else { return answered() }
+  /// Fire-and-forget, behind earlier controls.
+  private func send(_ method: String, _ params: () throws -> [String: JSON]) {
+    guard !closed else { return }
     do {
       channel.submit(method, params: try params(), timeout: Self.controlTimeout, decode: { $0 }) { result in
         if case .failure(let error) = result {
           NSLog("walrus: session host %@ failed: %@", method, error.localizedDescription)
         }
-        answered()
       }
     } catch {
       NSLog("walrus: could not encode session host %@: %@", method, error.localizedDescription)
-      answered()
+    }
+  }
+
+  /// For work that can take minutes, such as deleting a large checkout. The host answers "pending"
+  /// after a moment and is asked again under the same ticket, so other chats' controls go out in
+  /// between. An older host ignores the ticket and answers when done.
+  private func submitLong(_ method: String, params: [String: JSON],
+    completion: @escaping @MainActor (Result<JSON, Error>) -> Void) {
+    guard !closed else {
+      return completion(.failure(HostControlChannel.NotSent(SubagentBridgeServer.BridgeError.closed)))
+    }
+    var params = params
+    if params["ticket"] == nil { params["ticket"] = .string(UUID().uuidString) }
+    channel.submit(method, params: params, timeout: Self.controlTimeout, decode: { $0 }) { result in
+      guard case .success(let reply) = result, reply["pending"]?.bool == true else { return completion(result) }
+      // Strong: whoever waits for the answer must get one.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        MainActor.assumeIsolated { self.submitLong(method, params: params, completion: completion) }
+      }
     }
   }
 
@@ -545,7 +578,17 @@ public final class SessionHostClient {
   @discardableResult
   public func forget(_ id: UUID) -> Task<Void, Never> {
     let (stopped, finish) = AsyncStream<Void>.makeStream()
-    send("host/delete", { ["id": try .packet(id)] }, answered: { finish.finish() })
+    do {
+      submitLong("host/delete", params: ["id": try .packet(id)]) { result in
+        if case .failure(let error) = result {
+          NSLog("walrus: session host host/delete failed: %@", error.localizedDescription)
+        }
+        finish.finish()
+      }
+    } catch {
+      NSLog("walrus: could not encode session host host/delete: %@", error.localizedDescription)
+      finish.finish()
+    }
     return Task { for await _ in stopped {} }
   }
 
@@ -561,8 +604,7 @@ public final class SessionHostClient {
       params = ["ids": try .packet(ids.sorted { $0.uuidString < $1.uuidString }), "requireIdle": .bool(requireIdle)]
     } catch { return .unsupported }
     return await withCheckedContinuation { done in
-      channel.submit("host/prepareWorktreeRemoval", params: params, timeout: Self.controlTimeout,
-        decode: { $0 }) { result in
+      submitLong("host/prepareWorktreeRemoval", params: params) { result in
         switch result {
         case .success(let reply):
           if let busy = reply.string.flatMap(UUID.init(uuidString:)) { done.resume(returning: .busy(busy)) }
@@ -646,7 +688,8 @@ public final class SessionHostClient {
     }
     var params: [String: JSON]
     do {
-      params = ["thread": try .packet(thread), "action": try .packet(action)]
+      // `kind` is for this side's log, should the host not answer.
+      params = ["thread": try .packet(thread), "action": try .packet(action), "kind": .string(action.name)]
       params.merge(extra) { current, _ in current }
     } catch {
       prepare()
