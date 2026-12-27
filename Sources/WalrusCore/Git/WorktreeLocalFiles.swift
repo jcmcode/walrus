@@ -38,7 +38,7 @@ extension Git {
     var local: [String] = []
     for file in names.prefix(256) {
       if (file as NSString).lastPathComponent == ".DS_Store" { continue }
-      if file.hasSuffix(".build/build.db"), isBuildDatabase(source + "/" + file) { continue }
+      if file.hasSuffix(".build/build.db") || file.hasSuffix(".build/index-build/build.db"), isBuildDatabase(source + "/" + file) { continue }
       if file.hasSuffix("/certifi/cacert.pem"), installedCertificate(source, file, budget: &budget) { continue }
       if !sameLocalFile(source + "/" + file, destination + "/" + file, budget: &budget) {
         local.append(file.debugDescription)
@@ -56,7 +56,7 @@ extension Git {
   private static func isBuildDatabase(_ file: String) -> Bool {
     let dir = (file as NSString).deletingLastPathComponent
     var info = stat()
-    guard (dir as NSString).lastPathComponent == ".build", entryExists(dir + "/workspace-state.json"),
+    guard dir.hasSuffix("/.build") || dir.hasSuffix("/.build/index-build"), entryExists(dir + "/workspace-state.json"),
       lstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
       !entryExists(file + "-wal"), !entryExists(file + "-journal") else { return false }
     do {

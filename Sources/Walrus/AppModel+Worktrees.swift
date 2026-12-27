@@ -389,8 +389,8 @@ extension AppModel {
       // Nothing is removed while anything runs there: a late write would leave files in the way.
       await self?.waitForLanguageServers(in: root)
       let result: Result<String?, GitError>
-      if let running = await CheckoutProcesses.waitUntilEmpty(root) {
-        result = .failure(GitError("\(running) Stop it, then choose Remove Worktree again."))
+      if let running = await self?.clearLeftovers(in: root, name: release.owner.title, ask: !quiet) {
+        result = .failure(GitError("\(running) Choose Remove Worktree… to stop it and try again."))
       } else if let archiveRoot, await self?.archiveStillReleases(release, root: archiveRoot) != true {
         // Restored while its agents were stopping. Nothing was removed, so nothing is said.
         await self?.worktreeWorkEnded(ids)
@@ -408,6 +408,32 @@ extension AppModel {
       await self?.worktreeRemoved(release, result, quiet: quiet)
       await self?.archiveStepDone(archiveRoot)
     }
+  }
+
+  /// Waits for stopped agents to exit. An agent can leave a server or script running that no window
+  /// shows, so the user is offered to stop whatever is left. Without `ask` (archiving) it is only
+  /// named. Nil once nothing runs in the checkout, otherwise why it must stay.
+  func clearLeftovers(in root: String, name: String, ask: Bool) async -> String? {
+    let remaining = await Task.detached { await CheckoutProcesses.remaining(in: root) }.value
+    guard case .some(let running) = remaining, ask, !Snapshots.isIsolatedRun else {
+      return CheckoutProcesses.message(for: remaining)
+    }
+    let left = await Task.detached { CheckoutProcesses.leftovers(running) }.value
+    if !left.isEmpty {
+      let lines = left.prefix(5).map { process in
+        let args = process.arguments
+        return "\(args.count > 160 ? args.prefix(160) + "…" : args) (\(process.pid))"
+      }
+      let alert = NSAlert(
+        "Stop what is still running in “\(name)”?",
+        "The worktree can’t be removed while \(left.count == 1 ? "this process runs" : "these processes run") in it. "
+          + "Anything not saved there is lost.\n\n" + lines.joined(separator: "\n")
+          + (left.count > 5 ? "\nand \(left.count - 5) more" : ""))
+      guard await confirmCleanup(alert, button: "Stop and Remove") else {
+        return CheckoutProcesses.message(for: remaining)
+      }
+    }
+    return await Task.detached { await CheckoutProcesses.stop(left, in: root) }.value
   }
 
   /// `SubagentHost` and `SessionHostClient`: an agent used `finish_agent_worktree remove`.

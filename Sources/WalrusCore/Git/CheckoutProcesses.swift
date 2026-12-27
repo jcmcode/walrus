@@ -138,19 +138,82 @@ public enum CheckoutProcesses {
     return states.contains(base.count) || states.contains(inside)
   }
 
-  /// Nil once nothing runs in `root`; otherwise, after `timeout`, why the checkout must be left
-  /// alone.
-  public static func waitUntilEmpty(_ root: String, timeout: TimeInterval = 8) async -> String? {
+  /// A process still in a checkout, told apart from a later one given the same number.
+  public struct Leftover: Equatable, Sendable {
+    public var pid: Int32
+    public var command: String
+    /// With its arguments: "node" alone doesn't tell the user what they would be stopping.
+    public var arguments: String
+    package var started: UInt64
+  }
+
+  public enum Remaining: Equatable, Sendable {
+    case none
+    case unknown
+    case some([Running])
+  }
+
+  /// What still runs in `root` once it is empty or `timeout` has passed.
+  public static func remaining(in root: String, timeout: TimeInterval = 8) async -> Remaining {
     let deadline = Date().addingTimeInterval(timeout)
     while true {
       let left = running(in: root, timeout: max(1, min(5, deadline.timeIntervalSinceNow)))
-      if left?.isEmpty == true { return nil }
-      if Date() >= deadline {
-        guard let left else { return "Walrus couldn't check whether anything is still running in the worktree (lsof failed)." }
-        let names = left.prefix(3).map { "\($0.command) (\($0.pid))" }.joined(separator: ", ")
-        return "Still running in it: \(names)\(left.count > 3 ? " and \(left.count - 3) more" : "")."
-      }
+      if left?.isEmpty == true { return .none }
+      if Date() >= deadline { return left.map(Remaining.some) ?? .unknown }
       try? await Task.sleep(for: .milliseconds(300))
     }
+  }
+
+  /// Nil once nothing runs in `root`; otherwise, after `timeout`, why the checkout must be left
+  /// alone.
+  public static func waitUntilEmpty(_ root: String, timeout: TimeInterval = 8) async -> String? {
+    message(for: await remaining(in: root, timeout: timeout))
+  }
+
+  public static func message(for remaining: Remaining) -> String? {
+    switch remaining {
+    case .none: return nil
+    case .unknown: return "Walrus couldn't check whether anything is still running in the worktree (lsof failed)."
+    case .some(let left):
+      let names = left.prefix(3).map { "\($0.command) (\($0.pid))" }.joined(separator: ", ")
+      return "Still running in it: \(names)\(left.count > 3 ? " and \(left.count - 3) more" : "")."
+    }
+  }
+
+  /// Leaves out a process that has exited since it was listed.
+  public static func leftovers(_ running: [Running]) -> [Leftover] {
+    running.compactMap { process in
+      guard let started = startTime(process.pid) else { return nil }
+      let args = Shell.run(["/bin/ps", "-ww", "-o", "args=", "-p", "\(process.pid)"], timeout: 5).stdout
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      return Leftover(pid: process.pid, command: process.command, arguments: args.isEmpty ? process.command : args,
+                      started: started)
+    }
+  }
+
+  /// Stops only the processes the user was shown, and only while they are still in `root`. Nil once
+  /// nothing runs there; anything that started meanwhile is left alone and named.
+  public static func stop(_ confirmed: [Leftover], in root: String, grace: TimeInterval = 3) async -> String? {
+    signal(SIGTERM, confirmed, in: root)
+    if case .none = await remaining(in: root, timeout: grace) { return nil }
+    // Interactive shells ignore SIGTERM.
+    signal(SIGKILL, confirmed, in: root)
+    return await waitUntilEmpty(root, timeout: grace)
+  }
+
+  private static func signal(_ number: Int32, _ confirmed: [Leftover], in root: String) {
+    for process in running(in: root) ?? [] {
+      guard let known = confirmed.first(where: { $0.pid == process.pid }), startTime(process.pid) == known.started
+      else { continue }
+      kill(process.pid, number)
+    }
+  }
+
+  /// Microseconds since 1970.
+  private static func startTime(_ pid: Int32) -> UInt64? {
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+    return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
   }
 }

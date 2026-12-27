@@ -184,7 +184,12 @@ func worktreeLossTests(_ t: T) throws {
 }
 
 func worktreeDependencyTests(_ t: T) throws {
-  for prefix in [".build", "SourcePackages"] {
+  // Only directly inside an ignored `.build` is index-build SourceKit-LSP's.
+  try withRemoval { repo, path, bulk in
+    try git(path, ["clone", "-q", repo, "index-build/checkouts/Dep"])
+    t.expect(refusal(bulk)?.contains("nested Git repository") == true, "index-build outside .build")
+  }
+  for prefix in [".build", ".build/index-build", "SourcePackages"] {
     try withRemoval { repo, path, bulk in
       try git(repo, ["tag", "1.0.0"])
       let store = prefix + "/repositories/Dep-abcd"
@@ -761,23 +766,25 @@ func worktreeInstalledPackageTests(_ t: T) throws {
 /// Build databases and certificates are exceptions only with independent
 /// evidence from the package manager. A matching pathname isn't enough.
 func worktreeGeneratedFilesTests(_ t: T) throws {
-  try withRemoval { _, path, bulk in
-    let fm = FileManager.default
-    let build = path + "/.build"
-    try fm.createDirectory(atPath: build, withIntermediateDirectories: true)
-    write(build, "workspace-state.json", "{}")
-    write(build, "build.db", "personal data")
-    t.expect(refusal(bulk)?.contains("build.db") == true)
-    try fm.removeItem(atPath: build + "/build.db")
-    let schema = """
-      CREATE TABLE info (client_version INTEGER, iteration INTEGER);
-      CREATE TABLE key_names (id INTEGER PRIMARY KEY, key STRING UNIQUE);
-      CREATE TABLE rule_results (signature INTEGER, built_at INTEGER, computed_at INTEGER, dependencies BLOB);
-      """
-    t.expect(Shell.run(["/usr/bin/sqlite3", "build.db", schema], cwd: build).ok)
-    t.expect(refusal(bulk) == nil, refusal(bulk) ?? "")
-    t.expect(Shell.run(["/usr/bin/sqlite3", "build.db", "CREATE TABLE personal (name TEXT)"], cwd: build).ok)
-    t.expect(refusal(bulk)?.contains("build.db") == true)
+  for folder in ["/.build", "/.build/index-build"] {
+    try withRemoval { _, path, bulk in
+      let fm = FileManager.default
+      let build = path + folder
+      try fm.createDirectory(atPath: build, withIntermediateDirectories: true)
+      write(build, "workspace-state.json", "{}")
+      write(build, "build.db", "personal data")
+      t.expect(refusal(bulk)?.contains("build.db") == true)
+      try fm.removeItem(atPath: build + "/build.db")
+      let schema = """
+        CREATE TABLE info (client_version INTEGER, iteration INTEGER);
+        CREATE TABLE key_names (id INTEGER PRIMARY KEY, key STRING UNIQUE);
+        CREATE TABLE rule_results (signature INTEGER, built_at INTEGER, computed_at INTEGER, dependencies BLOB);
+        """
+      t.expect(Shell.run(["/usr/bin/sqlite3", "build.db", schema], cwd: build).ok)
+      t.expect(refusal(bulk) == nil, refusal(bulk) ?? "")
+      t.expect(Shell.run(["/usr/bin/sqlite3", "build.db", "CREATE TABLE personal (name TEXT)"], cwd: build).ok)
+      t.expect(refusal(bulk)?.contains("build.db") == true)
+    }
   }
   try withRemoval { repo, path, bulk in
     write(repo + "/.git/info", "exclude", ".venv/\n")
