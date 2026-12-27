@@ -18,7 +18,13 @@ extension SessionDelivery: HostDeliveryReply {
 /// N+1 only once N is acknowledged, so a delivery not newer than the last applied is a repeat.
 package final class HostControlChannel: @unchecked Sendable {
   package typealias Transport = @Sendable (_ method: String, _ params: [String: JSON],
-    _ timeout: TimeInterval?) throws -> JSON
+    _ wait: Wait) throws -> JSON
+
+  package struct Wait: Sendable {
+    package var timeout: TimeInterval?
+    /// Nothing is held up on the main actor, so a host that is slow but alive may take longer.
+    package var extends: Bool
+  }
 
   private let queue = DispatchQueue(label: "walrus.host.control", qos: .userInitiated)
   private let transport: Transport
@@ -159,7 +165,7 @@ package final class HostControlChannel: @unchecked Sendable {
     if acknowledge { params["after"] = .int(received) }
     let reply: JSON
     do {
-      reply = try transport(method, params, timeout)
+      reply = try transport(method, params, Wait(timeout: timeout, extends: !lifecycle))
     } catch {
       if case SubagentBridgeServer.BridgeError.timedOut = error { onStall?() }
       // An RPC error is the host refusing this one request; anything else lost the link.

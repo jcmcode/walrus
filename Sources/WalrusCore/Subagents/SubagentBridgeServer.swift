@@ -110,7 +110,7 @@ private func withSockaddr(_ addr: sockaddr_un, _ body: (UnsafePointer<sockaddr>,
 /// per-thread tokens, from a `0600` key in `bridge.key`, let live Terminal UI (tmux) sessions
 /// reconnect across Walrus restarts.
 public final class SubagentBridgeServer: @unchecked Sendable {
-  public enum BridgeError: Error, CustomStringConvertible {
+  public enum BridgeError: LocalizedError, CustomStringConvertible {
     case pathTooLong(String)
     case socketFailed(String)
     case bindFailed(String)
@@ -131,6 +131,10 @@ public final class SubagentBridgeServer: @unchecked Sendable {
       case .timedOut(let m): return "No reply to \(m) in time"
       }
     }
+
+    /// Otherwise `localizedDescription` is only "(… BridgeError error 5.)", which names neither the
+    /// failure nor the request.
+    public var errorDescription: String? { description }
   }
 
   public var socketPath: String { lock.withLock { boundPath } }
@@ -476,10 +480,11 @@ public final class SubagentBridgeClient: @unchecked Sendable {
 
   /// Safe to call concurrently. Reconnects if the socket dropped before writing. `timeout` bounds
   /// the wait for the reply (nil: as long as the connection lasts); a timed-out request is
-  /// forgotten and its late reply dropped, but the connection stays.
+  /// forgotten and its late reply dropped, but the connection stays. `keepWaiting` is asked each
+  /// time `timeout` passes; true waits as long again for the same reply.
   public func requestSync(
     _ method: String, params: [String: JSON] = [:], retryOnDrop: Bool = false,
-    timeout: TimeInterval? = nil
+    timeout: TimeInterval? = nil, keepWaiting: (() -> Bool)? = nil
   ) throws -> JSON {
     for attempt in 0..<2 {
       let client = try ensureConnected()
@@ -510,7 +515,9 @@ public final class SubagentBridgeClient: @unchecked Sendable {
       }
 
       if let timeout {
-        if sem.wait(timeout: .now() + timeout) == .timedOut {
+        var late = sem.wait(timeout: .now() + timeout) == .timedOut
+        while late, let keepWaiting, keepWaiting() { late = sem.wait(timeout: .now() + timeout) == .timedOut }
+        if late {
           // Unless the reply raced in, nobody will signal now.
           let forgotten = lock.withLock { pending.removeValue(forKey: id) != nil }
           if forgotten { throw SubagentBridgeServer.BridgeError.timedOut(method) }

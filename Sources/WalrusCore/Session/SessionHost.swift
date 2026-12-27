@@ -98,6 +98,9 @@ final class SessionHost: SubagentHost {
   private var installRequested = false
   private var hasConfigured = false
   private(set) var finished = false
+  /// Work a window asks after by ticket (`ticketed`), kept until it has collected the answer.
+  private var tickets: [String: Task<JSON, Error>] = [:]
+  private var ticketsRunning = 0
 
   init(_ boot: SessionHostBootstrap, owner: pid_t) throws {
     self.owner = owner
@@ -619,48 +622,23 @@ final class SessionHost: SubagentHost {
       // The window is about to remove a checkout its threads stay on. Needs `worktreeControl`.
       let ids = try p["ids"].required([UUID].self)
       let requireIdle = p["requireIdle"]?.bool ?? true
-      switch await coordinator.prepareWorktreeRemoval(ids: ids, requireIdle: requireIdle) {
-      case .busy(let id): return .string(id.uuidString)
-      case .ready, .unsupported:
-        for id in ids where sessions[id] != nil { dirty.insert(id) }
-        return .null
+      return try await ticketed(p) { [self] in
+        switch await coordinator.prepareWorktreeRemoval(ids: ids, requireIdle: requireIdle) {
+        case .busy(let id): return .string(id.uuidString)
+        case .ready, .unsupported:
+          for id in ids where sessions[id] != nil { dirty.insert(id) }
+          return .null
+        }
       }
     case "host/cancelSpawns":
       coordinator.noteSessionCancelled(try p["id"].required(UUID.self))
       return .null
     case "host/delete":
       let id = try p["id"].required(UUID.self)
-      let s = sessions.removeValue(forKey: id)
-      // Nothing of a deleted thread is saved or reported again.
-      s?.onItemsChange = nil
-      s?.onRowEdits = nil
-      s?.onNeedsInput = nil
-      s?.onTurnEnd = nil
-      s?.onError = nil
-      s?.onPromptsReturned = nil
-      coordinator.noteThreadDeleted(id)
-      // Stop this host's setup for the thread and wait for it before replying: the GUI removes the
-      // worktree next, and a running copy would write into it or bring its terminal back.
-      await WorktreeSetupRuns.cancelAndWait([id])
-      // A `finish_agent_worktree remove` still running re-checks the thread after each wait and
-      // stops, or finishes its git work before this goes on.
-      threads[id] = nil
-      await coordinator.waitForWorktreeRemovals(for: [id])
-      rowEdits[id] = nil
-      delivered[id] = nil
-      observed.remove(id)
-      dirty.remove(id)
-      unsaved.remove(id)
-      notices.removeAll { $0.threadID == id }
-      setupNotices.removeAll { $0.thread.id == id }
-      worktreeRemovedNotices.removeAll { $0.thread.id == id }
-      returned.removeAll { $0.thread.id == id }
-      saveReturns()
-      store.deleteTranscript(id)
-      // Reply only once the agent has exited: the GUI removes the worktree next, and a running
-      // agent could write into it.
-      await s?.terminate()
-      return .null
+      return try await ticketed(p) { [self] in
+        await delete(id)
+        return .null
+      }
     case "host/index":
       for t in try p["threads"].required([ThreadInfo].self) where sessions[t.id] == nil { threads[t.id] = t }
       return .null
@@ -714,6 +692,72 @@ final class SessionHost: SubagentHost {
       return try .packet(SessionQuitReply(threads: sessions.values.map(\.thread), returned: back))
     default: throw RPCError(code: RPCError.methodNotFound, message: "Unknown session host method")
     }
+  }
+
+  /// Returns only once the agent has exited and nothing else of the thread's runs: the GUI removes
+  /// the worktree next, and either could write into it.
+  private func delete(_ id: UUID) async {
+    let s = sessions.removeValue(forKey: id)
+    // Nothing of a deleted thread is saved or reported again.
+    s?.onItemsChange = nil
+    s?.onRowEdits = nil
+    s?.onNeedsInput = nil
+    s?.onTurnEnd = nil
+    s?.onError = nil
+    s?.onPromptsReturned = nil
+    coordinator.noteThreadDeleted(id)
+    // Before any wait: the window may quit meanwhile, and this host with it.
+    threads[id] = nil
+    rowEdits[id] = nil
+    delivered[id] = nil
+    observed.remove(id)
+    dirty.remove(id)
+    unsaved.remove(id)
+    notices.removeAll { $0.threadID == id }
+    setupNotices.removeAll { $0.thread.id == id }
+    worktreeRemovedNotices.removeAll { $0.thread.id == id }
+    returned.removeAll { $0.thread.id == id }
+    saveReturns()
+    store.deleteTranscript(id)
+    // A copy still running would write into the worktree or bring its terminal back.
+    await WorktreeSetupRuns.cancelAndWait([id])
+    await s?.terminate()
+    // A `finish_agent_worktree remove` still running re-checks the thread after each wait and
+    // stops, or finishes its git work before this goes on.
+    await coordinator.waitForWorktreeRemovals(for: [id])
+  }
+
+  /// Runs `work` once per ticket and answers `pending` if it isn't done within a moment. The window
+  /// sends one request at a time, so waiting here for a large checkout to be deleted would hold up
+  /// every chat. A window that sends no ticket gets the answer when the work is done.
+  private func ticketed(_ p: JSON, _ work: @escaping @MainActor () async throws -> JSON) async throws -> JSON {
+    guard let ticket = p["ticket"]?.string else { return try await work() }
+    let asked = tickets[ticket]
+    if asked == nil { ticketsRunning += 1 }
+    let task = asked ?? Task {
+      defer { ticketsRunning -= 1 }
+      return try await work()
+    }
+    tickets[ticket] = task
+    let done = await withCheckedContinuation { (next: CheckedContinuation<Bool, Never>) in
+      var waiting: CheckedContinuation<Bool, Never>? = next
+      func answer(_ done: Bool) {
+        waiting?.resume(returning: done)
+        waiting = nil
+      }
+      Task { @MainActor in
+        _ = await task.result
+        answer(true)
+      }
+      // Only the first request waits: it covers nearly all of these.
+      Task { @MainActor in
+        try? await Task.sleep(for: .milliseconds(asked == nil ? 1000 : 20))
+        answer(false)
+      }
+    }
+    guard done else { return ["pending": true] }
+    tickets[ticket] = nil
+    return try await task.value
   }
 
   private func requireEnabled(_ s: ThreadSession) throws {
@@ -772,7 +816,7 @@ final class SessionHost: SubagentHost {
   /// No turn or queued prompt mid-flight, no subagent call waiting, and every connected adapter
   /// able to reload its conversation.
   private var idleEnoughToStop: Bool {
-    !coordinator.hasActiveCalls && sessions.values.allSatisfy(\.canRestartForUpdate)
+    !coordinator.hasActiveCalls && ticketsRunning == 0 && sessions.values.allSatisfy(\.canRestartForUpdate)
   }
 
   private func watchOwner(_ pid: pid_t) {
