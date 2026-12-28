@@ -167,9 +167,12 @@ extension Git {
       let working = (marker as NSString).lastPathComponent.lowercased() == ".git"
       let dir = working ? (marker as NSString).deletingLastPathComponent : marker
       let parts = dir.split(separator: "/")
-      let swift = parts.count >= 3 && [".build", "SourcePackages"].contains(parts[parts.count - 3])
+      var scratch = parts.dropLast(2)
+      // SourceKit-LSP, which Walrus runs too, keeps a second set of package clones here.
+      if scratch.suffix(2) == [".build", "index-build"] { scratch = scratch.dropLast() }
+      let swift = [".build", "SourcePackages"].contains(scratch.last)
         && ["checkouts", "repositories"].contains(parts[parts.count - 2])
-        && ignored.contains(parts.dropLast(2).joined(separator: "/"))
+        && ignored.contains(scratch.joined(separator: "/"))
       let modules = parts.dropLast().lastIndex(of: "node_modules")
       let node = working && modules.map { i in
         let depth = parts.count - i - 1

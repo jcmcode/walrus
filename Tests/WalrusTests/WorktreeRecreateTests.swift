@@ -203,6 +203,42 @@ func worktreeRecreateTests(_ t: T) throws {
   sleeper.waitUntilExit()
   t.eq(CheckoutProcesses.running(in: busy)?.count, 0)
 
+  // Stopping leftovers: only confirmed ones, also one that ignores SIGTERM, and never by number alone.
+  func leftover(_ script: String) throws -> Process {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", script]
+    p.currentDirectoryURL = URL(fileURLWithPath: busy + "/sub")
+    try p.run()
+    return p
+  }
+  let polite = try leftover("while :; do sleep 0.1; done")
+  let stubborn = try leftover("trap '' TERM; while :; do sleep 0.1; done")
+  Thread.sleep(forTimeInterval: 0.3)
+  func found(_ p: Process) -> [CheckoutProcesses.Leftover] {
+    CheckoutProcesses.leftovers((CheckoutProcesses.running(in: busy) ?? []).filter { $0.pid == p.processIdentifier })
+  }
+  final class Answer: @unchecked Sendable { var text: String? }
+  func stop(_ confirmed: [CheckoutProcesses.Leftover]) -> String? {
+    let answer = Answer(), done = DispatchSemaphore(value: 0)
+    Task.detached {
+      answer.text = await CheckoutProcesses.stop(confirmed, in: busy, grace: 1)
+      done.signal()
+    }
+    done.wait()
+    return answer.text
+  }
+  let first = found(polite), second = found(stubborn)
+  t.expect(first.first?.arguments.contains("sleep 0.1") == true, "arguments are shown")
+  var reused = first
+  reused[0].started += 1
+  t.expect(stop(reused) != nil)
+  t.expect(polite.isRunning && stubborn.isRunning, "another process with the same number is left alone")
+  t.expect(stop(first) != nil, "an unconfirmed one is named")
+  t.expect(!polite.isRunning && stubborn.isRunning, "only the confirmed one is stopped")
+  t.eq(stop(second), nil)
+  t.expect(!stubborn.isRunning, "ignoring SIGTERM")
+
   // Why an agent can't start: the worktree wording only when the whole checkout is gone.
   var gone = ThreadInfo(projectID: UUID(), agent: "claude", cwd: wtRoot + "/nowhere", branch: "feat/x", isWorktree: true)
   t.expect(gone.missingFolderMessage?.contains("Recreate it") == true)

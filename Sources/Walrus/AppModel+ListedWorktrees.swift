@@ -2,7 +2,7 @@ import AppKit
 import WalrusCore
 
 extension AppModel {
-  /// Unlike single-chat removal, leaves running terminals alone and refuses an uncertain checkout.
+  /// Unlike single-chat removal, stops nothing without asking and refuses an uncertain checkout.
   func removeChatlessWorktree(_ row: WorktreeSummary, project: Project) {
     guard !Snapshots.isIsolatedRun, row.owner == nil else { return }
     Task {
@@ -20,7 +20,14 @@ extension AppModel {
       if let warning { showWorktreeNames(warning, in: alert) }
       guard await confirmCleanup(alert, button: "Remove Worktree") else { return }
       let item = ListedWorktreeRemoval(row, repo: project.path, managedRoot: nil)
-      if let reason = await removeListed(item, project: project) {
+      var reason = listedRefusal(item, project: project)
+      if reason == nil {
+        languageServers.stop(in: row.id)
+        await waitForLanguageServers(in: row.id)
+        reason = await clearLeftovers(in: row.id, name: row.name, ask: true)
+      }
+      if reason == nil { reason = await removeListed(item, project: project) }
+      if let reason {
         postNotification(.error, "Removal needs attention for “\(row.name)”", reason)
       }
     }
