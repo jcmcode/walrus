@@ -62,10 +62,15 @@ enum MarkdownParser {
   static func purgeCache() { cache.removeAllObjects() }
 
   /// Lets a remounted lazy row lay out its finished message immediately.
-  static func cachedBlocks(_ text: String, messageID: String?) -> [MDBlock]? {
-    guard let messageID, let document = cache.object(forKey: "\(themeKey)/message/\(messageID)" as NSString),
+  static func cachedBlocks(_ text: String, messageID: String?, joinsLines: Bool = false) -> [MDBlock]? {
+    guard let messageID,
+      let document = cache.object(forKey: key(joinsLines: joinsLines, "message/\(messageID)")),
       document.text == text else { return nil }
     return document.blocks
+  }
+
+  private static func key(joinsLines: Bool, _ source: String) -> NSString {
+    "\(themeKey)/\(joinsLines ? "joined/" : "")\(source)" as NSString
   }
 
   /// Off the main thread, so switching to a thread renders cached markdown on the first frame. The
@@ -79,8 +84,8 @@ enum MarkdownParser {
 
   /// One version per message, including the highlighted code. On append, restarts after the last
   /// completed blank line or closing fence outside a code block.
-  static func blocks(_ text: String, messageID: String?) -> [MDBlock] {
-    let key = "\(themeKey)/\(messageID.map { "message/\($0)" } ?? "text/\(text.hashValue)")" as NSString
+  static func blocks(_ text: String, messageID: String?, joinsLines: Bool = false) -> [MDBlock] {
+    let key = key(joinsLines: joinsLines, messageID.map { "message/\($0)" } ?? "text/\(text.hashValue)")
     let previous = cache.object(forKey: key)
     if let previous, previous.text == text { return previous.blocks }
 
@@ -94,7 +99,7 @@ enum MarkdownParser {
     }
     var tail = Checkpoint()
     let source = prefix.bytes == 0 ? text : String(decoding: text.utf8.dropFirst(prefix.bytes), as: UTF8.self)
-    blocks += parse(source, checkpoint: &tail)
+    blocks += parse(source, checkpoint: &tail, joinsLines: joinsLines, isStart: prefix.bytes == 0)
     let end = Checkpoint(bytes: prefix.bytes + tail.bytes, blocks: prefix.blocks + tail.blocks)
     cache.setObject(Document(text, blocks: blocks, checkpoint: end), forKey: key, cost: text.utf8.count)
     return blocks
@@ -115,10 +120,31 @@ enum MarkdownParser {
         a[run.range].foregroundColor = Theme.blue
       }
     }
+    linkBareURLs(&a)
     return a
   }
 
-  private static func parse(_ text: String, checkpoint: inout Checkpoint, quoteDepth: Int = 0) -> [MDBlock] {
+  private static let urlDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+  /// A written-out `http://…` is a link too, as agents rarely bracket one. Code spans and existing
+  /// links are left as they are; anything without a scheme stays text.
+  private static func linkBareURLs(_ a: inout AttributedString) {
+    let plain = String(a.characters)
+    guard plain.contains("://"), let urlDetector else { return }
+    for match in urlDetector.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) {
+      guard let url = match.url, let found = Range(match.range, in: plain),
+        plain[found].lowercased().hasPrefix("http://") || plain[found].lowercased().hasPrefix("https://"),
+        let range = Range<AttributedString.Index>(match.range, in: a),
+        !a[range].runs.contains(where: { $0.link != nil || $0.inlinePresentationIntent?.contains(.code) == true })
+      else { continue }
+      a[range].link = url
+      a[range].foregroundColor = Theme.blue
+    }
+  }
+
+  private static func parse(
+    _ text: String, checkpoint: inout Checkpoint, joinsLines: Bool, isStart: Bool = false, quoteDepth: Int = 0
+  ) -> [MDBlock] {
     let raw = text.utf8.split(separator: 10, omittingEmptySubsequences: false)
     let lines = raw.enumerated().map { i, bytes in
       String(decoding: i + 1 < raw.count && bytes.last == 13 ? bytes.dropLast() : bytes[...], as: UTF8.self)
@@ -126,15 +152,38 @@ enum MarkdownParser {
     var out: [MDBlock] = []
     var para: [String] = []
     var list: [MDListItem] = []
+    var itemLines: [String] = []  // the last list item's source, when joining
     var i = 0
+    // A file's front matter is a list of settings, not a paragraph to join.
+    var frontMatterEnd = 0
+    if joinsLines, isStart, lines.count > 2, lines[0] == "---", lines[1].contains(":"),
+      let end = lines.dropFirst().prefix(while: { !$0.isEmpty }).firstIndex(of: "---")
+    {
+      frontMatterEnd = end
+    }
+    var openHTML: String?  // what closes the HTML comment or <pre> the parser is inside
 
     func flushPara() {
       if !para.isEmpty {
-        out.append(.paragraph(inline(para.joined(separator: "\n"))))
+        var joins = joinsLines && i > frontMatterEnd
+        if joinsLines {
+          // Blank lines split a comment into several paragraphs, none of which may join.
+          if openHTML != nil { joins = false }
+          openHTML = MarkdownLines.openHTML(openHTML, after: para)
+        }
+        out.append(.paragraph(inline(joins ? MarkdownLines.joined(para) : para.joined(separator: "\n"))))
         para = []
       }
     }
+    /// Parsed as one, so bold or a link may wrap too. Once per item, however many lines it has.
+    func closeItem() {
+      if itemLines.count > 1, !list.isEmpty {
+        list[list.count - 1].text = inline(MarkdownLines.joined(itemLines))
+      }
+      itemLines = []
+    }
     func flushList() {
+      closeItem()
       if !list.isEmpty {
         out.append(.list(list))
         list = []
@@ -156,13 +205,12 @@ enum MarkdownParser {
       let trimmed = line.trimmingCharacters(in: .whitespaces)
 
       // fenced code (also tolerates an unterminated fence while streaming)
-      if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+      if let fence = MarkdownFence(opening: trimmed) {
         flush()
-        let fence = String(trimmed.prefix(3))
-        let lang = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces)
+        let lang = fence.info
         var code: [String] = []
         i += 1
-        while i < lines.count, !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix(fence) {
+        while i < lines.count, !fence.isClosed(by: lines[i]) {
           code.append(lines[i])
           i += 1
         }
@@ -185,13 +233,13 @@ enum MarkdownParser {
       // GFM table: a header row followed by a separator row like | --- | --- |
       if i + 1 < lines.count, trimmed.contains("|"), isTableSeparator(lines[i + 1]) {
         flush()
-        let headers = splitTableRow(trimmed).map(inline)
+        let headers = MarkdownTable.cells(trimmed).map(inline)
         i += 2
         var rows: [[AttributedString]] = []
         while i < lines.count {
           let rt = lines[i].trimmingCharacters(in: .whitespaces)
           guard rt.contains("|") else { break }
-          var cells = splitTableRow(rt).prefix(headers.count).map(inline)
+          var cells = MarkdownTable.cells(rt, columns: headers.count).map(inline)
           while cells.count < headers.count { cells.append(AttributedString("")) }
           rows.append(cells)
           i += 1
@@ -229,22 +277,26 @@ enum MarkdownParser {
         // A line of thousands of ">" characters would recurse through the parser and SwiftUI layout
         // once per character. The remaining text is kept literally.
         let inner: [MDBlock] = quoteDepth < 24
-          ? parse(contents, checkpoint: &nested, quoteDepth: quoteDepth + 1)
+          ? parse(contents, checkpoint: &nested, joinsLines: joinsLines, quoteDepth: quoteDepth + 1)
           : [.paragraph(AttributedString(contents))]
         out.append(.quote(inner))
         continue
       }
-      if let item = listItem(line, trimmed: trimmed) {
+      if let (item, body) = listItem(line, trimmed: trimmed) {
         flushPara()
+        closeItem()
         list.append(item)
+        if joinsLines { itemLines = [body] }
         i += 1
         continue
       }
       // Continuation of a list item: indented text right after it.
       if !list.isEmpty, line.hasPrefix(" ") || line.hasPrefix("\t") {
-        var last = list.removeLast()
-        last.text = last.text + AttributedString("\n") + inline(trimmed)
-        list.append(last)
+        if joinsLines {
+          itemLines.append(line)  // `line` keeps a hard break's spaces
+        } else {
+          list[list.count - 1].text += AttributedString("\n") + inline(trimmed)
+        }
         i += 1
         continue
       }
@@ -258,18 +310,9 @@ enum MarkdownParser {
 
   private static func isTableSeparator(_ line: String) -> Bool {
     guard line.contains("|") else { return false }
-    let cells = splitTableRow(line)
+    let cells = MarkdownTable.cells(line)
     return !cells.isEmpty && cells.allSatisfy { cell in
       cell.contains("-") && cell.allSatisfy { $0 == "-" || $0 == ":" }
-    }
-  }
-
-  private static func splitTableRow(_ line: String) -> [String] {
-    var s = line.trimmingCharacters(in: .whitespaces)
-    if s.hasPrefix("|") { s.removeFirst() }
-    if s.hasSuffix("|") { s.removeLast() }
-    return s.split(separator: "|", omittingEmptySubsequences: false).map {
-      $0.trimmingCharacters(in: .whitespaces)
     }
   }
 
@@ -279,7 +322,13 @@ enum MarkdownParser {
     return (n, String(t.dropFirst(n + 1)).trimmingCharacters(in: .whitespaces))
   }
 
-  private static func listItem(_ line: String, trimmed t: String) -> MDListItem? {
+  /// The item and its source text. `t` has lost the line's trailing spaces, which mark a hard break,
+  /// so the source comes from `line`.
+  private static func listItem(_ line: String, trimmed t: String) -> (MDListItem, String)? {
+    let trailing = String(line.reversed().prefix { $0 == " " })
+    func item(_ indent: Int, _ marker: String, _ body: String) -> (MDListItem, String) {
+      (MDListItem(indent: indent, marker: marker, text: inline(body)), body + trailing)
+    }
     var spaces = 0
     for c in line {
       if c == " " { spaces += 1 } else if c == "\t" { spaces += 4 } else { break }
@@ -294,14 +343,13 @@ enum MarkdownParser {
         marker = "☑"
         body = String(body.dropFirst(4))
       }
-      return MDListItem(indent: spaces / 2, marker: marker, text: inline(body))
+      return item(spaces / 2, marker, body)
     }
     let digits = t.prefix(10).prefix(while: \.isNumber)
     if !digits.isEmpty, digits.count < 10 {
       let rest = t.dropFirst(digits.count)
       if rest.hasPrefix(". ") || rest.hasPrefix(") ") {
-        return MDListItem(
-          indent: spaces / 2, marker: String(digits) + ".", text: inline(String(rest.dropFirst(2))))
+        return item(spaces / 2, String(digits) + ".", String(rest.dropFirst(2)))
       }
     }
     return nil
@@ -315,6 +363,8 @@ struct MarkdownView: View, Equatable {
   var messageID: String?
   /// One selectable view per run of prose, so a drag can select across blocks.
   var selectableProse = false
+  /// Reads as a Markdown file: lines that only wrap are joined. Chat keeps its breaks.
+  var joinsLines = false
   @State private var rendered: Rendered?
   @State private var requests: AsyncStream<String>.Continuation?
 
@@ -322,27 +372,32 @@ struct MarkdownView: View, Equatable {
   private struct RenderKey: Equatable {
     let messageID: String?
     let theme: String
+    /// Saving a previewed file under another extension changes it in place.
+    let joinsLines: Bool
   }
 
   /// The source and theme let the parse task skip a redundant view update.
   private struct Rendered {
     let text: String
     let theme: String
+    let joinsLines: Bool
     let blocks: [MDBlock]
   }
 
-  init(text: String, messageID: String? = nil, selectableProse: Bool = false) {
+  init(text: String, messageID: String? = nil, selectableProse: Bool = false, joinsLines: Bool = false) {
     self.text = text
     self.messageID = messageID
     self.selectableProse = selectableProse
+    self.joinsLines = joinsLines
     // Seeded from the cache so a mounted message lays out once, at its final height.
-    _rendered = State(initialValue: MarkdownParser.cachedBlocks(text, messageID: messageID).map {
-      Rendered(text: text, theme: Theme.palette.colorCacheKey, blocks: $0)
+    _rendered = State(initialValue: MarkdownParser.cachedBlocks(text, messageID: messageID, joinsLines: joinsLines).map {
+      Rendered(text: text, theme: Theme.palette.colorCacheKey, joinsLines: joinsLines, blocks: $0)
     })
   }
 
   static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.messageID == rhs.messageID && lhs.text == rhs.text && lhs.selectableProse == rhs.selectableProse
+      && lhs.joinsLines == rhs.joinsLines
   }
 
   @Environment(\.isLazyTranscriptHistory) private var synchronous
@@ -353,9 +408,9 @@ struct MarkdownView: View, Equatable {
   private static let synchronousLimit = 24_000
 
   var body: some View {
-    let blocks = rendered?.blocks ?? MarkdownParser.cachedBlocks(text, messageID: messageID)
+    let blocks = rendered?.blocks ?? MarkdownParser.cachedBlocks(text, messageID: messageID, joinsLines: joinsLines)
       ?? (synchronous && text.utf8.count <= Self.synchronousLimit
-        ? MarkdownParser.blocks(text, messageID: messageID) : [])
+        ? MarkdownParser.blocks(text, messageID: messageID, joinsLines: joinsLines) : [])
     VStack(alignment: .leading, spacing: 10) {
       if selectableProse {
         let segments = ProseSegment.split(blocks)
@@ -374,7 +429,7 @@ struct MarkdownView: View, Equatable {
     .foregroundStyle(Theme.text)
     .frame(maxWidth: .infinity, alignment: .leading)
     .resolvingFileLinks(in: text)  // clickable file paths (Views/Viewer/FileLinks.swift)
-    .task(id: RenderKey(messageID: messageID, theme: Theme.palette.colorCacheKey)) {
+    .task(id: RenderKey(messageID: messageID, theme: Theme.palette.colorCacheKey, joinsLines: joinsLines)) {
       let theme = Theme.palette.colorCacheKey
       let (stream, input) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
       requests = input
@@ -383,17 +438,17 @@ struct MarkdownView: View, Equatable {
       for await source in stream {
         guard !Task.isCancelled else { break }
         // Already showing these blocks (seeded from the cache on mount).
-        if let rendered, rendered.text == source, rendered.theme == theme { continue }
+        if let rendered, rendered.text == source, rendered.theme == theme, rendered.joinsLines == joinsLines { continue }
         let blocks: [MDBlock]
-        if let cached = MarkdownParser.cachedBlocks(source, messageID: messageID) {
+        if let cached = MarkdownParser.cachedBlocks(source, messageID: messageID, joinsLines: joinsLines) {
           blocks = cached
         } else {
-          blocks = await Task.detached(priority: .userInitiated) { [messageID] in
-            MarkdownParser.blocks(source, messageID: messageID)
+          blocks = await Task.detached(priority: .userInitiated) { [messageID, joinsLines] in
+            MarkdownParser.blocks(source, messageID: messageID, joinsLines: joinsLines)
           }.value
         }
         guard !Task.isCancelled else { break }
-        rendered = Rendered(text: source, theme: theme, blocks: blocks)
+        rendered = Rendered(text: source, theme: theme, joinsLines: joinsLines, blocks: blocks)
       }
     }
     .onChange(of: text) { _, text in requests?.yield(text) }

@@ -262,6 +262,9 @@ struct ProjectContextMenu: View {
       Button("Reveal in Finder") {
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: current.path)
       }
+      if model.hasExternalEditor {
+        Button("Open in External Editor") { model.openFolderInExternalEditor(current.path) }
+      }
     }
     Divider()
     Button("Remove Project…", role: .destructive) { model.projectPrompts.removal = current }

@@ -138,6 +138,8 @@ private struct TerminalPanelBar: View {
                 renameText: $renameText,
                 onSelect: { model.selectTerminalTab(tab, in: place) },
                 onClose: { model.closeTerminalTab(tab, in: place) },
+                onCloseOthers: { model.closeOtherTerminalTabs(than: tab, in: place) },
+                onInsertOutput: model.terminalOutputChat == nil ? nil : { model.sendOutput(of: tab) },
                 onStartRename: {
                   renameText = tab.displayTitle
                   renamingID = tab.id

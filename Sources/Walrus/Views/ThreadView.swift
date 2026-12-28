@@ -210,7 +210,8 @@ private struct ThreadStatusLine<Leading: View>: View {
   var body: some View {
     HStack(spacing: 6) {
       leading
-      Text(text).lineLimit(1).truncationMode(.middle)
+      // Two lines: cut in the middle, a sentence loses what it says.
+      Text(text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
     }
     .font(Theme.ui(11.5))
     .foregroundStyle(Theme.textMuted)
@@ -234,13 +235,14 @@ struct BringingBranchLine: View {
   let branch: String
   let device: String
   var body: some View {
-    ThreadStatusLine(text: "Bringing “\(branch)” from \(device)…") {
+    ThreadStatusLine(text: "Bringing “\(ThreadTitleCluster.middleTruncate(branch, 40))” from \(device)…") {
       ProgressView().controlSize(.mini)
     }
   }
 }
 
 struct AgentUnavailableBanner: View {
+  @Environment(AppModel.self) private var model
   let message: String
   /// Links to Devices settings instead of general Settings.
   var devices = false
@@ -249,7 +251,16 @@ struct AgentUnavailableBanner: View {
       Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.amber)
       Text(message).font(Theme.ui(12)).foregroundStyle(Theme.text)
       Spacer()
-      AgentSettingsButton(devices: devices)
+      if model.sessionHostError == nil {
+        AgentSettingsButton(devices: devices)
+      } else if model.reconnectingHost {
+        ProgressView().controlSize(.mini)
+      } else if model.offersHostReconnect {
+        Button { model.reconnectSessionHost() } label: {
+          Text("Reconnect").font(Theme.ui(11.5, .medium)).foregroundStyle(Theme.accent)
+        }
+        .buttonStyle(.plain)
+      }
     }
     .slimBanner(border: Theme.amber.opacity(0.35))
   }

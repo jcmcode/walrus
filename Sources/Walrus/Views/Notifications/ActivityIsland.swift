@@ -162,11 +162,14 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
       pin(appeared)
     }
     if next != activity { activity = next }
+    // A reply whose row has left the island could no longer be seen or sent.
+    for id in drafts.keys where !next.rows.contains(where: { $0.id == id }) { handOffDrafts(only: id) }
     if let id = replyTo, !next.rows.contains(where: { $0.id == id }) { replyTo = nil }
     updatePanel()
   }
 
   func stop() {
+    handOffDrafts()
     stopped = true
     settleTask?.cancel()
     settleTask = nil
@@ -276,10 +279,10 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
     refresh()
     guard let row = activity.rows.first(where: { $0.id == id }), canMessage(row),
-      let session = model.existingSession(id) else { return }
-    session.send(text)
-    if session.status == .error { refresh(); return }
+      let session = model.existingSession(id), session.acceptsSends else { return }
+    // A send that fails returns the text to the message box, so it never stays here as well.
     drafts[id] = nil
+    session.send(text)
     back()
   }
 
@@ -290,11 +293,26 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   func open(_ row: IslandActivity.Row) {
     guard expanded || activity.activePeek?.id == row.id, let current = model.threadInfo(for: row.id),
       let owner = IslandActivity.owner(of: current, in: model.threads) else { return }
+    // Before collapsing, which keeps a reply open while it has text. Editing ends first so the field
+    // can't write the text back.
+    panel?.makeFirstResponder(nil)
+    handOffDrafts(only: row.id)
     collapse()
     SubagentNavigator.shared.close()
     model.select(owner)
     if owner != current.id {
       SubagentNavigator.shared.open(.session(threadID: current.id), owner: owner)
+    }
+  }
+
+  /// Moves typed replies into their threads' message boxes, which keep them. Nothing is sent.
+  func handOffDrafts(only id: UUID? = nil) {
+    for (thread, text) in drafts where id == nil || id == thread {
+      drafts[thread] = nil
+      if replyTo == thread { replyTo = nil }
+      guard model.threadInfo(for: thread) != nil,
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+      model.insertIntoComposer(text, thread: thread, focus: false)
     }
   }
 

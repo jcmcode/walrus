@@ -37,7 +37,22 @@ final class AppModel {
   static let viewDefaults: UserDefaults? = Snapshots.isIsolatedRun ? nil : .standard
 
   @ObservationIgnored private(set) var sessionHost: SessionHostClient?
+  /// Set while there is no working host: chats can't start until `reconnectSessionHost` gets one.
   private(set) var sessionHostError: String?
+  private(set) var reconnectingHost = false
+  /// Being started by a reconnect. Quitting or updating meanwhile gives it up.
+  @ObservationIgnored private var pendingSessionHost: SessionHostClient?
+  /// False when the host's program itself is missing: only a new launch can help.
+  var offersHostReconnect: Bool { sessionHostError != nil && (sessionHost != nil || Snapshots.isIsolatedRun) }
+  /// For snapshots: as with a lost host, or back to normal.
+  func previewHostStopped(_ stopped: Bool, reconnecting: Bool = false) {
+    guard Snapshots.isIsolatedRun else { return }
+    sessionHostError = stopped ? (reconnecting ? Self.hostReconnecting : Self.hostStopped) : nil
+    reconnectingHost = reconnecting
+  }
+  @ObservationIgnored private var hostReconnects = HostReconnects()
+  /// Chats that were working when the link was lost.
+  @ObservationIgnored private var interruptedThreads: Set<UUID> = []
   var sessionHostUpdatePending = false
   @ObservationIgnored private var nextHostUpdateCheck = Date.distantPast
   @ObservationIgnored private var didHandOff = false
@@ -213,8 +228,8 @@ final class AppModel {
   @ObservationIgnored private var recentPanes: [UUID] = []
   /// Browser pages the user detached: re-showing one must not make it a companion again.
   @ObservationIgnored private var detachedBrowsers = Set<UUID>()
-  /// Terminals whose close (`requestCloseScratch`) is waiting on tmux or its alert.
-  @ObservationIgnored var pendingScratchCloses = Set<UUID>()
+  /// Terminal sessions whose close (`confirmEndingTerminals`) is waiting on tmux or its alert.
+  @ObservationIgnored var pendingTerminalCloses = Set<String>()
   /// Chats with terminals stashed off screen. Each row observes only its own entry.
   @ObservationIgnored private var stashedTerminalOwners = Set<UUID>()
 
@@ -463,21 +478,40 @@ final class AppModel {
   var newChatProject: UUID?
   /// Projects whose new chat is starting: shows progress and blocks double sends.
   var newChatStarting: Set<UUID> = []
+  /// Bumped when `newChatAttachments` was changed from outside the new chat on screen.
+  var newChatTrayRevision = 0
   /// The last failed new-chat send per project, shown in its composer until the next send.
   var newChatErrors: [UUID: String] = [:]
-  /// Memory only, and not observed: only the new-chat view reads it, on appear.
-  @ObservationIgnored var newChatDrafts: [UUID: String] = [:]
+  /// Saved with the drafts, by project. Not observed: only the new-chat view reads it, on appear.
+  @ObservationIgnored var newChatDrafts: [UUID: String] = [:] { didSet { saveNewChats() } }
   /// True while handing off `newChatAttachments`, so `didSet` doesn't discard the staged files.
   @ObservationIgnored private var takingNewChatAttachments = false
-  /// Memory only: staged copies are discarded when replaced, removed, or at quit.
+  /// Saved like `newChatDrafts`. Staged copies are discarded when replaced or removed.
   @ObservationIgnored var newChatAttachments: [UUID: [Attachment]] = [:] {
     didSet {
+      saveNewChats()
       guard !takingNewChatAttachments else { return }
       var seen = Set((Array(newChatAttachments.values) + draftAttachments.values).joined().map(\.path))
       let removed = oldValue.values.joined().filter { seen.insert($0.path).inserted }
       guard !removed.isEmpty else { return }
       Task.detached(priority: .utility) { for a in removed { AttachmentStaging.discard(a) } }
     }
+  }
+
+  /// A first message on its way to a thread that doesn't exist yet. Making a worktree takes a while,
+  /// and a quit or crash then must not lose it.
+  @ObservationIgnored var newChatSending: [UUID: DraftStore.NewChat] = [:] { didSet { saveNewChats() } }
+
+  private func saveNewChats() {
+    var chats = newChatSending
+    for (id, text) in newChatDrafts where !text.isEmpty {
+      let sending = chats[id]?.text ?? ""
+      chats[id, default: .init()].text = sending.isEmpty ? text : sending + "\n\n" + text
+    }
+    for (id, files) in newChatAttachments {
+      chats[id, default: .init()].attachments = AttachmentStaging.merge(chats[id]?.attachments ?? [], files)
+    }
+    draftStore.saveNewChats(chats)
   }
 
   /// Clears the attachments without discarding their staged files: the caller takes ownership.
@@ -497,6 +531,12 @@ final class AppModel {
   var openRambleID: UUID?
   /// Transient notices (e.g. the planner replied without a plan).
   var rambleNotices: [UUID: String] = [:]
+  /// What each open Ramble's box holds, which its debounced save may not have written yet.
+  @ObservationIgnored var rambleTyping: [UUID: String] = [:]
+  /// A title still being edited, for a quit, which ends no editing.
+  @ObservationIgnored var rambleTitling: [UUID: String] = [:]
+  /// The ramble whose box has the keyboard; it doesn't delete itself meanwhile.
+  @ObservationIgnored var rambleFocused: UUID?
   /// Rambles whose new planner is still getting its project brief (counts as busy).
   var ramblePreparing: Set<UUID> = []
   var statusRuns: [UUID: StatusRun] = [:]
@@ -608,6 +648,7 @@ final class AppModel {
   private(set) var fileIndexErrors: [String: String] = [:]
   /// So the palette and composer don't re-run a slow failing `git ls-files` on every open.
   @ObservationIgnored private var fileIndexFailedAt: [String: Date] = [:]
+  @ObservationIgnored private var fileIndexFreshUntil: [String: TimeInterval] = [:]
   @ObservationIgnored private var indexingDirectories: [String: Task<[String], Never>] = [:]
 
   /// The changes are on screen: a tab of the editor in Code view, else the panel on the right.
@@ -684,13 +725,17 @@ final class AppModel {
     }
   }
 
-  func refreshFileIndex(for cwd: String) {
-    Task { _ = await loadFileIndex(for: cwd) }
+  /// For a file search about to start: files come and go while agents work. The old list stays up
+  /// meanwhile. A scan is reused for a few seconds, or longer where it is slow.
+  func freshenFileIndex(for cwd: String) async {
+    if fileIndex[cwd] != nil, let fresh = fileIndexFreshUntil[cwd], fresh > ProcessInfo.processInfo.systemUptime { return }
+    _ = await loadFileIndex(for: cwd, keepingOld: true)
   }
 
   /// Callers share one disk scan per checkout. A failed listing leaves `fileIndex[cwd]` nil;
-  /// retries are spaced 10 s apart unless `force` (the Refresh button).
-  func loadFileIndex(for cwd: String, force: Bool = false) async -> [String] {
+  /// retries are spaced 10 s apart unless `force` (the Refresh button). `keepingOld`: a list there
+  /// already outlives a failure, such as Git timing out.
+  func loadFileIndex(for cwd: String, force: Bool = false, keepingOld: Bool = false) async -> [String] {
     guard !RemoteAnchor.isAnchor(cwd) else { return [] }
     if !force, let failed = fileIndexFailedAt[cwd], Date().timeIntervalSince(failed) < 10 {
       return fileIndex[cwd] ?? []
@@ -700,15 +745,27 @@ final class AppModel {
       guard force else { return files }
       if let newer = indexingDirectories[cwd] { return await newer.value }
     }
+    let known = fileIndex[cwd]
     let pending = Task {
-      let listing = await Task.detached(priority: .utility) { FileIndex.listing(cwd: cwd) }.value
-      let files = listing.files.sorted()
+      // Sorted and compared there too: a big repository has tens of thousands of paths.
+      let (listing, files, changed, took) = await Task.detached(priority: .utility) {
+        let started = ProcessInfo.processInfo.systemUptime
+        let listing = FileIndex.listing(cwd: cwd)
+        let files = listing.files.sorted()
+        return (listing, files, files != known, ProcessInfo.processInfo.systemUptime - started)
+      }.value
+      fileIndexFreshUntil[cwd] = ProcessInfo.processInfo.systemUptime + max(5, took * 10)
+      if listing.error != nil, keepingOld, let old = fileIndex[cwd] {
+        fileIndexFailedAt[cwd] = Date()
+        indexingDirectories[cwd] = nil
+        return old
+      }
       if listing.error != nil {
         fileIndexFailedAt[cwd] = Date()
         if fileIndex[cwd] != nil { fileIndex[cwd] = nil }
       } else {
         fileIndexFailedAt[cwd] = nil
-        if fileIndex[cwd] != files { fileIndex[cwd] = files }
+        if changed { fileIndex[cwd] = files }
       }
       if fileIndexErrors[cwd] != listing.error { fileIndexErrors[cwd] = listing.error }
       indexingDirectories[cwd] = nil
@@ -732,7 +789,7 @@ final class AppModel {
   }
 
   private func syncUnreadThreads() {
-    let next = notifications.unreadThreadIDs
+    let next = notificationPrefs.state.mergedUnread(with: notifications.unreadThreadIDs)
     for id in next.symmetricDifference(unreadThreads) {
       withMutation(keyPath: \Self.[unread: id]) {
         if next.contains(id) { unreadThreads.insert(id) } else { unreadThreads.remove(id) }
@@ -740,14 +797,24 @@ final class AppModel {
     }
   }
 
-  /// Only `threadBecameVisible`, which decides when a thread has been seen, should call this.
-  func markThreadRead(_ id: UUID) {
-    guard unreadThreads.contains(id) else { return }
-    notifications.markRead(thread: id)
-    persistNotifications()
+  /// Only `threadBecameVisible` (or explicit Mark as Read) should call this.
+  /// `keepingManual` settles real news for a held chat without clearing its manual unread flag.
+  func markThreadRead(_ id: UUID, keepingManual: Bool = false) {
+    let wasManual = !keepingManual && notificationPrefs.state.isManuallyUnread(id)
+    let wasFeed = notifications.unreadThreadIDs.contains(id)
+    guard wasManual || wasFeed || (!keepingManual && unreadThreads.contains(id)) else { return }
+    if wasManual { notificationPrefs.update { $0.setManuallyUnread(false, thread: id) } }
+    if wasFeed {
+      notifications.markRead(thread: id)
+      persistNotifications()
+    }
+    syncUnreadThreads()
   }
-  @ObservationIgnored private(set) lazy var notificationPrefs = NotificationPrefs(
-    url: stateDir.appendingPathComponent("notification-state.json"))
+  @ObservationIgnored private(set) lazy var notificationPrefs: NotificationPrefs = {
+    let prefs = NotificationPrefs(url: stateDir.appendingPathComponent("notification-state.json"))
+    prefs.onManualUnreadChanged = { [weak self] in self?.syncUnreadThreads() }
+    return prefs
+  }()
   var running = 0
   var activeThreadIDs: [UUID] = []
   var collapsedProjects: Set<UUID> = []
@@ -760,6 +827,7 @@ final class AppModel {
     guard merged != draft else { return }
     existingSession(thread)?.cancelComposerFileCheck()
     drafts[thread] = merged
+    promptRecall.rewritten(thread, to: merged)
     draftRestores[thread, default: 0] += 1
     if focus {
       if let closed = closedChat, closed.id == thread {
@@ -808,6 +876,24 @@ final class AppModel {
         dropped.folders.map(\.lastPathComponent), to: deviceName(info))
     } else {
       insertIntoComposer(AttachmentStaging.folderMentions(dropped.folders, cwd: info.cwd), thread: thread)
+    }
+  }
+
+  /// Puts a sent message back in the message box. Its text waits for the copies of its files, so a
+  /// quick Return can't send it without them.
+  func reusePrompt(_ text: String, attachments: [Attachment], thread: UUID) {
+    guard !attachments.isEmpty else { return insertIntoComposer(text, thread: thread) }
+    Task {
+      let files = await Task.detached(priority: .userInitiated) {
+        attachments.compactMap { AttachmentStaging.reused($0) }
+      }.value
+      guard threadInfo(for: thread) != nil else {
+        await Task.detached(priority: .utility) { for a in files { AttachmentStaging.discard(a) } }.value
+        return
+      }
+      if files.count < attachments.count, !Snapshots.isIsolatedRun { NSSound.beep() }
+      attach(files, to: thread)
+      insertIntoComposer(text, thread: thread)
     }
   }
 
@@ -906,6 +992,9 @@ final class AppModel {
     // file without the drafts (maybe returned prompts) of threads the index is missing.
     drafts = draftStore.load(keeping: readable.map { Set($0.threads.map(\.id)) })
     draftAttachments = draftStore.loadAttachments(keeping: readable.map { Set($0.threads.map(\.id)) })
+    let newChats = draftStore.loadNewChats(keeping: readable.map { Set($0.projects.map(\.id)) })
+    newChatDrafts = newChats.mapValues(\.text).filter { !$0.value.isEmpty }
+    newChatAttachments = newChats.mapValues(\.attachments).filter { !$0.value.isEmpty }
     if !loaded.readable, FileManager.default.fileExists(atPath: store.stateURL.path) { draftStore.keepBadCopy() }
     let savedTabs = savedTabs ?? Self.loadEditorTabs()
     spaces = ProjectSpaces.restore(
@@ -1046,19 +1135,23 @@ final class AppModel {
     }
   }
 
-  private func touch(_ id: UUID) {
-    if let s = sessions[id] { activity[id] = (s.status, s.items.count, Date()) }
+  private func touch(_ id: UUID, at now: Date = Date()) {
+    if let s = sessions[id] { activity[id] = (s.status, s.items.count, now) }
   }
 
-  /// Stops agents for threads nobody is looking at: not selected or busy, no pending permission,
-  /// and idle for `idleReapAfter`. Viewing the thread reconnects.
+  /// Stops agents for threads nobody is looking at: not selected, no work left (a background
+  /// subagent counts), and idle for `idleReapAfter`. Viewing the thread reconnects.
   func reapIdleSessions(now: Date = Date()) {
     trackActivity()
     // Busy agents in background projects are protected below; idle ones reconnect when shown.
     let visible = Set(workspace.threadIDs)
     for (id, s) in sessions where !visible.contains(id) {
       if let pid = s.thread.parentThreadID, sessions[pid]?.isBusy == true { continue }
-      guard s.isConnected, !s.isBusy, s.permission == nil, !s.hasPendingPrompts, s.composerFileCheck == nil,
+      if s.hasWorkForUpdate {
+        touch(id, at: now)  // the clock doesn't see a background subagent's progress
+        continue
+      }
+      guard s.isConnected, s.permission == nil, s.composerFileCheck == nil,
         let a = activity[id], now.timeIntervalSince(a.at) > Self.idleReapAfter
       else { continue }
       s.shutdown()
@@ -1415,6 +1508,19 @@ final class AppModel {
     showBrowser(page)
   }
 
+  /// A web address the browser's URL policy lets the selected chat's page open.
+  func canOpenInWalrusBrowser(_ url: URL) -> Bool {
+    ["http", "https"].contains(url.scheme?.lowercased()) && showingWorkspace && browserThread != nil
+      && (try? BrowserURLPolicy.resolve(url.absoluteString, allowExternal: config.browserAllowExternal)) != nil
+  }
+
+  func openInWalrusBrowser(_ url: URL) {
+    guard canOpenInWalrusBrowser(url), let thread = browserThread else { return NSSound.beep() }
+    if !isBrowserShown(for: thread) { toggleBrowser() }
+    browserAddressFocus = nil  // the address is already known
+    browsers.page(thread: thread.id)?.userOpen(url.absoluteString)
+  }
+
   func resizeSplit(_ id: UUID, fraction: Double) { workspace.resize(id, fraction: fraction) }
 
   // MARK: - Project spaces
@@ -1617,6 +1723,15 @@ final class AppModel {
   func archiveThread(_ thread: ThreadInfo) {
     let subtree = ThreadInfo.subtree(rootedAt: thread.id, in: threads)
     guard let root = subtree.first else { return }
+    // The host keeps an open chat's record and runs its agent: with nobody to tell, the chat would
+    // come back a moment later.
+    if sessionHostError != nil, sessionHost != nil, subtree.contains(where: { sessions[$0.id] != nil }) {
+      if !Snapshots.isIsolatedRun {
+        NSAlert("Couldn’t archive “\(root.title)”", "The agent service isn’t connected. Reconnect it (⌘K › Reconnect Agent Service), then archive the chat.")
+          .run(on: mainWindow)
+      }
+      return
+    }
     for member in subtree.reversed() {
       browsers.retire(thread: member.id)
       sessions[member.id]?.shutdown()
@@ -1624,6 +1739,7 @@ final class AppModel {
       if let sessionHost { sessionHost.cancelSubagentSpawns(member.id) }
       else { subagentCoordinator.noteSessionCancelled(member.id) }
     }
+    for member in subtree { OpenInTerminal.stopForArchive(member, model: self) }
     updateThread(root.id, save: false) { $0.archived = true }
     forgetThread(root)
     persist()
@@ -1701,11 +1817,24 @@ final class AppModel {
 
   var selectedThread: ThreadInfo? { selection.flatMap(threadInfo(for:)) }
 
+  /// The selected thread, or the chat owning the selected terminal or browser — never a chat
+  /// closed beside the editor (`closedChat`).
+  var activeChat: ThreadInfo? {
+    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) }
+  }
+
+  /// The active chat when its pane is actually visible (not hidden behind a board, code, a
+  /// zoomed companion terminal/browser, or closed beside the editor), so destructive or mutating
+  /// commands never hit a chat the user can't see.
+  var visibleChat: ThreadInfo? {
+    showingWorkspace && !codeHidesPanes ? watchedPane.flatMap(threadInfo(for:)) : nil
+  }
+
   /// The selected thread, or the chat owning the selected terminal or browser, so panels don't come
   /// and go with the keyboard. A chat closed beside the code still names the checkout
   /// (`closedChat`).
   var chromeThread: ThreadInfo? {
-    selectedThread ?? selection.flatMap { workspace.owner(of: $0) }.flatMap { threadInfo(for: $0) } ?? closedChat
+    activeChat ?? closedChat
   }
 
   func threads(in project: Project) -> [ThreadInfo] {
@@ -1821,6 +1950,7 @@ final class AppModel {
   func previewFiles(_ files: [String], in cwd: String) {
     guard Snapshots.isIsolatedRun else { return }
     fileIndex[cwd] = files
+    fileIndexFreshUntil[cwd] = .infinity
   }
 
   /// For snapshots.
@@ -1976,6 +2106,7 @@ final class AppModel {
     s.onCancel = { [weak self] in
       self?.subagentCoordinator.noteSessionCancelled(thread.id)
     }
+    s.onSettled = { [weak self] in self?.subagentCoordinator.noteSettled(thread.id) }
     s.onPromptsReturned = { [weak self] info, prompts in self?.restoreDraft(info.id, prompts) }
     s.onSubmissionAccepted = { [weak self] _, id in self?.draftStore.confirmSubmissions([id]) }
     self[session: thread.id] = s
@@ -1985,17 +2116,27 @@ final class AppModel {
 
   func existingSession(_ id: UUID) -> ThreadSession? { self[session: id] }
 
+  func savedTranscript(_ id: UUID) async -> [ChatItem] {
+    await Task.detached { [store] in store.loadTranscript(id) }.value
+  }
+
   func status(of thread: ThreadInfo) -> ThreadStatus { self[session: thread.id]?.status ?? .idle }
 
   var attentionCount: Int { sessions.values.filter { !$0.thread.isHidden && $0.status == .needsInput }.count }
 
   var runningCount: Int { sessions.values.filter { !$0.thread.isHidden && $0.isBusy }.count }
 
-  /// Quitting also stops Ramble planners and queued turns. Only Status runs are disposable.
+  /// Quitting also stops Ramble planners, queued turns and background subagents. Only Status runs are disposable.
   var quitBusyCount: Int {
     let shared = StatusHelperCleanup(threads).sharedIDs
+    // Lost, its chats show as stopped. While its process runs, what it was doing may still go on.
+    let lost = sessionHost.map { $0.isLost || $0.closed } == true
+    let running = sessionHost?.isHostRunning == true
+    func works(_ s: ThreadSession) -> Bool {
+      lost ? running && (s.isBusy || s.hasPendingPrompts || interruptedThreads.contains(s.thread.id)) : s.hasWorkForUpdate
+    }
     return sessions.values.filter {
-      ($0.isBusy || $0.hasPendingPrompts) && !outlivesQuit($0)
+      works($0) && !outlivesQuit($0)
         && (shared.contains($0.thread.id)
           || !$0.thread.isStatusHelper(in: statusWorkDir, trackedID: statusRuns[$0.thread.projectID]?.threadID))
     }.count
@@ -2068,6 +2209,8 @@ final class AppModel {
     if newThreadProject?.id == project.id { newThreadProject = nil }
     newChatDrafts[project.id] = nil
     newChatAttachments[project.id] = nil
+    newChatSending[project.id] = nil
+    promptRecall.forget(project.id)
     newChatErrors[project.id] = nil
     forgetCheckouts()
     // The project folder's own terminals go like those of its chats.
@@ -2205,8 +2348,13 @@ final class AppModel {
     // One locked read-modify-write for the batch: Delete All Archived can remove hundreds.
     let deleted = Set(exclusive.map(\.id))
     if !deleted.isEmpty {
+      for id in deleted { notificationPrefs.manualUnreadHold.release(id) }
       notificationPrefs.update { state in
-        deleted.reduce(false) { changed, id in state.setMuted(false, thread: id) || changed }
+        deleted.reduce(false) { changed, id in
+          let unmuted = state.setMuted(false, thread: id)
+          let unreadCleared = state.setManuallyUnread(false, thread: id)
+          return changed || unmuted || unreadCleared
+        }
       }
     }
     for thread in exclusive.reversed() {
@@ -2218,6 +2366,7 @@ final class AppModel {
       activity[thread.id] = nil
       // Any write to `drafts`, even a no-op, invalidates each composer and queues a save.
       if drafts[thread.id] != nil { drafts[thread.id] = nil }
+      promptRecall.forget(thread.id)
       removeAttachments(draftAttachments[thread.id] ?? [], from: thread.id)
       subagentCoordinator.noteThreadDeleted(thread.id)
       if sessionHost == nil { store.deleteTranscript(thread.id) }
@@ -2233,6 +2382,11 @@ final class AppModel {
     removeDeviceWorktrees(onDevices, of: deletion.threads.map(\.id), after: agentsStopped)
     let sharedRecords = Set(ordinary.filter { cleanup.sharedIDs.contains($0.id) })
     threads.removeAll { deleted.contains($0.id) || sharedRecords.contains($0) }
+    var feed = notifications
+    if feed.remove(threads: deleted.union(sharedRecords.map(\.id))) {
+      notifications = feed
+      persistNotifications()
+    }
     for id in Set(exclusive.map(\.projectID)) {
       if let index = projects.firstIndex(where: { $0.id == id }) {
         projects[index].removeFromThreadGroups(deleted)
@@ -2442,6 +2596,8 @@ final class AppModel {
 
   func finishHostUpdate(force: Bool = false) {
     guard sessionHostUpdatePending, !didHandOff, let host = sessionHost else { return }
+    // Lost: nothing to retire until it is back.
+    guard sessionHostError == nil else { return }
     nextHostUpdateCheck = Date().addingTimeInterval(10)
     do {
       if !host.closed {
@@ -2462,60 +2618,150 @@ final class AppModel {
     }
   }
 
-  private func startSessionHost(fresh: Bool = false) {
+  private static let hostStopped = "The agent service stopped. Your chats are saved."
+  private static let hostReconnecting = "Reconnecting to the agent service…"
+
+  private func sessionHostLost(_ message: String) {
+    NSLog("walrus: lost the session host: %@", message)
+    guard !didHandOff else { return }
+    interruptedThreads = Set(sessions.values.filter(\.hasWorkForUpdate).map(\.thread.id))
+    sessionHostError = Self.hostStopped
+    sessionHost?.linkLost(Array(sessions.values), message: Self.hostStopped)
+    retryWorktreeRecovery()
+    if hostReconnects.allowsAutomatic() { reconnectSessionHost() } else { reportHostStopped() }
+  }
+
+  private func reportHostStopped() {
+    postNotification(
+      .error, "Agent service stopped",
+      offersHostReconnect
+        ? "Your chats are saved. Click Reconnect in a chat, or press ⌘K and choose Reconnect Agent Service."
+        : "Quit and reopen Walrus. Your chats are saved.")
+  }
+
+  /// Takes the lost host over again, or starts a new one once its process has ended. One that runs
+  /// but doesn't answer is left alone: its agents may be working.
+  func reconnectSessionHost() {
+    guard sessionHostError != nil, !reconnectingHost, !didHandOff, let lost = sessionHost else { return }
+    reconnectingHost = true
+    sessionHostError = Self.hostReconnecting
+    Task {
+      let state = await lost.findHost()
+      defer { reconnectingHost = false }
+      guard !didHandOff, sessionHost === lost else { return }
+      guard state != .silent else {
+        sessionHostError = "The agent service isn’t responding. If Reconnect doesn’t help, quit and reopen Walrus."
+        return reportHostStopped()
+      }
+      lost.letGo()
+      // A new host boots from the index.
+      persist()
+      await Task.detached { [store] in store.flush() }.value
+      guard !didHandOff, sessionHost === lost else { return }
+      // `lost` stays in place, and with it the way to look for its host again, until the new
+      // client works.
+      defer { pendingSessionHost = nil }
+      do {
+        guard let host = try makeSessionHost(recover: false, reattaching: state == .answering ? lost : nil) else { return }
+        pendingSessionHost = host
+        try await host.startAndConfigure(config, projects: projects)
+        guard !didHandOff, sessionHost === lost else { return host.discard() }
+        if host.isLost { throw SubagentBridgeServer.BridgeError.closed }
+        sessionHost = host
+        host.activate()
+        adoptSessionHost(host)
+        sessionHostReconnected(host)
+      } catch {
+        pendingSessionHost?.discard()
+        guard !didHandOff else { return }
+        NSLog("walrus: could not reconnect the session host: %@", error.localizedDescription)
+        sessionHostError = Self.hostStopped
+        reportHostStopped()
+      }
+    }
+  }
+
+  private func sessionHostReconnected(_ host: SessionHostClient) {
+    // Changed while nobody could be told: settings, deletes, and chats made since (it skips the
+    // ones it runs).
+    syncSubagentBridge()
+    for id in deletedThreadIDs { host.forget(id) }
+    host.index(threads.filter { $0.isStatusAgent != true })
+    if !host.reattached {
+      for id in interruptedThreads {
+        guard let thread = threadInfo(for: id), !thread.isHidden, !thread.isSubagent, !thread.archived else { continue }
+        let notice = "The agent service restarted while this chat was working. Send a message to continue."
+        // In the chat too: one being looked at gets no notification.
+        if let s = sessions[id], s.submissionNotice == nil { s.submissionNotice = notice }
+        notifyError(thread, notice)
+      }
+    }
+    interruptedThreads = []
+    reconnectDeviceTurns()
+  }
+
+  /// A client wired to this model, not started yet. Nil in builds without a host.
+  private func makeSessionHost(recover: Bool, reattaching lost: SessionHostClient? = nil) throws -> SessionHostClient? {
     // SwiftPM development and snapshot runs have no updater: they keep direct sessions.
     guard Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil,
-      let executable = Bundle.main.executableURL else { return }
+      let executable = Bundle.main.executableURL else { return nil }
+    let helper = executable.deletingLastPathComponent().appendingPathComponent("walrus-mcp")
+    let host = try SessionHostClient(helper: helper, store: store,
+      handoffs: stateDir.appendingPathComponent("session-updates"),
+      guiBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+      recoverHandoff: recover, reattaching: lost)
+    host.browser = browsers
+    host.sessionForDelivery = { [weak self] info in
+      // Late deliveries and notices for a deleted thread go nowhere.
+      guard let self, !deletedThreadIDs.contains(info.id) else { return nil }
+      if let s = sessions[info.id] { return s }
+      if threadInfo(for: info.id) == nil {
+        guard info.isSubagent, projects.contains(where: { $0.id == info.projectID }) else { return nil }
+        threads.append(info)
+        if info.isWorktree { projectSkills.refresh() }
+        persist()
+      }
+      // The host supplies every row on a first delivery.
+      return session(for: threadInfo(for: info.id) ?? info, cachedItems: [])
+    }
+    host.onInstallRequested = {
+      DispatchQueue.main.async { AppUpdater.shared.installFromCommandLine() }
+    }
+    host.onTurnEnd = { [weak self] in self?.turnEnded($0, reason: $1, reply: $2) }
+    host.onWorktreeSetupNotice = { [weak self] in self?.reportWorktreeSetup($0) }
+    host.onWorktreeRemovedNotice = { [weak self] in self?.noteWorktreeRemoved($0) }
+    host.onFailure = { [weak self, weak host] message in
+      guard let self, let host, sessionHost === host else { return }
+      sessionHostLost(message)
+    }
+    return host
+  }
+
+  /// Every open chat moves to `host`, started and configured in place of an earlier one.
+  private func adoptSessionHost(_ host: SessionHostClient) {
+    subagentBridgeRunning = !host.bridgePath.isEmpty
+    sessionHostError = nil
+    for s in sessions.values { s.updateSpec(resolvedSpec(s.thread.agent)) }
+    host.reconnect(Array(sessions.values))
+    retryWorktreeRecovery()
+    sessionHostUpdatePending = host.isStale
+  }
+
+  private func startSessionHost(fresh: Bool = false) {
     let previous = sessionHost
+    var started: SessionHostClient?
     do {
-      let helper = executable.deletingLastPathComponent().appendingPathComponent("walrus-mcp")
-      let host = try SessionHostClient(helper: helper, store: store,
-        handoffs: stateDir.appendingPathComponent("session-updates"),
-        guiBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
-        recoverHandoff: previous == nil && !fresh)
+      guard let host = try makeSessionHost(recover: previous == nil && !fresh) else { return }
+      started = host
       sessionHost = host
-      host.browser = browsers
-      host.sessionForDelivery = { [weak self] info in
-        // Late deliveries and notices for a deleted thread go nowhere.
-        guard let self, !deletedThreadIDs.contains(info.id) else { return nil }
-        if let s = sessions[info.id] { return s }
-        if threadInfo(for: info.id) == nil {
-          guard info.isSubagent, projects.contains(where: { $0.id == info.projectID }) else { return nil }
-          threads.append(info)
-          if info.isWorktree { projectSkills.refresh() }
-          persist()
-        }
-        // The host supplies every row on a first delivery.
-        return session(for: threadInfo(for: info.id) ?? info, cachedItems: [])
-      }
-      host.onInstallRequested = {
-        DispatchQueue.main.async { AppUpdater.shared.installFromCommandLine() }
-      }
-      host.onTurnEnd = { [weak self] in self?.turnEnded($0, reason: $1, reply: $2) }
-      host.onWorktreeSetupNotice = { [weak self] in self?.reportWorktreeSetup($0) }
-      host.onWorktreeRemovedNotice = { [weak self] in self?.noteWorktreeRemoved($0) }
-      host.onFailure = { [weak self] message in
-        guard let self else { return }
-        sessionHostError = message
-        retryWorktreeRecovery()
-        postNotification(.error, "Session host disconnected", message)
-        for s in sessions.values where s.thread.isStatusAgent != true && (s.isBusy || s.isConnected) {
-          s.status = .error
-          s.lastError = message
-        }
-      }
       try host.start()
       if previous != nil {
-        do { try host.configure(config, projects: projects) }
-        catch { try? host.quit(); throw error }
-        subagentBridgeRunning = !host.bridgePath.isEmpty
-        sessionHostError = nil
-        for s in sessions.values { s.updateSpec(resolvedSpec(s.thread.agent)) }
-        host.reconnect(Array(sessions.values))
-        retryWorktreeRecovery()
+        try host.configure(config, projects: projects)
+        adoptSessionHost(host)
       }
       sessionHostUpdatePending = host.isStale
     } catch {
+      started?.discard()
       sessionHost = previous
       // The recorded host can refuse us: another copy of Walrus owns it, or it stopped right after
       // the launch check. Start our own rather than run without one.
@@ -2524,21 +2770,24 @@ final class AppModel {
         startSessionHost(fresh: true)
         return
       }
+      // Kept, though closed, so chats opened now are its mirrors and a reconnect can move them.
+      if previous == nil { sessionHost = started }
       subagentBridgeRunning = false
-      let message = "The session host could not connect. " + error.localizedDescription
-      if sessionHostError != message {
-        postNotification(.error, "Update continuity unavailable", error.localizedDescription)
-      }
-      sessionHostError = message
+      NSLog("walrus: could not start the session host: %@", error.localizedDescription)
+      sessionHostError = sessionHost == nil
+        ? "The agent service could not start. Quit and reopen Walrus. Your chats are saved." : Self.hostStopped
+      reportHostStopped()
     }
   }
 
   func prepareForUpdate() throws {
     guard !didHandOff else { return }
     if let sessionHost {
-      if !sessionHost.closed { try sessionHost.handOff() }
+      // A lost one can't be told. It sees this window exit, and the relaunch looks for it.
+      if !sessionHost.closed, !sessionHost.isLost { try sessionHost.handOff() }
       for session in sessions.values { session.cancelComposerFileCheck() }
       didHandOff = true
+      pendingSessionHost?.discard()
     } else if quitBusyCount > 0 {
       throw NSError(domain: "Walrus", code: 1, userInfo: [
         NSLocalizedDescriptionKey: "The session host is unavailable. Let active Chat turns finish before updating."])
@@ -2553,10 +2802,17 @@ final class AppModel {
   /// time limit.
   var canKeepAgentsAfterQuit: Bool {
     guard let sessionHost else { return false }
-    return !sessionHost.closed && !sessionHost.isStale
+    // A lost one that still runs sees this window exit, and does the same.
+    return (sessionHost.isLost ? sessionHost.isHostRunning : !sessionHost.closed) && !sessionHost.isStale
   }
 
   private func quitSessionHost(_ host: SessionHostClient) {
+    // Nothing to wait for. One still running sees this window exit and stops, or keeps busy agents
+    // for the next launch.
+    if host.closed || host.isLost {
+      if stopAgentsOnQuit || !canKeepAgentsAfterQuit { host.stopLostHost() }
+      return
+    }
     if stopAgentsOnQuit || !canKeepAgentsAfterQuit {
       try? host.quit()
       return
@@ -2575,10 +2831,6 @@ final class AppModel {
     languageServers.stopAll(now: true)
     for session in sessions.values { session.cancelComposerFileCheck() }
     handoffDraft?.stopSummarizing()
-    // New-chat attachments don't survive a launch: clean up their staged copies before exiting.
-    let savedTrayPaths = Set(draftAttachments.values.flatMap { $0.map(\.path) })
-    let unsentNewChat = newChatAttachments.keys.flatMap { takeNewChatAttachments(for: $0) }
-    for a in unsentNewChat where !savedTrayPaths.contains(a.path) { AttachmentStaging.discard(a) }
     // Pages are ephemeral: don't save their panes into the layouts.
     browsers.closeAll()
     let tracked = statusRuns.compactMapValues(\.threadID)
@@ -2588,8 +2840,18 @@ final class AppModel {
     for thread in threads {
       removeStatusThread(thread, trackedID: tracked[thread.projectID], cleanup: cleanup)
     }
+    // Text still in a box that hasn't reached its saved place. Before the host, which can take a
+    // while to stop.
+    for id in Array(rambleTyping.keys) { saveRambleDraft(id) }
+    for id in Array(rambleTitling.keys) { saveRambleTitle(id) }
+    island?.handOffDrafts()
+    persist()
+    store.flush()
+    draftStore.flush()
     if let sessionHost {
+      pendingSessionHost?.discard()
       if !didHandOff { quitSessionHost(sessionHost) }
+      didHandOff = true
     } else {
       subagentCoordinator.bridge.stop()
       subagentCoordinator.stopLookups()
@@ -2630,6 +2892,8 @@ final class AppModel {
   }
 
   func markAllNotificationsRead() {
+    notificationPrefs.manualUnreadHold.clear()
+    notificationPrefs.update { $0.clearManualUnread() }
     notifications.markAllRead()
     persistNotifications()
   }
@@ -2864,7 +3128,7 @@ extension AppModel: SubagentHost {
   }
 
   func syncSubagentBridge() {
-    guard !Snapshots.isIsolatedRun else { return }
+    guard !Snapshots.isIsolatedRun, sessionHostError == nil else { return }
     if let sessionHost {
       // Queued rather than waited for: the host may be busy streaming.
       sessionHost.configureAsync(config, projects: projects) { [weak self, weak sessionHost] error in
@@ -2878,7 +3142,6 @@ extension AppModel: SubagentHost {
       }
       return
     }
-    guard sessionHostError == nil else { return }
     if config.bridgeEnabled {
       try? subagentCoordinator.bridge.start()
       subagentCoordinator.registerExistingThreads(threads)
@@ -2906,7 +3169,7 @@ extension AppModel: SubagentHost {
         continue
       }
       guard s.isConnected else { continue }
-      if s.isBusy {
+      if s.hasWorkForUpdate {
         deferred += 1
       } else {
         s.shutdown()

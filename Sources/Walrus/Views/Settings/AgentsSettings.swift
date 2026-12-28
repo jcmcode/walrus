@@ -124,6 +124,7 @@ private struct AgentEditor: View {
   @State private var env = ""
   @State private var testing = false
   @State private var result: (ok: Bool, text: String)?
+  @State private var confirmRemove = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 9) {
@@ -161,8 +162,13 @@ private struct AgentEditor: View {
             .textSelection(.enabled)
         }
         Spacer(minLength: 8)
-        Button("Remove Agent", role: .destructive) { remove?() }
+        Button("Remove Agent", role: .destructive) { confirmRemove = true }
           .disabled(remove == nil)
+          .confirmationDialog("Remove \(spec.name)?", isPresented: $confirmRemove) {
+            Button("Remove", role: .destructive) { remove?() }
+          } message: {
+            Text("Its commands and environment variables will be lost.")
+          }
       }
       .padding(.leading, Self.labelWidth + 10)
     }

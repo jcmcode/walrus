@@ -196,6 +196,21 @@ package enum NotificationText {
     return PermissionSummary(body: lead + shown, complete: false)
   }
 
+  /// Whether showing just the command shows everything this shell request would do, for buttons
+  /// beside it that have no room for the rest. The banner's rule, except that a request naming no
+  /// directory passes: the island opens the thread it sits in, and Claude never names one.
+  static func isWholeCommand(_ tool: ToolInfo, threadCWD: String?, sessionCWD: String?) -> Bool {
+    guard let input = executeInput(of: tool), let command = commandLine(in: input), onlyKnownKeys(input),
+      let first = command.first, let last = command.last, !first.isWhitespace, !last.isWhitespace,
+      !command.contains(where: \.isNewline), !command.unicodeScalars.contains(where: isUndisplayed)
+    else { return false }
+    switch directory(in: input) {
+    case .unreadable: return false
+    case .named(let dir): return sameDirectory(dir, as: threadCWD)
+    case .none: return sessionCWD.map { sameDirectory($0, as: threadCWD) } ?? true
+    }
+  }
+
   /// Control and format characters (tabs, escapes, zero-width and direction marks): a banner draws
   /// nothing for them, so the text would not be what runs.
   static func isUndisplayed(_ scalar: Unicode.Scalar) -> Bool {

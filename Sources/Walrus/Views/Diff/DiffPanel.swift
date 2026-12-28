@@ -23,7 +23,10 @@ struct DiffPanel: View {
   var body: some View {
     VStack(spacing: 0) {
       if model.notRepo {
-        placeholder("Not a git repository", systemImage: "questionmark.folder", detail: cwd)
+        // The graph offers `git init` for this folder.
+        placeholder(
+          "Not a git repository", systemImage: "questionmark.folder", detail: cwd,
+          openGraph: appModel.newThreadTarget.flatMap { p in p.isRemote ? nil : { appModel.openGitGraph(p, cwd: cwd) } })
       } else if !model.loaded {
         ProgressView().controlSize(.small)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -81,7 +84,9 @@ struct DiffPanel: View {
     }
   }
 
-  private func placeholder(_ title: String, systemImage: String, detail: String?) -> some View {
+  private func placeholder(
+    _ title: String, systemImage: String, detail: String?, openGraph: (() -> Void)? = nil
+  ) -> some View {
     VStack(spacing: 8) {
       Image(systemName: systemImage).font(.system(size: 24, weight: .light)).foregroundStyle(Theme.textFaint)
       Text(title).font(Theme.ui(12.5, .medium)).foregroundStyle(Theme.textMuted)
@@ -89,6 +94,7 @@ struct DiffPanel: View {
         Text(detail).font(Theme.mono(10.5)).foregroundStyle(Theme.textFaint)
           .lineLimit(2).truncationMode(.middle)
       }
+      if let openGraph { Button("Open Branch Graph", action: openGraph).controlSize(.small) }
     }
     .padding()
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -253,6 +259,10 @@ final class DiffModel {
   var branchBase: BranchBase?
   var branchFiles: [GitFileChange] = []
   var branchStats: [String: [Int]] = [:]
+  /// Kept across `disappeared()` so viewed marks survive closing the panel; reconciled on refresh.
+  private var branchMarks = BranchReviewMarks()
+  @ObservationIgnored private var markRevisions: [String: Int] = [:]
+  @ObservationIgnored private var markTasks: [String: Task<Void, Never>] = [:]
   var branchLoaded = false
   /// The commit the thread's worktree was created from, when recorded.
   @ObservationIgnored var pinnedBase: String?
@@ -311,6 +321,8 @@ final class DiffModel {
     branchToken = nil
     branchFiles = []
     branchStats = [:]
+    for task in markTasks.values { task.cancel() }
+    markTasks.removeAll()
     branchLoaded = false
   }
 
@@ -477,12 +489,33 @@ final class DiffModel {
     }
     guard mode == .branch, let base = branchBase else { return }
     let wanted = BranchToken(base: base.sha, token: token)
-    guard force || wanted != branchToken else { return }
-    let changes = await Task.detached(priority: .utility) { Git.branchChanges(cwd: cwd, base: base.sha) }.value
+    let snapshotEntries = branchMarks.entries
+    let snapshotRevs = Dictionary(uniqueKeysWithValues: snapshotEntries.keys.map { ($0, markRevisions[$0] ?? 0) })
+    if !force && wanted == branchToken {
+      guard !snapshotEntries.isEmpty else { return }
+      // Check stamps only for marked rows off the main thread so unmarked untracked files are untouched.
+      let fresh = await Task.detached(priority: .utility) {
+        Git.branchReviewDigests(cwd: cwd, base: base.sha, entries: snapshotEntries)
+      }.value
+      guard mode == .branch, branchBase == base, self.token == token, !Task.isCancelled else { return }
+      let unchanged = Set(snapshotEntries.keys.filter { (markRevisions[$0] ?? 0) == snapshotRevs[$0] })
+      branchMarks.reconcile(checked: fresh, validKeys: nil, unchangedKeys: unchanged)
+      return
+    }
+    let (changes, fresh) = await Task.detached(priority: .utility) {
+      (
+        Git.branchChanges(cwd: cwd, base: base.sha),
+        snapshotEntries.isEmpty ? [:] : Git.branchReviewDigests(cwd: cwd, base: base.sha, entries: snapshotEntries)
+      )
+    }.value
     guard mode == .branch, branchBase == base, self.token == token, !Task.isCancelled else { return }
+    guard let changes else { return }
     branchToken = wanted
-    branchFiles = changes?.files ?? []
-    branchStats = changes?.stats ?? [:]
+    branchFiles = changes.files
+    branchStats = changes.stats
+    let validKeys = Set(changes.files.map(BranchReviewMarks.key(for:)))
+    let unchanged = Set(snapshotEntries.keys.filter { (markRevisions[$0] ?? 0) == snapshotRevs[$0] })
+    branchMarks.reconcile(checked: fresh, validKeys: validKeys, unchangedKeys: unchanged)
     branchLoaded = true
     if selected == nil {
       selection = branchFiles.first?.id
@@ -621,13 +654,66 @@ final class DiffModel {
     mutate { Git.applyHunk($0, path: hunk.path, shown: hunk.shown, hunk: hunk.ordinal, action: .discard) }
   }
 
+  func isViewed(_ c: GitFileChange) -> Bool {
+    branchMarks.isViewed(c)
+  }
+
+  var viewedBranchCount: Int {
+    branchMarks.viewedCount(in: branchFiles)
+  }
+
+  func toggleViewed(_ c: GitFileChange, advance: Bool = false) {
+    let key = BranchReviewMarks.key(for: c)
+    if branchMarks.isViewed(c) {
+      markTasks[key]?.cancel()
+      markTasks[key] = nil
+      markRevisions[key, default: 0] += 1
+      branchMarks.remove(key: key)
+      return
+    }
+    if let pending = markTasks[key] {
+      pending.cancel()
+      markTasks[key] = nil
+      markRevisions[key, default: 0] += 1
+      return
+    }
+    if isStaticPreview {
+      branchMarks.setViewed(c, digest: "preview")
+      if advance, let next = branchMarks.nextUnviewed(after: c.id, in: branchFiles), next.id != c.id {
+        select(next)
+      }
+      return
+    }
+    // Stamp off the main thread at the moment of marking; a revision guard keeps polls and double
+    // clicks from overwriting each other.
+    guard let base = branchBase?.sha else { return }
+    let rev = (markRevisions[key] ?? 0) + 1
+    markRevisions[key] = rev
+    let cwd = cwd, id = c.id
+    let entry = BranchReviewMarks.Entry(path: c.path, digest: "")
+    markTasks[key] = Task {
+      let fetched = await Task.detached(priority: .userInitiated) {
+        Git.branchReviewDigests(cwd: cwd, base: base, entries: [key: entry])[key]
+      }.value
+      if (markRevisions[key] ?? 0) == rev { markTasks[key] = nil }
+      guard !Task.isCancelled, (markRevisions[key] ?? 0) == rev,
+        mode == .branch, branchBase?.sha == base, let digest = fetched
+      else { return }
+      branchMarks.setViewed(c, digest: digest)
+      if advance, let next = branchMarks.nextUnviewed(after: id, in: branchFiles), next.id != id {
+        select(next)
+      }
+    }
+  }
+
   var canCommit: Bool {
-    !committing && !commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    !committing && !locked && loaded && dirtyCount > 0
+      && !commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
   func commit() {
     let msg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !msg.isEmpty, !committing, !locked, loaded else { return }
+    guard !msg.isEmpty, !committing, !locked, loaded, dirtyCount > 0 else { return }
     let cwd = cwd
     let seen = status
     committing = true
@@ -956,6 +1042,9 @@ struct CommitMessageField: View {
       generateNote
     }
     .onAppear { generator = resolveGenerator() }
+    .onChange(of: threadID) { generator = resolveGenerator() }
+    .onChange(of: appModel.availableAgents.map(\.id)) { generator = resolveGenerator() }
+    .onChange(of: appModel.config.defaultAgent) { generator = resolveGenerator() }
   }
 }
 
@@ -1071,7 +1160,15 @@ private struct FileListView: View {
   /// A branch review has no staging areas.
   @ViewBuilder
   private var branchSection: some View {
-    header("Changed on branch", count: model.branchFiles.count) {}
+    let viewed = model.viewedBranchCount
+    let total = model.branchFiles.count
+    header("Changed on branch", count: total) {
+      if total > 0 {
+        Text("\(viewed)/\(total) viewed")
+          .font(Theme.mono(10))
+          .foregroundStyle(viewed == total ? Theme.green : Theme.textFaint)
+      }
+    }
     ForEach(model.branchFiles) { c in
       ChangeRow(model: model, change: c, threadID: threadID, appModel: appModel, readOnly: true)
     }
@@ -1132,26 +1229,35 @@ struct ChangeRow: View {
     let dir = (change.path as NSString).deletingLastPathComponent
     let stat = model.stat(change)
     let selected = highlighted ?? (model.selection == change.id)
+    let viewed = readOnly && model.isViewed(change)
     HStack(spacing: 6) {
       Text(String(change.status))
         .font(Theme.mono(10.5, .bold))
-        .foregroundStyle(gitStatusColor(change.status))
+        .foregroundStyle(gitStatusColor(change.status).opacity(viewed ? 0.6 : 1))
         .frame(width: 14)
       Text(name)
         .font(Theme.ui(12, selected ? .medium : .regular))
-        .foregroundStyle(selected ? Theme.text : Theme.textDim)
+        .foregroundStyle(selected ? Theme.text : (viewed ? Theme.textMuted : Theme.textDim))
         .lineLimit(1)
       if !dir.isEmpty {
         Text(dir)
           .font(Theme.mono(10.5))
-          .foregroundStyle(Theme.textMuted)
+          .foregroundStyle(viewed ? Theme.textFaint : Theme.textMuted)
           .lineLimit(1).truncationMode(.head)
       }
       Spacer(minLength: 4)
       if hover {
         rowButtons
-      } else if let stat, stat[0] + stat[1] > 0 {
-        addedRemoved(stat[0], stat[1])
+      } else {
+        if viewed {
+          Image(systemName: "checkmark.circle.fill")
+            .font(.system(size: 10.5))
+            .foregroundStyle(Theme.green)
+            .accessibilityLabel("Viewed")
+        }
+        if let stat, stat[0] + stat[1] > 0 {
+          addedRemoved(stat[0], stat[1])
+        }
       }
       if pinned && !readOnly && !model.locked { stageButton }
     }
@@ -1166,7 +1272,10 @@ struct ChangeRow: View {
     .onTapGesture { if let onSelect { onSelect() } else { model.select(change) } }
     .onHover { hover = $0 }
     .contextMenu {
-      if !readOnly && !model.locked {
+      if readOnly {
+        Button(viewed ? "Mark as Unviewed" : "Mark as Viewed") { model.toggleViewed(change) }
+        Divider()
+      } else if !model.locked {
         if change.area == .staged {
           Button("Unstage") { model.unstage(change) }
         } else {
@@ -1385,11 +1494,31 @@ private struct DiffViewer: View {
         } label: {
           Text(c.area == .staged ? "Unstage" : "Stage")
             .font(Theme.ui(10.5, .medium))
-            .foregroundStyle(c.area == .staged ? Theme.textDim : Theme.green)
+            .foregroundStyle(model.locked ? Theme.textFaint : (c.area == .staged ? Theme.textDim : Theme.green))
             .padding(.horizontal, 6).padding(.vertical, 2)
             .outlined(Theme.raised)
         }
         .buttonStyle(.plain)
+        .disabled(model.locked)
+      } else if model.mode == .branch {
+        let viewed = model.isViewed(c)
+        Button {
+          model.toggleViewed(c, advance: true)
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: viewed ? "checkmark.circle.fill" : "circle")
+              .font(.system(size: 10.5))
+            Text("Viewed")
+              .font(Theme.ui(10.5, .medium))
+          }
+          .foregroundStyle(viewed ? Theme.green : Theme.textDim)
+          .padding(.horizontal, 6).padding(.vertical, 2)
+          .outlined(viewed ? Theme.green.opacity(0.12) : Theme.raised,
+            stroke: viewed ? Theme.green.opacity(0.4) : Theme.border)
+        }
+        .buttonStyle(.plain)
+        .help(viewed ? "Mark this file as unviewed" : "Mark this file as viewed and jump to the next unviewed file")
+        .accessibilityLabel(viewed ? "Viewed. Mark as unviewed." : "Mark as viewed")
       }
       Button {
         // At its first change, which is what the user was looking at.
@@ -1450,6 +1579,11 @@ private struct DiffViewer: View {
   }
 }
 
+private struct CommentTarget: Identifiable {
+  let id = UUID()
+  let line: DiffLine
+}
+
 private struct DiffRowView: View {
   let row: DiffLine
   let minWidth: CGFloat
@@ -1462,10 +1596,9 @@ private struct DiffRowView: View {
   let model: DiffModel
   let appModel: AppModel
   @State private var hover = false
-  @State private var commenting = false
   /// The line the popover was opened on. Rows are matched by index, so a poll can put another line
   /// here; the comment still goes to the line the user chose.
-  @State private var commentTarget: DiffLine?
+  @State private var commentTarget: CommentTarget?
 
   var body: some View {
     switch row.kind {
@@ -1476,27 +1609,50 @@ private struct DiffRowView: View {
         // An overlay and a popover: the row keeps its fixed height in the lazy stack.
         line
           .overlay(alignment: .leading) {
-            if hover || commenting { commentButton(threadID) }
+            if hover || commentTarget != nil { commentButton }
           }
           .onHover { hover = $0 }
-          .contextMenu {
-            Button("Open File at This Line") {
-              guard let change = model.selected else { return }
-              appModel.openFile(model.fullURL(change).path, in: model.cwd, line: row.newNo ?? row.oldNo)
+          .contextMenu { rowContextMenu(threadID: threadID) }
+          .popover(
+            item: $commentTarget,
+            attachmentAnchor: .rect(.rect(CGRect(x: 3, y: 0, width: 14, height: 14))),
+            arrowEdge: .bottom
+          ) { target in
+            DiffCommentPopover(
+              reference: DiffComment.reference(path: path, row: target.line),
+              quoted: DiffComment.text(target.line)
+            ) { comment in
+              commentTarget = nil
+              let block = DiffComment.line(path: path, row: target.line, comment: comment)
+              // After the popover lets go of the keyboard. The insert never sends.
+              DispatchQueue.main.async { appModel.insertIntoComposer(block, thread: threadID) }
             }
           }
       } else {
         line
+          .contextMenu { rowContextMenu(threadID: nil) }
       }
     case .note:
       line
     }
   }
 
-  private func commentButton(_ threadID: UUID) -> some View {
-    Button {
-      commentTarget = row
-      commenting = true
+  @ViewBuilder private func rowContextMenu(threadID: UUID?) -> some View {
+    Button("Open File at This Line") {
+      guard let change = model.selected else { return }
+      appModel.openFile(model.fullURL(change).path, in: model.cwd, line: row.newNo ?? row.oldNo)
+    }
+    if threadID != nil {
+      Button("Comment on This Line…") {
+        commentTarget = CommentTarget(line: row)
+      }
+    }
+  }
+
+  private var commentButton: some View {
+    let lineNo = row.newNo ?? row.oldNo ?? 0
+    return Button {
+      commentTarget = CommentTarget(line: row)
     } label: {
       Image(systemName: "plus")
         .font(.system(size: 8.5, weight: .bold))
@@ -1508,16 +1664,7 @@ private struct DiffRowView: View {
     .buttonStyle(.plain)
     .padding(.leading, 3)
     .help("Comment on this line for the agent")
-    .popover(isPresented: $commenting, arrowEdge: .bottom) {
-      let target = commentTarget ?? row
-      DiffCommentPopover(reference: DiffComment.reference(path: path, row: target), quoted: DiffComment.text(target)) {
-        comment in
-        commenting = false
-        let block = DiffComment.line(path: path, row: target, comment: comment)
-        // After the popover lets go of the keyboard. The insert never sends.
-        DispatchQueue.main.async { appModel.insertIntoComposer(block, thread: threadID) }
-      }
-    }
+    .accessibilityLabel("Comment on line \(lineNo)")
   }
 
   @ViewBuilder private var hunkButtons: some View {

@@ -30,7 +30,7 @@ struct BrowserPaneView: View {
   var body: some View {
     VStack(spacing: 0) {
       BrowserBar(page: page, context: context)
-      BrowserToolbar(page: page, servers: servers, open: openServer, editing: $editingAddress)
+      BrowserToolbar(page: page, servers: servers, open: openServer, submitted: focusPage, editing: $editingAddress)
         .onChange(of: page.takeOverPending) { _, pending in
           // Keys must not reach the page while the agent's last action finishes.
           guard pending, let window = page.webView.window, let responder = window.firstResponder as? NSView,
@@ -71,7 +71,7 @@ struct BrowserPaneView: View {
           .background(Theme.bg)
         }
         if let notice = page.notice {
-          NoticeStrip(text: notice)
+          NoticeStrip(text: notice) { page.dismissNotice() }
         }
         if !servers.shown.isEmpty { LocalServerList(servers: servers, open: openServer) }
       }
@@ -92,9 +92,27 @@ struct BrowserPaneView: View {
       BrowserStatusLine(page: page, drawer: $drawer)
     }
     .background(Theme.bg)
+    .background(BrowserKeys(active: context.takesShortcuts, perform: perform))
     .onDisappear {
       page.setPicking(false)
       servers.leave()
+    }
+  }
+
+  private func perform(_ key: BrowserKeys.Key) {
+    // The agent's last action is still running: as the toolbar, which is disabled meanwhile.
+    guard !page.takeOverPending else { return }
+    switch key {
+    case .reload: page.userReload()
+    case .back: page.userBack()
+    case .forward: page.userForward()
+    case .address:
+      editingAddress = true
+      // Once the field has the keyboard, so typing replaces the old address. The keyboard was in
+      // this pane, whose only text is the address: a tick too early finds the page and does nothing.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [window = page.webView.window] in
+        (window?.firstResponder as? NSText)?.selectAll(nil)
+      }
     }
   }
 
@@ -102,6 +120,12 @@ struct BrowserPaneView: View {
     page.userOpen(server.address)
     editingAddress = false
     servers.leave()
+    focusPage()
+  }
+
+  /// As a browser does once an address is entered, which also keeps its shortcuts at hand.
+  private func focusPage() {
+    DispatchQueue.main.async { [page] in _ = page.webView.window?.makeFirstResponder(page.webView) }
   }
 }
 
@@ -235,6 +259,42 @@ private struct LocalServerList: View {
     .padding(.top, 4)
     .padding(.leading, 84)  // under the address field
     .padding(.trailing, 8)
+  }
+}
+
+/// ⌘R, ⌘L, ⌘[ and ⌘] while this is the active pane and the keyboard is in it (the page or the
+/// address): a field elsewhere keeps its keys. A monitor rather than SwiftUI shortcuts, so it wins
+/// over a subagent's ⌘[ in another pane.
+struct BrowserKeys: NSViewRepresentable {
+  enum Key: String { case reload = "r", address = "l", back = "[", forward = "]" }
+
+  @Environment(AppModel.self) private var model
+  let active: Bool
+  let perform: (Key) -> Void
+
+  func makeNSView(context: Context) -> Monitor { Monitor() }
+  func updateNSView(_ view: Monitor, context: Context) {
+    view.active = active
+    view.model = model
+    view.perform = perform
+  }
+
+  final class Monitor: EventMonitorView {
+    var active = false
+    weak var model: AppModel?
+    var perform: (Key) -> Void = { _ in }
+    override var observed: NSEvent.EventTypeMask { .keyDown }
+
+    override func observe(_ event: NSEvent) -> NSEvent? {
+      guard active, event.window === window, !isHiddenOrHasHiddenAncestor,
+        event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+        let key = event.charactersIgnoringModifiers.flatMap({ Key(rawValue: $0.lowercased()) }),
+        let window, let model, model.showingWorkspace, !model.codeHidesPanes, !model.showPalette, model.peek == nil,
+        window.attachedSheet == nil, let focused = FocusedRect.of(window), FocusedRect.contains(self, focused)
+      else { return event }
+      perform(key)
+      return nil
+    }
   }
 }
 
@@ -392,6 +452,8 @@ private struct BrowserToolbar: View {
   let page: BrowserPage
   let servers: ServerSuggestions
   let open: (LocalServer) -> Void
+  /// A typed address was opened.
+  let submitted: () -> Void
   var editing: FocusState<Bool>.Binding
   @State private var address = ""
   /// Narrow-pane mode (<460pt): drops Take Over label and moves Open-in-Browser to size menu.
@@ -400,24 +462,40 @@ private struct BrowserToolbar: View {
   var body: some View {
     HStack(spacing: 4) {
       let held = page.takeOverPending
-      navButton("chevron.left", help: "Back", enabled: page.canGoBack && !held) { page.userBack() }
-      navButton("chevron.right", help: "Forward", enabled: page.canGoForward && !held) { page.userForward() }
-      navButton(page.isLoading ? "xmark" : "arrow.clockwise", help: page.isLoading ? "Stop" : "Reload",
-                enabled: page.url != nil && !held) { page.userReload() }
+      navButton("chevron.left", help: "Back (⌘[)", enabled: page.canGoBack && !held) { page.userBack() }
+      navButton("chevron.right", help: "Forward (⌘])", enabled: page.canGoForward && !held) { page.userForward() }
+      navButton(page.isLoading ? "xmark" : "arrow.clockwise", help: page.isLoading ? "Stop (⌘R)" : "Reload (⌘R)",
+                enabled: (page.url != nil || page.failedURL != nil) && !held) { page.userReload() }
       HStack(spacing: 5) {
-        Image(systemName: page.url?.scheme == "https" ? "lock.fill" : "network")
+        // No lock for an address that never loaded.
+        Image(systemName: page.failedURL == nil && page.url?.scheme == "https" ? "lock.fill" : "network")
           .font(.system(size: 9)).foregroundStyle(Theme.textFaint)
         TextField(page.allowExternal ? "Address or localhost:3000" : "Local address, e.g. localhost:3000", text: $address)
           .textFieldStyle(.plain)
           .font(Theme.mono(11))
-          .foregroundStyle(Theme.text)
+          .foregroundStyle(shortAddress == nil ? Theme.text : .clear)
           .focused(editing)
           .disabled(held)
+          .help("Address (⌘L)")
+          // Drawn over the field, which keeps the full URL to edit and copy. A click focuses the
+          // field from code, which selects the whole address, as browsers do.
+          .overlay(alignment: .leading) {
+            if let shortAddress {
+              Text(shortAddress)
+                .font(Theme.mono(11)).foregroundStyle(Theme.text).lineLimit(1)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { if !held { editing.wrappedValue = true } }
+                .help("Address (⌘L)")
+                .accessibilityHidden(true)
+            }
+          }
           .onSubmit {
             if let server = servers.selected { return open(server) }
             guard !address.trimmingCharacters(in: .whitespaces).isEmpty else { return }
             page.userOpen(address)
             editing.wrappedValue = false
+            submitted()
           }
           .onKeyPress(.downArrow) { servers.move(1) ? .handled : .ignored }
           .onKeyPress(.upArrow) { servers.move(-1) ? .handled : .ignored }
@@ -451,13 +529,22 @@ private struct BrowserToolbar: View {
     .background(Theme.sidebar)
     .onGeometryChange(for: Bool.self) { $0.size.width < 460 } action: { compact = $0 }
     .onAppear {
-      address = page.url?.absoluteString ?? ""
+      address = shownAddress
       focusIfAsked()
     }
     .onChange(of: editing.wrappedValue) { _, _ in updateServers() }
     .onChange(of: address.isEmpty) { _, _ in updateServers() }
     .onChange(of: model.browserAddressFocus) { _, _ in focusIfAsked() }
-    .onChange(of: page.url) { _, url in if !editing.wrappedValue { address = url?.absoluteString ?? "" } }
+    .onChange(of: shownAddress) { _, shown in if !editing.wrappedValue { address = shown } }
+  }
+
+  private var shownAddress: String { (page.failedURL ?? page.url)?.absoluteString ?? "" }
+
+  /// Without `http://`, so a narrow pane still shows the port and path. Nil while the field is
+  /// being edited or holds something typed.
+  private var shortAddress: String? {
+    guard !editing.wrappedValue, address == shownAddress, address.hasPrefix("http://") else { return nil }
+    return String(address.dropFirst("http://".count))
   }
 
   /// Focuses the address field after a 50ms delay so docking/layout finishes first.
@@ -835,12 +922,20 @@ private struct BrowserStatusLine: View {
 
 private struct NoticeStrip: View {
   let text: String
+  let dismiss: () -> Void
 
   var body: some View {
     HStack(spacing: 6) {
       Image(systemName: "exclamationmark.circle.fill").font(.system(size: 10))
       Text(text).font(Theme.ui(11)).lineLimit(2)
       Spacer(minLength: 0)
+      Button(action: dismiss) {
+        Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.textMuted)
+          .frame(width: 18, height: 18).contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help("Dismiss")
+      .accessibilityLabel("Dismiss")
     }
     .foregroundStyle(Theme.text)
     .padding(.horizontal, 10).padding(.vertical, 6)

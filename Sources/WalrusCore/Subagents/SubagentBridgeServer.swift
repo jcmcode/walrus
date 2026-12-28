@@ -30,6 +30,13 @@ private final class BridgeConnection: @unchecked Sendable {
 
   func shutdown() { Darwin.shutdown(fd, SHUT_RDWR) }
 
+  /// The process listening at the other end.
+  var peerPID: pid_t? {
+    var pid: pid_t = 0
+    var size = socklen_t(MemoryLayout<pid_t>.size)
+    return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 && pid > 0 ? pid : nil
+  }
+
   func write(_ data: Data) -> Bool {
     withExtendedLifetime(self) {
       writeLock.withLock { writeAll(data) }
@@ -387,6 +394,10 @@ public final class SubagentBridgeClient: @unchecked Sendable {
 
   public func connect() throws { _ = try connectOnce() }
 
+  /// The process last connected to, kept after the connection drops.
+  var peerPID: pid_t? { lock.withLock { lastPeer } }
+  private var lastPeer: pid_t?
+
   private func connectOnce() throws -> BridgeConnection {
     connectLock.lock()
     defer { connectLock.unlock() }
@@ -410,6 +421,7 @@ public final class SubagentBridgeClient: @unchecked Sendable {
     try lock.withLock {
       guard !permanentlyClosed else { throw SubagentBridgeServer.BridgeError.closed }
       connection = client
+      lastPeer = client.peerPID ?? lastPeer
     }
     runBlocking("walrus.bridge.client-conn") { [weak self] in
       client.readLines { line in self?.receive(line, from: client) }

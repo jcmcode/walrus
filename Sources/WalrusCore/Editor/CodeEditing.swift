@@ -78,8 +78,39 @@ package struct LineIndex: Equatable, Sendable {
   }
 }
 
-/// Return one edit so AppKit owns undo.
+/// Pure text editing transforms returning one undoable `CodeEdit` for AppKit.
 package enum CodeEditing {
+  /// Parses `42`, `42:10`, `#L42`, `L42`, `#L42C10`, or `file#L42` into a 1-based line and optional column.
+  package static func parseLineTarget(_ raw: String) -> (line: Int, column: Int?)? {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty else { return nil }
+    if let range = s.range(of: "#L", options: .caseInsensitive) {
+      s = String(s[range.upperBound...])
+      if let sep = s.firstIndex(where: { $0 == "C" || $0 == "c" || $0 == ":" }) {
+        let linePart = s[..<sep]
+        let colPart = s[s.index(after: sep)...]
+        guard let line = Int(linePart), line >= 1 else { return nil }
+        if colPart.isEmpty { return (line, nil) }
+        guard let col = Int(colPart), col >= 1 else { return nil }
+        return (line, col)
+      }
+      guard let line = Int(s), line >= 1 else { return nil }
+      return (line, nil)
+    }
+    if let first = s.first, first == "L" || first == "l" {
+      s.removeFirst()
+    }
+    let parts = s.split(separator: ":", omittingEmptySubsequences: false)
+    guard let line = parts.first.flatMap({ Int($0) }), line >= 1 else { return nil }
+    let column: Int?
+    if parts.count >= 2, !parts[1].isEmpty {
+      guard let parsed = Int(parts[1]), parsed >= 1 else { return nil }
+      column = parsed
+    } else {
+      column = nil
+    }
+    return (line, column)
+  }
   /// Prefer the file's indentation over language defaults.
   package static func indentUnit(of text: String, language: Language) -> String {
     var tabs = 0

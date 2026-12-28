@@ -134,15 +134,38 @@ public enum AttachmentStaging {
   /// Deletes an unsent attachment's file only if staging created it under `dir`, with its per-copy
   /// folder. The user's own files are never touched.
   public static func discard(_ a: Attachment, dir: URL = Paths.attachmentsDir) {
-    let root = dir.standardizedFileURL.path + "/"
-    let path = URL(fileURLWithPath: a.path).standardizedFileURL.path
-    guard path.hasPrefix(root) else { return }
+    guard let (root, path) = stagedPath(a, dir: dir) else { return }
     let fm = FileManager.default
     try? fm.removeItem(atPath: path)
     let parent = (path as NSString).deletingLastPathComponent
     if parent + "/" != root, (try? fm.contentsOfDirectory(atPath: parent))?.isEmpty == true {
       try? fm.removeItem(atPath: parent)
     }
+  }
+
+  /// Nil for a file staging didn't make.
+  private static func stagedPath(_ a: Attachment, dir: URL) -> (root: String, path: String)? {
+    let root = dir.standardizedFileURL.path + "/"
+    let path = URL(fileURLWithPath: a.path).standardizedFileURL.path
+    return path.hasPrefix(root) ? (root, path) : nil
+  }
+
+  /// A sent message's attachment for the tray again. A staged file is copied, because taking it out
+  /// of the tray deletes it and the message still shows it. Nil when it can't be copied.
+  public static func reused(_ a: Attachment, dir: URL = Paths.attachmentsDir) -> Attachment? {
+    guard let (_, path) = stagedPath(a, dir: dir) else {
+      return Attachment(kind: a.kind, path: a.path, name: a.name, mimeType: a.mimeType)
+    }
+    let sub = dir.appendingPathComponent(String(UUID().uuidString.prefix(8)).lowercased())
+    let copy = sub.appendingPathComponent((path as NSString).lastPathComponent)
+    do {
+      try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+      try FileManager.default.copyItem(atPath: path, toPath: copy.path)
+    } catch {
+      try? FileManager.default.removeItem(at: sub)
+      return nil
+    }
+    return Attachment(kind: a.kind, path: copy.path, name: a.name, mimeType: a.mimeType)
   }
 
   /// `existing` plus any of `new` whose path isn't attached yet. Copied images get fresh paths, so

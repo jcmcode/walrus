@@ -55,7 +55,7 @@ struct CodeEditorPane: View {
       }
     }
     .background {
-      if inUse {
+      if inUse, doc.canAsk {
         Group {
           // `focused` can outlast the keyboard. The other keys are the text view's own.
           Button("Ask Agent") {
@@ -80,12 +80,12 @@ struct CodeEditorPane: View {
       Button { goingToLine = true } label: { Text(position) }
         .help("Go to line (⌃G)")
         .popover(isPresented: $goingToLine, arrowEdge: .top) {
-          GoToLine { line in
+          GoToLine(lineCount: host.index.count) { target in
             goingToLine = false
-            if let line {
-              host.reveal(line: line)
-              DispatchQueue.main.async { host.takeKeyboard() }
+            if let target {
+              host.reveal(line: target.line, column: target.column)
             }
+            DispatchQueue.main.async { host.takeKeyboard() }
           }
         }
       if !doc.changes.isEmpty {
@@ -98,18 +98,26 @@ struct CodeEditorPane: View {
       }
       problemCount
       if width >= 460 { EditorLanguageLabel(doc: doc) }
-      EditorTextMenu()
-      Spacer(minLength: 4)
-      Button { if doc.asking, asksHere { close() } else { doc.askRequests += 1 } } label: {
-        HStack(spacing: 4) {
-          Image(systemName: "sparkles").font(.system(size: 10, weight: .semibold))
-          if width >= 300 { Text("Ask Agent").font(Theme.ui(11, .semibold)) }
-          if width >= 380 { KeyHint("⌘L") }
-        }
-        .foregroundStyle(Theme.accent)
+      if width >= 420, host.shown.ending == "\r\n" {
+        Text("CRLF").help("Windows line endings (CRLF)")
       }
-      .help("Hand this file, or the selected lines, to an agent (⌘L)")
-      .accessibilityLabel("Ask Agent")
+      if width >= 460, !doc.isCSV {
+        Text(indentLabel).help("Indentation used when pressing Tab")
+      }
+      EditorTextMenu(alwaysWraps: !doc.isCode)
+      Spacer(minLength: 4)
+      if doc.canAsk {
+        Button { if doc.asking, asksHere { close() } else { doc.askRequests += 1 } } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "sparkles").font(.system(size: 10, weight: .semibold))
+            if width >= 300 { Text("Ask Agent").font(Theme.ui(11, .semibold)) }
+            if width >= 380 { KeyHint("⌘L") }
+          }
+          .foregroundStyle(Theme.accent)
+        }
+        .help("Hand this file, or the selected lines, to an agent (⌘L)")
+        .accessibilityLabel("Ask Agent")
+      }
     }
     .buttonStyle(.plain)
     .font(Theme.ui(11))
@@ -149,6 +157,11 @@ struct CodeEditorPane: View {
     .help(help).accessibilityLabel(help)
   }
 
+  private var indentLabel: String {
+    let unit = host.shown.indentUnit
+    return unit == "\t" ? "Tabs" : "\(unit.count) sp"
+  }
+
   private var position: String {
     let caret = host.shown.caret
     guard caret.selected else { return "Line \(caret.lines.lowerBound)" }
@@ -157,6 +170,7 @@ struct CodeEditorPane: View {
 }
 
 private struct EditorTextMenu: View {
+  let alwaysWraps: Bool
   @Environment(AppModel.self) private var model
   @Environment(\.openSettings) private var openSettings
   @AppStorage(SettingsTab.selectionKey) private var settingsTab = SettingsTab.general
@@ -170,7 +184,9 @@ private struct EditorTextMenu: View {
         Button("Default Size (⌘0)") { model.zoomEditor(nil) }.disabled(settings.fontSize == EditorSettings.defaultSize)
       }
       Toggle("Wrap Long Lines", isOn: Binding(
-        get: { model.config.editor.wraps }, set: { on in model.changeEditor { $0.wraps = on } }))
+        get: { alwaysWraps || model.config.editor.wraps },
+        set: { on in if !alwaysWraps { model.changeEditor { $0.wraps = on } } }))
+        .disabled(alwaysWraps)
       Divider()
       Button("Editor Settings…") {
         settingsTab = .editor
@@ -189,18 +205,38 @@ private struct EditorTextMenu: View {
 }
 
 private struct GoToLine: View {
-  let go: (Int?) -> Void
-  @State private var line = ""
+  let lineCount: Int
+  let go: ((line: Int, column: Int?)?) -> Void
+  @State private var input = ""
+  @State private var invalid = false
   @FocusState private var focused: Bool
 
   var body: some View {
-    TextField("Line number", text: $line)
-      .textFieldStyle(.roundedBorder)
-      .frame(width: 130)
-      .focused($focused)
-      .onSubmit { go(Int(line.trimmingCharacters(in: .whitespaces))) }
-      .padding(10)
-      .onAppear { focused = true }
+    VStack(alignment: .leading, spacing: 4) {
+      TextField("Line (1–\(max(1, lineCount)))", text: $input)
+        .textFieldStyle(.roundedBorder)
+        .frame(width: 150)
+        .focused($focused)
+        .onChange(of: input) { if invalid { invalid = false } }
+        .onSubmit {
+          if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            go(nil)
+          } else if let target = CodeEditing.parseLineTarget(input) {
+            go(target)
+          } else {
+            invalid = true
+            NSSound.beep()
+          }
+        }
+      if invalid {
+        Text("Try 42 or 42:10")
+          .font(Theme.ui(10.5))
+          .foregroundStyle(Theme.red)
+      }
+    }
+    .padding(10)
+    .onAppear { focused = true }
+    .onExitCommand { go(nil) }
   }
 }
 

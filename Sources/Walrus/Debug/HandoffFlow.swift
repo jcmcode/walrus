@@ -143,6 +143,35 @@ import WalrusCore
     model.finishHandoff(to: rejected, brief: "Keep my edits")
     try require(model.drafts[rejected.id] == "Keep my edits", "A failed recipient send discarded the edited brief.")
     print("PASS uncertain delivery retains the edited brief for manual retry")
+
+    // A background subagent outlives its turn: the agent is neither reaped nor reconnected, and quitting
+    // asks first.
+    let background = model.createThread(in: project, agent: receiver.id, select: false)
+    let worker = model.session(for: background, cachedItems: [])
+    worker.send("Start a background task")
+    try wait("the background chat") { worker.isConnected && !worker.isBusy && !worker.latestAssistantReply.isEmpty }
+    let quitBefore = model.quitBusyCount
+    worker.handleUpdate("", [
+      "sessionUpdate": "tool_call", "toolCallId": "bg", "title": "Task", "_meta": ["claudeCode": ["toolName": "Agent"]],
+      "rawInput": ["description": "bg", "run_in_background": true],
+    ])
+    worker.flushStream()
+    let later = Date().addingTimeInterval(AppModel.idleReapAfter * 2)
+    try require(!worker.isBusy && model.quitBusyCount == quitBefore + 1, "Quit ignores a background subagent.")
+    model.reapIdleSessions(now: later)
+    let applied = model.applySubagentConfigToSessions()
+    try require(worker.isConnected && applied.deferred >= 1, "A background subagent’s agent was stopped.")
+    worker.handleUpdate("", [
+      "sessionUpdate": "tool_call_update", "toolCallId": "bg",
+      "_meta": ["claudeCode": ["toolName": "Agent", "toolResponse": ["status": "completed"]]],
+    ])
+    worker.flushStream()
+    try require(!worker.hasWorkForUpdate, "The background subagent never ended.")
+    model.reapIdleSessions(now: later)
+    try require(worker.isConnected, "The idle time didn’t start over when the subagent ended.")
+    model.reapIdleSessions(now: later.addingTimeInterval(AppModel.idleReapAfter + 1))
+    try require(!worker.isConnected, "An idle agent was not reaped.")
+    print("PASS background subagents keep their agent running")
   }
 
   /// Keep the synthetic peer with the isolated harness so the app never embeds a builder's checkout path.

@@ -50,6 +50,8 @@ final class TranscriptScrolling: NSObject, ObservableObject {
     }
   }
   private var reveals = 0
+  /// The approval card, while one is drawn. Keys answer it only once it could be read.
+  fileprivate weak var approvalCard: ApprovalCardMarker.Marker?
   /// Prompt jumps and find for this pane (`TranscriptTools`).
   var tools: TranscriptController?
 
@@ -90,6 +92,8 @@ final class TranscriptScrolling: NSObject, ObservableObject {
   }
 
   func jumpToLatest() {
+    // Keys answer the approval there only once there has been time to see it.
+    approvalCard?.shown = ProcessInfo.processInfo.systemUptime
     suspended = false
     setFollowing(true)
     loops.reset()
@@ -358,6 +362,51 @@ extension TranscriptScrolling {
 
   /// For the layout soak.
   func height(ofRow id: String, in page: Int) -> CGFloat? { rows[page]?[id]?.height }
+}
+
+// MARK: - The approval card
+
+extension TranscriptScrolling {
+  /// What a key pressed in the message box may do to `prompt`'s card.
+  func approvalGate(_ prompt: String) -> ApprovalGate {
+    guard let scroll, let doc = scroll.documentView, let card = approvalCard, card.prompt == prompt,
+      card.window != nil
+    else { return .reveal }
+    let frame = card.convert(card.bounds, to: doc), visible = scroll.documentVisibleRect
+    let top = visible.minY + scroll.contentInsets.top
+    return ApprovalGate.decide(
+      following: following, card: frame.minY...frame.maxY, viewport: top...max(top, visible.maxY),
+      shownFor: ProcessInfo.processInfo.systemUptime - card.shown)
+  }
+
+  /// For a click, which is on the card already: not one meant for the request that was there before.
+  func approvalTakesClicks(_ prompt: String) -> Bool {
+    guard let card = approvalCard, card.prompt == prompt else { return false }
+    return ProcessInfo.processInfo.systemUptime - card.shown >= ApprovalGate.minimumView
+  }
+}
+
+/// Behind the approval card: where it is, whose it is and since when it has been there.
+struct ApprovalCardMarker: NSViewRepresentable {
+  let prompt: String
+  let scrolling: TranscriptScrolling
+
+  func makeNSView(context: Context) -> Marker { Marker() }
+
+  func updateNSView(_ view: Marker, context: Context) {
+    if view.prompt != prompt {
+      view.prompt = prompt
+      view.shown = ProcessInfo.processInfo.systemUptime
+    }
+    scrolling.approvalCard = view
+  }
+
+  final class Marker: NSView {
+    var prompt = ""
+    var shown: TimeInterval = 0
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  }
 }
 
 /// A zero-size view that identifies the transcript's own scroll view in a split workspace.

@@ -1153,6 +1153,35 @@ func remoteSessionTests(_ t: T) throws {
       t.expect(rig.wait(20) { v.status == .idle }, "\(v.status)")
       t.expect(!v.items.contains { $0.text.contains("never mind") } && !history().contains("never mind"))
 
+      // Stopped while out of reach: the agent has its time to answer once the Stop gets there, not
+      // from the click. A link that drops afterwards starts it over.
+      v.terminateNow()
+      let f = open(ThreadInfo(projectID: project.id, agent: "fake", cwd: project.path))
+      f.forceStopDelay = .seconds(1)
+      f.send("hang")
+      t.expect(rig.wait { f.thread.remoteTurn == true }, f.lastError ?? "\(f.status)")
+      try Data().write(to: unreachable)
+      cutConnection()
+      t.expect(rig.wait(5) { f.isOffline })
+      f.cancel()
+      _ = rig.wait(1.5) { false }
+      t.expect(!f.canForceStop, "nothing to force while it can't be reached")
+      try FileManager.default.removeItem(at: unreachable)
+      t.expect(rig.wait(20) { !f.isOffline })
+      t.expect(!f.canForceStop, "the Stop has only just arrived")
+      t.expect(rig.wait { f.canForceStop })
+      try Data().write(to: unreachable)
+      cutConnection()
+      t.expect(rig.wait(5) { f.isOffline })
+      t.expect(!f.canForceStop)
+      try FileManager.default.removeItem(at: unreachable)
+      t.expect(rig.wait(20) { f.canForceStop })
+      let hung = (try? String(contentsOfFile: pidfile, encoding: .utf8)).flatMap { Int32($0) }
+      t.expect(FakeAgentRig.alive(hung))
+      f.cancel()
+      t.expect(f.status == .idle && !f.isConnected && f.thread.remoteTurn == nil)
+      t.expect(rig.wait(20) { !FakeAgentRig.alive(hung) }, "the agent there was ended")
+
       // Steered and delivered, but the word of it was lost and Walrus quit: told once, as sent.
       let prompt = ChatItem(kind: .user, text: "one"), partial = ChatItem(kind: .assistant, text: "par")
       var steer = ChatItem(kind: .user, text: "two")
@@ -1162,7 +1191,6 @@ func remoteSessionTests(_ t: T) throws {
       let reopened = ThreadSession.reopeningLastTurn([prompt, partial, steer, never])
       t.eq(reopened?.items.map(\.text), ["one"])
       t.eq(reopened?.unsent.map(\.text), ["two", "three"])
-      v.terminateNow()
 
       // Another agent picked for a chat whose turn is still running there never gets, or gives,
       // the first one's work.

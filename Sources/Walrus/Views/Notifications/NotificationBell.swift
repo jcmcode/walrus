@@ -59,7 +59,7 @@ struct NotificationList: View {
       if showHeader { header(feed) }
       if feed.items.isEmpty {
         VStack(spacing: 6) {
-          Image(systemName: "bell.slash").font(.system(size: 20)).foregroundStyle(Theme.textFaint)
+          Image(systemName: "checkmark.circle").font(.system(size: 20)).foregroundStyle(Theme.textFaint)
           Text("You're all caught up").font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
         }
         .frame(maxWidth: .infinity, minHeight: 110)

@@ -207,9 +207,9 @@ struct HandoffSheet: View {
 
   private var primaryTitle: String {
     switch draft.phase {
-    case .setup: return "Prepare handoff"
+    case .setup: return "Prepare Handoff"
     case .summarizing: return "Preparing…"
-    case .review: return isTask ? "Start Task" : "Start thread"
+    case .review: return isTask ? "Start Task" : "Start Thread"
     case .launching: return "Starting…"
     }
   }

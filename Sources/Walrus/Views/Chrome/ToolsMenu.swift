@@ -29,8 +29,9 @@ struct ToolsList: View {
           active: model.openRambleID != nil) { model.toggleRamble() }
         .disabled(model.rambleTarget == nil)
       if model.statusFeatureOn {
-        row(StatusFeature.name, "What's left to do in this project", symbol: StatusFeature.symbol, key: "⇧⌘U") {
-          model.openStatus()
+        row(StatusFeature.name, "What's left to do in this project", symbol: StatusFeature.symbol, key: "⇧⌘U",
+            active: model.showStatus) {
+          if model.showStatus { model.showStatus = false } else { model.openStatus() }
         }
       }
       row("All Threads", "Every open thread, newest first", symbol: SidebarModeSwitch.threadsSymbol, key: "⇧⌘K",
@@ -56,7 +57,7 @@ struct ToolsList: View {
         }
       }
       .disabled(model.gitGraphTargetProject == nil)
-      row("Code Map", "How files, functions and types connect", symbol: "map", key: "⌥⌘Y", active: model.codeMapShown) {
+      row("Code Map", "How your code connects", symbol: "map", key: "⌥⌘Y", active: model.codeMapShown) {
         model.toggleCodeMap(model.gitGraphTargetProject)
       }
       .disabled(model.gitGraphTargetProject == nil)

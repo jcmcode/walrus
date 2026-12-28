@@ -252,13 +252,17 @@ struct SidebarView: View {
 
   @ViewBuilder private var recentThreads: some View {
     let threads = ThreadList.recent(model.threads, projects: model.projects, matching: filter)
+    let archived = filtering ? ArchivedThreads.matching(model.archivedThreads, filter: filter, projects: model.projects) : []
     ForEach(threads) { thread in
       threadRow(thread, project: model.projects.count > 1 ? model.project(for: thread) : nil)
     }
-    if threads.isEmpty {
+    if threads.isEmpty && archived.isEmpty {
       Text(filtering ? "No threads match “\(filter)”" : "No open threads")
         .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
         .padding(.horizontal, 6).padding(.vertical, 5)
+    }
+    if !archived.isEmpty {
+      archivedSearchSection(archived, namesProjects: true).padding(.top, threads.isEmpty ? 0 : 10)
     }
   }
 
@@ -282,7 +286,7 @@ struct SidebarView: View {
   /// The row of icons under a project's chats. A filter lists archived matches in place instead.
   @ViewBuilder private func projectArchive(_ project: Project, archived: [ThreadInfo]) -> some View {
     if filtering {
-      if !archived.isEmpty { archivedMatches(archived).padding(.top, 10) }
+      if !archived.isEmpty { archivedSearchSection(archived, namesProjects: false).padding(.top, 10) }
     } else {
       // No spacing, so an empty Worktrees slot leaves no gap; the buttons pad themselves.
       HStack(spacing: 0) {
@@ -327,6 +331,7 @@ struct SidebarView: View {
         .padding(.top, 6)
 
         if expanded {
+          if !filtering { RambleSidebarSection(project: project) }
           sectionRows(sections, in: project)
             .padding(.leading, project.threadGroups?.isEmpty == false ? 8 : 0)
           if count == 0 && !filtering { newThreadButton(project) }
@@ -371,7 +376,7 @@ struct SidebarView: View {
     } label: {
       HStack(spacing: 6) {
         Image(systemName: "plus").font(.system(size: 9.5))
-        Text("New chat").font(Theme.ui(11.5))
+        Text(model.config.unifiedByDefault ? "New chat" : "New agent session").font(Theme.ui(11.5))
       }
       .foregroundStyle(Theme.textFaint)
       .padding(.horizontal, 14).padding(.vertical, 5)
@@ -541,14 +546,21 @@ struct SidebarView: View {
     .padding(.top, 48)
   }
 
-  private func archivedMatches(_ archived: [ThreadInfo]) -> some View {
+  /// Archived matches listed in place while filtering. Rows name their project only where the list mixes them.
+  private func archivedSearchSection(_ archived: [ThreadInfo], namesProjects: Bool) -> some View {
     VStack(alignment: .leading, spacing: 2) {
       HStack(spacing: 5) {
-        Image(systemName: "archivebox").font(.system(size: 10))
-        Text("Archived").font(Theme.ui(11, .medium))
-        Text("\(archived.count)").font(Theme.mono(10)).foregroundStyle(Theme.textFaint)
+        Image(systemName: "archivebox")
+          .font(.system(size: 10))
+          .foregroundStyle(Theme.textMuted)
+        Text("Archived")
+          .font(Theme.ui(11, .medium))
+          .foregroundStyle(Theme.textMuted)
+        Text("\(archived.count)")
+          .font(Theme.mono(10))
+          .foregroundStyle(Theme.textFaint)
+        Spacer()
       }
-      .foregroundStyle(Theme.textMuted)
       .padding(.horizontal, 6).padding(.vertical, 4)
       ForEach(archived) { thread in
         ArchivedThreadRow(
@@ -556,15 +568,14 @@ struct SidebarView: View {
           hover: hover,
           press: press,
           selectionNS: selectionNS,
+          project: namesProjects && model.projects.count > 1 ? model.project(for: thread) : nil,
           onHoverChanged: rowHover(thread),
           select: { model.selection = thread.id },
           restore: { model.unarchiveThread(thread) },
           delete: { requestDelete(.thread(thread)) }
         )
         .contextMenu {
-          Button("Restore Thread") { model.unarchiveThread(thread) }
-          WorktreeMenuItems(thread: thread)
-          Button("Delete Thread…", role: .destructive) { requestDelete(.thread(thread)) }
+          ArchivedThreadMenu(thread: thread, delete: { requestDelete(.thread(thread)) })
         }
       }
     }
@@ -598,6 +609,33 @@ struct SidebarView: View {
     let t = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
     if !t.isEmpty, t != thread.title { model.updateThread(thread.id) { $0.title = t } }
     renaming = nil
+  }
+}
+
+/// Separate view so SwiftUI only evaluates the menu when opened (see `ThreadRowMenu`).
+private struct ArchivedThreadMenu: View {
+  @Environment(AppModel.self) private var model
+  let thread: ThreadInfo
+  let delete: () -> Void
+
+  var body: some View {
+    Button("Restore") { model.unarchiveThread(thread) }
+    WorktreeMenuItems(thread: thread)
+    if let branch = thread.branch {
+      Button("Copy Branch Name") { NSPasteboard.copyText(branch) }
+    }
+    Button("Copy Directory Path") { NSPasteboard.copyText(model.folder(of: thread)) }
+    if !model.isRemote(thread) {
+      Button("Reveal in Finder") {
+        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd)
+      }
+      if model.hasExternalEditor {
+        Button("Open in External Editor") { model.openFolderInExternalEditor(thread.cwd) }
+      }
+    }
+    TranscriptExportMenuItems(thread: thread)
+    Divider()
+    Button("Delete Thread…", role: .destructive, action: delete)
   }
 }
 
@@ -674,11 +712,20 @@ private struct ThreadRowMenu: View {
       }
       .disabled(!model.canOpenTerminal(in: thread))
     }
+    if let branch = thread.branch {
+      Button("Copy Branch Name") { NSPasteboard.copyText(branch) }
+    }
     Button("Copy Directory Path") { NSPasteboard.copyText(model.folder(of: thread)) }
     if !model.isRemote(thread) {
       Button("Reveal in Finder") {
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: thread.cwd)
       }
+      if model.hasExternalEditor {
+        Button("Open in External Editor") { model.openFolderInExternalEditor(thread.cwd) }
+      }
+    }
+    if !thread.archived && !thread.isSubagent && !thread.isHidden {
+      ThreadUnreadMenuItem(model: model, thread: thread)
     }
     ThreadMuteMenuItem(thread: thread)
     TranscriptExportMenuItems(thread: thread)
@@ -851,6 +898,7 @@ struct ProjectHeader: View {
       .buttonStyle(.plain)
       .contextMenu { NewSessionMenuItems(project: project) }
       .help("New thread in \(project.name)")
+      .accessibilityLabel("New thread in \(project.name)")
     }
     .padding(.horizontal, 6).padding(.vertical, 3)
     .onHover { hover = $0 }
@@ -1056,9 +1104,7 @@ struct ArchivedTool: View {
           delete: { open = false; delete(thread) }
         )
         .contextMenu {
-          Button("Restore Thread") { model.unarchiveThread(thread) }
-          WorktreeMenuItems(thread: thread)
-          Button("Delete Thread…", role: .destructive) { open = false; delete(thread) }
+          ArchivedThreadMenu(thread: thread, delete: { open = false; delete(thread) })
         }
       }
     }
@@ -1072,6 +1118,7 @@ private struct ArchivedThreadRow: View {
   let hover: SidebarHighlight
   let press: SidebarHighlight
   let selectionNS: Namespace.ID
+  var project: Project? = nil
   let onHoverChanged: (Bool) -> Void
   let select: () -> Void
   let restore: () -> Void
@@ -1134,6 +1181,7 @@ private struct ArchivedThreadRow: View {
   /// Branch is omitted here (too long beside the action buttons) and shown in the tooltip instead.
   private var details: String {
     var parts = [model.agentName(thread.agent) + (model.deviceLabel(thread).map { " on \($0)" } ?? "")]
+    if let project { parts.insert(project.name, at: 0) }
     if let m = thread.model, !m.isEmpty, m != "default" { parts.append(m) }
     parts.append(thread.updated.formatted(.relative(presentation: .named, unitsStyle: .narrow)))
     return parts.joined(separator: " · ")

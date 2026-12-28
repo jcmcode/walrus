@@ -44,6 +44,10 @@ final class CodeTextView: ScratchTextView {
   override func insertTab(_ sender: Any?) {
     if host?.completion.accept() == true { return }
     let range = selectedRange()
+    if host?.doc?.isCSV == true {
+      insertText("\t", replacementRange: range)
+      return
+    }
     if range.length > 0, ns.substring(with: range).contains(where: \.isNewline) {
       apply(CodeEditing.indent(in: ns, selection: range, unit: unit))
     } else {
@@ -196,7 +200,7 @@ final class CodeTextView: ScratchTextView {
   /// What can be done with the code comes before AppKit's own items.
   override func menu(for event: NSEvent) -> NSMenu? {
     let menu = super.menu(for: event) ?? NSMenu()
-    if host?.doc?.readOnly == true { return menu }
+    if host?.doc?.canAsk != true { return menu }
     func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
       let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
       item.target = self
@@ -258,7 +262,7 @@ final class CodeTextView: ScratchTextView {
 
   func placeAskButton() {
     let range = selectedRange()
-    guard let host, host.doc?.readOnly != true, range.length > 0, host.isSettled, !host.ask.isOpen,
+    guard let host, host.doc?.canAsk == true, range.length > 0, host.isSettled, !host.ask.isOpen,
       case let last = host.index.lines(in: range).upperBound,
       let line = lineFragments(host.index.range(ofLines: last...last), index: host.index)
     else {
@@ -298,7 +302,8 @@ private final class AskButton: NSButton {
     image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
     title = "Ask Agent  ⌘L"
     imagePosition = .imageLeading
-    bezelStyle = .rounded
+    imageHugsTitle = true
+    isBordered = false
     controlSize = .small
     font = .systemFont(ofSize: 11, weight: .medium)
     refusesFirstResponder = true
@@ -309,6 +314,23 @@ private final class AskButton: NSButton {
 
   required init?(coder: NSCoder) { nil }
   @objc private func pressed() { run() }
+  override var intrinsicContentSize: NSSize {
+    let size = super.intrinsicContentSize
+    return NSSize(width: size.width + 16, height: size.height + 8)
+  }
+
+  // Opaque: it can lie over code, which a system bezel lets through.
+  override func draw(_ dirtyRect: NSRect) {
+    let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: Theme.radius, yRadius: Theme.radius)
+    NSColor(Theme.bg).withAlphaComponent(1).setFill()
+    shape.fill()
+    NSColor(Theme.raised).setFill()
+    shape.fill()
+    NSColor(Theme.borderStrong).setStroke()
+    shape.stroke()
+    super.draw(dirtyRect)
+  }
+
   // The text view behind would otherwise show its I-beam here.
   override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
 }

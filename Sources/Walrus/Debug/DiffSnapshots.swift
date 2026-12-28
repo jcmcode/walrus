@@ -92,12 +92,40 @@ enum DiffSnapshots: SnapshotArea {
     m.error = nil
     m.select(m.branchFiles[1])
     wait("committed file diff") { m.diff?.rows.contains { $0.text == "committed on the branch" } == true }
+    // Viewed marks advance and clear automatically when a file's diff changes.
+    if m.viewedBranchCount != 0 { fail("expected 0 viewed initially") }
+    m.toggleViewed(m.branchFiles[0], advance: true)
+    wait("viewed mark recorded") { m.isViewed(m.branchFiles[0]) && m.viewedBranchCount == 1 }
+    write("f.txt", edited.replacingOccurrences(of: "line two", with: "line 2x"))
+    refresh()
+    wait("viewed mark cleared on edit") { m.viewedBranchCount == 0 && !m.isViewed(m.branchFiles[0]) }
+    write("f.txt", edited)
+    refresh()
+    wait("edited restored") { m.branchFiles.count == 2 }
+    // Untracked file: same-second edit must clear its mark via nanosecond lstat stamp.
+    write("new.txt", "first\n")
+    refresh()
+    wait("untracked listed") { m.branchFiles.contains { $0.path == "new.txt" } }
+    guard let untracked = m.branchFiles.first(where: { $0.path == "new.txt" }) else { fail("no untracked row") }
+    m.toggleViewed(untracked)
+    wait("untracked marked viewed") { m.isViewed(untracked) }
+    write("new.txt", "second\n")
+    refresh()
+    wait("untracked mark cleared on edit") { !m.isViewed(untracked) }
+    try? FileManager.default.removeItem(atPath: dir + "/new.txt")
+    refresh()
+    wait("untracked removed") { !m.branchFiles.contains { $0.path == "new.txt" } }
+    // Committing an unchanged modified file keeps its viewed mark (lstat stamp unchanged).
+    guard let tracked = m.branchFiles.first(where: { $0.path == "f.txt" }) else { fail("no tracked row") }
+    m.toggleViewed(tracked)
+    wait("tracked marked viewed") { m.isViewed(tracked) }
     // Committing the rest leaves the working tree clean and the review intact.
     git(["commit", "-qam", "edit f"])
     refresh()
     wait("clean tree, branch kept") {
       m.status.files.isEmpty && m.mode == .branch && m.branchFiles.count == 2 && m.selected?.path == "g.txt"
     }
+    if !m.isViewed(tracked) { fail("committing unchanged file cleared its viewed mark") }
     m.setMode(.workingTree)
     if m.selected != nil || m.diff != nil { fail("working tree view kept a branch row") }
     m.setMode(.branch)
@@ -187,6 +215,25 @@ enum DiffSnapshots: SnapshotArea {
     bm.diffLoading = false
     r.shot("diff-branch", CGSize(width: 460, height: 560)) {
       DiffPanel(model: bm)
+    }
+
+    // Viewed state: two files marked reviewed (one selected, one unselected) with 2/5 counter.
+    let vm = DiffModel(cwd: "/Users/dev/walrus")
+    vm.isStaticPreview = true
+    vm.loaded = true
+    vm.status = bm.status
+    vm.branchBase = bm.branchBase
+    vm.setMode(.branch)
+    vm.branchFiles = bm.branchFiles
+    vm.branchStats = bm.branchStats
+    vm.toggleViewed(bm.branchFiles[0])
+    vm.toggleViewed(bm.branchFiles[1])
+    vm.branchLoaded = true
+    vm.selection = bm.branchFiles[0].id
+    vm.diff = dm.diff
+    vm.diffLoading = false
+    r.shot("diff-branch-viewed", CGSize(width: 460, height: 560)) {
+      DiffPanel(model: vm)
     }
 
     r.shot("diff-comment", CGSize(width: 380, height: 110)) {
