@@ -260,6 +260,7 @@ func githubIssueTests(_ t: T) throws {
   store.set(unsent, q, issue: nil)
   store.set(GitHubIssueEdit(original: base), q, issue: 3)
   store.flush()
+  t.expectPrivateFile(url)
   var again = GitHubIssueDraftStore(url: url)
   t.eq(again.edit(p, issue: nil), unsent)
   t.eq(again.edit(p, issue: 12), change)

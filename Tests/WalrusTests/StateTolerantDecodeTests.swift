@@ -99,20 +99,26 @@ func stateLossyEntryPointTests(_ t: T) throws {
   try withDirectory("lossy") { dir in
     let url = dir.appendingPathComponent("state.json")
     let store = makeStore(in: dir)
-    func backups() -> Int {
-      ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).filter { $0.contains(".bad-") }.count
+    func backups() throws -> [URL] {
+      try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        .filter { $0.lastPathComponent.hasPrefix("state.json.bad-") }
     }
 
     t.expect(!store.loadReportingLoss().readable, "missing file")
-    t.eq(backups(), 0)
+    t.eq(try backups().count, 0)
 
     try Data("{\"projects\":[\(project(pa, ",\"color\":1")),{\"name\":2}]}".utf8).write(to: url)
     t.expect(store.loadIfReadable() == nil, "a lossy read is not complete")
-    t.eq(backups(), 0)  // reading for a merge check alone makes no copy
+    t.eq(try backups().count, 0)  // reading for a merge check alone makes no copy
     let loaded = store.loadReportingLoss()
     t.expect(loaded.readable && loaded.lossy && !loaded.isComplete)
     t.eq(loaded.state.projects.count, 1)
-    t.eq(backups(), 1)
+    let files = try backups()
+    t.eq(files.count, 1)
+    if let backup = files.first {
+      t.expectPrivateFile(backup)
+      t.eq(try Data(contentsOf: backup), try Data(contentsOf: url))
+    }
     t.eq(store.loadMergeable()?.projects.count, 1)
 
     try Data("{\"projects\":[\(project(pa))]}".utf8).write(to: url)

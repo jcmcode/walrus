@@ -4,6 +4,8 @@ Read this before changing the subagent bridge, its tokens, the agent catalog or 
 
 Agents can spawn other agents as subagents. The flow is: `walrus-mcp`, launched by the agent as an MCP server, connects to `SubagentBridgeServer`, a Unix socket at `/tmp/walrus-<uid>.sock`. The bridge authenticates the caller with a per-thread HMAC token (`WALRUS_BRIDGE_TOKEN`, derived from a `0600` key in `bridge.key`) and hands the call to `SubagentCoordinator`. Each subagent is a full persistent `ThreadSession` and can nest up to `config.subagentMaxDepth`. The coordinator caches agent-advertised options in `Paths.agentCatalogURL`. Every session starts in the agent's own auto mode (Claude/agy `auto`, Codex `agent`, which Walrus labels "Approve for me" like the Codex CLI). User sessions offer every mode the agent has; subagents get only auto or full access (`bypassPermissions` / `agent-full-access`), see `ThreadSession.offeredModes`. The tokens are deterministic, so live TUI sessions reconnect after the app restarts. `SubagentSkill` packages the `walrus-subagents` skill and MCP instructions. It stages them per thread under `Paths.bridgeSessionsDir/<threadID>/` and never modifies the user's global `~/.claude`, `~/.codex` or `~/.gemini` configs.
 
+When two processes first start together, only one publishes `bridge.key`. Both use the winner’s key. The bridge accepts an existing key only from a regular file owned by the current user with mode `0600`. If it can’t load or create a valid key, it logs a warning and uses a temporary key for that run. Existing Terminal UI sessions then need a restart to reconnect to the bridge.
+
 ## Shared MCP servers
 
 The Project sidebar is the only writer. `SharedMCPStore` keeps definitions, per-project switches

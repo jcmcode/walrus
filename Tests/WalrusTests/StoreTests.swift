@@ -12,9 +12,23 @@ func storeTests(_ t: T) throws {
   store.save(s)
   store.saveTranscript(s.threads[0].id, [ChatItem(kind: .user, text: "hi")])
   store.flush()
+  let transcript = store.threadsDir.appendingPathComponent("\(s.threads[0].id).json")
+  t.expectPrivateFile(store.stateURL)
+  t.expectPrivateFile(transcript)
+
+  // Legacy saves remain readable, then get owner-only replacements on the next save.
+  for file in [store.stateURL, transcript] {
+    try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+  }
   let loaded = store.load()
   t.eq(loaded.projects, s.projects)
   t.eq(loaded.threads.first?.agent, "claude")
+  t.eq(store.loadTranscript(s.threads[0].id).first?.text, "hi")
+  store.save(loaded)
+  store.saveTranscript(s.threads[0].id, store.loadTranscript(s.threads[0].id))
+  store.flush()
+  t.expectPrivateFile(store.stateURL)
+  t.expectPrivateFile(transcript)
   t.eq(store.loadTranscript(s.threads[0].id).first?.text, "hi")
 
   // Waiting for one save: a newer save that replaced it stands for it, and a version never
@@ -108,6 +122,12 @@ func configTests(_ t: T) throws {
   let cfg = try JSONDecoder().decode(WalrusConfig.self, from: Data(#"{"defaultAgent":"codex"}"#.utf8))
   t.eq(cfg.defaultAgent, "codex")
   t.eq(cfg.configuredDefaultAgent, "codex")
+  try withDirectory("config") { dir in
+    let file = dir.appendingPathComponent("walrus/config.json")
+    try cfg.save(to: file)
+    t.expectPrivateFile(file)
+    t.eq(try JSONDecoder().decode(WalrusConfig.self, from: Data(contentsOf: file)).defaultAgent, "codex")
+  }
   t.eq(cfg.rememberLastAgent, true)
   // Older configs have no such switch (archiving removes the worktree), and a garbled one reads as on.
   t.eq(cfg.archiveRemovesWorktree, true)

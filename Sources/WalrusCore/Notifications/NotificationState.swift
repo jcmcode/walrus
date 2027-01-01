@@ -145,7 +145,7 @@ package struct NotificationState: Codable, Equatable, Sendable {
       let data = try JSONEncoder().encode(self)
       try FileManager.default.createDirectory(
         at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try data.write(to: url, options: .atomic)
+      try PrivateFile.write(data, to: url)
       return true
     } catch {
       return false

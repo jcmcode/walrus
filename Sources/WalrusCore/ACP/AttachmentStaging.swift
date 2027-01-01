@@ -58,27 +58,34 @@ public enum AttachmentStaging {
   /// Anything else (HEIC, TIFF, BMP) is converted to PNG.
   static let inlineImageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp"]
 
-  /// `dir/<random>/<original name>`: keeps the name without colliding.
-  private static func copyImage(_ path: String, into dir: URL) -> String? {
+  /// Only clean up a folder this operation created, even if a generated name collides.
+  private static func copyDirectory(in dir: URL) throws -> URL {
     let fm = FileManager.default
     let sub = dir.appendingPathComponent(String(UUID().uuidString.prefix(8)).lowercased())
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try fm.createDirectory(at: sub, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    return sub
+  }
+
+  /// `dir/<random>/<original name>`: keeps the name without colliding.
+  private static func copyImage(_ path: String, into dir: URL) -> String? {
+    guard let sub = try? copyDirectory(in: dir) else { return nil }
     let name = (path as NSString).lastPathComponent
     let ext = (name as NSString).pathExtension.lowercased()
     do {
-      try fm.createDirectory(at: sub, withIntermediateDirectories: true)
       if inlineImageExtensions.contains(ext) {
         let dest = sub.appendingPathComponent(name)
-        try fm.copyItem(atPath: path, toPath: dest.path)
+        try PrivateFile.copy(from: path, to: dest)
         return dest.path
       }
       let dest = sub.appendingPathComponent((name as NSString).deletingPathExtension + ".png")
       guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
         let png = pngData(src)
       else { throw CocoaError(.fileReadCorruptFile) }
-      try png.write(to: dest, options: .atomic)
+      try PrivateFile.write(png, to: dest, replacing: false)
       return dest.path
     } catch {
-      try? fm.removeItem(at: sub)
+      try? FileManager.default.removeItem(at: sub)
       return nil
     }
   }
@@ -118,14 +125,14 @@ public enum AttachmentStaging {
     imageData data: Data, ext: String = "png", in dir: URL = Paths.attachmentsDir,
     now: Date = Date()
   ) throws -> Attachment {
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
     f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
     let stamp = f.string(from: now)
     let short = UUID().uuidString.prefix(6).lowercased()
     let url = dir.appendingPathComponent("Image \(stamp) \(short).\(ext)")
-    try data.write(to: url, options: .atomic)
+    try PrivateFile.write(data, to: url, replacing: false)
     return Attachment(
       kind: .image, path: url.path, name: "Image \(stamp).\(ext)",
       mimeType: PromptBuilder.mime(for: url.path))
@@ -156,11 +163,10 @@ public enum AttachmentStaging {
     guard let (_, path) = stagedPath(a, dir: dir) else {
       return Attachment(kind: a.kind, path: a.path, name: a.name, mimeType: a.mimeType)
     }
-    let sub = dir.appendingPathComponent(String(UUID().uuidString.prefix(8)).lowercased())
+    guard let sub = try? copyDirectory(in: dir) else { return nil }
     let copy = sub.appendingPathComponent((path as NSString).lastPathComponent)
     do {
-      try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
-      try FileManager.default.copyItem(atPath: path, toPath: copy.path)
+      try PrivateFile.copy(from: path, to: copy)
     } catch {
       try? FileManager.default.removeItem(at: sub)
       return nil

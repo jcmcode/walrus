@@ -186,7 +186,7 @@ func mcpLaunchTests(_ t: T) throws {
       token: "masked-token", helperExecutable: "/bin/echo", baseDir: isolation.stagingDir, servers: servers)
     t.expect(!flags.joined().contains("masked-"))
     t.eq(try FileManager.default.attributesOfItem(atPath: base.path)[.posixPermissions] as? Int, 0o700)
-    t.expect(try PrivateMCPFile.read(base.appendingPathComponent("codex-bridge.json")) != nil)
+    t.expect(try PrivateFile.read(base.appendingPathComponent("codex-bridge.json")) != nil)
     for (cli, path) in [("claude", "claude-plugin/.mcp.json"), ("agy", "agy-workspace/.agents/plugins/walrus/mcp_config.json")] {
       let result = coordinator.tuiLaunchCommand(baseCommand: cli, spec: codex, thread: thread)
       t.expect(result != cli && !result.contains("masked-"))
@@ -195,7 +195,7 @@ func mcpLaunchTests(_ t: T) throws {
       let entries = try JSON.parse(data)["mcpServers"]?.object
       t.eq(entries?.count, 2)
       t.eq(entries?[cli == "claude" ? "docs" : servers[0].agentKey]?["args"]?.array?.first, "--shared-mcp")
-      t.expect(try PrivateMCPFile.read(base.appendingPathComponent(path)) != nil)
+      t.expect(try PrivateFile.read(base.appendingPathComponent(path)) != nil)
     }
     let custom = AgentSpec(id: "custom", name: "Custom", command: ["custom"])
     t.expect(!SubagentCoordinator.supportsTerminalMCP(custom))

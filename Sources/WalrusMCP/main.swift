@@ -207,7 +207,7 @@ do {
     runHTTPServer(server)
   }
   if args.first == "--codex-bridge" {
-    guard args.count == 2, args[1].hasPrefix("/"), let data = try? PrivateMCPFile.read(URL(fileURLWithPath: args[1])),
+    guard args.count == 2, args[1].hasPrefix("/"), let data = try? PrivateFile.read(URL(fileURLWithPath: args[1])),
       let env = try? JSON.parse(data), let socket = env["WALRUS_BRIDGE_SOCK"]?.string,
       let token = env["WALRUS_BRIDGE_TOKEN"]?.string else { exit(1) }
     bridgeEnvironment = ["WALRUS_BRIDGE_SOCK": socket, "WALRUS_BRIDGE_TOKEN": token]

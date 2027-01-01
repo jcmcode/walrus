@@ -42,6 +42,7 @@ func usageTests(_ t: T) throws {
     gauges: [UsageGauge(label: "5h", percent: 33, resetsAt: Date(timeIntervalSince1970: 1796510000))],
     updated: Date(timeIntervalSince1970: 1796500000))
   UsageCache.save(snap, dir: tmp)
+  t.expectPrivateFile(tmp.appendingPathComponent("claude.json"))
   t.eq(UsageCache.load(agent: "claude", dir: tmp), snap)
   t.eq(UsageCache.loadAll(dir: tmp).count, 1)
   t.expect(UsageCache.load(agent: "codex", dir: tmp) == nil)

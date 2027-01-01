@@ -232,6 +232,26 @@ func subagentCatalogWriteTests(_ t: T) throws {
 }
 
 func subagentBridgeTests(_ t: T) throws {
+  try withDirectory("bridge-key") { directory in
+    let file = directory.appendingPathComponent("bridge.key")
+    let id = UUID(), lock = NSLock()
+    var tokens = Set<String>()
+    DispatchQueue.concurrentPerform(iterations: 12) { _ in
+      let server = SubagentBridgeServer(socketPath: nil, keyFileURL: file)
+      let token = server.token(for: id)
+      lock.withLock { _ = tokens.insert(token) }
+    }
+    t.eq(tokens.count, 1)
+    t.expectPrivateFile(file)
+    t.eq(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["bridge.key"])
+    let original = try Data(contentsOf: file)
+    t.eq(original.count, 32)
+    try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+    let temporary = SubagentBridgeServer(socketPath: nil, keyFileURL: file)
+    t.expect(!tokens.contains(temporary.token(for: id)))
+    t.eq(try Data(contentsOf: file), original)
+  }
+
   MainActor.assumeIsolated {
     // Walrus bridge tool recognition
     t.expect(

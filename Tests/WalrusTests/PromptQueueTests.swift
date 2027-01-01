@@ -1341,6 +1341,7 @@ func sessionHostQueueTests(_ t: T) throws {
       t.expect(rig.wait { s.queued == ["journaled"] })
       s.cancel()
       t.expect(rig.wait { back.map(\.text) == ["journaled"] })
+      t.expectPrivateFile(journal)
       t.expect(FileManager.default.fileExists(atPath: journal.path))
       chmod(dir.path, 0o555)
       var confirmed = false

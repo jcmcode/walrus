@@ -19,6 +19,7 @@ func draftStoreTests(_ t: T) throws {
   store.save([a: "half a prompt\nsecond line", b: "héllo 🦭", gone: "orphan"])
   t.eq(store.latest?[a], "half a prompt\nsecond line")
   store.flush()
+  t.expectPrivateFile(url)
   let reopened = DraftStore(url: url)
   t.eq(reopened.load(keeping: [a, b, gone]).count, 3)
 
@@ -85,7 +86,9 @@ func draftStoreTests(_ t: T) throws {
   store.save([a: "kept", gone: "also kept"])
   store.flush()
   t.eq(reopened.load(keeping: nil), [a: "kept", gone: "also kept"])
+  try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
   let copy = reopened.keepBadCopy(stamp: 42)
+  if let copy { t.expectPrivateFile(copy) }
   t.eq(copy?.lastPathComponent, url.lastPathComponent + ".bad-42")
   t.eq(copy.flatMap { try? Data(contentsOf: $0) }.map(DraftStore.decode), [a: "kept", gone: "also kept"])
   // The launch sequence with a garbled index: `Store.load()` hands back no threads.
@@ -99,6 +102,10 @@ func draftStoreTests(_ t: T) throws {
   let drafts = launched.load(keeping: read.isComplete ? Set(read.state.threads.map(\.id)) : nil)
   launched.save(drafts.merging([b: "typed after launch"]) { $1 })
   launched.flush()
+  t.expectPrivateFile(url)
+  t.eq(reopened.keepBadCopy(stamp: 42), nil)
+  t.eq(copy.flatMap { try? Data(contentsOf: $0) }.map(DraftStore.decode), [a: "kept", gone: "also kept"])
+  t.expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).allSatisfy { !$0.hasPrefix(".walrus-") })
   t.eq(DraftStore(url: url).load(keeping: nil), [a: "kept", gone: "also kept", b: "typed after launch"])
   // A missing drafts file has nothing to copy.
   try FileManager.default.removeItem(at: url)

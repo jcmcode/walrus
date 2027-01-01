@@ -34,6 +34,7 @@ func notificationTests(_ t: T) throws {
   let url = FileManager.default.temporaryDirectory.appendingPathComponent("nf-\(UUID()).json")
   defer { try? FileManager.default.removeItem(at: url) }
   f.save(to: url)
+  t.expectPrivateFile(url)
   t.eq(NotificationFeed.load(from: url).items.count, 2)
 
   let a = GitHubItem(kind: .pullRequest, number: 1, title: "x", ci: .pending)

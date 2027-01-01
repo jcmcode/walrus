@@ -28,6 +28,11 @@ final class T {
     } catch { fail("threw \(error)", file: file, line: line) }
   }
 
+  func expectPrivateFile(_ url: URL, file: StaticString = #filePath, line: UInt = #line) {
+    eq(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int, 0o600,
+      file: file, line: line)
+  }
+
   /// Hands the error to `check`. A success is a failure described by `unexpected`; only the
   /// checks inside `check` are counted.
   func failure<V, E: Error>(_ result: Result<V, E>, _ unexpected: String,

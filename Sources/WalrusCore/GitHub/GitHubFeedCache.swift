@@ -38,7 +38,7 @@ public final class GitHubFeedCache: @unchecked Sendable {
     let dir = dir
     queue.async {
       try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-      if let data = try? Self.encoder.encode(entry) { try? data.write(to: url, options: .atomic) }
+      if let data = try? Self.encoder.encode(entry) { try? PrivateFile.write(data, to: url) }
     }
   }
 

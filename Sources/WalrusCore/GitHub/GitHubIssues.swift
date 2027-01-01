@@ -460,7 +460,7 @@ public final class GitHubIssueDraftStore: @unchecked Sendable {
     queue.async { [self] in
       guard let data = try? JSONEncoder().encode(lock.withLock { edits }) else { return }
       try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try? data.write(to: url, options: .atomic)
+      try? PrivateFile.write(data, to: url)
     }
   }
 

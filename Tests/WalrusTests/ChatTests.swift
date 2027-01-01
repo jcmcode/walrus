@@ -98,6 +98,8 @@ func attachmentStagingTests(_ t: T) throws {
   t.eq(staged.kind, .image)
   t.eq(staged.mimeType, "image/png")
   t.eq(try Data(contentsOf: URL(fileURLWithPath: staged.path)), bytes)
+  t.expectPrivateFile(URL(fileURLWithPath: staged.path))
+  try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: staged.path)
   t.expect(staged.name.hasPrefix("Image ") && staged.name.hasSuffix(".png"))
   // Two pastes in the same second don't overwrite each other.
   let again = try AttachmentStaging.stage(imageData: bytes, in: dir.appendingPathComponent("a"))
@@ -125,6 +127,8 @@ func attachmentStagingTests(_ t: T) throws {
   t.expect(got[1].path.hasPrefix(copies.path))
   t.eq(got[1].name, (staged.path as NSString).lastPathComponent)
   t.eq(try Data(contentsOf: URL(fileURLWithPath: got[1].path)), bytes)
+  t.expectPrivateFile(URL(fileURLWithPath: got[1].path))
+  t.eq(try FileManager.default.attributesOfItem(atPath: staged.path)[.posixPermissions] as? Int, 0o644)
 
   // Formats agents can't take inline are converted to PNG on the way in.
   let tiffURL = dir.appendingPathComponent("shot.tiff")
@@ -135,6 +139,7 @@ func attachmentStagingTests(_ t: T) throws {
   let conv = AttachmentStaging.attachments(for: [tiffURL], imageDir: copies)
   t.eq(conv.first?.name, "shot.png")
   t.eq(conv.first?.mimeType, "image/png")
+  if let image = conv.first { t.expectPrivateFile(URL(fileURLWithPath: image.path)) }
 
   // A file that claims to need conversion but isn't an image is dropped, not sent as-is.
   let bogus = dir.appendingPathComponent("bogus.tiff")
@@ -173,6 +178,7 @@ func attachmentStagingTests(_ t: T) throws {
   t.expect(reused != nil && reused?.path != copied.path && reused?.id != copied.id)
   t.eq(reused?.name, copied.name)
   if let reused {
+    t.expectPrivateFile(URL(fileURLWithPath: reused.path))
     t.expect(FileManager.default.contentsEqual(atPath: reused.path, andPath: copied.path))
     AttachmentStaging.discard(reused, dir: copies)
   }

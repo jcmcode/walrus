@@ -187,7 +187,7 @@ public enum UsageCache {
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     // Numeric Date encoding preserves the subsecond ordering of samples and overlays.
     if let data = try? JSONEncoder().encode(entry) {
-      try? data.write(to: dir.appendingPathComponent("\(entry.agent).json"), options: .atomic)
+      try? PrivateFile.write(data, to: dir.appendingPathComponent("\(entry.agent).json"))
     }
   }
 

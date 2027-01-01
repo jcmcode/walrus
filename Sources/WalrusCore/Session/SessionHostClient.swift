@@ -295,7 +295,7 @@ public final class SessionHostClient {
         withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
       let installer = InstallerEndpoint(socket: endpoint.socket,
         token: endpoint.server().token(for: SessionHostEndpoint.installer))
-      try JSONEncoder().encode(installer).write(to: file, options: .atomic)
+      try PrivateFile.write(JSONEncoder().encode(installer), to: file)
     } catch {
       NSLog("Walrus could not register the command-line installer: %@", error.localizedDescription)
     }
@@ -793,7 +793,7 @@ public final class SessionHostClient {
 
   private func writeHandoff() throws {
     let record = SessionHandoff(endpoint: endpoint, sequence: sequence)
-    try JSONEncoder().encode(record).write(to: manifest, options: .atomic)
+    try PrivateFile.write(JSONEncoder().encode(record), to: manifest)
   }
 
   /// Let this window exit while busy agents keep running (update relaunch or Quit). The host stops

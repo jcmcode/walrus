@@ -518,7 +518,7 @@ public final class SubagentCoordinator {
     catalogWrites.async { [catalog] in
       try? FileManager.default.createDirectory(
         at: catalogURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try? JSONEncoder().encode(catalog).write(to: catalogURL, options: .atomic)
+      try? PrivateFile.write(JSONEncoder().encode(catalog), to: catalogURL)
     }
   }
 

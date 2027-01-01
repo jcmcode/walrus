@@ -161,7 +161,9 @@ func sessionHostRecoveryTests(_ t: T) throws {
     let third = try made(reattaching: second)
     t.expect(startError(third) == nil)
     t.expect(third.reattached)
-    t.eq(try FileManager.default.contentsOfDirectory(atPath: handoffs.path).count, 1)
+    let records = try FileManager.default.contentsOfDirectory(at: handoffs, includingPropertiesForKeys: nil)
+    t.eq(records.count, 1)
+    if let record = records.first { t.expectPrivateFile(record) }
     t.eq(third.hostPID, secondHost)
     third.reconnect(Array(mirrors.sessions.values))
     t.eq(mirror.status, .needsInput)

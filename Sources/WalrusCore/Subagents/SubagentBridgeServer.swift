@@ -345,12 +345,24 @@ public final class SubagentBridgeServer: @unchecked Sendable {
   }
 
   private static func loadOrCreateKey(at url: URL) -> Data {
-    if let existing = try? Data(contentsOf: url), existing.count >= 32 { return Data(existing.prefix(32)) }
-    let bytes = randomKey()
-    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? bytes.write(to: url, options: .atomic)
-    chmod(url.path, 0o600)
-    return bytes
+    do {
+      if let existing = try PrivateFile.read(url) {
+        guard existing.count >= 32 else { throw CocoaError(.fileReadCorruptFile) }
+        return Data(existing.prefix(32))
+      }
+      try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+        withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      let bytes = randomKey()
+      try PrivateFile.write(bytes, to: url, replacing: false)
+      return bytes
+    } catch POSIXError.EEXIST {
+      // Another process may have published the first key. Both must use the same one.
+      if let existing = try? PrivateFile.read(url), existing.count >= 32 { return Data(existing.prefix(32)) }
+    } catch {
+      // Leave unreadable or non-private files untouched.
+    }
+    NSLog("walrus: could not use private bridge.key, using a temporary key for this run")
+    return randomKey()
   }
 
   fileprivate static func errnoString() -> String { String(cString: strerror(errno)) }

@@ -96,7 +96,7 @@ public final class Store: @unchecked Sendable {
   private var transcriptCosts: [UUID: TimeInterval] = [:]
 
   public convenience init(stateURL: URL = Paths.stateFile, threadsDir: URL = Paths.threadsDir) {
-    self.init(stateURL: stateURL, threadsDir: threadsDir) { try $0.write(to: $1, options: .atomic) }
+    self.init(stateURL: stateURL, threadsDir: threadsDir) { try PrivateFile.write($0, to: $1) }
   }
 
   package init(stateURL: URL, threadsDir: URL, writeTranscript: @escaping (Data, URL) throws -> Void) {
@@ -160,8 +160,12 @@ public final class Store: @unchecked Sendable {
   private func keepAside(reason: String) {
     let stamp = Int(Date().timeIntervalSince1970)
     let backup = stateURL.appendingPathExtension("bad-\(stamp)")
-    try? FileManager.default.copyItem(at: stateURL, to: backup)
-    NSLog("walrus: state.json %@; original kept as %@", reason, backup.lastPathComponent)
+    do {
+      try PrivateFile.copy(from: stateURL.path, to: backup)
+      NSLog("walrus: state.json %@; original kept as %@", reason, backup.lastPathComponent)
+    } catch {
+      NSLog("walrus: state.json %@; could not create %@", reason, backup.lastPathComponent)
+    }
   }
 
   private func readState(using decoder: JSONDecoder) -> AppState? {
@@ -204,7 +208,7 @@ public final class Store: @unchecked Sendable {
     enqueue(at: url) {
       try? FileManager.default.createDirectory(
         at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-      if let data = try? Self.encoder.encode(state) { try? data.write(to: url, options: .atomic) }
+      if let data = try? Self.encoder.encode(state) { try? PrivateFile.write(data, to: url) }
     }
   }
 

@@ -246,7 +246,7 @@ package final class DraftStore: @unchecked Sendable {
     guard let url, FileManager.default.fileExists(atPath: url.path) else { return nil }
     let backup = url.appendingPathExtension("bad-\(stamp)")
     do {
-      try FileManager.default.copyItem(at: url, to: backup)
+      try PrivateFile.copy(from: url.path, to: backup)
       return backup
     } catch {
       return nil
@@ -461,7 +461,7 @@ package final class DraftStore: @unchecked Sendable {
     do {
       try FileManager.default.createDirectory(
         at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try data.write(to: url, options: .atomic)
+      try PrivateFile.write(data, to: url)
     } catch {
       NSLog("walrus: could not save drafts: %@", error.localizedDescription)
       return false

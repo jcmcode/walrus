@@ -363,11 +363,15 @@ public struct WalrusConfig: Codable, Hashable, Sendable {
   }
 
   public func save() throws {
+    try save(to: Self.url)
+  }
+
+  package func save(to file: URL) throws {
     try FileManager.default.createDirectory(
-      at: Paths.configDir, withIntermediateDirectories: true)
+      at: file.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let enc = JSONEncoder()
     enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-    try enc.encode(self).write(to: Self.url, options: .atomic)
+    try PrivateFile.write(enc.encode(self), to: file)
   }
 }
 

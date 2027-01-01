@@ -277,7 +277,7 @@ public enum SubagentSkill {
 
   private static func sessionDir(_ threadID: UUID, in baseDir: URL) throws -> URL {
     let dir = baseDir.appendingPathComponent(threadID.uuidString.lowercased())
-    try PrivateMCPFile.prepare(dir)
+    try PrivateFile.prepare(dir)
     return dir
   }
 
@@ -474,7 +474,7 @@ public enum SubagentSkill {
   private static func writeSecretFile(_ content: String, to url: URL, secret: Bool) throws {
     let data = Data(content.utf8)
     if secret {
-      if (try? PrivateMCPFile.read(url)) != data { try PrivateMCPFile.write(data, to: url) }
+      if (try? PrivateFile.read(url)) != data { try PrivateFile.write(data, to: url) }
     } else if (try? Data(contentsOf: url)) != data { try data.write(to: url, options: .atomic) }
   }
 

@@ -131,7 +131,7 @@ public struct NotificationFeed: Codable, Equatable, Sendable {
     guard let data = try? enc.encode(self) else { return }
     try? FileManager.default.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? data.write(to: url, options: .atomic)
+    try? PrivateFile.write(data, to: url)
   }
 }
 

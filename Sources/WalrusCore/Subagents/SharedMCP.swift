@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 /// Only the private support file encodes these. Never put a server in ThreadInfo, WalrusConfig, an
@@ -155,7 +154,7 @@ package struct SharedMCPStore: Sendable {
     let problem = MCPProblem("Can’t read mcp-servers.json. Check the file and its permissions (0600).")
     let data: Data
     do {
-      guard let bytes = try PrivateMCPFile.read(file) else { return ([], nil) }
+      guard let bytes = try PrivateFile.read(file) else { return ([], nil) }
       data = bytes
     } catch { throw problem }
     guard let entries = (try? JSON.parse(data))?.array else { throw problem }
@@ -231,44 +230,8 @@ package struct SharedMCPStore: Sendable {
     do {
       let dir = file.deletingLastPathComponent()
       try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-      try PrivateMCPFile.write(JSONEncoder().encode(servers), to: file)
+      try PrivateFile.write(JSONEncoder().encode(servers), to: file)
     } catch { throw MCPProblem("Can’t save mcp-servers.json in Walrus’s support folder.") }
-  }
-}
-
-package enum PrivateMCPFile {
-  package static func read(_ file: URL) throws -> Data? {
-    let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-    if fd == -1 && errno == ENOENT { return nil }
-    let problem = MCPProblem("Can’t read private file.")
-    guard fd >= 0 else { throw problem }
-    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    defer { try? handle.close() }
-    var info = stat()
-    guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
-      info.st_mode & 0o777 == 0o600, let data = try? handle.readToEnd() else { throw problem }
-    return data
-  }
-
-  static func write(_ data: Data, to file: URL) throws {
-    let dir = file.deletingLastPathComponent()
-    let tmp = dir.appendingPathComponent(".mcp-\(UUID())")
-    let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
-    defer { unlink(tmp.path) }
-    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    guard fchmod(fd, 0o600) == 0 else { throw CocoaError(.fileWriteUnknown) }
-    try handle.write(contentsOf: data)
-    try handle.close()
-    guard rename(tmp.path, file.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
-  }
-
-  static func prepare(_ dir: URL) throws {
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    let fd = open(dir.path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
-    defer { close(fd) }
-    guard fchmod(fd, 0o700) == 0 else { throw CocoaError(.fileWriteUnknown) }
   }
 }
 

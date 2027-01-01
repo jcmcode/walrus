@@ -566,6 +566,7 @@ func notificationStateTests(_ t: T) throws {
   let url = FileManager.default.temporaryDirectory.appendingPathComponent("ns-\(UUID()).json")
   defer { try? FileManager.default.removeItem(at: url) }
   state.save(to: url)
+  t.expectPrivateFile(url)
   var loaded = NotificationState.load(from: url)
   t.eq(loaded, state)
   t.expect(loaded.usage.check(snap(94, reset: now.addingTimeInterval(3600)), now: now.addingTimeInterval(60)).isEmpty)

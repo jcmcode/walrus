@@ -353,6 +353,7 @@ private func githubFeedCacheTests(_ t: T, items: [GitHubItem]) {
   cache.save(a, GitHubFeed(items: items, fetchedAt: fetched, error: "ignored", errorKind: .offline))
   cache.save(b, GitHubFeed(items: items))  // never fetched → not written
   cache.flush()
+  t.expectPrivateFile(dir.appendingPathComponent("\(a.uuidString).json"))
   let loaded = cache.load(a)
   t.eq(loaded?.items, items)
   t.eq(loaded?.fetchedAt, fetched)

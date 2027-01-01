@@ -347,7 +347,7 @@ final class SessionHost: SubagentHost {
       if out.isEmpty {
         if FileManager.default.fileExists(atPath: returnsURL.path) { try FileManager.default.removeItem(at: returnsURL) }
       } else {
-        try JSONEncoder().encode(out).write(to: returnsURL, options: .atomic)
+        try PrivateFile.write(JSONEncoder().encode(out), to: returnsURL)
       }
     } catch {
       NSLog("walrus: could not save returned prompts: %@", error.localizedDescription)
