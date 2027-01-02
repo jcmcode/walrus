@@ -66,8 +66,15 @@ struct AttachmentTray: View {
   let attachments: [Attachment]
   let onOpenImage: (String) -> Void
   let onRemove: (Attachment) -> Void
+  /// Files scrolled out of view past each edge, which then fades to show there are more.
+  @State private var moreBefore = false
+  @State private var moreAfter = false
+  @State private var width: CGFloat = 0
+
+  private static let space = "attachmentTray"
 
   var body: some View {
+    // Stays clipped to the composer: many files would otherwise draw over the rest of the pane.
     ScrollView(.horizontal, showsIndicators: false) {
       HStack(spacing: 8) {
         ForEach(attachments) { a in
@@ -75,9 +82,27 @@ struct AttachmentTray: View {
             .transition(.scale(scale: 0.85).combined(with: .opacity))
         }
       }
-      .padding(.top, 6).padding(.trailing, 6)  // room for the remove badge
+      .padding(.top, 7).padding(.trailing, 7)  // room for the remove badge
+      .padding(.leading, 1).padding(.bottom, 1)  // and for the chips' outlines
+      .onGeometryChange(for: [Bool].self) { [width] proxy in
+        let frame = proxy.frame(in: .named(Self.space))
+        return [frame.minX < -1, width > 0 && frame.maxX > width + 1]
+      } action: { more in
+        if moreBefore != more[0] { moreBefore = more[0] }
+        if moreAfter != more[1] { moreAfter = more[1] }
+      }
     }
-    .scrollClipDisabled()
+    .coordinateSpace(name: Self.space)
+    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if width != $0 { width = $0 } }
+    .mask {
+      HStack(spacing: 0) {
+        LinearGradient(colors: [.black.opacity(moreBefore ? 0 : 1), .black], startPoint: .leading, endPoint: .trailing)
+          .frame(width: 24)
+        Color.black
+        LinearGradient(colors: [.black, .black.opacity(moreAfter ? 0 : 1)], startPoint: .leading, endPoint: .trailing)
+          .frame(width: 24)
+      }
+    }
   }
 }
 

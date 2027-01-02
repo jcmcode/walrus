@@ -111,6 +111,14 @@ enum ComposerSnapshots: SnapshotArea {
       .background(Theme.bg)
     }
     r.shot("composer-attachments", CGSize(width: 800, height: 200), settle: 0.6) { composer(s) }
+    // More files than fit: they scroll inside the box instead of spilling over the pane.
+    r.model.draftAttachments[s.thread.id] = (1...12).map {
+      Attachment(kind: .file, path: sampleFile("\($0)-a-rather-long-file-name.md"))
+    }
+    r.shot("composer-attachments-many", CGSize(width: 1100, height: 200), settle: 0.6) {
+      composer(s).frame(width: 700).frame(maxWidth: .infinity).background(Theme.bg)
+    }
+    r.model.draftAttachments[s.thread.id] = atts
     r.model.drafts[s.thread.id] = nil
     r.shot("composer-drop-overlay", CGSize(width: 800, height: 320), settle: 0.3) {
       VStack {
