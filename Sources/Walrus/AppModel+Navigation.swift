@@ -10,6 +10,23 @@ extension AppModel {
       && newChatProject == nil
   }
 
+  /// Local monitors and late focus requests still run for panes underneath an overlay.
+  /// Check the current layout when the event arrives, including during a transition.
+  func paneAcceptsInput(_ id: UUID) -> Bool {
+    guard showingWorkspace, !showPalette, peek == nil, newThreadProject == nil,
+      !codeHidesPanes, workspace.threadIDs.contains(id)
+    else { return false }
+    return (codeViewPane ?? workspace.zoomed ?? id) == id
+  }
+
+  /// Stop and Switch to Terminal UI affect the running agent. The chat beneath a sheet,
+  /// another window or the command palette must not answer those shortcuts.
+  var shortcutChat: ThreadInfo? {
+    guard MainWindowFocus.shared.isKey, mainWindowHasKeyboard, mainWindow?.attachedSheet == nil,
+      !showPalette, peek == nil else { return nil }
+    return visibleChat
+  }
+
   /// Threads in sidebar order, which ⌃Tab and ⌘1–9 both step through.
   var navigationThreads: [ThreadInfo] {
     if showsThreadList { return recentThreads }

@@ -28,11 +28,20 @@ enum TerminalFocusChecks {
     let window = LayoutSoakSnapshots.soak(
       NSHostingView(rootView: RootView().environment(model)), size: NSSize(width: 1200, height: 800),
       styleMask: [.titled, .resizable])
+    let restore = TerminalModeSnapshots.asMainWindow(window, for: model)
+    defer { restore() }
     Snapshots.spin(1)
 
+    let sheet = Snapshots.beginCheckSheet(in: window)
     model.openTerminal(beside: chat)  // ⌘T: the chat's own, so the panel stays the chat's in it
     let side = model.workspace.active ?? UUID()
-    Snapshots.spin(1.5)
+    let appeared = Snapshots.wait(upTo: 12, step: 0.05) {
+      window.contentView?.firstDescendant(of: TerminalView.self) != nil
+    }
+    Snapshots.spin(0.2)
+    let waited = appeared && !(window.firstResponder is TerminalView)
+    window.endSheet(sheet)
+    let focused = Snapshots.wait(upTo: 3, step: 0.05) { window.firstResponder is TerminalView }
     model.activatePane(chat.id)
     model.selection = chat.id
     Snapshots.spin(0.5)
@@ -176,8 +185,10 @@ enum TerminalFocusChecks {
 
       click(point(composer()))
       model.toggleTerminalPanel()
+      expect(window.firstResponder === view(panelName), "⌘J reaches an open shell before the next key", holder())
       settle("⌘J from the chat with the panel open", keyboard: "panel", active: "chat")
       model.toggleTerminalPanel()
+      expect(window.firstResponder === composer(), "closing the panel gives the next key to the chat", holder())
       settle("⌘J from the panel hides it", keyboard: "composer", active: "chat")
       expect(!model.showTerminal, "hidden")
 
@@ -202,6 +213,14 @@ enum TerminalFocusChecks {
       expect(!shell.isEmpty && pid(panelName) == shell, "no shell restarted")
       model.openTerminalPanel()
       pump(0.5)
+      // Both terminals and both editors are mounted. SwiftUI can still be
+      // processing the pane shortcut when the subsequent ⌘J has already run.
+      model.focusPane(other.id)
+      model.openTerminalPanel()
+      settle("the later shortcut wins in a mounted split", keyboard: "other panel", active: "other")
+      model.focusPane(chat.id)
+      model.openTerminalPanel()
+      settle("the later shortcut wins coming back", keyboard: "panel", active: "chat")
       model.activatePane(other.id)  // as a click on its transcript does: nothing takes the keyboard
       pump(0.8)
       expect(holder().contains("omposer") || window.firstResponder is ComposerNSTextView,
@@ -273,11 +292,14 @@ enum TerminalFocusChecks {
       for ch in "half" { if let e = Snapshots.keyDown(String(ch), code: 0, in: window) { NSApp.postEvent(e, atStart: false) } }
       pump(0.5)
       model.runInTerminal("echo walrus-run-'2'")
+      model.focusPane(chat.id)
       let second = added(after: before)
       names.append(second)
       expect(ran("walrus-run-2", in: second), "not behind something half typed",
         "\(store.tabs(for: place).map(\.title)): \(screen(second).suffix(300))")
       expect(screen(panelName).contains("half") && !screen(panelName).contains("walrus-run-2"), "which stays")
+      expect(holder() == "composer", "a delayed Run leaves the keyboard in the chat", holder())
+      model.openTerminalPanel()
       // Until the prompt is drawn again it isn't known to be free.
       pumpUntil(8) { Tmux.prompt(second, in: "/tmp") == cache.emptyPrompts[second].map(Tmux.Prompt.editing) }
       model.runInTerminal("sleep 30")
@@ -338,7 +360,9 @@ enum TerminalFocusChecks {
       model.newTerminalTab()
       let quoted = store.activeTab(for: place).sessionName
       names.append(quoted)
-      pumpUntil(20) { cache.emptyPrompts[quoted] != nil && holder() == quoted }
+      guard pumpUntil(20, { cache.emptyPrompts[quoted] != nil && holder() == quoted }) else {
+        fail("new tab after reopening the chat: learned prompt \(cache.emptyPrompts[quoted] != nil), keyboard \(holder())")
+      }
       type("echo 'open")
       let count = store.tabs(for: place).count
       model.runInTerminal("echo walrus-run-'5'")
@@ -410,6 +434,7 @@ enum TerminalFocusChecks {
       TerminalTabStore.shared.forgetFolders(in: dir.path)
     }
 
+    expect(waited && focused, "a new terminal waits for its sheet to close", "mounted \(appeared), waited \(waited), focused \(focused)")
     model.focusComposer(chat.id)
     Snapshots.wait(upTo: 1, step: 0.05) { holder() == "composer" }
     check("composer focused", keyboard: "composer", active: "chat")
@@ -417,6 +442,36 @@ enum TerminalFocusChecks {
     click(point(view(sideName)))
     check("click beside terminal", keyboard: "side", active: "side")
     typeInto(sideName, "type in beside terminal")
+
+    // A pane shortcut and the next key may be queued back to back. Nothing typed for
+    // the draft may be left in the shell, ready for a later Return.
+    model.focusPane(chat.id)
+    if let key = Snapshots.keyDown("x", code: 7, in: window) { window.sendEvent(key) }
+    pump(0.3)
+    expect(model.drafts[chat.id] == "x" && holder() == "composer",
+      "the first key after leaving a terminal reaches the chat", holder())
+    if let editor = composer() as? ComposerNSTextView, editor.string == "x" {
+      editor.insertText("", replacementRange: NSRange(location: 0, length: 1))
+    }
+    model.focusPane(side)
+    let attached = cache.states[sideName]?.attachedPlatformView
+    expect(window.firstResponder === view(sideName), "a pane shortcut reaches a mounted shell before the next key",
+      "\(holder()), active \(activePane()), eligible \(model.paneAcceptsInput(side)), main \(model.mainWindow === window), "
+        + "state \(cache.states[sideName] != nil), cached view \(attached != nil), matches \(attached === view(sideName)), "
+        + "in window \(attached?.window === window), hidden \(attached?.isHiddenOrHasHiddenAncestor == true)")
+    pump(0.3)
+
+    // The old shell still contains part of a command. Select another shell
+    // before it has a view, then close it without waiting for a layout pass.
+    model.openTerminal(beside: chat)
+    guard let starting = model.workspace.active, starting != chat.id, starting != side else {
+      fail("a second companion did not open")
+    }
+    expect(window.firstResponder !== view(sideName), "a new companion releases the half-typed shell immediately", holder())
+    extra.append(ScratchWindows.sessionName(starting))
+    model.closeScratch(starting)
+    model.focusPane(side)
+    pump(0.3)
 
     click(point(composer()))
     check("click composer", keyboard: "composer", active: "chat")
@@ -447,7 +502,9 @@ enum TerminalFocusChecks {
     // window (`PaneMouseFocus.checkFocus`), and an isolated run never has one.
 
     click(point(view(panelName)))
-    model.newTerminalTab()  // the panel's +
+    model.newTerminal()  // ⌘T with the keyboard in the panel
+    expect(window.firstResponder !== view(panelName), "a new tab doesn't leave typing in the old shell", holder())
+    expect(!model.shouldFocusTerminalOnShow(in: side), "a late companion waits for the requested panel tab")
     let place = TerminalPlace(chat)
     let store = TerminalTabStore.shared
     let added = store.activeTab(for: place)
@@ -460,9 +517,97 @@ enum TerminalFocusChecks {
     typeInto(added.sessionName, "type in new panel tab")
 
     model.selectTerminalTab(store.tabs(for: place)[0], in: place)  // back to the first tab
+    expect(window.firstResponder === view(panelName), "tab selection moves the keyboard immediately", holder())
     pump(0.6)
     check("switch back to first panel tab", keyboard: "panel", active: "side")
     typeInto(panelName, "type in first panel tab")
+
+    // The shell may still be launching when a keyboard shortcut selects the chat.
+    // Unlike a click, that transition doesn't pass through the panel's mouse monitor.
+    click(point(composer()))
+    if let editor = composer() as? ComposerNSTextView {
+      editor.setMarkedText("中", selectedRange: NSRange(location: 1, length: 0), replacementRange: editor.selectedRange())
+      model.openTerminalPanel()
+      expect(window.firstResponder === editor && editor.hasMarkedText() && editor.canReceiveInput,
+        "opening the panel leaves an active input method in control", holder())
+      editor.unmarkText()
+      editor.insertText("", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+    }
+    model.newTerminalTab()
+    expect(window.firstResponder !== composer() || (composer() as? ComposerNSTextView)?.canReceiveInput == false,
+      "a pending terminal tab never sends a draft from the previous chat", holder())
+    let lateTab = store.activeTab(for: place)
+    names.append(lateTab.sessionName)
+    model.focusPane(chat.id)
+    let mounted = pumpUntil(10) { view(lateTab.sessionName)?.window === window && Tmux.hasSession(lateTab.sessionName) }
+    pump(0.3)
+    expect(mounted && holder() == "composer", "a late shell respects a newer chat shortcut", holder())
+
+    // The command was requested here. The user changed tabs before the
+    // tmux lookup even began. Only the previous shell may get the command.
+    let late = lateTab.sessionName
+    guard pumpUntil(20, { cache.emptyPrompts[late] != nil }) else { fail("no prompt for the delayed Run check") }
+    model.runInTerminal("echo walrus-focus-'ready'")
+    model.selectTerminalTab(added, in: place)
+    let ran = pumpUntil(15) { screen(late).contains("walrus-focus-ready") }
+    expect(ran && !screen(added.sessionName).contains("walrus-focus") && store.activeTab(for: place) == added
+      && holder() == added.sessionName, "a delayed Run keeps the newer tab selected", holder())
+    typeInto(added.sessionName, "the next key after the delayed Run")
+
+    // If the requested tab becomes busy, Run must also leave the user alone
+    // while adding a fallback tab.
+    model.selectTerminalTab(lateTab, in: place)
+    guard let key = Snapshots.keyDown("z", code: 6, in: window), window.firstResponder === view(late) else {
+      fail("couldn't type in the first command tab")
+    }
+    window.sendEvent(key)
+    let count = store.tabs(for: place).count
+    model.runInTerminal("echo walrus-focus-'background'")
+    model.selectTerminalTab(added, in: place)
+    guard pumpUntil(10, { store.tabs(for: place).count == count + 1 }),
+      let fallback = store.tabs(for: place).last else { fail("no fallback tab for a busy prompt") }
+    names.append(fallback.sessionName)
+    let background = pumpUntil(18) { screen(fallback.sessionName).contains("walrus-focus-background") }
+    expect(background && store.activeTab(for: place) == added && holder() == added.sessionName,
+      "a late command can start a new tab in the background", holder())
+
+    // An exited shell has no pending attachment to receive the keyboard.
+    model.selectTerminalTab(lateTab, in: place)
+    let oldState = cache.states[late]
+    Tmux.kill(late)
+    // Ghostty can wait for a key after the attach process exits. Acknowledge
+    // only the closed test session, while its original view has the keyboard.
+    pump(0.5)
+    oldState?.controller.tick()
+    if !cache.ended.contains(late), !Tmux.hasSession(late), oldState === cache.states[late],
+      let shell = view(late), window.firstResponder === shell, let key = Snapshots.keyDown(" ", code: 49, in: window) {
+      window.sendEvent(key)
+    }
+    guard pumpUntil(5, { cache.ended.contains(late) }) else {
+      fail("the disposable shell didn't exit: session live \(Tmux.hasSession(late)), same state \(oldState === cache.states[late])")
+    }
+    pump(0.3)
+    model.toggleTerminalPanel()
+    pump(0.5)
+    expect(!model.showTerminal && holder() == "composer", "hiding an exited shell gives the keyboard back", holder())
+    model.openTerminalPanel()
+    expect(holder() == "composer" && !model.terminalPanelTyping && !model.panelHasKeyboard,
+      "the ended tab leaves the chat typing", holder())
+    model.toggleTerminalPanel()
+    expect(!model.showTerminal && holder() == "composer", "⌘J can hide an ended tab", holder())
+    model.openTerminalPanel()
+    model.selectTerminalTab(added, in: place)
+    model.selectTerminalTab(lateTab, in: place)
+    expect(window.firstResponder !== view(added.sessionName), "switching to an ended tab releases the old shell")
+    pump(0.3)
+    model.newTerminalTab()
+    names.append(store.activeTab(for: place).sessionName)
+    model.toggleTerminalPanel()
+    pump(0.5)
+    expect(!model.showTerminal && holder() == "composer", "closing a starting tab returns the keyboard to the chat", holder())
+    model.openTerminalPanel()
+    model.selectTerminalTab(store.tabs(for: place)[0], in: place)
+    pump(0.3)
 
     click(point(view(panelName), aboveTop: 150))  // the chat's transcript: nothing to type into
     click(point(view(sideName)))

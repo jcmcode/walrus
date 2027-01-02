@@ -769,7 +769,9 @@ private struct ScratchTerminalView: View {
       if Snapshots.requested != nil && !TerminalModeSnapshots.liveTerminals {
         Theme.bg  // a snapshot must not start a real shell
       } else {
-        TerminalPane(sessionName: name, cwd: cwd, visible: true, focusOnShow: context.takesShortcuts)
+        TerminalPane(
+          sessionName: name, cwd: cwd, visible: true,
+          focusOnShow: { context.isWindow || model.shouldFocusTerminalOnShow(in: id) })
           .frame(minWidth: 300, minHeight: 160)
       }
     }
@@ -1240,19 +1242,20 @@ final class ScratchDocument {
   func load() {
     guard !loadStarted else { return }
     loadStarted = true
+    if !isNote { watch() }
+    let initialWatcher = watcher
     if Snapshots.requested != nil {
       loaded = true
-      acceptRead(Self.read(url))
+      acceptRead(Self.read(url, watching: initialWatcher))
     } else {
-      let url = url
+      let url = url, generation = readGeneration
       Task { [weak self] in
-        let result = await Task.detached(priority: .userInitiated) { Self.read(url) }.value
-        guard let self, !self.retired else { return }
+        let result = await Task.detached(priority: .userInitiated) { Self.read(url, watching: initialWatcher) }.value
+        guard let self, !self.retired, self.readGeneration == generation else { return }
         self.loaded = true
         self.acceptRead(result)
       }
     }
-    if !isNote { watch() }
     // Autosave waits a moment after typing; don't lose that moment on quit.
     quitToken = NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: .main
@@ -1270,13 +1273,14 @@ final class ScratchDocument {
 
   /// Bounded and FIFO-safe, like `FilesPanel.readTextFile`: checks the opened descriptor
   /// and never reads past the cap even if another process is still appending.
-  nonisolated static func read(_ url: URL) -> DiskRead {
+  nonisolated static func read(_ url: URL, watching watcher: FileWatcher? = nil) -> DiskRead {
+    var info = stat()
+    defer { watcher?.verifyInitialRead(info) }
     let target = url.resolvingSymlinksInPath()
     let fd = open(target.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
     guard fd >= 0 else { return errno == ENOENT ? .missing : .unreadable }
     let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     defer { try? handle.close() }
-    var info = stat()
     guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return .unreadable }
     if info.st_size > maxBytes { return .tooLarge }
     guard let data = try? handle.read(upToCount: maxBytes + 1) ?? Data() else { return .unreadable }
@@ -1321,6 +1325,8 @@ final class ScratchDocument {
       guard let self, !self.retired, !self.isDirty, self.queuedText == nil, !self.needsWrite,
         self.readGeneration == generation
       else { return }
+      // The watcher can win a race with a slow initial read.
+      self.loaded = true
       if case .text(let disk, let target) = result, target == self.savedTarget,
         FileTextBuffer.matches(disk, self.buffer.savedText, csv: self.isCSV),
         self.loadError == nil { return }

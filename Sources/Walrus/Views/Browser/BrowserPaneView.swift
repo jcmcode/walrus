@@ -6,6 +6,7 @@ import WebKit
 
 struct BrowserPaneView: View {
   @Environment(AppModel.self) private var model
+  @Environment(\.workspaceCovered) private var covered
   let page: BrowserPage
   let context: ScratchContext
   /// Design snapshots can't capture a live WKWebView, so they show a rendered image instead.
@@ -33,9 +34,7 @@ struct BrowserPaneView: View {
       BrowserToolbar(page: page, servers: servers, open: openServer, submitted: focusPage, editing: $editingAddress)
         .onChange(of: page.takeOverPending) { _, pending in
           // Keys must not reach the page while the agent's last action finishes.
-          guard pending, let window = page.webView.window, let responder = window.firstResponder as? NSView,
-            responder.isDescendant(of: page.webView) else { return }
-          window.makeFirstResponder(nil)
+          if pending { releasePageKeyboard() }
         }
       Hairline()
       ZStack(alignment: .top) {
@@ -92,7 +91,15 @@ struct BrowserPaneView: View {
       BrowserStatusLine(page: page, drawer: $drawer)
     }
     .background(Theme.bg)
-    .background(BrowserKeys(active: context.takesShortcuts, perform: perform))
+    .background(BrowserKeys(active: context.takesShortcuts && !covered, perform: perform))
+    .onChange(of: covered) { _, covered in
+      // Zoom and Code view keep the other panes mounted, even their WebKit views.
+      guard covered else { return }
+      editingAddress = false
+      servers.leave()
+      page.setPicking(false)
+      releasePageKeyboard()
+    }
     .onDisappear {
       page.setPicking(false)
       servers.leave()
@@ -107,11 +114,12 @@ struct BrowserPaneView: View {
     case .back: page.userBack()
     case .forward: page.userForward()
     case .address:
-      editingAddress = true
-      // Once the field has the keyboard, so typing replaces the old address. The keyboard was in
-      // this pane, whose only text is the address: a tick too early finds the page and does nothing.
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [window = page.webView.window] in
-        (window?.firstResponder as? NSText)?.selectAll(nil)
+      // Focusing the field selects its contents. If it already has the keyboard, select them
+      // now: a delayed selectAll can replace a draft in another pane on the very next keystroke.
+      if editingAddress, let editor = page.webView.window?.firstResponder as? NSTextView, editor.isFieldEditor {
+        editor.selectAll(nil)
+      } else {
+        editingAddress = true
       }
     }
   }
@@ -125,7 +133,14 @@ struct BrowserPaneView: View {
 
   /// As a browser does once an address is entered, which also keeps its shortcuts at hand.
   private func focusPage() {
-    DispatchQueue.main.async { [page] in _ = page.webView.window?.makeFirstResponder(page.webView) }
+    guard !covered, !page.takeOverPending, let window = page.webView.window, window.attachedSheet == nil else { return }
+    window.makeFirstResponder(page.webView)
+  }
+
+  private func releasePageKeyboard() {
+    guard let window = page.webView.window, let responder = window.firstResponder as? NSView,
+      responder.isDescendant(of: page.webView) else { return }
+    window.makeFirstResponder(nil)
   }
 }
 
@@ -547,11 +562,22 @@ private struct BrowserToolbar: View {
     return String(address.dropFirst("http://".count))
   }
 
-  /// Focuses the address field after a 50ms delay so docking/layout finishes first.
+  /// A docking request can outlive its selection. Consume it only for the pane just opened.
   private func focusIfAsked() {
     guard model.browserAddressFocus == page.id else { return }
-    model.browserAddressFocus = nil
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { editing.wrappedValue = true }
+    // The text field isn't attached during onAppear. Give it a turn to mount, then
+    // recheck the actual pane and responder so a newer click or shortcut wins.
+    let previous = (page.webView.window ?? model.mainWindow)?.firstResponder
+    DispatchQueue.main.async {
+      guard model.browserAddressFocus == page.id else { return }
+      model.browserAddressFocus = nil
+      guard model.workspace.active == page.id, model.paneAcceptsInput(page.id),
+        !page.takeOverPending, let window = page.webView.window, window.attachedSheet == nil
+      else { return }
+      if let responder = window.firstResponder, responder !== window, responder !== previous,
+        responder !== page.webView { return }
+      editing.wrappedValue = true
+    }
   }
 
   private func updateServers() {

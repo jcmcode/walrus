@@ -30,6 +30,8 @@ Half of that index has a worktree on disk, and the soak also reports the main-th
 
 Two more soaks run by name: `IslandSoak` fails if the island (with several sessions running) or a busy browser's globe keeps the main thread awake, counting time it is blocked as well as time on the CPU, and `TypingSoak` reports main-thread work per keystroke in the composer and per streamed update. Compare release builds (`swift build -c release`), and interleave the old and new binaries: on a busy machine the same binary varies by 20%.
 
+`TypingSoak` also types while 31 other sessions stream into a library of 512 threads. It checks the draft, caret, first responder and thread index, and compares eight individual thread edits with the same edits in one delivery. It then switches between two mounted composers 96 times, sending each key before layout can catch up. `Subagent` checks a delivery that adds a child and grandchild while renaming threads, including the saved index.
+
 Logic that lives in the app target can't be reached by `walrus-tests`, so some snapshot areas also run headless checks against a real `AppModel` and print a result line. Read the output, not only the PNGs.
 
 - `ThreadNav`: unread markers, plus keyboard navigation and the read rules (`PASS` / `FAIL` lines).

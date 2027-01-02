@@ -23,11 +23,20 @@ struct CodeEditorPane: View {
   }
 
   var body: some View {
+    // A pane can redraw once on its way out. Its document may already have
+    // given the editor (and the question over it) to the surviving pane.
+    if dock.panes.pane(pane)?.selected == doc.id { content }
+  }
+
+  private var content: some View {
     let host = host, leads = dock.panes.leads(pane, for: doc.id)
-    VStack(spacing: 0) {
+    return VStack(spacing: 0) {
       CodeEditorView(
         host: host, focus: inUse, focusRequests: dock.focusRequests,
-        wantsKeyboard: { [dock, pane] in dock.focused && dock.panes.focused == pane }, leads: leads,
+        wantsKeyboard: { [dock, pane, model, doc] in
+          dock.isShown && dock.focused && dock.panes.focused == pane && dock.selectedID == doc.id
+            && !dock.showsChanges && !model.editorCovered && model.mainWindow?.attachedSheet == nil
+        }, leads: leads,
         settings: model.config.editor, asking: doc.asking && asksHere, closeAsk: close)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
       Hairline()

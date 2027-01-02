@@ -10,6 +10,31 @@ import GhosttyTerminal
 final class WalrusTerminalView: TerminalView {
   var sessionName = ""
 
+  /// SwiftUI can briefly mount two views for one state. If the last one
+  /// configured goes away, Ghostty's weak attachment can be nil even though
+  /// the original view still displays the shell and takes mouse input.
+  private static let mounted = NSHashTable<WalrusTerminalView>.weakObjects()
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window == nil {
+      Self.mounted.remove(self)
+    } else {
+      Self.mounted.add(self)
+      TerminalCache.shared.shown(sessionName)
+    }
+  }
+
+  static func mountedView(for state: TerminalViewState, in window: NSWindow? = nil) -> TerminalView? {
+    if let view = state.attachedPlatformView, let host = view.window, window == nil || host === window {
+      return view
+    }
+    let matches = mounted.allObjects.filter {
+      $0.delegate as AnyObject? === state && $0.window != nil && (window == nil || $0.window === window)
+    }
+    return matches.count == 1 ? matches.first : nil
+  }
+
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
   override func becomeFirstResponder() -> Bool {

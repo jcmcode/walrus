@@ -44,6 +44,65 @@ func sessionHostTests(_ t: T) throws {
     let first = try open("100")
     t.eq(first.hostBuild, "100")
     t.expect(!first.isStale)
+    // These copies never start. Their separate recovery record keeps simulated
+    // deliveries out of the real client's sequence.
+    do {
+      let copies = Mirrors()
+      defer { copies.sessions.removeAll() }
+      let records = rig.dir.appendingPathComponent("split-notices")
+      try FileManager.default.copyItem(at: handoffs, to: records)
+      var alerts: [String?] = []
+      @MainActor func copy(of previous: SessionHostClient? = nil) throws -> SessionHostClient {
+        let client = try SessionHostClient(helper: helper, store: store,
+          handoffs: records, reattaching: previous)
+        copies.serve(client, spec: { _ in parentSpec }, made: { mirror in
+          mirror.onNeedsInput = { [weak mirror] _ in alerts.append(mirror?.permission?.id) }
+        })
+        return client
+      }
+      let old = try copy(of: first)
+      let a = ThreadSession(thread: thread, spec: parentSpec)
+      let b = ThreadSession(thread: ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path), spec: parentSpec)
+      old.applyPermissionBatch([], notices: [a.thread, b.thread])
+      old.applyPermissionBatch([b], notices: [])  // B was canceled before its state arrived.
+      t.eq(alerts, [])
+      copies.sessions[a.thread.id] = nil  // The next delivery builds a new mirror.
+      a.permission = PermissionPrompt(id: "a", tool: nil, options: [])
+      old.applyPermissionBatch([a], notices: [])
+      b.permission = PermissionPrompt(id: "b", tool: nil, options: [])
+      old.applyPermissionBatch([a, b], notices: [])
+      t.eq(alerts, ["a"])
+      old.applyPermissionBatch([], notices: [b.thread, b.thread])  // Already visible, no more changes needed.
+      t.eq(alerts, ["a", "b"])
+
+      a.permission = nil
+      b.permission = nil
+      old.applyPermissionBatch([a, b], notices: [])
+      old.applyPermissionBatch([], notices: [a.thread, b.thread])
+      let back = try copy(of: old)
+      a.permission = PermissionPrompt(id: "again", tool: nil, options: [])
+      back.applyPermissionBatch([a], notices: [], restoring: true)
+      b.permission = PermissionPrompt(id: "later", tool: nil, options: [])
+      back.applyPermissionBatch([b], notices: [])  // B was absent from the snapshot.
+      back.applyPermissionBatch([], notices: [a.thread], restoring: true)  // A's old mirror still holds its prompt.
+      t.eq(alerts, ["a", "b", "again"])
+      a.permission = nil
+      back.applyPermissionBatch([a], notices: [])
+      back.applyPermissionBatch([], notices: [a.thread])
+      a.permission = PermissionPrompt(id: "new", tool: nil, options: [])
+      back.applyPermissionBatch([a], notices: [a.thread])  // A notice with the state must not alert twice.
+      t.eq(alerts, ["a", "b", "again", "new"])
+
+      a.permission = nil
+      back.applyPermissionBatch([a], notices: [])
+      back.applyPermissionBatch([], notices: [a.thread])
+      a.permission = PermissionPrompt(id: "relaunch", tool: nil, options: [])
+      let recovered = try copy()
+      recovered.applyPermissionBatch([a], notices: [], restoring: true)
+      let again = try copy()
+      again.applyPermissionBatch([a], notices: [], restoring: true)
+      t.eq(alerts, ["a", "b", "again", "new", "relaunch"])
+    }
     let tui = ThreadInfo(projectID: project.id, agent: "parent", cwd: rig.dir.path)
     @MainActor func prepareTUI() -> String? {
       var command: String?
@@ -76,9 +135,14 @@ func sessionHostTests(_ t: T) throws {
     t.expect(original.lastError?.contains("v20.0.0") == true)
     t.expect(!FileManager.default.fileExists(atPath: pidfile))
     try setNodeVersion("v22.0.0")  // The installed adapter can run without npm on this PATH.
+    // A banner must describe the prompt already on the mirror, including
+    // when the user answers the first of several requests after relaunch.
+    var promptsAtNotice: [String?] = []
+    original.onNeedsInput = { [weak original] _ in promptsAtNotice.append(original?.permission?.id) }
     original.send("perm2")
     original.send("count")
     t.expect(rig.wait { original.permission != nil }, "permission appears before update")
+    t.eq(promptsAtNotice, [original.permission?.id])
     let pid = original.agentPID
     t.expect(pid != nil && FakeAgentRig.alive(pid))
 
@@ -122,8 +186,11 @@ func sessionHostTests(_ t: T) throws {
     t.eq(mirrors.sessions.values.filter { $0.thread.parentThreadID == thread.id }.count, 1)
     t.eq(completions.count, 1)
     t.eq(try second.retireIfIdle(mirrorsIdle: true), false)
+    promptsAtNotice = []
+    restored.onNeedsInput = { [weak restored] _ in promptsAtNotice.append(restored?.permission?.id) }
     restored.respond(optionID: "deny")
     t.expect(rig.wait { restored.permission != nil }, "the second prompt replaces the answered one")
+    t.eq(promptsAtNotice, [restored.permission?.id])
     restored.respond(optionID: "allow")
     t.expect(rig.wait { completions.filter { $0 == thread.id }.count == 2 })
     t.eq(restored.items.filter { $0.kind == .assistant }.map(\.text), ["a=deny,7=allow", "prompts=2"])

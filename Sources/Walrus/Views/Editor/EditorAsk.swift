@@ -128,6 +128,11 @@ final class EditorAskController {
     return view.isDescendant(of: card)
   }
 
+  /// The field's input method can still be deciding which text belongs in the question.
+  var composing: Bool {
+    (card?.window?.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+  }
+
   /// It is on screen, and nothing else took the keyboard while a question was on its way. The field
   /// gives it up meanwhile, to the window or, after a click on Send, to the panel.
   func isAttended(in model: AppModel) -> Bool {
@@ -146,7 +151,7 @@ final class EditorAskController {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
       if event.type == .keyDown, event.keyCode == 36 || event.keyCode == 76,
         event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
-        let controller, controller.cardHasKeyboard, let run = controller.onCommandReturn
+        let controller, controller.cardHasKeyboard, !controller.composing, let run = controller.onCommandReturn
       {
         run()
         return true
@@ -214,9 +219,9 @@ struct EditorAskCard: View {
         .focused($focused)
         // What arrives is what was there when it was sent.
         .disabled(doc.askWorking)
-        .onSubmit { hand(to: target) }
+        .onSubmit { if !host.ask.composing { hand(to: target) } }
         .onKeyPress(keys: [.return], phases: .down) { press in
-          guard press.modifiers == .shift else { return .ignored }
+          guard press.modifiers == .shift, !host.ask.composing else { return .ignored }
           let field = host.text.window?.firstResponder
           return field?.tryToPerform(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), with: nil) == true
             ? .handled : .ignored
@@ -370,20 +375,29 @@ struct EditorAskCard: View {
     model.openEditorTask(doc, instruction: asked, in: host) { [doc] in if doc.askText == asked { doc.askText = "" } }
   }
 
+  /// A pane switch or an overlay can land between the request and either focus step.
+  private var canFocusQuestion: Bool {
+    guard doc.asking, doc.uses(host), let window = host.text.window, window.attachedSheet == nil,
+      !model.editorCovered, !TerminalPanelMarker.covers(host.text), let dock = model.markdownDock
+    else { return false }
+    return dock.isShown && dock.focused && !dock.showsChanges && dock.selectedID == doc.id && dock.panes.focused == host.pane
+  }
+
   /// Only when asked for, in the pane in use. Deferred: the view isn't in the window yet.
   private func takeKeyboard() {
     doc.askServed = doc.askRequests
     DispatchQueue.main.async {
-      guard doc.uses(host), !host.ask.cardHasKeyboard, !TerminalPanelMarker.covers(host.text) else { return }
+      guard canFocusQuestion, !host.ask.cardHasKeyboard else { return }
       // Still set after the editor was mounted somewhere else, which took the keyboard away.
       if focused { focused = false }
       DispatchQueue.main.async {
-        guard doc.uses(host) else { return }  // another pane was picked in between
+        guard canFocusQuestion else { return }
         focused = true
         // A field that gets the keyboard selects its text, and the next key would replace a
         // question that was kept or filled in. Go on after it instead.
         DispatchQueue.main.async {
-          guard host.ask.cardHasKeyboard, let field = host.text.window?.firstResponder as? NSTextView else { return }
+          guard canFocusQuestion, host.ask.cardHasKeyboard, let field = host.text.window?.firstResponder as? NSTextView,
+            !field.hasMarkedText() else { return }
           field.setSelectedRange(NSRange(location: (field.string as NSString).length, length: 0))
         }
       }

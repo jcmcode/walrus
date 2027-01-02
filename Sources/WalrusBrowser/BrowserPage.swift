@@ -1248,8 +1248,12 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     _ reply: @escaping @MainActor (Bool, String?) -> Void
   ) {
     guard let page else { return reply(false, nil) }
-    // Only user takeover warrants a sheet. Idle dialogs would block the whole window.
-    if page.userInControl, !page.busy, let window = webView.window, window.isVisible {
+    // A page keeps running after the user switches panes. A sheet from that page would
+    // intercept Return in another chat or block the workspace behind an existing sheet.
+    if page.userInControl, !page.busy, page.webView === webView, let window = webView.window,
+      window.isKeyWindow, window.isVisible, window.attachedSheet == nil, !webView.isHiddenOrHasHiddenAncestor,
+      let responder = window.firstResponder as? NSView, responder.isDescendant(of: webView)
+    {
       let call = "\(kind.rawValue)(\"\(BrowserEvents.clip(message, 200))\")"
       return askUser(page, window, kind, message: message, defaultText: defaultText) { accepted, text, byUser in
         page.log("dialog", "\(call) was \(accepted ? "accepted" : "dismissed") \(byUser ? "by the user" : "when the agent acted again")")
@@ -1259,8 +1263,9 @@ private final class BrowserWebDelegate: NSObject, WKNavigationDelegate, WKUIDele
     let outcome = BrowserDialogOutcome.answer(kind, message: message, defaultText: defaultText, policy: page.dialogPolicy)
     page.log("dialog", outcome.note, notable: true)
     // With a policy set, an agent's action is answering, and its reply says how.
-    if page.dialogPolicy == nil, !page.userInControl {
-      page.tellUser("\(kind.rawValue)() was dismissed. Click Take over to answer dialogs.")
+    if page.dialogPolicy == nil {
+      let hint = page.userInControl ? "Click the page to answer dialogs." : "Click Take over to answer dialogs."
+      page.tellUser("\(kind.rawValue)() was dismissed. \(hint)")
     }
     reply(outcome.accepted, outcome.text)
   }

@@ -74,6 +74,69 @@ func hostControlChannelTests(_ t: T) throws {
     t.expect(spin { completed.count == 3 })
     t.eq(completed, ["outer", "after", "outer done"])
 
+    // Simulate a delivery expensive enough to miss a frame. The following replies are
+    // already waiting when it lands, but a queued UI event must get a turn in between.
+    completed.removeAll()
+    let ready = DispatchSemaphore(value: 0)
+    channel.submit("batch", timeout: 5, decode: { $0 }) { _ in
+      completed.append("batch")
+      DispatchQueue.main.async { completed.append("input") }
+      usleep(20_000)
+    }
+    channel.submit("next", timeout: 5, decode: { $0 }) { _ in completed.append("next") }
+    channel.submit("last", timeout: 5, decode: { ready.signal(); return $0 }) { _ in completed.append("last") }
+    t.expect(ready.wait(timeout: .now() + 2) == .success)
+    t.expect(spin { completed.count == 4 })
+    t.eq(completed, ["batch", "input", "next", "last"])
+    t.expect(!channel.hasOutstanding)
+
+    // While callbacks in one burst are running, a second burst joins the
+    // inbox. A synchronous flush must still see both in issue order.
+    do {
+      let link = HostControlChannel(sequence: 0) { _, _, _ in .null }
+      var received: [Int] = []
+      for i in 0..<512 {
+        link.submit("change", timeout: 2, decode: { $0 }) { _ in
+          received.append(i)
+          if i == 32 {
+            for j in 512..<1024 {
+              link.submit("change", timeout: 2, decode: { $0 }) { _ in received.append(j) }
+            }
+            link.settle(timeout: 5)
+          }
+        }
+      }
+      link.settle(timeout: 5)
+      t.eq(received, Array(0..<1024))
+      t.expect(!link.hasOutstanding)
+    }
+
+    // Both the control itself and a failed long poll can report the same
+    // disconnection. Neither may overtake replies waiting for another slice.
+    for pollFailedFirst in [false, true] {
+      let sent = DispatchSemaphore(value: 0)
+      let link = HostControlChannel(sequence: 0) { method, _, _ in
+        if method == "lost" { throw SubagentBridgeServer.BridgeError.closed }
+        if method == "second" { sent.signal() }
+        return .null
+      }
+      var order: [String] = []
+      link.onConnectionLost = { _ in order.append("disconnected") }
+      link.submit("first", timeout: 2, decode: { $0 }) { _ in
+        order.append("first")
+        usleep(8_000)
+      }
+      link.submit("second", timeout: 2, decode: { $0 }) { _ in order.append("second") }
+      t.expect(sent.wait(timeout: .now() + 2) == .success)
+      if pollFailedFirst { link.connectionLost(SubagentBridgeServer.BridgeError.closed) }
+      link.submit("lost", timeout: 2, decode: { $0 }) { result in
+        if case .failure = result { order.append("failed") }
+      }
+      link.connectionLost(SubagentBridgeServer.BridgeError.closed)
+      t.expect(spin { !link.hasOutstanding })
+      t.eq(order, ["first", "second", "disconnected", "failed"])
+    }
+
     // A host that doesn't answer in time: the wait ends and the connection is reported stalled.
     let started = Date()
     do {

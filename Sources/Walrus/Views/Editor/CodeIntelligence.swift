@@ -147,6 +147,7 @@ final class CompletionController {
       if shown, !incomplete { return narrow() }
       // A number isn't the start of a name.
       let word = word(in: host)
+      guard word.length > 0 else { return dismiss() }
       let first = (host.text.string as NSString).character(at: word.location)
       if let scalar = UnicodeScalar(first), CharacterSet.decimalDigits.contains(scalar) { return dismiss() }
       ask()
@@ -187,7 +188,7 @@ final class CompletionController {
       if !explicit { try? await Task.sleep(for: .milliseconds(90)) }
       guard !Task.isCancelled, let reply = await server.completions(url, at: position) else { return }
       guard let self, !Task.isCancelled, let host = self.host, doc.textRevision >= revision,
-        host.text.window?.firstResponder === host.text
+        host.text.window?.firstResponder === host.text, !host.text.hasMarkedText()
       else { return }
       // Typed on meanwhile, but still the same word, so the answer applies.
       let now = self.word(in: host)
@@ -243,7 +244,7 @@ final class CompletionController {
   func accept() -> Bool {
     guard shown, let host, items.indices.contains(picked) else { return false }
     let item = items[picked], word = word(in: host)
-    guard host.text.selectedRange().length == 0, word.location == start else {
+    guard host.text.selectedRange().length == 0, word.location == start, !host.text.hasMarkedText() else {
       dismiss()
       return false
     }
@@ -291,10 +292,11 @@ final class CompletionController {
       let line = host.text.lineFragments(NSRange(location: start, length: 0), index: host.index),
       let layout = host.text.layoutManager, let text = host.text.textContainer
     else { return }
-    let glyph = layout.glyphIndexForCharacter(at: min(start, max(0, host.index.length - 1)))
-    let left = start < host.index.length
-      ? layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: text).minX + host.text.textContainerOrigin.x
-      : line.minX
+    var left = line.minX
+    if start < host.index.length {
+      let glyph = layout.glyphIndexForCharacter(at: start)
+      left = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: text).minX + host.text.textContainerOrigin.x
+    }
     // In the container's own coordinates, flipped or not.
     let spot = container.convert(NSRect(x: left, y: line.minY, width: 1, height: line.height), from: host.text)
     let size = NSSize(
@@ -412,25 +414,32 @@ final class HoverController {
     task = Task { [weak self] in
       let text = await server?.hover(url, at: place)
       guard let self, !Task.isCancelled, doc.textRevision == revision, text != nil || !problems.isEmpty else { return }
-      self.present(problems, text, at: character)
+      self.present(problems, text, at: character, fromPointer: asking)
     }
   }
 
-  private func present(_ problems: [EditorProblem], _ text: String?, at character: Int) {
-    guard let host, let window = host.text.window, window.isKeyWindow || Snapshots.isIsolatedRun,
+  private func present(_ problems: [EditorProblem], _ text: String?, at character: Int, fromPointer: Bool) {
+    guard !Snapshots.isIsolatedRun, let host, let window = host.text.window, window.isKeyWindow,
       let layout = host.text.layoutManager, let container = host.text.textContainer, character < host.index.length
     else { return }
+    // A slow answer can outlive a pane switch or a view moving under a stationary pointer.
+    if fromPointer, host.text.hovered(at: window.mouseLocationOutsideOfEventStream) != character { return }
     let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: character, length: 1), actualCharacterRange: nil)
     let rect = layout.boundingRect(forGlyphRange: glyphs, in: container)
       .offsetBy(dx: host.text.textContainerOrigin.x, dy: host.text.textContainerOrigin.y)
-    guard rect.intersects(host.text.visibleBounds), !Snapshots.isIsolatedRun else { return }
+    guard rect.intersects(host.text.visibleBounds) else { return }
     self.popover?.close()
     let popover = NSPopover()
     popover.behavior = .semitransient
     popover.animates = false
-    popover.contentViewController = NSHostingController(rootView: HoverCard(
+    let card = HoverCard(
       problems: problems, text: text, fix: { [weak host] in host?.fixWithAgent($0) },
-      explain: { [weak host] in host?.explainWithAgent($0) }))
+      explain: { [weak host] in host?.explainWithAgent($0) }
+    ).onHover { [weak self, weak popover] inside in
+      // Traveling from the card straight out of the editor sends it no further mouse events.
+      if !inside, fromPointer, let self, let popover, self.popover === popover, self.at == nil { self.close() }
+    }
+    popover.contentViewController = NSHostingController(rootView: card)
     popover.show(relativeTo: rect, of: host.text, preferredEdge: .minY)
     self.popover = popover
   }

@@ -6,21 +6,37 @@ import WalrusCore
 /// Everything else edits text.
 enum ComposerKey { case enter, tab, backtab, escape, up, down, deleteBackward }
 
-/// What the `NSTextView` actually holds. It installs a new `text` only on its next update, and
-/// never over an IME composition, so for a while its edits are made to an older revision than the
+/// What the `NSTextView` actually holds. A returned prompt waits for the next view update,
+/// and never replaces an IME composition, so edits can be made to an older revision than the
 /// model has (`AppModel.draftRestores`).
 @MainActor
 final class ComposerEditorSync {
   /// The draft revision whose text the view last installed (or already showed).
   var installed = 0
+  /// A send or another editor can install text between frames. Keep Return from acting on
+  /// that unseen draft until the next view update. A native edit here needs no such wait.
+  var awaitingDisplay = false
   let suggestions = SuggestionState()
-  weak var textView: NSTextView?
+  weak var textView: ComposerNSTextView?
   var selection = NSRange(location: 0, length: 0)
   var completion: (text: String, cursor: Int)?
 
+  /// Navigation can ask for the keyboard while the binding still says we have it.
+  func requestFocus() {
+    guard let textView else { return }
+    textView.coordinator?.requestFocus(textView, explicit: true)
+  }
+
+  /// A command can be followed by another key before SwiftUI renders. Start that edit in the
+  /// replacement text, with the same caret and undo history as after a regular view update.
+  func install(_ text: String, revision: Int = 0) {
+    guard let tv = textView, let coordinator = tv.coordinator else { return }
+    if coordinator.install(text, revision: revision, in: tv) { coordinator.recomputeHeight(tv) }
+  }
+
   func cursor(in text: String) -> Int {
-    if completion?.text == text, let completion { return completion.cursor }
-    guard text == buffer else { return text.utf16.count }
+    if let completion, ComposerText.matches(completion.text, text) { return completion.cursor }
+    guard ComposerText.matches(text, buffer) else { return text.utf16.count }
     return selection.length == 0 ? selection.location : -1
   }
 
@@ -30,6 +46,11 @@ final class ComposerEditorSync {
   var editedFrom = ""
   /// Reloads after another composer of the same thread edited the draft (`ComposerPeers`).
   var adopt: (() -> Void)?
+  /// The button acts on the current draft, even when the controls outlive many edits.
+  var submit: (() -> Void)?
+  /// A provider can outlive its original page. The current editor knows which draft,
+  /// recalled prompt and device are actually on screen.
+  var receiveNewChatDrop: ((DroppedContent) -> Void)?
 }
 
 /// A plain-text `NSTextView` that grows from one line to `maxLines` and then scrolls.
@@ -49,9 +70,12 @@ struct ComposerTextView: NSViewRepresentable {
   var revision = 0
   var sync: ComposerEditorSync?
   private static let maxLines: CGFloat = 12
+  /// Read when an event or delayed focus request lands, even if SwiftUI hasn't redrawn yet.
+  var acceptsInput: () -> Bool
   /// Modifiers are only ⇧⌃⌥⌘. Returns true if it consumed the key.
   var onKey: (ComposerKey, NSEvent.ModifierFlags) -> Bool
   var onAttach: (DroppedContent) -> Void
+  var onEarlyTyping: ((NSEvent) -> Void)?
 
   @Environment(\.isEnabled) private var isEnabled
 
@@ -84,6 +108,11 @@ struct ComposerTextView: NSViewRepresentable {
     tv.isAutomaticQuoteSubstitutionEnabled = false
     tv.isAutomaticDashSubstitutionEnabled = false
     tv.isAutomaticTextReplacementEnabled = false
+    // Leave the popups and their Return / Escape keys to the file and command suggestions.
+    tv.isAutomaticTextCompletionEnabled = false
+    tv.inlinePredictionType = .no
+    if #available(macOS 15, *) { tv.mathExpressionCompletionType = .no }
+    tv.isAutomaticSpellingCorrectionEnabled = false
     tv.isAutomaticLinkDetectionEnabled = false
     tv.delegate = context.coordinator
     tv.registerForDraggedTypes(tv.acceptableDragTypes)
@@ -104,29 +133,13 @@ struct ComposerTextView: NSViewRepresentable {
     coordinator.parent = self
     coordinator.covered = context.environment.workspaceCovered
     guard let tv = scroll.documentView as? ComposerNSTextView else { return }
-    var needsLayout = coordinator.applyStyleIfNeeded(tv)
+    let styleChanged = coordinator.applyStyleIfNeeded(tv)
     if tv.isEditable != isEnabled {
       tv.isEditable = isEnabled
       tv.isSelectable = isEnabled
     }
-    // Never clobber an in-progress IME composition.
-    if tv.string != text, !tv.hasMarkedText() {
-      // Sent, cleared, or replaced (history, completion): earlier undo steps no longer apply.
-      tv.breakUndoCoalescing()
-      coordinator.undo.removeAllActions()
-      let cursor = sync?.completion.flatMap { $0.text == text ? $0.cursor : nil } ?? text.utf16.count
-      tv.string = text
-      needsLayout = true
-      tv.setSelectedRange(NSRange(location: cursor, length: 0))
-      tv.scrollRangeToVisible(tv.selectedRange())
-    }
-    if tv.string == text, let sync {
-      sync.installed = revision
-      sync.selection = tv.selectedRange()
-      sync.completion = nil
-      sync.buffer = text
-    }
-    if needsLayout { coordinator.recomputeHeight(tv) }
+    if coordinator.install(text, revision: revision, in: tv) || styleChanged { coordinator.recomputeHeight(tv) }
+    sync?.awaitingDisplay = false
     if !isEnabled || coordinator.covered {
       // Archived, handed off, or behind the editor while focused: don't keep taking keys. Any
       // composer may be put there, so it is handled here, not by each owner.
@@ -163,10 +176,47 @@ struct ComposerTextView: NSViewRepresentable {
     let undo = UndoManager()
     private var style: (design: Font.Design, text: Color, accent: Color)?
     private var pendingHeight: CGFloat?
+    private var deferredForComposition = false
+    private var focusPending = false
+    private var focusGeneration = 0
 
     init(_ parent: ComposerTextView) { self.parent = parent }
 
     func undoManager(for view: NSTextView) -> UndoManager? { undo }
+
+    /// An input method owns its marked text until it commits or cancels.
+    @MainActor func install(_ text: String, revision: Int, in tv: NSTextView) -> Bool {
+      let changed = !ComposerText.matches(tv.string, text)
+      deferredForComposition = changed && tv.hasMarkedText()
+      guard !deferredForComposition else { return false }
+      let sync = parent.sync
+      if changed {
+        tv.breakUndoCoalescing()
+        undo.removeAllActions()
+        let cursor = sync?.completion.flatMap { ComposerText.matches($0.text, text) ? $0.cursor : nil } ?? text.utf16.count
+        tv.string = text
+        tv.setSelectedRange(NSRange(location: cursor, length: 0))
+        tv.scrollRangeToVisible(tv.selectedRange())
+      }
+      if let sync {
+        if changed || sync.installed != revision { sync.suggestions.pending = nil }
+        sync.installed = revision
+        sync.selection = tv.selectedRange()
+        sync.completion = nil
+        sync.buffer = text
+      }
+      return changed
+    }
+
+    /// Unmarking can leave the string unchanged. Neither textDidChange nor another view update
+    /// will then arrive to install a draft that was returned during composition.
+    func compositionEnded(_ tv: NSTextView) {
+      guard deferredForComposition else { return }
+      DispatchQueue.main.async { [weak tv] in
+        guard let tv, self.deferredForComposition, self.parent.sync?.textView === tv else { return }
+        self.parent.sync?.install(self.parent.text, revision: self.parent.revision)
+      }
+    }
 
     /// AppKit keeps these; reapplying them while typing can invalidate text layout for nothing.
     @MainActor @discardableResult
@@ -191,7 +241,7 @@ struct ComposerTextView: NSViewRepresentable {
     func textViewDidChangeSelection(_ notification: Notification) {
       // Edits are recorded in textDidChange; an install sets the selection before updating buffer.
       guard let tv = notification.object as? NSTextView, let sync = parent.sync,
-        tv.string == sync.buffer, sync.selection != tv.selectedRange() else { return }
+        sync.selection != tv.selectedRange(), ComposerText.matches(tv.string, sync.buffer) else { return }
       let previous = sync.cursor(in: sync.buffer)
       sync.selection = tv.selectedRange()
       sync.suggestions.pending = nil
@@ -205,14 +255,18 @@ struct ComposerTextView: NSViewRepresentable {
 
     func textDidChange(_ notification: Notification) {
       guard let tv = notification.object as? NSTextView else { return }
+      let value = tv.string
       if let sync = parent.sync {
         sync.selection = tv.selectedRange()
         sync.completion = nil
         sync.suggestions.pending = nil
+        // The next Tab can land before the popup redraws for the new query.
+        if sync.suggestions.index != 0 { sync.suggestions.index = 0 }
+        if sync.suggestions.marked != tv.hasMarkedText() { sync.suggestions.marked = tv.hasMarkedText() }
         sync.editedFrom = sync.buffer
-        sync.buffer = tv.string
+        sync.buffer = value
       }
-      if parent.text != tv.string { parent.text = tv.string }
+      if !ComposerText.matches(parent.text, value) { parent.text = value }
       recomputeHeight(tv)
     }
 
@@ -236,21 +290,39 @@ struct ComposerTextView: NSViewRepresentable {
       }
     }
 
-    /// Once it's in a window, unless focus moved or the composer was disabled by then.
-    func requestFocus(_ tv: NSTextView) {
-      DispatchQueue.main.async { [weak tv] in
-        guard let tv, self.parent.focused, !self.covered, tv.isEditable, let window = tv.window,
-          window.firstResponder !== tv
-        else { return }
-        window.makeFirstResponder(tv)
+    /// Coalesce requests across renders. A click that lands before this block runs wins,
+    /// including one that moved a shared field editor to another control.
+    func requestFocus(_ tv: ComposerNSTextView, explicit: Bool = false) {
+      // A new navigation request supersedes the previous one. An unrelated redraw while
+      // a resignation is waiting to reach the binding must leave that resignation intact.
+      if explicit {
+        focusGeneration &+= 1
+        focusPending = false
+      }
+      guard let window = tv.window, window.firstResponder !== tv, !focusPending else { return }
+      let generation = focusGeneration
+      let previous = window.firstResponder
+      let field = (previous as? NSTextView)?.delegate
+      focusPending = true
+      Task { @MainActor [weak self, weak tv, weak window, weak previous, weak field] in
+        let ready = await window?.readyForFocusAfterSheet() == true
+        guard let self, generation == self.focusGeneration else { return }
+        self.focusPending = false
+        guard let tv, let window, tv.window === window, self.parent.focused, window.firstResponder !== tv else { return }
+        let stayed = window.firstResponder === previous && (previous as? NSTextView)?.delegate === field
+        guard ready, stayed || window.firstResponder === window || window.firstResponder == nil,
+          tv.canReceiveInput, window.makeFirstResponder(tv)
+        else { self.parent.focused = false; return }
       }
     }
 
     /// From the actual first responder. Deferred because a responder change can happen inside a
     /// SwiftUI update; read at run time so a burst of changes settles on the truth.
     func syncFocus(_ tv: NSTextView) {
+      let generation = focusGeneration
       DispatchQueue.main.async { [weak tv] in
         let isFirst = tv.map { $0.window?.firstResponder === $0 } ?? false
+        guard isFirst || generation == self.focusGeneration else { return }
         if self.parent.focused != isFirst { self.parent.focused = isFirst }
       }
     }
@@ -262,8 +334,8 @@ struct ComposerTextView: NSViewRepresentable {
 
     /// Staged off the main thread (file copies, HEIC/TIFF → PNG).
     func attach(_ payload: AttachmentPayload) {
-      Task { @MainActor in
-        self.parent.onAttach(await payload.resolve())
+      Task { @MainActor [onAttach = parent.onAttach] in
+        onAttach(await payload.resolve())
       }
     }
   }
@@ -361,8 +433,22 @@ final class ComposerNSTextView: NSTextView {
 
   override func resignFirstResponder() -> Bool {
     let ok = super.resignFirstResponder()
-    if ok { coordinator?.syncFocus(self) }
+    if ok {
+      coordinator?.parent.sync?.suggestions.pending = nil
+      coordinator?.syncFocus(self)
+    }
     return ok
+  }
+
+  override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+    super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+    coordinator?.parent.sync?.suggestions.marked = hasMarkedText()
+  }
+
+  override func unmarkText() {
+    super.unmarkText()
+    coordinator?.parent.sync?.suggestions.marked = false
+    coordinator?.compositionEnded(self)
   }
 
   override func viewDidMoveToWindow() {
@@ -386,12 +472,27 @@ final class ComposerNSTextView: NSTextView {
     if widthChanged { coordinator?.recomputeHeight(self) }
   }
 
+  /// The previous responder can still have a key queued after an overlay took the screen.
+  var canReceiveInput: Bool {
+    guard let window, window.attachedSheet == nil, isEditable, !isHiddenOrHasHiddenAncestor else { return false }
+    guard let coordinator else { return true }
+    return !coordinator.covered && coordinator.parent.acceptsInput()
+  }
+
   override func keyDown(with event: NSEvent) {
-    // Out of sight behind another pane or the editor, until it has let go of the keyboard.
-    if coordinator?.covered == true { return }
+    guard canReceiveInput else {
+      if !event.isARepeat, !hasMarkedText(), event.modifierFlags.intersection([.command, .control, .option, .function]).isEmpty,
+        let characters = event.characters?.unicodeScalars, characters.count == 1, let scalar = characters.first,
+        !CharacterSet.controlCharacters.contains(scalar), !(0xF700...0xF8FF).contains(scalar.value) {
+        coordinator?.parent.onEarlyTyping?(event)
+      }
+      return
+    }
     // Let an IME finish composing before Return/Escape/arrows mean anything to us.
-    if isEditable, !hasMarkedText(), let key = Self.key(for: event), let c = coordinator {
+    if !hasMarkedText(), let key = Self.key(for: event), let c = coordinator {
       let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
+      // Holding Delete to clear the text must not also discard every staged attachment.
+      if event.isARepeat, key == .deleteBackward, string.isEmpty, modifiers.isEmpty { return }
       // Held down, these would go on to send, or answer the next approval, unseen.
       if event.isARepeat, key == .enter || key == .escape, modifiers.isEmpty || modifiers == [.command, .option] {
         return
@@ -425,7 +526,7 @@ final class ComposerNSTextView: NSTextView {
   // MARK: Paste
 
   override func paste(_ sender: Any?) {
-    guard isEditable else { return }
+    guard canReceiveInput else { return }
     if let payload = AttachmentPayload.read(.general, preferText: true) {
       coordinator?.attach(payload)
       return

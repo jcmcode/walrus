@@ -117,6 +117,17 @@ func islandActivityTests(_ t: T) throws {
   var grandchild = thread("I")
   grandchild.parentThreadID = child.id
   t.eq(IslandActivity.owner(of: grandchild, in: [running, child, grandchild]), running.id)
+  // Only the grandchild has a session. It still belongs to its indexed ancestors, unless one retires.
+  var index = [running.id: running, child.id: child]
+  func loadedOnly() -> IslandActivity {
+    IslandActivity(threads: [grandchild], completions: [:], replyingTo: nil, now: now, lookup: { index[$0] }) { _ in .working }
+  }
+  t.eq(loadedOnly().rows.map(\.id), [grandchild.id])
+  index[child.id]?.archived = true
+  t.expect(loadedOnly().rows.isEmpty)
+  index[child.id]?.archived = false
+  index[running.id] = nil
+  t.expect(loadedOnly().rows.isEmpty)
   states = [waiting.id: .needsInput]
   t.expect(activity(500).visible(expanded: false, showWhenIdle: false))
 

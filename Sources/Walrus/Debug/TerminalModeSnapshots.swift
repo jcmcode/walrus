@@ -7,6 +7,18 @@ import WalrusCore
 /// Ghostty surface itself doesn't render offscreen, so it's previewed as an empty terminal).
 @MainActor
 enum TerminalModeSnapshots: SnapshotArea {
+  /// SwiftUI may have created the app scene before the isolated run ordered it out.
+  /// Let the command find our fixture window for the duration of this check.
+  static func asMainWindow(_ window: NSWindow, for model: AppModel) -> () -> Void {
+    let scene = model.mainWindow, previous = scene?.identifier
+    scene?.identifier = nil
+    window.identifier = NSUserInterfaceItemIdentifier("main")
+    return {
+      window.identifier = nil
+      scene?.identifier = previous
+    }
+  }
+
   static func render(_ r: Snapshots.Renderer) {
     if ProcessInfo.processInfo.environment["WALRUS_WORKTREE_LIVE"] == "1" { WorktreeLiveCheck.run() }
     if ProcessInfo.processInfo.environment["WALRUS_GIT_OPS_LIVE"] == "1" { GitOperationsLiveCheck.run() }
@@ -70,6 +82,19 @@ enum TerminalModeSnapshots: SnapshotArea {
     model.stage([project], [thread])
     let shots = Snapshots.Renderer(dir: r.dir, model: model)
     let place = TerminalPlace(thread), store = TerminalTabStore.shared
+    // A closed panel has no marker in the window yet. A sheet still owns ⌘J.
+    do {
+      let parent = Snapshots.hiddenWindow(NSView(), size: CGSize(width: 240, height: 100))
+      let restore = asMainWindow(parent, for: model)
+      defer { restore() }
+      let sheet = Snapshots.beginCheckSheet(in: parent)
+      guard Snapshots.wait(upTo: 3, step: 0.02, until: { parent.attachedSheet === sheet && model.mainWindow === parent })
+      else { Snapshots.fail("terminal: the main window didn't attach its sheet") }
+      model.toggleTerminalPanel()
+      Snapshots.check(!model.showTerminal, "terminal: a sheet blocks opening an unmounted panel")
+      parent.endSheet(sheet)
+      parent.discard()
+    }
     model.terminalOpen = true
     let stale = store.begin(place.owner)
     model.closeTerminalPanel()
@@ -81,6 +106,7 @@ enum TerminalModeSnapshots: SnapshotArea {
     guard !store.ready(place.owner), store.restores.failed.contains(place.owner) else {
       Snapshots.fail("a closed panel or failed lookup mounted a shell")
     }
+    Snapshots.check(!model.canFocusPanelTab(place.owner.sessionName), "a failed lookup releases the keyboard")
     func shot(_ name: String) {
       shots.shot(name, CGSize(width: 760, height: 250)) {
         TerminalPanelHost { Color.clear }
@@ -95,6 +121,63 @@ enum TerminalModeSnapshots: SnapshotArea {
     guard let tab = store.addTab(for: place) else { Snapshots.fail("panel retry failed") }
     store.select(UUID(), for: place)
     guard store.activeTab(for: place).id == tab.id else { Snapshots.fail("selected a missing tab") }
+    guard model.canFocusPanelTab(tab.sessionName), !model.canFocusPanelTab(place.owner.sessionName)
+    else { Snapshots.fail("late focus targeted a background terminal tab") }
+    let cache = TerminalCache.shared
+    cache.focus(tab.sessionName, in: model)
+    cache.shown(tab.sessionName)
+    Snapshots.spin(0.05)
+    Snapshots.check(cache.awaitingPanelFocus(in: model), "appearance before window attachment keeps the keyboard request")
+    model.showPalette = true
+    guard !model.canFocusPanelTab(tab.sessionName) else { Snapshots.fail("late terminal focus behind the palette") }
+    cache.shown(tab.sessionName)
+    Snapshots.spin(0.05)
+    model.showPalette = false
+    Snapshots.check(!cache.awaitingPanelFocus(in: model), "a covered terminal can't reclaim the keyboard later")
+    model.peek = .column
+    guard !model.canFocusPanelTab(tab.sessionName) else { Snapshots.fail("late terminal focus behind the sidebar") }
+    model.peek = nil
+    print("ok delayed panel focus is restricted to the visible tab")
+    // Two shortcuts in the same event turn, before TerminalPanelMarker exists.
+    do {
+      let session = model.session(for: thread, cachedItems: [])
+      let (window, _) = Snapshots.mount(ComposerView(session: session), model, size: CGSize(width: 650, height: 240))
+      let restore = asMainWindow(window, for: model)
+      defer { restore(); window.discard() }
+      model.closeTerminalPanel()
+      Snapshots.spin(0.15)
+      guard let editor = model.composerPeers.editor(for: thread.id, in: window), window.makeFirstResponder(editor)
+      else { Snapshots.fail("no composer for terminal shortcut checks") }
+      model.toggleTerminalPanel()
+      Snapshots.check(model.panelHasKeyboard && model.terminalPanelTyping,
+        "a starting panel owns the next Close and New Tab shortcuts")
+      let file = Attachment(kind: .file, path: dir.appendingPathComponent("later.txt").path)
+      model.attach(DroppedContent(attachments: [file], folders: [dir]), to: thread.id)
+      Snapshots.spin(0.05)
+      Snapshots.check(model.draftAttachments[thread.id] == [file] && model.drafts[thread.id]?.isEmpty == false
+        && model.panelHasKeyboard && window.firstResponder !== editor,
+        "late attachments join the draft without canceling a newer terminal shortcut")
+      model.toggleTerminalPanel()
+      Snapshots.check(!model.showTerminal && window.firstResponder === editor,
+        "closing before panel layout immediately returns the keyboard")
+
+      // A find shortcut can put a field in front while tmux is still checking
+      // which tab to restore. No mouse monitor sees a click to cancel focus.
+      store.select(thread.id, for: place)
+      model.toggleTerminalPanel()
+      let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 30))
+      window.contentView?.addSubview(field)
+      guard cache.awaitingPanelFocus(in: model), window.makeFirstResponder(field)
+      else { Snapshots.fail("couldn't open a field during terminal setup") }
+      store.select(tab.id, for: place)
+      cache.restored(place.owner, active: tab.sessionName)
+      Snapshots.spin(0.05)
+      Snapshots.check(window.firstResponder === field && !model.terminalPanelTyping && !model.panelHasKeyboard,
+        "a tab restore respects a newer field opened by keyboard")
+      field.removeFromSuperview()
+      model.closeTerminalPanel()
+    }
+    model.openTerminalPanel()
     store.rename(tab.id, to: "Tests", for: place)
     shot("terminal-panel")
     store.closeTab(store.tabs(for: place)[0], for: place)
@@ -184,6 +267,8 @@ enum TerminalModeSnapshots: SnapshotArea {
       NSHostingView(rootView: TerminalPane(
         sessionName: name, cwd: "/tmp", makeCommand: { TerminalLaunch(label: "Input check", command: "/bin/cat") })),
       size: NSSize(width: 640, height: 360))
+    let restore = asMainWindow(window, for: model)
+    defer { restore() }
     let cache = TerminalCache.shared
     let ready = Snapshots.wait(upTo: 5, step: 0.05) {
       cache.states[name]?.attachedPlatformView != nil && Tmux.hasSession(name)

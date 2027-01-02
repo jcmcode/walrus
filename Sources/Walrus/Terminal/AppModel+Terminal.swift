@@ -46,15 +46,25 @@ extension AppModel {
   /// ⌘J: opens the panel with the keyboard in it, moves the keyboard into it, or hides it. Not from
   /// the palette or a sheet: the keyboard would go to a terminal behind it.
   func toggleTerminalPanel() {
-    guard !showPalette, TerminalPanelMarker.window?.attachedSheet == nil else { return }
-    let usable = terminalPlace.map { terminalUnavailable($0) == nil } ?? false
-    if showTerminal, !usable || TerminalPanelMarker.hasKeyboard { closeTerminalPanel() } else { openTerminalPanel() }
+    // A closed panel has no marker yet. Check the window before creating a shell.
+    guard !showPalette, isMainWindowKey, mainWindow?.attachedSheet == nil else { return }
+    let usable = terminalPlace.map { place in
+      let active = TerminalTabStore.shared.activeTab(for: place)
+      return terminalUnavailable(place) == nil && !TerminalCache.shared.ended.contains(active.sessionName)
+    } ?? false
+    if showTerminal, !usable || panelHasKeyboard {
+      closeTerminalPanel()
+      // An exited tab can already have dropped its view and first responder.
+      if !usable, let window = mainWindow { returnKeyboardFromTerminal(to: window) }
+    } else {
+      openTerminalPanel()
+    }
   }
 
   /// With the keyboard in its terminal. A maximized editor stays: the panel opens under it.
   func openTerminalPanel(addingTab: Bool = false) {
     guard let place = terminalPlace, terminalUnavailable(place) == nil else { return NSSound.beep() }
-    if !TerminalPanelMarker.hasKeyboard { terminalFromEditor = MarkdownPanelHitArea.keyboardIsInside }
+    if !panelHasKeyboard { terminalFromEditor = MarkdownPanelHitArea.keyboardIsInside }
     peek = nil
     terminalOpen = true
     let store = TerminalTabStore.shared
@@ -64,18 +74,57 @@ extension AppModel {
   }
 
   private func focusTerminal(_ session: String) {
+    // An exited tab offers Restart. It cannot take focus, and a previous
+    // panel shell must not receive Return once its tab has been deselected.
+    if TerminalCache.shared.ended.contains(session) {
+      TerminalCache.shared.forgetFocus()
+      guard let place = terminalPlace, let window = mainWindow, window.attachedSheet == nil else { return }
+      if let old = window.firstResponder as? WalrusTerminalView, !old.hasMarkedText(),
+        TerminalTabStore.shared.tabs(for: place).contains(where: { $0.sessionName == old.sessionName }) {
+        window.makeFirstResponder(nil)
+      }
+      returnKeyboardFromTerminal(to: window)
+      return
+    }
     releaseMarkdownFocus()
-    TerminalCache.shared.focus(session)
+    TerminalCache.shared.focus(session, in: self)
+  }
+
+  /// A shortcut can put a palette or a sheet in front without a click to cancel pending focus.
+  func canFocusPanelTab(_ session: String) -> Bool {
+    guard showTerminal, !showPalette, peek == nil, isMainWindowKey, mainWindow?.attachedSheet == nil,
+      !TerminalCache.shared.ended.contains(session), let place = terminalPlace, terminalUnavailable(place) == nil else { return false }
+    let store = TerminalTabStore.shared
+    return !store.restores.failed.contains(place.owner) && store.activeTab(for: place).sessionName == session
+  }
+
+  /// Check the destination at event time. The terminal may have acquired
+  /// the keyboard before the composer mounts or gets its last view update.
+  func panelOwnsKeyboard(in window: NSWindow?) -> Bool {
+    if TerminalCache.shared.awaitingPanelFocus(in: self) { return true }
+    guard composerFocus == nil, let terminal = window?.firstResponder as? WalrusTerminalView else { return false }
+    return canFocusPanelTab(terminal.sessionName)
+  }
+
+  /// A second shortcut can precede both the marker's layout and the shell's launch.
+  var panelHasKeyboard: Bool {
+    TerminalPanelMarker.hasKeyboard || TerminalCache.shared.awaitingPanelFocus(in: self)
+      || (mainWindow?.firstResponder as? WalrusTerminalView).map { canFocusPanelTab($0.sessionName) } == true
   }
 
   func closeTerminalPanel() {
     guard terminalOpen else { return }
-    let hadKeyboard = TerminalPanelMarker.hasKeyboard || terminalFillsContent
+    let hadKeyboard = panelHasKeyboard || terminalFillsContent
     if let place = terminalPlace { TerminalTabStore.shared.cancelRestore(place.owner) }
     terminalOpen = false
     terminalFilled = false
     TerminalCache.shared.forgetFocus()
-    guard hadKeyboard, let window = TerminalPanelMarker.window else { return }
+    guard hadKeyboard, let window = mainWindow ?? TerminalPanelMarker.window, window.attachedSheet == nil else { return }
+    // The mounted composer can receive the very next key. A layout change, a
+    // covered chat or returning to the editor still needs the deferred path.
+    if !(showingCode && terminalFromEditor), !markdownPanelFocused, let id = selection,
+      let editor = composerPeers.editor(for: id, in: window), editor.canReceiveInput,
+      window.makeFirstResponder(editor) { return }
     window.makeFirstResponder(nil)
     returnKeyboardFromTerminal(to: window)
   }
@@ -87,7 +136,7 @@ extension AppModel {
       terminalFilled = false
       return
     }
-    if !TerminalPanelMarker.hasKeyboard { terminalFromEditor = MarkdownPanelHitArea.keyboardIsInside }
+    if !panelHasKeyboard { terminalFromEditor = MarkdownPanelHitArea.keyboardIsInside }
     terminalFilled = true
     // Whatever had the keyboard is behind the panel now.
     TerminalPanelMarker.window?.makeFirstResponder(nil)
@@ -100,7 +149,8 @@ extension AppModel {
     let editor = terminalFromEditor
     DispatchQueue.main.async { [weak self, weak window] in
       guard let self, let window, window.firstResponder == nil || window.firstResponder === window,
-        !self.terminalFillsContent, !self.showPalette
+        !self.terminalFillsContent, !self.showPalette, self.peek == nil, window.attachedSheet == nil,
+        !TerminalCache.shared.awaitingPanelFocus(in: self)
       else { return }
       // A file was asked for since, and its editor may not be on screen yet to answer for itself.
       if self.readerFillsContent {
@@ -147,7 +197,7 @@ extension AppModel {
 
   private func endTerminalTabs(_ tabs: [TerminalTabItem], in place: TerminalPlace) {
     let store = TerminalTabStore.shared
-    let typing = TerminalPanelMarker.hasKeyboard && terminalPlace == place
+    let typing = panelHasKeyboard && terminalPlace == place
       && tabs.contains { $0.id == store.activeTab(for: place).id }
     for tab in tabs { store.closeTab(tab, for: place) }
     if typing { focusTerminal(store.activeTab(for: place).sessionName) }
@@ -155,7 +205,15 @@ extension AppModel {
 
   /// The keyboard is in a panel tab, so ⌘T adds one. Observed, so the File menu's title follows.
   var terminalPanelTyping: Bool {
-    guard showTerminal, let session = TerminalCache.shared.typingSession, let place = terminalPlace else { return false }
+    guard showTerminal, let place = terminalPlace else { return false }
+    // Observe the deferred signal for the menu title. For the action, use the
+    // responder now, even if the last switch hasn't reached SwiftUI yet.
+    let cache = TerminalCache.shared, session = cache.typingSession
+    if cache.awaitingPanelFocus(in: self) { return true }
+    if let window = mainWindow, isMainWindowKey {
+      return (window.firstResponder as? WalrusTerminalView)?.sessionName
+        == TerminalTabStore.shared.activeTab(for: place).sessionName
+    }
     return TerminalTabStore.shared.tabs(for: place).contains { $0.sessionName == session }
   }
 
@@ -172,18 +230,21 @@ extension AppModel {
     guard TerminalCache.startsShells else { return }
     // One at a time: a second command must see what the first did to the tab.
     let before = terminalRun
-    let lookup = TerminalTabStore.shared.lookups[place.owner]
+    let store = TerminalTabStore.shared
+    let lookup = store.lookups[place.owner]
+    let requested = store.ready(place.owner) ? store.activeTab(for: place).id : nil
     terminalRun = Task { [weak self] in
       await before?.value
       if let lookup, !(await lookup.value) { return }
-      await self?.run(line, at: place, execute: execute)
+      await self?.run(line, at: place, requested: requested, execute: execute)
     }
   }
 
-  private func run(_ line: String, at place: TerminalPlace, execute: Bool) async {
+  private func run(_ line: String, at place: TerminalPlace, requested: UUID?, execute: Bool) async {
     let store = TerminalTabStore.shared, cache = TerminalCache.shared
     guard store.ready(place.owner), terminalUnavailable(place) == nil else { return }
-    let active = store.activeTab(for: place)
+    let requested = requested ?? store.activeTab(for: place).id
+    guard let active = store.tabs(for: place).first(where: { $0.id == requested }) else { return }
     var target: TerminalTabItem?
     for tab in store.tabs(for: place).filter({ $0.command == line && $0 != active }) + [active] {
       let name = tab.sessionName
@@ -199,13 +260,16 @@ extension AppModel {
         break
       }
     }
+    // The user may be typing in another tab or back in chat by the time
+    // tmux answers. A new command tab can run in the background too.
+    let select = store.activeTab(for: place).id == requested
+    let refocus = select && terminalPlace == place && showTerminal && panelHasKeyboard
     guard terminalUnavailable(place) == nil, store.ready(place.owner),
-      let tab = target ?? store.addTab(for: place),
+      let tab = target ?? store.addTab(for: place, selecting: select),
       store.tabs(for: place).contains(where: { $0.id == tab.id }) else { return }
     let name = tab.sessionName
-    store.select(tab.id, for: place)
-    // Unless the user has gone somewhere else meanwhile.
-    if terminalPlace == place, showTerminal { focusTerminal(name) }
+    if select, target != nil { store.select(tab.id, for: place) }
+    if refocus { focusTerminal(name) }
     if cache.states[name] == nil { cache.prepare(name: name, cwd: place.cwd, makeCommand: nil) }
 
     // Once its prompt is known (`TerminalCache.learnPrompt`), unless the user typed into it first.

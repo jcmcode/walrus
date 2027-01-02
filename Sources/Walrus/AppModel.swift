@@ -186,6 +186,11 @@ final class AppModel {
     }
   }
   @ObservationIgnored private var threadsByID: [UUID: ThreadInfo] = [:]
+  private struct DeliveryThreads {
+    var byID: [UUID: ThreadInfo] = [:]
+    var additions: [UUID] = []
+  }
+  @ObservationIgnored private var deliveryThreads: DeliveryThreads?
   @ObservationIgnored private var projectThreads: [UUID: [ThreadInfo]] = [:]
   @ObservationIgnored private var sidebarOrderCache: [UUID: (order: [UUID]?, pins: [UUID]?, threads: [ThreadInfo])] = [:]
   @ObservationIgnored private var childThreadsByParent: [UUID: [ThreadInfo]] = [:]
@@ -337,13 +342,30 @@ final class AppModel {
   }
   func focusComposer(_ id: UUID) {
     guard !codeHidesPanes else { return }  // see `revealPanes`
+    TerminalCache.shared.forgetFocus()
     if quietPane == id { quietPane = nil }
     releaseMarkdownFocus()
     TranscriptCommands.shared.userActed(goingTo: id)
     // A message is being opened, which leaves the keyboard to its find bar.
     guard !TranscriptCommands.shared.claimsKeyboard(id) else { return }
     composerFocus = ComposerFocusRequest(thread: id)
+    // The next key can arrive before SwiftUI sees the request. It must
+    // never change a file or execute a partial command in the old shell.
+    guard selection == id, paneAcceptsInput(id), let window = mainWindow, window.attachedSheet == nil,
+      let previous = window.firstResponder, previous is CodeTextView || previous is WalrusTerminalView,
+      (previous as? NSTextInputClient)?.hasMarkedText() != true else { return }
+    if let editor = composerPeers.editor(for: id, in: window), editor.canReceiveInput {
+      window.makeFirstResponder(editor)
+    }
+    if window.firstResponder === previous { window.makeFirstResponder(nil) }
   }
+
+  /// A pane change and a terminal shortcut can land before either renders.
+  /// The first request must no longer be delivered to a newly mounted composer.
+  func releaseComposerFocus() {
+    if composerFocus != nil { composerFocus = nil }
+  }
+
   var lastAgent: String?
   /// Enabled agents installed on this Mac; nil until probed.
   private(set) var readyAgentIDs: Set<String>? = nil
@@ -856,9 +878,22 @@ final class AppModel {
   /// Paths already in the tray are skipped.
   func attach(_ new: [Attachment], to thread: UUID) {
     guard !new.isEmpty else { return }
+    guard !deletedThreadIDs.contains(thread) else {
+      Task.detached(priority: .utility) { for file in new { AttachmentStaging.discard(file) } }
+      return
+    }
     let merged = AttachmentStaging.merge(draftAttachments[thread] ?? [], new)
     setComposerAttachments(merged, for: thread)
-    focusComposer(thread)
+    focusAfterAttachment(thread)
+  }
+
+  /// The file picker or a large paste can finish after another pane has
+  /// taken the keyboard. Only fill a gap in the original, visible chat.
+  private func focusAfterAttachment(_ thread: UUID) {
+    guard let window = NSApp.keyWindow ?? mainWindow,
+      window.firstResponder == nil || window.firstResponder === window,
+      let editor = composerPeers.editor(for: thread, in: window), editor.canReceiveInput else { return }
+    window.makeFirstResponder(editor)
   }
 
   /// Adds what a paste or drop carried: files to the tray, folders to the text as paths. One that
@@ -875,7 +910,8 @@ final class AppModel {
       existingSession(thread)?.submissionNotice = ThreadSession.unsendable(
         dropped.folders.map(\.lastPathComponent), to: deviceName(info))
     } else {
-      insertIntoComposer(AttachmentStaging.folderMentions(dropped.folders, cwd: info.cwd), thread: thread)
+      insertIntoComposer(AttachmentStaging.folderMentions(dropped.folders, cwd: info.cwd), thread: thread, focus: false)
+      focusAfterAttachment(thread)
     }
   }
 
@@ -893,7 +929,8 @@ final class AppModel {
       }
       if files.count < attachments.count, !Snapshots.isIsolatedRun { NSSound.beep() }
       attach(files, to: thread)
-      insertIntoComposer(text, thread: thread)
+      insertIntoComposer(text, thread: thread, focus: false)
+      focusAfterAttachment(thread)
     }
   }
 
@@ -932,6 +969,7 @@ final class AppModel {
   @ObservationIgnored private var sessions: [UUID: ThreadSession] = [:]
   private var sessionMembershipRevision = 0
   @ObservationIgnored private var activitySummaryDirty = true
+  @ObservationIgnored private var activityRefreshQueued = false
   @ObservationIgnored private var loadingSessions: [UUID: Task<ThreadSession?, Never>] = [:]
   @ObservationIgnored private var preloadID: UUID?
   @ObservationIgnored private var preloadTask: Task<Void, Never>?
@@ -1045,7 +1083,7 @@ final class AppModel {
       MainActor.assumeIsolated {
         guard let self else { return }
         self.refreshActivity()
-        if self.sessionHostUpdatePending && Date() >= self.nextHostUpdateCheck { self.finishHostUpdate() }
+        if self.sessionHostUpdatePending && Date() >= self.nextHostUpdateCheck { self.checkHostUpdate() }
       }
     }
     // Both run for the app's whole life: slack lets macOS coalesce their wakeups.
@@ -1083,7 +1121,19 @@ final class AppModel {
     Self.viewDefaults?.set(collapsedProjects.map(\.uuidString), forKey: "collapsedProjects")
   }
 
+  /// Finishes and approvals often arrive together. The feed and its buttons update
+  /// immediately, but one recount after the burst can include all the new unread items.
+  func scheduleActivityRefresh() {
+    guard !activityRefreshQueued else { return }
+    activityRefreshQueued = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.activityRefreshQueued else { return }
+      self.refreshActivity()
+    }
+  }
+
   func refreshActivity() {
+    activityRefreshQueued = false
     if !rambles.isEmpty && !Snapshots.isIsolatedRun {
       for ramble in rambles { reconcileRamble(ramble.id) }
     }
@@ -1344,6 +1394,7 @@ final class AppModel {
       spaces.open(owner.id, in: owner.projectID, replacing: navigationTarget(in: owner.projectID))
     }
     spaces.attach(pane, to: owner.id, in: owner.projectID, edge: .trailing, focus: true)
+    focusPaneContent(pane)
     persist()
   }
 
@@ -1621,19 +1672,35 @@ final class AppModel {
   /// So the highlighted pane and the one receiving keys never diverge.
   func focusPaneContent(_ id: UUID) {
     guard !codeHidesPanes else { return }  // see `revealPanes`
+    TerminalCache.shared.forgetFocus()
     // The keyboard leaves the markdown panel, so its ⌘S / ⇧⌘P / Esc must stop winning.
     releaseMarkdownFocus()
     TranscriptCommands.shared.userActed(goingTo: id)
+    // The destination might not have a view until the next render. Return
+    // in that gap must never execute a partial line in the previous shell.
+    let window = mainWindow
+    let previous = window?.firstResponder as? WalrusTerminalView
+    var destination: String?
+    defer {
+      if let window, let previous, window.firstResponder === previous,
+        previous.sessionName != destination, !previous.hasMarkedText(), window.attachedSheet == nil {
+        window.makeFirstResponder(nil)
+      }
+    }
     if let thread = threadInfo(for: id) {
       guard !TranscriptCommands.shared.claimsKeyboard(id) else { return }
       if let session = existingSession(id), OpenInTerminal.isTerminalUI(session) {
-        TerminalCache.shared.states[OpenInTerminal.sessionName(thread)]?.requestFocus()
+        let name = OpenInTerminal.sessionName(thread)
+        destination = name
+        focusPaneTerminal(name, in: id)
       } else {
         focusComposer(id)
       }
     } else if let entry = ScratchStore.shared.entry(id) {
       if entry.item.isTerminal {
-        TerminalCache.shared.states[ScratchWindows.sessionName(id)]?.requestFocus()
+        let name = ScratchWindows.sessionName(id)
+        destination = name
+        focusPaneTerminal(name, in: id)
       } else {
         ScratchTextView.focus(id, in: mainWindow)
       }
@@ -1680,7 +1747,7 @@ final class AppModel {
       showPalette = false
       return
     }
-    if peek == nil, showTerminal, terminalFilled || TerminalPanelMarker.hasKeyboard {
+    if peek == nil, showTerminal, terminalFilled || panelHasKeyboard {
       closeTerminalPanel()
       return
     }
@@ -2089,7 +2156,7 @@ final class AppModel {
         existingSession(info.id)?.answerPlannerPermission()
       } else {
         notifyNeedsInput(info)
-        if info.isSubagent { island?.refresh() }
+        if info.isSubagent { island?.scheduleRefresh() }
       }
       subagentCoordinator.noteNeedsInput(info.id)
     }
@@ -2115,6 +2182,13 @@ final class AppModel {
   }
 
   func existingSession(_ id: UUID) -> ThreadSession? { self[session: id] }
+
+  /// Only mounted or previously opened sessions can have activity. Observe membership
+  /// once so the island doesn't subscribe to every archived or unopened thread.
+  var islandSessions: [UUID: ThreadSession] {
+    _ = sessionMembershipRevision
+    return sessions
+  }
 
   func savedTranscript(_ id: UUID) async -> [ChatItem] {
     await Task.detached { [store] in store.loadTranscript(id) }.value
@@ -2539,16 +2613,41 @@ final class AppModel {
     }
   }
 
+  /// One host reply can finish several turns and add several children. Publish those edits
+  /// together, before processing notices, so we index, sort and save the library just once.
+  func withSessionChanges(_ apply: () -> Void) {
+    guard deliveryThreads == nil else { return apply() }
+    deliveryThreads = DeliveryThreads()
+    apply()
+    guard let changes = deliveryThreads else { return }
+    deliveryThreads = nil
+    guard !changes.byID.isEmpty else { return }
+    // Keep existing sidebar order. New subagents arrive with parents before children.
+    var next = threads
+    for i in next.indices {
+      if let changed = changes.byID[next[i].id] { next[i] = changed }
+    }
+    let added = changes.additions.compactMap { changes.byID[$0] }
+    next += added
+    threads = next
+    if added.contains(where: \.isWorktree) { projectSkills.refresh() }
+    persist()
+  }
+
   private func threadChanged(_ info: ThreadInfo) {
     if info.archived || info.terminalHandoff == true { sessions[info.id]?.cancelComposerFileCheck() }
     // Skip echoes: every write re-sorts the sidebar and invalidates every view reading the list.
-    guard let i = threads.firstIndex(where: { $0.id == info.id }), threads[i] != info else { return }
-    threads[i] = info
+    guard let old = deliveryThreads?.byID[info.id] ?? threadsByID[info.id], info != old else { return }
+    if deliveryThreads != nil {
+      deliveryThreads?.byID[info.id] = info
+    } else if let i = threads.firstIndex(where: { $0.id == info.id }) {
+      threads[i] = info
+      persist()
+    }
     // An agent switch, here or in the session host, changes which spec the session runs.
     if let s = sessions[info.id], s.spec.id != info.agent {
       s.updateSpec(resolvedSpec(info.agent, directStatus: info.isStatusAgent == true))
     }
-    persist()
   }
 
   func persist() {
@@ -2582,17 +2681,47 @@ final class AppModel {
   }
 
   private func turnEnded(_ info: ThreadInfo, reason: String?, reply: String?) {
-    guard threadInfo(for: info.id) != nil else { return }
-    if !info.isHidden, !info.archived {
-      island?.turnEnded(info.id, reason: reason)
+    // A hidden planner still needs its reply, even though it never announces a finish.
+    if info.rambleID != nil, threadInfo(for: info.id) != nil {
+      rambleTurnEnded(info, stopReason: reason, reply: reply)
     }
-    if info.rambleID != nil { rambleTurnEnded(info, stopReason: reason, reply: reply) }
-    if !info.isSubagent && !info.isHidden && reason != "cancelled" {
-      notifyFinished(info)
+    guard let current = threadForNotification(info.id) else { return }
+    island?.turnEnded(current.id, reason: reason)
+    if !current.isSubagent && reason != "cancelled" { notifyFinished(current) }
+  }
+
+  /// Return may still be checking an attachment. Moving the mirror to a new
+  /// host cancels that check before the host ever sees the prompt.
+  private func blocksHostUpdate(_ session: ThreadSession) -> Bool {
+    session.hasWorkForUpdate || session.composerFileCheck != nil
+  }
+
+  var hostUpdateBusyCount: Int { sessions.values.filter(blocksHostUpdate).count }
+
+  /// Recheck the host and active sessions after the probe.
+  private func checkHostUpdate() {
+    guard let host = sessionHost, !didHandOff, sessionHostError == nil else { return }
+    if host.closed { return finishHostUpdate() }
+    nextHostUpdateCheck = Date().addingTimeInterval(10)
+    guard !sessions.values.contains(where: blocksHostUpdate) else { return }
+    Task { [weak self] in
+      guard await host.readyForIdleCheck(), let self, self.sessionHost === host else { return }
+      self.finishHostUpdate()
     }
   }
 
-  var hostUpdateBusyCount: Int { sessions.values.filter(\.hasWorkForUpdate).count }
+  /// Don't warn about interrupting agents for a control that's about to finish.
+  /// The caller may only offer to interrupt the same host the user asked about.
+  func requestHostRestart() async -> SessionHostClient? {
+    guard sessionHostUpdatePending, !didHandOff, sessionHostError == nil, let host = sessionHost else { return nil }
+    if hostUpdateBusyCount == 0 {
+      let ready = host.closed ? true : await host.readyForIdleCheck(waitForControls: .seconds(1))
+      guard sessionHost === host, !Task.isCancelled else { return nil }
+      if ready { finishHostUpdate() }
+    }
+    guard sessionHost === host, sessionHostUpdatePending, !didHandOff, sessionHostError == nil else { return nil }
+    return host
+  }
 
   func finishHostUpdate(force: Bool = false) {
     guard sessionHostUpdatePending, !didHandOff, let host = sessionHost else { return }
@@ -2602,7 +2731,7 @@ final class AppModel {
     do {
       if !host.closed {
         if force { try host.quit() }
-        else if try !host.retireIfIdle(mirrorsIdle: hostUpdateBusyCount == 0) { return }
+        else if try !host.retireIfIdle(mirrorsIdle: !sessions.values.contains(where: blocksHostUpdate)) { return }
       }
       // Quit can deliver final ACP session IDs. Boot the replacement from that index.
       persist()
@@ -2700,6 +2829,24 @@ final class AppModel {
     reconnectDeviceTurns()
   }
 
+  /// Late deliveries and notices for a deleted thread go nowhere. The host supplies
+  /// every row on first delivery, including for children that are new to this window.
+  func sessionForDelivery(_ info: ThreadInfo) -> ThreadSession? {
+    guard !deletedThreadIDs.contains(info.id) else { return nil }
+    if let s = sessions[info.id] { return s }
+    if let known = threadInfo(for: info.id) { return session(for: known, cachedItems: []) }
+    guard info.isSubagent, projects.contains(where: { $0.id == info.projectID }) else { return nil }
+    if deliveryThreads != nil {
+      deliveryThreads?.byID[info.id] = info
+      deliveryThreads?.additions.append(info.id)
+    } else {
+      threads.append(info)
+      if info.isWorktree { projectSkills.refresh() }
+      persist()
+    }
+    return session(for: info, cachedItems: [])
+  }
+
   /// A client wired to this model, not started yet. Nil in builds without a host.
   private func makeSessionHost(recover: Bool, reattaching lost: SessionHostClient? = nil) throws -> SessionHostClient? {
     // SwiftPM development and snapshot runs have no updater: they keep direct sessions.
@@ -2711,30 +2858,25 @@ final class AppModel {
       guiBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
       recoverHandoff: recover, reattaching: lost)
     host.browser = browsers
-    host.sessionForDelivery = { [weak self] info in
-      // Late deliveries and notices for a deleted thread go nowhere.
-      guard let self, !deletedThreadIDs.contains(info.id) else { return nil }
-      if let s = sessions[info.id] { return s }
-      if threadInfo(for: info.id) == nil {
-        guard info.isSubagent, projects.contains(where: { $0.id == info.projectID }) else { return nil }
-        threads.append(info)
-        if info.isWorktree { projectSkills.refresh() }
-        persist()
-      }
-      // The host supplies every row on a first delivery.
-      return session(for: threadInfo(for: info.id) ?? info, cachedItems: [])
-    }
+    host.withSessionChanges = { [weak self] apply in self?.withSessionChanges(apply) }
+    host.sessionForDelivery = { [weak self] info in self?.sessionForDelivery(info) }
     host.onInstallRequested = {
       DispatchQueue.main.async { AppUpdater.shared.installFromCommandLine() }
     }
     host.onTurnEnd = { [weak self] in self?.turnEnded($0, reason: $1, reply: $2) }
     host.onWorktreeSetupNotice = { [weak self] in self?.reportWorktreeSetup($0) }
     host.onWorktreeRemovedNotice = { [weak self] in self?.noteWorktreeRemoved($0) }
+    return host
+  }
+
+  /// A replacement's synchronous configure can fail after it started listening.
+  /// Let the startup caller handle that failure before enabling automatic reconnects.
+  private func observeSessionHost(_ host: SessionHostClient) {
     host.onFailure = { [weak self, weak host] message in
       guard let self, let host, sessionHost === host else { return }
       sessionHostLost(message)
     }
-    return host
+    sessionHostUpdatePending = host.isStale
   }
 
   /// Every open chat moves to `host`, started and configured in place of an earlier one.
@@ -2744,7 +2886,7 @@ final class AppModel {
     for s in sessions.values { s.updateSpec(resolvedSpec(s.thread.agent)) }
     host.reconnect(Array(sessions.values))
     retryWorktreeRecovery()
-    sessionHostUpdatePending = host.isStale
+    observeSessionHost(host)
   }
 
   private func startSessionHost(fresh: Bool = false) {
@@ -2758,8 +2900,9 @@ final class AppModel {
       if previous != nil {
         try host.configure(config, projects: projects)
         adoptSessionHost(host)
+      } else {
+        observeSessionHost(host)
       }
-      sessionHostUpdatePending = host.isStale
     } catch {
       started?.discard()
       sessionHost = previous
@@ -2945,7 +3088,10 @@ final class AppModel {
     }
     let text = firstMessage.trimmingCharacters(in: .whitespacesAndNewlines)
     if !terminalUI, !text.isEmpty {
-      session(for: t, cachedItems: []).send(text)
+      // The first send can sit behind controls from other chats just as long
+      // as a follow-up. Give it the same outbox and leave a draft on refusal.
+      insertIntoComposer(text, thread: t.id, focus: false)
+      submitComposerDraft(text, in: session(for: t, cachedItems: []))
     } else if !terminalUI, !launch.isDefault {
       // No first message: connect now so the picks apply and the thread opens ready.
       session(for: t, cachedItems: []).connect()

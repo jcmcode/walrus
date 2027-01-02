@@ -30,12 +30,19 @@ enum ApprovalKeyChecks {
         elif "id" in m: send({"id": m["id"], "result": {}})
     """#
 
+  /// A count of zero keeps the turn open, including through Stop, for the composer race check.
+  static func fixture(in directory: URL) throws -> AgentSpec {
+    let agent = directory.appendingPathComponent("agent.py")
+    try Data(script.utf8).write(to: agent)
+    return AgentSpec(id: "check", name: "Check", command: ["/usr/bin/python3", agent.path])
+  }
+
   static func run(_ r: Snapshots.Renderer) {
     let failures = CheckFailures(), expect = failures.expect
     defer { failures.report("approval keys") }
     let scratch = Snapshots.tempDirectory("approval-check")
-    let agent = scratch.appendingPathComponent("agent.py")
-    do { try Data(script.utf8).write(to: agent) } catch { return expect(false, "\(error)") }
+    let spec: AgentSpec
+    do { spec = try fixture(in: scratch) } catch { return expect(false, "\(error)") }
     let model = Snapshots.scratchModel(in: scratch)
     let project = Project(name: "Approval checks", path: scratch.path)
     let thread = ThreadInfo(projectID: project.id, agent: "check", title: "approvals", cwd: scratch.path)
@@ -43,7 +50,6 @@ enum ApprovalKeyChecks {
     let s = model.session(for: thread, cachedItems: (0..<40).map {
       ChatItem(id: "old-\($0)", kind: $0 % 2 == 0 ? .user : .assistant, text: "Message \($0).\n\nA second paragraph.")
     })
-    let spec = AgentSpec(id: "check", name: "Check", command: ["/usr/bin/python3", agent.path])
     model.config.agents = [spec]
     s.updateSpec(spec)
     defer {
@@ -173,7 +179,12 @@ enum ApprovalKeyChecks {
     expect(mine.isEditable && window.firstResponder === mine, "the split chat's message box doesn't take the keyboard")
     let id = ask(1)
     Snapshots.spin(ApprovalGate.minimumView + 0.3)
-    expect(id.map { transcript.approvalGate($0) } == .answer, "the split chat's request isn't in view")
+    expect(s.permission.map { transcript.approvalGate($0) } == .answer, "the split chat's request isn't in view")
+    if var replacement = s.permission {
+      replacement.tool = ToolInfo(id: "new", title: "Different step", kind: "execute")
+      expect(transcript.approvalGate(replacement) != .answer && !transcript.approvalTakesClicks(replacement),
+        "a replacement request reused an older card's time on screen")
+    }
     model.toggleZoom(other.id)
     Snapshots.spin(0.4)
     expect(window.firstResponder !== mine, "a chat behind a zoomed pane kept the keyboard")
@@ -182,6 +193,14 @@ enum ApprovalKeyChecks {
     expect(s.permission?.id == id, "⏎ answered a request behind a zoomed pane")
     model.toggleZoom(other.id)
     Snapshots.spin(0.5)
+    // Unzooming keeps the other pane active. Its Return still must not answer this one.
+    expect(model.selection == other.id && !mine.canReceiveInput, "unzoom activated the wrong composer")
+    enter()
+    expect(s.permission?.id == id, "an inactive split composer answered an approval after unzoom")
+    model.focusPane(thread.id)
+    expect(Snapshots.wait(upTo: 2, step: 0.02) {
+      model.selection == thread.id && window.firstResponder === mine && mine.canReceiveInput
+    }, "returning to the visible chat didn't restore keyboard focus")
     enter()
     expect(Snapshots.wait(upTo: 5, step: 0.02) { s.permission == nil }, "⏎ stayed dead once the chat was back")
   }

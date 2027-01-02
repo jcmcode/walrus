@@ -55,9 +55,9 @@ package struct PromptHistory: Equatable, Sendable {
   /// stays the saved one.
   package mutating func edit(from shown: String, to text: String) -> String {
     guard let c = cursor else { return text }
-    if text == entries[c], !edited.contains(c) { return stash }
+    if ComposerText.matches(text, entries[c]), !edited.contains(c) { return stash }
     // The draft itself is in the box, or was: a second message box can show it meanwhile.
-    if text == stash || showsDraft(shown) || aside == nil {
+    if ComposerText.matches(text, stash) || showsDraft(shown) || aside == nil {
       reset()
       return text
     }
@@ -76,7 +76,7 @@ package struct PromptHistory: Equatable, Sendable {
   /// `shown` is the draft set aside, not the recalled prompt.
   private func showsDraft(_ shown: String) -> Bool {
     guard let c = cursor, !edited.contains(c) else { return false }
-    return shown == stash && shown != entries[c]
+    return ComposerText.matches(shown, stash) && !ComposerText.matches(shown, entries[c])
   }
 
   /// `shown` was sent, which ends the recall: the draft it had replaced is the draft again.

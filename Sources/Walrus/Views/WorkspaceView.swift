@@ -3,6 +3,22 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WalrusCore
 
+extension NSWindow {
+  /// New chat, handoff and file sheets can mount the destination before dismissing.
+  /// Wait for this sheet only. Don't take the keyboard back from a more recent click.
+  func readyForFocusAfterSheet() async -> Bool {
+    guard attachedSheet != nil else { return true }
+    let previous = firstResponder
+    let field = (previous as? NSTextView)?.delegate
+    for await _ in NotificationCenter.default.notifications(named: NSWindow.didEndSheetNotification, object: self) {
+      break
+    }
+    guard !Task.isCancelled, attachedSheet == nil else { return false }
+    return firstResponder == nil || firstResponder === self
+      || (firstResponder === previous && (previous as? NSTextView)?.delegate === field)
+  }
+}
+
 extension UTType {
   static let walrusSession = UTType(exportedAs: "dev.jcmcode.walrus.session", conformingTo: .data)
 }
@@ -98,7 +114,7 @@ struct WorkspaceView: View {
       }
     }
     .background {
-      if model.workspace.zoomed != nil, model.codeViewPane == nil { ZoomEscape { unzoomOnEscape() } }
+      if model.workspace.zoomed != nil, model.codeViewPane == nil { ZoomEscape(handle: model.unzoomOnEscape) }
     }
     .onDisappear { drop.clear() }
   }
@@ -116,25 +132,28 @@ struct WorkspaceView: View {
       : (companions.count == 1 ? "its pane" : "its panes")
     return "Close pane and \(what), keeping the thread"
   }
+}
 
-  private func unzoomOnEscape() -> Bool {
-    guard let zoomed = model.workspace.zoomed, !model.showPalette, model.newThreadProject == nil,
-      !model.markdownPanelFocused,  // Esc there is the panel's (its find bar, say)
-      !model.readerFillsContent, !FileReaderMarker.hasKeyboard,  // or the file's being read
-      model.existingSession(zoomed)?.permission == nil
+extension AppModel {
+  /// A monitor sees Esc before the responder, even inside a field or an overlay. Leave it
+  /// there to cancel a rename, close a picker, or finish an input method's composition.
+  func unzoomOnEscape(in window: NSWindow) -> Bool {
+    guard let zoomed = workspace.zoomed, paneAcceptsInput(zoomed), window.attachedSheet == nil,
+      !markdownPanelFocused, !FileReaderMarker.hasKeyboard, !panelHasKeyboard,
+      existingSession(zoomed)?.permission == nil
     else { return false }
-    let responder = NSApp.keyWindow?.firstResponder
-    // A draft wants Escape; so does a selection in a chat message (it clears first).
-    if let text = responder as? NSTextView, text.isEditable, !text.string.isEmpty { return false }
+    let responder = window.firstResponder
+    if let text = responder as? NSTextView, text.isEditable,
+      !(text is ComposerNSTextView) || text.hasMarkedText() || !text.string.isEmpty { return false }
     if let prose = responder as? ProseTextView, prose.selectedRange().length > 0 { return false }
-    // An open find bar closes first (its empty field passes the draft check above).
-    if TranscriptCommands.shared.closeFindOnEscape(model) { return true }
+    if responder is BrowserPickerView { return false }
     if let responder, String(describing: type(of: responder)).localizedCaseInsensitiveContains("terminal") {
       return false
     }
     // Let focused web pages handle Escape themselves.
     if let responder, String(describing: type(of: responder)).hasPrefix("WK") { return false }
-    model.toggleZoom(zoomed)
+    if TranscriptCommands.shared.closeFindOnEscape(self) { return true }
+    toggleZoom(zoomed)
     return true
   }
 }
@@ -220,10 +239,11 @@ private struct SessionPane: View {
     .background {
       if multiple && !anyZoomed {
         PaneMouseFocus {
-          if !model.showPalette, model.newThreadProject == nil { model.activatePane(id) }
+          guard model.paneAcceptsInput(id) else { return false }
+          model.activatePane(id)
+          return true
         } focusElsewhere: {
-          // Move keyboard focus into this pane when a header click left it elsewhere.
-          if !model.showPalette, model.newThreadProject == nil, model.workspace.active == id {
+          if model.workspace.active == id, model.paneAcceptsInput(id) {
             model.focusPaneContent(id)
           }
         }
@@ -587,11 +607,10 @@ private struct WorkspaceDivider: View {
   private var currentFraction: Double { divider.fraction(after: .zero) }
 }
 
-/// Observes clicks before AppKit consumes them (including in Ghostty/editors) without disturbing
-/// first responder. Only bar clicks (`PaneBarMarker`) trigger `focusElsewhere`; content clicks
-/// must not steal focus or interrupt text drag-selection.
+/// Observes clicks before AppKit consumes them (including in Ghostty/editors). Give the click
+/// itself first chance at the keyboard so a text selection is never interrupted.
 private struct PaneMouseFocus: NSViewRepresentable {
-  var action: () -> Void
+  var action: () -> Bool
   var focusElsewhere: () -> Void
   func makeNSView(context: Context) -> FocusView { FocusView() }
   func updateNSView(_ view: FocusView, context: Context) {
@@ -600,25 +619,35 @@ private struct PaneMouseFocus: NSViewRepresentable {
   }
 
   final class FocusView: EventMonitorView {
-    var action: (() -> Void)?
+    var action: (() -> Bool)?
     var focusElsewhere: (() -> Void)?
+    private var click = 0
 
     override func observe(_ event: NSEvent) -> NSEvent? {
-      guard isUnder(event),
+      click &+= 1
+      guard isUnder(event), let window, window.attachedSheet == nil,
         !MarkdownPanelHitArea.contains(event),  // the markdown panel lies over this pane
         !FileReaderMarker.contains(event),  // or a file being read, over the chats
-        !TerminalPanelMarker.contains(event)  // or the terminal panel, filling the window
+        !TerminalPanelMarker.contains(event),  // or the terminal panel, filling the window
+        action?() == true
       else { return event }
-      action?()
-      // The monitor runs before AppKit delivers the click, so look once it has landed.
-      if event.type == .leftMouseDown, PaneBarMarker.contains(event, within: self) {
-        DispatchQueue.main.async { [weak self] in self?.checkFocus() }
+      guard event.type == .leftMouseDown else { return event }
+      // An empty stretch of transcript can leave the old pane's composer or shell typing
+      // even though the highlight moved. Only recover if it still has the keyboard.
+      let bar = PaneBarMarker.contains(event, within: self)
+      let previous = window.firstResponder
+      if bar || (previous as? NSView).map(MarkdownPanelHitArea.isPane) == true {
+        DispatchQueue.main.async { [weak self, weak window, weak previous, click] in
+          guard let self, let window, self.window === window, self.click == click,
+            window.firstResponder === previous else { return }
+          self.checkFocus()
+        }
       }
       return event
     }
 
     private func checkFocus() {
-      guard let window, window.isKeyWindow, !isHiddenOrHasHiddenAncestor else { return }
+      guard let window, window.isKeyWindow, window.attachedSheet == nil, !isHiddenOrHasHiddenAncestor else { return }
       // Don't move focus during event tracking (open bar menu or title drag).
       guard RunLoop.current.currentMode != .eventTracking else { return }
       if let focused = FocusedRect.of(window), FocusedRect.contains(self, focused) { return }
@@ -629,22 +658,22 @@ private struct PaneMouseFocus: NSViewRepresentable {
 
 /// Local key monitor so Esc reaches a zoomed pane before the focused view.
 private struct ZoomEscape: NSViewRepresentable {
-  let handle: () -> Bool
+  let handle: (NSWindow) -> Bool
   func makeNSView(context: Context) -> KeyView { KeyView() }
   func updateNSView(_ view: KeyView, context: Context) {
     view.handle = handle
   }
 
   final class KeyView: EventMonitorView {
-    var handle: (() -> Bool)?
+    var handle: ((NSWindow) -> Bool)?
     override var observed: NSEvent.EventTypeMask { .keyDown }
 
     override func observe(_ event: NSEvent) -> NSEvent? {
       // Not a repeat: held down, the one that rejected an approval would go on to unzoom.
-      guard let handle, event.window === window, event.keyCode == 53, !event.isARepeat,
+      guard let handle, event.keyCode == 53, !event.isARepeat, let window, event.window === window,
         event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function]).isEmpty
       else { return event }
-      return handle() ? nil : event
+      return handle(window) ? nil : event
     }
   }
 }

@@ -358,13 +358,13 @@ struct IslandView: View {
           }
           .help("Open \(row.thread.title) in Walrus")
         } else if let prompt, let allow = actions?.allow {
-          Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: allow.id) } label: {
+          Button { island.respond(rowID: row.id, prompt: prompt, optionID: allow.id) } label: {
             peekPill("Allow", fg: IslandPalette.background, bg: IslandPalette.amber)
           }
           .help(allow.name)
         }
         if let prompt, let deny = actions?.deny {
-          Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: deny.id) } label: {
+          Button { island.respond(rowID: row.id, prompt: prompt, optionID: deny.id) } label: {
             peekPill("Deny", fg: IslandPalette.ink, bg: IslandPalette.tileHover, weight: .medium, pad: 9)
           }
           .help(deny.name)
@@ -418,7 +418,7 @@ struct IslandView: View {
 
   private func permissionShown(_ row: IslandActivity.Row, _ prompt: PermissionPrompt?) -> IslandActivity.PermissionDetail {
     let model = island.model
-    let owner = IslandActivity.owner(of: row.thread, in: model.threads).flatMap(model.threadInfo(for:)) ?? row.thread
+    let owner = IslandActivity.owner(of: row.thread, lookup: model.threadInfo(for:)).flatMap(model.threadInfo(for:)) ?? row.thread
     var detail = IslandActivity.permissionDetail(
       prompt, threadCWD: model.folder(of: owner), sessionCWD: model.folder(of: row.thread))
     if detail.isCommand && !Self.fitsDetail(detail.text) { detail.whole = false }
@@ -550,7 +550,7 @@ struct IslandView: View {
         if let prompt, !shown.whole {
           reviewButton(row)
           if let deny = IslandActivity.quickActions(for: prompt).deny {
-            Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: deny.id) } label: {
+            Button { island.respond(rowID: row.id, prompt: prompt, optionID: deny.id) } label: {
               Text("Deny")
                 .font(Theme.ui(11, .medium))
                 .foregroundStyle(IslandPalette.red.opacity(0.95))
@@ -567,7 +567,7 @@ struct IslandView: View {
                 let option = item.option
                 let isPrimary = option.id == firstAllowID
                 let isReject = option.kind.hasPrefix("reject")
-                Button { island.respond(rowID: row.id, promptID: prompt.id, optionID: option.id) } label: {
+                Button { island.respond(rowID: row.id, prompt: prompt, optionID: option.id) } label: {
                   Text(item.label)
                     .font(Theme.ui(11, isPrimary ? .semibold : .medium))
                     .foregroundStyle(
@@ -585,10 +585,10 @@ struct IslandView: View {
                 .help(option.name)
               }
               if !partitioned.overflow.isEmpty {
-                permissionOptionsMenu(title: "More", options: partitioned.overflow, rowID: row.id, promptID: prompt.id)
+                permissionOptionsMenu(title: "More", options: partitioned.overflow, rowID: row.id, prompt: prompt)
               }
             }
-            permissionOptionsMenu(title: "Choose action", options: prompt.options, rowID: row.id, promptID: prompt.id, prominent: true)
+            permissionOptionsMenu(title: "Choose action", options: prompt.options, rowID: row.id, prompt: prompt, prominent: true)
           }
         } else {
           reviewButton(row)
@@ -627,13 +627,13 @@ struct IslandView: View {
     title: String,
     options: [PermissionOption],
     rowID: UUID,
-    promptID: String,
+    prompt: PermissionPrompt,
     prominent: Bool = false
   ) -> some View {
     Menu {
       ForEach(options) { option in
         Button(option.name) {
-          island.respond(rowID: rowID, promptID: promptID, optionID: option.id)
+          island.respond(rowID: rowID, prompt: prompt, optionID: option.id)
         }
       }
     } label: {
@@ -719,7 +719,10 @@ struct IslandView: View {
           )
           .allowsHitTesting(false)
         }
-        if row.phase == .failed {
+        if island.unsavedReplies.contains(row.id) {
+          Text(AppModel.submissionSaveFailure)
+            .font(Theme.ui(11)).foregroundStyle(IslandPalette.amber)
+        } else if row.phase == .failed {
           Button("Session error · Open thread ↗") { island.open(row) }
             .font(Theme.ui(11)).foregroundStyle(IslandPalette.red)
         }

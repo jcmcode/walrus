@@ -479,18 +479,28 @@ struct NewChatView: View {
     .onAppear {
       if let previewCopy { (copyID, hasEdits) = (previewCopy, true) }
       text = previewText ?? model.newChatDrafts[project.id] ?? ""
+      editor.install(text)
       attachments = model.newChatAttachments[project.id] ?? []
+      editor.receiveNewChatDrop = receiveDrop
+      model.composerPeers[newChat: project.id] = editor
       // Not when a file was just asked for beside it: ⌘N lets go of the editor first.
       focused = !covered && !model.markdownPanelFocused
       if previewOffers == nil { model.refreshStatusOffers() }
+    }
+    .onDisappear {
+      if model.composerPeers[newChat: project.id] === editor { model.composerPeers[newChat: project.id] = nil }
+      editor.receiveNewChatDrop = nil
     }
     .onChange(of: focused) { _, isFocused in
       if isFocused { model.warmPromptRecall(in: project.id) }
     }
     .onChange(of: model.newChatTrayRevision) {
-      guard !working else { return }
-      attachments = model.newChatAttachments[project.id] ?? []
-      focused = !covered
+      guard !working, model.composerPeers[newChat: project.id] === editor else { return }
+      let tray = model.newChatAttachments[project.id] ?? []
+      guard attachments != tray else { return }
+      editor.awaitingDisplay = true
+      attachments = tray
+      focusAfterAttach()
     }
     .onChange(of: agent, initial: true) { _, agent in
       if previewOffers == nil, !elsewhere { model.lookUpAgentOptions(agent) }
@@ -501,7 +511,10 @@ struct NewChatView: View {
     }
     // ⌘N or the sidebar's + while this new chat is already up.
     .onChange(of: model.composerFocus) { _, request in
-      if request?.thread == project.id, !covered { focused = true }
+      if request?.thread == project.id, !covered {
+        focused = true
+        editor.requestFocus()
+      }
     }
     // Set again only when asked: coming back into view is no reason to take the keyboard.
     .onChange(of: covered) { _, covered in if covered { focused = false } }
@@ -513,12 +526,44 @@ struct NewChatView: View {
       text = model.newChatDrafts[project.id] ?? ""
       attachments = model.newChatAttachments[project.id] ?? []
     }
-    // As in a chat, a recalled prompt nobody edited is not the draft.
-    .onChange(of: text) { shown, value in
-      let draft = model.promptRecall.edited(project.id, from: shown, to: value)
-      model.newChatDrafts[project.id] = draft.isEmpty ? nil : draft
-    }
-    .onChange(of: attachments) { _, value in model.newChatAttachments[project.id] = value.isEmpty ? nil : value }
+  }
+
+  /// Navigation can unmount this entire page before the next SwiftUI update. Save each edit
+  /// at its source so a final keystroke or a tray change survives that switch.
+  private func setText(_ value: String) {
+    let draft = model.promptRecall.edited(project.id, from: text, to: value)
+    text = value
+    let saved = draft.isEmpty ? nil : draft
+    if !ComposerText.matches(model.newChatDrafts[project.id], saved) { model.newChatDrafts[project.id] = saved }
+  }
+
+  private func replaceText(_ value: String) {
+    setText(value)
+    editor.install(value)
+  }
+
+  /// A folder mention can arrive while an input method is still editing the previous text.
+  private func nativeEdit(_ value: String) {
+    if ComposerText.matches(editor.editedFrom, text) { return setText(value) }
+    setText(ReturnedPrompt.rebase(edit: value, of: editor.editedFrom, onto: text) ?? text)
+  }
+
+  private func setAttachments(_ tray: [Attachment]) {
+    attachments = tray
+    model.newChatAttachments[project.id] = tray.isEmpty ? nil : tray
+  }
+
+  /// The menu may already have changed the tray before SwiftUI presents those files.
+  private var savedTray: [Attachment] { model.newChatAttachments[project.id] ?? [] }
+
+  private var acceptsInput: Bool {
+    guard !working, !model.showPalette, model.peek == nil, model.newThreadProject == nil,
+      !model.codeHidesPanes, !model.panelOwnsKeyboard(in: editor.textView?.window) else { return false }
+    // The window may still be mounting when the first focus request lands.
+    if model.newChatProject == project.id { return true }
+    if model.config.unifiedByDefault, model.showingWorkspace, model.workspace.root == nil,
+      model.newThreadTarget?.id == project.id { return true }
+    return editor.textView?.window !== model.mainWindow
   }
 
   private var composer: some View {
@@ -532,7 +577,7 @@ struct NewChatView: View {
           onOpenImage: { NSWorkspace.shared.open(URL(fileURLWithPath: $0)) }
         ) { removed in
           // The model's didSet discards the staged copy once nothing references it.
-          attachments.removeAll { $0.id == removed.id }
+          setAttachments(savedTray.filter { $0.id != removed.id })
         }
         .disabled(working)
       }
@@ -545,8 +590,8 @@ struct NewChatView: View {
             .allowsHitTesting(false)
         }
         ComposerTextView(
-          text: $text, focused: $focused, height: $editorHeight, dropTargeted: $dropTargeted,
-          sync: editor, onKey: { handleKey($0, $1) },
+          text: Binding(get: { text }, set: nativeEdit), focused: $focused, height: $editorHeight, dropTargeted: $dropTargeted,
+          sync: editor, acceptsInput: { acceptsInput }, onKey: { handleKey($0, $1) },
           onAttach: { drop($0) }
         )
         .frame(height: max(editorHeight, 36), alignment: .top)
@@ -571,7 +616,7 @@ struct NewChatView: View {
 
   private func controls(_ density: ControlsDensity, groups: [UnifiedModelCatalog.Group], settings: [SessionSetting]) -> some View {
     HStack(spacing: 6) {
-      AttachButton { add($0) }
+      AttachButton { drop(DroppedContent(attachments: $0)) }
         .disabled(working)
       if density == .minimal {
         overflowMenu(settings, settingsOnly: false)
@@ -707,20 +752,7 @@ struct NewChatView: View {
     UnifiedQuietMenu(symbol: "folder", title: project.name, help: model.displayPlace(project)) {
       ForEach(model.projects) { p in
         Button {
-          guard p.id != project.id else { return }
-          // Merge into any draft waiting in the target project instead of overwriting it.
-          if !text.isEmpty {
-            let existing = model.newChatDrafts[p.id] ?? ""
-            let merged = existing.isEmpty ? text : existing + "\n\n" + text
-            model.newChatDrafts[p.id] = merged
-            model.promptRecall.rewritten(p.id, to: merged)
-            model.newChatDrafts[project.id] = model.promptRecall.sent(project.id, showing: text)?.draft
-          }
-          if !attachments.isEmpty {
-            let existing = model.newChatAttachments[p.id] ?? []
-            model.newChatAttachments[p.id] = AttachmentStaging.merge(existing, attachments)
-            model.newChatAttachments[project.id] = nil
-          }
+          guard model.moveNewChatDraft(from: project.id, showing: text, to: p.id) else { return }
           model.openNewChat(in: p)
         } label: {
           CheckMenuLabel(model.menuName(p), checked: p.id == project.id)
@@ -874,7 +906,7 @@ struct NewChatView: View {
 
   private var suggestions: ComposerSuggestions {
     ComposerSuggestions(model: model, cwd: project.path, text: text, commands: knownCommands,
-      elsewhere: elsewhere, editor: editor, focused: focused, apply: { text = $0 }, resumeKey: { handleKey($0, []) })
+      elsewhere: elsewhere, editor: editor, focused: focused, apply: replaceText, resumeKey: { handleKey($0, []) })
   }
 
   private func handleKey(_ key: ComposerKey, _ modifiers: NSEvent.ModifierFlags) -> Bool {
@@ -894,14 +926,15 @@ struct NewChatView: View {
       return true
     case .deleteBackward:
       guard modifiers.isEmpty, text.isEmpty, let last = attachments.last else { return false }
-      attachments.removeAll { $0.id == last.id }
+      guard !editor.awaitingDisplay, attachments == savedTray else { return true }
+      setAttachments(savedTray.filter { $0.id != last.id })
       return true
     case .up, .down:
       guard modifiers == .command else { return false }
       if let next = model.promptRecall.step(
         project.id, older: key == .up, shown: text, source: { model.recallablePrompts(in: project.id) })
       {
-        text = next
+        replaceText(next)
       }
       return true
     default:
@@ -915,37 +948,63 @@ struct NewChatView: View {
     launches[agent] = next.normalized(for: offer)
   }
 
-  /// Folders go to the text as paths, or are refused for a device (see `AppModel.attach`).
+  /// A picker can finish well after a click in a different field.
+  private func focusAfterAttach() {
+    guard let view = editor.textView, view.canReceiveInput, let window = view.window,
+      window.firstResponder === window else { return }
+    focused = true
+  }
+
+  /// Staging may finish after a project switch. A page that has gone away must never
+  /// write its own old text over the user's current draft or ask for the keyboard back.
   private func drop(_ dropped: DroppedContent) {
     guard !dropped.isEmpty else {
       if !Snapshots.isIsolatedRun { NSSound.beep() }
       return
     }
-    add(dropped.attachments)
-    guard !dropped.folders.isEmpty, !working else { return }
+    guard !working, let savedProject = model.project(project.id) else {
+      Task.detached(priority: .utility) { for a in dropped.attachments { AttachmentStaging.discard(a) } }
+      return
+    }
+    let current = model.composerPeers[newChat: project.id]
+    if current === editor, editor.textView?.window != nil {
+      receiveDrop(dropped)
+      focusAfterAttach()
+      return
+    }
+    // Neither an old nor a new device destination should receive this Mac's folder paths.
+    let allowed = elsewhere ? DroppedContent(attachments: dropped.attachments) : dropped
+    if current?.textView?.window != nil, let receive = current?.receiveNewChatDrop {
+      receive(allowed)
+    } else {
+      model.addToSavedNewChat(allowed, in: savedProject)
+    }
+  }
+
+  /// Only the current page has the prompt actually being edited, which may be a recall.
+  private func receiveDrop(_ dropped: DroppedContent) {
+    if !dropped.attachments.isEmpty {
+      let tray = AttachmentStaging.merge(savedTray, dropped.attachments)
+      if tray != attachments {
+        editor.awaitingDisplay = true
+        setAttachments(tray)
+      }
+    }
+    guard !dropped.folders.isEmpty else { return }
     if elsewhere {
       refusedFolders = dropped.folders.map(\.lastPathComponent)
       return
     }
     refusedFolders = []
-    text = ComposerInsertion.merged(
-      draft: text, inserting: AttachmentStaging.folderMentions(dropped.folders, cwd: project.path))
-    focused = !covered
-  }
-
-  private func add(_ new: [Attachment]) {
-    guard !new.isEmpty else { return }
-    // Staged after Send, so not in it, and the tray was already handed over: discard the copies.
-    guard !working else {
-      Task.detached(priority: .utility) { for a in new { AttachmentStaging.discard(a) } }
-      return
-    }
-    attachments = AttachmentStaging.merge(attachments, new)
-    focused = !covered
+    editor.awaitingDisplay = true
+    replaceText(ComposerInsertion.merged(
+      draft: text, inserting: AttachmentStaging.folderMentions(dropped.folders, cwd: project.path)))
   }
 
   private func send() {
-    guard canSend else { return }
+    guard canSend, !editor.awaitingDisplay, editor.textView?.hasMarkedText() != true,
+      ComposerText.matches(editor.buffer, text) else { return }
+    guard savedTray == attachments else { attachments = savedTray; return }
     let message = text
     let tray = attachments
     let picks = launch
@@ -961,6 +1020,12 @@ struct NewChatView: View {
     refusedFolders = []
     model.newChatErrors[target.id] = nil
     Task {
+      // A file picker can still finish between Return and the start of this task.
+      guard savedTray == tray else {
+        attachments = savedTray
+        sending = false
+        return
+      }
       let failure = await model.startNewChat(
         in: target, agent: chosen, launch: picks, text: message, attachments: tray,
         newWorktree: worktree, startBranch: chosenStart, target: place, includingEdits: edits, rememberLaunch: remember)

@@ -354,13 +354,20 @@ enum ChatSnapshots: SnapshotArea {
   /// keeps it until a printable key, which goes on to the composer.
   static func checkProseFocus(_ r: Snapshots.Renderer) {
     func fail(_ msg: String) -> Never { Snapshots.fail("chat prose focus: \(msg)") }
-    let composer = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 40))
+    let thread = UUID()
+    let composer = ComposerNSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+    let other = ComposerNSTextView(frame: NSRect(x: 200, y: 0, width: 200, height: 40))
+    let editor = ComposerEditorSync()
+    editor.textView = composer
+    r.model.composerPeers.join(thread, editor)
+    defer { r.model.composerPeers.leave(thread, editor) }
     let host = NSHostingView(rootView:
       MarkdownView(text: "Click this paragraph to test focus.", messageID: "prose-focus", selectableProse: true)
-        .environment(r.model).frame(width: 400))
+        .environment(\.transcriptThread, thread).environment(r.model).frame(width: 400))
     host.frame = NSRect(x: 0, y: 60, width: 400, height: 200)
     let root = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 260))
     root.addSubview(composer)
+    root.addSubview(other)
     root.addSubview(host)
     let window = KeyWindow(contentRect: root.frame, styleMask: [.borderless], backing: .buffered, defer: false)
     window.isReleasedWhenClosed = false
@@ -374,7 +381,7 @@ enum ChatSnapshots: SnapshotArea {
     defer { window.close() }
     settle(host, passes: 5)
     guard let prose = host.descendants(of: ProseTextView.self).last else { fail("no prose view") }
-    window.makeFirstResponder(composer)
+    window.makeFirstResponder(other)  // the keyboard was in the neighboring pane
     let point = prose.convert(NSPoint(x: 20, y: 6), to: nil)
     func mouse(_ type: NSEvent.EventType) -> NSEvent {
       Snapshots.mouse(type, at: point, in: window, pressure: 1)!
@@ -390,12 +397,25 @@ enum ChatSnapshots: SnapshotArea {
     }
     guard window.firstResponder === composer else { fail("click kept focus in the message: \(String(describing: window.firstResponder))") }
 
-    // Select, then type: the key lands in the composer.
+    // Select from another pane, then type. A responder query while laying out new
+    // messages must leave the selection alone, and typing stays with the selected message.
+    window.makeFirstResponder(other)
     window.makeFirstResponder(prose)
     prose.setSelectedRange(NSRange(location: 0, length: 5))
+    let neighbor = ProseTextView.make()
+    root.addSubview(neighbor)
+    _ = neighbor.acceptsFirstResponder
+    guard prose.selectedRange().length == 5 else { fail("querying a new message lost the selection") }
     prose.keyDown(with: Snapshots.keyDown("x", code: 7, in: window)!)
-    guard window.firstResponder === composer, composer.string == "x" else {
+    guard window.firstResponder === composer, composer.string == "x", other.string.isEmpty else {
       fail("typing after a selection didn't reach the composer (\(composer.string.debugDescription), responder \(String(describing: window.firstResponder)))")
+    }
+    window.makeFirstResponder(other)
+    window.makeFirstResponder(prose)
+    composer.isEditable = false
+    prose.cancelOperation(nil)
+    guard window.firstResponder !== composer, window.firstResponder !== other else {
+      fail("read-only transcript gave focus to a disabled composer or a different pane")
     }
     print("chat prose focus: ok")
   }

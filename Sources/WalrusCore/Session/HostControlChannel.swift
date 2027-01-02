@@ -32,6 +32,9 @@ package final class HostControlChannel: @unchecked Sendable {
   private var received: Int
   private let lock = NSLock()
   private var inbox: [@MainActor () -> Void] = []
+  /// Reverse each batch once. Removing its first remaining reply then takes
+  /// constant time, even after a UI stall has left a long queue.
+  private var delivering: [@MainActor () -> Void] = []
   private var flushScheduled = false
   private var outstanding = 0
   /// Called on the control queue when a request times out. The client drops its connection, so the
@@ -41,8 +44,9 @@ package final class HostControlChannel: @unchecked Sendable {
   /// assumed the earlier ones landed (a send after a Plan-mode switch), so they fail too. Only a
   /// new client clears it.
   private var lostConnection: Error?
-  /// Called once, on the control queue.
-  package var onConnectionLost: (@Sendable (Error) -> Void)?
+  /// Ordered with the replies. Otherwise a delivery left in the inbox after
+  /// a yield could put a stopped chat back into its working state.
+  package var onConnectionLost: (@MainActor (Error) -> Void)?
 
   package init(sequence: Int, transport: @escaping Transport) {
     received = sequence
@@ -118,9 +122,17 @@ package final class HostControlChannel: @unchecked Sendable {
 
   /// The delivery poll found the link lost: fail later controls as well.
   package func connectionLost(_ error: Error) {
-    queue.async { [self] in
-      if lostConnection == nil { lostConnection = error }
-    }
+    queue.async { [self] in markLost(error) }
+  }
+
+  /// Both a dropped poll and an unsuccessful control can report the same loss.
+  /// Serialize them so closing a timed-out socket keeps the original diagnosis.
+  private func markLost(_ error: Error) {
+    guard lostConnection == nil else { return }
+    lostConnection = error
+    guard let notify = onConnectionLost else { return }
+    lock.withLock { outstanding += 1 }
+    post { notify(error) }
   }
 
   /// Whether a failed control reached the host. False: never written, or refused. True: answered,
@@ -169,10 +181,7 @@ package final class HostControlChannel: @unchecked Sendable {
     } catch {
       if case SubagentBridgeServer.BridgeError.timedOut = error { onStall?() }
       // An RPC error is the host refusing this one request; anything else lost the link.
-      if !(error is RPCError), lostConnection == nil {
-        lostConnection = error
-        onConnectionLost?(error)
-      }
+      if !(error is RPCError) { markLost(error) }
       return .failure(error)
     }
     do {
@@ -190,24 +199,39 @@ package final class HostControlChannel: @unchecked Sendable {
       defer { flushScheduled = true }
       return !flushScheduled
     }
-    if schedule {
-      DispatchQueue.main.async { MainActor.assumeIsolated { self.flush() } }
+    if schedule { scheduleFlush() }
+  }
+
+  /// Leave time for input between expensive replies. A delivery stays atomic, and
+  /// lifecycle callers still drain *all* earlier replies before they return.
+  private func scheduleFlush() {
+    DispatchQueue.main.async {
+      MainActor.assumeIsolated { self.flush(until: .now + .milliseconds(4)) }
+      // Only the scheduled callback can release its slot. A synchronous call may
+      // have emptied the inbox while this callback was still in the main queue.
+      let more = self.lock.withLock {
+        self.flushScheduled = !self.delivering.isEmpty || !self.inbox.isEmpty
+        return self.flushScheduled
+      }
+      if more { self.scheduleFlush() }
     }
   }
 
   /// One completion at a time, so one that waits on `call` (and flushes again) can't run later
   /// replies ahead of earlier ones.
   @MainActor
-  package func flush() {
+  private func flush(until deadline: ContinuousClock.Instant? = nil) {
     while let next = lock.withLock({ () -> (@MainActor () -> Void)? in
-      guard !inbox.isEmpty else {
-        flushScheduled = false
-        return nil
+      if delivering.isEmpty {
+        guard !inbox.isEmpty else { return nil }
+        swap(&inbox, &delivering)
+        delivering.reverse()
       }
       outstanding -= 1
-      return inbox.removeFirst()
+      return delivering.removeLast()
     }) {
       next()
+      if let deadline, .now >= deadline { return }
     }
   }
 

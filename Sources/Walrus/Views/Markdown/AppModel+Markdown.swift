@@ -216,6 +216,10 @@ final class MarkdownDock {
 }
 
 extension AppModel {
+  /// Read at the time a deferred focus request lands. An overlay may have opened
+  /// since the click or while the selected file was loading.
+  var editorCovered: Bool { peek != nil || terminalFillsContent || showPalette }
+
   /// Nil if the active project never had one.
   var markdownDock: MarkdownDock? { markdownProjectID.flatMap { markdownDocks[$0] } }
 

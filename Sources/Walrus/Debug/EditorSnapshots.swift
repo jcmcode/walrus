@@ -444,6 +444,15 @@ enum EditorSnapshots: SnapshotArea {
     type("Explain this value")
     try expect(settles { doc.askText == "Explain this value" }, "typed")
     let known = Set(m.threads.map(\.id))
+    guard let field = window.firstResponder as? NSTextView, field.string.hasSuffix("e"), let question = card,
+      let command = Snapshots.keyDown("\r", code: 36, .command, in: window)
+    else { throw Snapshots.Failure(description: "ask: missing question field") }
+    field.setMarkedText("e", selectedRange: NSRange(location: 1, length: 0),
+      replacementRange: NSRange(location: field.string.utf16.count - 1, length: 1))
+    _ = question.performKeyEquivalent(with: command)
+    try expect(field.hasMarkedText() && doc.asking && !doc.askWorking && m.threads.count == known.count,
+      "⌘⏎ waits for the question's input method")
+    field.unmarkText()
     key("\r", 36, .command)
     try expect(settles { m.threads.count == known.count + 1 && !doc.asking }, "⌘⏎ starts a chat: \(doc.askError ?? "no error"), \(m.threads.count - known.count) new, asking \(doc.asking), working \(doc.askWorking), typing \(typing), \(String(describing: window.firstResponder)), draft \(m.drafts), \(asked(chats[1].id).count)")
     guard let new = m.threads.first(where: { !known.contains($0.id) }) else { return }
@@ -625,8 +634,23 @@ enum EditorSnapshots: SnapshotArea {
     try expect(settles { b.text.window == nil } && !a.ask.isOpen, "it goes with its tab, not to the other pane")
     dock.select(doc.id, in: right)
     try expect(settles { b.text.window === window && b.ask.isOpen }, "and comes with it")
-    dock.dissolvePane(right)
-    try expect(settles { a.ask.isOpen && !b.ask.isOpen } && doc.askText == "Which one?", "its pane closed: the question goes on in the other")
+    func transferQuestion(from pane: UUID, editor old: CodeEditorHost) throws {
+      dock.dissolvePane(pane)
+      let moved = settles { a.ask.isOpen && !old.ask.isOpen && old.text.window == nil }
+      try expect(moved && doc.askText == "Which one?",
+        "its pane closed: the question goes on in the other (open \(a.ask.isOpen), retired \(old.ask.isOpen), "
+          + "asking \(doc.asking), text \(doc.askText.debugDescription), old mounted \(old.text.window != nil))")
+    }
+    try transferQuestion(from: right, editor: b)
+    // A quick split and close can leave a card with queued layout and focus work.
+    for _ in 0..<6 {
+      dock.split(.trailing)
+      let next = dock.panes.focused, sibling = doc.editor(in: next)
+      try expect(settles { sibling.text.window === window }, "the new split mounts")
+      sibling.askAgent()
+      try expect(settles { sibling.ask.isOpen && !a.ask.isOpen }, "the question moves into the new split")
+      try transferQuestion(from: next, editor: sibling)
+    }
     doc.asking = false
     doc.askText = ""
     try expect(settles { !a.ask.isOpen }, "closed")
@@ -652,6 +676,59 @@ enum EditorSnapshots: SnapshotArea {
     dock.selectedID = doc.id
     try expect(settles { doc.editor.text.window === window }, "back to one")
     print("editor ask panes: ok")
+  }
+
+  /// Send each key in the navigation command's own turn, before any queued focus requests.
+  private static func checkCodeHandoff(
+    _ m: AppModel, dock: MarkdownDock, chat: UUID, window: NSWindow, host: NSView
+  ) throws {
+    let expect = Snapshots.requirement("code to chat: ")
+    let restore = TerminalModeSnapshots.asMainWindow(window, for: m)
+    defer { restore() }
+    guard let doc = dock.selected else { throw Snapshots.Failure(description: "no file") }
+    let code = doc.editor.text
+    try expect(host.settles {
+      code.window === window && code.string.hasPrefix("{") && m.composerPeers.editor(for: chat, in: window)?.canReceiveInput == true
+    }, "the file and chat are both visible")
+    guard let composer = m.composerPeers.editor(for: chat, in: window) else {
+      throw Snapshots.Failure(description: "missing adjacent chat")
+    }
+    let file = code.string, draft = composer.string
+    composer.setSelectedRange(NSRange(location: draft.utf16.count, length: 0))
+    m.focusPane(chat)
+    try expect(host.settles { window.firstResponder === composer }, "starting in the chat")
+    let sheet = Snapshots.beginCheckSheet(in: window)
+    dock.takeKeyboard()
+    Snapshots.spin(0.2)
+    let waited = window.firstResponder !== code
+    window.endSheet(sheet)
+    try expect(waited && host.settles { window.firstResponder === code }, "the file waits for its sheet to close")
+    code.setMarkedText("{", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 1))
+    if let indent = Snapshots.keyDown("]", code: 30, .command, in: window) { _ = code.performKeyEquivalent(with: indent) }
+    m.focusPane(chat)
+    try expect(window.firstResponder === code && code.hasMarkedText() && code.string == file,
+      "neither indent nor the immediate handoff interrupts composition")
+    code.unmarkText()
+
+    dock.focused = true
+    try expect(m.findInEditor(), "Find requested in the file")
+    doc.editor.askAgent()
+    m.focusPane(chat)
+    window.press("x", code: 7)
+    try expect(window.firstResponder === composer && m.drafts[chat] == draft + "x" && code.string == file,
+      "the first key after switching panes reaches the draft")
+    try expect(host.settles { doc.editor.ask.isOpen && doc.askServed == doc.askRequests }, "the question opened")
+    Snapshots.spin(0.15)
+    try expect(window.firstResponder === composer && !doc.editor.scroll.isFindBarVisible,
+      "a delayed Find or question leaves the chat focused")
+    doc.asking = false
+
+    dock.focused = true
+    try expect(window.makeFirstResponder(code), "back in the file")
+    m.hideMarkdownPanel()
+    window.press("y", code: 16)
+    try expect(window.firstResponder === composer && m.drafts[chat] == draft + "xy" && code.string == file,
+      "the first key after hiding Code reaches the draft")
   }
 
   /// Agents and Code are two views of one workspace: the split survives the trip, one chat is
@@ -712,6 +789,14 @@ enum EditorSnapshots: SnapshotArea {
     dock.expanded = true
     Snapshots.spin(0.3)
     try expect(window.firstResponder === typing, "a field in the editor keeps the keyboard")
+    // Let an already queued editor handoff run behind the palette. Its toolbar or
+    // code view would previously take typing from the newer field.
+    dock.takeKeyboard()
+    host.layoutSubtreeIfNeeded()
+    m.showPalette = true
+    Snapshots.spin(0.2)
+    try expect(window.firstResponder === typing, "late editor focus leaves the palette's field alone")
+    m.showPalette = false
     field.removeFromSuperview()
     m.stepPane(by: 1)
     try expect(!dock.expanded && settle(Set(chats.map(\.id)).subtracting([m.selection!])), "stepping to a pane shows it")
@@ -736,7 +821,7 @@ enum EditorSnapshots: SnapshotArea {
     m.focusPane(chats[0].id)
     try expect(m.showingCode && !dock.expanded && !m.columnShown && dock.docs.count == 1, "a hidden chat picked in a small window is beside the code")
     m.windowWidth = 0
-    m.hideMarkdownPanel()
+    try checkCodeHandoff(m, dock: dock, chat: chats[0].id, window: window, host: host)
     window.makeFirstResponder(nil)
     Snapshots.spin(0.3)
     m.toggleZoom(chats[0].id)
@@ -1623,6 +1708,18 @@ enum EditorSnapshots: SnapshotArea {
     m.openFile("Read.md", in: chat.id)
     Snapshots.spin(0.4)
     m.toggleReaderExpanded()
+    do {
+      let restore = TerminalModeSnapshots.asMainWindow(window, for: m)
+      defer { restore() }
+      guard let preview = m.reader else { throw Snapshots.Failure(description: "missing reader preview") }
+      try expect(settles { preview.loaded && FileReaderMarker.hasKeyboard } && m.findInReader(), "Find requested in the preview")
+      m.focusPane(chat.id)
+      try expect(settles { preview.editor.text.window === window && chatHasKeyboard }, "back in chat while the reader mounts")
+      Snapshots.spin(0.15)
+      try expect(chatHasKeyboard && !preview.editor.scroll.isFindBarVisible, "the reader drops a stale Find")
+      m.toggleReaderExpanded()
+      try expect(m.findInReader() && settles { preview.editor.scroll.isFindBarVisible }, "Find opens when still in the reader")
+    }
     m.openFile("package.json", in: chat.id)
     try expect(m.readerExpanded && settles { FileReaderMarker.hasKeyboard }, "another file opened over the chats has the keyboard")
     m.showPalette = true
@@ -1698,6 +1795,7 @@ enum EditorSnapshots: SnapshotArea {
     try expect(settles { searching }, "with the keyboard in their search field: \(responder)")
     escape()
     try expect(m.peek == nil, "Esc puts them away")
+    // Ask before the outgoing column has restored its old responder.
     m.focusPane(chats[0].id)
     try expect(settles { chatHasKeyboard }, "in the chat: \(responder)")
     m.toggleFiles()
@@ -1730,6 +1828,15 @@ enum EditorSnapshots: SnapshotArea {
       let enlarged = viewer.scale
       _ = window.performKeyEquivalent(with: larger)
       try expect(viewer.scale == enlarged, "⌘+ in the chat isn't the picture's")
+      let sheet = Snapshots.beginCheckSheet(in: window)
+      dock.takeKeyboard()
+      Snapshots.spin(0.2)
+      let waited = (window.firstResponder as? NSView)?.isDescendant(of: viewer.view) != true
+      window.endSheet(sheet)
+      try expect(waited && settles { (window.firstResponder as? NSView)?.isDescendant(of: viewer.view) == true },
+        "a picture waits for its sheet to close: \(responder)")
+      m.focusPane(chats[0].id)
+      try expect(settles { chatHasKeyboard }, "back to the chat after viewing the picture")
     }
     if let shot = dock.selected { m.removeMarkdown(shot, from: dock) }
 
@@ -1873,6 +1980,11 @@ enum EditorSnapshots: SnapshotArea {
     guard let doc = m.markdownDock?.selected else { throw Snapshots.Failure(description: "no document") }
     let tv = doc.editor.text
     try wait("mounted") { tv.window === window && doc.loaded }
+    try expect(tv.inlinePredictionType == .no && !tv.isAutomaticTextCompletionEnabled,
+      "system suggestions can't cover the language server's list")
+    if #available(macOS 15, *) {
+      try expect(tv.mathExpressionCompletionType == .no, "no math completion in code")
+    }
     // Nothing of the project's runs until the user says so.
     try wait("it is offered, not started") { if case .off = doc.languageStatus { true } else { false } }
     try expect(m.languageServers.running == 0, "no server before it is turned on")
@@ -1905,11 +2017,15 @@ enum EditorSnapshots: SnapshotArea {
       let name = (tv.string as NSString).range(of: "helper(1)").location + 2
       let glyph = layout.glyphIndexForCharacter(at: name)
       let box = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
-      func over(_ point: NSPoint) -> Int? {
-        Snapshots.mouse(.mouseMoved, at: tv.convert(point, to: nil), in: window, clickCount: 0).flatMap(tv.hovered)
-      }
       let origin = tv.textContainerOrigin
-      try expect(over(NSPoint(x: box.midX + origin.x, y: box.midY + origin.y)) == name, "hover finds the name under the pointer")
+      let point = tv.convert(NSPoint(x: box.midX + origin.x, y: box.midY + origin.y), to: nil)
+      try expect(tv.hovered(at: point) == name, "hover finds the name under the pointer")
+      let draft = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 25))
+      window.contentView?.addSubview(draft)
+      window.makeFirstResponder(draft)
+      try expect(window.firstResponder === draft && tv.hovered(at: point) == nil, "a late hover stays closed while editing elsewhere")
+      window.makeFirstResponder(tv)
+      draft.removeFromSuperview()
     }
 
     // The list belongs to its word: with the caret elsewhere, Return is only Return.
@@ -1921,6 +2037,19 @@ enum EditorSnapshots: SnapshotArea {
       try expect(!doc.editor.completion.shown, "moving the caret closes the list")
       undo.undo()
       try expect(tv.string == before, "as it was")
+
+      // An IME can start while the server's list is on screen. Its candidates take priority.
+      undo.grouped { tv.insertText("h", replacementRange: tv.selectedRange()) }
+      try wait("shown before composing") { doc.editor.completion.shown }
+      undo.grouped {
+        let mark = NSRange(location: tv.selectedRange().location - 1, length: 1)
+        tv.setMarkedText("h", selectedRange: NSRange(location: 1, length: 0), replacementRange: mark)
+      }
+      try expect(tv.hasMarkedText() && !doc.editor.completion.shown && !doc.editor.completion.accept(),
+        "the input method has the only completion list")
+      undo.grouped { tv.unmarkText() }
+      doc.text = before
+      doc.editor.update(m.config.editor)
     }
 
     // Not in a comment, where Return has to stay Return.

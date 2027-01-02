@@ -64,9 +64,11 @@ package struct IslandActivity: Equatable {
     suppressNewPeek: Bool = false,
     replyingTo: UUID?,
     now: Date,
+    lookup: ((UUID) -> ThreadInfo?)? = nil,
     status: (UUID) -> ThreadStatus?
   ) {
     var seen: Set<UUID> = []
+    let resolve = lookup ?? { id in threads.first { $0.id == id } }
     rows = threads.compactMap { thread -> Row? in
       guard !thread.isHidden, !thread.archived, thread.terminalHandoff != true,
         let live = status(thread.id) else { return nil }
@@ -89,7 +91,7 @@ package struct IslandActivity: Equatable {
         guard replyingTo == thread.id else { return nil }
         phase = .failed
       }
-      guard seen.insert(thread.id).inserted, Self.owner(of: thread, in: threads) != nil else { return nil }
+      guard seen.insert(thread.id).inserted, Self.owner(of: thread, lookup: resolve) != nil else { return nil }
       return Row(thread: thread, phase: phase, date: date)
     }.sorted {
       if $0.priority != $1.priority { return $0.priority < $1.priority }
@@ -143,12 +145,17 @@ package struct IslandActivity: Equatable {
   /// Chat and terminal panes own their root thread's subagent sheet. Archiving a root retires its
   /// descendants.
   package static func owner(of thread: ThreadInfo, in threads: [ThreadInfo]) -> UUID? {
+    owner(of: thread) { id in threads.first { $0.id == id } }
+  }
+
+  /// The island visits only loaded sessions, but an ancestor may live solely in the index.
+  package static func owner(of thread: ThreadInfo, lookup: (UUID) -> ThreadInfo?) -> UUID? {
     guard !thread.isHidden, !thread.archived, thread.terminalHandoff != true else { return nil }
     var owner = thread
     var ancestors: Set<UUID> = []
     while let parent = owner.parentThreadID {
       guard ancestors.insert(parent).inserted,
-        let next = threads.first(where: { $0.id == parent }), !next.archived, !next.isHidden
+        let next = lookup(parent), !next.archived, !next.isHidden
       else { return nil }
       owner = next
     }

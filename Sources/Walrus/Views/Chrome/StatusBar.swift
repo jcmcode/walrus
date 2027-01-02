@@ -4,6 +4,8 @@ import WalrusCore
 struct StatusBar: View {
   @Environment(AppModel.self) private var model
   @State private var confirmHostRestart = false
+  @State private var checkingHost = false
+  @State private var hostToRestart: SessionHostClient?
   let git: ChromeGitMonitor
 
   var body: some View {
@@ -141,14 +143,23 @@ struct StatusBar: View {
 
   private var restartHost: some View {
     Button("Restart to finish update") {
-      if model.hostUpdateBusyCount == 0 { model.finishHostUpdate() }
-      confirmHostRestart = model.sessionHostUpdatePending
+      guard !checkingHost else { return }
+      checkingHost = true
+      Task {
+        hostToRestart = await model.requestHostRestart()
+        checkingHost = false
+        confirmHostRestart = hostToRestart != nil
+      }
     }
+    .disabled(checkingHost)
     .buttonStyle(.plain)
     .foregroundStyle(Theme.amber)
     .alert("Restart to finish update?", isPresented: $confirmHostRestart) {
-      Button("Cancel", role: .cancel) {}
-      Button("Restart", role: .destructive) { model.finishHostUpdate(force: true) }
+      Button("Cancel", role: .cancel) { hostToRestart = nil }
+      Button("Restart", role: .destructive) {
+        if let hostToRestart, model.sessionHost === hostToRestart { model.finishHostUpdate(force: true) }
+        hostToRestart = nil
+      }
     } message: {
       let n = model.hostUpdateBusyCount
       if n > 0 {

@@ -55,10 +55,8 @@ enum ThreadNavSnapshots: SnapshotArea {
       }
     }
 
-    var failures = 0
     func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
-      if !ok { failures += 1 }
-      print("\(ok ? "PASS" : "FAIL") threadnav \(name)\(ok ? "" : " — \(detail())")")
+      Snapshots.check(ok, "threadnav \(name)\(ok ? "" : " — \(detail())")")
     }
 
     // Unread markers follow the feed, and a thread coming into view clears its own.
@@ -81,6 +79,46 @@ enum ThreadNavSnapshots: SnapshotArea {
     model.activatePane(unread.id)
     model.threadBecameVisible()
     check("pane click marks read", !model[unread: unread.id])
+    do {
+      let editable = NSTextView(frame: .zero)
+      let window = Snapshots.hiddenWindow(editable, size: CGSize(width: 220, height: 60))
+      defer { window.discard() }
+      model.peek = .column
+      check("clicks do not reach a split under the sidebar",
+        !model.paneAcceptsInput(quiet.id) && !model.paneAcceptsInput(unread.id))
+      check("a late terminal leaves the keyboard in the sidebar", !model.shouldFocusTerminalOnShow(in: unread.id))
+      model.toggleZoom(unread.id)
+      check("Esc belongs to the sidebar over a zoomed pane", !model.unzoomOnEscape(in: window))
+      model.peek = nil
+      check("only the zoomed pane can receive input", model.paneAcceptsInput(unread.id) && !model.paneAcceptsInput(quiet.id))
+      check("an empty text field keeps Esc", window.makeFirstResponder(editable) && !model.unzoomOnEscape(in: window))
+      window.makeFirstResponder(nil)
+      model.showPalette = true
+      check("the palette keeps Esc", !model.unzoomOnEscape(in: window))
+      model.showPalette = false
+      check("Esc still restores the split", model.unzoomOnEscape(in: window) && model.workspace.zoomed == nil)
+      check("a late terminal in another pane cannot take focus",
+        model.shouldFocusTerminalOnShow(in: unread.id) && !model.shouldFocusTerminalOnShow(in: quiet.id))
+    }
+    if let root = model.workspace.root {
+      // A find bar in a zoomed pane gets first use of Esc even when its query is empty.
+      _ = model.session(for: unread, cachedItems: [])
+      _ = model.session(for: quiet, cachedItems: [])
+      model.toggleZoom(unread.id)
+      let (window, _) = Snapshots.mount(WorkspaceView(root: root), model, size: CGSize(width: 1000, height: 600))
+      defer { window.discard() }
+      let commands = TranscriptCommands.shared
+      Snapshots.wait(upTo: 3, step: 0.02) { commands.controller(for: unread.id, in: window) != nil }
+      let controller = commands.controller(for: unread.id, in: window)
+      controller?.openFind()
+      let focused = Snapshots.wait(upTo: 3, step: 0.02) { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+      if focused, let escape = Snapshots.keyDown("\u{1b}", code: 53, in: window), !model.unzoomOnEscape(in: window) {
+        window.sendEvent(escape)
+      }
+      let closed = Snapshots.wait(upTo: 1, step: 0.02) { controller?.find.open == false }
+      check("Esc closes an empty find bar before the split", focused && closed && model.workspace.zoomed == unread.id)
+      if model.workspace.zoomed != nil { model.toggleZoom(unread.id) }
+    }
     postFinished(unread)
     // Behind a board the thread is not on screen.
     let paneTitles = NavigationPalette.items(model: model, sidebarVisible: true) { _ in }.map(\.title)
@@ -255,9 +293,44 @@ enum ThreadNavSnapshots: SnapshotArea {
     model.threadBecameVisible()
     check("read once the palette closes", !model[unread: quiet.id])
 
+    let original = asking.permission
+    check("the pending banner belongs to this subagent and owner",
+      model.permissionForBanner(original, session: child.id, owner: quiet.id)
+        && !model.permissionForBanner(original, session: child.id, owner: unread.id))
+    asking.permission = PermissionPrompt(id: "0", tool: nil, options: [])
+    check("changing the command retires a pending banner even with the same id",
+      !model.permissionForBanner(original, session: child.id, owner: quiet.id))
     asking.permission = nil
+    check("canceling a request while macOS checks banners keeps it silent",
+      !model.permissionForBanner(original, session: child.id, owner: quiet.id))
     check("owner leaves the queue once answered", model.nextAttentionThread == waiting.id)
+    let beforeReplay = model.notifications.items.map(\.id)
+    model.notifyNeedsInput(child)
+    check("a replayed notice for a canceled request stays silent",
+      model.notifications.items.map(\.id) == beforeReplay && !model[unread: quiet.id])
     model.threads.removeAll { $0.id == child.id }
+
+    // The host still reports the chat as it was when the turn finished.
+    do {
+      let late = Snapshots.scratchModel("nav-late-finish")
+      late.projects = [p1]
+      late.threads = [quiet]
+      let session = late.session(for: quiet, cachedItems: [])
+      var archived = quiet, hidden = quiet, terminal = quiet, renamed = quiet
+      archived.archived = true
+      hidden.isRamblePlanner = true
+      terminal.terminalHandoff = true
+      renamed.title = "Updated chat title"
+      for index: [ThreadInfo] in [[archived], [hidden], [terminal], []] {
+        late.threads = index
+        session.onTurnEnd?(quiet, "end_turn")
+        session.onError?(quiet, "late error")
+      }
+      check("late finishes and errors skip archived, hidden, terminal and deleted chats", late.notifications.items.isEmpty)
+      late.threads = [renamed]
+      session.onTurnEnd?(quiet, "end_turn")
+      check("a late finish uses the current chat title", late.notifications.items.map(\.title) == [renamed.title])
+    }
 
     // ⌘1–9 follow the same order as ⌃Tab and the sidebar.
     let listed = model.navigationThreads.map(\.id)
@@ -268,6 +341,7 @@ enum ThreadNavSnapshots: SnapshotArea {
 
     // Shortcuts need the main window to have the keyboard; there is none here.
     check("no shortcut without the main window", !model.canNavigate(.cycle(1)) && model.canNavigate(.cycle(1), from: .palette))
+    check("Stop and Terminal UI leave a chat in another window alone", model.visibleChat != nil && model.shortcutChat == nil)
 
     // Stepping wraps through whatever the sidebar lists.
     let order = model.navigationThreads.map(\.id)
@@ -612,6 +686,5 @@ enum ThreadNavSnapshots: SnapshotArea {
     } else {
       print("NOTE threadnav main menu not available in this run")
     }
-    if failures > 0 { exit(EXIT_FAILURE) }
   }
 }

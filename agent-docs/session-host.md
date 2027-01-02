@@ -18,6 +18,12 @@ Bundled builds run the live `ThreadSession`s and subagent bridge in `walrus-mcp 
 
 Ending an agent loses work while `ThreadSession.hasWorkForUpdate` is true: a turn, a waiting prompt, or a background subagent that outlived its turn. The idle reaper, the Settings buttons that reconnect sessions, the quit warning and the host's own retirement all ask it, never `isBusy` alone.
 
+The periodic update check skips a tick if a control is outstanding, a mirror has work or a composer is checking an attachment for a send. A restart would cancel the send. When clear, it probes the host off the main thread, rechecks for new work and leaves the final retirement decision to the host. A missed probe only defers the update. The Restart button gives outstanding controls up to a second to finish asynchronously before asking whether to interrupt that host. Confirmation never applies to a replacement.
+
+The main queue applies host replies in order and yields between replies after 4 ms of work. A single delivery stays together. `AppModel.withSessionChanges` publishes thread edits and new children once before returned prompts and notices use the index. Synchronous lifecycle calls still drain all earlier replies. Both the long poll and controls report a disconnect through that same queue, so a delayed reply can't show a stopped session as working again.
+
+The host marks a session dirty before announcing an approval. Older hosts can announce it one delivery early. The client remembers the thread ID alongside the sequence in the recovery record. The next state for that thread, including a reattach, either supplies the prompt for the alert or clears the pending notice.
+
 Stop and errors:
 
 - Stop asks the agent (`session/cancel`). If the turn hasn't ended after 5 seconds, `canForceStop` turns true (sent to the window as `SessionPresentation.forceStop`) and the next Stop ends the process; the next message reconnects. While a device is out of reach the 5 seconds wait, and start once the link is back. While the agent is still starting, the first Stop does that, because `initialize` and `session/load` have no time limit. Neither ends a turn the normal way, so anything that waits on a session listens to `onSettled`.

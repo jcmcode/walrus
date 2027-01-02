@@ -16,6 +16,10 @@ enum ComposerKeyChecks {
     let failures = CheckFailures(), expect = failures.expect
     func settle() { Snapshots.spin(0.15) }
 
+    let prompts = (0..<(PromptRecall.maxPerThread + 2)).map { ChatItem(kind: .user, text: String($0)) }
+    let recent = PromptRecall.userPrompts(in: prompts + [ChatItem(kind: .assistant, text: "ignored"), ChatItem(kind: .user, text: "")])
+    expect(recent.map(\.text) == prompts.dropFirst(2).map(\.text), "recent prompt order or limit changed")
+
     // A second thread of the same project, loaded, whose prompt the first can recall.
     let other = ThreadInfo(
       projectID: s.thread.projectID, agent: s.thread.agent, title: "other", cwd: s.thread.cwd, branch: "main")
@@ -48,6 +52,7 @@ enum ComposerKeyChecks {
     }
     let up: UInt16 = 126, down: UInt16 = 125, tab: UInt16 = 48
 
+    window.makeFirstResponder(tv)
     r.model.previewFiles(["Sources/App.swift"], in: s.thread.cwd)
     tv.insertText("🧪 @Ap then test", replacementRange: tv.selectedRange())
     settle()
@@ -94,6 +99,10 @@ enum ComposerKeyChecks {
       tv.unmarkText()
       popup.completeMention("Sources/App.swift")
       expect(applied == "@Sources/App.swift ", "completion still blocked after unmarking")
+      applied = nil
+      tv.insertText("p", replacementRange: tv.selectedRange())
+      popup.completeMention("Sources/App.swift")
+      expect(applied == nil, "a stale suggestion replaced a more recent edit")
     } else {
       expect(false, "missing composer editor sync")
     }
@@ -220,12 +229,24 @@ enum ComposerKeyChecks {
     // Edited in one message box of the thread, sent from another.
     let (sheet, second) = mount(s, in: r.model, size: CGSize(width: 700, height: 160))
     if let second {
+      func enter() {
+        if let event = Snapshots.keyDown(code: 36, in: sheet) { second.keyDown(with: event) }
+      }
       pressBack(up, .command)
       back.insertText("~", replacementRange: back.selectedRange())
+      let before = s.items.filter { $0.kind == .user }.count
+      enter()
+      expect(s.items.filter { $0.kind == .user }.count == before, "a peer sent another editor's unseen change")
       settle()
       expect(second.string == back.string && back.string.hasSuffix("~"), "the peer didn't take the edit: \(second.string)")
-      if let e = Snapshots.keyDown(code: 36, in: sheet) { second.keyDown(with: e) }
+      // An edit made here needs no round trip through SwiftUI. The restored draft does.
+      second.insertText("!", replacementRange: second.selectedRange())
+      let sent = second.string
+      enter()
+      enter()
       settle()
+      let users = s.items.filter { $0.kind == .user }
+      expect(users.count == before + 1 && users.last?.text == sent, "the peer lost Return or sent the restored draft")
       expect(back.string == "half a thought" && second.string == "half a thought",
         "a send from the other composer cost the draft: \(back.string) / \(second.string)")
     } else { expect(false, "no second editor") }
@@ -257,9 +278,34 @@ enum ComposerKeyChecks {
     s.commands = commands
     s.terminateNow()
 
+    burstChecks(r, expect: expect)
+    sheetFocusChecks(expect: expect)
+    paneSwitchChecks(r, expect: expect)
+    outboxRecoveryChecks(r, expect: expect)
     peerChecks(r, expect: expect)
 
     failures.report("composer keys", failed: "composer keys: FAILED: ")
+  }
+
+  /// A single transcript read must still recover interleaved sends in their original order.
+  private static func outboxRecoveryChecks(_ r: Snapshots.Renderer, expect: (Bool, String) -> Void) {
+    let model = Snapshots.scratchModel("outbox-recovery")
+    let project = Project(name: "Outbox", path: r.dir.path)
+    let a = ThreadInfo(projectID: project.id, agent: "check", cwd: project.path)
+    let b = ThreadInfo(projectID: project.id, agent: "check", cwd: project.path)
+    model.stage([project], [a, b], select: false)
+    model.drafts[a.id] = "draft"
+    model.store.saveTranscript(a.id, [ChatItem(id: "arrived", kind: .user, text: "arrived")])
+    model.store.flush()
+    let sends = [(a.id, "arrived"), (b.id, "one"), (a.id, "two"), (UUID(), "missing"), (b.id, "three"), (a.id, "four")]
+    for (thread, id) in sends {
+      let entry = DraftStore.Submission(id: id, thread: thread, text: id, attachments: [])
+      expect(model.draftStore.addSubmission(entry, preserving: model.drafts), "failed to seed the outbox")
+    }
+    model.resolveSubmissions()
+    model.resolveSubmissions()
+    expect(model.drafts[a.id] == "two\n\nfour\n\ndraft" && model.drafts[b.id] == "one\n\nthree"
+      && model.draftStore.submissions.map(\.id) == ["missing"], "outbox recovery lost, reordered or repeated sends")
   }
 
   /// A composer for `session` in a hidden window, and its editor once SwiftUI has mounted it.
@@ -269,6 +315,311 @@ enum ComposerKeyChecks {
     let (window, host) = Snapshots.mount(ComposerView(session: session), model, size: size)
     Snapshots.spin(0.15)
     return (window, host.firstDescendant(of: ComposerNSTextView.self))
+  }
+
+  /// A new chat can mount before the sheet that created it finishes closing.
+  private static func sheetFocusChecks(expect: (Bool, String) -> Void) {
+    let root = Snapshots.tempDirectory("composer-sheet")
+    let model = Snapshots.scratchModel(in: root)
+    let project = Project(name: "Sheet", path: root.path)
+    let chat = ThreadInfo(projectID: project.id, agent: "check", cwd: root.path)
+    model.stage([project], [chat])
+    let session = model.session(for: chat, cachedItems: [])
+    let content = NSView()
+    let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+    content.addSubview(field)
+    let window = Snapshots.hiddenWindow(content, size: CGSize(width: 640, height: 220))
+    window.makeFirstResponder(field)
+    let sheet = Snapshots.beginCheckSheet(in: window)
+    defer {
+      if window.attachedSheet === sheet { window.endSheet(sheet) }
+      window.discard()
+      session.terminateNow()
+    }
+    let host = NSHostingView(rootView: ComposerView(session: session).environment(model))
+    host.frame = CGRect(x: 0, y: 25, width: 640, height: 195)
+    content.addSubview(host)
+    host.layoutSubtreeIfNeeded()
+    Snapshots.spin(0.25)
+    guard let editor = host.firstDescendant(of: ComposerNSTextView.self)
+    else { return expect(false, "no composer under the closing sheet") }
+    expect(!editor.canReceiveInput && window.firstResponder !== editor, "the composer took input under a sheet")
+    window.endSheet(sheet)
+    expect(Snapshots.wait(upTo: 2, step: 0.02) { window.firstResponder === editor && editor.canReceiveInput },
+      "a new composer missed focus after its sheet closed")
+    window.press("x", code: 7)
+    expect(model.drafts[chat.id] == "x", "the first key after sheet dismissal missed the new draft")
+
+    window.makeFirstResponder(nil)
+    Snapshots.spin(0.1)
+    let next = Snapshots.beginCheckSheet(in: window)
+    model.focusComposer(chat.id)
+    Snapshots.spin(0.15)
+    window.endSheet(next)
+    window.makeFirstResponder(field)
+    Snapshots.spin(0.4)
+    expect(window.firstResponder === field, "a sheet's delayed focus stole a later click")
+  }
+
+  /// Key events can be waiting back-to-back when a busy window returns to the event loop.
+  /// Don't give SwiftUI a layout pass between the command and the next character.
+  private static func burstChecks(_ r: Snapshots.Renderer, expect: (Bool, String) -> Void) {
+    let root = Snapshots.tempDirectory("composer-burst")
+    let model = Snapshots.scratchModel(in: root)
+    let project = Project(name: "Burst", path: root.path)
+    let chat = ThreadInfo(projectID: project.id, agent: "check", title: "Burst", cwd: root.path)
+    model.stage([project], [chat])
+    let s = model.session(for: chat, cachedItems: [ChatItem(kind: .user, text: "remember")])
+    s.updateSpec(AgentSpec(id: "check", name: "Check", command: ["/usr/bin/false"]))
+    s.onError = nil
+    s.onPromptsReturned = nil
+    s.commands = [SessionChoice(id: "d", name: "redo"), SessionChoice(id: "r", name: "review")]
+    let (window, editor) = mount(s, in: model, size: CGSize(width: 640, height: 260))
+    defer {
+      window.discard()
+      s.terminateNow()
+      Snapshots.spin(0.1)
+      model.store.flush()
+    }
+    guard let editor else { return expect(false, "no editor for fast keys") }
+    func settle() { Snapshots.spin(0.15) }
+    func type(_ value: String) { editor.insertText(value, replacementRange: editor.selectedRange()) }
+    func key(_ code: UInt16, _ flags: NSEvent.ModifierFlags = []) {
+      if let event = Snapshots.keyDown(code: code, flags, in: window) { editor.keyDown(with: event) }
+    }
+    func checkDraft(_ wanted: String, _ label: String) {
+      settle()
+      expect(editor.string == wanted && model.drafts[chat.id] == wanted,
+        "\(label): editor \(editor.string), draft \(model.drafts[chat.id] ?? "nil")")
+    }
+    window.makeFirstResponder(editor)
+    let file = Attachment(kind: .file, path: root.appendingPathComponent("keep.txt").path)
+    model.setComposerAttachments([file], for: chat.id)
+    key(51)
+    expect(model.draftAttachments[chat.id] == [file], "Delete discarded a file before the tray appeared")
+    settle()
+    if let held = NSEvent.keyEvent(
+      with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+      windowNumber: window.windowNumber, context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}",
+      isARepeat: true, keyCode: 51)
+    {
+      editor.keyDown(with: held)
+      expect(model.draftAttachments[chat.id] == [file], "holding Delete discarded a file")
+    }
+    key(51)
+    expect(model.draftAttachments[chat.id]?.isEmpty != false, "a fresh Delete didn't remove the last file")
+    settle()
+
+    // Returning an attachment-only prompt changes the revision even though the text stays empty.
+    model.restoreDraft(chat.id, [ReturnedPrompt(text: "", attachments: [file])])
+    key(51)
+    expect(model.draftAttachments[chat.id] == [file], "Delete discarded a newly returned file")
+    settle()
+    let second = Attachment(kind: .file, path: root.appendingPathComponent("second.txt").path)
+    model.restoreDraft(chat.id, [ReturnedPrompt(text: "", attachments: [second])])
+    key(51)
+    expect(model.draftAttachments[chat.id] == [second, file], "Delete acted while the restored tray was changing")
+    settle()
+    key(51)
+    expect(model.draftAttachments[chat.id] == [second], "a fresh Delete didn't remove the visible last file")
+    key(51)
+    expect(model.draftAttachments[chat.id] == nil, "separate Delete presses didn't remove both visible files")
+    type("/r")
+    settle()
+    key(125)
+    type("e")
+    key(48)
+    expect(editor.string == "/redo ", "Tab reused the selected row of an earlier query")
+    editor.selectAll(nil)
+    type("/rev")
+    settle()
+    s.modes = [SessionChoice(id: "default", name: "Ask"), SessionChoice(id: "plan", name: "Plan")]
+    s.currentMode = "default"
+    s.contextSize = 100
+    s.contextUsed = 77
+    key(48, .shift)
+    key(48)
+    type("it")
+    checkDraft("/review it", "typing right after completion")
+    key(126, .command)
+    type("!")
+    checkDraft("remember!", "typing right after recall")
+    key(125, .command)
+    checkDraft("/review it", "recall kept the original draft")
+    _ = try? window.contentView?.writePNG(to: r.dir.appendingPathComponent("composer-controls-updated.png"))
+    key(36)
+    type("Next")
+    expect(editor.string == "Next" && model.drafts[chat.id] == "Next", "typing right after send")
+    key(36)
+    expect(s.items.filter { $0.kind == .user }.suffix(2).map(\.text) == ["/review it", "Next"],
+      "a second message typed and sent before redraw lost Return or changed the first message")
+    type("Another draft")
+    checkDraft("Another draft", "typing right after two sends")
+
+    editor.selectAll(nil)
+    type("A")
+    settle()
+    editor.setMarkedText("A", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 1))
+    model.restoreDraft(chat.id, [ReturnedPrompt(text: "returned")])
+    settle()
+    expect(editor.hasMarkedText(), "a restored draft cancelled composition")
+    editor.unmarkText()
+    checkDraft("returned\n\nA", "ending composition without another edit")
+
+    // Same displayed character, different UTF-16 offsets for the next selection.
+    editor.selectAll(nil)
+    type("café")
+    settle()
+    editor.selectAll(nil)
+    let decomposed = "cafe\u{301}"
+    type(decomposed)
+    settle()
+    expect(model.drafts[chat.id]?.utf8.elementsEqual(decomposed.utf8) == true
+      && editor.selectedRange().location == decomposed.utf16.count, "a Unicode edit was normalized or lost")
+    expect(!editor.isAutomaticTextCompletionEnabled && !editor.isAutomaticSpellingCorrectionEnabled
+      && editor.inlinePredictionType == .no,
+      "system text suggestions compete with composer keys")
+    if #available(macOS 15, *) {
+      expect(editor.mathExpressionCompletionType == .no, "math completion competes with composer keys")
+    }
+
+    let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 80, height: 24))
+    window.contentView?.addSubview(field)
+    window.makeFirstResponder(nil)
+    settle()
+    editor.coordinator?.parent.focused = true
+    editor.coordinator?.requestFocus(editor)
+    window.makeFirstResponder(field)
+    s.contextUsed = 100
+    settle()
+    expect(window.firstResponder === field, "a deferred composer request stole focus from a later click")
+    model.focusComposer(chat.id)
+    settle()
+    expect(window.firstResponder === editor, "a fresh request didn't refocus the composer")
+
+    // Resignation is reported on the next turn. Force the redraw that can land first when
+    // another session streams, then do the same with an explicit request for this chat.
+    func redraw() {
+      window.contentView?.needsLayout = true
+      window.contentView?.layoutSubtreeIfNeeded()
+    }
+    for round in 0..<3 {
+      window.makeFirstResponder(field)
+      s.commands = [SessionChoice(id: "r", name: "review-\(round)")]
+      redraw()
+      settle()
+      expect(window.firstResponder === field, "a redraw undid a newer click")
+      window.makeFirstResponder(editor)
+      settle()
+      window.makeFirstResponder(field)
+      model.focusPane(chat.id)
+      redraw()
+      settle()
+      expect(window.firstResponder === editor, "a queued resignation cancelled a newer pane request")
+    }
+    window.makeFirstResponder(nil)
+    settle()
+    model.focusPane(chat.id)
+    redraw()
+    window.makeFirstResponder(field)
+    settle()
+    expect(window.firstResponder === field, "an explicit focus request stole a later click")
+    window.makeFirstResponder(editor)
+    settle()
+    model.showPalette = true
+    key(36)
+    model.showPalette = false
+    expect(model.drafts[chat.id] == decomposed, "Return escaped the palette before it landed in the search field")
+    editor.coordinator?.parent.sync?.submit?()
+    expect(editor.string.isEmpty && s.items.last { $0.kind == .user }?.text == decomposed,
+      "the Send button used an older draft")
+
+    let newChat = NewChatView(project: project, previewOffers: [], previewIsRepository: false)
+    let (newWindow, host) = Snapshots.mount(newChat, model, size: CGSize(width: 700, height: 540))
+    defer { newWindow.discard() }
+    settle()
+    guard let first = host.firstDescendant(of: ComposerNSTextView.self) else { return expect(false, "no new chat editor") }
+    first.insertText("keep me", replacementRange: first.selectedRange())
+    expect(model.newChatDrafts[project.id] == "keep me", "a new chat still waits for a layout pass to save its edit")
+  }
+
+  /// The shortcut has selected the other chat, but the responder change is still queued.
+  private static func paneSwitchChecks(_ r: Snapshots.Renderer, expect: (Bool, String) -> Void) {
+    let root = Snapshots.tempDirectory("composer-panes")
+    let model = Snapshots.scratchModel(in: root)
+    let p = Project(name: "Panes", path: root.path)
+    let one = ThreadInfo(projectID: p.id, agent: "check", title: "Left", cwd: root.path)
+    let two = ThreadInfo(projectID: p.id, agent: "check", title: "Right", cwd: root.path)
+    model.stage([p], [one, two])
+    let left = model.session(for: one, cachedItems: []), right = model.session(for: two, cachedItems: [])
+    for s in [left, right] { s.updateSpec(AgentSpec(id: "check", name: "Check", command: ["/usr/bin/false"])) }
+    model.drafts[one.id] = "left draft"
+    guard model.placeThread(two.id, beside: one.id, edge: .trailing) else { return expect(false, "composer split") }
+    model.focusPane(one.id)
+    let views = HStack { ComposerView(session: left); ComposerView(session: right) }
+    let (window, _) = Snapshots.mount(views, model, size: CGSize(width: 1100, height: 260))
+    defer { window.discard(); left.terminateNow(); right.terminateNow() }
+    Snapshots.spin(0.3)
+    guard let a = model.composerPeers.editor(for: one.id, in: window),
+      let b = model.composerPeers.editor(for: two.id, in: window), window.makeFirstResponder(a)
+    else { return expect(false, "missing a split composer") }
+    model.focusPane(two.id)
+    expect(!a.canReceiveInput && b.canReceiveInput && model.composerFocus?.thread == two.id,
+      "pane navigation left the wrong editor enabled")
+    for code: UInt16 in [36, 53, 126] {
+      if let event = Snapshots.keyDown(code: code, in: window) { a.keyDown(with: event) }
+    }
+    if let event = Snapshots.keyDown("≈", code: 7, .option, in: window) { a.keyDown(with: event) }
+    expect(window.firstResponder === a && left.items.isEmpty && right.items.isEmpty,
+      "a command key escaped during pane navigation")
+    if let event = Snapshots.keyDown("X", code: 7, .shift, in: window) { a.keyDown(with: event) }
+    Snapshots.spin(0.2)
+    expect(window.firstResponder === b && model.selection == two.id && model.drafts[two.id] == "X"
+      && model.drafts[one.id] == "left draft" && a.string == "left draft" && b.string == "X",
+      "first character after switching panes went to the wrong chat (left \(a.string), right \(b.string))")
+    if let event = Snapshots.keyDown(code: 36, .shift, in: window) { b.keyDown(with: event) }
+    if let event = Snapshots.keyDown("≈", code: 7, .option, in: window) { b.keyDown(with: event) }
+    expect(b.string == "X\n≈" && right.items.isEmpty, "modified typing after switching panes: \(b.string)")
+
+    // Both drafts start a command. Only the focused one should present the command list.
+    left.commands = [SessionChoice(id: "r", name: "review")]
+    right.commands = left.commands
+    func command(_ view: ComposerNSTextView) {
+      view.selectAll(nil)
+      view.insertText("/rev", replacementRange: view.selectedRange())
+    }
+    command(b)
+    Snapshots.spin(0.15)
+    let pending = b.coordinator?.parent.sync?.suggestions
+    pending?.pending = (.enter, b.string, b.selectedRange().location, root.path)
+    model.activatePane(one.id)
+    window.makeFirstResponder(a)
+    expect(pending?.pending == nil, "a delayed completion outlived the original responder")
+    command(a)
+    if let event = Snapshots.keyDown(code: 48, in: window) { a.keyDown(with: event) }
+    expect(a.string == "/review " && b.string == "/rev", "Tab before focus propagated missed the active command")
+    command(a)
+    Snapshots.spin(0.2)
+    _ = try? window.contentView?.writePNG(to: r.dir.appendingPathComponent("composer-split-commands.png"))
+    expect(a.coordinator?.parent.focused == true && b.coordinator?.parent.focused == false,
+      "more than one composer remained focused")
+
+    // Clicking a non-editable pane can change selection without moving first responder.
+    model.activatePane(two.id)
+    Snapshots.spin(0.15)
+    expect(window.firstResponder === a && a.coordinator?.parent.focused == false,
+      "the inactive composer kept its command list")
+    model.activatePane(one.id)
+    Snapshots.spin(0.15)
+    expect(window.firstResponder === a && a.coordinator?.parent.focused == true,
+      "a reselected composer didn't resume suggestions")
+
+    a.setMarkedText("中", selectedRange: NSRange(location: 1, length: 0), replacementRange: a.selectedRange())
+    model.focusPane(two.id)
+    if let event = Snapshots.keyDown("x", code: 7, in: window) { a.keyDown(with: event) }
+    expect(window.firstResponder === a && a.hasMarkedText() && b.string == "/rev",
+      "an active input method leaked a key across panes")
+    a.unmarkText()
   }
 
   /// Hold the availability answer until the edit, Stop or navigation has happened.
@@ -346,10 +697,12 @@ enum ComposerKeyChecks {
     model.attach([attachment], to: thread.id)
     wait()
     let checking = start(a, wa)
+    expect(model.hostUpdateBusyCount == 1, "a host update could cancel the pending Return")
     expect(model.branchBlocker(project.path, users: [thread])?.contains(thread.title) == true,
       "the branch switch missed a pending attachment check")
     model.switchingCheckout = project.path
     finish(checking)
+    expect(model.hostUpdateBusyCount == 0, "a completed file check blocked the host update")
     model.submitComposerDraft("hello there", in: c)
     expect(sent().isEmpty && c.composerFileCheck == nil && model.drafts[thread.id] == "hello there"
       && model.draftAttachments[thread.id] == [attachment], "a checkout change sent or lost the draft or tray")
@@ -434,7 +787,7 @@ enum ComposerKeyChecks {
       "a deleted thread sent or regained a draft: sent \(sent()), session \(model.existingSession(thread.id) != nil), draft \(model.drafts[thread.id] ?? "none")")
 
     // Opt in with the matching walrus-mcp binary. The host, store and socket are private
-    // to this check. A child waiting for its fake adapter to initialize is busy on the host.
+    // to this check. Stop shuts down a hung startup, so hold open an actual turn instead.
     guard let helper = ProcessInfo.processInfo.environment["WALRUS_MCP_BIN"], !helper.isEmpty else { return }
     do {
       let dir = Snapshots.tempDirectory("stop")
@@ -445,7 +798,7 @@ enum ComposerKeyChecks {
         try? client.quit()
         client.sessionForDelivery = nil
       }
-      let spec = AgentSpec(id: "check", name: "Check", command: ["/bin/sleep", "60"])
+      let spec = try ApprovalKeyChecks.fixture(in: dir)
       var config = WalrusConfig()
       config.agents = [spec]
       config.subagentsEnabled = false
@@ -468,10 +821,13 @@ enum ComposerKeyChecks {
       expect(!parent.hasPendingPrompts && hosted.drafts[thread.id] == "keep in composer",
         "sent to the host during a checkout change")
       hosted.switchingCheckout = nil
-      child.send("working")
+      let working = "working 0"
+      child.send(working)
       expect(hosted.branchBlocker(childInfo.cwd, users: [childInfo])?.contains(childInfo.title) == true,
         "the switch missed a send awaiting the host's reply")
       client.settle()
+      guard Snapshots.wait(upTo: 10, step: 0.02, until: { child.status == .working && child.isConnected })
+      else { return expect(false, "hosted child never started its turn: \(child.status)") }
       let (w, view) = mount(child, in: hosted)
       defer { unmount(w) }
       guard let view, child.isBusy else { return expect(false, "hosted child did not start") }
@@ -488,7 +844,7 @@ enum ComposerKeyChecks {
       expect(child.stopCount == 1, "hosted parent Stop did not reach the child mirror")
       finish(pending)
       client.settle()
-      expect(child.items.filter { $0.kind == .user }.map(\.text) == ["working"], "hosted child sent after Stop")
+      expect(child.items.filter { $0.kind == .user }.map(\.text) == [working], "hosted child sent after Stop")
       expect(hosted.drafts[childInfo.id] == "follow-up" && hosted.draftAttachments[childInfo.id] == [attachment],
         "hosted parent Stop cleared the child's draft or tray")
 
@@ -511,13 +867,13 @@ enum ComposerKeyChecks {
       client.startDrain()
       client.settle()
       guard delivered.stopCount == 2, child.stopCount == 1 else {
-        return expect(false, "expected the host to have stopped the child before its mounted mirror saw Stop")
+        return expect(false, "expected the host to have stopped the child before its mounted mirror saw Stop (host \(delivered.stopCount), mounted \(child.stopCount))")
       }
       finish(late)
       Snapshots.wait(upTo: 5, step: 0.02) { !returned.isEmpty }
       expect(returned.count == 1 && returned.first?.id != nil && child.lastError == nil,
         "the host did not return the stale composer's submission once")
-      expect(delivered.queued.isEmpty && delivered.items.filter { $0.kind == .user }.map(\.text) == ["working"],
+      expect(delivered.queued.isEmpty && delivered.items.filter { $0.kind == .user }.map(\.text) == [working],
         "the host queued the follow-up after it processed Stop")
       expect(hosted.drafts[childInfo.id] == "follow-up" && hosted.draftAttachments[childInfo.id] == [attachment]
         && !hosted.draftStore.submissions.contains { $0.thread == childInfo.id },
@@ -532,6 +888,89 @@ enum ComposerKeyChecks {
       finish(child.composerFileCheck)
       Snapshots.wait(upTo: 5, step: 0.02) { !child.queued.isEmpty }
       expect(child.queued == ["follow-up"], "fresh Return after hosted Stop did not queue the follow-up")
+
+      // An island reply shares the host's outbox with the open chat, but not its draft.
+      hosted.insertIntoComposer("typing in chat", thread: childInfo.id, focus: false)
+      hosted.setComposerAttachments([attachment], for: childInfo.id)
+      let island = ActivityIslandController(model: hosted, screen: { nil })
+      defer { island.stop() }
+      island.compose(childInfo.id)
+      let reply = "island reply 0"
+      island.drafts[childInfo.id] = reply
+      island.send()
+      guard let saved = hosted.draftStore.submissions.first(where: { $0.thread == childInfo.id && $0.text == reply })
+      else { return expect(false, "hosted island reply bypassed the outbox") }
+      expect(island.drafts[childInfo.id] == nil && saved.attachments.isEmpty
+        && hosted.draftStore.latest?[childInfo.id] == "typing in chat"
+        && hosted.draftStore.loadAttachments(keeping: nil)[childInfo.id] == [attachment],
+        "island reply took or cleared the chat draft or tray")
+      client.settle()
+      expect(child.items.contains { $0.id == saved.id && $0.text == reply && $0.attachments == nil }
+        && !hosted.draftStore.submissions.contains { $0.id == saved.id }
+        && hosted.drafts[childInfo.id] == "typing in chat" && hosted.draftAttachments[childInfo.id] == [attachment],
+        "the host did not accept the island reply separately from the chat draft")
+
+      let first = hosted.startThread(in: project, agent: spec.id, cwd: dir.path, firstMessage: "first 0", select: false)
+      mirrors[first.id] = hosted.existingSession(first.id)
+      guard let initial = hosted.draftStore.submissions.first(where: { $0.thread == first.id })
+      else { return expect(false, "a text-only first message bypassed the outbox") }
+      client.settle()
+      expect(mirrors[first.id]?.items.contains { $0.id == initial.id && $0.text == "first 0" } == true
+        && hosted.drafts[first.id] == nil && hosted.draftStore.submissions.isEmpty,
+        "the host did not accept a text-only first message")
+
+      // Fill the isolated in-memory outbox. Even a recalled prompt that has been edited
+      // must stay in the field, with the original draft still set aside, until a retry.
+      let full = (0..<DraftStore.maxOutbox).map { "pending-\($0)" }
+      for id in full {
+        let entry = DraftStore.Submission(id: id, thread: first.id, text: id, attachments: [])
+        guard hosted.draftStore.addSubmission(entry, preserving: hosted.drafts)
+        else { return expect(false, "could not fill the isolated outbox") }
+      }
+      wait()
+      if let event = Snapshots.keyDown(code: 126, .command, in: w) { view.keyDown(with: event) }
+      let edited = "edited recall 0"
+      view.selectAll(nil)
+      view.insertText(edited, replacementRange: view.selectedRange())
+      wait()
+      let history = hosted.promptRecall.histories[childInfo.id]
+      let queued = child.queued
+      returnNow(view, w)
+      until("outbox refusal did not check the tray") { !probes.isEmpty }
+      finish(child.composerFileCheck)
+      expect(child.submissionNotice == AppModel.submissionSaveFailure && view.string == edited
+        && hosted.drafts[childInfo.id] == edited && hosted.draftAttachments[childInfo.id] == [attachment]
+        && history?.aside == "typing in chat" && hosted.promptRecall.histories[childInfo.id] == history,
+        "a full outbox cleared the editor, tray or recall state")
+
+      island.compose(childInfo.id)
+      let retry = "island retry 0"
+      island.drafts[childInfo.id] = retry
+      island.send()
+      let refused = hosted.startThread(in: project, agent: spec.id, cwd: dir.path, firstMessage: "blocked 0", select: false)
+      mirrors[refused.id] = hosted.existingSession(refused.id)
+      client.settle()
+      expect(island.replyTo == childInfo.id && island.drafts[childInfo.id] == retry
+        && island.unsavedReplies.contains(childInfo.id) && child.queued == queued
+        && !child.items.contains { $0.text == retry || $0.text == edited },
+        "a full outbox sent a message anyway or lost the island reply")
+      expect(hosted.drafts[refused.id] == "blocked 0" && mirrors[refused.id]?.items.isEmpty == true
+        && mirrors[refused.id]?.submissionNotice == AppModel.submissionSaveFailure,
+        "a full outbox sent or lost the first message")
+
+      hosted.draftStore.confirmSubmissions(full)
+      returnNow(view, w)
+      until("a retry did not check the tray") { !probes.isEmpty }
+      finish(child.composerFileCheck)
+      client.settle()
+      expect(child.submissionNotice == nil && child.queued == queued + [edited]
+        && hosted.drafts[childInfo.id] == "typing in chat" && hosted.draftAttachments[childInfo.id] == nil,
+        "a successful retry did not restore the draft set aside")
+      island.send()
+      client.settle()
+      expect(island.replyTo == nil && island.drafts[childInfo.id] == nil && island.unsavedReplies.isEmpty
+        && child.items.filter { $0.text == retry }.count == 1,
+        "the island did not send its retained reply exactly once on retry")
     } catch {
       expect(false, "hosted composer check: \(error)")
     }

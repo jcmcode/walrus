@@ -1,5 +1,21 @@
 import Foundation
 
+package enum ComposerText {
+  /// AppKit's selections count UTF-16 units. Two canonically equal strings can have different
+  /// offsets, and changing only the spelling of a pasted file name is still a draft edit.
+  package static func matches(_ lhs: String?, _ rhs: String?) -> Bool {
+    guard var lhs, var rhs else { return lhs == nil && rhs == nil }
+    // This runs several times per keystroke. A byte-at-a-time comparison stalls on pasted logs.
+    return lhs.withUTF8 { left in
+      rhs.withUTF8 { right in
+        guard left.count == right.count else { return false }
+        guard let a = left.baseAddress, let b = right.baseAddress else { return left.isEmpty }
+        return a == b || memcmp(a, b, left.count) == 0
+      }
+    }
+  }
+}
+
 /// Adds text to a draft from outside the composer (a file mention, a diff comment, terminal
 /// output). The separator is decided only here: callers' own leading line breaks make no
 /// difference.

@@ -81,12 +81,47 @@ func slowSessionHostTests(_ t: T) throws {
     t.expect(!FakeAgentRig.alive(removedAgent))
 
     // A host that is slow but alive keeps its window.
-    SessionHostClient.controlTimeout = 0.3
-    kill(host, SIGSTOP)
+    t.expect(try !client.retireIfIdle(mirrorsIdle: false), "a busy mirror defers even a current host's retirement")
+    var ready: Bool?, silent: Bool?
+    var ticked = false
+    // A late delivery can make the idle check return immediately. Pause the
+    // host and start probing in the same main-actor turn that found it idle,
+    // before another drain can get in between.
+    Task { @MainActor in
+      for _ in 0..<10 {
+        if await client.readyForIdleCheck() {
+          ready = true
+          SessionHostClient.controlTimeout = 0.3
+          kill(host, SIGSTOP)
+          // Work already queued must get a turn before the probe returns.
+          DispatchQueue.main.async { ticked = silent == nil }
+          silent = await client.readyForIdleCheck()
+          return
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+      }
+      ready = false
+    }
+    t.expect(rig.wait { ready != nil } && ready == true, "a responsive idle host can be checked")
+    guard ready == true else { return }
+    t.expect(rig.wait { silent != nil } && silent == false, "a silent host is left alone even with no controls queued")
+    t.expect(ticked, "the main thread kept processing events while the host was stopped")
     chat.updateThread { $0.title = "Renamed" }
+    let start = ProcessInfo.processInfo.systemUptime
+    t.eq(try client.retireIfIdle(mirrorsIdle: true), false)
+    t.expect(ProcessInfo.processInfo.systemUptime - start < 0.2, "the idle timer mustn't wait on a stalled control")
+    var paused: Bool?
+    Task { @MainActor in paused = await client.readyForIdleCheck(waitForControls: .milliseconds(100)) }
+    t.expect(rig.wait(1.5) { paused != nil } && paused == false, "manual restart gives up on a stalled control")
     _ = rig.wait(1.5) { false }
     t.eq(losses, [])
-    kill(host, SIGCONT)
+    var resumed: Bool?
+    Task { @MainActor in
+      DispatchQueue.main.async { kill(host, SIGCONT) }
+      resumed = await client.readyForIdleCheck(waitForControls: .seconds(1))
+    }
+    t.expect(rig.wait(3) { resumed != nil } && resumed == true,
+      "a manual restart lets the main queue finish a control before checking for work")
     client.settle()
     _ = rig.wait(0.3) { false }
     t.eq(losses, [])

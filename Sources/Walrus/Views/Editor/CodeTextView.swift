@@ -35,13 +35,21 @@ final class CodeTextView: ScratchTextView {
 
   private var ns: NSString { string as NSString }
 
+  /// While the input method has marked text, its candidate list owns the editing keys.
+  override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+    host?.completion.dismiss()
+    host?.hover.close()
+    super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+  }
+
   override func insertNewline(_ sender: Any?) {
-    if host?.completion.accept() == true { return }
     guard !hasMarkedText() else { return super.insertNewline(sender) }
+    if host?.completion.accept() == true { return }
     apply(CodeEditing.newline(in: ns, selection: selectedRange(), unit: unit, ending: ending, language: language))
   }
 
   override func insertTab(_ sender: Any?) {
+    guard !hasMarkedText() else { return super.insertTab(sender) }
     if host?.completion.accept() == true { return }
     let range = selectedRange()
     if host?.doc?.isCSV == true {
@@ -56,17 +64,19 @@ final class CodeTextView: ScratchTextView {
   }
 
   override func insertBacktab(_ sender: Any?) {
+    guard !hasMarkedText() else { return super.insertBacktab(sender) }
     apply(CodeEditing.outdent(in: ns, selection: selectedRange(), unit: unit, tabWidth: tabWidth))
   }
 
   override func insertText(_ string: Any, replacementRange: NSRange) {
-    if !hasMarkedText(), let typed = string as? String,
+    let marked = hasMarkedText()
+    if !marked, let typed = string as? String,
       let edit = CodeEditing.closingBracket(typed, in: ns, selection: selectedRange(), unit: unit)
     {
       return apply(edit)
     }
     super.insertText(string, replacementRange: replacementRange)
-    if let typed = string as? String, !hasMarkedText() { host?.completion.typed(typed) }
+    if !marked, let typed = string as? String, !hasMarkedText() { host?.completion.typed(typed) }
   }
 
   override func deleteBackward(_ sender: Any?) {
@@ -99,9 +109,18 @@ final class CodeTextView: ScratchTextView {
     return super.resignFirstResponder()
   }
 
+  override func viewWillMove(toWindow newWindow: NSWindow?) {
+    if window != nil, window !== newWindow {
+      host?.completion.dismiss()
+      host?.hover.close()
+    }
+    super.viewWillMove(toWindow: newWindow)
+  }
+
   /// ⌘/ and ⌘[ ⌘] come here before the menu bar; ⌥↑ and ⌥↓ arrive as key presses.
   override func performKeyEquivalent(with event: NSEvent) -> Bool {
-    guard window?.firstResponder === self, event.type == .keyDown else { return super.performKeyEquivalent(with: event) }
+    guard window?.firstResponder === self, event.type == .keyDown, !hasMarkedText()
+    else { return super.performKeyEquivalent(with: event) }
     let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
     if flags == [.command, .control], event.charactersIgnoringModifiers == "j" {
       host?.goToDefinition()
@@ -125,8 +144,9 @@ final class CodeTextView: ScratchTextView {
 
   override func keyDown(with event: NSEvent) {
     host?.hover.close()
+    guard !hasMarkedText() else { return super.keyDown(with: event) }
     let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-    if flags.isEmpty, !hasMarkedText(), host?.completion.shown == true {
+    if flags.isEmpty, host?.completion.shown == true {
       if event.keyCode == 126 { return host!.completion.move(-1) }
       if event.keyCode == 125 { return host!.completion.move(1) }
     }
@@ -135,7 +155,7 @@ final class CodeTextView: ScratchTextView {
     if flags == .control, event.charactersIgnoringModifiers == "g" { return host?.onGoToLine?() ?? () }
     if flags == [.shift, .option], event.charactersIgnoringModifiers?.lowercased() == "f" { return host?.format() ?? () }
     if flags == .control, event.charactersIgnoringModifiers == "-" { return host?.goBack() ?? () }
-    if flags == .option, !hasMarkedText(), event.keyCode == 126 || event.keyCode == 125 {
+    if flags == .option, event.keyCode == 126 || event.keyCode == 125 {
       return apply(CodeEditing.moveLines(in: ns, selection: selectedRange(), up: event.keyCode == 126))
     }
     super.keyDown(with: event)
@@ -158,15 +178,18 @@ final class CodeTextView: ScratchTextView {
     // The card over the text has its own cursors.
     if host?.ask.covers(event) == true { return host?.hover.moved(to: nil) ?? () }
     super.mouseMoved(with: event)
-    host?.hover.moved(to: hovered(by: event))
+    host?.hover.moved(to: hovered(at: event.locationInWindow))
   }
 
-  /// Nil under the completion list or the Ask button, which lie over the text.
-  func hovered(by event: NSEvent) -> Int? {
-    guard let content = window?.contentView else { return nil }
+  /// The pointer can rest over code while typing in a chat. A delayed popover belongs to the
+  /// name still under it, and only when another text field isn't being edited.
+  func hovered(at location: NSPoint) -> Int? {
+    guard let window, let content = window.contentView, window.attachedSheet == nil,
+      !hasMarkedText(), !isHiddenOrHasHiddenAncestor, host?.completion.shown != true else { return nil }
+    if let text = window.firstResponder as? NSTextView, text !== self, text.isEditable { return nil }
     // A hit test takes a point in the superview's coordinates.
-    let point = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
-    return content.hitTest(point) === self ? character(at: event) : nil
+    let point = content.superview?.convert(location, from: nil) ?? location
+    return content.hitTest(point) === self ? character(at: location) : nil
   }
 
   override func mouseExited(with event: NSEvent) {
@@ -175,9 +198,10 @@ final class CodeTextView: ScratchTextView {
   }
 
   /// Nil past the end of a line or the text.
-  private func character(at event: NSEvent) -> Int? {
+  private func character(at location: NSPoint) -> Int? {
     guard let layoutManager, let textContainer, !string.isEmpty else { return nil }
-    let point = convert(event.locationInWindow, from: nil)
+    let point = convert(location, from: nil)
+    guard visibleBounds.contains(point) else { return nil }
     let inside = NSPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
     let glyph = layoutManager.glyphIndex(for: inside, in: textContainer)
     guard layoutManager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: textContainer).contains(inside)
@@ -189,7 +213,9 @@ final class CodeTextView: ScratchTextView {
     host?.completion.dismiss()
     host?.hover.close()
     host?.ask.codeClicked()
-    if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command, let at = character(at: event) {
+    if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+      let at = character(at: event.locationInWindow)
+    {
       window?.makeFirstResponder(self)
       setSelectedRange(NSRange(location: at, length: 0))
       return host?.goToDefinition() ?? ()

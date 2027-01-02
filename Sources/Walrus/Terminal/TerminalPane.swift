@@ -1,3 +1,4 @@
+import AppKit
 import GhosttyTerminal
 import Observation
 import SwiftUI
@@ -35,8 +36,20 @@ final class TerminalCache {
   private(set) var terminalMCP: [String: Tmux.TerminalMCP] = [:]
   private(set) var commandLabels: [String: String] = [:]
   @ObservationIgnored private var pending: [String: Task<Void, Never>] = [:]
-  /// The terminal the user asked to type in while its surface is still being built.
-  @ObservationIgnored private var focusWhenReady: String?
+  /// Shell startup can outlast a tab switch or the appearance of a sheet.
+  private struct PendingFocus {
+    let token = UUID()
+    let name: String
+    weak var model: AppModel?
+    weak var previous: NSResponder?
+
+    /// A keyboard shortcut can open a field without a click for the panel to observe.
+    @MainActor func stillWanted(in window: NSWindow?) -> Bool {
+      guard let window, let now = window.firstResponder else { return true }
+      return now === window || now === previous || (now as? WalrusTerminalView)?.sessionName == name
+    }
+  }
+  @ObservationIgnored private var focusWhenReady: PendingFocus?
   /// Created this launch and never typed into. Their shell may still be starting.
   @ObservationIgnored private(set) var untouched: Set<String> = []
   /// Sessions whose last key was Return, or that had none. Only a hint: Return can also take a
@@ -54,18 +67,61 @@ final class TerminalCache {
   static var startsShells: Bool { Snapshots.requested == nil || TerminalModeSnapshots.liveTerminals }
 
   /// Gives terminal `name` the keyboard, now or once its shell is up.
-  func focus(_ name: String) {
-    if let state = states[name] {
-      focusWhenReady = nil
-      state.requestFocus()
+  func focus(_ name: String, in model: AppModel) {
+    focusWhenReady = nil
+    guard model.canFocusPanelTab(name),
+      (model.mainWindow?.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return }
+    model.releaseComposerFocus()
+    if let state = states[name], let view = WalrusTerminalView.mountedView(for: state, in: model.mainWindow),
+      !view.isHiddenOrHasHiddenAncestor {
+      view.focusForCommand()
     } else {
-      focusWhenReady = name
+      // A queued Return must never run a half-typed command or send a draft
+      // while the new shell starts. Leave an active input method alone.
+      if let window = model.mainWindow, let old = window.firstResponder,
+        old is NSTextView || old is WalrusTerminalView {
+        guard window.makeFirstResponder(nil) else { return }
+      }
+      focusWhenReady = PendingFocus(name: name, model: model, previous: model.mainWindow?.firstResponder)
     }
   }
 
-  /// Redirects a pending focus request to the tab that survived; a click elsewhere cleared it.
+  /// A surface can mount long after its state was created. Keep the request
+  /// cancellable until the view is on screen and its tab is still selected.
+  func shown(_ name: String) {
+    guard let request = focusWhenReady, request.name == name else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.focusWhenReady?.token == request.token else { return }
+      guard let model = request.model, model.canFocusPanelTab(name),
+        request.stillWanted(in: model.mainWindow) else { return self.forgetFocus() }
+      // SwiftUI can announce appearance before AppKit has attached the view.
+      // Its viewDidMoveToWindow will retry the same, still cancellable request.
+      guard let state = self.states[name], let window = model.mainWindow,
+        let view = WalrusTerminalView.mountedView(for: state, in: window), !view.isHiddenOrHasHiddenAncestor else { return }
+      self.focusWhenReady = nil
+      view.focusForCommand()
+    }
+  }
+
+  /// Redirect only the original request. Starting a new one here would resign
+  /// a field the user opened with a shortcut during the tmux lookup.
   func restored(_ owner: TerminalOwner, active: String) {
-    if focusWhenReady == owner.sessionName { focus(active) }
+    guard let request = focusWhenReady, request.name == owner.sessionName else { return }
+    guard let model = request.model, request.stillWanted(in: model.mainWindow),
+      model.canFocusPanelTab(active) else { return forgetFocus() }
+    focusWhenReady = PendingFocus(name: active, model: model, previous: request.previous)
+    shown(active)
+  }
+
+  /// Changing chats can resign the previous shell just as the next is requested.
+  /// Leave the keyboard free for that tab instead of restoring the composer.
+  func awaitingPanelFocus(in model: AppModel) -> Bool {
+    guard let request = focusWhenReady, request.model === model else { return false }
+    guard request.stillWanted(in: model.mainWindow) else {
+      forgetFocus()
+      return false
+    }
+    return model.canFocusPanelTab(request.name)
   }
 
   /// The user went elsewhere before the terminal they asked for was up.
@@ -73,7 +129,7 @@ final class TerminalCache {
 
   /// For `owner`'s terminals only: the one asked for may be of the place gone to.
   func forgetFocus(of owner: TerminalOwner) {
-    guard let name = focusWhenReady, name == owner.sessionName || name.hasPrefix(owner.sessionName + "-") else { return }
+    guard let name = focusWhenReady?.name, name == owner.sessionName || name.hasPrefix(owner.sessionName + "-") else { return }
     focusWhenReady = nil
   }
 
@@ -184,11 +240,16 @@ final class TerminalCache {
           self.states[name] = nil
           self.forgetPrompt(of: name)
           self.ended.insert(name)
+          if let request = self.focusWhenReady, request.name == name {
+            self.forgetFocus()
+            if let model = request.model, let window = model.mainWindow, request.stillWanted(in: window) {
+              model.returnKeyboardFromTerminal(to: window)
+            }
+          }
         }
       }
       self.states[name] = s
       self.reattaches.attached(name)
-      if self.focusWhenReady == name { self.focus(name) }
       // The config may have changed while this state was being built.
       if let latest = self.currentConfig, latest != config {
         s.controller.updateConfigSource(.generated(latest))
@@ -212,6 +273,7 @@ final class TerminalCache {
 
   /// The surface is torn down when no view shows it.
   func remove(_ name: String) {
+    if focusWhenReady?.name == name { focusWhenReady = nil }
     pending.removeValue(forKey: name)?.cancel()
     states[name] = nil
     terminalMCP[name] = nil
@@ -242,8 +304,38 @@ final class TerminalCache {
     }
     return TerminalSurfaceOptions(
       backend: .exec, workingDirectory: cwd,
-      envVars: Shell.environment.filter { ["PATH", "LANG", "HOME", "USER", "SHELL"].contains($0.key) },
+      // Attach to the same socket directory as Tmux.hasSession, including isolated checks.
+      envVars: Shell.environment.filter { ["PATH", "LANG", "HOME", "USER", "SHELL", "TMUX_TMPDIR"].contains($0.key) },
       command: "/bin/zsh -lc " + Shell.quote(cmd))
+  }
+}
+
+private extension TerminalView {
+  /// A shortcut can be immediately followed by a keystroke. The selected tab
+  /// already owns that key even before SwiftUI updates its drawing visibility.
+  func focusForCommand() {
+    guard let window, !isHiddenOrHasHiddenAncestor,
+      window.attachedSheet == nil, (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
+      window.firstResponder !== self else { return }
+    window.makeFirstResponder(self)
+  }
+}
+
+extension AppModel {
+  func focusPaneTerminal(_ name: String, in pane: UUID) {
+    guard selection == pane, paneAcceptsInput(pane), let window = mainWindow, window.attachedSheet == nil,
+      let state = TerminalCache.shared.states[name] else { return }
+    WalrusTerminalView.mountedView(for: state, in: window)?.focusForCommand()
+  }
+
+  /// A surface may finish starting well after its pane was opened. By then the user
+  /// may be typing in a neighboring chat, a search field or the terminal panel.
+  func shouldFocusTerminalOnShow(in pane: UUID) -> Bool {
+    guard selection == pane, paneAcceptsInput(pane), quietPane != pane, !markdownPanelFocused,
+      !panelHasKeyboard, !TranscriptCommands.shared.claimsKeyboard(pane)
+    else { return false }
+    guard let window = mainWindow else { return true }
+    return window.attachedSheet == nil && (window.firstResponder as? NSTextView)?.isFieldEditor != true
   }
 }
 
@@ -254,8 +346,8 @@ struct TerminalPane: View {
   var makeCommand: (@MainActor () async -> TerminalLaunch)? = nil
   /// False while mounted but hidden: stops rendering and never keeps receiving keystrokes.
   var visible = true
-  /// Take focus when the terminal appears or becomes visible again.
-  var focusOnShow = false
+  /// Checked when the terminal appears or becomes visible again, after asynchronous setup.
+  var focusOnShow: () -> Bool = { false }
 
   @Environment(\.terminalPaneVisible) private var paneVisible
   private var cache: TerminalCache { .shared }
@@ -267,15 +359,18 @@ struct TerminalPane: View {
         TerminalSurfaceView(context: state)
           .onAppear {
             if state.isSurfaceVisible != showing { state.isSurfaceVisible = showing }
-            if showing && focusOnShow { state.requestFocus() }
+            if showing {
+              cache.shown(sessionName)
+              focusAfterMount(state)
+            }
           }
           .onChange(of: showing) { _, showing in
             if state.isSurfaceVisible != showing { state.isSurfaceVisible = showing }
-            if !showing { Self.resignFocus(state) }
+            if showing { cache.shown(sessionName) } else { Self.resignFocus(state) }
           }
           .onChange(of: visible) { _, visible in
             // Unzooming reveals sibling panes without moving focus into them.
-            if visible && paneVisible && focusOnShow { state.requestFocus() }
+            if visible && paneVisible { focusAfterMount(state) }
           }
           .id(ObjectIdentifier(state))
       } else if cache.ended.contains(sessionName) {
@@ -288,16 +383,34 @@ struct TerminalPane: View {
         Color.clear
       }
     }
-    .task(id: sessionName) { prepare() }
+    .task(id: sessionName) {
+      // Group can run the task again when its child changes to the Restart
+      // button. Only an explicit restart should replace an exited shell.
+      if !cache.ended.contains(sessionName) { prepare() }
+    }
   }
 
   private func prepare() {
     cache.prepare(name: sessionName, cwd: cwd, makeCommand: makeCommand)
   }
 
+  /// Ghostty keeps an unanswered request across remounts. Limit this one to the
+  /// current appearance and let a later click or a change of selection win.
+  private func focusAfterMount(_ state: TerminalViewState) {
+    let previous = WalrusTerminalView.mountedView(for: state)?.window?.firstResponder
+    Task { @MainActor [weak previous] in
+      guard let view = WalrusTerminalView.mountedView(for: state), let window = view.window,
+        await window.readyForFocusAfterSheet(), view.window === window,
+        cache.states[sessionName] === state, state.isSurfaceVisible, focusOnShow(),
+        WalrusTerminalView.mountedView(for: state) === view else { return }
+      if let previous, let now = window.firstResponder, now !== previous, now !== window { return }
+      view.focusForCommand()
+    }
+  }
+
   /// Drops first responder only if this terminal holds it.
   static func resignFocus(_ state: TerminalViewState) {
-    guard let view = state.attachedPlatformView, let window = view.window,
+    guard let view = WalrusTerminalView.mountedView(for: state), let window = view.window,
       window.firstResponder === view
     else { return }
     window.makeFirstResponder(nil)

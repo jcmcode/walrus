@@ -100,6 +100,18 @@ func sessionHostRecoveryTests(_ t: T) throws {
     t.eq(find(first, timeout: 10), .gone)
     first.letGo()
 
+    // A host may exit after the recovery record was read but before attach.
+    // start() drains the failed request itself. Only its caller retries startup.
+    let stale = try made(reattaching: first)
+    do {
+      try stale.start()
+      t.fail("attached to a host that had exited")
+    } catch {
+      t.expect(stale.isLost)
+      t.expect(losses == 1, "a failed attach must not trigger a second reconnect")
+    }
+    stale.discard()
+
     // A new host whose client is given up goes with it, or the next try would leave two.
     let unused = try made()
     t.expect(startError(unused) == nil)
@@ -156,6 +168,13 @@ func sessionHostRecoveryTests(_ t: T) throws {
     t.expect(startError(unwanted, activate: false) == nil)
     t.eq(mirror.status, .error)
     t.eq(mirror.lastError, "Stopped")
+    let beforeActivation = losses
+    unwanted.simulateLostConnection()
+    unwanted.settle()
+    t.expect(unwanted.isLost)
+    t.expect(losses == beforeActivation, "a pending reconnect can't report a live disconnect")
+    unwanted.activate()
+    t.eq(mirror.status, .error)
     unwanted.discard()
     t.eq(find(second, timeout: 10), .answering)
     let third = try made(reattaching: second)

@@ -476,6 +476,16 @@ func bannerPayloadTests(_ t: T) throws {
   generations.invalidate("g")
   t.expect(!generations.isCurrent(started, for: "g"))
   t.expect(generations.isCurrent(generations.current("g"), for: "g"))  // later banners post again
+  let group = generations.current("g")
+  let parent = generations.invalidate("thread.g")
+  let previousPost = generations.invalidate("thread.g.child")
+  let latest = generations.invalidate("thread.g.child")
+  t.expect(!generations.isCurrent(previousPost, for: "thread.g.child"), "a replacement cancels a pending post")
+  t.expect(generations.isCurrent(latest, for: "thread.g.child"))
+  t.expect(generations.isCurrent(parent, for: "thread.g") && generations.isCurrent(group, for: "g"),
+    "a child doesn't cancel its parent's banner")
+  generations.invalidate("g")
+  t.expect(!generations.isCurrent(group, for: "g"))
 
   // A banner's postings from this run or an earlier one (numbered, or the bare identifier
   // older builds used), and never a subagent's banner filed under the same thread.

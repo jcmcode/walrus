@@ -272,7 +272,7 @@ private struct SidePeek<Content: View>: View {
       content
         .frame(width: width)
         .background(Theme.sidebar)
-        .background { PeekKeyboard(tool: model.columnTool) { model.peek = nil } }
+        .background { PeekKeyboard(model: model, tool: model.columnTool) { model.peek = nil } }
         .overlay(alignment: .trailing) { Rectangle().fill(Theme.borderStrong).frame(width: 1) }
         .compositingGroup()
         .shadow(color: .black.opacity(0.35), radius: 14, x: 4)
@@ -284,24 +284,29 @@ private struct SidePeek<Content: View>: View {
 
 /// Captures first responder while the peek overlay is open (so keys don't leak behind it) and restores it on close.
 private struct PeekKeyboard: NSViewRepresentable {
+  let model: AppModel
   let tool: SideTool
   let close: () -> Void
 
   func makeNSView(context: Context) -> HolderView { HolderView() }
   func updateNSView(_ view: HolderView, context: Context) {
+    view.model = model
     view.close = close
     guard view.tool != tool else { return }
     view.tool = tool
     // Reclaim first responder after switching tools so Esc still closes the peek.
     DispatchQueue.main.async { [weak view] in
-      if let view, let window = view.window, window.firstResponder === window { window.makeFirstResponder(view) }
+      if let view, view.model?.peek == .column, let window = view.window,
+        window.attachedSheet == nil, window.firstResponder === window { window.makeFirstResponder(view) }
     }
   }
 
   final class HolderView: NSView {
+    weak var model: AppModel?
     var close: (() -> Void)?
     var tool: SideTool?
     private weak var previous: NSResponder?
+    private var previousRequest: AppModel.ComposerFocusRequest?
 
     override var acceptsFirstResponder: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -312,7 +317,8 @@ private struct PeekKeyboard: NSViewRepresentable {
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
-      guard let window else { return }
+      guard let window, window.attachedSheet == nil, model?.peek == .column else { return }
+      previousRequest = model?.composerFocus
       let first = window.firstResponder
       // A field types through the window's shared editor; the field is what to go back to.
       if let editor = first as? NSTextView, editor.isFieldEditor {
@@ -330,8 +336,13 @@ private struct PeekKeyboard: NSViewRepresentable {
       guard window.firstResponder === window || window.firstResponder === self
         || FocusedRect.of(window).map({ FocusedRect.contains(self, $0) }) == true
       else { return }
-      let back = previous as? NSView
-      window.makeFirstResponder(back?.window === window ? back : nil)
+      // A pane shortcut can arrive before SwiftUI removes the column. Restoring the
+      // editor here would look like a newer click and cancel the requested chat.
+      guard window.attachedSheet == nil, previousRequest == model?.composerFocus,
+        let back = previous as? NSView, back.window === window, !back.isHiddenOrHasHiddenAncestor,
+        (back as? ComposerNSTextView)?.canReceiveInput != false
+      else { window.makeFirstResponder(nil); return }
+      window.makeFirstResponder(back)
     }
   }
 }

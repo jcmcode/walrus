@@ -63,9 +63,9 @@ public struct TerminalCommands: Codable, Hashable, Sendable {
 /// Bound reads and execute nothing during discovery. Quote untrusted names as single words and
 /// reject options, controls and invisible characters.
 public enum ProjectCommands {
-  static let maximumBytes = 512 * 1024
+  package static let maximumBytes = 512 * 1024
   static let maximumName = 80
-  static let maximumCommands = 60
+  package static let maximumCommands = 60
 
   /// Reject line breaks that could execute a prefix and escapes or direction marks that disguise
   /// commands.
@@ -182,7 +182,7 @@ public enum ProjectCommands {
   }
 
   /// JSON with `//` and `/* */` comments blanked, strings untouched.
-  static func withoutComments(_ text: String) -> String {
+  package static func withoutComments(_ text: String) -> String {
     var out = String.UnicodeScalarView()
     var rest = text.unicodeScalars[...]
     var quoted = false

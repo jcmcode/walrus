@@ -515,6 +515,103 @@ enum LayoutSoakSnapshots {
       let end = i % 40 == 39 ? ".\n\n" : i % 60 == 20 ? " `code` and **bold**" : ""
       session.items[session.rows.count - 1].text += " another few words" + end
     }
+
+    // Keep typing while background sessions deliver row edits and update their sidebar
+    // records together. Exercise the real responder, the saved draft and the selection.
+    let others = model.threads.dropFirst().map { model.session(for: $0, cachedItems: []) }
+    let history = Project(name: "History", path: root.path)
+    model.projects.append(history)
+    model.threads += (0..<480).map {
+      ThreadInfo(projectID: history.id, agent: "claude", title: "Older \($0)", cwd: root.path)
+    }
+    for other in others { other.status = .working }
+    let island = ActivityIslandController(model: model, screen: { nil })
+    island.refresh()
+    defer { island.stop() }
+    let source = ThreadSession(thread: session.thread, spec: session.spec)
+    var expected = editor.string
+    spin(0.5)
+    // Interleave the comparison, then measure typing with the real batched path alone.
+    var separate: [Double] = [], together: [Double] = []
+    @MainActor func update(_ i: Int) {
+      for other in others.prefix(8) { other.updateThread { $0.title = "Report \(i) \($0.id)" } }
+    }
+    for i in 0..<30 {
+      let start = threadCPUTime()
+      if i.isMultiple(of: 2) {
+        model.withSessionChanges { update(i) }
+        together.append((threadCPUTime() - start) * 1000)
+      } else {
+        update(i)
+        separate.append((threadCPUTime() - start) * 1000)
+      }
+      spin(0.032)
+    }
+    spin(0.5)
+    measure("typing with 32 sessions running", count: 120, every: 0.032) { i in
+      source.items = [ChatItem(id: "reply", kind: .assistant, text: String(repeating: "word ", count: i + 1))]
+      for other in others { other.applyHostedRows(from: source, changedRows: [0]) }
+      if i.isMultiple(of: 4) { model.withSessionChanges { update(i) } }
+      if i.isMultiple(of: 10), let waiting = others.last {
+        waiting.status = i.isMultiple(of: 20) ? .needsInput : .working
+        waiting.permission = waiting.status == .needsInput ? PermissionPrompt(id: "ask-\(i)", tool: nil, options: []) : nil
+      }
+      guard window.firstResponder === editor, model.selection == session.thread.id else {
+        Snapshots.die("typing-soak: a background session took focus")
+      }
+      let text = String(words[i % words.count])
+      editor.insertText(text, replacementRange: editor.selectedRange())
+      expected += text
+    }
+    guard window.firstResponder === editor, editor.string == expected, model.drafts[session.thread.id] == expected,
+      editor.selectedRange() == NSRange(location: expected.utf16.count, length: 0),
+      others.allSatisfy({ model.drafts[$0.thread.id] == nil && model.threadInfo(for: $0.thread.id) == $0.thread })
+    else { Snapshots.die("typing-soak: concurrent updates disturbed typing or the thread index") }
+    print(String(format: "typing-soak: 8 thread changes median individually %.2f ms, together %.2f ms",
+      separate.sorted()[separate.count / 2], together.sorted()[together.count / 2]))
+    print("typing-soak: concurrent drafts and focus ok")
+
+    // A shortcut and the following letter may already be in the same event
+    // queue. Exercise AppKit routing across two live composers without a
+    // layout pass to settle each switch, while the other sessions keep going.
+    let left = session.thread.id, right = others[0].thread.id
+    guard model.placeThread(right, beside: left, edge: .trailing) else {
+      Snapshots.die("typing-soak: could not split the chats")
+    }
+    model.focusPane(left)
+    guard Snapshots.wait(upTo: 5, step: 0.03, until: {
+      model.composerPeers.editor(for: right, in: window) != nil
+        && model.composerPeers.editor(for: left, in: window) === window.firstResponder
+    }), let first = model.composerPeers.editor(for: left, in: window),
+      let second = model.composerPeers.editor(for: right, in: window) else {
+      Snapshots.die("typing-soak: missing a mounted composer")
+    }
+    first.setSelectedRange(NSRange(location: expected.utf16.count, length: 0))
+    var drafts = [left: expected, right: ""]
+    for i in 0..<96 {
+      let next = i.isMultiple(of: 2) ? right : left
+      let target = next == left ? first : second
+      model.focusPane(next)
+      model.withSessionChanges { update(200 + i) }
+      let key = next == left ? "x" : "z"
+      guard let event = Snapshots.keyDown(key, code: next == left ? 7 : 6, in: window) else {
+        Snapshots.die("typing-soak: could not make a key event")
+      }
+      window.sendEvent(event)
+      drafts[next, default: ""] += key
+      if i.isMultiple(of: 3) { spin(0.035) }
+      guard window.firstResponder === target, model.selection == next,
+        first.string == drafts[left], second.string == drafts[right],
+        model.drafts[next] == drafts[next], target.selectedRange().location == target.string.utf16.count else {
+        Snapshots.die("typing-soak: key or focus went to the wrong chat at switch \(i + 1)")
+      }
+    }
+    spin(0.3)
+    guard window.firstResponder === first, model.selection == left,
+      model.drafts[left] == drafts[left], model.drafts[right] == drafts[right] else {
+      Snapshots.die("typing-soak: a delayed responder change overrode the last switch")
+    }
+    print("typing-soak: 96 rapid pane switches with queued keys ok")
   }
 
   /// Drive real thread and project selections in a mounted workspace with a large

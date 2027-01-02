@@ -470,13 +470,14 @@ struct WalrusCommands: Commands {
         // Hiding always works; opening needs the folder to exist.
         .disabled(model.showPalette || !model.showTerminal && model.terminalPlace.map { model.terminalUnavailable($0) != nil } ?? true)
       let tuiTarget = model.visibleChat
+      let chatHasKeyboard = model.shortcutChat != nil
       let inTUI = tuiTarget.flatMap { model.existingSession($0.id) }?.handedOff == true
       Button(inTUI ? "Switch to Chat" : "Switch to Terminal UI") { OpenInTerminal.toggleSelected(model: model) }
         .keyboardShortcut("t", modifiers: [.command, .shift])
         // Going back to chat always works; a TUI needs a thread whose agent can start.
-        .disabled(tuiTarget.map { t in
+        .disabled(!chatHasKeyboard || (tuiTarget.map { t in
           !inTUI && (t.archived || model.isRemote(t) || model.unavailableAgentMessage(for: t) != nil)
-        } ?? true)
+        } ?? true))
       Button("Focus Next Pane") { if !model.showPalette { model.cyclePane(by: 1) } }
         .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
         .disabled(model.showPalette || !model.canStepPanes)
@@ -559,10 +560,12 @@ struct WalrusCommands: Commands {
       }
       Button("Reload Terminal Config") { TerminalCache.shared.reloadConfig() }
       Button("Stop") {
-        if let t = model.activeChat { model.existingSession(t.id)?.cancel() }
+        // Holding the key must not turn an ordinary Stop into a Force Stop.
+        if let event = NSApp.currentEvent, event.type == .keyDown, event.isARepeat { return }
+        if let t = model.shortcutChat { model.existingSession(t.id)?.cancel() }
       }
       .keyboardShortcut(".")
-      .disabled(model.activeChat == nil)
+      .disabled(!chatHasKeyboard)
       Divider()
       TranscriptThreadCommands(model: model)
       Divider()

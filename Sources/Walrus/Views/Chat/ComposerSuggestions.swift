@@ -7,6 +7,7 @@ final class SuggestionState {
   var index = 0
   var results = FileSearch.Results()
   var selectionRevision = 0
+  var marked = false
   @ObservationIgnored var pending: (key: ComposerKey, text: String, cursor: Int, cwd: String)?
 }
 
@@ -63,12 +64,15 @@ struct ComposerSuggestions: View {
 
   var body: some View {
     @Bindable var state = self.state
+    // A saved draft in another pane can also end in a mention. Only the active editor
+    // presents suggestions. A key arriving before focus propagates still uses handle(_:).
+    let active = focused && !state.marked
     VStack(spacing: 0) {
-      if !slashMatches.isEmpty {
+      if active && !slashMatches.isEmpty {
         slashPopup
-      } else if !fileMatches.isEmpty {
+      } else if active && !fileMatches.isEmpty {
         mentionPopup
-      } else if let failure = mentionError {
+      } else if active, let failure = mentionError {
         popup("Files") {
           Text(failure)
             .font(Theme.ui(12)).foregroundStyle(Theme.textMuted)
@@ -77,12 +81,12 @@ struct ComposerSuggestions: View {
         }
       }
     }
-    .fileSearch(fileSearch, results: $state.results)
-    .task(id: mentionQuery == nil ? nil : cwd) {
-      guard mentionQuery != nil else { return }
+    .fileSearch(active ? fileSearch : nil, results: $state.results)
+    .task(id: active && mentionQuery != nil ? cwd : nil) {
+      guard active, mentionQuery != nil else { return }
       await model.freshenFileIndex(for: cwd)
     }
-    .onChange(of: fileMatches) { old, new in
+    .onChange(of: active ? fileMatches : []) { old, new in
       // Files that came or went meanwhile must not move the selection to another one.
       guard state.index > 0, slashMatches.isEmpty else { return }
       state.index = old.indices.contains(state.index) ? new.firstIndex(of: old[state.index]) ?? 0 : 0
@@ -95,8 +99,10 @@ struct ComposerSuggestions: View {
     .onChange(of: awaitingMention) { _, waiting in
       guard !waiting, let pending = state.pending else { return }
       state.pending = nil
-      guard focused, !composing, pending.text == text, pending.cursor == cursor, pending.cwd == cwd else { return }
-      if !resumeKey(pending.key), pending.key == .tab { NSApp.keyWindow?.selectNextKeyView(nil) }
+      guard !composing, ComposerText.matches(pending.text, text), pending.cursor == cursor, pending.cwd == cwd,
+        let view = editor.textView, let window = view.window, window.isKeyWindow,
+        window.firstResponder === view, view.canReceiveInput else { return }
+      if !resumeKey(pending.key), pending.key == .tab { window.selectNextKeyView(nil) }
     }
   }
 
@@ -130,18 +136,23 @@ struct ComposerSuggestions: View {
     return true
   }
 
-  /// Popup clicks bypass keyDown: leave the draft alone until the input method commits or cancels.
   private var composing: Bool { editor.textView?.hasMarkedText() == true }
 
+  /// A click can hit a row from before the most recent keystroke or while an input method
+  /// owns the caret. Only replace text if the row still belongs to the current draft.
+  private var canComplete: Bool {
+    !composing && editor.textView?.canReceiveInput == true && ComposerText.matches(editor.buffer, text)
+  }
+
   private func completeSlash(_ command: SessionChoice) {
-    guard !composing else { return }
+    guard canComplete else { return }
     apply("/" + command.name.trimmingPrefix("/") + " ")
   }
 
   func completeMention(_ path: String?) {
-    guard !composing, let change = Mentions.replacing(in: text, cursor: cursor, with: path) else { return }
+    guard canComplete, let change = Mentions.replacing(in: text, cursor: cursor, with: path) else { return }
     // Completing an already complete path changes only the selection: no binding change follows.
-    if change.text == text, let view = editor.textView, view.string == text {
+    if ComposerText.matches(change.text, text), let view = editor.textView, ComposerText.matches(view.string, text) {
       view.setSelectedRange(NSRange(location: change.cursor, length: 0))
       return
     }

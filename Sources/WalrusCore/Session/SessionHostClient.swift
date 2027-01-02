@@ -13,6 +13,18 @@ private struct InstallerEndpoint: Codable {
 private struct SessionHandoff: Codable {
   let endpoint: SessionHostEndpoint
   let sequence: Int
+  /// Only present when a previous host acknowledged a request before its state arrived.
+  let pendingPermissions: Set<UUID>?
+}
+
+extension SessionHandoff {
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    endpoint = try values.decode(SessionHostEndpoint.self, forKey: .endpoint)
+    sequence = try values.decode(Int.self, forKey: .sequence)
+    // An older or malformed optional field must never prevent a live reattach.
+    pendingPermissions = try? values.decode(Set<UUID>.self, forKey: .pendingPermissions)
+  }
 }
 
 /// What a host is configured with: other project changes aren't sent.
@@ -72,10 +84,13 @@ public final class SessionHostClient {
   /// The host this client started, if it did.
   private var startingProcess: Process?
   private var sequence: Int
+  /// Older hosts can send the notice one delivery before the prompt. Only keep
+  /// the thread ID, so an answer or cancellation takes effect before we alert.
+  private var pendingPermissions: Set<UUID> = []
   private var listening: Task<Void, Never>?
   private var browsing: Task<Void, Never>?
   public private(set) var closed = false
-  /// The link dropped. `onFailure` is called only once.
+  /// The link dropped. Once serving the window, `onFailure` is called only once.
   public private(set) var isLost = false
   /// Set once attached. Nil: this client never had a host.
   package private(set) var hostPID: pid_t?
@@ -97,6 +112,9 @@ public final class SessionHostClient {
     return hostBuild != guiBuild
   }
   public var sessionForDelivery: ((ThreadInfo) -> ThreadSession?)?
+  /// Apply a delivery's mirrors together so the window can publish its thread index once.
+  /// Returns and notices below must already see that index, including newly launched children.
+  package var withSessionChanges: (_ apply: () -> Void) -> Void = { $0() }
   public var onTurnEnd: ((ThreadInfo, String?, String?) -> Void)?
   public var onWorktreeSetupNotice: ((WorktreeSetupNotice) -> Void)?
   /// A subagent's worktree removed by `finish_agent_worktree remove` (`worktreeControl` hosts).
@@ -119,8 +137,8 @@ public final class SessionHostClient {
   /// is slow but healthy.
   static let launchTimeout: TimeInterval = 20
   static let shutdownTimeout: TimeInterval = 30
-  /// How long the periodic idle check waits for queued controls.
-  static let idleSettleTimeout: TimeInterval = 1
+  /// How long to let a lost link finish failing its controls before replacing it.
+  static let disconnectTimeout: TimeInterval = 1
 
   /// `grace`, `owner` (a stand-in window process to kill), `hostFeatures` and `windowFeatures` are
   /// for tests; the lists let either side play an older build. `reattaching` takes over the host
@@ -140,7 +158,7 @@ public final class SessionHostClient {
     manifest = handoffs.appendingPathComponent(key + ".json")
     var recovered: SessionHandoff?
     if let lost {
-      recovered = SessionHandoff(endpoint: lost.endpoint, sequence: lost.sequence)
+      recovered = SessionHandoff(endpoint: lost.endpoint, sequence: lost.sequence, pendingPermissions: lost.pendingPermissions)
     } else if recoverHandoff, FileManager.default.fileExists(atPath: manifest.path) {
       let saved = try JSONDecoder().decode(SessionHandoff.self, from: Data(contentsOf: manifest))
       let probe = Self.connection(saved.endpoint)
@@ -167,6 +185,7 @@ public final class SessionHostClient {
     reattached = recovered != nil
     endpoint = recovered?.endpoint ?? SessionHostEndpoint()
     sequence = recovered?.sequence ?? 0
+    pendingPermissions = recovered?.pendingPermissions ?? []
     let rpc = Self.connection(endpoint)
     self.rpc = rpc
     let endpoint = endpoint
@@ -190,8 +209,7 @@ public final class SessionHostClient {
     channel.onStall = { [weak rpc] in rpc?.dropCurrentConnection() }
     // Every later control fails from here on, so report it once.
     channel.onConnectionLost = { [weak self] error in
-      let message = error.localizedDescription
-      DispatchQueue.main.async { MainActor.assumeIsolated { self?.connectionLost(message) } }
+      self?.connectionLost(error.localizedDescription)
     }
     if recovered == nil {
       let input = Pipe()
@@ -275,7 +293,7 @@ public final class SessionHostClient {
 
   /// The window has taken this client on: bring its chats up to date, and start listening.
   public func activate() {
-    guard let batch = attachReply, !closed else { return }
+    guard let batch = attachReply, !closed, !isLost else { return }
     attachReply = nil
     attached(batch)
     startServing()
@@ -313,7 +331,7 @@ public final class SessionHostClient {
           }
         } catch {
           guard let self, !self.closed, !Task.isCancelled else { return }
-          self.connectionLost(error.localizedDescription)
+          self.channel.connectionLost(error)
           return
         }
       }
@@ -355,7 +373,7 @@ public final class SessionHostClient {
     // First, so a request still waiting for its answer fails now rather than after the new client
     // has brought the chats up to date.
     rpc.close()
-    channel.settle(timeout: Self.idleSettleTimeout)
+    channel.settle(timeout: Self.disconnectTimeout)
     disconnect()
   }
 
@@ -404,7 +422,10 @@ public final class SessionHostClient {
   private func connectionLost(_ message: String) {
     guard !closed, !isLost else { return }
     isLost = true
-    channel.connectionLost(SubagentBridgeServer.BridgeError.connectFailed(message))
+    // The synchronous attach drains replies before throwing. Its caller already
+    // handles startup failure, as does a reconnect that hasn't reached activate().
+    // Starting another reconnect here would race that same recovery.
+    guard listening != nil else { return }
     stopPolling()
     onFailure?(message)
   }
@@ -439,7 +460,8 @@ public final class SessionHostClient {
   /// Long-poll the host for browser calls and answer from `browser`. Calls run concurrently; each
   /// page serializes its own. A host from before the browser rejects the poll, which ends the loop.
   private func startBrowsing() {
-    guard browser != nil else { return }
+    // A failed handoff can report a lost connection before its catch block runs.
+    guard browser != nil, !closed, !isLost else { return }
     browsing = Task { [weak self, rpc] in
       while !Task.isCancelled {
         let packet: JSON
@@ -577,6 +599,7 @@ public final class SessionHostClient {
   /// writing.
   @discardableResult
   public func forget(_ id: UUID) -> Task<Void, Never> {
+    pendingPermissions.remove(id)
     let (stopped, finish) = AsyncStream<Void>.makeStream()
     do {
       submitLong("host/delete", params: ["id": try .packet(id)]) { result in
@@ -719,34 +742,58 @@ public final class SessionHostClient {
     guard !(closed && isLost) else { return }
     guard restoring || batch.sequence > sequence else { return }
     sequence = batch.sequence
-    // After a crash the host repeats the last batch's notices if the recorded sequence is behind.
-    // Update it only when there are notices to repeat, not on every token.
-    if (!batch.notices.isEmpty || !(batch.setupNotices ?? []).isEmpty
-      || !(batch.worktreeRemovedNotices ?? []).isEmpty), !closed,
-      FileManager.default.fileExists(atPath: manifest.path)
-    {
-      try? writeHandoff()
-    }
+    let waiting = pendingPermissions
     var incomplete: [UUID] = []
-    for change in batch.changes {
-      guard let mirror = sessionForDelivery?(change.state.thread) as? HostedThreadSession else { continue }
-      if !closed { mirror.move(to: self) }
-      patchedRows += change.patches?.count ?? 0
-      if !mirror.apply(change, sequence: batch.sequence) { incomplete.append(change.state.thread.id) }
+    withSessionChanges {
+      for change in batch.changes {
+        guard let mirror = sessionForDelivery?(change.state.thread) as? HostedThreadSession else { continue }
+        if !closed { mirror.move(to: self) }
+        patchedRows += change.patches?.count ?? 0
+        if !mirror.apply(change, sequence: batch.sequence) { incomplete.append(change.state.thread.id) }
+      }
     }
     // An older host doesn't know `resync`.
     if !incomplete.isEmpty, supports(.subagentPatches) { startDrain(resync: incomplete) }
     defer { if batch.installRequested == true { onInstallRequested?() } }
     takeBack(batch.returned ?? [])
+    lazy var changed = Set(batch.changes.lazy.map { $0.state.thread.id })
+    var checked = Set<UUID>()
+    func permission(_ info: ThreadInfo) {
+      guard checked.insert(info.id).inserted, !restoring || changed.contains(info.id),
+        let mirror = sessionForDelivery?(info) else { return }
+      if mirror.permission != nil {
+        pendingPermissions.remove(info.id)
+        mirror.onNeedsInput?(mirror.thread)
+      } else if !changed.contains(info.id) {
+        pendingPermissions.insert(info.id)
+      }
+    }
+    // A thread's next state settles the notice, even when no prompt remains.
+    // Reattach supplies every live session and may repeat the notice as well.
+    if !pendingPermissions.isEmpty {
+      for change in batch.changes where pendingPermissions.remove(change.state.thread.id) != nil {
+        permission(change.state.thread)
+      }
+      if restoring { pendingPermissions.removeAll() }
+    }
     for event in batch.notices {
       switch event {
-      case .permission(let info): sessionForDelivery?(info)?.onNeedsInput?(info)
+      case .permission(let info): permission(info)
       case .error(let info, let message): sessionForDelivery?(info)?.onError?(info, message)
       case .ended(let info, let reason, let reply): onTurnEnd?(info, reason, reply)
       }
     }
     for notice in batch.setupNotices ?? [] { onWorktreeSetupNotice?(notice) }
     for notice in batch.worktreeRemovedNotices ?? [] { onWorktreeRemovedNotice?(notice) }
+    // After a crash the host repeats the last batch's notices if the recorded sequence is behind.
+    // Save an older host's split notice with its sequence so even a relaunch between deliveries
+    // can alert once the prompt arrives. Ordinary token updates don't write the record.
+    if (!batch.notices.isEmpty || !(batch.setupNotices ?? []).isEmpty
+      || !(batch.worktreeRemovedNotices ?? []).isEmpty || pendingPermissions != waiting), !closed,
+      FileManager.default.fileExists(atPath: manifest.path)
+    {
+      try? writeHandoff()
+    }
   }
 
   /// Nothing is acknowledged here: `ThreadSession.returnsSaved` answers with the ids on disk. Until
@@ -767,15 +814,35 @@ public final class SessionHostClient {
     }
   }
 
+  /// An idle host can still have stopped answering. Probe on a separate connection so
+  /// the periodic update check doesn't start a synchronous shutdown against a stuck host.
+  /// A negative result delays an update and never revokes ownership of any agent.
+  package func readyForIdleCheck(waitForControls: Duration = .zero) async -> Bool {
+    // A user-requested restart can give a short drain time to finish. The
+    // periodic check skips immediately, and neither blocks delivery or input.
+    let deadline = ContinuousClock.now + waitForControls
+    func settled() async -> Bool {
+      while channel.hasOutstanding {
+        guard !closed, !isLost, !Task.isCancelled, .now < deadline else { return false }
+        try? await Task.sleep(for: .milliseconds(20))
+      }
+      return !closed && !isLost && !Task.isCancelled
+    }
+    guard await settled() else { return false }
+    let endpoint = endpoint
+    let answered = await Task.detached(priority: .utility) { Self.answers(endpoint, timeout: 0.5) }.value
+    guard answered else { return false }
+    return await settled()
+  }
+
   /// A legacy handoff releases ownership even when it refuses to exit. Publish the recovery record
   /// for that gap and reclaim the same host before resuming controls.
   public func retireIfIdle(mirrorsIdle: @autoclosure () -> Bool) throws -> Bool {
-    // A control on its way could start work the host can't see yet. This runs on a timer while an
-    // update waits, so give up quickly rather than hold the main thread.
-    channel.settle(timeout: Self.idleSettleTimeout)
-    guard !channel.hasOutstanding else { return false }
+    // This runs on a timer while the user types. Never wait for controls (even a single
+    // slow drain), or ask the host synchronously while a mirror already knows it's busy.
+    // The next tick can try again. Only the host can confirm it's safe to retire.
+    guard !channel.hasOutstanding, mirrorsIdle() else { return false }
     if hostBuild == nil {
-      guard mirrorsIdle() else { return false }
       try writeHandoff()
       let preserved = try channel.call("host/handoff", acknowledge: true, timeout: Self.shutdownTimeout)
       if preserved.bool != false {
@@ -792,7 +859,8 @@ public final class SessionHostClient {
   }
 
   private func writeHandoff() throws {
-    let record = SessionHandoff(endpoint: endpoint, sequence: sequence)
+    let record = SessionHandoff(endpoint: endpoint, sequence: sequence,
+      pendingPermissions: pendingPermissions.isEmpty ? nil : pendingPermissions)
     try PrivateFile.write(JSONEncoder().encode(record), to: manifest)
   }
 
@@ -831,11 +899,22 @@ public final class SessionHostClient {
   /// Subagent rows that arrived as patches. Tests only.
   package private(set) var patchedRows = 0
 
+  /// Reproduce an older host's split deliveries without racing its observation task. Tests only.
+  package func applyPermissionBatch(_ states: [ThreadSession], notices: [ThreadInfo], restoring: Bool = false) {
+    apply(SessionDelivery(sequence: sequence + 1, changes: states.map { SessionChange($0, changedRows: nil) },
+      notices: notices.map(SessionNotice.permission)), restoring: restoring)
+  }
+
   /// Drop the connection without telling the host, as a crash does. Tests only.
   package func abandon() { disconnect() }
 
-  /// Treat the link as lost, as a failed delivery poll does. Tests only.
-  package func simulateLostConnection() { connectionLost("Simulated disconnect") }
+  /// Tests keep a real, sometimes deliberately suspended, host running. Simulate
+  /// both a failed transport for later controls and a loss already seen by the UI.
+  package func simulateLostConnection() {
+    let message = "Simulated disconnect"
+    channel.connectionLost(SubagentBridgeServer.BridgeError.connectFailed(message))
+    connectionLost(message)
+  }
 
   public func quit() throws {
     guard !closed else { return }

@@ -249,7 +249,12 @@ final class SessionHost: SubagentHost {
     s.persistTranscript(in: store) { [weak self] in self?.unsaved.remove(thread.id) }
     s.onNeedsInput = { [weak self, weak s] info in
       if info.isHidden { s?.answerPlannerPermission() }
-      else { self?.notices.append(.permission(info)) }
+      else {
+        // The observer marks the session dirty on a later turn. A drain right
+        // now must carry the prompt alongside the notice, even without row edits.
+        self?.dirty.insert(info.id)
+        self?.notices.append(.permission(info))
+      }
       self?.coordinator.noteNeedsInput(info.id)
     }
     s.onTurnEnd = { [weak self, weak s] info, reason in

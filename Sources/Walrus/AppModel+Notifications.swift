@@ -132,16 +132,17 @@ extension AppModel {
 
   /// A subagent's prompt is filed under its owner, so it reaches the user even with the island off;
   /// the buttons still answer the subagent's own session.
-  func notifyNeedsInput(_ info: ThreadInfo) {
-    let session = existingSession(info.id)
+  func notifyNeedsInput(_ reported: ThreadInfo) {
+    let session = existingSession(reported.id)
     let prompt = session?.permission
     // An earlier prompt's banner can no longer answer; this very prompt's keeps its ticket.
-    notificationPrefs.tickets.sync(session: info.id, current: prompt)
-    // Hidden helpers (Ramble planner, Status) answer their own prompts.
-    guard !info.isHidden else { return }
+    notificationPrefs.tickets.sync(session: reported.id, current: prompt)
+    // On reattach the host can replay notices against a newer state. Only a
+    // request that still needs an answer may raise a banner or mark a chat unread.
+    guard let prompt, let info = threadForNotification(reported.id) else { return }
     let target: ThreadInfo
     if info.isSubagent {
-      guard let ownerID = IslandActivity.owner(of: info, in: threads), ownerID != info.id,
+      guard let ownerID = IslandActivity.owner(of: info, lookup: threadInfo(for:)), ownerID != info.id,
         let owner = threadInfo(for: ownerID), !isWatching(info.id)
       else { return }
       target = owner
@@ -166,6 +167,20 @@ extension AppModel {
     notificationPrefs.tickets.prune { existingSession($0)?.permission }
   }
 
+  /// The chat can change while a host reply or a system banner is waiting to be delivered.
+  func threadForNotification(_ id: UUID) -> ThreadInfo? {
+    guard let info = threadInfo(for: id), !info.isHidden, !info.archived, info.terminalHandoff != true else { return nil }
+    return info
+  }
+
+  /// Keep the whole prompt for this check, including when the banner only
+  /// offers Review. An old host may reuse its id for a different command.
+  func permissionForBanner(_ prompt: PermissionPrompt?, session id: UUID, owner: UUID) -> Bool {
+    guard let prompt, existingSession(id)?.permission == prompt,
+      let current = threadForNotification(id) else { return false }
+    return IslandActivity.owner(of: current, lookup: threadInfo(for:)) == owner
+  }
+
   func notifyFinished(_ info: ThreadInfo) {
     let items = existingSession(info.id)?.items ?? []
     notifyThread(
@@ -173,7 +188,8 @@ extension AppModel {
       body: NotificationText.finished(agent: agentName(info.agent), device: deviceLabel(info), items: items))
   }
 
-  func notifyError(_ info: ThreadInfo, _ message: String) {
+  func notifyError(_ reported: ThreadInfo, _ message: String) {
+    guard let info = threadForNotification(reported.id), !info.isSubagent else { return }
     notifyThread(
       info, kind: .error,
       body: NotificationText.error(agent: agentName(info.agent), device: deviceLabel(info), message: message))
@@ -229,7 +245,7 @@ extension AppModel {
 
   private func sessionSeen(_ id: UUID) {
     guard let info = threadInfo(for: id), info.isSubagent,
-      let owner = IslandActivity.owner(of: info, in: threads), owner != id
+      let owner = IslandActivity.owner(of: info, lookup: threadInfo(for:)), owner != id
     else {
       // Still settle real news for a held chat while keeping only its manual unread mark.
       markThreadRead(id, keepingManual: notificationPrefs.manualUnreadHold.shouldSkipClear(for: id))
@@ -260,7 +276,7 @@ extension AppModel {
     _ thread: ThreadInfo, kind: AppNotification.Kind, body: String, session: UUID? = nil,
     prompt: PermissionPrompt? = nil, evenIfWatching: Bool = false
   ) {
-    refreshActivity()
+    scheduleActivityRefresh()
     let watching = !evenIfWatching && isWatching(thread.id)
     // The feed records everything not being looked at: a mute only silences banners.
     guard !watching else { return }
@@ -272,6 +288,7 @@ extension AppModel {
     else { return }
     NSApp.requestUserAttention(.informationalRequest)
     let source = session ?? thread.id
+    let pending = kind == .needsInput ? existingSession(source)?.permission : nil
     // A ticket, not the prompt's reusable id, is what a button sends back.
     let ticket = prompt.flatMap { prompt in
       BannerPayload.quickAnswers(for: prompt).map { _ in
@@ -284,13 +301,17 @@ extension AppModel {
         // One per session: a subagent's prompt sits beside its owner's banner in the group.
         identifier: Self.bannerIdentifier(thread: thread.id, session: source),
         title: thread.title, body: body, group: thread.id.uuidString, userInfo: payload.userInfo,
-        category: payload.actionable ? BannerPayload.permissionCategory : nil))
+        category: payload.actionable ? BannerPayload.permissionCategory : nil)
+    ) { [weak self, id = thread.id] in
+      if kind == .needsInput { return self?.permissionForBanner(pending, session: source, owner: id) == true }
+      return self?.threadForNotification(id)?.isSubagent == false
+    }
   }
 
   // MARK: - System banners
 
   /// Callers decide whether a banner is wanted.
-  func deliverBanner(_ banner: Banner) {
+  func deliverBanner(_ banner: Banner, stillWanted: @escaping @MainActor () -> Bool = { true }) {
     // UNUserNotificationCenter only works inside a .app bundle (not `swift run`).
     guard !Snapshots.isIsolatedRun, Bundle.main.bundleIdentifier != nil else { return }
     let content = UNMutableNotificationContent()
@@ -300,7 +321,7 @@ extension AppModel {
     if config.notifySound { content.sound = .default }
     content.userInfo = banner.userInfo
     if let category = banner.category { content.categoryIdentifier = category }
-    BannerCenter.post(content, identifier: banner.identifier, group: banner.group)
+    BannerCenter.post(content, identifier: banner.identifier, group: banner.group, stillWanted: stillWanted)
   }
 
   private static func bannerIdentifier(thread: UUID, session: UUID) -> String {
@@ -383,7 +404,7 @@ extension AppModel {
     SubagentNavigator.shared.close()
     select(thread)
     if let session, session != thread, let child = threadInfo(for: session),
-      IslandActivity.owner(of: child, in: threads) == thread
+      IslandActivity.owner(of: child, lookup: threadInfo(for:)) == thread
     {
       SubagentNavigator.shared.open(.session(threadID: session), owner: thread)
     }
@@ -416,7 +437,7 @@ extension AppModel {
     guard let info = threadInfo(for: sessionID), !info.isHidden, let session = existingSession(sessionID),
       session.hasUniquePromptIDs,
       // The banner must be filed where this session's banners are: under itself or its owner.
-      threadID == sessionID || IslandActivity.owner(of: info, in: threads) == threadID
+      threadID == sessionID || IslandActivity.owner(of: info, lookup: threadInfo(for:)) == threadID
     else { return completion() }
     let current = session.permission
     guard
@@ -585,26 +606,30 @@ private enum BannerCenter {
     tails[group] = (id, task)
   }
 
-  static func post(_ content: UNNotificationContent, identifier: String, group: String) {
-    let asked = (group: generations.current(group), banner: generations.current(identifier))
+  static func post(
+    _ content: UNNotificationContent, identifier: String, group: String, stillWanted: @escaping @MainActor () -> Bool
+  ) {
+    // A replacement arriving during an authorization or delivery lookup makes
+    // the older post obsolete. Other sessions in the group are independent.
+    let asked = (group: generations.current(group), banner: generations.invalidate(identifier))
     sequence += 1
     let requestID = BannerRequestID.make(identifier, sequence: sequence)
     enqueue(group) {
       let center = UNUserNotificationCenter.current()
-      func wanted() -> Bool {
-        generations.isCurrent(asked.group, for: group) && generations.isCurrent(asked.banner, for: identifier)
+      @MainActor func wanted() -> Bool {
+        generations.isCurrent(asked.group, for: group) && generations.isCurrent(asked.banner, for: identifier) && stillWanted()
       }
       guard wanted(), await authorized(center), wanted() else { return }
       var earlier = posted[group]?[identifier] ?? []
-      if reconciled.insert(identifier).inserted {
+      if !reconciled.contains(identifier) {
         // One from an earlier run may still be showing.
         for delivered in await center.deliveredNotifications()
         where delivered.request.content.threadIdentifier == group
           && BannerRequestID.belongs(delivered.request.identifier, to: identifier) {
           earlier.insert(delivered.request.identifier)
         }
-        // Cleared while Notification Center answered. The queued clear removes what was delivered.
         guard wanted() else { return }
+        reconciled.insert(identifier)
       }
       remove(earlier, from: center)
       posted[group, default: [:]][identifier] = [requestID]

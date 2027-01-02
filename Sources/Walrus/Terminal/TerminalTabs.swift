@@ -59,8 +59,14 @@ final class TerminalTabStore {
         return false
       }
       finish(request, drawer: result)
-      if ready(owner) { TerminalCache.shared.restored(owner, active: activeTab(for: place).sessionName) }
-      return ready(owner)
+      guard ready(owner) else {
+        // A failed lookup has no surface to take a pending focus request.
+        TerminalCache.shared.forgetFocus(of: owner)
+        if let window = model.mainWindow { model.returnKeyboardFromTerminal(to: window) }
+        return false
+      }
+      TerminalCache.shared.restored(owner, active: activeTab(for: place).sessionName)
+      return true
     }
   }
 
@@ -117,8 +123,12 @@ final class TerminalTabStore {
   }
 
   @discardableResult
-  func addTab(for place: TerminalPlace) -> TerminalTabItem? {
-    guard let tab = drawers[place.owner]?.add(owner: place.owner) else { return nil }
+  func addTab(for place: TerminalPlace, selecting: Bool = true) -> TerminalTabItem? {
+    guard var drawer = drawers[place.owner] else { return nil }
+    let previous = drawer.active
+    let tab = drawer.add(owner: place.owner)
+    if !selecting { drawer.active = previous }
+    drawers[place.owner] = drawer
     save(place.owner)
     return tab
   }

@@ -93,7 +93,9 @@ final class IslandPanel: NSPanel {
       hasActiveLink: link != nil,
       movedDisplay: movedDisplay,
       animated: animated,
-      forceSnap: forceSnap
+      // Changing canBecomeKey alone doesn't release a nonactivating panel. Hand the keyboard
+      // back in settle() now, before another keystroke can reach the disappearing reply field.
+      forceSnap: forceSnap || (!acceptsFocus && isKeyWindow)
     )
 
     switch action {

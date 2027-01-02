@@ -30,6 +30,39 @@ enum SubagentSnapshots: SnapshotArea {
       }
     }
     checkNestedCard(r)
+    checkDelivery()
+  }
+
+  /// Notices after a delivery must see all the new children and the latest thread
+  /// metadata, including edits made after a child first appeared in the same batch.
+  private static func checkDelivery() {
+    let model = Snapshots.scratchModel("delivery")
+    let project = Project(name: "Studio", path: "/tmp/studio")
+    let root = ThreadInfo(projectID: project.id, agent: "claude", title: "Root", cwd: project.path)
+    let other = ThreadInfo(projectID: project.id, agent: "claude", title: "Late", cwd: project.path)
+    var child = ThreadInfo(projectID: project.id, agent: "codex", title: "Child", cwd: project.path)
+    child.parentThreadID = root.id
+    child.subagentDepth = 1
+    var leaf = ThreadInfo(projectID: project.id, agent: "claude", title: "Leaf", cwd: project.path)
+    leaf.parentThreadID = child.id
+    leaf.subagentDepth = 2
+    model.projects = [project]
+    model.threads = [root]
+    model.withSessionChanges {
+      model.sessionForDelivery(root)?.updateThread { $0.title = "Renamed" }
+      model.sessionForDelivery(child)?.updateThread { $0.title = "Review" }
+      _ = model.sessionForDelivery(leaf)
+      _ = model.sessionForDelivery(other)
+      Snapshots.check(model.threads == [root], "delivery: no partial sidebar during a batch")
+    }
+    let ids = [root.id, child.id, leaf.id]
+    Snapshots.check(model.threads.map(\.id) == ids && model.threads.map(\.title) == ["Renamed", "Review", "Leaf"]
+      && model.childThreads(of: root.id).first?.title == "Review" && model.childThreads(of: child.id) == [leaf]
+      && model.existingSession(other.id) == nil, "delivery: updated threads and children published together")
+    model.store.flush()
+    let saved = model.store.load().threads
+    Snapshots.check(saved.map(\.id) == ids && saved.map(\.title) == model.threads.map(\.title),
+      "delivery: index saved with each change exactly once")
   }
 
   /// A Walrus subagent's own Task card, clicked in that subagent's sheet, opens from its transcript.

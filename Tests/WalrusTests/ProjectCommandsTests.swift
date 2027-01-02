@@ -1,5 +1,5 @@
 import Foundation
-@testable import WalrusCore
+import WalrusCore
 
 private func folder(_ files: [String: String], _ check: (String) throws -> Void) rethrows {
   let dir = FileManager.default.temporaryDirectory.appendingPathComponent("walrus-commands-\(UUID().uuidString)")

@@ -13,16 +13,21 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   private(set) var expanded = false
   private(set) var replyTo: UUID?
   var drafts: [UUID: String] = [:]
+  private(set) var unsavedReplies: Set<UUID> = []
   private(set) var layout = IslandLayout()
   @ObservationIgnored private var completions: [UUID: Date] = [:]
   @ObservationIgnored private var permissionArrivals: [UUID: Date] = [:]
-  @ObservationIgnored private var seenPermissions: [UUID: String] = [:]
+  /// Older hosts can reuse a prompt id on reconnect. Compare the request the user saw.
+  @ObservationIgnored private var seenPermissions: [UUID: PermissionPrompt] = [:]
   @ObservationIgnored private var dismissedPeeks: Set<UUID> = []
-  @ObservationIgnored private var hoveredPeek: (threadID: UUID, promptID: String?)?
-  @ObservationIgnored private var suppressPeekUntilHoverExit = false
+  @ObservationIgnored private var hoveredPeek: (threadID: UUID, prompt: PermissionPrompt?)?
+  /// Shrinking a banner can report a hover exit even when the pointer hasn't moved. Keep the
+  /// next request away from the original button area until the pointer really leaves it.
+  @ObservationIgnored private var suppressedArea: CGRect?
   @ObservationIgnored private var panel: IslandPanel?
   @ObservationIgnored private var hovered = false
   @ObservationIgnored private var observingSessions = false
+  @ObservationIgnored private var refreshQueued = false
   @ObservationIgnored private var stopped = false
   @ObservationIgnored private var lastDisplayID: UInt32?
   @ObservationIgnored private var cachedNotches: [UInt32: (frame: CGRect, safeTop: CGFloat, left: CGRect, right: CGRect)] = [:]
@@ -53,11 +58,30 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     } else {
       completions[id] = nil
     }
-    refresh()
+    scheduleRefresh()
+  }
+
+  /// A host delivery can finish many turns and change many statuses in one run-loop turn.
+  /// Record each event immediately and project them together, unless a click needs them sooner.
+  func scheduleRefresh() {
+    guard !stopped, !refreshQueued else { return }
+    refreshQueued = true
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.refreshQueued else { return }
+      self.refresh()
+    }
   }
 
   /// Expires peeks/completions, tracks active display changes, and guards against frame drift.
   func tick(now: Date = Date()) {
+    if let panel {
+      let pointer = NSEvent.mouseLocation
+      if hovered, !panel.frame.contains(pointer) { setHovered(false) }
+      if let area = suppressedArea, !area.contains(pointer) {
+        suppressedArea = nil
+        return refresh(now: now)
+      }
+    }
     // Never retract a peek banner while the pointer is hovering over it.
     guard !(hovered && !expanded && hoveredPeek != nil) else { return updatePanel() }
     /// A peek whose arrival is no longer on record has expired too.
@@ -78,43 +102,61 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
 
   func refresh(now: Date = Date()) {
     guard !stopped else { return }
+    refreshQueued = false
     if model.config.island.showCompletions {
       completions = completions.filter { now.timeIntervalSince($0.value) < IslandActivity.recentDuration }
     } else {
       completions.removeAll()
     }
 
-    var livePromptIDs: [UUID: String] = [:]
-    func snapshot(_ status: (UUID) -> ThreadStatus?) -> IslandActivity {
-      IslandActivity(
-        threads: model.threads,
-        completions: completions,
-        permissionArrivals: permissionArrivals,
-        dismissedPeeks: dismissedPeeks,
-        showPermissionPeek: model.config.island.showPermissionPeek,
-        pinnedPeekID: hoveredPeek?.threadID,
-        suppressNewPeek: suppressPeekUntilHoverExit,
-        replyingTo: replyTo,
-        now: now,
-        status: status)
-    }
     func readStatusesAndSnapshot() -> IslandActivity {
-      let snap = snapshot { id in
-        guard let session = self.model.existingSession(id) else { return nil }
-        let st = session.status
-        if st == .needsInput {
-          livePromptIDs[id] = session.permission?.id ?? "__pending__"
+      let sessions = model.islandSessions
+      var livePrompts: [UUID: PermissionPrompt] = [:]
+      let threads = sessions.compactMap { id, session -> ThreadInfo? in
+        guard let thread = model.threadInfo(for: id), !thread.isHidden, !thread.archived, thread.terminalHandoff != true,
+          session.isBusy || completions[id] != nil || replyTo == id else { return nil }
+        // A hosted answer hides its prompt before the status catches up. That gap isn't another
+        // request and must never open a blank banner or reset the timer.
+        if session.status == .needsInput, let prompt = session.permission {
+          livePrompts[id] = prompt
+          if seenPermissions[id] != prompt {
+            permissionArrivals[id] = now
+            dismissedPeeks.remove(id)
+          }
         }
-        return st
+        return thread
       }
-      for (id, promptID) in livePromptIDs where seenPermissions[id] != promptID {
-        permissionArrivals[id] = now
-        dismissedPeeks.remove(id)
+      seenPermissions = livePrompts
+      permissionArrivals = permissionArrivals.filter { livePrompts[$0.key] != nil }
+      dismissedPeeks = dismissedPeeks.filter { livePrompts[$0] != nil || completions[$0] != nil }
+
+      func snapshot() -> IslandActivity {
+        IslandActivity(
+          threads: threads,
+          completions: completions,
+          permissionArrivals: permissionArrivals,
+          dismissedPeeks: dismissedPeeks,
+          showPermissionPeek: model.config.island.showPermissionPeek,
+          pinnedPeekID: hoveredPeek?.threadID,
+          suppressNewPeek: suppressedArea != nil,
+          replyingTo: replyTo,
+          now: now,
+          lookup: model.threadInfo(for:),
+          status: { sessions[$0]?.status })
       }
-      return snap
+      let next = snapshot()
+      // A finish can turn into a permission on the same thread, even before the prompt arrives.
+      if let pinned = hoveredPeek,
+        next.activePeek?.id != pinned.threadID || (next.permissionPeek != nil) != (pinned.prompt != nil)
+          || livePrompts[pinned.threadID] != pinned.prompt
+      {
+        retirePeek()
+        return snapshot()
+      }
+      return next
     }
 
-    var next: IslandActivity
+    let next: IslandActivity
     if observingSessions {
       next = readStatusesAndSnapshot()
     } else {
@@ -122,41 +164,17 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
       next = withObservationTracking {
         readStatusesAndSnapshot()
       } onChange: { [weak self] in
-        Task { @MainActor [weak self] in
+        MainActor.assumeIsolated {
           guard let self else { return }
-          observingSessions = false
-          refresh()
+          self.observingSessions = false
+          self.scheduleRefresh()
         }
       }
-    }
-
-    seenPermissions = livePromptIDs
-    permissionArrivals = permissionArrivals.filter { livePromptIDs[$0.key] != nil }
-    dismissedPeeks = dismissedPeeks.filter { livePromptIDs[$0] != nil || completions[$0] != nil }
-
-    // Release pin and suppress new peeks if the hovered prompt changed, avoiding accidental clicks.
-    var hoverStateChanged = false
-    if let pinned = hoveredPeek {
-      if let expectedPromptID = pinned.promptID {
-        if livePromptIDs[pinned.threadID] != expectedPromptID {
-          hoveredPeek = nil
-          suppressPeekUntilHoverExit = true
-          hoverStateChanged = true
-        }
-      } else if completions[pinned.threadID] == nil || dismissedPeeks.contains(pinned.threadID) {
-        hoveredPeek = nil
-        hoverStateChanged = true
-      }
-    }
-
-    let arrivalUpdated = permissionArrivals.values.contains(now)
-    if arrivalUpdated || hoverStateChanged {
-      next = snapshot { self.model.existingSession($0)?.status }
     }
 
     for row in next.rows where row.phase != .finished { completions[row.id] = nil }
     // Pin a peek that appears under a resting pointer so it can't expire or swap mid-click.
-    if hovered && !expanded && hoveredPeek == nil && !suppressPeekUntilHoverExit,
+    if hovered && !expanded && hoveredPeek == nil && suppressedArea == nil,
       let appeared = next.activePeek
     {
       pin(appeared)
@@ -169,6 +187,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   }
 
   func stop() {
+    panel?.makeFirstResponder(nil)
     handOffDrafts()
     stopped = true
     settleTask?.cancel()
@@ -185,7 +204,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   func toggle() {
     if expanded { collapse(); return }
     hoveredPeek = nil
-    suppressPeekUntilHoverExit = false
+    suppressedArea = nil
     expanded = true
     refresh()
     panel?.makeKey()
@@ -198,6 +217,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
 
   func collapse() {
     guard expanded else { return }
+    panel?.makeFirstResponder(nil)
     expanded = false
     if let id = replyTo, drafts[id, default: ""].isEmpty { replyTo = nil }
     refresh()
@@ -214,19 +234,20 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   func dismissPeek() {
     guard let id = activity.activePeek?.id else { return }
     dismissedPeeks.insert(id)
-    hoveredPeek = nil
-    // Suppress new peeks until hover exit so another Allow button can't slide under the cursor.
-    suppressPeekUntilHoverExit = hovered && !expanded
+    retirePeek()
     refresh()
   }
 
-  func respond(rowID: UUID, promptID: String, optionID: String) {
-    guard let session = model.existingSession(rowID) else { return }
-    if hoveredPeek?.threadID == rowID {
-      hoveredPeek = nil
-      suppressPeekUntilHoverExit = hovered && !expanded
-    }
-    session.respond(promptID: promptID, optionID: optionID)
+  private func retirePeek() {
+    hoveredPeek = nil
+    if hovered && !expanded { suppressedArea = panel?.frame.union(layout.frame) ?? .null }
+  }
+
+  func respond(rowID: UUID, prompt: PermissionPrompt, optionID: String) {
+    guard let session = model.existingSession(rowID), session.permission == prompt,
+      seenPermissions[rowID] == prompt, expanded || activity.permissionPeek?.id == rowID else { return }
+    if hoveredPeek?.threadID == rowID { retirePeek() }
+    session.respond(promptID: prompt.id, optionID: optionID)
     refresh()
   }
 
@@ -254,7 +275,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     let opening = !expanded
     if opening {
       hoveredPeek = nil
-      suppressPeekUntilHoverExit = false
+      suppressedArea = nil
       expanded = true
     }
     replyTo = id
@@ -280,9 +301,14 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     refresh()
     guard let row = activity.rows.first(where: { $0.id == id }), canMessage(row),
       let session = model.existingSession(id), session.acceptsSends else { return }
+    guard let send = model.prepareSubmission(session, text: text, attachments: [], preservingComposer: true) else {
+      unsavedReplies.insert(id)
+      return
+    }
     // A send that fails returns the text to the message box, so it never stays here as well.
+    unsavedReplies.remove(id)
     drafts[id] = nil
-    session.send(text)
+    send()
     back()
   }
 
@@ -292,7 +318,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
 
   func open(_ row: IslandActivity.Row) {
     guard expanded || activity.activePeek?.id == row.id, let current = model.threadInfo(for: row.id),
-      let owner = IslandActivity.owner(of: current, in: model.threads) else { return }
+      let owner = IslandActivity.owner(of: current, lookup: model.threadInfo(for:)) else { return }
     // Before collapsing, which keeps a reply open while it has text. Editing ends first so the field
     // can't write the text back.
     panel?.makeFirstResponder(nil)
@@ -308,6 +334,7 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   /// Moves typed replies into their threads' message boxes, which keep them. Nothing is sent.
   func handOffDrafts(only id: UUID? = nil) {
     for (thread, text) in drafts where id == nil || id == thread {
+      unsavedReplies.remove(thread)
       drafts[thread] = nil
       if replyTo == thread { replyTo = nil }
       guard model.threadInfo(for: thread) != nil,
@@ -324,8 +351,8 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
   }
 
   private func pin(_ peek: IslandActivity.Peek) {
-    let promptID: String? = if case .permission(let row) = peek { seenPermissions[row.id] } else { nil }
-    hoveredPeek = (threadID: peek.id, promptID: promptID)
+    let prompt: PermissionPrompt? = if case .permission(let row) = peek { seenPermissions[row.id] } else { nil }
+    hoveredPeek = (threadID: peek.id, prompt: prompt)
   }
 
   func setHovered(_ inside: Bool) {
@@ -337,9 +364,9 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
       }
       if !expanded { updatePanel() }
     } else {
-      let hadPin = hoveredPeek != nil || suppressPeekUntilHoverExit
+      let hadPin = hoveredPeek != nil || suppressedArea != nil
       hoveredPeek = nil
-      suppressPeekUntilHoverExit = false
+      if let area = suppressedArea, !area.contains(NSEvent.mouseLocation) { suppressedArea = nil }
       if !expanded {
         if hadPin { refresh() } else { updatePanel() }
       }
@@ -439,7 +466,6 @@ final class ActivityIslandController: NSObject, NSWindowDelegate {
     if !visible {
       hovered = false
       hoveredPeek = nil
-      suppressPeekUntilHoverExit = false
     }
     let next = IslandLayout(
       screenFrame: screen.frame,

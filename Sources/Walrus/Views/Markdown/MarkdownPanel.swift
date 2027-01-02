@@ -495,7 +495,7 @@ struct MarkdownDocumentPane: View {
 
   /// The user is in the panel, with nothing over it that has the keyboard.
   private func takesKeyboard() -> Bool {
-    inUse && model.peek == nil && !model.terminalFillsContent && !model.showPalette && model.mainWindow?.attachedSheet == nil
+    inUse && !model.editorCovered && model.mainWindow?.attachedSheet == nil
   }
 
   private func save() {
@@ -837,21 +837,24 @@ struct MarkdownPanelFocus: NSViewRepresentable {
 
   let dock: MarkdownDock
   let areas: [Area]
-  /// The left column lies over the panel (`peek`) and gets the clicks.
-  let covered: Bool
+  let model: AppModel
 
   func makeNSView(context: Context) -> FocusView { FocusView() }
   func updateNSView(_ view: FocusView, context: Context) {
     view.dock = dock
     view.areas = areas
-    view.covered = covered
+    view.model = model
     view.takeFocus(dock.focusRequests)
   }
 
   final class FocusView: NSView {
     weak var dock: MarkdownDock?
     var areas: [Area] = []
-    var covered = false
+    weak var model: AppModel?
+    private var acceptsFocus: Bool {
+      guard let window, window.attachedSheet == nil, !isHiddenOrHasHiddenAncestor else { return false }
+      return model?.editorCovered == false && dock?.isShown == true
+    }
     private var monitor: Any?
     private var focusRequests = 0
 
@@ -865,10 +868,12 @@ struct MarkdownPanelFocus: NSViewRepresentable {
     func takeFocus(_ requests: Int) {
       guard requests != focusRequests else { return }
       focusRequests = requests
-      DispatchQueue.main.async { [weak self] in
+      Task { @MainActor [weak self] in
+        guard let window = self?.window, await window.readyForFocusAfterSheet(),
+          let self, self.window === window, self.focusRequests == requests else { return }
         // The code editor answers these requests itself; for anything else this holds the keyboard,
         // so it never stays in a chat that is out of sight.
-        guard let self, let dock = self.dock, dock.isShown, self.current?.editor == nil else { return }
+        guard let dock = self.dock, dock.isShown, self.current?.editor == nil else { return }
         // A chat beside the editor was asked for in the meantime: it has the keyboard.
         guard dock.focused || dock.alone else { return }
         self.claimFocus()
@@ -877,7 +882,7 @@ struct MarkdownPanelFocus: NSViewRepresentable {
 
     /// Unless something in the pane in use already is first responder.
     private func claimFocus() {
-      guard let window, !TerminalPanelMarker.covers(self) else { return }
+      guard acceptsFocus, let window, !TerminalPanelMarker.covers(self) else { return }
       // A picture or PDF scrolls and zooms from the keyboard, so it gets it instead.
       if let dock, !dock.showsChanges, let viewer = dock.selected?.shownViewer, viewer.view.window === window {
         let held = window.firstResponder as? NSView
@@ -911,7 +916,7 @@ struct MarkdownPanelFocus: NSViewRepresentable {
       MarkdownPanelHitArea.view = self
       takeFocus(dock?.focusRequests ?? 0)
       monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-        guard let self, !self.covered, event.window === self.window, let dock = self.dock else { return event }
+        guard let self, event.window === self.window, self.acceptsFocus, let dock = self.dock else { return event }
         guard self.contains(event) else {
           if dock.focused { dock.focused = false }
           return event
@@ -925,7 +930,7 @@ struct MarkdownPanelFocus: NSViewRepresentable {
         // composer or another pane. After the click, which may have focused the editor or closed
         // it.
         DispatchQueue.main.async { [weak self] in
-          guard let self, let dock = self.dock, dock.focused, let current = self.current else { return }
+          guard let self, self.acceptsFocus, let dock = self.dock, dock.focused, let current = self.current else { return }
           if current.editor == nil {
             self.claimFocus()
           } else if !self.responderInside(self.window?.firstResponder, current.frame) {

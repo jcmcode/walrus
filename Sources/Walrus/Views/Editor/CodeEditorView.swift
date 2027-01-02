@@ -27,17 +27,25 @@ struct CodeEditorView: NSViewRepresentable {
   @Environment(\.editorDropTarget) private var dropTarget
 
   private func take(in container: Container) {
-    DispatchQueue.main.async { [weak container] in
-      guard wantsKeyboard() else { return }
+    Task { @MainActor [weak container] in
+      if let window = container?.window {
+        guard await window.readyForFocusAfterSheet(), container?.window === window else { return }
+      }
+      guard let container, container.represents(host), host.focusRequests == focusRequests, wantsKeyboard() else { return }
       // Not in the window yet: when it is.
-      if host.text.window == nil { container?.arrived = { take(in: $0) } } else { host.takeKeyboardWhenShown() }
+      if host.text.window == nil { container.arrived = { take(in: $0) } }
+      else if host.scroll.superview === container { host.takeKeyboardWhenShown() }
     }
   }
 
   /// Holds the editor for one mount.
   final class Container: NSView {
     weak var host: CodeEditorHost?
+    var pane: UUID?
     var arrived: ((Container) -> Void)?
+
+    /// Closing a split can reassign a host before SwiftUI retires the old mount.
+    func represents(_ editor: CodeEditorHost) -> Bool { host === editor && pane == editor.pane }
 
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
@@ -45,7 +53,8 @@ struct CodeEditorView: NSViewRepresentable {
       guard window != nil else { return host?.leave(self) ?? () }
       // The mount this one replaces can take the editor back while this is on its way in, and
       // nothing updates either afterwards: the last to arrive has it.
-      if let host, host.scroll.superview !== self { host.move(into: self) }
+      guard let host, represents(host) else { return }
+      if host.scroll.superview !== self { host.move(into: self) }
       if let arrived {
         self.arrived = nil
         arrived(self)
@@ -60,6 +69,7 @@ struct CodeEditorView: NSViewRepresentable {
     // A question longer than a short editor must not draw over the status bar.
     container.clipsToBounds = true
     container.host = host
+    container.pane = host.pane
     host.mounts.add(container)
     host.move(into: container)
     host.focusRequests = focusRequests
@@ -69,6 +79,8 @@ struct CodeEditorView: NSViewRepresentable {
   }
 
   func updateNSView(_ view: Container, context: Context) {
+    // A stale update must not close the surviving editor's Ask Agent card.
+    guard view.represents(host) else { return }
     // Another mount had the editor and is gone: without this the panel would stay blank.
     if host.scroll.superview !== view, view.window != nil, host.scroll.window == nil {
       host.move(into: view)
@@ -163,7 +175,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
   /// The pane it is for; nil while none has it.
   var pane: UUID?
   /// Where it is or was mounted. A moment can have two: the old on its way out, or a second window.
-  let mounts = NSHashTable<NSView>.weakObjects()
+  let mounts = NSHashTable<CodeEditorView.Container>.weakObjects()
   let shown = EditorPlaceOnScreen()
   var focusRequests = 0
   private(set) weak var doc: MarkdownDocument?
@@ -239,7 +251,10 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
     text.textContainerInset = NSSize(width: 4, height: 8)
     text.onZoom = { [weak self] in self?.doc?.editorActions?.zoom($0) }
     text.isEditable = doc?.readOnly != true
+    // Only the language server should suggest replacements in code.
     text.isAutomaticTextCompletionEnabled = false
+    text.inlinePredictionType = .no
+    if #available(macOS 15, *) { text.mathExpressionCompletionType = .no }
     text.smartInsertDeleteEnabled = false
     ruler.host = self
     ruler.clientView = text
@@ -278,7 +293,7 @@ final class CodeEditorHost: NSObject, NSTextViewDelegate {
 
   func leave(_ container: NSView) {
     guard scroll.superview === container || scroll.window == nil,
-      let other = mounts.allObjects.first(where: { $0 !== container && $0.window != nil })
+      let other = mounts.allObjects.first(where: { $0 !== container && $0.window != nil && $0.represents(self) })
     else { return }
     move(into: other)
   }

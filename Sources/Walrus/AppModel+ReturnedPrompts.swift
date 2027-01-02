@@ -59,17 +59,24 @@ extension AppModel {
     return kept
   }
 
-  /// The composer is about to send `text` and clear itself. The prompt goes in the outbox in one
-  /// write with the cleared composer; returns the id to send it under. Nil: send without one (an
-  /// in-process session, an older host, or a failed write).
-  func recordSubmission(_ session: ThreadSession, text: String, attachments: [Attachment], keeping kept: String? = nil) -> String? {
-    guard session.namesSubmissions else { return nil }
+  static let submissionSaveFailure = "Couldn’t save or send. Try again or shorten the message."
+
+  /// Only let the field clear if its send is ready. A direct session or an older host
+  /// needs no outbox entry. A named send must never fall back to an unnamed one.
+  func prepareSubmission(_ session: ThreadSession, text: String, attachments: [Attachment],
+    keeping kept: String? = nil, preservingComposer: Bool = false) -> (() -> Void)? {
+    guard session.namesSubmissions else { return { session.send(text, attachments: attachments) } }
     let thread = session.thread.id
-    var cleared = drafts
-    cleared[thread] = kept
     let id = UUID().uuidString
     let entry = DraftStore.Submission(id: id, thread: thread, text: text, attachments: attachments)
-    return draftStore.addSubmission(entry, clearing: cleared) ? id : nil
+    if preservingComposer {
+      guard draftStore.addSubmission(entry, preserving: drafts) else { return nil }
+    } else {
+      var cleared = drafts
+      cleared[thread] = kept
+      guard draftStore.addSubmission(entry, clearing: cleared) else { return nil }
+    }
+    return { session.send(text, attachments: attachments, submission: id) }
   }
 
   /// At launch: prompts the last window sent to its host without seeing them queued. One whose
@@ -78,21 +85,23 @@ extension AppModel {
   /// (`DraftStore.hasTakenReturn`). A thread missing from the index keeps its entry: the index may
   /// just be unreadable (`loadAttachments` prunes deleted ones).
   func resolveSubmissions() {
-    let pending = draftStore.submissions
+    let pending = draftStore.submissions.filter { threadInfo(for: $0.thread) != nil }
     guard !pending.isEmpty else { return }
-    var arrived: [String] = []
+    // A burst of sends to one chat should only load and scan its transcript once.
+    var arrived = Set<String>()
+    for (thread, entries) in Dictionary(grouping: pending, by: \.thread) {
+      let rows = existingSession(thread)?.items ?? store.loadTranscript(thread)
+      let ids = Set(entries.map(\.id))
+      arrived.formUnion(ids.intersection(rows.lazy.map(\.id)))
+    }
+    // Keep the outbox order both within a thread and across the first returns.
     var back: [(thread: UUID, prompts: [ReturnedPrompt])] = []
-    for s in pending where threadInfo(for: s.thread) != nil {
-      let rows = existingSession(s.thread)?.items ?? store.loadTranscript(s.thread)
-      if rows.contains(where: { $0.id == s.id }) {
-        arrived.append(s.id)
-        continue
-      }
+    for s in pending where !arrived.contains(s.id) {
       let prompt = ReturnedPrompt(id: s.id, text: s.text, attachments: s.attachments)
       if let i = back.firstIndex(where: { $0.thread == s.thread }) { back[i].prompts.append(prompt) }
       else { back.append((s.thread, [prompt])) }
     }
-    draftStore.confirmSubmissions(arrived)
+    draftStore.confirmSubmissions(Array(arrived))
     for (thread, prompts) in back { restoreDraft(thread, prompts) }
   }
 }

@@ -141,7 +141,7 @@ enum OpenInTerminal {
     let t = session.thread
     let name = sessionName(t)
     if session.handedOff {
-      TerminalCache.shared.states[name]?.requestFocus()
+      model.focusPaneTerminal(name, in: t.id)
       return
     }
     // A pending handoff only travels with a chat message (`AgentHandoff`); the TUI would miss it.
@@ -234,9 +234,12 @@ enum OpenInTerminal {
 
   /// Acts on the active visible pane's thread at call time.
   static func toggleSelected(model: AppModel) {
-    guard let t = model.visibleChat else { return }
+    guard let t = model.shortcutChat else { return }
     if let s = model.existingSession(t.id) { return toggle(session: s, model: model) }
-    Task { if let s = await model.loadSession(for: t) { toggle(session: s, model: model) } }
+    Task {
+      guard let session = await model.loadSession(for: t), model.shortcutChat?.id == t.id else { return }
+      toggle(session: session, model: model)
+    }
   }
 
   /// The TUI exited (e.g. `/exit`): go back to chat, unless it died right away.
@@ -382,8 +385,8 @@ struct AgentTUIView: View {
             .font(Theme.mono(11)).foregroundStyle(Theme.textMuted)
           HStack(spacing: 8) {
             Button("Restart") { OpenInTerminal.restart(session: session) }
+            // A default Return here would also fire from another pane while this one is hidden.
             Button("Back to Chat") { OpenInTerminal.resumeHere(session: session, model: model) }
-              .keyboardShortcut(.defaultAction)
           }
           .padding(.top, 4)
         }
@@ -392,7 +395,7 @@ struct AgentTUIView: View {
         TerminalPane(
           sessionName: name, cwd: t.cwd,
           makeCommand: { await OpenInTerminal.launchCommand(for: session, model: model) },
-          focusOnShow: true)
+          focusOnShow: { model.shouldFocusTerminalOnShow(in: t.id) })
       }
     }
     .background(Theme.bg)

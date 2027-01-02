@@ -68,7 +68,13 @@ final class PromptRecall {
   nonisolated init() {}
 
   nonisolated static func userPrompts(in items: [ChatItem]) -> [Prompt] {
-    items.filter { $0.kind == .user && !$0.text.isEmpty }.suffix(maxPerThread).map { Prompt(date: $0.date, text: $0.text) }
+    // ⌘↑ does this on the main thread for every live chat in the project.
+    var prompts: [Prompt] = []
+    for item in items.reversed() where item.kind == .user && !item.text.isEmpty {
+      prompts.append(Prompt(date: item.date, text: item.text))
+      if prompts.count == maxPerThread { break }
+    }
+    return prompts.reversed()
   }
 }
 
@@ -162,7 +168,7 @@ extension AppModel {
       session.composerFileCheck = nil
       guard existingSession(id) === session, session.acceptsSends, !session.returningEdit,
         !worktreeUnavailable(id), !isSwitchingCheckout(session.thread.cwd),
-        session.stopCount == stops, composerRevision(id) == revision, drafts[id] == draft,
+        session.stopCount == stops, composerRevision(id) == revision, ComposerText.matches(drafts[id], draft),
         draftAttachments[id] == tray
       else { return }
       let missing = found?.filter { !$0 }.count ?? tray.count
@@ -179,19 +185,19 @@ extension AppModel {
     _ text: String, attachments: [Attachment], in session: ThreadSession, showing shown: String
   ) {
     let id = session.thread.id
-    // The draft a recalled prompt had set aside is the draft again.
-    let kept = promptRecall.sent(id, showing: shown)?.draft
-    // The host's outbox gets the prompt and the cleared draft in one write.
-    let submission = recordSubmission(session, text: text, attachments: attachments, keeping: kept)
+    // Include the draft set aside in the outbox write, but keep recall intact if it fails.
+    let kept = promptRecall.histories[id]?.draft(afterSending: shown)
+    guard let send = prepareSubmission(session, text: text, attachments: attachments, keeping: kept) else {
+      session.submissionNotice = Self.submissionSaveFailure
+      return
+    }
+    promptRecall.forget(id)
     drafts[id] = kept
     setComposerAttachments(nil, for: id)
     draftRestores[id, default: 0] += 1
+    composerPeers.sent(id)
     session.submissionNotice = nil
-    if let submission {
-      session.send(text, attachments: attachments, submission: submission)
-    } else {
-      session.send(text, attachments: attachments)
-    }
+    send()
   }
 
   /// Threads whose prompts another thread's composer may recall: the project's ordinary ones.

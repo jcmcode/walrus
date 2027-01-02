@@ -72,6 +72,19 @@ extension Snapshots {
 
   // MARK: Windows and input
 
+  /// Exercise AppKit's real sheet lifetime, including requests made during dismissal.
+  static func beginCheckSheet(in window: NSWindow) -> NSWindow {
+    let sheet = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 160, height: 60),
+      styleMask: .titled, backing: .buffered, defer: false)
+    sheet.isReleasedWhenClosed = false
+    sheet.alphaValue = 0
+    sheet.ignoresMouseEvents = true
+    window.beginSheet(sheet)
+    guard wait(upTo: 3, step: 0.02, until: { window.attachedSheet === sheet })
+    else { fail("test sheet never attached") }
+    return sheet
+  }
+
   /// `view` with `model`, laid out at `size` in a `hiddenWindow`.
   static func mount(_ view: some View, _ model: AppModel, size: CGSize) -> (window: NSWindow, host: NSView) {
     let host = NSHostingView(rootView: view.environment(model).frame(width: size.width, height: size.height))

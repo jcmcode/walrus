@@ -235,6 +235,7 @@ struct SelectableProse: NSViewRepresentable {
 
   @Environment(\.chatFontSize) private var base
   @Environment(\.fileLinkMap) private var fileMap
+  @Environment(AppModel.self) private var model: AppModel?
 
   /// For the same blocks, equal keys mean identical attributed text.
   private var key: Int {
@@ -259,6 +260,8 @@ struct SelectableProse: NSViewRepresentable {
     coordinator.sync(self)
     view.messageText = messageText
     view.openURL = context.environment.openURL
+    view.model = model
+    view.thread = context.environment.transcriptThread
     view.show(coordinator.content, version: coordinator.version)
   }
 
@@ -441,23 +444,25 @@ final class ProseTextView: NSTextView {
 
   // MARK: Focus
 
-  /// Where keyboard focus was before a click here (normally the composer). A click that selects
-  /// nothing gives focus straight back, and typing or Escape after selecting returns it.
-  private weak var returnFocus: NSResponder?
+  weak var model: AppModel?
+  var thread: UUID?
+  private weak var previousProse: ProseTextView?
 
-  /// AppKit asks this while the old responder still has focus, before `mouseDown` runs, so this is
-  /// where the click's previous focus is seen. Remembering it on any other query is harmless.
+  /// AppKit asks this while the old responder still has focus. It also asks while building
+  /// the key-view loop, so the question alone must never clear a selection.
   override var acceptsFirstResponder: Bool {
     if let previous = window?.firstResponder, previous !== self {
-      if let other = previous as? ProseTextView {
-        // One selection at a time, so what's highlighted is what ⌘C copies.
-        other.setSelectedRange(NSRange(location: 0, length: 0))
-        returnFocus = other.returnFocus
-      } else {
-        returnFocus = previous
-      }
+      previousProse = previous as? ProseTextView
     }
     return super.acceptsFirstResponder
+  }
+
+  override func becomeFirstResponder() -> Bool {
+    guard super.becomeFirstResponder() else { return false }
+    // One selection at a time, so what's highlighted is what ⌘C copies.
+    previousProse?.setSelectedRange(NSRange(location: 0, length: 0))
+    previousProse = nil
+    return true
   }
 
   override func mouseDown(with event: NSEvent) {
@@ -468,12 +473,16 @@ final class ProseTextView: NSTextView {
     if selectedRange().length == 0 { restoreFocus() }
   }
 
+  /// The previous first responder can be a terminal, a file, or a different chat. A plain
+  /// click or typing after a selection belongs to this transcript's own composer, if any.
   @discardableResult
-  private func restoreFocus() -> NSResponder? {
-    guard let window, window.firstResponder === self, let target = returnFocus,
-      (target as? NSView)?.window === window
+  private func restoreFocus() -> ComposerNSTextView? {
+    guard let window, window.firstResponder === self, window.attachedSheet == nil,
+      let model, let thread, !model.showPalette, model.peek == nil,
+      !TranscriptCommands.shared.claimsKeyboard(thread),
+      let target = model.composerPeers.editor(for: thread, in: window),
+      window.makeFirstResponder(target), window.firstResponder === target
     else { return nil }
-    guard window.makeFirstResponder(target) else { return nil }
     ProseStats.focusReturns += 1
     return target
   }

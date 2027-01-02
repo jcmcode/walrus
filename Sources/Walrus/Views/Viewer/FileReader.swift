@@ -83,26 +83,26 @@ extension AppModel {
 
   /// In the text itself, which has a find bar.
   func findInReader() -> Bool {
-    guard let doc = reader, !terminalFillsContent, readerExpanded || FileReaderMarker.hasKeyboard else { return false }
+    guard let doc = reader, !editorCovered, let window = mainWindow, window.attachedSheet == nil,
+      readerExpanded || FileReaderMarker.hasKeyboard else { return false }
     guard !doc.isMedia, doc.loaded, doc.loadError == nil else {
       NSSound.beep()
       return true
     }
     doc.mode = .edit
-    Task { @MainActor in
-      // Coming from a preview, the text is yet to be mounted.
-      for _ in 0..<25 where doc.editor.text.window == nil { try? await Task.sleep(for: .milliseconds(20)) }
-      guard doc.editor.text.window != nil else { return }
-      doc.editor.takeKeyboard()
-      let item = NSMenuItem()
-      item.tag = NSTextFinder.Action.showFindInterface.rawValue
-      doc.editor.text.performTextFinderAction(item)
+    let expanded = readerExpanded
+    findInSource(doc.editor, in: window) {
+      self.reader === doc && self.readerExpanded == expanded && doc.showsSource
     }
     return true
   }
 
   /// Esc: one step back.
-  func escapeReader() { if readerExpanded { toggleReaderExpanded() } else { closeReader() } }
+  func escapeReader() {
+    // AppKit can call cancelOperation directly on the previous responder.
+    guard !editorCovered, mainWindow?.attachedSheet == nil else { return }
+    if readerExpanded { toggleReaderExpanded() } else { closeReader() }
+  }
 
   /// At the line being read.
   func openReaderInCode() {
@@ -358,7 +358,7 @@ struct FileReaderMarker: NSViewRepresentable {
   }
 
   @MainActor static var hasKeyboard: Bool {
-    guard let current, let window = current.window, let focused = FocusedRect.of(window) else { return false }
+    guard let current, !current.covered, let window = current.window, let focused = FocusedRect.of(window) else { return false }
     // Chats lie under an expanded reader, so where they are says nothing.
     if let view = window.firstResponder as? NSView, MarkdownPanelHitArea.isPane(view) { return false }
     return FocusedRect.contains(current, focused)
@@ -375,8 +375,8 @@ struct FileReaderMarker: NSViewRepresentable {
   final class MarkerView: EventMonitorView {
     weak var model: AppModel?
     var expanded = false
-    /// The terminal panel or the palette lies over it and has the clicks and the keyboard.
-    var covered: Bool { model.map { $0.terminalFillsContent || $0.showPalette } ?? true }
+    /// Local monitors see through overlays. A click or Esc there belongs to the overlay.
+    var covered: Bool { model?.editorCovered != false || window?.attachedSheet != nil }
 
     override var observed: NSEvent.EventTypeMask { [.leftMouseDown, .keyDown] }
     override var acceptsFirstResponder: Bool { true }
@@ -410,7 +410,7 @@ struct FileReaderMarker: NSViewRepresentable {
     /// Pictures, tables and selected prose have no use for Esc of their own. A find field does.
     func handlesEscape(_ event: NSEvent) -> Bool {
       guard event.keyCode == 53, event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
-        window?.attachedSheet == nil, expanded || FileReaderMarker.hasKeyboard,
+        !covered, expanded || FileReaderMarker.hasKeyboard,
         (window?.firstResponder as? NSTextView)?.isFieldEditor != true
       else { return false }
       model?.escapeReader()

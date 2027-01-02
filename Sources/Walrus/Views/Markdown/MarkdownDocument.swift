@@ -273,18 +273,21 @@ final class MarkdownDocument: Identifiable {
       readMedia()
       return watch()
     }
+    watch()
+    let initialWatcher = watcher
     if Snapshots.requested != nil {
-      accept(ScratchDocument.read(url))
+      accept(ScratchDocument.read(url, watching: initialWatcher))
     } else {
       let generation = beginRead()
       Task { [weak self] in
-        let result = await Task.detached(priority: .userInitiated) { ScratchDocument.read(url) }.value
+        let result = await Task.detached(priority: .userInitiated) {
+          ScratchDocument.read(url, watching: initialWatcher)
+        }.value
         guard let self, self.readGeneration == generation else { return }
         self.accept(result)
         self.endRead(result)
       }
     }
-    watch()
   }
 
   /// Stops watching (the tab closed).

@@ -60,6 +60,41 @@ extension AppModel {
     return config.unifiedByDefault && showingWorkspace && workspace.root == nil && newThreadTarget?.id == projectID
   }
 
+  /// The project picker moves the message being shown, including a recalled prompt,
+  /// and the entire saved tray. A picker or drop may have added files since the last frame.
+  func moveNewChatDraft(from source: UUID, showing text: String, to destination: UUID) -> Bool {
+    guard source != destination, project(source) != nil, project(destination) != nil,
+      !newChatStarting.contains(source), !newChatStarting.contains(destination) else { return false }
+    if !text.isEmpty {
+      let existing = newChatDrafts[destination] ?? ""
+      let merged = existing.isEmpty ? text : existing + "\n\n" + text
+      newChatDrafts[destination] = merged
+      promptRecall.rewritten(destination, to: merged)
+      newChatDrafts[source] = promptRecall.sent(source, showing: text)?.draft
+    }
+    if let tray = newChatAttachments[source], !tray.isEmpty {
+      // Publish the destination first so removing the source doesn't delete a staged image.
+      newChatAttachments[destination] = AttachmentStaging.merge(newChatAttachments[destination] ?? [], tray)
+      newChatAttachments[source] = nil
+    }
+    // A drop can finish before SwiftUI retires the old page.
+    composerPeers[newChat: source] = nil
+    return true
+  }
+
+  /// Staging outlived the page. Only the saved draft is current and nothing needs focus.
+  func addToSavedNewChat(_ dropped: DroppedContent, in project: Project) {
+    let id = project.id
+    if !dropped.attachments.isEmpty {
+      newChatAttachments[id] = AttachmentStaging.merge(newChatAttachments[id] ?? [], dropped.attachments)
+    }
+    guard !project.isRemote, !dropped.folders.isEmpty else { return }
+    let merged = ComposerInsertion.merged(draft: newChatDrafts[id] ?? "",
+      inserting: AttachmentStaging.folderMentions(dropped.folders, cwd: project.path))
+    newChatDrafts[id] = merged
+    promptRecall.rewritten(id, to: merged)
+  }
+
   /// From the message's first line, else an attachment's name, else `thread-<fallbackID>`; unique.
   nonisolated static func newChatBranchName(
     text: String, attachments: [Attachment], existing: [String], fallbackID: String

@@ -114,6 +114,266 @@ func draftStoreTests(_ t: T) throws {
   try draftTrayTests(t, dir: dir)
   try draftLimitTests(t, dir: dir)
   try draftOutboxTests(t, dir: dir)
+  try draftOutboxRecoveryTests(t, dir: dir)
+  try draftSubmissionSpaceTests(t, dir: dir)
+  draftProbeLifetimeTests(t)
+}
+
+/// The extra outbox metadata can push an otherwise valid file over the limit. A send
+/// cannot make room for itself by discarding a different composer's work.
+private func draftSubmissionSpaceTests(_ t: T, dir: URL) throws {
+  let a = UUID(), b = UUID()
+  let large = String(repeating: "d", count: 1024)
+  let staged = Attachment(kind: .file, path: "/tmp/staged.txt", name: large)
+  let send = DraftStore.Submission(id: "submit", thread: a, text: "send", attachments: [])
+  let reply = DraftStore.Submission(id: "island", thread: a, text: "reply", attachments: [])
+  for kind in ["text", "tray", "project"] {
+    let url = dir.appendingPathComponent("submission-space-\(kind).json")
+    let unrelated = kind == "text" ? [b: large] : [:]
+    let trays = kind == "tray" ? [b: [staged]] : [:]
+    let chats = kind == "project" ? [b: DraftStore.NewChat(text: large)] : [:]
+    var drafts = unrelated
+    drafts[a] = send.text
+    let original = DraftStore.encode(drafts, trays: trays, newChats: chats)
+    try original.write(to: url)
+    let store = DraftStore(url: url, delay: 60, maxFileBytes: original.count + 1)
+    store.save(drafts)
+    t.expect(!store.addSubmission(send, clearing: unrelated), "chat send evicted \(kind)")
+    t.eq(try Data(contentsOf: url), original)
+    t.expect(!store.addSubmission(reply, preserving: drafts), "island reply evicted \(kind)")
+    t.eq(try Data(contentsOf: url), original)
+    t.eq(store.latest, drafts)
+    t.eq(store.submissions, [])
+    store.flush()
+    t.eq(try Data(contentsOf: url), original)
+    store.saveAttachments([:])
+    store.saveNewChats([:])
+    t.expect(store.addSubmission(send, clearing: [:]), "a later send with room was blocked")
+  }
+
+  // An acknowledged return must keep its whole draft and receipt as well.
+  let url = dir.appendingPathComponent("submission-receipt.json")
+  let returned = [b: large]
+  let previous = DraftStore.encode(returned, returned: ["kept"], uncapped: [b], returnedThreads: ["kept": b])
+  let store = DraftStore(url: url, delay: 60, maxFileBytes: previous.count + 1)
+  t.expect(store.takeReturns(["kept"], thread: b, into: returned))
+  t.expect(!store.addSubmission(send, clearing: returned))
+  t.eq(try Data(contentsOf: url), previous)
+  t.eq(store.savedReturns(among: ["kept"]), ["kept"])
+
+  let crowded = Dictionary(uniqueKeysWithValues: (0...DraftStore.maxDrafts).map { _ in (UUID(), "draft") })
+  let counted = DraftStore(url: dir.appendingPathComponent("submission-count.json"))
+  t.expect(!counted.addSubmission(send, clearing: crowded))
+  t.eq(counted.submissions, [])
+
+  // A long paste in the chat shouldn't prevent a short, independent island reply.
+  let longURL = dir.appendingPathComponent("island-long-draft.json")
+  let island = DraftStore(url: longURL, delay: 60)
+  let long = [a: String(repeating: "x", count: DraftStore.maxDraftBytes) + "🦭"]
+  island.save(long)
+  t.expect(island.addSubmission(reply, preserving: long))
+  t.eq(DraftStore(url: longURL).submissions, [reply])
+  t.eq(DraftStore(url: longURL).load(keeping: nil), long)
+  island.confirmSubmissions([reply.id])
+  island.flush()
+  t.eq(DraftStore(url: longURL).load(keeping: nil), long)
+  t.eq(DraftStore(url: longURL).submissions, [])
+}
+
+/// A filesystem call on a disconnected mount can outlive every tray and send attempt.
+/// Leave the single call running while releasing callers as soon as they give up.
+private func draftProbeLifetimeTests(_ t: T) {
+  final class Mount: @unchecked Sendable {
+    let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+    let lock = NSLock()
+    var calls = 0
+    func check() -> Bool {
+      lock.withLock { calls += 1 }
+      started.signal()
+      return resume.wait(timeout: .now() + 10) == .success
+    }
+  }
+  final class Answers: @unchecked Sendable {
+    var cancelled: [Bool]?, final: [Bool]?, timedOut = 0
+  }
+  let mount = Mount(), answers = Answers()
+  let check = DraftStore.PathProbes { _ in mount.check() }
+  let file = Attachment(kind: .file, path: "/tmp/offline")
+  let cancelled = DispatchSemaphore(value: 0), timed = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+  let task = Task.detached {
+    answers.cancelled = await check.available([file], timeout: .seconds(30))
+    cancelled.signal()
+  }
+  t.expect(mount.started.wait(timeout: .now() + 2) == .success)
+  task.cancel()
+  t.expect(cancelled.wait(timeout: .now() + 2) == .success)
+  t.eq(answers.cancelled, nil)
+  t.eq(check.waiterCount, 0)
+  Task.detached {
+    for _ in 0..<8 {
+      if await check.available([file], timeout: .milliseconds(2)) == nil { answers.timedOut += 1 }
+    }
+    timed.signal()
+  }
+  t.expect(timed.wait(timeout: .now() + 2) == .success)
+  t.eq(answers.timedOut, 8)
+  t.eq(check.waiterCount, 0)
+  Task.detached {
+    answers.final = await check.available([file, file], timeout: .seconds(5))
+    done.signal()
+  }
+  let deadline = Date().addingTimeInterval(2)
+  while check.waiterCount == 0 && Date() < deadline { usleep(1000) }
+  t.eq(check.waiterCount, 1)
+  // A peer timing out must not remove the live registration.
+  Task.detached {
+    _ = await check.available([file], timeout: .milliseconds(2))
+    timed.signal()
+  }
+  t.expect(timed.wait(timeout: .now() + 2) == .success)
+  t.eq(check.waiterCount, 1)
+  mount.resume.signal()
+  t.expect(done.wait(timeout: .now() + 2) == .success)
+  t.eq(answers.final, [true, true])
+  t.eq(check.waiterCount, 0)
+  t.eq(mount.lock.withLock { mount.calls }, 1)
+}
+
+/// A returned submission may have no copy at the host. The file must hold either its
+/// original entry or the whole merged draft, even after unrelated edits or a crash.
+private func draftOutboxRecoveryTests(_ t: T, dir: URL) throws {
+  let url = dir.appendingPathComponent("outbox-recovery.json")
+  let a = UUID(), b = UUID(), c = UUID()
+  let image = Attachment(kind: .image, path: "/tmp/recovered.png")
+  let first = DraftStore.Submission(id: "first", thread: a, text: "first", attachments: [image])
+  let other = DraftStore.Submission(id: "other", thread: b, text: "other", attachments: [])
+  let last = DraftStore.Submission(id: "last", thread: a, text: "last", attachments: [])
+  let waiting = [first, other, last]
+  let limit = 2048
+  func reopen() -> DraftStore { DraftStore(url: url, delay: 60, maxFileBytes: limit) }
+  let store = reopen()
+  for entry in waiting { t.expect(store.addSubmission(entry, clearing: [:])) }
+  let staged = Attachment(kind: .file, path: "/tmp/typed.txt")
+  store.save([a: "already typed"])
+  store.saveAttachments([a: [staged]])
+  let merged = [a: "first\nlast\n" + String(repeating: "x", count: limit) + "\nalready typed"]
+  let own = [first.id, last.id]
+  let returned = own + ["from-host"]
+  t.expect(!store.takeReturns(returned, thread: a, into: merged, tray: [image, staged]))
+  t.expect(own.allSatisfy(store.hasTakenReturn), "skip a duplicate while the merged draft is visible")
+  t.eq(store.savedReturns(among: returned), [])
+  let crash = reopen()
+  t.eq(crash.submissions, waiting)
+  t.eq(crash.load(keeping: nil), [a: "already typed"])
+  t.eq(crash.loadAttachments(keeping: nil), [a: [staged]])
+  t.expect(!returned.contains(where: crash.hasTakenReturn), "recover both sources after a crash")
+
+  // An ordinary save and another successful restore must not certify this failed one.
+  var newer = merged
+  newer[c] = "newer"
+  store.confirmSubmissions([first.id])  // late acceptance cannot split a pending merge
+  store.save(newer)
+  store.flush()
+  t.eq(store.savedReturns(among: returned), [])
+  t.eq(reopen().submissions, waiting)
+  t.eq(reopen().load(keeping: nil)[c], "newer")
+  let independent = DraftStore.Submission(id: "independent", thread: UUID(), text: "small", attachments: [])
+  t.expect(store.addSubmission(independent, clearing: newer), "the pending restore blocked an independent send")
+  t.eq(reopen().submissions, waiting + [independent])
+  store.confirmSubmissions([independent.id])
+  newer[b] = other.text
+  t.expect(store.takeReturns([other.id], thread: b, into: newer))
+  t.eq(store.savedReturns(among: returned + [other.id]), [other.id])
+  t.eq(reopen().submissions, [first, last])
+
+  // A later edit that fits replaces the fallback with the latest text and tray together.
+  newer[a] = "first\nlast\nnewer text"
+  store.save(newer)
+  store.flush()
+  t.eq(store.savedReturns(among: returned), returned)
+  let recovered = reopen()
+  t.eq(recovered.load(keeping: nil), newer)
+  t.eq(recovered.loadAttachments(keeping: nil), [a: [image, staged]])
+  t.eq(recovered.submissions, [])
+  t.expect(returned.allSatisfy(recovered.hasTakenReturn))
+  t.eq(recovered.returnReceipts, ["from-host"])
+
+  // A large tray with no text must yield to a smaller, independent merge. A tray edit
+  // alone can then complete this restore without a keystroke.
+  let traysURL = dir.appendingPathComponent("outbox-tray-recovery.json")
+  func reopenTrays() -> DraftStore { DraftStore(url: traysURL, delay: 60, maxFileBytes: limit) }
+  let trays = reopenTrays()
+  let trayOnly = DraftStore.Submission(id: "image", thread: a, text: "", attachments: [image])
+  t.expect(trays.addSubmission(trayOnly, clearing: [:]))
+  t.expect(trays.addSubmission(other, clearing: [:]))
+  let large = Attachment(kind: .file, path: "/tmp/long-name", name: String(repeating: "y", count: limit))
+  t.expect(!trays.takeReturns([trayOnly.id], thread: a, into: [:], tray: [image, large]))
+  t.expect(trays.takeReturns([other.id], thread: b, into: [b: other.text]))
+  t.eq(reopenTrays().submissions, [trayOnly])
+  t.eq(trays.savedReturns(among: [trayOnly.id, other.id]), [other.id])
+  trays.saveAttachments([a: [image]])
+  trays.flush()
+  t.eq(reopenTrays().loadAttachments(keeping: nil), [a: [image]])
+  t.eq(reopenTrays().load(keeping: nil), [b: other.text])
+  t.eq(reopenTrays().submissions, [])
+
+  // A debounce already waiting when the next entry is refused keeps the draft and
+  // older sends. No unchecked, oversized candidate may reach the file.
+  let raceURL = dir.appendingPathComponent("outbox-oversize.json")
+  let racing = DraftStore(url: raceURL, delay: 0, maxFileBytes: limit)
+  t.expect(racing.addSubmission(other, clearing: [c: "kept"]))
+  t.expect(!racing.addSubmission(.init(id: other.id, thread: a, text: "duplicate", attachments: []), clearing: [:]))
+  let big = DraftStore.Submission(id: "oversize", thread: a, text: String(repeating: "x", count: limit), attachments: [])
+  for i in 0..<8 {
+    let typed = [a: "waiting \(i)", c: "kept"]
+    racing.save(typed)
+    t.expect(!racing.addSubmission(big, clearing: [c: "kept"]))
+    racing.flush()
+    let saved = DraftStore(url: raceURL, maxFileBytes: limit)
+    t.eq(saved.load(keeping: nil), typed)
+    t.eq(saved.submissions, [other])
+    t.expect(try Data(contentsOf: raceURL).count <= limit)
+  }
+
+  let memory = DraftStore(url: nil)
+  t.expect(memory.addSubmission(first, clearing: [:]))
+  t.expect(memory.takeReturns([first.id], thread: a, into: [a: first.text], tray: [image]))
+  t.eq(memory.savedReturns(among: [first.id]), [first.id])
+  t.eq(memory.submissions, [])
+
+  // The island has its own text field. Its pending reply must survive a crash without
+  // borrowing or clearing the main composer, even if a draft save is already scheduled.
+  let islandURL = dir.appendingPathComponent("island-outbox.json")
+  func reopenIsland() -> DraftStore { DraftStore(url: islandURL, delay: 60, maxFileBytes: limit) }
+  let island = reopenIsland(), main = [a: "chat draft"]
+  let reply = DraftStore.Submission(id: "reply", thread: a, text: "island message", attachments: [])
+  island.save(main)
+  island.saveAttachments([a: [staged]])
+  t.expect(island.addSubmission(reply, preserving: main))
+  let sent = reopenIsland()
+  t.eq(sent.load(keeping: nil), main)
+  t.eq(sent.loadAttachments(keeping: nil), [a: [staged]])
+  t.eq(sent.submissions, [reply])
+  island.flush()
+  t.eq(reopenIsland().loadAttachments(keeping: nil), [a: [staged]])
+
+  // If the reply alone fits but would evict the chat tray, refuse the outbox write.
+  var largeReply = reply
+  largeReply.id = "another"
+  largeReply.text = String(repeating: "x", count: limit - 400)
+  t.expect(DraftStore.encode(main, outbox: [reply, largeReply]).count <= limit)
+  t.expect(!island.addSubmission(largeReply, preserving: main))
+  t.eq(reopenIsland().submissions, [reply])
+  t.eq(reopenIsland().loadAttachments(keeping: nil), [a: [staged]])
+
+  // A reply the host never received rejoins the chat draft exactly once.
+  let combined = [a: "island message\n\nchat draft"]
+  t.expect(sent.takeReturns([reply.id], thread: a, into: combined, tray: [staged]))
+  let reopened = reopenIsland()
+  t.eq(reopened.load(keeping: nil), combined)
+  t.eq(reopened.loadAttachments(keeping: nil), [a: [staged]])
+  t.eq(reopened.submissions, [])
+  t.expect(reopened.hasTakenReturn(reply.id))
 }
 
 /// A prompt sent to a session host stays in the outbox until the host says it queued it,
@@ -187,6 +447,26 @@ private func draftOutboxTests(_ t: T, dir: URL) throws {
   let big = DraftStore.Submission(id: "big", thread: a, text: String(repeating: "x", count: 4096), attachments: [])
   t.expect(!small.addSubmission(big, clearing: [:]))
   t.eq(small.submissions, [])
+
+  // A slow host can have a full outbox. An attempted send must not evict an earlier
+  // prompt on relaunch, or remove the new draft's tray before the caller sends it.
+  let fullURL = dir.appendingPathComponent("outbox-full.json")
+  let waiting = (0..<DraftStore.maxOutbox).map {
+    DraftStore.Submission(id: "waiting-\($0)", thread: b, text: "prompt \($0)", attachments: [])
+  }
+  try DraftStore.encode([a: q.text], trays: [a: [image]], outbox: waiting).write(to: fullURL)
+  let full = DraftStore(url: fullURL, delay: 60)
+  t.expect(!full.addSubmission(q, clearing: [:]))
+  t.eq(full.submissions, waiting)
+  t.eq(full.loadAttachments(keeping: nil), [a: [image]])
+  full.flush()
+  let recovered = DraftStore(url: fullURL)
+  t.eq(recovered.load(keeping: nil), [a: q.text])
+  t.eq(recovered.submissions, waiting)
+  full.confirmSubmissions([waiting[0].id])
+  t.expect(full.addSubmission(q, clearing: [:]))
+  t.eq(DraftStore(url: fullURL).submissions, Array(waiting.dropFirst()) + [q])
+
   // Nor one that can't be written.
   let blocked = dir.appendingPathComponent("outbox-blocked")
   try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
@@ -389,6 +669,13 @@ func promptHistoryTests(_ t: T) throws {
   t.eq(h.step(older: true, current: "", source: source), "fix the bug")
   h.reset()
   t.eq(h, PromptHistory())
+
+  // Editing only the Unicode spelling of a copied filename still changes the submitted bytes.
+  let composed = "café", decomposed = "cafe\u{301}"
+  t.eq(h.step(older: true, current: "draft", source: { [composed] }), composed)
+  t.eq(h.edit(from: "draft", to: composed), "draft")
+  t.eq(h.edit(from: composed, to: decomposed).utf8.elementsEqual(decomposed.utf8), true)
+  t.eq(h.aside, "draft")
 
   try setAsideDraftTests(t)
 }
@@ -738,4 +1025,13 @@ func newChatDraftTests(_ t: T) throws {
   let memory = DraftStore(url: nil)
   memory.saveNewChats(chats)
   t.eq(memory.loadNewChats(keeping: nil), chats)
+
+  // Editing just the spelling of a Unicode path is still an edit.
+  let decomposed = "cafe\u{301}.swift"
+  launched.saveNewChats([p: .init(text: "café.swift")])
+  launched.flush()
+  launched.saveNewChats([p: .init(text: decomposed)])
+  launched.flush()
+  let reloaded = DraftStore(url: dir.appendingPathComponent("early.json"))
+  t.expect(reloaded.loadNewChats(keeping: nil)[p]?.text.utf8.elementsEqual(decomposed.utf8) == true)
 }

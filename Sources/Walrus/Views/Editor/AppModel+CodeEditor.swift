@@ -242,7 +242,7 @@ extension AppModel {
 
   /// In Code view, switches a Markdown, CSV or SVG preview to its source editor to show Find.
   func findInEditor() -> Bool {
-    guard showingCode, !terminalFillsContent, let window = mainWindow,
+    guard showingCode, !editorCovered, let window = mainWindow, window.attachedSheet == nil,
       MarkdownPanelHitArea.holdsKeyboard(in: window),
       let dock = markdownDock, changesThread(in: dock) == nil, let doc = dock.selected
     else { return false }
@@ -252,17 +252,36 @@ extension AppModel {
     }
     let pane = dock.panes.focused
     if doc.mode == .preview { doc.mode = .edit }
+    findInSource(doc.editor(in: pane), in: window) {
+      self.showingCode && self.markdownDock === dock && dock.focused && !dock.showsChanges
+        && dock.panes.focused == pane && dock.selected === doc && doc.showsSource
+    }
+    return true
+  }
+
+  /// A preview may need a moment to mount its source. The user can switch files,
+  /// return to a chat or start typing in another field while it mounts.
+  func findInSource(_ host: CodeEditorHost, in window: NSWindow, stillHere: @escaping @MainActor () -> Bool) {
+    let previous = window.firstResponder, request = composerFocus
+    let field = (previous as? NSTextView)?.delegate
     Task { @MainActor in
-      let host = doc.editor(in: pane)
-      // Coming from a preview, the text view is yet to be mounted.
-      for _ in 0..<25 where host.text.window == nil { try? await Task.sleep(for: .milliseconds(20)) }
-      guard host.text.window != nil else { return }
+      for _ in 0..<25 where host.text.window == nil {
+        guard stillHere(), composerFocus == request else { return }
+        try? await Task.sleep(for: .milliseconds(20))
+      }
+      let current = window.firstResponder
+      let stayed = current === previous && (current as? NSTextView)?.delegate === field
+      guard stillHere(), composerFocus == request, !editorCovered, mainWindow === window,
+        window.attachedSheet == nil, host.text.window === window, !host.text.isHiddenOrHasHiddenAncestor,
+        !TerminalPanelMarker.covers(host.text), (current as? NSTextInputClient)?.hasMarkedText() != true,
+        stayed || current === host.text || current === window || current == nil
+      else { return }
       host.takeKeyboard()
+      guard window.firstResponder === host.text else { return }
       let item = NSMenuItem()
       item.tag = NSTextFinder.Action.showFindInterface.rawValue
       host.text.performTextFinderAction(item)
     }
-    return true
   }
 
   /// Not a picture or PDF, which is mentioned in a message instead.

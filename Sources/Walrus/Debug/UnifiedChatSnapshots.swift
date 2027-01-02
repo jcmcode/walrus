@@ -265,6 +265,92 @@ enum UnifiedChatSnapshots: SnapshotArea {
     model.setUnified(thread, true)
 
     checkRouting(model, project: project, other: other, thread: thread)
+    checkLateDrops()
+  }
+
+  /// Finish staging only after navigation, like a slow provider. Retain its callback,
+  /// not the old window, and type in the reopened page before each completion.
+  private static func checkLateDrops() {
+    let root = Snapshots.tempDirectory("new-chat-drop")
+    let model = Snapshots.scratchModel(in: root)
+    let source = Project(name: "Source", path: root.path)
+    let target = Project(name: "Destination", path: root.appendingPathComponent("other").path)
+    let thread = ThreadInfo(projectID: source.id, agent: "claude", cwd: root.path)
+    model.stage([source, target], [thread])
+    _ = model.session(for: thread, cachedItems: [ChatItem(kind: .user, text: "previous request")])
+    func mount() -> (NSWindow, ComposerNSTextView?) {
+      let view = NewChatView(project: source, previewOffers: [], previewIsRepository: false)
+      let (window, host) = Snapshots.mount(view, model, size: CGSize(width: 760, height: 540))
+      Snapshots.spin(0.2)
+      return (window, host.firstDescendant(of: ComposerNSTextView.self))
+    }
+    model.newChatDrafts[source.id] = "old"
+    let (first, old) = mount()
+    let finish = old?.coordinator?.parent.onAttach
+    first.discard()
+    Snapshots.spin(0.1)
+    guard let finish else { return check(false, "new chat drop handler mounted") }
+    let folder = root.appendingPathComponent("Sources")
+    let file = Attachment(kind: .file, path: root.appendingPathComponent("notes.txt").path)
+    let added = Attachment(kind: .file, path: root.appendingPathComponent("late.txt").path)
+    let existing = Attachment(kind: .file, path: root.appendingPathComponent("existing.txt").path)
+    model.newChatDrafts[source.id] = "saved"
+    finish(DroppedContent(folders: [folder]))
+    check(model.newChatDrafts[source.id] == "saved @Sources/ ", "a late folder drop uses the saved draft off screen")
+
+    let (window, current) = mount()
+    defer { window.discard() }
+    guard let current else { return check(false, "reopened new chat for a late drop") }
+    window.makeFirstResponder(current)
+    current.selectAll(nil)
+    current.insertText("", replacementRange: current.selectedRange())
+    func delete() {
+      if let key = Snapshots.keyDown(code: 51, in: window) { current.keyDown(with: key) }
+    }
+    finish(DroppedContent(attachments: [file]))
+    delete()
+    check(model.newChatAttachments[source.id] == [file], "Delete leaves an unseen new-chat file alone")
+    Snapshots.spin(0.2)
+    delete()
+    check(model.newChatAttachments[source.id] == nil, "a new press removes the file once it appears")
+
+    current.insertText("new idea", replacementRange: current.selectedRange())
+    let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 90, height: 20))
+    window.contentView?.addSubview(field)
+    window.makeFirstResponder(field)
+    Snapshots.spin(0.1)
+    model.newChatAttachments[source.id] = [file]
+    model.newChatTrayRevision += 1
+    Snapshots.spin(0.2)
+    check(window.firstResponder === field, "a late menu attachment leaves the keyboard in the other field")
+    finish(DroppedContent(folders: [folder]))
+    Snapshots.spin(0.2)
+    check(window.firstResponder === field && current.string == "new idea @Sources/ "
+      && model.newChatDrafts[source.id] == current.string && model.newChatAttachments[source.id] == [file],
+      "a late drop reaches the reopened editor without taking the keyboard")
+
+    window.makeFirstResponder(current)
+    current.insertText("typing", replacementRange: current.selectedRange())
+    current.setMarkedText("k", selectedRange: NSRange(location: 1, length: 0), replacementRange: current.selectedRange())
+    finish(DroppedContent(folders: [folder]))
+    current.insertText("か", replacementRange: NSRange(location: NSNotFound, length: 0))
+    Snapshots.spin(0.2)
+    let stashed = "new idea @Sources/ typingか @Sources/ "
+    check(current.string == stashed && model.newChatDrafts[source.id] == stashed,
+      "an input method and a late folder drop keep each other's text")
+    if let key = Snapshots.keyDown(code: 126, .command, in: window) { current.keyDown(with: key) }
+    finish(DroppedContent(folders: [folder]))
+    check(current.string == "previous request @Sources/ ", "a late folder drop amends the recalled prompt")
+
+    model.newChatDrafts[target.id] = "destination draft"
+    model.newChatAttachments[target.id] = [existing]
+    model.newChatAttachments[source.id] = [file, added]
+    model.newChatTrayRevision += 1  // The menu added a file just before the project pick.
+    let moved = model.moveNewChatDraft(from: source.id, showing: current.string, to: target.id)
+    check(moved && model.newChatDrafts[source.id] == stashed && model.newChatAttachments[source.id] == nil
+      && model.newChatDrafts[target.id] == "destination draft\n\nprevious request @Sources/ "
+      && model.newChatAttachments[target.id] == [existing, file, added],
+      "moving a recalled prompt keeps the original draft, destination and last-minute files")
   }
 
   /// A recalled prompt that can't be sent comes back with the draft it had replaced still aside,

@@ -14,6 +14,37 @@ final class FileWatcher: @unchecked Sendable {
   /// attach tells the viewer to read it again.
   private var unwatched = false
 
+  /// Reading and registering the event source race on different queues. A save in
+  /// between can leave the right inode watched, but the wrong bytes on screen.
+  private struct Version: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modified, changed: [Int]
+
+    init(_ info: stat) {
+      device = info.st_dev
+      inode = info.st_ino
+      size = info.st_size
+      modified = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]
+      changed = [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
+    }
+  }
+  private var firstVersion: Version?
+
+  /// Use the descriptor already opened by the initial text read. A missing file
+  /// has an empty stat, so a successful registration will also trigger a retry.
+  func verifyInitialRead(_ info: stat) {
+    let version = Version(info)
+    queue.async { [weak self] in self?.compareInitialVersion(version) }
+  }
+
+  private func compareInitialVersion(_ version: Version) {
+    guard !cancelled else { return }
+    guard let firstVersion else { self.firstVersion = version; return }
+    if firstVersion != version { fire() }
+  }
+
   @MainActor init(path: String, onChange: @escaping @MainActor @Sendable () -> Void) {
     self.path = path
     self.onChange = onChange
@@ -54,7 +85,7 @@ final class FileWatcher: @unchecked Sendable {
     let src = DispatchSource.makeFileSystemObjectSource(
       fileDescriptor: fd, eventMask: [.write, .extend, .delete, .rename, .revoke], queue: queue)
     src.setEventHandler { [weak self, weak src] in
-      guard let self, let src else { return }
+      guard let self, let src, self.source === src else { return }
       let ev = src.data
       self.fire()
       if !ev.isDisjoint(with: [.delete, .rename, .revoke]) {
@@ -74,6 +105,8 @@ final class FileWatcher: @unchecked Sendable {
       } else if self.unwatched {
         self.unwatched = false
         self.fire()
+      } else {
+        self.compareInitialVersion(Version(there))
       }
     }
     source = src

@@ -116,5 +116,39 @@ enum IslandSnapshots: SnapshotArea {
     island.refresh()
     shot("working", notch: false)
     shot("working-notch", notch: true)
+    island.stop()
+
+    model.config.island.showCompletions = true
+    workingSession.status = .idle
+    let live = ActivityIslandController(model: model, screen: { nil })
+    defer { live.stop() }
+    for thread in model.threads { live.turnEnded(thread.id, reason: "end_turn") }
+    let batched = live.activity.rows.isEmpty
+    let settled = Snapshots.wait(upTo: 2, step: 0.01) { live.activity.rows.count == 3 }
+    Snapshots.check(batched && settled, "island: simultaneous finishes appear together")
+    guard let id = live.activity.peek?.id, let session = model.existingSession(id) else {
+      return Snapshots.record("island: no completion banner")
+    }
+    live.setHovered(true)
+    session.status = .needsInput
+    live.refresh()
+    Snapshots.check(live.activity.activePeek == nil, "island: a hovered finish can't turn into an empty request")
+    session.permission = PermissionPrompt(id: "next", tool: nil, options: [])
+    live.refresh()
+    Snapshots.check(live.activity.activePeek == nil, "island: a permission can't replace a hovered finish")
+    live.setHovered(false)
+    Snapshots.check(live.activity.permissionPeek?.id == id, "island: the request appears after the pointer leaves")
+    session.permission = nil
+    live.refresh()
+    Snapshots.check(live.activity.activePeek == nil, "island: a pending host answer can't open a blank request")
+    session.permission = PermissionPrompt(id: "last", tool: nil, options: [])
+    Snapshots.check(Snapshots.wait(upTo: 2, step: 0.01) { live.activity.permissionPeek?.id == id },
+      "island: an answer followed by another request is observed")
+    live.setHovered(true)
+    // A pre-uniquePromptIDs host can repeat an id after reconnect.
+    session.permission = PermissionPrompt(id: "last", tool: nil,
+      options: [PermissionOption(id: "yes", name: "Allow once", kind: "allow_once")])
+    live.refresh()
+    Snapshots.check(live.activity.activePeek == nil, "island: a replacement prompt stays away from a resting pointer")
   }
 }

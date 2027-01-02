@@ -368,7 +368,7 @@ extension TranscriptScrolling {
 
 extension TranscriptScrolling {
   /// What a key pressed in the message box may do to `prompt`'s card.
-  func approvalGate(_ prompt: String) -> ApprovalGate {
+  func approvalGate(_ prompt: PermissionPrompt) -> ApprovalGate {
     guard let scroll, let doc = scroll.documentView, let card = approvalCard, card.prompt == prompt,
       card.window != nil
     else { return .reveal }
@@ -380,7 +380,7 @@ extension TranscriptScrolling {
   }
 
   /// For a click, which is on the card already: not one meant for the request that was there before.
-  func approvalTakesClicks(_ prompt: String) -> Bool {
+  func approvalTakesClicks(_ prompt: PermissionPrompt) -> Bool {
     guard let card = approvalCard, card.prompt == prompt else { return false }
     return ProcessInfo.processInfo.systemUptime - card.shown >= ApprovalGate.minimumView
   }
@@ -388,7 +388,9 @@ extension TranscriptScrolling {
 
 /// Behind the approval card: where it is, whose it is and since when it has been there.
 struct ApprovalCardMarker: NSViewRepresentable {
-  let prompt: String
+  /// An older host may reuse a request id. A different command must earn its own
+  /// time on screen before a click or Return can answer it.
+  let prompt: PermissionPrompt
   let scrolling: TranscriptScrolling
 
   func makeNSView(context: Context) -> Marker { Marker() }
@@ -402,7 +404,7 @@ struct ApprovalCardMarker: NSViewRepresentable {
   }
 
   final class Marker: NSView {
-    var prompt = ""
+    var prompt: PermissionPrompt?
     var shown: TimeInterval = 0
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }

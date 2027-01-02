@@ -134,8 +134,8 @@ package struct BannerTickets {
 }
 
 /// Lets a banner that is still being posted be called back. Posting waits on Notification Center
-/// off the main thread, so clearing meanwhile finds nothing delivered yet. Each clear starts a new
-/// generation for its group, and a post goes ahead only in the generation it started under.
+/// off the main thread, so clearing meanwhile finds nothing delivered yet. A replacement
+/// advances just its own identifier. A group clear invalidates every session in the group.
 package final class BannerGenerations: @unchecked Sendable {
   private let lock = NSLock()
   private var generations: [String: Int] = [:]
@@ -144,7 +144,14 @@ package final class BannerGenerations: @unchecked Sendable {
 
   package func current(_ group: String) -> Int { lock.withLock { generations[group] ?? 0 } }
 
-  package func invalidate(_ group: String) { lock.withLock { generations[group, default: 0] += 1 } }
+  @discardableResult
+  package func invalidate(_ key: String) -> Int {
+    lock.withLock {
+      let next = (generations[key] ?? 0) + 1
+      generations[key] = next
+      return next
+    }
+  }
 
   package func isCurrent(_ generation: Int, for group: String) -> Bool { current(group) == generation }
 }

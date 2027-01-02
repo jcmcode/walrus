@@ -20,6 +20,7 @@ enum CSVSnapshots: SnapshotArea {
     do {
       try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: true)
       try checkFileSaves(in: dir)
+      try checkInitialRead(in: dir)
       try text.write(to: csv, atomically: true, encoding: .utf8)
       let model = Snapshots.scratchModel(in: dir)
       let project = Project(name: "Inventory", path: checkout.path)
@@ -67,6 +68,22 @@ enum CSVSnapshots: SnapshotArea {
     } catch { fail(error.localizedDescription) }
     CSVGridChecks.run()
     CSVChatChecks.run()
+  }
+
+  /// Simulate a busy watcher queue. No event can report a replacement that
+  /// happened before registration, even though the editor saw the old file.
+  private static func checkInitialRead(in dir: URL) throws {
+    let file = dir.appendingPathComponent("opening.csv")
+    try Data("item\npin".utf8).write(to: file)
+    var initial = stat()
+    guard stat(file.path, &initial) == 0 else { fail("opening the watched file") }
+    try Data("item\nnut".utf8).write(to: file, options: .atomic)
+    var changed = false
+    let watcher = FileWatcher(path: file.path) { changed = true }
+    defer { watcher.cancel() }
+    watcher.verifyInitialRead(initial)
+    wait("catching a write between reading and watching") { changed }
+    print("PASS CSV replacement before watcher registration")
   }
 
   /// The same visible accent can be two different identifiers. Follow an agent's rewrite

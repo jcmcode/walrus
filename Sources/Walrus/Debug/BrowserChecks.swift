@@ -32,6 +32,7 @@ enum BrowserChecks {
     checkFailedLoad(rig, page)
     checkRefusals(rig, page)
     checkKeys(rig, page)
+    checkDocking()
     checkBareLinks()
   }
 
@@ -256,8 +257,10 @@ enum BrowserChecks {
     let model: AppModel
     let window: NSWindow
 
-    init(_ page: BrowserPage, size: CGSize = CGSize(width: 720, height: 560), drawer: BrowserDrawer? = nil, servers: ServerSuggestions? = nil) {
-      model = Snapshots.scratchModel("browser-checks")
+    init(_ page: BrowserPage, size: CGSize = CGSize(width: 720, height: 560), drawer: BrowserDrawer? = nil,
+      servers: ServerSuggestions? = nil, in workspace: AppModel? = nil)
+    {
+      model = workspace ?? Snapshots.scratchModel("browser-checks")
       let view = BrowserPaneView(page: page, context: .pane(active: true, multiple: false, zoomed: false), drawer: drawer, servers: servers)
       window = Snapshots.hiddenWindow(NSHostingView(rootView: view.environment(model)), size: size)
       Snapshots.spin(0.3)
@@ -674,6 +677,16 @@ enum BrowserChecks {
       completionHandler: nil)
     check(Snapshots.wait(upTo: 3, step: 0.02) { page.notice?.contains("can't download") == true }, "a refused download is said")
     page.dismissNotice()
+
+    // A taken-over page still runs timers while the keyboard is in a neighboring chat.
+    let pane = Pane(page)
+    defer { page.userInControl = false; pane.close() }
+    page.userInControl = true
+    pane.window.makeFirstResponder(nil)
+    page.webView.evaluateJavaScript("confirm('Continue?')", completionHandler: nil)
+    let dismissed = Snapshots.wait(upTo: 3, step: 0.02) { page.notice?.hasPrefix("confirm() was dismissed") == true }
+    check(dismissed && pane.window.attachedSheet == nil, "a background page in takeover can't block the window with a dialog")
+    page.dismissNotice()
   }
 
   private static func checkKeys(_ rig: Rig, _ page: BrowserPage) {
@@ -684,13 +697,14 @@ enum BrowserChecks {
       return check(false, "the pane listens for its shortcuts")
     }
     /// True when the pane took the key. Handed to the monitor itself: posted keys need a key window.
-    func press(_ key: String, _ modifiers: NSEvent.ModifierFlags = .command) -> Bool {
+    func press(_ key: String, _ modifiers: NSEvent.ModifierFlags = .command, then: () -> Void = {}) -> Bool {
       guard let event = NSEvent.keyEvent(
         with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
         windowNumber: pane.window.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key,
         isARepeat: false, keyCode: 0)
       else { return false }
       let taken = monitor.observe(event) == nil
+      then()
       Snapshots.spin(0.2)
       return taken
     }
@@ -700,8 +714,22 @@ enum BrowserChecks {
     check(press("l") && pane.editingAddress, "⌘L goes from the page to the address")
     let text = pane.window.firstResponder as? NSText
     check(text.map { $0.selectedRange.length == ($0.string as NSString).length && !$0.string.isEmpty } == true, "⌘L selects the address")
+    text?.selectedRange = NSRange(location: 0, length: 0)
+    check(press("l") && (text?.selectedRange.length ?? 0) > 0, "⌘L selects again while editing")
     check(press("r") && press("[") && press("]"), "⌘R, ⌘[ and ⌘] are the pane's")
     check(!press("r", [.command, .shift]) && !press("t") && !press("r", []), "other keys pass")
+    let draft = NSTextView(frame: NSRect(x: 0, y: 0, width: 160, height: 30))
+    draft.string = "Unsaved message"
+    pane.window.contentView?.addSubview(draft)
+    let caret = NSRange(location: 2, length: 0)
+    let selected = press("l") {
+      pane.window.makeFirstResponder(draft)
+      draft.setSelectedRange(caret)
+    }
+    check(selected && pane.window.firstResponder === draft && draft.selectedRange() == caret,
+      "switching to a draft immediately after ⌘L leaves its caret alone")
+    draft.removeFromSuperview()
+    pane.window.makeFirstResponder(page.webView)
     monitor.active = false
     check(!press("r") && !press("["), "an inactive pane leaves them alone")
   }
@@ -710,6 +738,24 @@ enum BrowserChecks {
     let text = MarkdownParser.inline("Running at http://localhost:5173/app. Not `http://localhost:1` or localhost:2, [docs](https://x.test/a).")
     let links = text.runs.compactMap { run in run.link.map { "\(String(text[run.range].characters)) \($0.absoluteString)" } }
     check(links == ["http://localhost:5173/app http://localhost:5173/app", "docs https://x.test/a"], "a written-out URL is a link, code is not: \(links)")
+  }
+
+  private static func checkDocking() {
+    let model = Snapshots.scratchModel("browser-focus")
+    defer { model.browsers.closeAll() }
+    let project = Project(name: "Demo", path: "/tmp")
+    let thread = ThreadInfo(projectID: project.id, agent: "claude", title: "Chat", cwd: project.path)
+    model.stage([project], [thread])
+    model.toggleBrowser()
+    guard let page = model.browsers.page(thread: thread.id) else { return check(false, "the browser opens") }
+    let shown = Pane(page, in: model)
+    check(shown.editingAddress, "a new browser starts in the address field")
+    shown.close()
+    model.browserAddressFocus = page.id
+    model.activatePane(thread.id)
+    let late = Pane(page, in: model)
+    check(!late.editingAddress && model.browserAddressFocus == nil, "an address request can't follow a switch to another pane")
+    late.close()
   }
 
   // MARK: - Requests
