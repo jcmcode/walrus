@@ -107,6 +107,8 @@ package enum SessionHostFeature: String, CaseIterable, Sendable {
   /// Window: reads `SessionChange.patches`, and answers one that doesn't fit with `host/drain`'s
   /// `resync`. Host: understands `resync`.
   case subagentPatches
+  /// Host: understands `SessionAction.approveAll` and reports `SessionPresentation.approvesAll`.
+  case approveAll
 
   package static let all = allCases.map(\.rawValue)
 }

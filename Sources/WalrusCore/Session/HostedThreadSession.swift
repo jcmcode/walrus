@@ -33,6 +33,7 @@ struct SessionPresentation: Codable, Equatable {
   var offline: Bool?
   /// The next Stop ends the agent (`ThreadSession.canForceStop`).
   var forceStop: Bool?
+  var approvesAll: Bool?
 
   @MainActor init(_ s: ThreadSession) {
     thread = s.thread
@@ -62,6 +63,7 @@ struct SessionPresentation: Codable, Equatable {
     steerableIDs = s.steerableIDs.isEmpty ? nil : s.steerableIDs
     offline = s.isOffline ? true : nil
     forceStop = s.canForceStop ? true : nil
+    approvesAll = s.approvesAll ? true : nil
   }
 }
 
@@ -127,6 +129,8 @@ enum SessionAction: Codable {
   case steer(String)
   /// Continue the thread with this agent id (`SessionHostFeature.agentSwitch`).
   case switchAgent(String)
+  /// Turn "Approve all for this session" on or off (`SessionHostFeature.approveAll`).
+  case approveAll(Bool)
 
   /// The case alone. What it carries (prompts, answers) must never reach a log.
   var name: String { Mirror(reflecting: self).children.first?.label ?? "\(self)" }
@@ -231,6 +235,9 @@ final class HostedThreadSession: ThreadSession {
   /// Prompts answered but unconfirmed, so a delivery built before the answer doesn't bring them
   /// back.
   private var answered: Set<String> = []
+  /// "Approve all" as the host last reported it, and changes to it still on their way there.
+  private var confirmedApprovesAll = false
+  private var approvesAllChanges = 0
   /// The thread as the host last reported it. A failed edit goes back to this, not to what was on
   /// screen: with A→B→C where both fail, the host never accepted B.
   private var confirmedThread: ThreadInfo
@@ -269,6 +276,9 @@ final class HostedThreadSession: ThreadSession {
     switchingAgent = false  // the retired host's reply never comes
     connecting = false
     answered.removeAll()  // it says itself what is still asked
+    approvesAll = false  // granted to the retired host; the new one asks again
+    confirmedApprovesAll = false
+    approvesAllChanges = 0
     stopOverdue = false  // that host's Stop
     stopCount += 1  // a check begun against the retired host can't send to its replacement
   }
@@ -449,6 +459,29 @@ final class HostedThreadSession: ThreadSession {
       return nil
     })
   }
+  override var canApproveAll: Bool { client.supports(.approveAll) && super.canApproveAll }
+  override func setApprovesAll(_ on: Bool) {
+    guard canApproveAll, approvesAll != on else { return }
+    approvesAll = on
+    approvesAllChanges += 1
+    // As `respond`: the card goes at once, and a delivery already on its way doesn't bring it back.
+    let hidden = on ? permission.flatMap { Self.approveAllOption(for: $0) == nil ? nil : $0 } : nil
+    if let hidden {
+      answered.insert(hidden.id)
+      permission = nil
+    }
+    let asked = client
+    perform(.approveAll(on), prepare: { [weak self] in
+      guard let self, client === asked else { return }
+      approvesAllChanges -= 1
+      if let hidden { answered.remove(hidden.id) }
+    }, failed: { [weak self] _ in
+      guard let self, client === asked else { return nil }
+      if approvesAllChanges == 0 { approvesAll = confirmedApprovesAll }
+      if let hidden, permission == nil { permission = hidden }
+      return nil
+    })
+  }
   /// Not while a switch is on its way: until the reply `thread.agent` names the old agent, and a
   /// second pick would be judged against it.
   override var canSwitchAgent: Bool {
@@ -524,6 +557,8 @@ final class HostedThreadSession: ThreadSession {
     if status != s.status { status = s.status }
     let prompt = s.permission.flatMap { answered.contains($0.id) ? nil : $0 }
     if permission != prompt { permission = prompt }
+    confirmedApprovesAll = s.approvesAll == true
+    if approvesAllChanges == 0, approvesAll != confirmedApprovesAll { approvesAll = confirmedApprovesAll }
     if lastError != s.error { lastError = s.error }
     if modes != s.modes { modes = s.modes }
     if models != s.models { models = s.models }

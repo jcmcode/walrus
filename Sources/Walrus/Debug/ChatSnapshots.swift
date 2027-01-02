@@ -52,6 +52,12 @@ enum ChatSnapshots: SnapshotArea {
       chat(session, items: Array(DemoData.items.prefix(4)), permission: DemoData.permission)
     }
 
+    session.setApprovesAll(true)
+    r.shot("chat-approves-all", CGSize(width: 820, height: 600)) {
+      chat(session, items: Array(DemoData.items.prefix(4)))
+    }
+    session.setApprovesAll(false)
+
     // A plan to approve, and the same request once answered.
     let planTool = ToolInfo(
       id: "plan", title: "Approve Plan", kind: "switch_mode", status: "pending", content: [.text(planSample)],

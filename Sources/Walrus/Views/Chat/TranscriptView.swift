@@ -122,7 +122,14 @@ struct TranscriptView: View {
 
   @ViewBuilder private func footer(rows: [TranscriptRow]) -> some View {
     if let p = permission {
-      PermissionCard(prompt: p, device: model.deviceLabel(session.thread)) { id in
+      PermissionCard(
+        prompt: p, device: model.deviceLabel(session.thread),
+        approveAll: session.canApproveAll && ThreadSession.approveAllOption(for: p) != nil ? {
+          if DemoData.isEnabled { return demoPermission = nil }
+          guard session.permission == p, scrolling.approvalTakesClicks(p) else { return }
+          session.setApprovesAll(true)
+        } : nil
+      ) { id in
         if DemoData.isEnabled { return demoPermission = nil }
         // The second click of a double-click must not answer the request that took this one's place.
         guard session.permission == p, scrolling.approvalTakesClicks(p) else { return }

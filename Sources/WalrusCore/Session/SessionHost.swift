@@ -375,6 +375,7 @@ final class SessionHost: SubagentHost {
     func quiet(_ s: ThreadSession) -> Bool {
       let id = s.thread.id
       return !s.isConnected && s.agentPID == nil && s.status == .idle && s.permission == nil && s.lastError == nil
+        && !s.approvesAll  // only this host holds it
         && s.retryItemID == nil && !s.isOffline && s.thread.remoteTurn != true && s.canRestartForUpdate
         && !dirty.contains(id) && !told.contains(id) && !unsaved.contains(id)
     }
@@ -595,6 +596,7 @@ final class SessionHost: SubagentHost {
         }
       case .cancel: s.cancelTurn()  // the requesting mirror already counted this Stop
       case .respond(let id, let choice): s.respond(promptID: id, optionID: choice)
+      case .approveAll(let on): s.setApprovesAll(on)
       case .mode(let id): s.setMode(id)
       case .model(let id): s.setModel(id)
       case .setting(let id, let value): s.setSetting(id, value: value)

@@ -68,6 +68,9 @@ public class ThreadSession {
   public private(set) var summary = TranscriptSummary()
   public var status: ThreadStatus = .idle { didSet { noteIfSettled() } }
   public var permission: PermissionPrompt?
+  /// "Approve all for this session": requests are allowed once each without asking. Kept in memory
+  /// only, so a grant this broad never outlives the process that runs the agent.
+  public package(set) var approvesAll = false
   public var lastError: String?
   /// Shown beside a prompt restored by the host until the next send.
   public package(set) var submissionNotice: String?
@@ -367,6 +370,7 @@ public class ThreadSession {
     self.route = route
     // Never keep talking to a machine the user has pointed the device away from.
     if moved {
+      if approvesAll { approvesAll = false }  // granted for the other machine
       cancelComposerFileCheck()  // nor send it what was meant for the other one
       if agent != nil || connectTask != nil {
         if turnActive { appendInfo("Stopped: this chat’s device was changed or turned off.") }
@@ -1093,7 +1097,36 @@ public class ThreadSession {
     else { return }
     let p = permissions.remove(at: i)
     agent?.respondPermission(p.id, optionID: optionID)
-    guard i == 0 else { return }
+    if i == 0 { showNextPermission() }
+  }
+
+  /// False on a mirror whose host is too old for it, and for helpers that answer by policy.
+  public var canApproveAll: Bool { !thread.isHidden }
+
+  /// What "Approve all" answers `prompt` with, nil to keep asking. Never a lasting option: that
+  /// could write a rule to the agent's own config. A plan is a decision to read, not a permission,
+  /// and accepting it can also change the mode.
+  nonisolated public static func approveAllOption(for prompt: PermissionPrompt) -> PermissionOption? {
+    guard prompt.tool?.kind != "switch_mode" else { return nil }
+    return prompt.options.first { $0.kind == "allow_once" }
+  }
+
+  /// On: allows what is waiting now, then every later request until turned off.
+  public func setApprovesAll(_ on: Bool) {
+    guard canApproveAll, approvesAll != on else { return }
+    approvesAll = on
+    guard on else { return }
+    let head = permissions.first?.prompt.id
+    permissions.removeAll { p in
+      guard let pick = Self.approveAllOption(for: p.prompt) else { return false }
+      agent?.respondPermission(p.id, optionID: pick.id)
+      return true
+    }
+    if permissions.first?.prompt.id != head { showNextPermission() }
+  }
+
+  /// The one on show was answered.
+  private func showNextPermission() {
     permission = permissions.first?.prompt
     if permission == nil {
       setStatus(turnActive ? .working : .idle)
@@ -1103,6 +1136,8 @@ public class ThreadSession {
   }
 
   public func setMode(_ id: String) {
+    // Asking for read-only takes back "Approve all", which would let edits through anyway.
+    if approvesAll, modes.contains(where: { $0.id == id && Self.isReadOnlyMode($0) }) { approvesAll = false }
     guard let a = agent, let sid = sessionID, isConnected else {
       // Not connected: applied (and confirmed) on connect.
       currentMode = id
@@ -2800,6 +2835,11 @@ public class ThreadSession {
     // Not the adapter's request id (kept for the reply): that starts over after a reconnect, where
     // an answer still held for an old prompt would match a new one.
     let prompt = PermissionPrompt(id: UUID().uuidString, tool: tool, options: opts)
+    if approvesAll, let pick = Self.approveAllOption(for: prompt) {
+      agent?.respondPermission(id, optionID: pick.id)
+      flushItems()
+      return
+    }
     permissions.append((id, prompt))
     flushItems()
     guard permission == nil else { return }  // queued behind the visible prompt

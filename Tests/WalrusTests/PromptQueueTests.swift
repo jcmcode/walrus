@@ -672,6 +672,50 @@ func promptQueueTests(_ t: T) throws {
       s.terminateNow()
     }
 
+    // "Approve all for this session": one press answers what is waiting and what comes later.
+    do {
+      let (s, _) = rig.session()
+      @MainActor func replies() -> Int { s.items.filter { $0.text.contains("a=allow,7=allow") }.count }
+      var asked = 0
+      s.onNeedsInput = { _ in asked += 1 }
+      s.send("perm2")
+      t.expect(rig.wait { s.permission != nil })
+      s.setApprovesAll(true)
+      t.eq(s.permission, nil)
+      t.expect(rig.wait { s.status == .idle && replies() == 1 })
+      let before = asked
+      s.send("perm2")
+      t.expect(rig.wait { replies() == 2 && s.status == .idle })
+      t.expect(asked == before, "later requests don't ask")
+      // A plan, and a request with only a lasting yes, still wait.
+      let once: JSON = ["optionId": "y", "name": "Yes", "kind": "allow_once"]
+      s.handlePermission(.int(90), ["toolCall": ["toolCallId": "plan", "title": "Plan", "kind": "switch_mode"], "options": [once]])
+      t.eq(s.permission?.tool?.id, "plan")
+      s.handlePermission(.int(91), ["toolCall": ["toolCallId": "ok", "title": "Run", "kind": "execute"], "options": [once]])
+      s.respond(optionID: "y")
+      t.expect(s.permission == nil, "the request behind the plan was approved, not queued")
+      s.handlePermission(.int(92), ["toolCall": ["toolCallId": "lasting", "title": "Run", "kind": "execute"],
+        "options": [["optionId": "z", "name": "Always", "kind": "allow_always"]]])
+      t.eq(s.permission?.tool?.id, "lasting")
+      s.respond(optionID: "z")
+      // Off: asks again. Turning it on behind a plan keeps the plan on show.
+      s.setApprovesAll(false)
+      s.handlePermission(.int(93), ["toolCall": ["toolCallId": "plan2", "title": "Plan", "kind": "switch_mode"], "options": [once]])
+      s.handlePermission(.int(94), ["toolCall": ["toolCallId": "ok2", "title": "Run", "kind": "execute"], "options": [once]])
+      let plan = s.permission
+      s.setApprovesAll(true)
+      t.eq(s.permission, plan)
+      s.respond(optionID: "y")
+      t.eq(s.permission, nil)
+      // Choosing read-only takes it back; another mode doesn't.
+      s.modes = [SessionChoice(id: "auto", name: "Auto"), SessionChoice(id: "plan", name: "Plan")]
+      s.setMode("auto")
+      t.expect(s.approvesAll)
+      s.setMode("plan")
+      t.expect(!s.approvesAll)
+      s.terminateNow()
+    }
+
     // Returned prompts are saved with their ids in one write, and taken at most once.
     do {
       let url = rig.dir.appendingPathComponent("drafts.json")
@@ -1533,6 +1577,42 @@ func sessionHostQueueTests(_ t: T) throws {
       t.expect(rig.wait { s.status == .idle })
     }
     try? FileManager.default.removeItem(atPath: pidfile + ".steer")
+
+    // "Approve all" through the host: the card goes at once, later requests never reach the
+    // window, and turning it off asks again.
+    do {
+      let (client, s, _) = try open()
+      defer { try? client.quit() }
+      @MainActor func replies() -> Int { s.items.filter { $0.text.contains("a=allow,7=allow") }.count }
+      s.send("perm2")
+      t.expect(rig.wait { s.permission != nil })
+      t.expect(s.canApproveAll)
+      s.setApprovesAll(true)
+      t.expect(s.approvesAll && s.permission == nil)
+      t.expect(rig.wait { replies() == 1 && s.status == .idle })
+      var asked = 0
+      s.onNeedsInput = { _ in asked += 1 }
+      s.send("perm2")
+      t.expect(rig.wait { replies() == 2 && s.status == .idle })
+      t.expect(s.approvesAll && asked == 0)
+      s.setApprovesAll(false)
+      client.settle()
+      t.expect(!s.approvesAll)
+      s.send("perm2")
+      t.expect(rig.wait { s.permission != nil })
+      s.cancel()
+    }
+    do {
+      let (client, s, _) = try open(host: SessionHostFeature.all.filter { $0 != SessionHostFeature.approveAll.rawValue })
+      defer { try? client.quit() }
+      s.send("perm2")
+      t.expect(rig.wait { s.permission != nil })
+      t.expect(!s.canApproveAll)
+      s.setApprovesAll(true)
+      client.settle()
+      t.expect(!s.approvesAll && s.permission != nil && s.status != .error, "nothing went to a host that can't decode it")
+      s.cancel()
+    }
 
     // A host from before the feature list: the controls are hidden and the new actions
     // are never sent, so nothing can fail to decode there.

@@ -488,6 +488,8 @@ struct PermissionCard: View {
   let prompt: PermissionPrompt
   /// Where it would run, when that isn't this Mac.
   var device: String?
+  /// Nil when it wouldn't answer this request.
+  var approveAll: (() -> Void)?
   let respond: (String) -> Void
   @State private var disclosures = TranscriptDisclosures()
 
@@ -591,6 +593,24 @@ struct PermissionCard: View {
               if let reject = firstReject { keyHint("⎋", reject.name.count <= 16 ? reject.name : "Reject") }
             }
             .help("When the message box is focused and empty")
+          }
+        }
+        // On its own line, away from the answers to this one request.
+        if let approveAll {
+          HStack(spacing: 8) {
+            Button(action: approveAll) {
+              Label("Approve all for this session", systemImage: "checkmark.circle")
+                .font(Theme.ui(12, .medium))
+                .foregroundStyle(Theme.text)
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(Theme.raised, in: RoundedRectangle(cornerRadius: Theme.radius))
+                .overlay(RoundedRectangle(cornerRadius: Theme.radius).stroke(Theme.borderStrong, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .help("Allow this, everything else waiting, and later requests in this chat")
+            Text("Stops asking in this chat, except about plans")
+              .font(Theme.ui(11)).foregroundStyle(Theme.textMuted).lineLimit(1)
           }
         }
       }

@@ -121,6 +121,12 @@ enum ApprovalKeyChecks {
     press("\u{1B}", 53)
     ended("⎋ didn't reject the last request")
 
+    // "Approve all" answers every one waiting, and the next turn's without showing them.
+    _ = ask(3)
+    s.setApprovesAll(true)
+    ended("approve all left a request waiting")
+    s.setApprovesAll(false)
+
     // Reading further up: the request is out of sight.
     scrollUp()
     let hidden = ask(1)

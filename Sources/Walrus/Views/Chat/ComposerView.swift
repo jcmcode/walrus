@@ -59,6 +59,19 @@ struct ComposerView: View {
             .font(Theme.ui(11)).foregroundStyle(Theme.amber)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        if session.approvesAll {
+          HStack(spacing: 6) {
+            Image(systemName: "checkmark.circle.fill").font(.system(size: 11))
+            Text("Approving all requests in this session").lineLimit(1)
+            Spacer(minLength: 8)
+            Button("Ask me again") { session.setApprovesAll(false) }
+              .buttonStyle(.plain)
+              .foregroundStyle(Theme.blue)
+              .fixedSize()
+              .help("Go back to approving each request")
+          }
+          .font(Theme.ui(11, .medium)).foregroundStyle(Theme.amber)
+        }
         EditorContextChip(thread: session.thread)
         if !shownTray.isEmpty {
           AttachmentTray(attachments: shownTray, onOpenImage: openAttachment) {
